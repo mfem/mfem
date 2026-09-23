@@ -721,3 +721,260 @@ TEST_CASE("The batched local residual reaches an NPC caller in parallel",
 }
 
 #endif // MFEM_USE_MPI
+
+namespace darcy_caller_integrand
+{
+
+using darcy_batched_residual::FillWavy;
+
+/// The largest entrywise difference, which is what the comparisons below are.
+inline real_t MaxDiff(const Vector &a, const Vector &b)
+{
+   REQUIRE(a.Size() == b.Size());
+   real_t m = 0.;
+   for (int i = 0; i < a.Size(); i++)
+   { m = std::max(m, std::abs(a(i) - b(i))); }
+   return m;
+}
+
+/// The law, in ONE place, so the integrator below and the device callable in
+/// the case cannot drift apart: `F(u) = u + c u^3`, a genuine nonlinearity.
+inline real_t Law(real_t u, real_t c) { return u + c * u * u * u; }
+inline real_t DLaw(real_t u, real_t c) { return 1.0 + 3.0 * c * u * u; }
+
+/** @brief A genuinely nonlinear potential mass, of the shape a caller's own
+    integrator has: pointwise in the potential, with an explicit rule.
+
+    The rule is set by the fixture rather than left to the element, because
+    NonlinearResidualBatched() refuses an integrator whose
+    Integrator::GetIntRule() is null -- one mesh-wide table cannot reproduce a
+    rule chosen per element. */
+class CubicReactionNLF : public NonlinearFormIntegrator
+{
+   const real_t c;
+public:
+   CubicReactionNLF(real_t c_, const IntegrationRule *ir)
+      : NonlinearFormIntegrator(ir), c(c_) { }
+
+   void AssembleElementVector(const FiniteElement &el,
+                              ElementTransformation &Tr,
+                              const Vector &elfun, Vector &elvect) override
+   {
+      const int nd = el.GetDof();
+      Vector shape(nd);
+      elvect.SetSize(nd);
+      elvect = 0.0;
+      const IntegrationRule &ir = *IntRule;
+      for (int q = 0; q < ir.GetNPoints(); q++)
+      {
+         const IntegrationPoint &ip = ir.IntPoint(q);
+         Tr.SetIntPoint(&ip);
+         el.CalcShape(ip, shape);
+         const real_t u = shape * elfun;
+         elvect.Add(ip.weight * Tr.Weight() * Law(u, c), shape);
+      }
+   }
+
+   void AssembleElementGrad(const FiniteElement &el,
+                            ElementTransformation &Tr,
+                            const Vector &elfun, DenseMatrix &elmat) override
+   {
+      const int nd = el.GetDof();
+      Vector shape(nd);
+      elmat.SetSize(nd);
+      elmat = 0.0;
+      const IntegrationRule &ir = *IntRule;
+      for (int q = 0; q < ir.GetNPoints(); q++)
+      {
+         const IntegrationPoint &ip = ir.IntPoint(q);
+         Tr.SetIntPoint(&ip);
+         el.CalcShape(ip, shape);
+         const real_t u = shape * elfun;
+         AddMult_a_VVt(ip.weight * Tr.Weight() * DLaw(u, c), shape, elmat);
+      }
+   }
+};
+
+/// Everything one residual needs, kept so two arms can be driven on ONE
+/// DarcyForm -- the point being that the discrete problem is identical by
+/// construction and not merely by agreement.
+struct Fixture
+{
+   std::unique_ptr<Mesh> mesh;
+   std::unique_ptr<L2_FECollection> u_coll, p_coll;
+   std::unique_ptr<DG_Interface_FECollection> t_coll;
+   std::unique_ptr<FiniteElementSpace> Vh, Wh, Mh;
+   std::unique_ptr<DarcyForm> darcy;
+   std::unique_ptr<ConstantCoefficient> one, src;
+   DarcyHybridization *dh{nullptr};
+   std::unique_ptr<BlockVector> b, x;
+   Vector x_tr;
+};
+
+std::unique_ptr<Fixture> Build(int order, real_t c, bool linear_slot = false)
+{
+   auto F = std::unique_ptr<Fixture>(new Fixture);
+   const int dim = 2, n = 4;
+   F->mesh.reset(new Mesh(Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL,
+                                                false, 0.8, 1.2)));
+   F->u_coll.reset(new L2_FECollection(order, dim, BasisType::GaussLobatto));
+   F->p_coll.reset(new L2_FECollection(order, dim));
+   F->t_coll.reset(new DG_Interface_FECollection(order, dim));
+   F->Vh.reset(new FiniteElementSpace(F->mesh.get(), F->u_coll.get(), dim));
+   F->Wh.reset(new FiniteElementSpace(F->mesh.get(), F->p_coll.get()));
+   F->Mh.reset(new FiniteElementSpace(F->mesh.get(), F->t_coll.get()));
+
+   F->darcy.reset(new DarcyForm(F->Vh.get(), F->Wh.get()));
+   F->one.reset(new ConstantCoefficient(1.0));
+   F->src.reset(new ConstantCoefficient(1.0));
+
+   F->darcy->GetPotentialRHS()->AddDomainIntegrator(
+      new DomainLFIntegrator(*F->src));
+   F->darcy->GetFluxDivForm()->AddDomainIntegrator(
+      new VectorDivergenceIntegrator());
+   F->darcy->GetFluxDivForm()->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+
+   // A LINEAR flux mass: LocalOpType::PotNL is the mode in which the
+   // potential is the only nonlinearity, and it is the mode this route is
+   // for.
+   F->darcy->GetFluxMassForm()->AddDomainIntegrator(
+      new VectorMassIntegrator(*F->one));
+
+   const IntegrationRule &ir =
+      IntRules.Get(Geometry::SQUARE, 2 * order + 3);
+   if (linear_slot)
+   {
+      // The SAME discrete problem at c = 0, on the bilinear slot -- so
+      // lop_type is FullNL and both the element loop and
+      // LinearResidualBatched() are the verified ones. The arbiter.
+      MassIntegrator *mi = new MassIntegrator(*F->one);
+      mi->SetIntRule(&ir);
+      F->darcy->GetPotentialMassForm()->AddDomainIntegrator(mi);
+   }
+   else
+   {
+      F->darcy->GetPotentialMassNonlinearForm()->AddDomainIntegrator(
+         new CubicReactionNLF(c, &ir));
+   }
+
+   // The face constraint stays LINEAR and on the bilinear form, which is what
+   // keeps c_bfi_p live and Df_lin_data non-empty.
+   BilinearForm *M_p = F->darcy->GetPotentialMassForm();
+   M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(*F->one, 1.0));
+   M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(*F->one, 1.0));
+
+   Array<int> ess_flux;
+   F->darcy->EnableHybridization(F->Mh.get(), new NormalTraceJumpIntegrator(),
+                                 ess_flux);
+   F->dh = F->darcy->GetHybridization();
+   F->dh->EnableNPC();
+   Array<int> all(F->mesh->bdr_attributes.Max());
+   all = 1;
+   F->dh->SetEssentialBC(all);
+
+   F->darcy->Assemble();
+   F->darcy->Finalize();
+
+   F->b.reset(new BlockVector(F->darcy->GetOffsets()));
+   F->x.reset(new BlockVector(F->darcy->GetOffsets()));
+   *F->b = 0.0;
+   F->darcy->GetPotentialRHS()->Assemble();
+   F->b->GetBlock(1) += *F->darcy->GetPotentialRHS();
+   F->b->GetBlock(1).SyncAliasMemory(*F->b);
+
+   FillWavy(*F->x, 0.5);
+   F->x_tr.SetSize(F->Mh->GetVSize());
+   FillWavy(F->x_tr, 2.1);
+   return F;
+}
+
+} // namespace darcy_caller_integrand
+
+TEST_CASE("A caller's integrand reproduces the element loop",
+          "[DarcyHybridization][NPC][Batched]")
+{
+   using namespace darcy_caller_integrand;
+
+   /* **The route MFEM does not own the integrand of.** Every other batched
+      residual here replaces an integrator the library can see; this one
+      replaces one it cannot, and the caller hands it in as a callable. So the
+      case drives ONE DarcyForm two ways -- the element loop through
+      NPCResidual(), and the kernel through the templated overload -- and the
+      discrete problem is identical by construction rather than by agreement.
+
+      They are compared to a TOLERANCE and not to the bit, and that is not
+      slack: the element loop contracts each element's quadrature through
+      Vector::Add() in dof order while the kernel accumulates per point, so
+      the two sum the same terms in different orders. */
+   /* **The one batched route whose integrand MFEM does not own**, so the
+      case drives ONE discrete problem two ways -- the element loop through
+      NPCResidual(), and the kernel through the templated overload with the
+      same law as a device callable -- and the two fixtures are identical by
+      construction rather than by agreement.
+
+      Compared to a tolerance and not to the bit, and that is not slack: the
+      element loop contracts each element's quadrature through Vector::Add()
+      in dof order while the kernel accumulates per point, so the two sum the
+      same terms in different orders.
+
+      **Order 2 is the arm that discriminates and order 1 nearly hid a real
+      defect.** The scatter ACCUMULATES -- an interior trace dof takes a
+      contribution from each of its two elements -- and the destination was
+      zeroed only by MultNL(), which this route does not go through. At order
+      1 the output vector came back from a fresh allocation that was already
+      zero and the case passed; at order 2 it did not, and every interior face
+      was wrong. Keep both orders. */
+   const int order = GENERATE(1, 2);
+   const real_t c = 0.35;
+   CAPTURE(order, c);
+
+   auto ref = Build(order, c);
+   auto bat = Build(order, c);
+
+   // The route has to be TAKEN, and asking before the residual would report
+   // the question rather than the answer -- the caches are built on first use.
+   BlockVector r_ref(ref->darcy->GetOffsets()), r_bat(bat->darcy->GetOffsets());
+   Vector rt_ref, rt_bat;
+
+   ref->dh->NPCResidual(*ref->b, *ref->x, ref->x_tr, r_ref, rt_ref);
+
+   bat->dh->NPCResidual(*bat->b, *bat->x, bat->x_tr, r_bat, rt_bat,
+                        [c] MFEM_HOST_DEVICE (int, int, real_t, real_t,
+                                              real_t u)
+   {
+      return Law(u, c);
+   });
+   REQUIRE(bat->dh->CanBatchNonlinearResidual());
+
+   // And the linear route must NOT apply here, or the case would be measuring
+   // something else: its two refusals are this route's two preconditions.
+   REQUIRE_FALSE(bat->dh->CanBatchLinearResidual());
+
+   r_ref.HostRead();
+   r_bat.HostRead();
+   rt_ref.HostRead();
+   rt_bat.HostRead();
+
+   const real_t scale = std::max(r_ref.Normlinf(), rt_ref.Normlinf());
+   CAPTURE(scale);
+   REQUIRE(scale > 0.0);
+   REQUIRE(MaxDiff(r_ref.GetBlock(0), r_bat.GetBlock(0)) < 1e-10 * scale);
+   REQUIRE(MaxDiff(r_ref.GetBlock(1), r_bat.GetBlock(1)) < 1e-10 * scale);
+   REQUIRE(MaxDiff(rt_ref, rt_bat) < 1e-10 * scale);
+
+   /* **The discriminator, and without it the case would pass on an integrand
+      that was never called.** A kernel that added nothing to the potential row
+      would agree with the element loop everywhere the reaction is small, and
+      at c = 0.35 on this state it is not small -- so a WRONG law has to move
+      the answer by much more than the tolerance above. Dropping the cubic term
+      is that law. */
+   auto wrong = Build(order, c);
+   BlockVector r_wrong(wrong->darcy->GetOffsets());
+   Vector rt_wrong;
+   wrong->dh->NPCResidual(*wrong->b, *wrong->x, wrong->x_tr, r_wrong, rt_wrong,
+                          [] MFEM_HOST_DEVICE (int, int, real_t, real_t,
+   real_t u) { return u; });
+   r_wrong.HostRead();
+   REQUIRE(MaxDiff(r_ref.GetBlock(1), r_wrong.GetBlock(1)) > 1e-6 * scale);
+}

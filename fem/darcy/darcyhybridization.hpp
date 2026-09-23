@@ -15,6 +15,7 @@
 #include "../../config/config.hpp"
 #include "../bilinearform.hpp"
 #include "../nonlinearform.hpp"
+#include "nlresidual_hdg.hpp"
 #ifdef MFEM_USE_MPI
 #include "../pbilinearform.hpp"
 #include "../pnonlinearform.hpp"
@@ -1719,6 +1720,31 @@ private:
                               const Vector &bp, BlockVector &r_local,
                               Vector &y) const;
 
+   /** @brief Every row of the local residual except the scatter, shared by
+       the two batched residual routes; see the source file. */
+   bool ResidualRowsBatched(const Vector &x, const Vector &bu,
+                            const Vector &bp, bool frozen_dp) const;
+
+   /// NPCResidual()'s head and tail, shared with its templated overload.
+   void NPCResidualStart(const BlockVector &x, const Vector &x_tr,
+                         BlockVector &r, Vector &r_tr, Vector &x_tr_l,
+                         Vector &r_tr_l);
+   void NPCResidualFinish(Vector &r_tr_l, Vector &r_tr);
+
+   /** @brief The half of NonlinearResidualBatched() that runs before the
+       caller's integrand: the gathers, every linear term of all three rows,
+       and the quadrature tables the kernel reads.
+
+       Leaves the potential row holding everything BUT the integrand, so the
+       kernel accumulates onto it. False when the route does not apply, and
+       then nothing has been written. */
+   bool NonlinearResidualPrepare(const Vector &x, const Vector &bu,
+                                 const Vector &bp,
+                                 HDGNLResidualWork &w) const;
+
+   /// The scatter, after the kernel; see NonlinearResidualBatched().
+   void NonlinearResidualFinish(BlockVector &r_local, Vector &y) const;
+
    /** @brief The state-carrying interior-face constraint GRADIENT for every
        (element, face) pair in one batched kernel, instead of one
        AssembleHDGFaceGrad() call and four DenseMatrix::CopyMN() per pair.
@@ -2328,6 +2354,77 @@ public:
        CanBatchNLFaceGrad() is: a test comparing two configurations has to be
        able to assert that the route it means to exercise was taken. */
    bool CanBatchLinearResidual() const;
+
+   /** @brief Whether NonlinearResidualBatched() applies: the sibling of
+       CanBatchLinearResidual() for the case that one REFUSES.
+
+       **Neither of that predicate's two refusals is loosened here and neither
+       should be.** It declines a genuinely nonlinear `m_nlfi_p`, because its
+       whole arithmetic is a matrix product and there is no matrix; and it
+       declines LocalOpType::PotNL, because freezing a mass slot into
+       once-assembled blocks is only safe if the GRADIENT freezes with it and
+       under PotNL it does not. This predicate asks for exactly those two
+       conditions instead, and it is sound for the opposite reason: **nothing
+       is frozen.** The caller's integrand is evaluated afresh at every
+       residual, as the element loop evaluates the integrator, so there is no
+       state to go stale against a live gradient.
+
+       What made the sibling cheap is that PotNL keeps what it needs.
+       Finalize() takes `Af_lin_data = Af_data` before InvertA() and
+       `Df_lin_data = Df_data` before ConstructGrad() claims Df_data, so the
+       unfactored flux mass and the linear potential content are both still
+       there -- which is not obvious, since PotNL is the mode that factors A in
+       place, and it is the fact the whole route rests on.
+
+       The remaining conditions are CanBatchLinearResidual()'s, unchanged and
+       for its reasons: NPC only, serial constraint space, no trace boundary
+       condition, no nonlinear FACE constraint, a linear face constraint
+       present, uniform block sizes, and the element dof maps built.
+
+       **And one of its own**: the integrator must carry an explicit
+       IntegrationRule. The kernel has to quadrature exactly as
+       AssembleElementVector() does or the two routes differ by an amount no
+       test states, and an integrator that leaves Integrator::GetIntRule()
+       null is choosing its rule per element from the element itself. Refused
+       rather than guessed. */
+   bool CanBatchNonlinearResidual() const;
+
+   /** @brief The whole local residual with the element-local nonlinearity
+       supplied by the CALLER as a device callable.
+
+       This is the sibling CanBatchNonlinearResidual() describes, and it is
+       the one route in this file whose integrand MFEM does not own. It is a
+       template so that the loop calling @a f can be instantiated in the
+       caller's own translation unit -- which for a device caller is the one
+       compiled by nvcc, where both @a f and this are visible and neither
+       header mentions the other's types.
+
+       **The template is as thin as it could be made and that is deliberate.**
+       Only HDGNLResidualQuadrature() is in a header; the gathers, the block
+       algebra, the face terms and the scatters are in the source file behind
+       NonlinearResidualPrepare() and NonlinearResidualFinish(), so the cost
+       of exposing this is eight pointers and four sizes rather than the
+       element loop. See HDGNLResidualWork.
+
+       @a f is called as `f(element, point, x, y, u)` and returns the
+       integrand at that point; the quadrature weight and the contraction with
+       the basis are applied here. See HDGNLResidualQuadrature().
+
+       @returns false, having done nothing, when
+       CanBatchNonlinearResidual() declines; the caller then keeps its element
+       loop, which is the convention every other batched route here follows. */
+   template <typename Integrand>
+   bool NonlinearResidualBatched(const Vector &x, const Vector &bu,
+                                 const Vector &bp, BlockVector &r_local,
+                                 Vector &y, Integrand f) const
+   {
+      HDGNLResidualWork w;
+      if (!NonlinearResidualPrepare(x, bu, bp, w)) { return false; }
+      HDGNLResidualQuadrature(w, f);
+      NonlinearResidualFinish(r_local, y);
+      return true;
+   }
+
 
    /** @brief Tell the hybridization that a coefficient it was entitled to
        treat as fixed has moved.
@@ -3347,6 +3444,34 @@ public:
        read it. */
    void NPCResidual(const BlockVector &b, const BlockVector &x,
                     const Vector &x_tr, BlockVector &r, Vector &r_tr);
+
+   /** @brief The same residual with the element-local nonlinearity supplied
+       by the CALLER as a device callable, falling back to the element loop.
+
+       This is the entry point a caller with a device integrand actually uses:
+       it is NPCResidual() with NonlinearResidualBatched() tried first, so the
+       prolongation, the state, the skeleton load and the essential-row
+       convention are shared line for line rather than restated. When
+       CanBatchNonlinearResidual() declines -- which is most configurations --
+       this IS NPCResidual(), and a caller can hold one call site either way.
+
+       @a f is called as `f(element, point, x, y, u)`; see
+       HDGNLResidualQuadrature() for what it must return and why it is taken
+       by value. */
+   template <typename Integrand>
+   void NPCResidual(const BlockVector &b, const BlockVector &x,
+                    const Vector &x_tr, BlockVector &r, Vector &r_tr,
+                    Integrand f)
+   {
+      Vector x_tr_l, r_tr_l;
+      NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
+      if (!NonlinearResidualBatched(x_tr_l, b.GetBlock(0), b.GetBlock(1), r,
+                                    r_tr_l, f))
+      {
+         MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
+      }
+      NPCResidualFinish(r_tr_l, r_tr);
+   }
    /** @brief Assemble and factor the Jacobian at the same state, and return
        the reduced trace operator S = H - C' M^-1 [C; E].
 

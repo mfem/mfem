@@ -129,6 +129,15 @@ struct DarcyHybridization::ResidualCache
    /// nothing: eight Vectors of na*NE / nd*NE / T*NE, which at order 3 on
    /// 48x48 quads is 4.7 MB of new/delete per call.
    Vector u_all, p_all, bu_all, bp_all, x_all, ru_all, rp_all, y_all;
+
+   /** @brief The quadrature tables NonlinearResidualBatched()'s kernel reads,
+       built once and only when that route is asked for.
+
+       One shape table for the mesh, which is what the single-geometry
+       single-dof-count condition buys, against per-element coordinates and
+       weights. @a q_nq is zero until they are built. */
+   int q_nq{0}, q_dim{0};
+   Vector q_shape, q_coord, q_weight;
 };
 
 struct DarcyHybridization::TraceHMap
@@ -4713,6 +4722,30 @@ bool HDGIntegratorIsLinear(const NonlinearFormIntegrator *nlfi)
    return dynamic_cast<const BilinearFormIntegrator*>(nlfi) != NULL;
 }
 
+/** @brief The ONE integration rule @a nlfi is evaluated at, or null.
+
+    Looks through DarcyForm::EnableHybridization()'s SumNLFIntegrator wrapper,
+    which it installs unconditionally -- even for a single integrator -- so
+    asking the handle directly always returns null and always would have. That
+    is the whole reason this exists and it is the same trap
+    HDGIntegratorIsLinear() is written around.
+
+    **A sum of MORE THAN ONE is refused rather than resolved**, and not because
+    the rules might differ: a caller supplying one integrand is supplying it
+    for the whole slot, so a second integrator in the sum is a term the kernel
+    would silently drop. Refused where it can be seen. */
+static const IntegrationRule *HDGNLFIntegratorRule(
+   const NonlinearFormIntegrator *nlfi)
+{
+   if (!nlfi) { return NULL; }
+   if (auto *snlfi = dynamic_cast<const SumNLFIntegrator*>(nlfi))
+   {
+      if (snlfi->NumIntegrators() != 1) { return NULL; }
+      return HDGNLFIntegratorRule(snlfi->GetIntegrator(0));
+   }
+   return nlfi->GetIntRule();
+}
+
 /// Add @a nlfi's element matrices into @a p, an (n, n, NE) column-major store.
 static void HDGAddLinearNLF(const NonlinearFormIntegrator *nlfi,
                             FiniteElementSpace &fes, int n, real_t *p)
@@ -5066,9 +5099,17 @@ bool DarcyHybridization::EnsureResidualCache(int na, int nd) const
       // constant, so it is assembled ONCE here instead of per residual
       // evaluation by BilinearFormIntegrator::AssembleElementVector(). The
       // predicate has already established both are of that kind.
-      if (m_nlfi_u)
+      //
+      // **Gated on the LINEARITY and not on the slot being occupied**, because
+      // NonlinearResidualBatched() shares this cache with a slot that is
+      // genuinely nonlinear -- and HDGAssembleLinearNLF() aborts on one, by
+      // name, which is what it did the first time that route ran. A no-op for
+      // the linear route, whose predicate has already established both slots
+      // are bilinear; the nonlinear one leaves Dp_all empty and supplies that
+      // term from the caller's integrand instead.
+      if (m_nlfi_u && HDGIntegratorIsLinear(m_nlfi_u))
       { HDGAssembleLinearNLF(m_nlfi_u, fes, na, c->Au_all); }
-      if (m_nlfi_p)
+      if (m_nlfi_p && HDGIntegratorIsLinear(m_nlfi_p))
       { HDGAssembleLinearNLF(m_nlfi_p, fes_p, nd, c->Dp_all); }
       res_cache = std::move(c);
    }
@@ -5080,7 +5121,30 @@ bool DarcyHybridization::LinearResidualBatched(
    BlockVector &r_local, Vector &y) const
 {
    if (!CanBatchLinearResidual()) { return false; }
+   // `true`: the frozen Dp cache stands in for a bilinear m_nlfi_p, which is
+   // this route's whole premise and is exactly what the nonlinear sibling
+   // must NOT do.
+   if (!ResidualRowsBatched(x, bu, bp, true)) { return false; }
+   NonlinearResidualFinish(r_local, y);
+   return true;
+}
 
+/** @brief Every row of the local residual EXCEPT the scatter, shared by
+    LinearResidualBatched() and NonlinearResidualPrepare().
+
+    @a frozen_dp says whether a nonlinear potential mass slot is represented
+    by the once-assembled ResidualCache::Dp_all -- true for the linear route,
+    whose predicate has established the slot is bilinear, and false for the
+    nonlinear one, where the caller's integrand supplies that term afterwards
+    and adding both would count it twice.
+
+    Shared rather than copied because the two differ in one product out of
+    eleven, and a second copy of the sign conventions below is the kind of
+    thing this branch has had to withdraw before. */
+bool DarcyHybridization::ResidualRowsBatched(
+   const Vector &x, const Vector &bu, const Vector &bp,
+   bool frozen_dp) const
+{
    const int NE = fes.GetNE();
    const int na = UniformBlockSize(Af_f_offsets, NE);
    const int nd = UniformBlockSize(Df_f_offsets, NE);
@@ -5165,7 +5229,7 @@ bool DarcyHybridization::LinearResidualBatched(
    // loop negates its bp_l under bsym before subtracting.
    BatchedLinAlg::Mult(B, u_all, rp_all);                       // B u
    BatchedLinAlg::AddMult(D, p_all, rp_all, 1.0, 1.0);          // + D p
-   if (m_nlfi_p)
+   if (m_nlfi_p && frozen_dp)
    {
       DenseTensor Dp;
       Dp.NewMemoryAndSize(const_cast<Vector&>(rc.Dp_all).GetMemory(),
@@ -5182,19 +5246,193 @@ bool DarcyHybridization::LinearResidualBatched(
    BatchedLinAlg::AddMult(G, p_all, y_all, 1.0, 1.0);           // + G p
    BatchedLinAlg::AddMult(H, x_all, y_all, 1.0, 1.0);           // + H x
 
-   // ---- the scatters. The field rows are disjoint per element -- an L2
-   // element owns its dofs -- so they need no accumulation and no atomic;
-   // the trace row is the one that collides, and see HDGScatterTraceRows().
+
+   return true;
+}
+
+bool DarcyHybridization::CanBatchNonlinearResidual() const
+{
+   // Everything CanBatchLinearResidual() asks for its own reasons, restated
+   // rather than called: that predicate REFUSES the two conditions this one
+   // requires, so it cannot be delegated to.
+   if (!NPCEnabled()) { return false; }
+   if (ParallelC()) { return false; }
+   if (HasTraceBCFaces()) { return false; }
+   if (m_nlfi) { return false; }
+   if (c_nlfi_p || c_nlfi) { return false; }
+   if (!boundary_constraint_pot_nonlin_integs.empty()) { return false; }
+   if (!boundary_constraint_nonlin_integs.empty()) { return false; }
+   if (!c_bfi_p) { return false; }
+
+   // **The two this route exists for.** A genuinely nonlinear potential mass,
+   // which is the caller's integrand, and LocalOpType::PotNL, which is the
+   // mode that leaves it as the only nonlinearity. A bilinear slot belongs on
+   // the LINEAR route, which assembles it once and is strictly better.
+   if (!m_nlfi_p || HDGIntegratorIsLinear(m_nlfi_p)) { return false; }
+   if (lop_type != LocalOpType::PotNL) { return false; }
+   // PotNL implies these, and they are what makes the flux row expressible:
+   // a nonlinear flux mass would have to be evaluated too and there is no
+   // second integrand.
+   if (m_nlfi_u) { return false; }
+
+   // The rule is the integrator's and this does not choose one; see the
+   // doxygen. An integrator that leaves it null picks per element from the
+   // element, which a single mesh-wide table cannot reproduce.
+   if (!HDGNLFIntegratorRule(m_nlfi_p)) { return false; }
+
+   const int NE = fes.GetNE();
+   if (NE <= 0) { return false; }
+   const int na = UniformBlockSize(Af_f_offsets, NE);
+   const int nd = UniformBlockSize(Df_f_offsets, NE);
+   if (na <= 0 || nd <= 0) { return false; }
+
+   // PotNL backs BOTH of these up before it claims the live arrays -- see the
+   // doxygen, it is the fact the route rests on -- so this is a check that
+   // Finalize() ran and not a hope.
+   if (A_empty || D_empty) { return false; }
+   if (Af_lin_data.Size() != Af_offsets.Last()) { return false; }
+   if (Df_lin_data.Size() != Df_offsets.Last()) { return false; }
+   if (Bf_data.Size() != Bf_offsets.Last()) { return false; }
+
+   // One element geometry and one potential dof count, so one shape table
+   // serves the mesh -- HDGElementMassCanBatch()'s condition, asked here of
+   // the potential space.
+   Mesh *mesh = fes_p.GetMesh();
+   if (!mesh) { return false; }
+   const Geometry::Type g = mesh->GetElementBaseGeometry(0);
+   const int nd0 = fes_p.GetFE(0)->GetDof();
+   if (fes_p.GetVDim() != 1) { return false; }
+   if (nd0 * fes_p.GetVDim() != nd) { return false; }
+   for (int e = 1; e < NE; e++)
+   {
+      if (mesh->GetElementBaseGeometry(e) != g) { return false; }
+      if (fes_p.GetFE(e)->GetDof() != nd0) { return false; }
+   }
+
+   BuildElementDofMaps();
+   if (el_c_dofs.Size() == 0) { return false; }
+   return true;
+}
+
+bool DarcyHybridization::NonlinearResidualPrepare(
+   const Vector &x, const Vector &bu, const Vector &bp,
+   HDGNLResidualWork &w) const
+{
+   if (!CanBatchNonlinearResidual()) { return false; }
+   // `false`: the caller's integrand supplies the potential slot's term, so
+   // the frozen cache must NOT also supply it.
+   if (!ResidualRowsBatched(x, bu, bp, false)) { return false; }
+
+   ResidualCache &rc = const_cast<ResidualCache&>(*res_cache);
+   const int NE = fes_p.GetNE();
+   const int nd = rc.nd;
+   Mesh *mesh = fes_p.GetMesh();
+   const IntegrationRule &ir = *HDGNLFIntegratorRule(m_nlfi_p);
+   const int nq = ir.GetNPoints();
+   const int dim = mesh->SpaceDimension();
+
+   // Built once. The mesh does not move inside a Newton loop, and a caller
+   // whose coefficients or mesh do move drops the whole cache through
+   // Reset(), exactly as for the face blocks beside these.
+   if (rc.q_nq != nq || rc.q_dim != dim || rc.q_shape.Size() != nq*nd)
+   {
+      rc.q_shape.SetSize(nq*nd);
+      rc.q_coord.SetSize(dim*nq*NE);
+      rc.q_weight.SetSize(nq*NE);
+      rc.q_shape.UseDevice(true);
+      rc.q_coord.UseDevice(true);
+      rc.q_weight.UseDevice(true);
+
+      rc.q_nq = nq;
+      rc.q_dim = dim;
+
+      real_t *d_sh = rc.q_shape.HostWrite();
+      real_t *d_x = rc.q_coord.HostWrite();
+      real_t *d_w = rc.q_weight.HostWrite();
+
+      // The REFERENCE shape, once: CalcShape() and not CalcPhysShape(),
+      // because an L2 potential is map_type VALUE and the two then agree,
+      // and because one table for the mesh is the whole point. A space whose
+      // map_type divided by Trans.Weight() would need a table per element and
+      // is refused by the vdim and dof-count conditions above being asked of
+      // fes_p rather than of a general space.
+      {
+         Vector shape(nd);
+         const FiniteElement &fe = *fes_p.GetFE(0);
+         for (int q = 0; q < nq; q++)
+         {
+            fe.CalcShape(ir.IntPoint(q), shape);
+            for (int j = 0; j < nd; j++) { d_sh[q + nq*j] = shape(j); }
+         }
+      }
+
+      Vector xq(dim);
+      for (int e = 0; e < NE; e++)
+      {
+         ElementTransformation *Tr = mesh->GetElementTransformation(e);
+         for (int q = 0; q < nq; q++)
+         {
+            const IntegrationPoint &ip = ir.IntPoint(q);
+            Tr->SetIntPoint(&ip);
+            Tr->Transform(ip, xq);
+            for (int d = 0; d < dim; d++)
+            { d_x[d + dim*(q + nq*e)] = xq(d); }
+            d_w[q + nq*e] = ip.weight * Tr->Weight();
+         }
+      }
+   }
+
+   w.NE = NE;
+   w.nd = nd;
+   w.nq = nq;
+   w.dim = dim;
+   w.shape = rc.q_shape.Read();
+   w.coord = rc.q_coord.Read();
+   w.weight = rc.q_weight.Read();
+   w.p = rc.p_all.Read();
+   w.rp = rc.rp_all.ReadWrite();
+   return true;
+}
+
+/** @brief The scatter, shared by both batched residual routes.
+
+    The field rows are disjoint per element -- an L2 element owns its dofs --
+    so they need no accumulation and no atomic; the trace row is the one that
+    collides, and see HDGScatterTraceRows().
+
+    **@a y IS ZEROED HERE, and it was not until this routine had a second
+    caller.** HDGScatterTraceRows() ACCUMULATES, an interior trace dof taking
+    a contribution from each of its two elements, so the destination has to
+    start at zero -- and it always did, because MultNL() opens with `y = 0.0`
+    and LinearResidualBatched() is called from inside it. The dependency was
+    invisible for exactly as long as there was one caller.
+
+    **What it cost to find is worth writing down.** The second caller reaches
+    this without going through MultNL() at all, and the symptom was a trace
+    row that was EXACT at order 1 and wrong on every interior face at order 2
+    -- because the order-1 output vector happened to come back from a fresh
+    allocation that was already zero. Everything up to the scatter was
+    identical between the two routes and measured so: the gathered face
+    blocks agree to ten digits, and `|u|`, `|p|`, `|x|`, `|ru|` and `|y_all|`
+    are equal digit for digit. Only the destination differed, and only in
+    what was in it beforehand. */
+void DarcyHybridization::NonlinearResidualFinish(BlockVector &r_local,
+                                                 Vector &y) const
+{
+   const ResidualCache &rc = *res_cache;
+   const int NE = fes.GetNE();
+
    r_local.GetBlock(0).UseDevice(true);
    r_local.GetBlock(1).UseDevice(true);
-   r_local.GetBlock(0).SetSubVector(el_u_dofs, ru_all);
-   r_local.GetBlock(1).SetSubVector(el_p_dofs, rp_all);
+   r_local.GetBlock(0).SetSubVector(el_u_dofs, rc.ru_all);
+   r_local.GetBlock(1).SetSubVector(el_p_dofs, rc.rp_all);
    r_local.GetBlock(0).SyncAliasMemory(r_local);
    r_local.GetBlock(1).SyncAliasMemory(r_local);
 
    y.UseDevice(true);
-   HDGScatterTraceRows(y_all, el_c_dofs, nf, nc, NE, y);
-   return true;
+   y = 0.0;
+   HDGScatterTraceRows(const_cast<Vector&>(rc.y_all), el_c_dofs, rc.nf, rc.nc,
+                       NE, y);
 }
 
 void DarcyHybridization::SetTraceAssemblyMode(TraceAssemblyMode mode)
@@ -9490,12 +9728,35 @@ void DarcyHybridization::NPCResidual(const BlockVector &b, const BlockVector &x,
                                      const Vector &x_tr, BlockVector &r,
                                      Vector &r_tr)
 {
+   // The fields are state. MultNL reads them from darcy_u/darcy_p and does
+   // not touch them. They need no mapping: NPC refuses anything but a
+   // discontinuous flux space, so the local blocks are rank-local and their
+   // L-dofs are their true dofs.
+   Vector x_tr_l, r_tr_l;
+   NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
+
+   MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
+
+   NPCResidualFinish(r_tr_l, r_tr);
+}
+
+/** @brief NPCResidual()'s head, up to the element loop: the trace
+    prolongation, the state, and the two L-dof aliases.
+
+    Split out so that the templated overload -- the one a caller with a device
+    integrand uses -- shares every line of it rather than restating the
+    prolongation and the essential-dof convention. See
+    NonlinearResidualBatched(). */
+void DarcyHybridization::NPCResidualStart(const BlockVector &x,
+                                          const Vector &x_tr, BlockVector &r,
+                                          Vector &r_tr, Vector &x_tr_l,
+                                          Vector &r_tr_l)
+{
    NPCCheck();
 
    const Operator *tr_P = TraceProlongation();
 
    // The element loops work in L-dofs; the interface is in true dofs.
-   Vector x_tr_l;
    if (tr_P)
    {
       x_tr_l.SetSize(c_fes.GetVSize());
@@ -9506,7 +9767,6 @@ void DarcyHybridization::NPCResidual(const BlockVector &b, const BlockVector &x,
       x_tr_l.MakeRef(const_cast<Vector&>(x_tr), 0, x_tr.Size());
    }
 
-   Vector r_tr_l;
    if (tr_P)
    {
       r_tr_l.SetSize(c_fes.GetVSize());
@@ -9520,14 +9780,14 @@ void DarcyHybridization::NPCResidual(const BlockVector &b, const BlockVector &x,
 
    r = 0.;
 
-   // The fields are state. MultNL reads them from here and does not touch
-   // them. They need no mapping: NPC refuses anything but a discontinuous
-   // flux space, so the local blocks are rank-local and their L-dofs are
-   // their true dofs.
    darcy_u = x.GetBlock(0);
    darcy_p = x.GetBlock(1);
+}
 
-   MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
+/// NPCResidual()'s tail, after the element loop; see NPCResidualStart().
+void DarcyHybridization::NPCResidualFinish(Vector &r_tr_l, Vector &r_tr)
+{
+   const Operator *tr_P = TraceProlongation();
 
    // The trace row is the only one shared between ranks, so it is the only
    // one that has to be assembled.
