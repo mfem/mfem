@@ -20,6 +20,8 @@
 #include "../../mesh/mesh.hpp"
 
 #include <functional>
+#include <cmath>
+#include <limits>
 
 namespace mfem
 {
@@ -763,6 +765,32 @@ struct ExtensionPoint
 };
 
 
+/** @brief The default central-difference step for the two quadrature sweeps
+    below, @f$\epsilon^{1/3}@f$: 6.1e-06 in double and 4.9e-03 in single.
+
+    A central difference balances an @f$O(h^2)@f$ truncation against an
+    @f$O(\epsilon/h)@f$ round-off, so @f$\epsilon^{1/3}@f$ is the optimum --
+    but ACCURACY IS NOT WHY THIS FOLLOWS @a real_t. The literal `1e-6` this
+    replaced was tuned for double, where it is the right order and where
+    @f$\epsilon/h@f$ is 2.2e-10; in a single-precision build the same literal
+    makes it **0.119**, and ExtensionBoundaryQuadrature()'s degeneracy floor is
+    a hundred times that, so the floor exceeds every measure a real face can
+    have and EVERY quadrature point is skipped. The routine then returns
+    normally having called the caller's callback zero times -- no error, no
+    warning, and any accumulator it was filling keeps its initialised zero.
+    Measured by MEQ on a DIII-D case: 21 points per face in double, 0 in
+    single, a coupling silently dropped from a Jacobian, and a Newton that
+    converged at full rate onto a 10% wrong answer.
+
+    A caller may still pass its own step; the floor is checked against the
+    face's own scale either way, so a step too small for the build's precision
+    is now refused rather than silently emptying the rule. */
+inline real_t ExtensionFDStep()
+{
+   return std::cbrt(std::numeric_limits<real_t>::epsilon());
+}
+
+
 /** @brief Quadrature over @f$K^{ext}_e@f$, the region swept by the paths
     issuing from one face of @f$\Gamma_h@f$.
 
@@ -812,7 +840,7 @@ void ExtensionRegionQuadrature(
    FaceElementTransformations &FTr, const TransferPath &path,
    const IntegrationRule &face_ir, const IntegrationRule &line_ir,
    const std::function<void(const ExtensionPoint &)> &visit,
-   real_t fd_step = 1e-6);
+   real_t fd_step = ExtensionFDStep());
 
 
 /** @brief A point of @f$\Gamma@f$ reached by the paths from one face of
@@ -911,7 +939,7 @@ void ExtensionBoundaryQuadrature(
    FaceElementTransformations &FTr, const TransferPath &path,
    const IntegrationRule &face_ir,
    const std::function<void(const ExtensionBoundaryPoint &)> &visit,
-   real_t fd_step = 1e-6);
+   real_t fd_step = ExtensionFDStep());
 
 
 /** @brief Selection of the polyhedral subdomain @f$D_h@f$ of a background mesh.

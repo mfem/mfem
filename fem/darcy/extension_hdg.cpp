@@ -993,7 +993,27 @@ void ExtensionBoundaryQuadrature(
                               ? 1e-12 * face_scale
                               : 100. * (eps / fd_step) * xbar.Norml2();
 
-         if (measure <= floor) { continue; }
+         if (measure <= floor)
+         {
+            // A floor at or above the face's OWN scale rejects every image,
+            // however good, so the skip is no longer a degeneracy test -- it
+            // is the routine quietly doing nothing, and the caller cannot tell
+            // an empty rule from a face that legitimately contributed nothing.
+            // That is precisely what a double-tuned fd_step does in a
+            // single-precision build: eps/fd_step is 0.119 there against
+            // 2.2e-10 here, so the floor lands at ~12|xbar| and no point
+            // survives it. Refuse, and name the step, rather than return empty.
+            MFEM_VERIFY(floor < face_scale,
+                        "The central-difference step " << fd_step
+                        << " is too small for this build's epsilon (" << eps
+                        << "): the degeneracy floor " << floor
+                        << " is at or above the face's own scale "
+                        << face_scale << ", so no quadrature point can pass "
+                        "it and the sweep would silently yield none. Pass a "
+                        "larger fd_step -- the default, ExtensionFDStep(), "
+                        "follows real_t.");
+            continue;
+         }
          nu /= measure;
       }
       else

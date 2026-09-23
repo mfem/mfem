@@ -2309,4 +2309,74 @@ TEST_CASE("Extension from subdomains: in one dimension",
    REQUIRE(worst_lift < 1e-12);
 }
 
+TEST_CASE("Extension from subdomains: the boundary sweep cannot silently yield "
+          "nothing", "[DarcyExtension]")
+{
+   // ExtensionBoundaryQuadrature() drops a quadrature point whose image is
+   // degenerate, and the threshold it drops against is a multiple of
+   // eps/fd_step -- an honest estimate of what the central difference can
+   // resolve. The hazard is that the two used to be tuned independently:
+   // fd_step was the literal 1e-6, so in a build where real_t is float the
+   // floor became 11.9|xbar|, larger than any measure a real face can have,
+   // and EVERY point was dropped. The routine then returns normally having
+   // called the caller's callback zero times. MEQ measured 21 points per face
+   // in double and 0 in single, and the consequence there was a coupling
+   // missing from a Jacobian while the residual still carried it -- a Newton
+   // that converged, at full rate, onto a 10% wrong answer.
+   //
+   // Nothing in this suite could have caught that: unit_test_main.cpp returns
+   // MFEM_SKIP_RETURN_VALUE outright under MFEM_USE_SINGLE, so no serial case
+   // runs in the precision where it happens. What IS precision-independent is
+   // the property below -- how many points the sweep yields is a fact about
+   // the geometry and must not move with the step -- and that is what is
+   // asserted here.
+   const int n = 20;
+   Subdomain s = BuildSubdomain(n);
+   Vector c; DiscCentre(c);
+   ClosestPointPath cp(ClosestPointPath::Sphere(c, disc_R));
+   const IntegrationRule &ir = IntRules.Get(Geometry::SEGMENT, 20);
+
+   auto count = [&](real_t step)
+   {
+      int visits = 0;
+      for (int be = 0; be < s.D_h->GetNBE(); be++)
+      {
+         if (s.D_h->GetBdrAttribute(be) != s.gamma_h_attr) { continue; }
+         FaceElementTransformations *FTr = s.D_h->GetBdrFaceTransformations(be);
+         if (!FTr) { continue; }
+         ExtensionBoundaryQuadrature(*FTr, cp, ir,
+                                     [&](const ExtensionBoundaryPoint &)
+         { visits++; }, step);
+      }
+      return visits;
+   };
+
+   int faces = 0;
+   for (int be = 0; be < s.D_h->GetNBE(); be++)
+   {
+      if (s.D_h->GetBdrAttribute(be) == s.gamma_h_attr) { faces++; }
+   }
+   REQUIRE(faces > 0);
+
+   const real_t h = ExtensionFDStep();
+   const int at_default = count(h);
+   CAPTURE(h, faces, ir.GetNPoints(), at_default);
+   REQUIRE(at_default > 0);
+
+   // And the count is a fact about the geometry, not about the step. A decade
+   // either way is well inside the range over which a central difference is
+   // sound, so a count that MOVES there is the floor eating points rather
+   // than anything geometric.
+   REQUIRE(count(10. * h) == at_default);
+   REQUIRE(count(0.1 * h) == at_default);
+
+#ifdef MFEM_USE_EXCEPTIONS
+   // A step small enough that the floor passes the face's own scale is refused
+   // rather than silently emptying the rule -- the single-precision failure
+   // above, reproduced in whatever precision this happens to be built in.
+   // Without the refusal this returns 0 visits and says nothing at all.
+   REQUIRE_THROWS(count(100. * std::numeric_limits<real_t>::epsilon()));
+#endif
+}
+
 } // namespace darcy_extension
