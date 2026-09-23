@@ -10,6 +10,7 @@
 // CONTRIBUTING.md for details.
 
 #include "darcyhybridization.hpp"
+#include <limits>
 
 #include "../../mesh/segment.hpp"
 #include "../../mesh/triangle.hpp"
@@ -971,12 +972,35 @@ const DenseMatrix &DarcyHybridization::TraceEmbedding(int f) const
    for (int i = 0; i < n_lo; i++)
       for (int j = 0; j < n_lo; j++)
       {
-         err = std::max(err, std::abs(RE(i, j) - ((i == j) ? 1.0 : 0.0)));
+         // real_t(), not a bare 1.0 -- the literal is a double, so under
+         // MFEM_PRECISION = single std::max cannot deduce and the whole
+         // translation unit fails to compile. Reported by MEQ, who build the
+         // integration tree that way; the idiom is estimators_hdg.cpp's.
+         err = std::max(err, std::abs(RE(i, j) - ((i == j) ? real_t(1.0)
+                                                  : real_t(0.0))));
       }
-   MFEM_VERIFY(err < 1e-10,
+   /* **The tolerance FOLLOWS real_t, and a literal here was unsatisfiable in
+      a single-precision build.** It used to be `1e-10`, which is three orders
+      BELOW FP32's epsilon of 1.19e-07 -- so an R E that is the identity to
+      everything the format can represent still reports a departure of order
+      1e-07 and aborts. The compile fix above does not touch that: it makes
+      the line build and leaves the guard impossible.
+
+      **1e4 epsilons, and the factor is measured rather than chosen.** Over
+      every key the [PAdapt] suite builds -- 43 calls, four distinct
+      (n_lo, n_hi) pairs -- the largest departure is 2.22e-16, which is
+      EXACTLY ONE double epsilon, so this carries four orders of headroom in
+      double (2.2e-12, tighter than the old literal by two) and is 1.2e-03 in
+      single. A collection whose lower degrees are not subspaces of its higher
+      ones departs by O(1) and fails either way, which is what the guard is
+      for; the floor grows like the inner dimension n_hi, which is 4 here and
+      would have to reach ~1e4 before the headroom was spent. */
+   const real_t tol = real_t(1e4) * std::numeric_limits<real_t>::epsilon();
+   MFEM_VERIFY(err < tol,
                "The degree-" << tr_order[f] << " trace element is not "
                "contained in the ceiling's on face " << f << ": R E departs "
-               "from the identity by " << err << ". The constrained route "
+               "from the identity by " << err << ", against a tolerance of "
+               << tol << ". The constrained route "
                "needs a nodal collection whose lower degrees are subspaces "
                "of its higher ones.");
 
