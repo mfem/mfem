@@ -1699,6 +1699,20 @@ VecTFunc GetQFun(const ProblemParams &params)
          };
       case Problem::SteadyLinearKappa:
       case Problem::NonsteadyLinearKappa:
+         // The `ut` below used to test `prob == SteadyBurgers`, copied in
+         // from the Burgers branch above, and that is a condition this case
+         // can never satisfy -- so the STEADY problem took the unsteady
+         // `exp(t) - 1` and evaluated the exact flux at 1.718 times its own
+         // amplitude while the exact POTENTIAL, whose test was right, used 1.
+         // Only `|| q_h - q_ex ||` was affected. It read about 0.426 at every
+         // mesh and every order, converging nowhere, which looks like a
+         // broken discretisation and is a broken reference value; with the
+         // test repaired q converges at k+1 (2.00, 3.00, 4.00 at k = 1, 2, 3).
+         // The discriminator is free and it is the potential: on
+         // p8_o1_dg_hb_nld_newton the recorded `|| t_h - t_ex ||` reproduces
+         // BIT-IDENTICALLY (0.0208425) while q moves 0.51706 -> 0.019585, so
+         // the solve is untouched and only the thing it is compared against
+         // moved.
          return [=](const Vector &x, real_t t, Vector &v)
          {
             v.SetSize(x.Size());
@@ -1706,7 +1720,7 @@ VecTFunc GetQFun(const ProblemParams &params)
             const real_t argy = (1. - x(1)) / k;
             const real_t ux = x(0) * tanh(argx);
             const real_t uy = x(1) * tanh(argy);
-            const real_t ut = (prob == Problem::SteadyBurgers)?(1.):(exp(t) - 1.);
+            const real_t ut = (prob == Problem::SteadyLinearKappa)?(1.):(exp(t) - 1.);
             const real_t u = ut * ux * uy;
             const real_t chx = cosh(argx);
             const real_t chy = cosh(argy);
