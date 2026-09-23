@@ -323,7 +323,12 @@ VertexConePath::VertexConePath(const Mesh &mesh_, int gamma_h_attr,
          }
          const real_t span = 2. * M_PI - best_gap;
          const real_t lo = ang[(best_at + 1) % na];
-         vertex_cone[sv] = {{lo + 0.5 * span, 0.5 * span}};
+         // real_t() on the halves for the same reason as the clamps below,
+         // and this one is a WARNING rather than an error -- narrowing in a
+         // braced initialiser -- so a single-precision build passes it and
+         // the report MEQ sent did not name it. -Werror or a stricter
+         // compiler would refuse it.
+         vertex_cone[sv] = {{lo + real_t(0.5) * span, real_t(0.5) * span}};
       }
    }
 
@@ -413,7 +418,15 @@ bool VertexConePath::VertexDirection(const Vector &x,
       for (int i = 0; i < m; i++)
       {
          const real_t dot = mean(0) * normals[2 * i] + mean(1) * normals[2 * i + 1];
-         worst = std::max(worst, acos(std::min(std::max(dot, -1.), 1.)));
+         // real_t() on the clamps, not bare -1. and 1. -- those literals are
+         // doubles, so under MFEM_PRECISION = single std::max cannot deduce
+         // against a real_t and this whole translation unit fails to compile.
+         // Reported by MEQ, who build the integration tree that way, and the
+         // idiom is estimators_hdg.cpp's. The clamp is there because a dot
+         // product of two unit vectors can leave [-1, 1] by a round-off and
+         // acos() of that is a NaN, which matters MORE in single, not less.
+         worst = std::max(worst, real_t(acos(std::min(std::max(dot, real_t(-1.)),
+                                                      real_t(1.)))));
       }
       half_width = M_PI / 2. - worst;
    }
