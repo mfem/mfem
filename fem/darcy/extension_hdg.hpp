@@ -784,7 +784,30 @@ struct ExtensionPoint
 
     A caller may still pass its own step; the floor is checked against the
     face's own scale either way, so a step too small for the build's precision
-    is now refused rather than silently emptying the rule. */
+    is now refused rather than silently emptying the rule.
+
+    THIS CHANGED THE DOUBLE DEFAULT TOO, from the literal `1e-6` to 6.06e-06,
+    and a default is not observable from a call site -- so it is written here
+    rather than only in the commit that did it. The move was measured before it
+    was taken and is an improvement in the one quantity that can say so without
+    a solve or an exact solution: on `extension -o 1 -n 8 -r 1 -no-ctl` every
+    error norm is identical to every printed digit while the relative error in
+    the measure of @f$D_h^c@f$ falls from 2.80e-11 to 8.46e-12.
+
+    AND THE TRAP THAT FOLLOWS IS NOT ABOUT ACCURACY. Where a caller computes
+    one quantity two ways and compares them -- a row of an operator against a
+    direct quadrature of the integral it claims to be -- BOTH SIDES MUST BE
+    GIVEN THE SAME STEP. The difference's error is a deterministic function of
+    the step, so with one step it is common to the two sides and cancels
+    exactly, and such a comparison reads at round-off however coarse the step
+    is; with two it does not cancel, and the full difference appears at once.
+    That is a property of the comparison and not of either sweep, and it is
+    much larger than the change in the step suggests: MEQ pinned a transmission
+    row at `1e-6` and left the reference contraction on this default, and the
+    case moved from 7.8e-16 to 1.27e-06 -- seven orders for a 6x step, which no
+    @f$O(h^2)@f$ truncation can account for. Their own case had already
+    recorded the same shape one axis over, for the quadrature ORDER, and
+    pinning it on both sides is what they had done about that. */
 inline real_t ExtensionFDStep()
 {
    return std::cbrt(std::numeric_limits<real_t>::epsilon());
