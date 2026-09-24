@@ -5314,15 +5314,17 @@ bool DarcyHybridization::CanBatchNonlinearResidual() const
    return true;
 }
 
-bool DarcyHybridization::NonlinearResidualPrepare(
-   const Vector &x, const Vector &bu, const Vector &bp,
-   HDGNLResidualWork &w) const
-{
-   if (!CanBatchNonlinearResidual()) { return false; }
-   // `false`: the caller's integrand supplies the potential slot's term, so
-   // the frozen cache must NOT also supply it.
-   if (!ResidualRowsBatched(x, bu, bp, false)) { return false; }
+/** @brief Build (once) the mesh-wide shape table and the per-point physical
+    coordinate and weight that both caller-integrand routes evaluate against,
+    and report the rule's size.
 
+    Extracted from NonlinearResidualPrepare() VERBATIM when the gradient route
+    arrived, because the two must quadrature identically or their outputs are
+    not a residual and its own Jacobian. Having one copy is the only thing
+    that makes that a fact rather than a convention. */
+void DarcyHybridization::EnsureElementQuadratureTables(int &nq_out,
+                                                       int &dim_out) const
+{
    ResidualCache &rc = const_cast<ResidualCache&>(*res_cache);
    const int NE = fes_p.GetNE();
    const int nd = rc.nd;
@@ -5382,6 +5384,26 @@ bool DarcyHybridization::NonlinearResidualPrepare(
       }
    }
 
+   nq_out = nq;
+   dim_out = dim;
+}
+
+
+bool DarcyHybridization::NonlinearResidualPrepare(
+   const Vector &x, const Vector &bu, const Vector &bp,
+   HDGNLResidualWork &w) const
+{
+   if (!CanBatchNonlinearResidual()) { return false; }
+   // `false`: the caller's integrand supplies the potential slot's term, so
+   // the frozen cache must NOT also supply it.
+   if (!ResidualRowsBatched(x, bu, bp, false)) { return false; }
+
+   ResidualCache &rc = const_cast<ResidualCache&>(*res_cache);
+   const int NE = fes_p.GetNE();
+   const int nd = rc.nd;
+   int nq = 0, dim = 0;
+   EnsureElementQuadratureTables(nq, dim);
+
    w.NE = NE;
    w.nd = nd;
    w.nq = nq;
@@ -5433,6 +5455,99 @@ void DarcyHybridization::NonlinearResidualFinish(BlockVector &r_local,
    y = 0.0;
    HDGScatterTraceRows(const_cast<Vector&>(rc.y_all), el_c_dofs, rc.nf, rc.nc,
                        NE, y);
+}
+
+bool DarcyHybridization::CanBatchNonlinearGradient() const
+{
+   // DELEGATED rather than restated, which is the opposite of what
+   // CanBatchNonlinearResidual() does to CanBatchLinearResidual() and for the
+   // opposite reason: there the two predicates genuinely disagree -- one
+   // refuses the conditions the other requires -- while here the residual and
+   // its own Jacobian must be taken on the SAME configuration or they are not
+   // a pair. A gradient that batched where the residual did not would be a
+   // Jacobian of something else.
+   //
+   // It is therefore conservative in one known way, and deliberately: the
+   // residual predicate asks for Bf_data and Af_lin_data to be sized, which
+   // this route never reads, so a configuration could in principle batch its
+   // gradient and not its residual. Nobody wants that half, and widening a
+   // predicate is how the two drift apart.
+   if (!CanBatchNonlinearResidual()) { return false; }
+
+   // D is the destination. ReducedGradient() allocates it on entry and this
+   // runs BEFORE that, so allocate on the same rule rather than refusing a
+   // first linearisation.
+   if (!Df_data.Size()) { AllocD(); }
+   if (Df_data.Size() != Df_offsets.Last()) { return false; }
+   return true;
+}
+
+bool DarcyHybridization::NonlinearGradientPrepare(HDGNLResidualWork &w) const
+{
+   if (!CanBatchNonlinearGradient()) { return false; }
+
+   const int NE = fes_p.GetNE();
+   const int na = UniformBlockSize(Af_f_offsets, NE);
+   const int nd = UniformBlockSize(Df_f_offsets, NE);
+   if (!EnsureResidualCache(na, nd)) { return false; }
+   ResidualCache &rc = const_cast<ResidualCache&>(*res_cache);
+
+   // The gather, and the ONE place this differs from the residual's: it reads
+   // @a darcy_p and nothing else. MultNlMode::GradAtFields linearises at the
+   // Newton state rather than at fields produced from the trace -- that is
+   // what the mode means -- so the state member IS the linearisation point,
+   // and there is no b, no bu and no bp to take part.
+   rc.p_all.SetSize(nd*NE);
+   rc.p_all.UseDevice(true);
+   darcy_p.GetSubVector(el_p_dofs, rc.p_all);
+
+   int nq = 0, dim = 0;
+   EnsureElementQuadratureTables(nq, dim);
+
+   w.NE = NE;
+   w.nd = nd;
+   w.nq = nq;
+   w.dim = dim;
+   w.shape = rc.q_shape.Read();
+   w.coord = rc.q_coord.Read();
+   w.weight = rc.q_weight.Read();
+   w.p = rc.p_all.Read();
+   /* The kernel indexes element e's block at `nd*nd*e`, which is
+      `Df_offsets[e]` exactly WHEN the blocks are uniform -- Init() builds
+      that array as a running sum of `d_size*d_size`. CanBatchNonlinearGradient()
+      has already required uniformity through UniformBlockSize(), so this
+      cannot fire; it is here because the kernel does the arithmetic itself
+      rather than reading the offsets, and a silent layout change there would
+      write one element's Jacobian over another's. */
+   MFEM_ASSERT(Df_offsets.Last() == nd*nd*NE,
+               "D is laid out " << Df_offsets.Last() << " long against the "
+               << nd*nd*NE << " the kernel's indexing assumes");
+   // Write(), not ReadWrite(): the kernel ASSIGNS every element's block, so
+   // the previous linearisation need not be faulted in from the device.
+   w.gD = Df_data.Write();
+   return true;
+}
+
+/** @brief Add the linear part of D, which the kernel deliberately does not.
+
+    This is ConstructGrad()'s
+
+        if (!ad_done && !D_empty && lop_type != FluxNL) { D += D_lin; }
+
+    with the loop taken off it. Both operands are laid out by @a Df_offsets
+    and both are the whole array, so the per-element DenseMatrix views the
+    element loop needs are not needed here and this is one vector add.
+
+    @a D_empty and the LocalOpType are not re-tested: CanBatchNonlinearGradient()
+    requires `!D_empty` (through the residual predicate's `A_empty || D_empty`
+    refusal) and `lop_type == PotNL` outright, so both conditions are already
+    facts here rather than questions. */
+void DarcyHybridization::NonlinearGradientFinish() const
+{
+   MFEM_ASSERT(Df_lin_data.Size() == Df_data.Size(),
+               "The linear D is sized " << Df_lin_data.Size()
+               << " against D's " << Df_data.Size());
+   Df_data += Df_lin_data;
 }
 
 void DarcyHybridization::SetTraceAssemblyMode(TraceAssemblyMode mode)
@@ -6381,7 +6496,8 @@ Operator &DarcyHybridization::GetGradient(const Vector &x) const
 }
 
 Operator &DarcyHybridization::ReducedGradient(MultNlMode mode,
-                                              const Vector &x_tr) const
+                                              const Vector &x_tr,
+                                              bool ad_external) const
 {
    if (!Df_data.Size()) { AllocD(); }// D is resetted in ConstructGrad()
    if (!E_data.Size() || !G_data.Size()) { AllocEG(); }// E and G are rewritten
@@ -6402,7 +6518,7 @@ Operator &DarcyHybridization::ReducedGradient(MultNlMode mode,
    // ParMultNL(), for the reason on Mult(): @a x_tr is in the trace's true
    // unknowns and the element loop reads VDOFs. This is the fourth site, and
    // the one the trunk does not have -- NPC reaches the gradient here.
-   ParMultNL(mode, b, x_tr, y);
+   ParMultNL(mode, b, x_tr, y, ad_external);
 
    if (grad_mode == GradientMode::Assembled)
    {
@@ -6500,7 +6616,7 @@ bool DarcyHybridization::ThreadedLoopEvaluatesIntegrators(
 
 void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
                                 const Vector &bp, const Vector &x, Vector &y,
-                                BlockVector *r_local) const
+                                BlockVector *r_local, bool ad_external) const
 {
    /* @a x is in the constraint space's VDOFs, because that is what this
       routine indexes it by throughout. The vector a solver hands the operator
@@ -6618,7 +6734,12 @@ void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
    const bool grad_mode_pass = (mode == MultNlMode::GradAtFields ||
                                 mode == MultNlMode::GradMult ||
                                 mode == MultNlMode::Grad);
-   const bool ad_done = grad_mode_pass && CopyLinearGradBlocks();
+   // `ad_external ||` FIRST, and the short circuit is load-bearing:
+   // CopyLinearGradBlocks() WRITES A and D, so calling it after a batched
+   // gradient has already written D would overwrite the caller's Jacobian
+   // with the linear copy -- silently, and only where both routes apply.
+   const bool ad_done = grad_mode_pass &&
+                        (ad_external || CopyLinearGradBlocks());
 
    // **The threaded element loop is safe exactly when it evaluates no
    // integrator, and this is where that can first be asked.** It belongs on
@@ -7174,7 +7295,8 @@ void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
 }
 
 void DarcyHybridization::ParMultNL(MultNlMode mode, const BlockVector &b_t,
-                                   const Vector &x_t, Vector &y_t) const
+                                   const Vector &x_t, Vector &y_t,
+                                   bool ad_external) const
 {
    Vector x;
    const Operator *tr_cP;
@@ -7282,7 +7404,7 @@ void DarcyHybridization::ParMultNL(MultNlMode mode, const BlockVector &b_t,
       y.SetSize(c_fes.GetVSize());
    }
 
-   MultNL(mode, bu, bp, x, y);
+   MultNL(mode, bu, bp, x, y, nullptr, ad_external);
 
    if (mode == MultNlMode::Sol)
    {
@@ -9820,7 +9942,8 @@ void DarcyHybridization::NPCResidualFinish(Vector &r_tr_l, Vector &r_tr)
 
 #ifdef MFEM_USE_MPI
 Operator &DarcyHybridization::ParReducedGradient(MultNlMode mode,
-                                                 const Vector &x_tr) const
+                                                 const Vector &x_tr,
+                                                 bool ad_external) const
 {
    if (!Df_data.Size()) { AllocD(); }// D is resetted in ConstructGrad()
    if (!E_data.Size() || !G_data.Size()) { AllocEG(); }// E and G are rewritten
@@ -9836,7 +9959,7 @@ Operator &DarcyHybridization::ParReducedGradient(MultNlMode mode,
    BlockVector zero_b;
    const BlockVector &b = (mode == MultNlMode::GradAtFields)
                           ? (ZeroLoad(zero_b, true), zero_b) : darcy_rhs;
-   ParMultNL(mode, b, x_tr, y);
+   ParMultNL(mode, b, x_tr, y, ad_external);
 
    if (grad_mode == GradientMode::Assembled)
    {

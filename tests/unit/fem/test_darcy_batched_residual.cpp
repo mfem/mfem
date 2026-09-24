@@ -978,3 +978,160 @@ TEST_CASE("A caller's integrand reproduces the element loop",
    r_wrong.HostRead();
    REQUIRE(MaxDiff(r_ref.GetBlock(1), r_wrong.GetBlock(1)) > 1e-6 * scale);
 }
+
+TEST_CASE("A caller's derivative reproduces the element loop's Jacobian",
+          "[DarcyHybridization][NPC][Batched]")
+{
+   using namespace darcy_caller_integrand;
+
+   /* **The gradient counterpart of the case above, and it shares its
+      fixture's law on purpose.** `Law()` and `DLaw()` sit together in one
+      place so the integrator's AssembleElementGrad(), the element loop's
+      reference answer and the device callable cannot drift apart -- which is
+      the failure this pair of entry points is most exposed to, the two
+      callables being opaque to the library.
+
+      ONE discrete problem, two routes: `ref` takes the element loop through
+      the plain NPCGradient() -- CopyLinearGradBlocks() declines for
+      LocalOpType::PotNL, so ConstructGrad() calls the integrator per element
+      -- and `bat` takes the templated overload, which writes every D block in
+      one kernel and tells the loop not to write them again.
+
+      **The comparison is on the REDUCED operator and not on D**, deliberately.
+      D is internal, and what a caller is owed is that the trace operator it
+      gets back is the same one; that also puts the element factorisation and
+      the Schur complement inside the claim, which is where a
+      wrongly-transposed or wrongly-zeroed block would surface. */
+   const int order = GENERATE(1, 2);
+   const real_t c = 0.35;
+   CAPTURE(order, c);
+
+   auto ref = Build(order, c);
+   auto bat = Build(order, c);
+
+   Operator &G_ref = ref->dh->NPCGradient(*ref->x, ref->x_tr);
+   Operator &G_bat = bat->dh->NPCGradient(
+                        *bat->x, bat->x_tr,
+                        [c] MFEM_HOST_DEVICE (int, int, real_t, real_t,
+                                              real_t u)
+   {
+      return DLaw(u, c);
+   });
+
+   // The route has to be TAKEN. Asking before the call would report the
+   // question rather than the answer -- D is allocated on first use.
+   REQUIRE(bat->dh->CanBatchNonlinearGradient());
+
+   REQUIRE(G_ref.Height() == G_bat.Height());
+   REQUIRE(G_ref.Width() == G_bat.Width());
+   REQUIRE(G_ref.Width() > 0);
+
+   /* Two directions rather than one. A single probe can miss a block that is
+      wrong only where that vector happens to be small, and the second costs
+      one Mult(). */
+   real_t worst = 0., scale = 0.;
+   for (int k = 0; k < 2; k++)
+   {
+      Vector v(G_ref.Width()), y_ref(G_ref.Height()), y_bat(G_ref.Height());
+      FillWavy(v, 0.3 + 1.7 * k);
+      G_ref.Mult(v, y_ref);
+      G_bat.Mult(v, y_bat);
+      y_ref.HostRead();
+      y_bat.HostRead();
+      worst = std::max(worst, MaxDiff(y_ref, y_bat));
+      scale = std::max(scale, y_ref.Normlinf());
+   }
+   CAPTURE(worst, scale);
+   REQUIRE(scale > 0.0);
+
+   /* A tolerance and not the bit, for the reason the residual case gives:
+      the element loop contracts through AddMult_a_VVt() in dof order while
+      the kernel accumulates per quadrature point, so the two sum the same
+      terms in a different order. MEASURED at exactly 0 on both orders here,
+      the two orders happening to coincide for this rule -- which is a fact
+      about this fixture and not a property to assert. */
+   REQUIRE(worst < 1e-10 * scale);
+
+   /* **DO NOT ADD A FINITE-DIFFERENCE CHECK OF THIS OPERATOR AGAINST
+      NPCResidual(), which is where the obvious next test goes and it is
+      differencing the wrong function.** Built, run, and thrown away: it
+      disagreed by 76% of the operator's own scale, and the arm that settled
+      it was the ELEMENT LOOP's operator, which disagreed by the identical
+      0.5234487811234837 while agreeing with the batched one to exactly zero.
+
+      The reason is the ordering, not the kernel. What NPCGradient() returns
+      is the REDUCED operator -- the Schur complement, with the element-local
+      unknowns eliminated -- while NPCResidual() at a fixed field state
+      differentiates to the direct trace-trace block alone: under NPC the
+      fields are Newton STATE and do not follow the trace, which is the whole
+      difference between this ordering and the condensation. So the two are
+      not a function and its derivative, and no tolerance makes them one. */
+
+   /* **The discriminator, and the case is worth little without it.** A kernel
+      that wrote a zero block, or one the loop then overwrote with the linear
+      copy, would still produce an operator of the right shape -- and at
+      order 1 on a mild state it could sit inside the tolerance above. So a
+      WRONG derivative has to move the answer by far more than that. Dropping
+      the cubic term is that derivative, and it is the exact mistake a caller
+      makes by handing NPCGradient() the residual's own law instead of its
+      derivative. */
+   auto wrong = Build(order, c);
+   Operator &G_wrong = wrong->dh->NPCGradient(
+                          *wrong->x, wrong->x_tr,
+                          [] MFEM_HOST_DEVICE (int, int, real_t, real_t,
+                                               real_t)
+   {
+      return real_t(1.0);
+   });
+   Vector v(G_ref.Width()), y_ref(G_ref.Height()), y_wrong(G_ref.Height());
+   FillWavy(v, 0.3);
+   G_ref.Mult(v, y_ref);
+   G_wrong.Mult(v, y_wrong);
+   y_ref.HostRead();
+   y_wrong.HostRead();
+   REQUIRE(MaxDiff(y_ref, y_wrong) > 1e-6 * scale);
+}
+
+
+TEST_CASE("The batched Jacobian refuses what it cannot take",
+          "[DarcyHybridization][NPC][Batched]")
+{
+   using namespace darcy_caller_integrand;
+
+   /* The predicate is public so a caller can find out whether the route was
+      TAKEN, and a predicate nobody falsifies is a predicate that widens. This
+      is the arm that must say NO.
+
+      `linear_slot` puts the SAME discrete problem at c = 0 on the BILINEAR
+      potential mass, which makes lop_type FullNL rather than PotNL -- and a
+      bilinear slot belongs on the linear route, which assembles once and is
+      strictly better than any per-linearisation kernel. */
+   auto F = Build(1, 0.0, /*linear_slot=*/true);
+
+   Operator &G = F->dh->NPCGradient(
+                    *F->x, F->x_tr,
+                    [] MFEM_HOST_DEVICE (int, int, real_t, real_t, real_t)
+   {
+      // Deliberately absurd: if the route were taken despite the refusal this
+      // would land in D and the operator below could not be the linear one.
+      return real_t(1e6);
+   });
+
+   REQUIRE_FALSE(F->dh->CanBatchNonlinearGradient());
+
+   /* And the refusal has to be INERT, which is the half a boolean cannot
+      show. The templated overload passes `ad_external = false` when the batch
+      declines, so the element loop writes A and D exactly as the plain
+      NPCGradient() would -- same operator, integrand never consulted. */
+   auto R = Build(1, 0.0, /*linear_slot=*/true);
+   Operator &G_ref = R->dh->NPCGradient(*R->x, R->x_tr);
+
+   REQUIRE(G.Height() == G_ref.Height());
+   Vector v(G.Width()), y(G.Height()), y_ref(G_ref.Height());
+   FillWavy(v, 0.9);
+   G.Mult(v, y);
+   G_ref.Mult(v, y_ref);
+   y.HostRead();
+   y_ref.HostRead();
+   REQUIRE(MaxDiff(y, y_ref) == MFEM_Approx(0.0));
+}

@@ -1262,14 +1262,28 @@ private:
        so a nonlinear face constraint raced with the cache satisfied. */
    bool ThreadedLoopEvaluatesIntegrators(MultNlMode mode, bool ad_done) const;
 
+   /** @brief @a ad_external says the element A and D blocks are ALREADY
+       written and the loop must not write them again.
+
+       A PARAMETER and not a member, deliberately: this header's layout is a
+       full `make clean` in every tree, and a defaulted argument on a method
+       costs nothing. It is the second producer of the state @a ad_done
+       names -- the first being CopyLinearGradBlocks(), which declines for
+       LocalOpType::PotNL precisely because the blocks are not a copy there --
+       and it is how NonlinearGradientBatched() hands its work to the loop.
+
+       It reaches exactly the five `ad_done` sites in ConstructGrad(), all of
+       them in the A/D section; the face branches do not read it. */
    void MultNL(MultNlMode mode, const Vector &bu, const Vector &bp,
                const Vector &x, Vector &y,
-               BlockVector *r_local = nullptr) const;
+               BlockVector *r_local = nullptr,
+               bool ad_external = false) const;
    void MultNL(MultNlMode mode, const BlockVector &b, const Vector &x,
-               Vector &y, BlockVector *r_local = nullptr) const
-   { MultNL(mode, b.GetBlock(0), b.GetBlock(1), x, y, r_local); }
+               Vector &y, BlockVector *r_local = nullptr,
+               bool ad_external = false) const
+   { MultNL(mode, b.GetBlock(0), b.GetBlock(1), x, y, r_local, ad_external); }
    void ParMultNL(MultNlMode mode, const BlockVector &b, const Vector &x,
-                  Vector &y) const;
+                  Vector &y, bool ad_external = false) const;
    /** @brief The half of a gradient that follows the fields existing: factor
        the local blocks, form the Schur complement, and hand back the reduced
        trace operator -- assembled or matrix-free according to
@@ -1279,10 +1293,12 @@ private:
        difference between GetGradient() (MultNlMode::Grad, fields produced from
        the trace) and NPCGradient() (MultNlMode::GradAtFields, fields supplied
        as Newton state). */
-   Operator &ReducedGradient(MultNlMode mode, const Vector &x_tr) const;
+   Operator &ReducedGradient(MultNlMode mode, const Vector &x_tr,
+                             bool ad_external = false) const;
 #ifdef MFEM_USE_MPI
    /// The same, assembling a HypreParMatrix. @a x_tr is in TRUE dofs.
-   Operator &ParReducedGradient(MultNlMode mode, const Vector &x_tr) const;
+   Operator &ParReducedGradient(MultNlMode mode, const Vector &x_tr,
+                                bool ad_external = false) const;
 #endif
    void InvertA();
    void InvertD();
@@ -1744,6 +1760,23 @@ private:
 
    /// The scatter, after the kernel; see NonlinearResidualBatched().
    void NonlinearResidualFinish(BlockVector &r_local, Vector &y) const;
+
+   /** @brief The mesh-wide shape table and the per-point physical coordinate
+       and weight, built once and shared by the residual and gradient routes.
+
+       Shared rather than duplicated because the two must quadrature
+       IDENTICALLY -- otherwise what they return is a residual and the
+       Jacobian of something else -- and one copy is what makes that a fact.
+       @a nq_out and @a dim_out come back as the rule's size and the space
+       dimension. */
+   void EnsureElementQuadratureTables(int &nq_out, int &dim_out) const;
+
+   /** @brief Gather the linearisation point and point @a w at D, for the
+       caller's derivative. Reads @a darcy_p, GradAtFields' own state. */
+   bool NonlinearGradientPrepare(HDGNLResidualWork &w) const;
+
+   /// @brief Add the linear part of D, which the kernel does not write.
+   void NonlinearGradientFinish() const;
 
    /** @brief The state-carrying interior-face constraint GRADIENT for every
        (element, face) pair in one batched kernel, instead of one
@@ -2389,6 +2422,14 @@ public:
        rather than guessed. */
    bool CanBatchNonlinearResidual() const;
 
+   /** @brief Whether NonlinearGradientBatched() applies.
+
+       Public for the same reason its sibling is: it is the only way a caller
+       can find out whether the route it asked for was TAKEN, and a route that
+       falls back silently is one nobody measures. Ask it AFTER the call --
+       D is allocated on first use, so asking before reports the question. */
+   bool CanBatchNonlinearGradient() const;
+
    /** @brief The whole local residual with the element-local nonlinearity
        supplied by the CALLER as a device callable.
 
@@ -2422,6 +2463,37 @@ public:
       if (!NonlinearResidualPrepare(x, bu, bp, w)) { return false; }
       HDGNLResidualQuadrature(w, f);
       NonlinearResidualFinish(r_local, y);
+      return true;
+   }
+
+   /** @brief Write every element's potential-mass Jacobian block from the
+       caller's DERIVATIVE, the counterpart of NonlinearResidualBatched().
+
+       @a g is called exactly as @a f is there, `g(element, point, x, y, u)`,
+       and returns @f$\partial f/\partial u@f$ with neither the quadrature
+       weight nor the basis applied; see HDGNLGradientQuadrature(). The two
+       therefore differ in the integrand alone, which is what lets a caller
+       whose law can report its own derivative hold one object and two thin
+       lambdas over it.
+
+       **This does NOT produce the reduced operator** -- it writes D, and the
+       element loop that follows still factors it, forms the Schur complement
+       and assembles or wraps H. What it removes is the per-element
+       AssembleElementGrad() call, which for a caller-supplied law is the one
+       thing the library cannot do on the device.
+
+       @returns false, having written nothing, when CanBatchNonlinearGradient()
+       declines; the caller then keeps the element loop, which is the
+       convention every batched route here follows. A caller who gets false
+       and goes on to ReducedGradient() with @a ad_external false is correct
+       and merely slower. */
+   template <typename Integrand>
+   bool NonlinearGradientBatched(Integrand g) const
+   {
+      HDGNLResidualWork w;
+      if (!NonlinearGradientPrepare(w)) { return false; }
+      HDGNLGradientQuadrature(w, g);
+      NonlinearGradientFinish();
       return true;
    }
 
@@ -3490,6 +3562,45 @@ public:
 
        The returned reference does not outlive the next call. */
    Operator &NPCGradient(const BlockVector &x, const Vector &x_tr);
+
+   /** @brief NPCGradient() with the element potential-mass Jacobian supplied
+       by the CALLER, as NPCResidual()'s templated overload supplies the
+       residual's.
+
+       The pair is the point: a caller holds ONE call site for each and gets
+       the batched route when it applies and the element loop when it does
+       not, with no predicate of its own to ask. @a g is
+       `g(element, point, x, y, u)` returning @f$\partial f/\partial u@f$;
+       see NonlinearGradientBatched().
+
+       **Give this the derivative of the SAME law NPCResidual() was given.**
+       Nothing checks it and nothing can -- the two callables are opaque -- so
+       a mismatched pair is a Newton that converges linearly, or onto
+       something else, with every norm looking healthy. That is this branch's
+       oldest recorded failure shape and it is why the two entry points name
+       each other here. */
+   template <typename Integrand>
+   Operator &NPCGradient(const BlockVector &x, const Vector &x_tr, Integrand g)
+   {
+      NPCCheck();
+
+      // Before the batched pass, which reads @a darcy_p as its linearisation
+      // point -- that is what GradAtFields means.
+      darcy_u = x.GetBlock(0);
+      darcy_p = x.GetBlock(1);
+
+#ifdef MFEM_USE_MPI
+      if (ParallelC())
+      {
+         // CanBatchNonlinearGradient() refuses ParallelC() through the
+         // residual predicate, so there is nothing to try here: this is the
+         // element loop and the integrand it evaluates is the integrator's.
+         return ParReducedGradient(MultNlMode::GradAtFields, x_tr);
+      }
+#endif
+      const bool done = NonlinearGradientBatched(g);
+      return ReducedGradient(MultNlMode::GradAtFields, x_tr, done);
+   }
    /// @brief The right-hand side of eq (18) for the trace increment.
    void NPCReduce(const BlockVector &r, const Vector &r_tr,
                   Vector &b_tr) const;

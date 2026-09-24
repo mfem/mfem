@@ -52,7 +52,24 @@ struct HDGNLResidualWork
    const real_t *coord {nullptr};   ///< (dim, nq, NE), the physical point
    const real_t *weight {nullptr};  ///< (nq, NE), the quadrature weight times |J|
    const real_t *p {nullptr};       ///< (nd, NE), the element potential dofs
-   real_t *rp {nullptr};            ///< (nd, NE), ACCUMULATED into
+   real_t *rp {nullptr};            ///< (nd, NE), ACCUMULATED into -- Residual
+   /** @brief (nd, nd, NE), ASSIGNED -- Gradient only.
+
+       Column-major per element, so element e's block is `gD + nd*nd*e` and
+       its (i, j) entry is `[i + nd*j]` -- a DenseMatrix built on that
+       pointer, which is what ConstructGrad() builds over the same bytes of
+       Df_data. ASSIGNED rather than accumulated because that is what the
+       per-element route does, zeroing D before adding the element mass
+       Jacobian, and because the previous linearisation is still in there. */
+   real_t *gD {nullptr};
+};
+
+
+/// @brief Which contraction HDGNLElementQuadrature() applies.
+enum class HDGNLAccum
+{
+   Residual,   ///< @f$(f, \varphi_i)_K@f$ into HDGNLResidualWork::rp
+   Gradient    ///< @f$(f \varphi_j, \varphi_i)_K@f$ into HDGNLResidualWork::gD
 };
 
 /** @brief Add @f$(f(x, u_h), \varphi_i)_K@f$ to every element's potential row
@@ -85,8 +102,8 @@ struct HDGNLResidualWork
     Integrator::GetIntRule() and refuses when there is none, because a kernel
     that quadratured differently from the element loop would disagree with it
     by an amount no test states. */
-template <typename Integrand>
-void HDGNLResidualQuadrature(const HDGNLResidualWork &w, Integrand f)
+template <HDGNLAccum Acc, typename Integrand>
+void HDGNLElementQuadrature(const HDGNLResidualWork &w, Integrand f)
 {
    const int nd = w.nd, nq = w.nq, dim = w.dim;
    const real_t *d_sh = w.shape;
@@ -94,11 +111,20 @@ void HDGNLResidualQuadrature(const HDGNLResidualWork &w, Integrand f)
    const real_t *d_w = w.weight;
    const real_t *d_p = w.p;
    real_t *d_rp = w.rp;
+   real_t *d_gD = w.gD;
 
    mfem::forall(w.NE, [=] MFEM_HOST_DEVICE (int e)
    {
       const real_t *p_e = d_p + nd * e;
-      real_t *rp_e = d_rp + nd * e;
+
+      // Each element owns its destination -- an L2 element's dofs are its
+      // own and the gradient block is this element's alone -- so the zero
+      // below races with nothing and wants no colouring.
+      if constexpr (Acc == HDGNLAccum::Gradient)
+      {
+         real_t *gD_e = d_gD + nd * nd * e;
+         for (int k = 0; k < nd * nd; k++) { gD_e[k] = 0.; }
+      }
 
       for (int q = 0; q < nq; q++)
       {
@@ -111,12 +137,61 @@ void HDGNLResidualQuadrature(const HDGNLResidualWork &w, Integrand f)
          const real_t x1 = (dim > 1) ? X[1] : real_t(0.);
 
          // The weight is applied HERE and the basis below, so that what the
-         // caller returns is the integrand and nothing else.
+         // caller returns is the integrand and nothing else. THE TWO TAGS
+         // DIFFER IN NOTHING ABOVE THIS LINE, which is why they are one
+         // template: the gather, the geometry and the call into the caller's
+         // law are the shared part and the contraction is the difference.
          const real_t v = d_w[q + nq * e] * f(e, q, x0, x1, u);
 
-         for (int i = 0; i < nd; i++) { rp_e[i] += d_sh[q + nq * i] * v; }
+         if constexpr (Acc == HDGNLAccum::Residual)
+         {
+            real_t *rp_e = d_rp + nd * e;
+            for (int i = 0; i < nd; i++) { rp_e[i] += d_sh[q + nq * i] * v; }
+         }
+         else
+         {
+            real_t *gD_e = d_gD + nd * nd * e;
+            for (int j = 0; j < nd; j++)
+            {
+               const real_t sj = d_sh[q + nq * j] * v;
+               for (int i = 0; i < nd; i++)
+               { gD_e[i + nd * j] += d_sh[q + nq * i] * sj; }
+            }
+         }
       }
    });
+}
+
+
+/// @brief HDGNLElementQuadrature() with the residual contraction; see there.
+template <typename Integrand>
+void HDGNLResidualQuadrature(const HDGNLResidualWork &w, Integrand f)
+{
+   HDGNLElementQuadrature<HDGNLAccum::Residual>(w, f);
+}
+
+
+/** @brief Write every element's potential-mass JACOBIAN block from the
+    caller's derivative -- the counterpart of HDGNLResidualQuadrature().
+
+    @a g is invoked exactly as @a f is there, `g(element, point, x, y, u)`,
+    and returns @f$\partial f/\partial u@f$ at that point, again with neither
+    the quadrature weight nor the basis applied. So a caller writing
+    @f$-F(R,z,\psi)/R@f$ for the residual writes
+    @f$-(\partial F/\partial\psi)/R@f$ here and the two differ in the
+    integrand alone -- which is what lets one callable serve both when the
+    caller's law can report its own derivative.
+
+    **The block is ASSIGNED and is the element mass Jacobian ONLY.** The
+    linear part of D -- a linear face constraint, a linear potential domain
+    mass, or both -- is added afterwards by
+    DarcyHybridization::NonlinearGradientFinish(), exactly as ConstructGrad()
+    adds Df_lin_data after the integrator's own block. A caller reaching this
+    template directly therefore gets the mass Jacobian and nothing else. */
+template <typename Integrand>
+void HDGNLGradientQuadrature(const HDGNLResidualWork &w, Integrand g)
+{
+   HDGNLElementQuadrature<HDGNLAccum::Gradient>(w, g);
 }
 
 } // namespace mfem
