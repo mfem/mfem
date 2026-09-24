@@ -694,7 +694,31 @@ void swap(Memory<T> &a, Memory<T> &b)
 
 /** The MFEM memory manager class. Host-side pointers are inserted into this
     manager which keeps track of the associated device pointer, and where the
-    data currently resides. */
+    data currently resides.
+
+    THIS CLASS IS NOT THREAD SAFE, AND UNDER A CONFIGURED Device THAT REACHES
+    FURTHER THAN IT SOUNDS: host loops in CALLER code must be serial too, not
+    only MFEM's own. The bookkeeping is a pair of maps mutated by every
+    registering allocation, and once a Device is configured an allocation as
+    ordinary as growing an `Array<int>` registers -- so a read API with no
+    device in its name is a map insertion. `GridFunction::GetVectorValue()` is
+    the measured example: it reaches `FiniteElementSpace::GetElementVDofs()`,
+    which reaches `Ordering::DofsToVDofs()`, which does `dofs.SetSize(size*vdim)`
+    and therefore registers whenever @a vdim > 1.
+
+    Reported by MEQ from a critical-point search over elements -- their own
+    OpenMP loop, no MFEM loop threaded anywhere in the process. Two threads is
+    enough: `std::out_of_range` from `unordered_map::at` at
+    OMP_NUM_THREADS = 2 under the `debug` backend, SIGSEGV at 8, against a
+    clean run at 1. **A backend surviving this is not evidence of safety** --
+    `cuda` passes the same loop because its `GetHostMemoryType()` is HOST and
+    leaves owners unregistered, so the map is merely touched less often, which
+    is the signature of a race rather than of a contract.
+
+    Until the maps are guarded the rule a consumer has to follow is NO HOST
+    THREADS ANYWHERE UNDER A Device, and it is written here because the place
+    it bites -- a `const` read of a grid function -- says nothing about
+    memory. */
 class MFEM_EXPORT MemoryManager
 {
 private:
