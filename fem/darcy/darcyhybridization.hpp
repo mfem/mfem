@@ -542,6 +542,20 @@ private:
    struct ResidualCache;
    mutable std::unique_ptr<ResidualCache> res_cache;
 
+   /** @brief The connectivity NPCReduce() and NPCRecover() read when their
+       face loops run as kernels; see CanBatchNPCTraversal(). Defined in the
+       source file.
+
+       Kept APART from res_cache and not folded into it, because the two have
+       different lifetimes and different preconditions: res_cache holds face
+       BLOCKS frozen at their first value, which is right for the linear
+       residual and wrong here -- under FaceConstraintMode::Live the E and G
+       this traversal reads are rewritten at every gradient -- while this
+       holds only offsets and a boundary mask, which a coefficient change
+       cannot move. Dropped by Reset() and by SetTraceBCAttributes(). */
+   struct NPCTraversalMap;
+   mutable std::unique_ptr<NPCTraversalMap> npc_map;
+
    /** @brief The state-INDEPENDENT half of the local condensation, kept
        across a Newton loop instead of rebuilt at every gradient.
 
@@ -1663,15 +1677,39 @@ private:
        el_u_dofs / el_p_dofs each; this doxygen used to say they "remain on
        the host", and they were the larger cost. What remains on the host is
        the FACE loop at each call site, and where one follows the answers it
-       still has to be read back.
+       still has to be read back -- except in NPCReduce() and NPCRecover(),
+       whose face loops are kernels too under CanBatchNPCTraversal().
 
        Requires CanBatchLocalFactor(), since a DenseTensor is one block size.
        Bit-for-bit the per-element route in a build without LAPACK, where
        LUFactors::Solve() is the kernels::LSolve/USolve pair that
        NativeBatchedLinAlg::LUSolve() calls; with LAPACK the per-element side
-       is dgetrs_ and only round-off agreement is claimed. See MultInv(). */
+       is dgetrs_ and only round-off agreement is claimed. See MultInv().
+
+       **Several right-hand sides at once**, with no change to the arithmetic:
+       @a bu may carry K columns per element, laid out (na, K, NE) -- element
+       outermost, then column, then row, which is the shape BatchedLinAlg's
+       LUSolve() and AddMult() already take -- and K is read off its size.
+       Each column is solved exactly as a one-column call would solve it.
+       This is what lets the blocked NPCReduce()/NPCRecover() overloads use
+       the batched solve, where MultInvBlocked() is the per-element host
+       route. */
    void MultInvBatched(const Vector &bu, const Vector &bp, Vector &u,
                        Vector &p, bool with_bnl = false) const;
+   /// Build, or return, the map behind CanBatchNPCTraversal(); NULL when the
+   /// mesh or the spaces cannot supply one. See NPCTraversalMap.
+   const NPCTraversalMap *BuildNPCTraversalMap() const;
+   /** @brief The whole of NPCReduce() as kernels, for @a r.Size() columns at
+       once: gather, batched local solve, the face products and the scatter
+       into the LOCAL trace vectors @a y, which it zeroes. The caller applies
+       the prolongation and the load, as it does on the host route. */
+   void NPCReduceBatched(const Array<const BlockVector *> &r,
+                         const Array<Vector *> &y) const;
+   /** @brief The whole of NPCRecover() as kernels, reading the LOCAL trace
+       increments @a dtr_l and writing @a dx, which it zeroes first. */
+   void NPCRecoverBatched(const Array<const BlockVector *> &r,
+                          const Array<const Vector *> &dtr_l,
+                          const Array<BlockVector *> &dx) const;
    /** @brief The element-local Jacobian blocks at the given local state.
 
        @a skip_interior_faces leaves the INTERIOR-face constraint terms out of
@@ -3115,13 +3153,63 @@ public:
        face loops around these solves are host dense work -- so one
        HostRead() per call remains wherever a face loop follows. Removing
        that is the face kernels' business (HDGFaceScatterBatched and
-       HDGFaceScatterCanBatch in bilininteg_hdg.hpp), not this setting's.
+       HDGFaceScatterCanBatch in bilininteg_hdg.hpp), not this setting's --
+       and for the NPC traversal it is done: see CanBatchNPCTraversal(),
+       which this setting is a precondition of.
        What this setting buys is that the local factorisation and solve
        are EXPRESSIBLE on a device at all, which the whole-chain target
        requires and which they were not before -- see the two upstream defects
        the attempt turned up, recorded on GPUBlasBatchedLinAlg::AddMult and
        NativeBatchedLinAlg::LUSolve. Hence Serial by default. */
    bool CanBatchLocalSolve() const;
+
+   /** @brief Whether NPCReduce() and NPCRecover() -- both overloads -- run
+       their FACE loops as kernels as well as their local solves, so that on
+       a device nothing in either routine comes back to the host.
+
+       **Before this, CanBatchLocalSolve() batched the element solves and the
+       face loop around them stayed host dense work**, so the single-column
+       NPCReduce() read its batched answer straight back with HostRead() and
+       NPCRecover() built its batched right-hand side on the host and pushed
+       it up. And the BLOCKED overloads -- the ones DarcyNPCSolver::ArrayMult()
+       and so a bordered Newton spend their time in -- did not batch at all:
+       they called MultInvBlocked() per element on the host whatever the
+       factor mode said. A caller who asked CanBatchLocalSolve() and read yes
+       was told about a route its own bordered step never took.
+
+       The kernels are element-major, and neither loop needs a colouring:
+
+       - NPCRecover() only GATHERS the trace, and every write is at the
+         calling element's own field dofs.
+       - NPCReduce() SCATTERS into the trace, through the same AtomicAdd as
+         HDGScatterTraceRows(), and for the same reason it costs no
+         determinism: a trace dof belongs to one face, a face has at most two
+         elements, the accumulator is zeroed first, and IEEE addition of two
+         terms onto zero is commutative to the bit. A face-centric traversal
+         would remove the atomic; it is not needed to remove the race.
+
+       Every product is written in the loop order of the host DenseMatrix
+       routine it replaces (kernels::MultTranspose, DenseMatrix::AddMult), so
+       on a host backend the single-column route is BIT-FOR-BIT the host face
+       loop around MultInvBatched(), which is what the tests assert. Under a
+       Device only round-off agreement is claimed, for the reason
+       MultInvBatched() gives.
+
+       Requires, beyond CanBatchLocalSolve():
+
+       - both field spaces discontinuous, so the gathers and the Recover
+         scatter are over element-owned dofs (an H(div) flux keeps the host
+         loops, and is not owed -- see the branch's scope);
+       - one face count per element and one trace size per face
+         (BuildElementDofMaps()'s trace map), and no nonconforming master
+         face, which the other element-major kernels decline for the same
+         reason;
+       - Ct, and E and G where present, stored at their offsets' full size;
+       - and NOT ThreadHostLoops(). On a host with OpenMP threading asked for,
+         the OpenMP loops are kept: mfem::forall is a serial loop on a host
+         backend, so taking the kernels there would give the threading up.
+         On a device ThreadHostLoops() is false by construction. */
+   bool CanBatchNPCTraversal() const;
 
    /** @brief Choose whether GetGradient() assembles the reduced system or only
        applies it. See GradientMode; the default is Assembled, which is what

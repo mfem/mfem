@@ -175,6 +175,27 @@ struct DarcyHybridization::TraceHMap
    Array<int> el_slot;
 };
 
+/** @brief What the element-major NPC traversal reads besides the blocks
+    themselves; see CanBatchNPCTraversal().
+
+    Offsets and a mask, never values: the face blocks are read where they
+    live at every call, because E and G move under FaceConstraintMode::Live.
+    Built on the host once, like every other connectivity map here. */
+struct DarcyHybridization::NPCTraversalMap
+{
+   bool ok{false};
+   int nf{0}, nc{0}, na{0}, nd{0};
+   /// BuildElementHFaceMap()'s, without H: per (element, local face), the
+   /// offset of this element's side into Ct_data and into E_data / G_data.
+   Array<int> face_map;
+   /// (NE*nf) 1 where TraceRowIsBC() holds for the face, whose Ct^T term
+   /// NPCReduce() drops.
+   Array<int> bc;
+   /// Per-call workspace, (n, K, NE) each, so a call allocates nothing once
+   /// the column count has been seen.
+   Vector ru_all, rp_all, du_all, dp_all;
+};
+
 DarcyHybridization::~DarcyHybridization()
 {
    if (own_m_nlfi_u) { delete m_nlfi_u; }
@@ -2767,6 +2788,8 @@ bool DarcyHybridization::GetNCSlaveTransfer(int slave_face, DenseMatrix &I,
 void DarcyHybridization::SetTraceBCAttributes(const Array<int> &bdr_attr_marker)
 {
    bdr_attr_marker.Copy(bc_trace_marker);
+   // NPCTraversalMap carries a per-face copy of this marker.
+   npc_map.reset();
    if (bc_trace_marker.Size() > 0 && f_2_b.Size() == 0)
    {
       f_2_b = fes.GetMesh()->GetFaceToBdrElMap();
@@ -8737,8 +8760,11 @@ void DarcyHybridization::MultInvBatched(const Vector &bu, const Vector &bp,
    MFEM_VERIFY(na > 0 && nd > 0,
                "The local blocks are not all one size; CanBatchLocalSolve() "
                "answers that before this is called.");
-   MFEM_ASSERT(bu.Size() == na * NE && bp.Size() == nd * NE,
-               "Incompatible size");
+   // K right-hand sides per element, (n, K, NE); see the declaration.
+   const int ncols = (na * NE > 0) ? bu.Size() / (na * NE) : 0;
+   MFEM_ASSERT(ncols >= 1 && bu.Size() == na * ncols * NE
+               && bp.Size() == nd * ncols * NE, "Incompatible size");
+   MFEM_CONTRACT_VAR(ncols);
 
    // Which array holds the Schur complement -- the same question MultInv()
    // asks, and for the same reason.
@@ -8788,7 +8814,7 @@ void DarcyHybridization::MultInvBatched(const Vector &bu, const Vector &bp,
    p.Neg();
 
    //u += -A^-1 (B^T + Bnl) S^-1 (B A^-1 bu - bp)
-   Vector t(na * NE);
+   Vector t(bu.Size());
    t.UseDevice(true);
    BatchedLinAlg::AddMult(B, p, t, 1.0, 0.0, BatchedLinAlg::Op::T);
 
@@ -10004,6 +10030,312 @@ Operator &DarcyHybridization::NPCGradient(const BlockVector &x,
    return ReducedGradient(MultNlMode::GradAtFields, x_tr);
 }
 
+/** @brief Gather column @a j of an element-blocked multi-column vector:
+    `dst(i, j, e) = src[map[e*n + i]]`, with @a dst laid out (@a n, @a K,
+    @a NE) as MultInvBatched() takes it.
+
+    Vector::GetSubVector() is this kernel for K = 1; it cannot write a strided
+    column, hence a routine of its own. The sign decoding is GetSubVector()'s,
+    so an orientation-flipped dof reads as it would there. Column 0 WRITES the
+    destination and later columns read-write it, so no stale host copy of the
+    workspace is ever pushed up. */
+void HDGNPCGatherColumn(const Vector &src, const Array<int> &map, int n,
+                        int K, int j, int NE, Vector &dst)
+{
+   const auto d_src = src.Read();
+   const auto d_map = map.Read();
+   real_t *d_dst = (j == 0) ? dst.Write() : dst.ReadWrite();
+   mfem::forall(n*NE, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int i = idx % n;
+      const int e = idx / n;
+      const int m = d_map[e*n + i];
+      d_dst[e*n*K + j*n + i] = (m >= 0) ? d_src[m] : -d_src[-1-m];
+   });
+}
+
+/** @brief The inverse of HDGNPCGatherColumn(), with SetSubVector()'s
+    semantics: `dst[map[e*n + i]] = src(i, j, e)`. Only valid where each dof
+    of @a dst is named once, which CanBatchNPCTraversal()'s element-local
+    condition guarantees. */
+void HDGNPCScatterColumn(const Vector &src, const Array<int> &map, int n,
+                         int K, int j, int NE, Vector &dst)
+{
+   const auto d_src = src.Read();
+   const auto d_map = map.Read();
+   auto d_dst = dst.ReadWrite();
+   mfem::forall(n*NE, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int i = idx % n;
+      const int e = idx / n;
+      const int m = d_map[e*n + i];
+      const real_t v = d_src[e*n*K + j*n + i];
+      if (m >= 0) { d_dst[m] = v; }
+      else { d_dst[-1-m] = -v; }
+   });
+}
+
+/** @brief NPCReduce()'s face loop for column @a j, one thread per (element,
+    local face): `b = Ct_f^T du_e` (zero on a trace-BC face) `+ G_f dp_e`,
+    added into @a y at the face's trace dofs.
+
+    **Written in the host loop's order, term for term**, which is what makes
+    the single-column route bit-for-bit the host one on a host backend:
+    kernels::MultTranspose() for the Ct^T product (a fresh sum from 0.0 in
+    row order) and DenseMatrix::AddMult() for the G product (accumulated into
+    the same value, column by column). The AtomicAdd is order-free here for
+    HDGScatterTraceRows()'s reason: at most two contributions per trace dof,
+    onto a zeroed @a y. */
+void HDGNPCReduceFaces(const Vector &Ct, const Vector &G, bool with_g,
+                       const Array<int> &face_map, const Array<int> &bc,
+                       const Array<int> &c_map, const Vector &du,
+                       const Vector &dp, int na, int nd, int nf, int nc,
+                       int K, int j, int NE, Vector &y)
+{
+   const auto d_Ct = Ct.Read();
+   const real_t *d_G = with_g ? G.Read() : nullptr;
+   const auto d_fm = face_map.Read();
+   const auto d_bc = bc.Read();
+   const auto d_cm = c_map.Read();
+   const auto d_du = du.Read();
+   const auto d_dp = dp.Read();
+   auto d_y = y.ReadWrite();
+   mfem::forall(NE*nf, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int lf = idx % nf;
+      const int e = idx / nf;
+      const int k = e*nf + lf;
+      const real_t *ct = d_Ct + d_fm[3*k];
+      const real_t *u = d_du + e*na*K + j*na;
+      const real_t *p = d_dp + e*nd*K + j*nd;
+      const int *m = d_cm + k*nc;
+      const bool is_bc = (d_bc[k] != 0);
+      for (int c = 0; c < nc; c++)
+      {
+         real_t b = 0.0;
+         if (!is_bc)
+         {
+            for (int i = 0; i < na; i++) { b += u[i] * ct[c*na + i]; }
+         }
+         if (with_g)
+         {
+            const real_t *g = d_G + d_fm[3*k + 1];
+            for (int q = 0; q < nd; q++) { b += p[q] * g[q*nc + c]; }
+         }
+         AtomicAdd(d_y[m[c]], b);
+      }
+   });
+}
+
+/** @brief NPCRecover()'s face loop for column @a j, one thread per (element,
+    local row): `ru += sum_f Ct_f dtr_f` and `rp += sum_f E_f dtr_f`, in
+    place on the gathered right-hand sides.
+
+    Each row is accumulated face by face and, within a face, trace dof by
+    trace dof -- DenseMatrix::AddMult()'s column loop -- so a row sees the
+    same sequence of additions as on the host. Only reads the trace, and
+    writes rows the thread owns, so there is nothing to make atomic. */
+void HDGNPCRecoverFaces(const Vector &Ct, const Vector &E, bool with_e,
+                        const Array<int> &face_map, const Array<int> &c_map,
+                        const Vector &dtr, int na, int nd, int nf, int nc,
+                        int K, int j, int NE, Vector &ru, Vector &rp)
+{
+   const auto d_Ct = Ct.Read();
+   const real_t *d_E = with_e ? E.Read() : nullptr;
+   const auto d_fm = face_map.Read();
+   const auto d_cm = c_map.Read();
+   const auto d_x = dtr.Read();
+   auto d_ru = ru.ReadWrite();
+   auto d_rp = rp.ReadWrite();
+   const int nrow = na + (with_e ? nd : 0);
+   mfem::forall(NE*nrow, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int row = idx % nrow;
+      const int e = idx / nrow;
+      const bool u_row = (row < na);
+      const int i = u_row ? row : row - na;
+      const int ld = u_row ? na : nd;
+      real_t *dst = u_row ? (d_ru + e*na*K + j*na + i)
+                    : (d_rp + e*nd*K + j*nd + i);
+      real_t val = *dst;
+      for (int lf = 0; lf < nf; lf++)
+      {
+         const int k = e*nf + lf;
+         const real_t *blk = u_row ? (d_Ct + d_fm[3*k]) : (d_E + d_fm[3*k + 1]);
+         const int *m = d_cm + k*nc;
+         for (int c = 0; c < nc; c++) { val += d_x[m[c]] * blk[c*ld + i]; }
+      }
+      *dst = val;
+   });
+}
+
+const DarcyHybridization::NPCTraversalMap *
+DarcyHybridization::BuildNPCTraversalMap() const
+{
+   if (npc_map) { return npc_map->ok ? npc_map.get() : NULL; }
+
+   // Built once and kept even when it fails, so a mesh that cannot supply
+   // the map is not re-walked on every call; Reset() drops it either way.
+   npc_map.reset(new NPCTraversalMap);
+   NPCTraversalMap &m = *npc_map;
+
+   const int NE = fes.GetNE();
+   const int na = UniformBlockSize(Af_f_offsets, NE);
+   const int nd = UniformBlockSize(Df_f_offsets, NE);
+   if (na <= 0 || nd <= 0) { return NULL; }
+
+   BuildElementDofMaps();
+   if (el_c_dofs.Size() == 0) { return NULL; }
+
+   int nf = 0, nc = 0;
+   if (!BuildElementHFaceMap(na, nd, false, nf, nc, m.face_map)) { return NULL; }
+   // The two maps are built by separate passes over the same face lists, so
+   // say they agree rather than assume it: the kernels index one by the
+   // other's stride.
+   if (el_c_dofs.Size() != NE*nf*nc) { return NULL; }
+
+   m.bc.SetSize(NE*nf);
+   Array<int> faces;
+   for (int el = 0; el < NE; el++)
+   {
+      GetElementFaces(el, faces);
+      for (int lf = 0; lf < nf; lf++)
+      {
+         m.bc[el*nf + lf] = TraceRowIsBC(faces[lf]) ? 1 : 0;
+      }
+   }
+   m.bc.UseDevice(true);
+
+   m.nf = nf;
+   m.nc = nc;
+   m.na = na;
+   m.nd = nd;
+   m.ru_all.UseDevice(true);
+   m.rp_all.UseDevice(true);
+   m.du_all.UseDevice(true);
+   m.dp_all.UseDevice(true);
+   m.ok = true;
+   return npc_map.get();
+}
+
+bool DarcyHybridization::CanBatchNPCTraversal() const
+{
+   if (!CanBatchLocalSolve()) { return false; }
+   // See the declaration: a threaded host keeps its OpenMP loops.
+   if (ThreadHostLoops()) { return false; }
+   if (!FieldDofsAreElementLocal()) { return false; }
+   if (HasNCMasterFaces()) { return false; }
+   // Asked per call rather than cached: these are VALUES' sizes, which a
+   // Reset() or a re-Finalize() can change under a map that is still valid.
+   if (Ct_data.Size() != Ct_offsets.Last()) { return false; }
+   if (E_data.Size() > 0 && E_data.Size() != E_offsets.Last()) { return false; }
+   if (G_data.Size() > 0 && G_data.Size() != G_offsets.Last()) { return false; }
+   return BuildNPCTraversalMap() != NULL;
+}
+
+void DarcyHybridization::NPCReduceBatched(const Array<const BlockVector *> &r,
+                                          const Array<Vector *> &y) const
+{
+   const NPCTraversalMap *mp = BuildNPCTraversalMap();
+   MFEM_VERIFY(mp, "CanBatchNPCTraversal() answers this before it is called");
+   NPCTraversalMap &m = *npc_map;
+
+   const int NE = fes.GetNE();
+   const int K = r.Size();
+   const int na = m.na, nd = m.nd, nf = m.nf, nc = m.nc;
+
+   m.ru_all.SetSize(na*K*NE);
+   m.rp_all.SetSize(nd*K*NE);
+   for (int j = 0; j < K; j++)
+   {
+      HDGNPCGatherColumn(r[j]->GetBlock(0), el_u_dofs, na, K, j, NE, m.ru_all);
+      HDGNPCGatherColumn(r[j]->GetBlock(1), el_p_dofs, nd, K, j, NE, m.rp_all);
+   }
+
+   // M^-1 F_local with the JACOBIAN's (0,1) block, as MultInv(.., true) in
+   // the host loop.
+   MultInvBatched(m.ru_all, m.rp_all, m.du_all, m.dp_all, true);
+
+   const bool with_g = (G_data.Size() > 0);
+   for (int j = 0; j < K; j++)
+   {
+      // Zeroed on the device. The caller's UseDevice() is put back by the
+      // caller of this routine, once the tail is done; see NPCRecoverBatched().
+      y[j]->UseDevice(true);
+      *y[j] = 0.;
+      HDGNPCReduceFaces(Ct_data, G_data, with_g, m.face_map, m.bc, el_c_dofs,
+                        m.du_all, m.dp_all, na, nd, nf, nc, K, j, NE, *y[j]);
+   }
+}
+
+void DarcyHybridization::NPCRecoverBatched(
+   const Array<const BlockVector *> &r, const Array<const Vector *> &dtr_l,
+   const Array<BlockVector *> &dx) const
+{
+   const NPCTraversalMap *mp = BuildNPCTraversalMap();
+   MFEM_VERIFY(mp, "CanBatchNPCTraversal() answers this before it is called");
+   NPCTraversalMap &m = *npc_map;
+
+   const int NE = fes.GetNE();
+   const int K = r.Size();
+   const int na = m.na, nd = m.nd, nf = m.nf, nc = m.nc;
+
+   m.ru_all.SetSize(na*K*NE);
+   m.rp_all.SetSize(nd*K*NE);
+   const bool with_e = (E_data.Size() > 0);
+   for (int j = 0; j < K; j++)
+   {
+      HDGNPCGatherColumn(r[j]->GetBlock(0), el_u_dofs, na, K, j, NE, m.ru_all);
+      HDGNPCGatherColumn(r[j]->GetBlock(1), el_p_dofs, nd, K, j, NE, m.rp_all);
+      HDGNPCRecoverFaces(Ct_data, E_data, with_e, m.face_map, el_c_dofs,
+                         *dtr_l[j], na, nd, nf, nc, K, j, NE,
+                         m.ru_all, m.rp_all);
+   }
+
+   MultInvBatched(m.ru_all, m.rp_all, m.du_all, m.dp_all, true);
+   m.du_all.Neg();
+   m.dp_all.Neg();
+
+   for (int j = 0; j < K; j++)
+   {
+      BlockVector &d = *dx[j];
+      /* **The caller's UseDevice() is restored, and that is load-bearing.**
+         The data stays where the kernels left it -- device-valid, which is
+         the point -- but the FLAG decides where the caller's own next
+         whole-vector operation runs. Left set, it moved an ordinary caller's
+         `x += dx` and `out = dx` onto the device, and those update only the
+         MONOLITHIC flags: the blocks are aliases with flags of their own, so
+         they went on claiming the stale host page. The next read of a block
+         through Memory::CopyFrom() -- NPCResidual()'s `darcy_u =
+         x.GetBlock(0)`, or a test comparing out.GetBlock(0) -- then took the
+         host page: a fault under Device("debug") and, under CUDA, the
+         previous values, silently. Measured on the first hardware run with
+         the flag left set: three [GPU] cases O(1) wrong and the debug arm
+         faulting. With it restored, a host caller's `x += dx` reads dx
+         through HostRead(), which syncs; a caller who set UseDevice() itself
+         has asked for device arithmetic and owns the block flags that come
+         with it, as for any BlockVector. The earlier batched route behaved
+         the same way -- it wrote the blocks through SetSubVector() kernels
+         and left the parent's flag alone.
+
+         Syncing the blocks from inside the library instead does NOT work, and
+         was tried: SyncToBlocks() on an input trusts the parent, which breaks
+         every caller who wrote a BLOCK (`b.GetBlock(1) += rhs`, as the tests
+         do) -- the Serial arm's residual came back exactly zero. The library
+         cannot know which side a caller wrote; only the caller can. */
+      const bool caller_dev = d.UseDevice();
+      d.UseDevice(true);
+      // Zeroed first because the free-dof maps need not name every dof: an
+      // essential flux dof is outside el_u_dofs and its increment is zero.
+      d = 0.;
+      HDGNPCScatterColumn(m.du_all, el_u_dofs, na, K, j, NE, d.GetBlock(0));
+      HDGNPCScatterColumn(m.dp_all, el_p_dofs, nd, K, j, NE, d.GetBlock(1));
+      // The blocks were written, not the parent; see ComputeSolution().
+      d.SyncFromBlocks();
+      d.UseDevice(caller_dev);
+   }
+}
+
 void DarcyHybridization::NPCReduce(const BlockVector &r, const Vector &r_tr,
                                    Vector &b_tr) const
 {
@@ -10015,6 +10347,36 @@ void DarcyHybridization::NPCReduce(const BlockVector &r, const Vector &r_tr,
    // enters through G here and through E in NPCRecover() -- the two are
    // different blocks and swapping them is silent.
    const Operator *tr_P = TraceProlongation();
+
+   // The whole routine as kernels, when it can be; see CanBatchNPCTraversal().
+   // Nothing below it runs: the host face loop and its HostRead() are the
+   // route this replaces.
+   if (CanBatchNPCTraversal())
+   {
+      const int tr_vsize = c_fes.GetVSize();
+      // Restored below, for the reason on NPCRecoverBatched().
+      const bool caller_dev = b_tr.UseDevice();
+      b_tr.UseDevice(true);
+      Vector b_tr_l;
+      if (tr_P)
+      {
+         b_tr_l.SetSize(tr_vsize);
+         if (b_tr.Size() != tr_P->Width()) { b_tr.SetSize(tr_P->Width()); }
+      }
+      else if (b_tr.Size() != tr_vsize) { b_tr.SetSize(tr_vsize); }
+
+      Array<const BlockVector *> rr(1);
+      Array<Vector *> yy(1);
+      rr[0] = &r;
+      yy[0] = tr_P ? &b_tr_l : &b_tr;
+      NPCReduceBatched(rr, yy);
+
+      if (tr_P) { tr_P->MultTranspose(b_tr_l, b_tr); }
+      b_tr -= r_tr;
+      b_tr.SetSubVector(ess_tdof_list, 0.);
+      b_tr.UseDevice(caller_dev);
+      return;
+   }
 
    Vector b_tr_l;
    if (tr_P)
@@ -10158,6 +10520,28 @@ void DarcyHybridization::NPCRecover(const BlockVector &r, const Vector &dtr,
    // dx_local = -M^-1 ( F_local + [C; E] dtr ). The flux row takes C^T dtr and
    // the potential row E dtr, which is the transpose pair of the blocks
    // NPCReduce() used.
+
+   // The whole routine as kernels, when it can be; see NPCReduce().
+   if (CanBatchNPCTraversal())
+   {
+      const Operator *tr_P = TraceProlongation();
+      Vector dtr_l;
+      if (tr_P)
+      {
+         dtr_l.SetSize(c_fes.GetVSize());
+         dtr_l.UseDevice(true);
+         tr_P->Mult(dtr, dtr_l);
+      }
+      Array<const BlockVector *> rr(1);
+      Array<const Vector *> tt(1);
+      Array<BlockVector *> xx(1);
+      rr[0] = &r;
+      tt[0] = tr_P ? &dtr_l : &dtr;
+      xx[0] = &dx;
+      NPCRecoverBatched(rr, tt, xx);
+      return;
+   }
+
    dx = 0.;
 
    const Operator *tr_P = TraceProlongation();
@@ -10313,6 +10697,43 @@ void DarcyHybridization::NPCReduce(const Array<const BlockVector *> &r,
    const Operator *tr_P = TraceProlongation();
    const int tr_vsize = c_fes.GetVSize();
 
+   // Every column at once, as kernels, when it can be; see
+   // CanBatchNPCTraversal(). This is the overload a bordered Newton spends
+   // its time in, and before this it did not batch at all.
+   if (CanBatchNPCTraversal())
+   {
+      std::vector<Vector> y_l(tr_P ? ncols : 0);
+      Array<Vector *> yy(ncols);
+      // Restored below, for the reason on NPCRecoverBatched().
+      std::vector<bool> caller_dev(ncols);
+      for (int j = 0; j < ncols; j++)
+      {
+         MFEM_ASSERT(r[j] && r_tr[j] && b_tr[j], "NPCReduce(): missing Vector");
+         caller_dev[j] = b_tr[j]->UseDevice();
+         b_tr[j]->UseDevice(true);
+         if (tr_P)
+         {
+            y_l[j].SetSize(tr_vsize);
+            if (b_tr[j]->Size() != tr_P->Width()) { b_tr[j]->SetSize(tr_P->Width()); }
+            yy[j] = &y_l[j];
+         }
+         else
+         {
+            if (b_tr[j]->Size() != tr_vsize) { b_tr[j]->SetSize(tr_vsize); }
+            yy[j] = b_tr[j];
+         }
+      }
+      NPCReduceBatched(r, yy);
+      for (int j = 0; j < ncols; j++)
+      {
+         if (tr_P) { tr_P->MultTranspose(y_l[j], *b_tr[j]); }
+         *b_tr[j] -= *r_tr[j];
+         b_tr[j]->SetSubVector(ess_tdof_list, 0.);
+         b_tr[j]->UseDevice(caller_dev[j]);
+      }
+      return;
+   }
+
    // One local trace accumulator per column. With no prolongation these are
    // references to the outputs, as in the single-vector routine; MakeRef and
    // never `v = Vector(ptr, n)`, which move-assigns and aliases.
@@ -10431,6 +10852,27 @@ void DarcyHybridization::NPCRecover(const Array<const BlockVector *> &r,
 
    const Operator *tr_P = TraceProlongation();
    const int tr_vsize = c_fes.GetVSize();
+
+   // Every column at once, as kernels, when it can be; see NPCReduce().
+   if (CanBatchNPCTraversal())
+   {
+      std::vector<Vector> t_l(tr_P ? ncols : 0);
+      Array<const Vector *> tt(ncols);
+      for (int j = 0; j < ncols; j++)
+      {
+         MFEM_ASSERT(r[j] && dtr[j] && dx[j], "NPCRecover(): missing Vector");
+         if (tr_P)
+         {
+            t_l[j].SetSize(tr_vsize);
+            t_l[j].UseDevice(true);
+            tr_P->Mult(*dtr[j], t_l[j]);
+            tt[j] = &t_l[j];
+         }
+         else { tt[j] = dtr[j]; }
+      }
+      NPCRecoverBatched(r, tt, dx);
+      return;
+   }
 
    std::vector<Vector> dtr_l(ncols);
    for (int j = 0; j < ncols; j++)
@@ -11436,6 +11878,7 @@ void DarcyHybridization::Reset()
    // would invalidate every offset in it. Dropped, and rebuilt lazily on the
    // next ComputeH(); it costs one host pass over the elements.
    trace_h_map.reset();
+   npc_map.reset();
    // The face blocks it holds are re-assembled by whatever follows a Reset().
    res_cache.reset();
    cond_cache.reset();
@@ -11462,6 +11905,34 @@ void DarcyHybridization::Reset()
 #endif //MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
 }
 
+/** @brief `y[rows[k]] = x[rows[k]]` for every k, as one kernel: the unit rows
+    of an operator that is applied rather than assembled. A free function for
+    the nvcc reason on TransposeBlocksScaled(). */
+void HDGCopyRows(const Array<int> &rows, const Vector &x, Vector &y)
+{
+   if (rows.Size() == 0) { return; }
+   const auto d_r = rows.Read();
+   const auto d_x = x.Read();
+   auto d_y = y.ReadWrite();
+   mfem::forall(rows.Size(), [=] MFEM_HOST_DEVICE (int k)
+   {
+      d_y[d_r[k]] = d_x[d_r[k]];
+   });
+}
+
+/// The same for the rows @a marker flags nonzero, @a marker being y's size.
+void HDGCopyMarkedRows(const Array<int> &marker, const Vector &x, Vector &y)
+{
+   if (marker.Size() == 0) { return; }
+   const auto d_m = marker.Read();
+   const auto d_x = x.Read();
+   auto d_y = y.ReadWrite();
+   mfem::forall(marker.Size(), [=] MFEM_HOST_DEVICE (int i)
+   {
+      if (d_m[i]) { d_y[i] = d_x[i]; }
+   });
+}
+
 void DarcyHybridization::Gradient::Mult(const Vector &x, Vector &y) const
 {
    //note that rhs is not used, it is only a dummy
@@ -11472,21 +11943,23 @@ void DarcyHybridization::Gradient::Mult(const Vector &x, Vector &y) const
    // it these rows come back as whatever the Schur complement makes of them
    // and the two modes are different operators -- and this one is singular
    // against a residual that is zero there.
-   for (int i = 0; i < dh.ess_tdof_list.Size(); i++)
-   {
-      const int dof = dh.ess_tdof_list[i];
-      y(dof) = x(dof);
-   }
+   //
+   // **A kernel and not `y(dof) = x(dof)`**, and that is a defect fixed rather
+   // than a style choice. Vector::operator() is a raw host access, which is
+   // right only while the Krylov vectors live on the host -- and they did,
+   // only because NPCReduce() used to hand its right-hand side back host-valid.
+   // With the traversal on the device (CanBatchNPCTraversal()) the right-hand
+   // side arrives device-resident, GMRES keeps its basis there, and
+   // Device("debug") faulted on the first of these rows. Under CUDA the same
+   // line would have read a stale host copy, silently.
+   HDGCopyRows(dh.ess_tdof_list, x, y);
 
    // And the unit row the assembled mode gets from SetDiagIdentity(), which
    // regularises rows nothing contributed to. There is no matrix here for it
    // to act on, so it is applied by hand; see mf_diag_marker.
    if (dh.diag_policy == DIAG_ONE)
    {
-      for (int i = 0; i < dh.mf_diag_marker.Size(); i++)
-      {
-         if (dh.mf_diag_marker[i]) { y(i) = x(i); }
-      }
+      HDGCopyMarkedRows(dh.mf_diag_marker, x, y);
    }
 }
 

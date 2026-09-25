@@ -28,6 +28,7 @@ struct NullBuf: public std::streambuf { int overflow(int c) override { return c;
 #include <csetjmp>
 #include <csignal>
 #include <memory>
+#include <vector>
 
 static void TestMemoryTypes(MemoryType mt, bool use_dev, int N = 1024)
 {
@@ -1156,6 +1157,121 @@ TEST_CASE("Darcy batched local algebra under a device on the NPC route",
    for (int i = 0; i < tr_ref.Size(); i++) { REQUIRE(tr_bat(i) == tr_ref(i)); }
    for (int i = 0; i < p_ref.Size(); i++) { REQUIRE(p_bat(i) == p_ref(i)); }
    for (int i = 0; i < q_ref.Size(); i++) { REQUIRE(q_bat(i) == q_ref(i)); }
+}
+
+/**
+ * @brief Under a Device the NPC legs leave their outputs on the device, in
+ * both overloads.
+ *
+ * The case above compares answers, and an answer cannot show WHERE it was
+ * computed: before CanBatchNPCTraversal() the batched NPCReduce() read its
+ * element solves back with HostRead() and ran the face loop on the host, so
+ * its output was host-valid and just as right. What changed is residency,
+ * so residency is what is asserted -- the Memory flags of the outputs, which
+ * the host route sets and the kernel route does not. Falsified: with the
+ * kernel route declined inside the four entry points (and the predicate left
+ * saying yes), both sections fail at their first HostIsValid(), on b_tr.
+ *
+ * Under Device("debug") a raw host access to device-valid memory faults, so
+ * the same run also says no kernel-route step reads a device array through
+ * GetData().
+ */
+TEST_CASE("The NPC legs leave their outputs on the device", "[DebugDevice]")
+{
+   using namespace darcy_alias;
+   using LFM = DarcyHybridization::LocalFactorMode;
+
+   const int n = 4, order = 1, dim = 2;
+   Mesh mesh = Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL, false,
+                                     0.8, 1.2);
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim), Wh(&mesh, &p_coll),
+                      Mh(&mesh, &t_coll);
+
+   DarcyForm darcy(&Vh, &Wh);
+   ConstantCoefficient one(1.0);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   darcy.GetFluxDivForm()->AddDomainIntegrator(
+      new VectorDivergenceIntegrator());
+   darcy.GetFluxDivForm()->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   NonlinearForm *Mnl_p = darcy.GetPotentialMassNonlinearForm();
+   Mnl_p->AddDomainIntegrator(new SquareSource(5.0));
+   Mnl_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+   Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+
+   Array<int> ess_flux;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+   DarcyHybridization *dh = darcy.GetHybridization();
+   dh->SetLocalFactorMode(LFM::Batched);
+   dh->EnableNPC();
+   Array<int> all(mesh.bdr_attributes.Max());
+   all = 1;
+   dh->SetEssentialBC(all);
+   darcy.Assemble();
+   darcy.Finalize();
+
+   const Array<int> &offs = darcy.GetOffsets();
+   BlockVector b(offs), x(offs), r(offs);
+   b = 0.0;
+   x = 0.5;
+   Vector x_tr(Mh.GetVSize()), r_tr;
+   x_tr = 0.25;
+   dh->NPCResidual(b, x, x_tr, r, r_tr);
+   dh->NPCGradient(x, x_tr);
+   REQUIRE(dh->CanBatchNPCTraversal());
+
+   // Patterned legs' inputs, not the residual: at this state the residual's
+   // reduction is round-off, which would make "something was left on the
+   // device" vacuous. Written on the host, so the legs must take them up.
+   for (int i = 0; i < r.Size(); i++) { r(i) = std::sin(0.37*i) + 0.2; }
+   for (int i = 0; i < r_tr.Size(); i++) { r_tr(i) = std::cos(0.23*i); }
+   Vector dtr(x_tr.Size());
+   for (int i = 0; i < dtr.Size(); i++) { dtr(i) = std::sin(0.53*i) + 0.1; }
+
+   SECTION("One column")
+   {
+      Vector b_tr;
+      BlockVector dx(offs);
+      dh->NPCReduce(r, r_tr, b_tr);
+      dh->NPCRecover(r, dtr, dx);
+      REQUIRE_FALSE(b_tr.GetMemory().HostIsValid());
+      REQUIRE_FALSE(dx.GetMemory().HostIsValid());
+      // And there was something there to leave on the device.
+      REQUIRE(b_tr.Normlinf() > 1e-6);
+      REQUIRE(dx.Normlinf() > 1e-6);
+   }
+
+   SECTION("Several columns")
+   {
+      const int ncols = 3;
+      std::vector<Vector> b_tr(ncols);
+      std::vector<BlockVector> dx(ncols);
+      Array<const BlockVector *> r_ptr(ncols);
+      Array<const Vector *> rt_ptr(ncols), dtr_ptr(ncols);
+      Array<Vector *> b_ptr(ncols);
+      Array<BlockVector *> dx_ptr(ncols);
+      for (int j = 0; j < ncols; j++)
+      {
+         dx[j].Update(offs);
+         r_ptr[j] = &r;
+         rt_ptr[j] = &r_tr;
+         dtr_ptr[j] = &dtr;
+         b_ptr[j] = &b_tr[j];
+         dx_ptr[j] = &dx[j];
+      }
+      dh->NPCReduce(r_ptr, rt_ptr, b_ptr);
+      dh->NPCRecover(r_ptr, dtr_ptr, dx_ptr);
+      for (int j = 0; j < ncols; j++)
+      {
+         CAPTURE(j);
+         REQUIRE_FALSE(b_tr[j].GetMemory().HostIsValid());
+         REQUIRE_FALSE(dx[j].GetMemory().HostIsValid());
+         REQUIRE(b_tr[j].Normlinf() > 1e-6);
+      }
+   }
 }
 
 /**

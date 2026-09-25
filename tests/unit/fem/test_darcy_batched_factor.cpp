@@ -13,7 +13,9 @@
 #include "unit_tests.hpp"
 
 #include <cstring>
+#include <algorithm>
 #include <memory>
+#include <vector>
 
 using namespace mfem;
 
@@ -329,6 +331,8 @@ struct NPCOutcome
    Vector dtr;
    real_t n0 = 0.0, n1 = 0.0;
    bool can_batch_solve = false;
+   /// Whether NPCReduce()/NPCRecover() ran their face loops as kernels too.
+   bool can_batch_traversal = false;
    /** @brief Whether the condensation cache is available -- a DIFFERENT
        question from can_batch_solve, and the point of asking both is that the
        batched local factorisation and the cache are alternatives. */
@@ -448,6 +452,7 @@ void NPCStep(Mesh &mesh, int order, real_t c,
 
       Operator &S = dh->NPCGradient(x, x_tr);
       out.can_batch_solve = dh->CanBatchLocalSolve();
+      out.can_batch_traversal = dh->CanBatchNPCTraversal();
       out.can_cache = dh->CanCacheCondensation();
       dh->NPCReduce(r, r_tr, b_tr);
 
@@ -599,6 +604,186 @@ void FluxNLStep(Mesh &mesh, int order,
    out.dx.Update(darcy.GetOffsets());
    out.dx = dx;
    out.dtr = dtr;
+}
+
+/// What the two NPC legs return for @a ncols right-hand sides, through the
+/// blocked overloads and column by column through the single ones.
+struct TraversalLegs
+{
+   bool can_batch_traversal = false;
+   std::vector<Vector> b_blk, b_one;
+   std::vector<BlockVector> dx_blk, dx_one;
+};
+
+/** @brief Drive NPCReduce() and NPCRecover() directly, both overloads, at a
+    state where every block they read is live.
+
+    @a face picks what carries the potential face constraint: 0 nothing, so E
+    and G are absent and the kernels' `with_g`/`with_e` branches are off; 1
+    the NONLINEAR potential mass form, so E and G are the Jacobian's and are
+    rewritten by NPCGradient(); 2 the linear one. @a mask marks one boundary
+    attribute through SetTraceBCAttributes(), which is what drops the Ct^T
+    term on those faces in NPCReduce() -- a branch of its own in the kernel
+    and in nothing else here. Only attribute 1 is essential, so the masked
+    faces' rows are not simply zeroed afterwards by ess_tdof_list, which
+    would hide a wrong mask.
+
+    The right-hand sides are pairwise different and none is a multiple of
+    another, so a column read from the wrong slot cannot land on a right
+    answer. */
+void RunTraversalLegs(Mesh &mesh, int order,
+                      DarcyHybridization::LocalFactorMode mode, int face,
+                      bool mask, int ncols, TraversalLegs &out)
+{
+   const int dim = mesh.Dimension();
+
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim);
+   FiniteElementSpace Wh(&mesh, &p_coll);
+   FiniteElementSpace Mh(&mesh, &t_coll);
+
+   DarcyForm darcy(&Vh, &Wh);
+   ConstantCoefficient one(1.0);
+
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   darcy.GetFluxDivForm()->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   darcy.GetFluxDivForm()->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+
+   NonlinearForm *Mnl_p = darcy.GetPotentialMassNonlinearForm();
+   Mnl_p->AddDomainIntegrator(new SquareSource(5.0));
+   if (face == 1)
+   {
+      Mnl_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+      Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+   }
+   else if (face == 2)
+   {
+      BilinearForm *M_p = darcy.GetPotentialMassForm();
+      M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+      M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+   }
+
+   Array<int> ess_flux;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+
+   DarcyHybridization *dh = darcy.GetHybridization();
+   dh->SetLocalFactorMode(mode);
+   dh->EnableNPC();
+   Array<int> ess_bdr(mesh.bdr_attributes.Max());
+   ess_bdr = 0;
+   ess_bdr[0] = 1;
+   dh->SetEssentialBC(ess_bdr);
+   if (mask)
+   {
+      Array<int> bdr_bc(mesh.bdr_attributes.Max());
+      bdr_bc = 0;
+      bdr_bc[1] = 1;
+      dh->SetTraceBCAttributes(bdr_bc);
+   }
+
+   darcy.Assemble();
+   darcy.Finalize();
+
+   const Array<int> &offs = darcy.GetOffsets();
+   BlockVector b(offs), x(offs), r(offs);
+   b = 0.0;
+   for (int i = 0; i < x.Size(); i++) { x(i) = 0.25 + 0.5*std::sin(1.0*i); }
+   Vector x_tr(Mh.GetTrueVSize()), r_tr;
+   for (int i = 0; i < x_tr.Size(); i++) { x_tr(i) = 0.3*std::cos(2.0*i); }
+
+   dh->NPCResidual(b, x, x_tr, r, r_tr);
+   dh->NPCGradient(x, x_tr);
+   out.can_batch_traversal = dh->CanBatchNPCTraversal();
+
+   const int ntr = x_tr.Size();
+   std::vector<BlockVector> rj(ncols);
+   std::vector<Vector> rtj(ncols), dtrj(ncols);
+   out.b_blk.resize(ncols);
+   out.b_one.resize(ncols);
+   out.dx_blk.resize(ncols);
+   out.dx_one.resize(ncols);
+   Array<const BlockVector *> r_ptr(ncols);
+   Array<const Vector *> rt_ptr(ncols), dtr_ptr(ncols);
+   Array<Vector *> b_ptr(ncols);
+   Array<BlockVector *> dx_ptr(ncols);
+   for (int j = 0; j < ncols; j++)
+   {
+      rj[j].Update(offs);
+      for (int i = 0; i < rj[j].Size(); i++)
+      {
+         rj[j](i) = std::sin(0.37*i + 1.7*j) + 0.25*(j + 1)*std::cos(0.11*i);
+      }
+      rtj[j].SetSize(ntr);
+      dtrj[j].SetSize(ntr);
+      for (int i = 0; i < ntr; i++)
+      {
+         rtj[j](i) = std::cos(0.23*i + 0.9*j);
+         dtrj[j](i) = std::sin(0.53*i - 1.3*j) + 0.1*j;
+      }
+      out.dx_blk[j].Update(offs);
+      out.dx_one[j].Update(offs);
+      r_ptr[j] = &rj[j];
+      rt_ptr[j] = &rtj[j];
+      dtr_ptr[j] = &dtrj[j];
+      b_ptr[j] = &out.b_blk[j];
+      dx_ptr[j] = &out.dx_blk[j];
+   }
+
+   dh->NPCReduce(r_ptr, rt_ptr, b_ptr);
+   dh->NPCRecover(r_ptr, dtr_ptr, dx_ptr);
+   for (int j = 0; j < ncols; j++)
+   {
+      dh->NPCReduce(rj[j], rtj[j], out.b_one[j]);
+      dh->NPCRecover(rj[j], dtrj[j], out.dx_one[j]);
+   }
+
+   // Read back here, while the hybridization that wrote them is alive.
+   for (int j = 0; j < ncols; j++)
+   {
+      out.b_blk[j].HostRead();
+      out.b_one[j].HostRead();
+      out.dx_blk[j].HostRead();
+      out.dx_one[j].HostRead();
+   }
+}
+
+/// Agreement to round-off, and a NaN refused first: Vector::Normlinf()
+/// skips NaN entries rather than propagating them.
+void RequireClose(const Vector &ref, const Vector &got, real_t tol)
+{
+   REQUIRE(ref.Size() == got.Size());
+   REQUIRE(got.CheckFinite() == 0);
+   Vector d(ref);
+   d -= got;
+   const real_t scale = std::max(ref.Normlinf(), real_t(1e-12));
+   REQUIRE(d.Normlinf() <= tol * scale);
+}
+
+/** RequireSame(), with the device arm RELATIVE, and at 1e-10.
+
+    RequireSame()'s device tolerance is an absolute 1e-12, which is round-off
+    only for vectors of order one; the legs below reach 1e3 with no face
+    constraint. Measured on an RTX 2070 SUPER, cuBLAS's batched LU against
+    the native loop: 1.3e-14 to 1.1e-13 relative wherever a face constraint
+    is present, and up to 1.05e-12 on the UNSTABILISED arm (face = 0, order 2,
+    quads), whose local blocks are the worst conditioned here -- round-off
+    amplified by the conditioning, landing just above a 1e-12 line. 1e-10 is
+    two orders clear of that and eight below any real defect this case has
+    caught (the falsified kernels miss by O(1)). Bitwise on a host backend,
+    unchanged. */
+void RequireSameRel(const Vector &ref, const Vector &got)
+{
+#ifndef MFEM_USE_LAPACK
+   if (!Device::Allows(Backend::DEVICE_MASK))
+   {
+      REQUIRE(BitwiseEqual(ref, got));
+      return;
+   }
+#endif
+   RequireClose(ref, got, 1e-10);
 }
 
 } // namespace darcy_batched_factor
@@ -884,6 +1069,12 @@ TEST_CASE("The batched local solve gives the serial one's NPC step",
 
    REQUIRE_FALSE(ref.can_batch_solve);
    REQUIRE(got.can_batch_solve);
+   // And the face loops ran as kernels too, so what is compared bitwise
+   // below is the device traversal against the host one -- which is the only
+   // reason this case can be bitwise at all: every product in the kernels is
+   // written in the host routine's loop order. See CanBatchNPCTraversal().
+   REQUIRE_FALSE(ref.can_batch_traversal);
+   REQUIRE(got.can_batch_traversal);
 
    // There has to be a step to compare: a residual that starts small, or a
    // Newton step that achieves nothing, would make the comparison below
@@ -1032,4 +1223,62 @@ TEST_CASE("The batched factorisation and the condensation cache compose",
    RequireSame(ref.dtr, got.dtr);
    RequireSame(ref.dx.GetBlock(0), got.dx.GetBlock(0));
    RequireSame(ref.dx.GetBlock(1), got.dx.GetBlock(1));
+}
+
+TEST_CASE("The NPC traversal runs as kernels and gives the host loop's answer",
+          "[DarcyHybridization][BatchedLinAlg][NPC][GPU]")
+{
+   using namespace darcy_batched_factor;
+   using LFM = DarcyHybridization::LocalFactorMode;
+
+   // Both overloads of both legs, the boundary-row mask, and the three ways
+   // E and G can be present. The single-column case above already compares
+   // a whole Newton step bitwise; what this adds is the BLOCKED overloads --
+   // which did not batch at all before CanBatchNPCTraversal(), so they are
+   // the route a bordered Newton was paying the host for -- and the branches
+   // of the two face kernels that a plain step never takes.
+   const int face = GENERATE(0, 1, 2);
+   const bool mask = GENERATE(false, true);
+   const int order = GENERATE(1, 2);
+   const auto geom = GENERATE(Element::QUADRILATERAL, Element::TRIANGLE);
+   CAPTURE(face, mask, order, geom);
+
+   const int ncols = 3;
+   Mesh mesh_a = Mesh::MakeCartesian2D(3, 3, geom);
+   Mesh mesh_b = Mesh::MakeCartesian2D(3, 3, geom);
+
+   TraversalLegs ref, got;
+   RunTraversalLegs(mesh_a, order, LFM::Serial, face, mask, ncols, ref);
+   RunTraversalLegs(mesh_b, order, LFM::Batched, face, mask, ncols, got);
+
+   // The route under test is the one that ran.
+   REQUIRE_FALSE(ref.can_batch_traversal);
+   REQUIRE(got.can_batch_traversal);
+
+   for (int j = 0; j < ncols; j++)
+   {
+      CAPTURE(j);
+      // Something to compare: an empty leg would agree with anything.
+      REQUIRE(ref.b_one[j].Normlinf() > 1e-6);
+      REQUIRE(ref.dx_one[j].Normlinf() > 1e-6);
+
+      CAPTURE(ref.b_one[j].Normlinf(), ref.dx_one[j].Normlinf());
+      // One column: the kernels against the host face loop, bit for bit on
+      // a host backend without LAPACK (see RequireSame()).
+      RequireSameRel(ref.b_one[j], got.b_one[j]);
+      RequireSameRel(ref.dx_one[j], got.dx_one[j]);
+
+      // The blocked kernels are the one-column kernels column by column:
+      // every column is solved and contracted exactly as alone, so a stride
+      // error between columns is the only thing that could separate them.
+      RequireSameRel(got.b_one[j], got.b_blk[j]);
+      RequireSameRel(got.dx_one[j], got.dx_blk[j]);
+
+      // And the blocked kernels against the blocked HOST route, which is
+      // MultInvBlocked() and dense matrix-matrix products: the same
+      // arithmetic in a different order, so round-off and not bits.
+      const real_t tol = Device::Allows(Backend::DEVICE_MASK) ? 1e-10 : 1e-12;
+      RequireClose(ref.b_blk[j], got.b_blk[j], tol);
+      RequireClose(ref.dx_blk[j], got.dx_blk[j], tol);
+   }
 }
