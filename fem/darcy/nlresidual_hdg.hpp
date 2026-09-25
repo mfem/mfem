@@ -117,12 +117,23 @@ void HDGNLElementQuadrature(const HDGNLResidualWork &w, Integrand f)
    {
       const real_t *p_e = d_p + nd * e;
 
+      /* **BOTH DESTINATIONS ARE NAMED HERE, OUTSIDE THE `if constexpr`, AND
+         THAT IS REQUIRED RATHER THAN TIDY.** nvcc refuses to let an extended
+         __host__ __device__ lambda FIRST-capture a variable inside a
+         constexpr-if context -- "cannot first-capture variable in constexpr-if
+         context" -- so a tag whose branches are each the only mention of their
+         own pointer compiles under g++ and fails under nvcc, which is the one
+         compiler this seam exists for. Naming both here first-captures them;
+         the unused one costs a register the dead branch drops. */
+      real_t *const rp_all = d_rp;
+      real_t *const gD_all = d_gD;
+
       // Each element owns its destination -- an L2 element's dofs are its
       // own and the gradient block is this element's alone -- so the zero
       // below races with nothing and wants no colouring.
       if constexpr (Acc == HDGNLAccum::Gradient)
       {
-         real_t *gD_e = d_gD + nd * nd * e;
+         real_t *gD_e = gD_all + nd * nd * e;
          for (int k = 0; k < nd * nd; k++) { gD_e[k] = 0.; }
       }
 
@@ -145,12 +156,12 @@ void HDGNLElementQuadrature(const HDGNLResidualWork &w, Integrand f)
 
          if constexpr (Acc == HDGNLAccum::Residual)
          {
-            real_t *rp_e = d_rp + nd * e;
+            real_t *rp_e = rp_all + nd * e;
             for (int i = 0; i < nd; i++) { rp_e[i] += d_sh[q + nq * i] * v; }
          }
          else
          {
-            real_t *gD_e = d_gD + nd * nd * e;
+            real_t *gD_e = gD_all + nd * nd * e;
             for (int j = 0; j < nd; j++)
             {
                const real_t sj = d_sh[q + nq * j] * v;
