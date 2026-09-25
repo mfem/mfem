@@ -2166,7 +2166,23 @@ public:
        Aborts if the build cannot honour it: MFEM_USE_OPENMP is what makes it
        parallel, and MFEM_THREAD_SAFE is what stops GetElementFaces() keeping
        its scratch in a function-local static. Falling back quietly would
-       report a speedup nobody got. */
+       report a speedup nobody got.
+
+       **AssemblyMode::Batched is the one batched setting that is not
+       bit-reproducible run to run on a device, and it is the only one.** Its
+       face kernels accumulate D through AtomicAdd from every face of an
+       element -- three or four contributions, so the order they arrive in is
+       visible in the last bit. Measured on an RTX 2070 SUPER, 4802
+       triangles, k = 2, the reduced gradient and both NPC legs compared
+       bitwise across four runs in one process: the local factorisation
+       batched, the trace assembly batched, and both together all reproduce
+       EXACTLY -- including the NPC traversal's own AtomicAdd, which has at
+       most two contributions per entry and so is order-free
+       (CanBatchNPCTraversal()) -- while this mode differs by 3.5e-16 to
+       4.7e-16 relative, with the face constraint linear or not. meq reported
+       the variation and suspected the batched LU; the LU is innocent. A
+       caller who wants run-to-run bits on a device keeps this mode Serial
+       and loses none of the others. */
    void SetAssemblyMode(AssemblyMode mode);
 
    /// The mode set by SetAssemblyMode().

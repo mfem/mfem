@@ -295,7 +295,10 @@ void HDGDiffusionFaceMatricesBatched(const FiniteElementSpace &tr_fes,
     @note E, G and H are written per face and race with nothing. D ACCUMULATES
           per element, and two faces of the same element collide, so it goes
           through AtomicAdd -- which is why this needs no colouring where the
-          host loop does.
+          host loop does. **And why D is not bit-reproducible run to run on a
+          device**: measured 3.5e-16 to 4.7e-16 relative between runs on an
+          RTX 2070 SUPER, the only batched route that varies at all; see
+          DarcyHybridization::SetAssemblyMode().
     @note @a Df_data is added to and must be zeroed by the caller;
           @a E_data, @a G_data and @a H_data are overwritten.
 
