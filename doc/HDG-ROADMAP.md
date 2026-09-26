@@ -516,8 +516,8 @@ one-sided repair and the three falsifications are on
   the same test the trace-size fix passed -- and the same test says the lift is
   a rewrite rather than a cherry-pick in at least one place, `AssembleHDGGrad()`
   taking its workspace from a `TransWorkspace` that only this branch has.
-  `gf-interp-hdg-dev` needs it adapted separately, as ever: it descends from
-  this branch and merges the TRUNK.
+  `gf-interp-hdg-dev` needs nothing separate: it merges THIS branch since
+  2026-09-25, so a lift reaches it by way of the merge here.
 * **`c_nlfi` has no acceptance of its own.** The Frozen-against-Live
   comparison goes through `c_nlfi_p`, and nothing in the tree fills `c_nlfi`
   through `DarcyForm`. What covers the `c_nlfi` half of the expansion is the
