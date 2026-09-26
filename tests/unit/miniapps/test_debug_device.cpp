@@ -2081,6 +2081,51 @@ TEST_CASE("The NPC operator drives a Newton to the exact polynomial under a devi
 
 #endif // _WIN32
 
+/** The operator and the legs under Device("debug"). See
+    darcy_plain_npc::NonlinearNewton() for what this catches and why the
+    affine case above cannot: meq's DarcyNPCOperator report, a Jacobian
+    assembled at a state the operator's own copy did not hold. */
+TEST_CASE("The NPC operator and the NPC legs take the same Newton steps under a device",
+          "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   const Element::Type geom =
+      GENERATE(Element::QUADRILATERAL, Element::TRIANGLE);
+   CAPTURE(order, geom == Element::TRIANGLE);
+
+   const darcy_plain_npc::NewtonAgreement r =
+      darcy_plain_npc::NonlinearNewton(order, 4, geom);
+   CAPTURE(r.its_operator, r.its_legs, r.first_step_operator,
+           r.first_step_legs, r.diff, r.scale);
+
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.converged_legs);
+   REQUIRE(r.its_legs >= 3);
+   REQUIRE(r.converged_operator);
+   REQUIRE(r.its_operator == r.its_legs);
+   REQUIRE(r.first_step_operator ==
+           MFEM_Approx(r.first_step_legs, 1e-10, 1e-10));
+   REQUIRE(r.diff <= 1e-10 * r.scale);
+}
+
+/** meq's report: the caller-integrand NPC gradient faults under
+    Device("debug") at NonlinearGradientFinish()'s `Df_data += Df_lin_data`.
+    See darcy_plain_npc::CallerGradient(). */
+TEST_CASE("The caller-integrand NPC gradient under a device", "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   const bool batched_factor = GENERATE(false, true);
+   const int calls = GENERATE(1, 3);
+   CAPTURE(order, batched_factor, calls);
+   const darcy_plain_npc::CallerGradientOutcome r =
+      darcy_plain_npc::CallerGradient(order, batched_factor, calls);
+   CAPTURE(r.worst, r.scale);
+   REQUIRE(r.took_route);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale > 0.0);
+   REQUIRE(r.worst < 1e-10 * r.scale);
+}
+
 int main(int argc, char *argv[])
 {
    Device device("debug");

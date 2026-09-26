@@ -142,3 +142,51 @@ TEST_CASE("The NPC operator drives a Newton to the exact polynomial",
    // device-resident alike.
    if (Device::Allows(Backend::DEVICE_MASK)) { REQUIRE(r.r_dev_valid); }
 }
+
+/** The nonlinear two-arm agreement of fem/darcy_plain_npc.hpp, with no
+    Device: the operator and the legs are the same arithmetic here, so this
+    is the control that the comparison can pass. Its [DebugDevice] twin is
+    the one that can fail. */
+TEST_CASE("The NPC operator and the NPC legs take the same Newton steps",
+          "[DarcyForm][NonlinearDarcy][NPC]")
+{
+   const int order = GENERATE(1, 2);
+   const Element::Type geom =
+      GENERATE(Element::QUADRILATERAL, Element::TRIANGLE);
+   CAPTURE(order, geom == Element::TRIANGLE);
+
+   const darcy_plain_npc::NewtonAgreement r =
+      darcy_plain_npc::NonlinearNewton(order, 4, geom);
+   CAPTURE(r.its_operator, r.its_legs, r.first_step_operator,
+           r.first_step_legs, r.diff, r.scale);
+
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.converged_legs);
+   REQUIRE(r.converged_operator);
+   // Nonlinear for real: more than the one step an affine problem takes.
+   REQUIRE(r.its_legs >= 3);
+   REQUIRE(r.its_operator == r.its_legs);
+   REQUIRE(r.first_step_operator ==
+           MFEM_Approx(r.first_step_legs, 1e-10, 1e-10));
+   REQUIRE(r.diff <= 1e-10 * r.scale);
+}
+
+
+/** The caller-integrand gradient re-entered Newton-style, with no Device:
+    the control for its [DebugDevice] twin, which is the case that faulted
+    before ResidualRowsBatched() carried its view flags back. */
+TEST_CASE("The caller-integrand NPC gradient re-entered after a residual",
+          "[DarcyHybridization][NPC][Batched]")
+{
+   const int order = GENERATE(1, 2);
+   const bool batched_factor = GENERATE(false, true);
+   const int calls = GENERATE(1, 3);
+   CAPTURE(order, batched_factor, calls);
+   const darcy_plain_npc::CallerGradientOutcome r =
+      darcy_plain_npc::CallerGradient(order, batched_factor, calls);
+   CAPTURE(r.worst, r.scale);
+   REQUIRE(r.took_route);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale > 0.0);
+   REQUIRE(r.worst < 1e-10 * r.scale);
+}
