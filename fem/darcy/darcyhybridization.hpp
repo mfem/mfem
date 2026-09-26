@@ -15,6 +15,7 @@
 #include "../../config/config.hpp"
 #include "../bilinearform.hpp"
 #include "../nonlinearform.hpp"
+#include "nlresidual_hdg.hpp"
 #ifdef MFEM_USE_MPI
 #include "../pbilinearform.hpp"
 #include "../pnonlinearform.hpp"
@@ -487,10 +488,34 @@ private:
    mutable Array<int> H_offsets;
    mutable Vector H_data;
 
+   /** @brief The frozen half of E, G and H when a LIVE face constraint sits
+       beside a linear one, i.e. what @a c_bfi_p assembled once at Finalize().
+
+       The same device Df_lin_data is for D, and for the same reason: the
+       gradient's face pass REWRITES E and G (see AssembleHDGGrad()'s
+       @a eg_written) and zeroes H, so without a copy the frozen half would
+       survive exactly one gradient. ConstructGrad() seeds E and G from these
+       and lets the existing accumulate flag do the rest; ReducedGradient()
+       seeds H in place of zeroing it.
+
+       Empty unless BOTH slots are filled, which is the only configuration
+       that needs them -- with c_bfi_p alone nothing rewrites the blocks, and
+       with c_nlfi_p alone there is nothing frozen to keep. */
+   mutable Vector E_lin_data, G_lin_data, H_lin_data;
+
    mutable Array<int> darcy_offsets, darcy_toffsets;
    mutable BlockVector darcy_rhs;
    Vector darcy_u, darcy_p;
    mutable Array<int> f_2_b;
+   /** @brief Boundary attributes whose TRACE row is a boundary condition, so
+       the flux constraint C is left out of it. Empty when none.
+
+       See SetTraceBCAttributes(). One marker rather than a per-face array: the
+       test is two lookups through @a f_2_b and it is made once per element
+       face per assembly, beside products that are orders of magnitude dearer.
+       An array of bool would also be a second member on a class whose layout
+       this branch has paid to rebuild eight times. */
+   Array<int> bc_trace_marker;
    /** @brief An element colouring, and the elements ordered by it. Built once,
        lazily, and only when AssemblyMode::Threaded is asked for.
 
@@ -556,6 +581,20 @@ private:
    struct ResidualCache;
    mutable std::unique_ptr<ResidualCache> res_cache;
 
+   /** @brief The connectivity NPCReduce() and NPCRecover() read when their
+       face loops run as kernels; see CanBatchNPCTraversal(). Defined in the
+       source file.
+
+       Kept APART from res_cache and not folded into it, because the two have
+       different lifetimes and different preconditions: res_cache holds face
+       BLOCKS frozen at their first value, which is right for the linear
+       residual and wrong here -- under FaceConstraintMode::Live the E and G
+       this traversal reads are rewritten at every gradient -- while this
+       holds only offsets and a boundary mask, which a coefficient change
+       cannot move. Dropped by Reset() and by SetTraceBCAttributes(). */
+   struct NPCTraversalMap;
+   mutable std::unique_ptr<NPCTraversalMap> npc_map;
+
    /** @brief The state-INDEPENDENT half of the local condensation, kept
        across a Newton loop instead of rebuilt at every gradient.
 
@@ -600,6 +639,7 @@ private:
    AssemblyMode asm_mode{AssemblyMode::Serial};
    LocalFactorMode lfac_mode{LocalFactorMode::Serial};
    TraceAssemblyMode tasm_mode{TraceAssemblyMode::Serial};
+   bool integ_thread_safe{false};
 
    mutable long num_local_nl_iters{0};
 
@@ -970,6 +1010,41 @@ private:
           sizes once for the mesh. */
       DenseMatrix g_elmat, g_blk;
 
+      /** @brief ConstructGrad()'s own per-element scratch.
+
+          Six fresh objects per element per GRADIENT evaluation before they
+          were hoisted, and the largest remaining site on the element loop
+          after the LocalNLOperator and HDGDiffusionIntegrator rounds:
+          measured with DHAT on `convdiff -p 6 -nl -o 2 -dg -hb -npc -nls 3`
+          at 256 elements, 1,545 malloc/free pairs. The profile named
+          VectorMassIntegrator and HyperbolicFormIntegrator, which own none of
+          them -- SetSize() on a caller-supplied reference is called by the
+          callee, so DHAT attributes a caller's fresh local to the integrator
+          that fills it. Third time that reading has been needed on this loop.
+
+          @a cg_fe_arr, @a cg_x_arr and @a cg_grad_arr were built from
+          initialiser lists, which is a new[] per construction; the same
+          shape LocalNLOperator's @a lop_fe_arr replaced.
+
+          **The three matrices are cleared by their users before every call,
+          and that is load-bearing rather than defensive.** ConstructGrad()
+          tests `grad_A.Height() != 0` to mean "the integrator wrote this
+          block", which was sound only while they were fresh locals; held
+          here they carry the previous element's size in. SetSize(0, 0) keeps
+          the buffer -- DenseMatrix::data is an Array, which shrinks its size
+          and not its allocation -- so the clear is free and the hoist still
+          holds. This is the trap AddMultBlock() paid for in the round
+          before. */
+      DenseMatrix cg_grad_A, cg_grad_D, cg_grad_Aup;
+      Array<const FiniteElement*> cg_fe_arr;
+      Array<const Vector*> cg_x_arr;
+      Array2D<DenseMatrix*> cg_grad_arr;
+      /// ConstructGrad()'s per-face "E and G have been written" flags. Sized
+      /// from the element's face count, so SetSize() grows it to the largest
+      /// and never shrinks; its user assigns `false` over it every element,
+      /// which is what it needs and not merely a clear.
+      Array<bool> cg_eg_written;
+
       /** @brief LocalResidual()'s two block vectors.
 
           Constructed per element per residual evaluation before they were
@@ -1025,6 +1100,22 @@ private:
       BlockVector lop_xv, lop_bv;
       /// LocalNLOperator::GetGradient()'s block structure; see Grad().
       std::unique_ptr<BlockOperator> lop_grad;
+
+      /** @brief The nonconforming MASTER-face expansion's scratch.
+
+          A coarse element's face list holds the MASTER face while the face
+          term lives on the slave sub-faces, so every element-major nonlinear
+          face loop visits the slaves in its place. Kept apart from @a face /
+          @a f1 / @a f2 and from @a lop_faces because both of those hold the
+          MASTER's own geometry live while these are being filled, and a slave
+          must not overwrite it -- the same hazard @a lop_elem is kept separate
+          from @a elem to avoid, one level down. */
+      FaceElementTransformations nc_face;
+      IsoparametricTransformation nc_f1, nc_f2;
+      DenseMatrix nc_I;      ///< the master-to-slave trace transfer
+      Vector nc_x, nc_y;     ///< `I lambda_m`, and the trace row carried back
+      Array<int> nc_slaves;  ///< the slaves of the master being expanded
+      DenseMatrix nc_eg;     ///< `E_s I` / `I^T G_s` on the way to the master
    };
 
    /// The shared Mesh cache. Valid only on a single-threaded path.
@@ -1107,7 +1198,7 @@ private:
        colouring covers it whatever the flux space is. */
    bool CanThreadFieldLoop() const
    {
-      return asm_mode == AssemblyMode::Threaded && FieldDofsAreElementLocal();
+      return ThreadHostLoops() && FieldDofsAreElementLocal();
    }
 
    FaceElementTransformations *GetFaceTransformation(int f) const;
@@ -1115,6 +1206,51 @@ private:
    /// the Mesh's shared cache, so it is safe on a threaded element loop.
    FaceElementTransformations *GetFaceTransformation(int f,
                                                      TransWorkspace &ws) const;
+   /** @brief Refuse the combinations a component-RESTRICTED flux is not
+       supported in, once, at Finalize().
+
+       Fires only when the flux constraint integrator is one of the restricted
+       pair -- a caller who has not asked for a restricted flux is not
+       affected, and the SHAPE guards in AssembleDivMatrix() and
+       ConstructC() are what catch a flux space that is short without having
+       said so.
+
+       What it refuses, and every one of them is a thing that was measured or
+       read rather than guessed:
+
+       * a non-NPC assembly, and only HALF of that -- the LINEAR reduced
+         route, which is the one Finalize() itself takes. NPCEnabled() is
+         `bnpc || IsNonlinear()`, so a nonlinear form reads as NPC here
+         whether or not EnableNPC() was ever called, and requiring @a bnpc
+         instead would refuse DarcyOperator's own NPC branch, which cannot
+         call it (it runs FormLinearSystem() first, and EnableNPC() after
+         Finalize() is refused). The nonlinear reduced route is therefore
+         refused at its own entry, DarcyHybridization::Mult(), which NPC
+         never reaches. Out of scope rather than known broken.
+       * a VECTOR-range flux space. An H(div) element's components are
+         intrinsic; there is no block to drop.
+       * more than one equation. The flux of a system is laid out equation
+         outermost and then component, so the slice arithmetic in the two
+         restricted integrators is a different expression.
+       * a BLOCK nonlinear flux law. MixedConductionNLFIntegrator sizes its
+         element vector as `neq * sdim * ndof_u` from Trans.GetSpaceDim() and
+         asserts it only under MFEM_DEBUG, so a restricted flux would be
+         silently wrong there. The LINEAR flux mass is fine --
+         VectorMassIntegrator::SetVDim() has always taken the count from the
+         caller.
+       * a component list that disagrees with the space it is describing.
+
+       Called TWICE, from Init() and again from Finalize(): the first so that
+       a wrong equation count or a vector-range space is named before
+       ConstructC()'s shape guard reports it as a block of the wrong height,
+       the second because a caller may install a block nonlinear flux law
+       between the two.
+
+       It used to take a @a require_npc flag and refuse the condensation route
+       outright. That clause is gone -- measured, not argued; see the note on
+       the routine. */
+   void CheckRestrictedFluxConfiguration() const;
+
    void AssembleCtFaceMatrix(int face, const DenseMatrix &elmat);
    void AssembleCtSubMatrix(int el, const DenseMatrix &elmat,
                             DenseMatrix &Ct, int ioff=0);
@@ -1123,6 +1259,40 @@ private:
                                   face_getter fx_Ct = face_getter(), const DenseMatrix *Ct = NULL,
                                   face_getter fx_C = face_getter(), const DenseMatrix *C = NULL,
                                   face_getter fx_H = face_getter(), const DenseMatrix *H = NULL);
+   /** @brief Master-to-slave trace transfer for one nonconforming sub-face.
+       Height = slave dofs, width = master dofs, so it maps master coefficients
+       to slave ones. False when @a slave_face is not a slave or its master is
+       a ghost. See the definition for why it is a routine and not inline. */
+   bool GetNCSlaveTransfer(int slave_face, DenseMatrix &I,
+                           int &master_face) const;
+   /** @brief Whether @a face's trace row is a boundary condition, so the flux
+       constraint is left out of it. False unless SetTraceBCAttributes() was
+       given a marker covering this face's boundary attribute; false on every
+       interior face, a boundary condition being a property of a boundary. */
+   bool TraceRowIsBC(int face) const;
+   /// Whether any face at all answers TraceRowIsBC(); the gate on the routes
+   /// that gather C wholesale and cannot express the omission.
+   bool HasTraceBCFaces() const { return bc_trace_marker.Size() > 0; }
+
+   /** @brief The slave sub-faces a nonconforming MASTER face is tiled by.
+
+       False, with @a slaves emptied, when @a face is not a master -- which is
+       every face of a conforming mesh, every interior and boundary face of a
+       nonconforming one, and a master whose slaves are all ghosts. */
+   bool GetNCMasterSlaves(int face, Array<int> &slaves) const;
+   /** @brief One slave sub-face of a master, ready for an element-major
+       nonlinear face integrator.
+
+       Fills @a I with the master-to-slave transfer, @a x_s with the master
+       trace restricted to the slave (`I lambda_m`), and @a FTr with the
+       slave's own two-sided transformation -- on which the coarse element is
+       the SECOND, so a caller's usual `FTr->Elem1No != el` test sets the
+       side bit without knowing any of this. */
+   FaceElementTransformations *SetupNCSlaveFace(
+      int slave, const Vector &x_m, DenseMatrix &I, Vector &x_s,
+      FaceElementTransformations &FTr, IsoparametricTransformation &T1,
+      IsoparametricTransformation &T2) const;
+
    void AssembleNCSlaveCtFaceMatrix(int f, const DenseMatrix &Ct);
    void AssembleNCSlaveEGFaceMatrix(int f, const DenseMatrix &E,
                                     const DenseMatrix &G);
@@ -1149,14 +1319,51 @@ private:
        sharing ReduceRHS()/ComputeSolution(): those two apply the LINEAR (0,1)
        block and negate the potential block on the way in, both right for a
        linear system and wrong for a Jacobian. */
+   /** @brief Does MultNL()'s element loop EVALUATE an integrator, for @a mode
+       and this configuration?
+
+       This is the whole of the thread-safety question, and it took a reply
+       from meq to get it right -- see SetIntegratorsThreadSafe(). Everything
+       in that loop is dense linear algebra on blocks that are already
+       assembled, with exactly seven exceptions, and they are the only things
+       a second thread can collide inside: @a m_nlfi, @a m_nlfi_u and
+       @a m_nlfi_p per element, and @a c_nlfi, @a c_nlfi_p and the two
+       boundary_constraint_*_nonlin_integs arrays per face.
+
+       The old predicate for this was `!CopyLinearGradBlocks()`, and it was
+       wrong in BOTH directions. It over-refused because that routine declines
+       for reasons that have nothing to do with a live integrator -- most of
+       all LocalOpType::PotNL and FluxNL, where the local block is prefactored
+       and ConstructGrad() deliberately leaves it alone, copying
+       Af_lin_data/Df_lin_data rather than assembling anything. And it
+       under-refused twice over: the RESIDUAL and local-solve modes evaluate
+       the same integrators through LocalNLOperator and were never asked
+       about, and ConstructGrad()'s face branches run whatever the cache did,
+       so a nonlinear face constraint raced with the cache satisfied. */
+   bool ThreadedLoopEvaluatesIntegrators(MultNlMode mode, bool ad_done) const;
+
+   /** @brief @a ad_external says the element A and D blocks are ALREADY
+       written and the loop must not write them again.
+
+       A PARAMETER and not a member, deliberately: this header's layout is a
+       full `make clean` in every tree, and a defaulted argument on a method
+       costs nothing. It is the second producer of the state @a ad_done
+       names -- the first being CopyLinearGradBlocks(), which declines for
+       LocalOpType::PotNL precisely because the blocks are not a copy there --
+       and it is how NonlinearGradientBatched() hands its work to the loop.
+
+       It reaches exactly the five `ad_done` sites in ConstructGrad(), all of
+       them in the A/D section; the face branches do not read it. */
    void MultNL(MultNlMode mode, const Vector &bu, const Vector &bp,
                const Vector &x, Vector &y,
-               BlockVector *r_local = nullptr) const;
+               BlockVector *r_local = nullptr,
+               bool ad_external = false) const;
    void MultNL(MultNlMode mode, const BlockVector &b, const Vector &x,
-               Vector &y, BlockVector *r_local = nullptr) const
-   { MultNL(mode, b.GetBlock(0), b.GetBlock(1), x, y, r_local); }
+               Vector &y, BlockVector *r_local = nullptr,
+               bool ad_external = false) const
+   { MultNL(mode, b.GetBlock(0), b.GetBlock(1), x, y, r_local, ad_external); }
    void ParMultNL(MultNlMode mode, const BlockVector &b, const Vector &x,
-                  Vector &y) const;
+                  Vector &y, bool ad_external = false) const;
    /** @brief The half of a gradient that follows the fields existing: factor
        the local blocks, form the Schur complement, and hand back the reduced
        trace operator -- assembled or matrix-free according to
@@ -1166,10 +1373,12 @@ private:
        difference between GetGradient() (MultNlMode::Grad, fields produced from
        the trace) and NPCGradient() (MultNlMode::GradAtFields, fields supplied
        as Newton state). */
-   Operator &ReducedGradient(MultNlMode mode, const Vector &x_tr) const;
+   Operator &ReducedGradient(MultNlMode mode, const Vector &x_tr,
+                             bool ad_external = false) const;
 #ifdef MFEM_USE_MPI
    /// The same, assembling a HypreParMatrix. @a x_tr is in TRUE dofs.
-   Operator &ParReducedGradient(MultNlMode mode, const Vector &x_tr) const;
+   Operator &ParReducedGradient(MultNlMode mode, const Vector &x_tr,
+                                bool ad_external = false) const;
 #endif
    void InvertA();
    void InvertD();
@@ -1239,7 +1448,30 @@ private:
        With LAPACK the element side is dgemm_ and only round-off agreement is
        claimed; likewise on the GPU_BLAS and MAGMA backends. Measured
        agreement is on SetLocalFactorMode(). */
-   bool FactorElementsBatched(ComputeHMode mode, Vector &AiBt_all) const;
+   bool FactorElementsBatched(ComputeHMode mode, Vector &AiBt_all,
+                              CondensationCache *cc = NULL) const;
+
+   /** @brief Whether FactorElementsBatched() will do the work: the mode asked
+       for AND the storage it needs, reported through @a na and @a nd.
+
+       **It exists so that two predicates cannot ask different questions about
+       one route**, which this class has paid for once already --
+       CanBatchTraceAssembly() asked the connectivity question and not the
+       destination question, and two tests then passed against a deliberately
+       broken kernel by comparing the serial route with itself.
+
+       The caller here is CanCacheCondensation(), for which the distinction is
+       not academic: a mesh whose A or D blocks are not all one size refuses
+       the batched factorisation on storage, so refusing the condensation
+       cache on the MODE alone left that caller with neither -- the fallback
+       loop and no cache, in exchange for nothing.
+
+       The one refusal of FactorElementsBatched() this does NOT carry is its
+       LocalOpType::FluxNL branch, which needs Sf_data and Df_lin_data sized;
+       that mode and LocalOpType::PotNL are exclusive, so it cannot bear on
+       the cache, whose first test is PotNL. */
+   bool BatchedLocalFactorStorage(int &na, int &nd) const;
+
    /** @brief The (element, local face) index map ComputeElementsHBatched()
        reads: three offsets per entry -- into @a Ct_data, into @a E_data and
        @a G_data, and into @a H_data -- for the whole mesh, laid out
@@ -1317,7 +1549,8 @@ private:
                                 int na, int nd, int nf, int nc,
                                 const Vector &AiBt_all,
                                 const Array<int> &face_map,
-                                ElementHWorkspace &ws, Vector &Hel) const;
+                                ElementHWorkspace &ws, Vector &Hel,
+                                CondensationCache *cc = NULL) const;
    /** @brief Add the blocks ComputeElementH() left in @a Hel to @a H.
        Serial by contract -- see SetAssemblyMode(). */
    /** @brief The per-element scratch the SERIAL ComputeElementH() and
@@ -1478,6 +1711,26 @@ private:
                   is not a fresh allocation per element. See the definition. */
    void MultInv(int el, const Vector &bu, const Vector &bp, Vector &u,
                 Vector &p, bool with_bnl = false, Vector *wk = NULL) const;
+   /** @brief MultInv() for several right-hand sides at once, on one element.
+
+       @a bu and @a bp carry one column per right-hand side and @a u and @a p
+       come back the same way. Every step of MultInv() is either a
+       LUFactors::Solve(), whose second argument is already a column count, or
+       a dense product, so this is that routine with the column count carried
+       through: matrix-matrix where MultInv() is matrix-vector, and the same
+       arithmetic on any one column. Nothing here is a new algorithm.
+
+       This is a DIFFERENT axis from MultInvBatched(), which blocks the same
+       solve over ELEMENTS at one column. The two do not compose in either
+       direction and this one takes no notice of CanBatchLocalSolve(): a
+       caller with LocalFactorMode::Batched and a single right-hand side
+       should stay on MultInv()/MultInvBatched().
+
+       @param wk optional scratch, hoisted above an element loop exactly as
+                 MultInv()'s is. */
+   void MultInvBlocked(int el, const DenseMatrix &bu, const DenseMatrix &bp,
+                       DenseMatrix &u, DenseMatrix &p, bool with_bnl = false,
+                       DenseMatrix *wk = NULL) const;
    /** @brief MultInv() for every element at once, on element-blocked vectors.
 
        @a bu and @a bp carry the elements' right-hand sides end to end in
@@ -1490,15 +1743,39 @@ private:
        el_u_dofs / el_p_dofs each; this doxygen used to say they "remain on
        the host", and they were the larger cost. What remains on the host is
        the FACE loop at each call site, and where one follows the answers it
-       still has to be read back.
+       still has to be read back -- except in NPCReduce() and NPCRecover(),
+       whose face loops are kernels too under CanBatchNPCTraversal().
 
        Requires CanBatchLocalFactor(), since a DenseTensor is one block size.
        Bit-for-bit the per-element route in a build without LAPACK, where
        LUFactors::Solve() is the kernels::LSolve/USolve pair that
        NativeBatchedLinAlg::LUSolve() calls; with LAPACK the per-element side
-       is dgetrs_ and only round-off agreement is claimed. See MultInv(). */
+       is dgetrs_ and only round-off agreement is claimed. See MultInv().
+
+       **Several right-hand sides at once**, with no change to the arithmetic:
+       @a bu may carry K columns per element, laid out (na, K, NE) -- element
+       outermost, then column, then row, which is the shape BatchedLinAlg's
+       LUSolve() and AddMult() already take -- and K is read off its size.
+       Each column is solved exactly as a one-column call would solve it.
+       This is what lets the blocked NPCReduce()/NPCRecover() overloads use
+       the batched solve, where MultInvBlocked() is the per-element host
+       route. */
    void MultInvBatched(const Vector &bu, const Vector &bp, Vector &u,
                        Vector &p, bool with_bnl = false) const;
+   /// Build, or return, the map behind CanBatchNPCTraversal(); NULL when the
+   /// mesh or the spaces cannot supply one. See NPCTraversalMap.
+   const NPCTraversalMap *BuildNPCTraversalMap() const;
+   /** @brief The whole of NPCReduce() as kernels, for @a r.Size() columns at
+       once: gather, batched local solve, the face products and the scatter
+       into the LOCAL trace vectors @a y, which it zeroes. The caller applies
+       the prolongation and the load, as it does on the host route. */
+   void NPCReduceBatched(const Array<const BlockVector *> &r,
+                         const Array<Vector *> &y) const;
+   /** @brief The whole of NPCRecover() as kernels, reading the LOCAL trace
+       increments @a dtr_l and writing @a dx, which it zeroes first. */
+   void NPCRecoverBatched(const Array<const BlockVector *> &r,
+                          const Array<const Vector *> &dtr_l,
+                          const Array<BlockVector *> &dx) const;
    /** @brief The element-local Jacobian blocks at the given local state.
 
        @a skip_interior_faces leaves the INTERIOR-face constraint terms out of
@@ -1562,6 +1839,48 @@ private:
    bool LinearResidualBatched(const Vector &x, const Vector &bu,
                               const Vector &bp, BlockVector &r_local,
                               Vector &y) const;
+
+   /** @brief Every row of the local residual except the scatter, shared by
+       the two batched residual routes; see the source file. */
+   bool ResidualRowsBatched(const Vector &x, const Vector &bu,
+                            const Vector &bp, bool frozen_dp) const;
+
+   /// NPCResidual()'s head and tail, shared with its templated overload.
+   void NPCResidualStart(const BlockVector &x, const Vector &x_tr,
+                         BlockVector &r, Vector &r_tr, Vector &x_tr_l,
+                         Vector &r_tr_l);
+   void NPCResidualFinish(Vector &r_tr_l, Vector &r_tr);
+
+   /** @brief The half of NonlinearResidualBatched() that runs before the
+       caller's integrand: the gathers, every linear term of all three rows,
+       and the quadrature tables the kernel reads.
+
+       Leaves the potential row holding everything BUT the integrand, so the
+       kernel accumulates onto it. False when the route does not apply, and
+       then nothing has been written. */
+   bool NonlinearResidualPrepare(const Vector &x, const Vector &bu,
+                                 const Vector &bp,
+                                 HDGNLResidualWork &w) const;
+
+   /// The scatter, after the kernel; see NonlinearResidualBatched().
+   void NonlinearResidualFinish(BlockVector &r_local, Vector &y) const;
+
+   /** @brief The mesh-wide shape table and the per-point physical coordinate
+       and weight, built once and shared by the residual and gradient routes.
+
+       Shared rather than duplicated because the two must quadrature
+       IDENTICALLY -- otherwise what they return is a residual and the
+       Jacobian of something else -- and one copy is what makes that a fact.
+       @a nq_out and @a dim_out come back as the rule's size and the space
+       dimension. */
+   void EnsureElementQuadratureTables(int &nq_out, int &dim_out) const;
+
+   /** @brief Gather the linearisation point and point @a w at D, for the
+       caller's derivative. Reads @a darcy_p, GradAtFields' own state. */
+   bool NonlinearGradientPrepare(HDGNLResidualWork &w) const;
+
+   /// @brief Add the linear part of D, which the kernel does not write.
+   void NonlinearGradientFinish() const;
 
    /** @brief The state-carrying interior-face constraint GRADIENT for every
        (element, face) pair in one batched kernel, instead of one
@@ -1644,17 +1963,40 @@ private:
        to them, and it is set on the way out. It exists because E and G hold
        one block per face and side and are *rewritten* rather than reset, so
        the first writer has to clear whatever the previous pass left and every
-       writer after it has to accumulate. See ConstructGrad(). */
+       writer after it has to accumulate. See ConstructGrad().
+
+       @a I and @a face_eg are the nonconforming MASTER-face case and are
+       given together. @a FTr is then a SLAVE sub-face of the master
+       @a face_eg, @a x_f is the master trace restricted to it, and @a I is
+       the transfer between the two. E and G are the COARSE element's rows
+       against a trace it reaches only through the master's dofs, so they go
+       to @a face_eg's slot carried by `E_s I` and `I^T G_s` -- which is what
+       AssembleNCSlaveEGFaceMatrix() does for the linear blocks, and shares
+       this transfer with. H needs none: it belongs to the slave's own dofs
+       there, exactly as the linear route leaves it. */
    void AssembleHDGGrad(int el, FaceElementTransformations *FTr,
                         NonlinearFormIntegrator &nlfi,
                         const Vector &x_f, const Vector &p_l,
-                        bool &eg_written, TransWorkspace &ws) const;
+                        bool &eg_written, TransWorkspace &ws,
+                        const DenseMatrix *I = NULL, int face_eg = -1) const;
    /// The BLOCK overload keeps its locals: it serves c_nlfi, which the
    /// reachability study found no miniapp fills, so it is not on a hot path.
    void AssembleHDGGrad(int el, FaceElementTransformations *FTr,
                         BlockNonlinearFormIntegrator &nlfi,
                         const Vector &x_f, const Vector &u_l, const Vector &p_l,
-                        bool &eg_written) const;
+                        bool &eg_written,
+                        const DenseMatrix *I = NULL, int face_eg = -1) const;
+
+   /** @brief Put the frozen half of E and G for one (element, face) back,
+       and declare the blocks written so the live pass accumulates.
+
+       The offsets are AssembleHDGGrad()'s, deliberately reproduced rather
+       than recomputed: the two write the same range and a second expression
+       for it is a second thing to get wrong. @a c_dofs_size comes from the
+       caller's trace block for the same reason. Does nothing when there is
+       no frozen half. */
+   void SeedLinearEG(int el, int face, int c_dofs_size,
+                     bool &eg_written) const;
 
 public:
    /// Constructor
@@ -1757,13 +2099,27 @@ public:
        element-local arithmetic is per-element and so reassociates nothing.
        Element order is kept because it is free and deterministic.
 
-       **Two loops are threaded, and they are threaded differently.**
+       **The loops are threaded in three different ways, and which one a loop
+       takes is decided by what it WRITES.**
        ComputeH()'s is the one described above: element-local work in parallel,
        scatter serial and in element order. MultNL()'s -- which is the residual
        and the Jacobian assembly, and so NPCResidual() and NPCGradient() too --
        is walked in COLOUR order instead, Mesh::GetElementColoring() colouring
        the element-to-element graph whose edges are the faces, so no two
-       elements of a colour share one. That is what makes its two shared writes
+       elements of a colour share one. ReduceRHS() and NPCReduce() take that
+       same colouring, writing the trace and only reading the fields -- which
+       is why they are safe under it whatever the flux space is. And the loops
+       that write FIELD dofs and nothing else -- ComputeSolution(),
+       NPCRecover(), EliminateVDofsInRHS(), EliminateTrueDofsInRHS() -- need
+       no colouring at all when both field spaces are discontinuous, which is
+       what CanThreadFieldLoop() tests.
+
+       **NPCReduce() and NPCRecover() are additionally the only two that are
+       safe here REGARDLESS of the integrators**, because they evaluate none:
+       their bodies are MultInv(), the stored face blocks and dof lookups. So
+       MultNL()'s refusal to run Threaded on a problem whose gradient blocks
+       cannot be cached does not reach them, and a caller whose problem is
+       refused there still gets these two threaded. That is what makes its two shared writes
        safe: the accumulation of the trace row into @a y, and H_f's in
        AssembleHDGGrad(), which both sides of a face add into. E and G need
        nothing, being stored per (face, SIDE).
@@ -1795,6 +2151,83 @@ public:
        thread-safe too. An integrator holding per-point scratch as a plain
        member will race, silently.
 
+       **AND MFEM'S OWN STOCK INTEGRATORS BREAK THAT OBLIGATION, so the
+       sentence above is not a theoretical caveat.** `VectorMassIntegrator`,
+       `MassIntegrator` and `DiffusionIntegrator` hold `shape`, `te_shape`,
+       `vec`, `partelmat` and `mcoeff` as plain members with NO
+       `#ifndef MFEM_THREAD_SAFE` guard, where `VectorFEMassIntegrator`,
+       `ConvectionIntegrator`, `HyperbolicFormIntegrator`, `RusanovFlux` and
+       `FluxFunction` all guard theirs. A caller cannot tell which is which
+       without reading the class.
+
+       **`convdiff -p 6 -nl -thr` therefore returns NaN, deterministically at
+       two threads and above**, and `hdgperf -n 4 -o 2 -k 0.1 -thr` reproduces
+       it on SIXTEEN elements. The corruption is a wrong `A`: at one thread
+       every element's flux block is the same constant-coefficient mass
+       matrix, and at four threads a handful of elements each get a different
+       wrong one. It surfaces as a NaN only because NPC's Newton then solves
+       with it -- what the race actually produces is a Jacobian that is not
+       the derivative of the residual.
+
+       **What decides whether the shared integrators are reached at all is
+       ThreadedLoopEvaluatesIntegrators(), and this paragraph used to name
+       `CopyLinearGradBlocks()` instead -- which was wrong in both
+       directions.** meq reported the over-refusing half against their own
+       solver, and it was then found in this repository's own
+       test_darcy_threaded_assembly.cpp, whose nonlinear case the refusal had
+       silently stopped: that routine also declines for LocalOpType::PotNL and
+       FluxNL, where the local block is PREFACTORED and ConstructGrad()
+       deliberately leaves it alone, copying Af_lin_data / Df_lin_data with no
+       integrator in sight. Under-refusing was the other half, twice over --
+       the residual and local-solve modes reach the same integrators through
+       LocalNLOperator and were never asked about, and ConstructGrad()'s face
+       branches run whatever the cache did, so a nonlinear face constraint
+       raced with `ad_done` satisfied.
+
+       The question that actually separates safe from unsafe is whether the
+       loop EVALUATES an integrator, and seven handles are all it can reach:
+       @a m_nlfi, @a m_nlfi_u and @a m_nlfi_p per element, @a c_nlfi,
+       @a c_nlfi_p and the two boundary_constraint_*_nonlin_integs arrays per
+       face. Everything else in that loop is dense linear algebra on blocks
+       that are already assembled. Problems 1 and 2 thread correctly and agree
+       with serial to every digit because theirs are cached; problem 6's are
+       live, because the Burgers face constraint makes the residual
+       uncacheable.
+
+       **No small critical section fixes it, and that was measured rather
+       than assumed**: serialising `ConstructGrad` in full, or the integrator
+       calls, or the dof gather, or the face gather, or any pair of them, each
+       still gives the wrong answer; only serialising the WHOLE loop iteration
+       restores the serial result. The fix is one integrator instance per
+       thread, or thread-safe guards upstream -- not a lock. Until then, treat
+       Threaded as unsafe for any configuration whose element loop evaluates
+       an integrator you have not read.
+
+       **So the "identical to every digit at every thread count" claim below
+       holds for the configurations it was measured on and is NOT general.**
+
+       **This is now REFUSED rather than left to corrupt, and the refusal is
+       in MultNL() rather than here.** It belongs here by rights, being a
+       property of the mode; it cannot live here because the answer depends on
+       @a ad_done, which comes from CopyLinearGradBlocks(), which reads
+       A_empty, D_empty, the block array sizes and the residual cache -- none
+       of which exist until Assemble() has run. Asked at this point it would
+       answer for a route that then fires, which is the trap this class has
+       already paid for with CanBatchLinearResidual(). So a caller that sets
+       Threaded on an unsafe configuration gets an abort naming this method,
+       not a wrong answer. ParMultNL() delegates to MultNL(), so the one guard
+       covers the parallel path too.
+
+       **A caller who has read their integrators can say so and be believed:
+       SetIntegratorsThreadSafe().** That is the whole escape, and it is a
+       promise rather than a setting -- MFEM offers no way to ask an
+       integrator whether it is reentrant, its `#ifndef MFEM_THREAD_SAFE`
+       convention being a BUILD switch that 67 of the 99 scratch-carrying
+       classes do not use at all. So the library can see exactly WHICH objects
+       it will evaluate and nothing about whether they are safe. Off by
+       default, because the default decides what happens to a caller who never
+       read any of this.
+
        **Measured, on the pedestal problem at (n, k) = (32,1), (48,2), (64,2)
        and (32,3), speedup at 8 threads against the serial mode:**
 
@@ -1812,11 +2245,225 @@ public:
        Aborts if the build cannot honour it: MFEM_USE_OPENMP is what makes it
        parallel, and MFEM_THREAD_SAFE is what stops GetElementFaces() keeping
        its scratch in a function-local static. Falling back quietly would
-       report a speedup nobody got. */
+       report a speedup nobody got.
+
+       **AssemblyMode::Batched is the one batched setting that is not
+       bit-reproducible run to run on a device, and it is the only one.** Its
+       face kernels accumulate D through AtomicAdd from every face of an
+       element -- three or four contributions, so the order they arrive in is
+       visible in the last bit. Measured on an RTX 2070 SUPER, 4802
+       triangles, k = 2, the reduced gradient and both NPC legs compared
+       bitwise across four runs in one process: the local factorisation
+       batched, the trace assembly batched, and both together all reproduce
+       EXACTLY -- including the NPC traversal's own AtomicAdd, which has at
+       most two contributions per entry and so is order-free
+       (CanBatchNPCTraversal()) -- while this mode differs by 3.5e-16 to
+       4.7e-16 relative, with the face constraint linear or not. meq reported
+       the variation and suspected the batched LU; the LU is innocent. A
+       caller who wants run-to-run bits on a device keeps this mode Serial
+       and loses none of the others. */
    void SetAssemblyMode(AssemblyMode mode);
 
    /// The mode set by SetAssemblyMode().
    AssemblyMode GetAssemblyMode() const { return asm_mode; }
+
+   /** @brief Assert that every nonlinear integrator installed on the forms
+       this hybridization reads is safe to evaluate from several threads at
+       once, licensing AssemblyMode::Threaded where it would otherwise be
+       refused.
+
+       **This is a promise by the caller and the library cannot check it.**
+       What is being promised is specific: that concurrent calls to
+       AssembleElementVector(), AssembleElementGrad(), AssembleHDGFaceVector()
+       and AssembleHDGFaceGrad() on the SAME integrator object do not share
+       mutable state.
+
+       **WHICH integrators that covers depends on which loops are threaded,
+       and it is wider than it was.** MultNL()'s element loop reaches seven
+       handles -- the flux-mass, potential-mass and block nonlinear
+       integrators per element, and the two face constraint integrators and
+       their two boundary arrays per face -- and evaluates no LINEAR
+       integrator at all, so for that loop alone `c_bfi_p` and the flux mass
+       BilinearForm are outside the promise whatever they hold. **That is no
+       longer the whole story**: DarcyForm::CanThreadAssembly() gates the
+       assembly element loops on this same flag, and those loops exist
+       precisely to evaluate the LINEAR domain integrators. So a caller
+       setting this is promising for both sets, and the earlier version of
+       this paragraph -- which reasoned only about MultNL() and concluded a
+       linear VectorMassIntegrator "does not count" -- would have licensed a
+       race the moment threaded assembly landed.
+
+       The stock integrators the discontinuous path installs are guarded as of
+       the commit that put eight of them behind `#ifndef MFEM_THREAD_SAFE`,
+       so the promise is true for them today; it is the CALLER's own
+       integrators that it is really about.
+
+       **The promise is about every integrator installed here, NOT about the
+       loops that happen to be threaded when it is made -- and that asymmetry
+       is the whole hazard.** The flag is read by the loop, never by the
+       audit, so threading one more loop silently widens what a caller who
+       set it years earlier has undertaken. There is no version to check and
+       no abort to notice: the first symptom is a wrong answer on a run that
+       converges. meq raised this against exactly the right gap -- **and the
+       gap then fired.** DarcyForm::ReconstructFluxAndPot() was SERIAL when
+       that was written and is threaded under this flag now, so a caller who
+       set it for the loops of the day has silently taken on two more
+       integrator calls. That is the asymmetry working exactly as described,
+       and the defence is to keep the whole reach written down here:
+
+         * **MultNL()'s element loop** -- the seven nonlinear handles above,
+           and no linear integrator at all.
+         * **DarcyForm::CanThreadAssembly()'s assembly loops** -- the LINEAR
+           DOMAIN integrators on the flux mass, the flux divergence and the
+           potential mass.
+         * **DarcyForm::ReconstructFluxAndPot()'s element loop** -- those same
+           domain integrators, reached through the reentrant
+           ComputeElementMatrix() overloads, plus two LINEAR FACE integrators
+           that nothing else here evaluates concurrently: `c_bfi`'s
+           AssembleFaceMatrix() and `c_bfi_p`'s AssembleHDGFaceMatrix(). It
+           also evaluates FrozenDualFluxCoefficient from several threads when
+           a solution-dependent flux law is lifted onto the enriched space.
+
+       `NormalTraceJumpIntegrator`, which is what `c_bfi` holds in every
+       hybridized configuration in this tree, carried six unguarded scratch
+       members until it was put behind the same switch on the trunk. The other
+       stock integrators those loops install were checked one by one rather
+       than assumed, and all of them -- HDGDiffusionIntegrator,
+       VectorMassIntegrator, VectorFEMassIntegrator,
+       VectorDivergenceIntegrator and the two convection integrators -- wrap
+       their scratch in `#ifndef MFEM_THREAD_SAFE`, which AssemblyMode::
+       Threaded already requires. It is the CALLER's own integrators the
+       promise is really about.
+
+       **DarcyHybridization::ReconstructTotalFlux() is covered too now**, and
+       it widened the promise once more -- the same way threading
+       DarcyForm::ReconstructFluxAndPot() did, which is why the whole reach
+       is kept here rather than at each loop. It reaches `c_bfi`'s
+       AssembleFaceMatrix(), `c_bfi_p`/`c_nlfi_p`'s AssembleHDGFaceVector()
+       and both boundary-constraint lists', all of which the paragraph above
+       already covers, and one thing that paragraph cannot:
+
+       **the CALLER'S OWN FLUX LAW.** ReconstructTotalFlux() takes
+       @a ut_fx by value and calls it once per quadrature point from every
+       thread. It is a std::function the caller wrote; this class can see
+       nothing about it, cannot audit it, and has no way to instantiate one
+       per thread. A callback closing over scratch of its own -- a Vector or
+       DenseMatrix member, a cached transformation, a lazily-filled table --
+       is a race, and setting this flag is the caller saying it is not one.
+       Nothing else in this class asks the caller to vouch for a lambda.
+
+       **Why this exists rather than a predicate that decides for you.**
+       MFEM has no way to ask an integrator whether it is reentrant. Its
+       convention is to wrap scratch in `#ifndef MFEM_THREAD_SAFE`, which is a
+       BUILD switch and not a property of the class, and 67 of the 99
+       integrator classes that carry scratch do not use it at all --
+       VectorMassIntegrator, MassIntegrator and DiffusionIntegrator among them,
+       where VectorFEMassIntegrator, ConvectionIntegrator and
+       HyperbolicFormIntegrator do. So the library can see exactly WHICH
+       objects it will evaluate, which is
+       ThreadedLoopEvaluatesIntegrators(), and nothing at all about whether
+       they are safe. The caller knows; this is where the caller says so.
+
+       **Measured, on why the refusal is not merely cautious.**
+       `convdiff -p 6 -nl -thr` returns NaN deterministically at two threads
+       and above, from a flux block that is right on one thread and
+       differently wrong on four, and serialising every integrator call does
+       not repair it. The honest fix is one integrator instance per thread,
+       which MFEM has no facility for.
+
+       Off by default, so nothing that ran before this existed changes. */
+   void SetIntegratorsThreadSafe(bool yes = true) { integ_thread_safe = yes; }
+
+   /// The promise made by SetIntegratorsThreadSafe(), false unless made.
+   bool GetIntegratorsThreadSafe() const { return integ_thread_safe; }
+
+   /** @brief Whether the element-local HOST loops may run in parallel.
+
+       **AssemblyMode::Batched is not a promise that everything reaches a
+       kernel, and the loops it leaves behind used to fall back to SERIAL
+       rather than to the loop AssemblyMode::Threaded would have run.** That
+       is the whole content of this predicate. The kernels cover one
+       configuration at a time -- a genuinely nonlinear element integrand has
+       none, and CanBatchLinearResidual() refuses outright for it -- so a
+       caller asking for the device gave up host threading on every leg the
+       device did not take, silently and by construction.
+
+       **Measured by MEQ, on 4848 triangles at k = 2 with eight threads**,
+       which is the configuration that named it: of six legs exactly one
+       moved, and the other five fell from 6.81, 6.54, 4.70 and 3.35 cores to
+       **1.00**, for 2.14x slower end to end. That is not a throughput result
+       and it is not the kernels; it is this test.
+
+       **The two modes ask the same question of the build and a different
+       question of the caller.** SetIntegratorsThreadSafe() governs only the
+       loops that evaluate the caller's integrators, exactly as before, and
+       this predicate is not where that is decided -- CanThreadAssembly(),
+       DarcyForm::ReconstructFluxAndPot() and MultNL() each ask for the
+       promise themselves, because each knows whether its own loop reaches an
+       integrator. What differs is the ANSWER when the promise is missing and
+       the loop does reach one: Threaded aborts, because a caller asking for
+       it is asking a performance question and a silent downgrade answers it
+       wrongly; Batched falls back to the serial loop, because that caller
+       asked for kernels and never mentioned threads. Batched's convention is
+       silent fallback throughout and this keeps it.
+
+       The build guard is the same for both and is what SetAssemblyMode()
+       already aborts Threaded for, so adding it here changes nothing for
+       that mode and is the whole of the condition for this one.
+
+       **AND A CONFIGURED DEVICE REFUSES BOTH, WHICH IS MEASURED AND IS NOT
+       CAUTION.** MFEM's memory bookkeeping is live only when a non-host
+       backend is configured -- with none, a host Vector is plain new/delete
+       and there is no map to corrupt -- and it is not thread-safe. Under
+       `Device("debug")` at four threads the batched face kernel's own
+       [DebugDevice] case dies in
+       `std::__throw_out_of_range` from `MmuHostMemorySpace::Dealloc`, thrown
+       out of a destructor and so reaching `terminate` rather than an
+       assertion. A/B, one line, same binary otherwise: **15 of 15 cases pass
+       at one thread and at four with these loops serial, and at four with
+       them threaded the run aborts.** MEQ report the same family from a real
+       CUDA build with AssemblyMode::Threaded --
+       "alias pointer is not registered" out of
+       `MemoryManager::CheckHostMemoryType_` -- which is the other end of the
+       same map.
+
+       Every threaded loop here builds PER-THREAD scratch inside the parallel
+       region, which is the whole reason the regions are written as they are,
+       so the allocation cannot simply be hoisted; making the combination work
+       is a piece of work in `general/mem_manager.cpp` and not here. Until it
+       is done this returns false rather than letting either mode corrupt a
+       map, and SetAssemblyMode() says so once for the caller who asked for
+       Threaded and is not getting it. */
+   bool ThreadHostLoops() const
+   {
+#if defined(MFEM_USE_OPENMP) && defined(MFEM_THREAD_SAFE)
+      if (Device::Allows(Backend::DEVICE_MASK)) { return false; }
+      return asm_mode == AssemblyMode::Threaded
+             || asm_mode == AssemblyMode::Batched;
+#else
+      return false;
+#endif
+   }
+
+   /** @brief Can MultNL()'s element loop evaluate a nonlinear integrator at
+       all, for any mode? Equivalently: does AssemblyMode::Threaded need
+       SetIntegratorsThreadSafe() on this problem?
+
+       Exactly seven handles can be reached from that loop -- the flux-mass,
+       potential-mass and block nonlinear integrators per element, and the two
+       face constraint integrators and their two boundary arrays per face --
+       and this asks whether any of them is installed. Everything else in the
+       loop is dense linear algebra on blocks that are already assembled, and
+       a LINEAR integrator is never evaluated there at all, so `c_bfi_p` and
+       the flux mass BilinearForm do not count however much scratch they hold.
+
+       It is the worst case over modes and over the state of the linear-block
+       cache, which is what a caller deciding on a mode wants: false means
+       Threaded is safe here whatever the integrators are, true means the
+       promise is needed. The refusal itself is finer -- it also knows the
+       mode and whether CopyLinearGradBlocks() succeeded -- and cannot be
+       asked before Assemble() has run, which is why this one exists. */
+   bool ElementLoopEvaluatesIntegrators() const;
 
    /** @brief Whether AssemblyMode::Batched's face kernel would actually be
        taken, which is a much narrower question than whether it was asked for.
@@ -1873,6 +2520,116 @@ public:
        CanBatchNLFaceGrad() is: a test comparing two configurations has to be
        able to assert that the route it means to exercise was taken. */
    bool CanBatchLinearResidual() const;
+
+   /** @brief Whether NonlinearResidualBatched() applies: the sibling of
+       CanBatchLinearResidual() for the case that one REFUSES.
+
+       **Neither of that predicate's two refusals is loosened here and neither
+       should be.** It declines a genuinely nonlinear `m_nlfi_p`, because its
+       whole arithmetic is a matrix product and there is no matrix; and it
+       declines LocalOpType::PotNL, because freezing a mass slot into
+       once-assembled blocks is only safe if the GRADIENT freezes with it and
+       under PotNL it does not. This predicate asks for exactly those two
+       conditions instead, and it is sound for the opposite reason: **nothing
+       is frozen.** The caller's integrand is evaluated afresh at every
+       residual, as the element loop evaluates the integrator, so there is no
+       state to go stale against a live gradient.
+
+       What made the sibling cheap is that PotNL keeps what it needs.
+       Finalize() takes `Af_lin_data = Af_data` before InvertA() and
+       `Df_lin_data = Df_data` before ConstructGrad() claims Df_data, so the
+       unfactored flux mass and the linear potential content are both still
+       there -- which is not obvious, since PotNL is the mode that factors A in
+       place, and it is the fact the whole route rests on.
+
+       The remaining conditions are CanBatchLinearResidual()'s, unchanged and
+       for its reasons: NPC only, serial constraint space, no trace boundary
+       condition, no nonlinear FACE constraint, a linear face constraint
+       present, uniform block sizes, and the element dof maps built.
+
+       **And one of its own**: the integrator must carry an explicit
+       IntegrationRule. The kernel has to quadrature exactly as
+       AssembleElementVector() does or the two routes differ by an amount no
+       test states, and an integrator that leaves Integrator::GetIntRule()
+       null is choosing its rule per element from the element itself. Refused
+       rather than guessed. */
+   bool CanBatchNonlinearResidual() const;
+
+   /** @brief Whether NonlinearGradientBatched() applies.
+
+       Public for the same reason its sibling is: it is the only way a caller
+       can find out whether the route it asked for was TAKEN, and a route that
+       falls back silently is one nobody measures. Ask it AFTER the call --
+       D is allocated on first use, so asking before reports the question. */
+   bool CanBatchNonlinearGradient() const;
+
+   /** @brief The whole local residual with the element-local nonlinearity
+       supplied by the CALLER as a device callable.
+
+       This is the sibling CanBatchNonlinearResidual() describes, and it is
+       the one route in this file whose integrand MFEM does not own. It is a
+       template so that the loop calling @a f can be instantiated in the
+       caller's own translation unit -- which for a device caller is the one
+       compiled by nvcc, where both @a f and this are visible and neither
+       header mentions the other's types.
+
+       **The template is as thin as it could be made and that is deliberate.**
+       Only HDGNLResidualQuadrature() is in a header; the gathers, the block
+       algebra, the face terms and the scatters are in the source file behind
+       NonlinearResidualPrepare() and NonlinearResidualFinish(), so the cost
+       of exposing this is eight pointers and four sizes rather than the
+       element loop. See HDGNLResidualWork.
+
+       @a f is called as `f(element, point, x, y, u)` and returns the
+       integrand at that point; the quadrature weight and the contraction with
+       the basis are applied here. See HDGNLResidualQuadrature().
+
+       @returns false, having done nothing, when
+       CanBatchNonlinearResidual() declines; the caller then keeps its element
+       loop, which is the convention every other batched route here follows. */
+   template <typename Integrand>
+   bool NonlinearResidualBatched(const Vector &x, const Vector &bu,
+                                 const Vector &bp, BlockVector &r_local,
+                                 Vector &y, Integrand f) const
+   {
+      HDGNLResidualWork w;
+      if (!NonlinearResidualPrepare(x, bu, bp, w)) { return false; }
+      HDGNLResidualQuadrature(w, f);
+      NonlinearResidualFinish(r_local, y);
+      return true;
+   }
+
+   /** @brief Write every element's potential-mass Jacobian block from the
+       caller's DERIVATIVE, the counterpart of NonlinearResidualBatched().
+
+       @a g is called exactly as @a f is there, `g(element, point, x, y, u)`,
+       and returns @f$\partial f/\partial u@f$ with neither the quadrature
+       weight nor the basis applied; see HDGNLGradientQuadrature(). The two
+       therefore differ in the integrand alone, which is what lets a caller
+       whose law can report its own derivative hold one object and two thin
+       lambdas over it.
+
+       **This does NOT produce the reduced operator** -- it writes D, and the
+       element loop that follows still factors it, forms the Schur complement
+       and assembles or wraps H. What it removes is the per-element
+       AssembleElementGrad() call, which for a caller-supplied law is the one
+       thing the library cannot do on the device.
+
+       @returns false, having written nothing, when CanBatchNonlinearGradient()
+       declines; the caller then keeps the element loop, which is the
+       convention every batched route here follows. A caller who gets false
+       and goes on to ReducedGradient() with @a ad_external false is correct
+       and merely slower. */
+   template <typename Integrand>
+   bool NonlinearGradientBatched(Integrand g) const
+   {
+      HDGNLResidualWork w;
+      if (!NonlinearGradientPrepare(w)) { return false; }
+      HDGNLGradientQuadrature(w, g);
+      NonlinearGradientFinish();
+      return true;
+   }
+
 
    /** @brief Tell the hybridization that a coefficient it was entitled to
        treat as fixed has moved.
@@ -2036,13 +2793,29 @@ public:
        difference is forced rather than chosen.** That routine dispatches on
        three known HDG integrator families and evaluates their quadrature on
        the device, because a potential-mass constraint is one of those three.
-       A flux-mass boundary face integrator belongs to no family at all: there
-       is no BilinearFormIntegrator in the library whose AssembleFaceMatrix()
-       returns the one-sided block of a vector L2 or an H(div) flux space, so
-       nothing can be dispatched on. What is batched here is therefore the
-       SCATTER -- the mask that splits an element's block between Af and Ae --
-       and the integrator is still evaluated on the host, one face at a time,
-       exactly as the loop this replaces does it.
+       A flux-mass boundary face integrator belongs to no family at all:
+       there is no BilinearFormIntegrator ON THIS BRANCH whose
+       AssembleFaceMatrix() returns the one-sided block of a vector L2 or an
+       H(div) flux space, so nothing can be dispatched on. What is batched
+       here is therefore the SCATTER -- the mask that splits an element's
+       block between Af and Ae -- and the integrator is still evaluated on
+       the host, one face at a time, exactly as the loop this replaces does
+       it.
+
+       **That qualifier was absent and the sentence was false as a claim
+       about the library.** mfem::HDGExtensionIntegrator on
+       gf-hdg-subdomains-dev is precisely such a class, MEQ install it on
+       every curved and free-boundary problem, and it meets this routine for
+       the first time in their integration tree. Being dispatch-free is what
+       makes that safe: this pass asks the integrator for an element block
+       and nothing else, so an integrator it has never seen needs only to
+       satisfy the size MFEM_VERIFY below, which that one does.
+
+       And the host integrand is not the residency problem it looks like.
+       This is a BILINEAR form, assembled once, and the blocks it writes are
+       written by the kernel and never brought back for it -- which is what
+       the paragraph below is about. What a device would save is a setup
+       cost, not a per-step one.
 
        That still buys the thing the loop cost: the block arrays are written
        by a kernel and are never brought to the host in the middle of the flux
@@ -2375,6 +3148,61 @@ public:
    /// How many times ComputeH() has run since ResetComputeHTime().
    static long GetComputeHCalls();
 
+   /** @brief Seconds accumulated inside NPCReduce() and NPCRecover() since
+       ResetNPCTraversalTime().
+
+       **The elimination traversal is the leg a bordered Newton spends most of
+       its time in, and it is the one a caller cannot locate from outside.**
+       NPCResidual() and NPCGradient() are O(elements) and run once per step;
+       these two are O(elements x columns) and run once per right-hand side,
+       so their share grows with every border column while the others' does
+       not. A caller timing its own Newton step gets a total that bounds them
+       and does not separate them -- the same argument GetComputeHTime() makes
+       for ComputeH() inside the gradient leg.
+
+       One accumulator for both routines rather than two: they are one leg,
+       every caller that runs one runs the other, and splitting them would
+       invite a comparison between a reduce and a recover that nothing needs.
+
+       Always on rather than behind a build flag, for GetComputeHTime()'s
+       reason -- a flag that has to be turned on is a flag that can be off
+       when the measurement is taken. Two clock reads against a leg measured
+       in milliseconds.
+
+       Static, so it adds no data member and no layout change; process-wide,
+       NOT thread safe, and wall clock rather than CPU. A caller timing one
+       solve resets it first. */
+   static real_t GetNPCTraversalTime();
+   /// Zero the traversal accumulator; see GetNPCTraversalTime().
+   static void ResetNPCTraversalTime();
+   /// How many NPCReduce()/NPCRecover() calls since ResetNPCTraversalTime().
+   static long GetNPCTraversalCalls();
+
+   /** @brief How many times the batched factorisation has SOLVED for
+       A^-1(-/+B^T) rather than replaying it from the condensation cache.
+
+       **A cache cannot be told from a recomputation by its answer** -- that
+       is what a cache is -- so counting is the only way a caller, or a test,
+       can establish that the replay fires at all. Over N gradients of one
+       Newton loop under LocalOpType::PotNL this reads 1 and not N.
+
+       Static, over a function-local accumulator in the .cpp, for the reason
+       GetComputeHTime()'s is: a data member here would be a class-layout
+       change every translation unit including mfem.hpp would see. Always on;
+       it is one increment against a batched triangular solve. */
+   static long GetBatchedAiBtSolves();
+
+   /** @brief How many CHUNKS the batched face-pair route has filled the cache
+       for, rather than replaying. Over N gradients of one Newton loop this
+       reads the chunk count once, not N times.
+
+       The face half is the larger one: at na=12, nd=6, nc=3, nf=3 it is 3888
+       of the ~4770 multiply-adds an element's condensation costs. */
+   static long GetBatchedFaceFills();
+
+   /// Zero both counts; see GetBatchedAiBtSolves() and GetBatchedFaceFills().
+   static void ResetBatchedCacheCounts();
+
    /** @brief Whether TraceAssemblyMode::Batched would actually be taken.
 
        Two questions, and the second is easy to miss. The CONNECTIVITY has to
@@ -2435,16 +3263,68 @@ public:
        kernels the in-situ figure is 10-12% FASTER at order 2 and 24% slower
        at order 6; the tables and the phase split are on SetLocalFactorMode().
 
-       What is left of the gate (doc/HDG-DEVICE-OFFLOAD.md) still stands and
-       still bites: the face loops around these solves are host dense work, so
-       the chain is not device-resident and one HostRead() per call remains
-       where a face loop follows. Removing it is step 2's business, not this
-       one's. What this setting buys is that the local factorisation and solve
+       **The standing gate still stands and still bites**: nothing on the
+       device path pays until the whole chain is device-resident, and the
+       face loops around these solves are host dense work -- so one
+       HostRead() per call remains wherever a face loop follows. Removing
+       that is the face kernels' business (HDGFaceScatterBatched and
+       HDGFaceScatterCanBatch in bilininteg_hdg.hpp), not this setting's --
+       and for the NPC traversal it is done: see CanBatchNPCTraversal(),
+       which this setting is a precondition of.
+       What this setting buys is that the local factorisation and solve
        are EXPRESSIBLE on a device at all, which the whole-chain target
        requires and which they were not before -- see the two upstream defects
        the attempt turned up, recorded on GPUBlasBatchedLinAlg::AddMult and
        NativeBatchedLinAlg::LUSolve. Hence Serial by default. */
    bool CanBatchLocalSolve() const;
+
+   /** @brief Whether NPCReduce() and NPCRecover() -- both overloads -- run
+       their FACE loops as kernels as well as their local solves, so that on
+       a device nothing in either routine comes back to the host.
+
+       **Before this, CanBatchLocalSolve() batched the element solves and the
+       face loop around them stayed host dense work**, so the single-column
+       NPCReduce() read its batched answer straight back with HostRead() and
+       NPCRecover() built its batched right-hand side on the host and pushed
+       it up. And the BLOCKED overloads -- the ones DarcyNPCSolver::ArrayMult()
+       and so a bordered Newton spend their time in -- did not batch at all:
+       they called MultInvBlocked() per element on the host whatever the
+       factor mode said. A caller who asked CanBatchLocalSolve() and read yes
+       was told about a route its own bordered step never took.
+
+       The kernels are element-major, and neither loop needs a colouring:
+
+       - NPCRecover() only GATHERS the trace, and every write is at the
+         calling element's own field dofs.
+       - NPCReduce() SCATTERS into the trace, through the same AtomicAdd as
+         HDGScatterTraceRows(), and for the same reason it costs no
+         determinism: a trace dof belongs to one face, a face has at most two
+         elements, the accumulator is zeroed first, and IEEE addition of two
+         terms onto zero is commutative to the bit. A face-centric traversal
+         would remove the atomic; it is not needed to remove the race.
+
+       Every product is written in the loop order of the host DenseMatrix
+       routine it replaces (kernels::MultTranspose, DenseMatrix::AddMult), so
+       on a host backend the single-column route is BIT-FOR-BIT the host face
+       loop around MultInvBatched(), which is what the tests assert. Under a
+       Device only round-off agreement is claimed, for the reason
+       MultInvBatched() gives.
+
+       Requires, beyond CanBatchLocalSolve():
+
+       - both field spaces discontinuous, so the gathers and the Recover
+         scatter are over element-owned dofs (an H(div) flux keeps the host
+         loops, and is not owed -- see the branch's scope);
+       - one face count per element and one trace size per face
+         (BuildElementDofMaps()'s trace map), and no nonconforming master
+         face, which the other element-major kernels decline for the same
+         reason;
+       - Ct, and E and G where present, stored at their offsets' full size;
+       - and NOT ThreadHostLoops(). On a host with OpenMP threading asked for,
+         the OpenMP loops are kept: mfem::forall is a serial loop on a host
+         backend, so taking the kernels there would give the threading up.
+         On a device ThreadHostLoops() is false by construction. */
+   bool CanBatchNPCTraversal() const;
 
    /** @brief Choose whether GetGradient() assembles the reduced system or only
        applies it. See GradientMode; the default is Assembled, which is what
@@ -2588,11 +3468,67 @@ public:
            integrator-free loops       6.2   5.4   5.5   5.7 %
            trace solve                33.0  34.8  35.1  31.1 %
 
-       So the two loops that could be threaded with no integrator work at all
-       are **under 6% of the step**, flat in mesh size and order, and Amdahl
-       caps any gain there. NPCRecover is nonetheless the easiest loop in the
-       class to thread -- it writes only the calling element's L2 flux and
-       potential dofs, so it needs neither colouring nor atomics.
+       So on THESE cases the two integrator-free loops are **under 6% of the
+       step**, flat in mesh size and order.
+
+       **That 6% was read as a reason not to thread them, and it was the wrong
+       reading -- they are threaded now.** The figure is a property of the
+       configuration it was taken on, not of the method: all four cases are
+       fixed-boundary with ONE right-hand side. NPCResidual() and
+       NPCGradient() are O(elements) and run once per Newton step, while
+       NPCReduce() and NPCRecover() are O(elements x columns) and run once per
+       right-hand side -- so the moment a caller has a border, the ratio
+       inverts, and it inverts further with every border column. meq's
+       free-boundary Grad-Shafranov applies one factorisation to `N + 4`
+       columns (14 in their shipped DIII-D case) through
+       DarcyNPCSolver::ArrayMult(), and measured the two loops at **30.6% of
+       their Newton step and 1.00x across eight threads** -- the largest
+       single leg, ahead of the residual. Amdahl did not cap the gain; the
+       measurement had been taken where the gain was not.
+
+       **Both are threaded, and they needed different things.** NPCRecover()
+       writes only the calling element's L2 flux and potential dofs, so it
+       takes CanThreadFieldLoop() and needs neither colouring nor atomics.
+       NPCReduce() scatters into the TRACE, which the two elements of a face
+       share, so it takes the element colouring exactly as ReduceRHS() does --
+       and having it, is safe whatever the flux space is, since it only READS
+       the field dofs. Neither evaluates an integrator or builds an
+       ElementTransformation, which is why they are gated on asm_mode alone
+       and are unaffected by MultNL()'s refusal of Threaded on a problem whose
+       gradient blocks cannot be cached.
+
+       Measured here, `hdgperf -n 128 -o 3 -lin -gm 0`, one binary with the
+       two loops gated serial against threaded, MKL_NUM_THREADS=1, seconds in
+       GetNPCTraversalTime():
+
+           threads        1      2      4      8
+           before      0.199  0.201  0.178  0.200     flat, i.e. meq's 1.00x
+           after       0.218  0.117  0.074  0.046     4.35x at eight
+
+       The before row reproduces meq's observation independently. At one
+       thread the after row is ~10% slower -- the parallel region is entered
+       and left either way -- which is the price of the `if (threaded)` clause
+       being a runtime test rather than a compile-time one, and is paid only
+       by a caller who asked for Threaded and then ran on one core.
+
+       **That one-thread tax is a property of the region and not of this
+       fixture, and it is worth reading before the 4.35x is.** meq re-took the
+       whole pair on their own free-boundary DIII-D problem, in their own
+       tree, against a binary preserved from before the upgrade: the leg goes
+       1.375 -> 1.446 s at OMP = MKL = 1, **0.95x**, and the whole run 6.983
+       -> 7.121 s, **0.98x** -- the same sign and the same size, on a
+       different problem. So a SERIAL deployment of a caller that asks for
+       AssemblyMode::Threaded is very slightly worse off than before, and a
+       reader who takes only the eight-thread row away will not infer it.
+
+       Their threaded arm is the other half of the same check and landed where
+       the arithmetic said: **2.61x on the leg and 1.25x on the run against a
+       1.24x prediction**, with the solution identical in all twelve runs. The
+       leg factor is 2.61x there against 4.35x here because their call is
+       twelve calls of fourteen columns and this one is not -- which is the
+       thing to carry: **a leg speedup quoted from another fixture does not
+       transfer, and the run figure landed only because the prediction rested
+       on meq's own measured share.**
 
        **NPCGradient's column is three parts, not the two this used to name.**
        It said the column was ConstructGrad (integrators, serial) plus
@@ -2649,6 +3585,47 @@ public:
        said all four, which a sweep of the four configurations disproved: **the globalisation this method wants
        is on the OUTER step and there is none to do locally**, which is the
        whole point of the ordering.
+
+       **Two of those three counts are properties of the method and the third
+       was a draw, and nothing knew which until they were perturbed.** Over
+       MKL_NUM_THREADS in {1,2,4,8} crossed with a perturbation of the initial
+       trace in {0, +-1e-13, +1e-12} -- fifteen orders below the state -- the
+       k = 2, n = 8 configuration takes 13 steps on every arm and k = 3,
+       n = 12 takes 10 on every arm. The third, k = 1, n = 32 at a pedestal
+       width of 0.003, takes 18, 22, 25, 28 or 40: the 17 recorded above was
+       one draw from that. It is on the convergence BOUNDARY -- width <= 0.0025
+       stalls on every arm, width >= 0.004 converges in five or six on every
+       arm -- and 0.0032 restores 17 steps on all sixteen arms, which is the
+       width the unit cases pin.
+
+       **That is not a defect in this operator, and the check that says so is
+       worth reusing.** Normalise the computed step to unit length and
+       finite-difference NPCResidual() along it: the elimination claims
+       J.delta = -r, so the true Jacobian must map the unit d to -r/|delta|.
+       It does, to six to eight digits at every healthy iterate, so the
+       gradient and the elimination algebra are right. What the same
+       measurement then shows is that |J d| falls to 1.3e-09 while |d| = 1 --
+       the Jacobian is going SINGULAR along the direction Newton is heading
+       in. The problem has several roots (states of norm 44.923, 44.922 and
+       44.827 have all been reached from one start), the iterate approaches a
+       fold between them, and the residual freezes to seven digits while the
+       step length doubles each iteration to 1.5e+06. The condensation route
+       reaches a root there in 7 to 9 steps and NPCResidual() sees that root at
+       1.8e-12, so the two routes never disagreed about the discrete problem.
+
+       **A step-norm cap was built and rejected, which is worth knowing before
+       building it again.** Bounding |dx| at 10 converges in 15 steps on all
+       twelve arms of the perturbation sweep, looking exactly like a trust
+       region earning its keep. Sweeping the cap kills it: 10 works, 15 and 30
+       do not, and any cap BREAKS the two configurations that converge without
+       one. The cap does not globalise anything near a fold -- it just reshuffles
+       which trajectory round-off selects, so it is one more draw.
+
+       The operational consequence outlives the test: **a configuration on this
+       boundary fails only when something pins the BLAS thread count**, because
+       UMFPack's reduction order is where the round-off enters. Three unit
+       cases sitting on it were green for months and failed the first time a
+       run set MKL_NUM_THREADS=1, with no library change behind it.
 
        **Do not read that as a general recommendation of a line search.** The
        backtracking above is an l2 merit over all three blocks. Where the
@@ -2742,6 +3719,34 @@ public:
        read it. */
    void NPCResidual(const BlockVector &b, const BlockVector &x,
                     const Vector &x_tr, BlockVector &r, Vector &r_tr);
+
+   /** @brief The same residual with the element-local nonlinearity supplied
+       by the CALLER as a device callable, falling back to the element loop.
+
+       This is the entry point a caller with a device integrand actually uses:
+       it is NPCResidual() with NonlinearResidualBatched() tried first, so the
+       prolongation, the state, the skeleton load and the essential-row
+       convention are shared line for line rather than restated. When
+       CanBatchNonlinearResidual() declines -- which is most configurations --
+       this IS NPCResidual(), and a caller can hold one call site either way.
+
+       @a f is called as `f(element, point, x, y, u)`; see
+       HDGNLResidualQuadrature() for what it must return and why it is taken
+       by value. */
+   template <typename Integrand>
+   void NPCResidual(const BlockVector &b, const BlockVector &x,
+                    const Vector &x_tr, BlockVector &r, Vector &r_tr,
+                    Integrand f)
+   {
+      Vector x_tr_l, r_tr_l;
+      NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
+      if (!NonlinearResidualBatched(x_tr_l, b.GetBlock(0), b.GetBlock(1), r,
+                                    r_tr_l, f))
+      {
+         MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
+      }
+      NPCResidualFinish(r_tr_l, r_tr);
+   }
    /** @brief Assemble and factor the Jacobian at the same state, and return
        the reduced trace operator S = H - C' M^-1 [C; E].
 
@@ -2760,12 +3765,91 @@ public:
 
        The returned reference does not outlive the next call. */
    Operator &NPCGradient(const BlockVector &x, const Vector &x_tr);
+
+   /** @brief NPCGradient() with the element potential-mass Jacobian supplied
+       by the CALLER, as NPCResidual()'s templated overload supplies the
+       residual's.
+
+       The pair is the point: a caller holds ONE call site for each and gets
+       the batched route when it applies and the element loop when it does
+       not, with no predicate of its own to ask. @a g is
+       `g(element, point, x, y, u)` returning @f$\partial f/\partial u@f$;
+       see NonlinearGradientBatched().
+
+       **Give this the derivative of the SAME law NPCResidual() was given.**
+       Nothing checks it and nothing can -- the two callables are opaque -- so
+       a mismatched pair is a Newton that converges linearly, or onto
+       something else, with every norm looking healthy. That is this branch's
+       oldest recorded failure shape and it is why the two entry points name
+       each other here. */
+   template <typename Integrand>
+   Operator &NPCGradient(const BlockVector &x, const Vector &x_tr, Integrand g)
+   {
+      NPCCheck();
+
+      // Before the batched pass, which reads @a darcy_p as its linearisation
+      // point -- that is what GradAtFields means.
+      darcy_u = x.GetBlock(0);
+      darcy_p = x.GetBlock(1);
+
+#ifdef MFEM_USE_MPI
+      if (ParallelC())
+      {
+         // CanBatchNonlinearGradient() refuses ParallelC() through the
+         // residual predicate, so there is nothing to try here: this is the
+         // element loop and the integrand it evaluates is the integrator's.
+         return ParReducedGradient(MultNlMode::GradAtFields, x_tr);
+      }
+#endif
+      const bool done = NonlinearGradientBatched(g);
+      return ReducedGradient(MultNlMode::GradAtFields, x_tr, done);
+   }
    /// @brief The right-hand side of eq (18) for the trace increment.
    void NPCReduce(const BlockVector &r, const Vector &r_tr,
                   Vector &b_tr) const;
    /// @brief The local increments implied by a trace increment @a dtr.
    void NPCRecover(const BlockVector &r, const Vector &dtr,
                    BlockVector &dx) const;
+
+   /** @brief NPCReduce() for several right-hand sides against one Jacobian.
+
+       One pass over the mesh for all of them rather than one pass each. The
+       element-local solve becomes MultInvBlocked() and every face product
+       becomes a matrix-matrix one; what is actually saved is the traversal --
+       GetElementFaces(), GetFaceElements(), GetCtFaceMatrix(),
+       GetFaceVDofs() and the gathers happen once instead of once per column.
+       The arithmetic on any one column is unchanged. In a build without
+       LAPACK -- where mfem::Mult(DenseMatrix, ...) and LUFactors::Solve()
+       are the native column loops -- that makes the answer BIT-IDENTICAL to
+       the single-vector routine, measured at 0 relative difference on every
+       column at three mesh sizes. With LAPACK the dense products become GEMM
+       against the single-vector GEMV and only round-off agreement is claimed;
+       do not write a bitwise assertion that a LAPACK build would fail.
+
+       **What it is worth, measured rather than argued**: 1.24x end to end on
+       4802 triangles at order 2 with 13 columns, against thirteen calls to
+       the single-vector route, with the trace solve unblocked in both arms
+       (UMFPackSolver does not override ArrayMult, so that leg is identical by
+       construction and this is the two HDG legs alone). 1.36x at 2048
+       elements, 1.15x at 4 columns. A trace solver that DOES block adds to
+       this; see DarcyNPCSolver::ArrayMult().
+
+       Every column must belong to the SAME Jacobian, i.e. to one
+       NPCGradient() call, which is the case this exists for: a bordered,
+       deflated, parameter-continued or adjoint solve has several right-hand
+       sides known at once and one operator. Requested by MEQ for a bordered
+       free-boundary Grad-Shafranov Newton, whose border columns are all
+       known before the first application.
+
+       @a r, @a r_tr and @a b_tr must have the same length. */
+   void NPCReduce(const Array<const BlockVector *> &r,
+                  const Array<const Vector *> &r_tr,
+                  Array<Vector *> &b_tr) const;
+   /// @brief NPCRecover() for several trace increments; see the blocked
+   /// NPCReduce().
+   void NPCRecover(const Array<const BlockVector *> &r,
+                   const Array<const Vector *> &dtr,
+                   Array<BlockVector *> &dx) const;
    ///@}
 
    /** @brief The number of local nonlinear iterations performed, summed over
@@ -2801,6 +3885,31 @@ public:
 
    void SetPotMassNonlinearIntegrator(NonlinearFormIntegrator *pot_integ,
                                       bool own = true);
+
+   /** @brief Add a face constraint that is EVALUATED at every residual and
+       gradient, beside whatever SetConstraintIntegrators() froze.
+
+       The route for a face integrator that is bilinear in the unknowns and
+       whose COEFFICIENT is not: an upwinded convection whose drift velocity
+       is a function of another field of the coupled system moves at every
+       residual, and folding it into @a c_bfi_p assembles it once and then
+       never looks at the coefficient again. Nothing about that is visible --
+       the answer is simply the one the first assembly implied -- and the only
+       way out was Update() + Assemble() + Finalize(), which for a caller
+       measuring it was 92.7 ms against 8.9 ms for the gradient it wanted.
+
+       Unlike SetConstraintIntegrators(), this does NOT clear @a c_bfi_p. The
+       two then hold different halves of the same face term -- the frozen
+       stabilization and the live convection, which is the configuration that
+       occurs -- and Finalize() keeps a copy of the frozen half in
+       @a E_lin_data, @a G_lin_data and @a H_lin_data because the live pass
+       overwrites those blocks.
+
+       @note Call it AFTER SetConstraintIntegrators(), which resets this slot.
+             DarcyForm::EnableHybridization() does, and is the normal caller;
+             set DarcyForm::SetFaceConstraintMode() to ask it to.
+       @note Ownership is taken, as it is for every constraint integrator. */
+   void SetPotConstraintNonlinearIntegrator(NonlinearFormIntegrator *c_pot_integ);
 
    void SetBlockNonlinearIntegrator(BlockNonlinearFormIntegrator *block_integ,
                                     bool own = true);
@@ -2845,6 +3954,31 @@ public:
                    Array<int> &ess_offsets) const;
    /// The interior faces, which is what the batched face assembly covers.
    void InteriorFaceList(Array<int> &flist) const;
+   /** @brief Whether this rank's SHARED faces admit the batched pair route;
+       true in serial and where there are none, so a caller can ask
+       unconditionally. @a residual picks the stricter of the two predicates. */
+   bool SharedNLFacesCanBatch(
+      const Array<NonlinearFormIntegrator*> &integs,
+      const Array<BlockNonlinearFormIntegrator*> &bintegs,
+      bool residual) const;
+   /// The uniformity the pair gather needs, over @a flist at @a ns sides.
+   bool NLFacePairsUniform(const Array<int> &flist, int ns, int LDD,
+                           int LDC) const;
+#ifdef MFEM_USE_MPI
+   /** @brief This rank's shared faces, by LOCAL face index -- the faces
+       ParDarcyForm::AssemblePotHDGSharedFaces() visits, which are exactly the
+       ones InteriorFaceList() cannot see (Mesh::FaceIsInterior() is
+       `Elem2No >= 0` and a shared face has no local Elem2). */
+   void SharedFaceList(Array<int> &flist) const;
+   /** @brief Assemble the SHARED-face potential term with one batched kernel.
+
+       @returns false, having done nothing, whenever it does not apply; the
+       caller then takes the per-face loop. Serial builds and serial runs have
+       no shared faces, so this is a parallel-only route and returns true
+       having done nothing when the list is empty. */
+   bool AssemblePotSharedFaceMatricesBatched();
+   bool CanBatchPotSharedFaceAssembly() const;
+#endif
    NonlinearFormIntegrator* GetPotConstraintNonlinearIntegrator() const { return c_nlfi_p.get(); }
 
    /** @brief The nonlinear flux mass integrator, or NULL.
@@ -3008,6 +4142,47 @@ public:
        Init()'s argument. See @a ess_tdof_list. */
    void SetEssentialBC(const Array<int> &bdr_attr_is_ess);
 
+   /** @brief Boundary attributes whose trace row is a BOUNDARY CONDITION and
+       not the conservativity condition, so the flux constraint is left out of
+       it.
+
+       On an ordinary boundary face the trace row reads
+
+       \verbatim
+           < (F^ + q^) . n , mu >  =  0,
+       \endverbatim
+
+       and the `q^.n` half of it comes from the flux constraint C -- the same
+       block whose transpose puts `<lambda, v.n>` on the FLUX row. A condition
+       that REPLACES the row rather than supplying a datum to it therefore
+       cannot be expressed by any integrator: a boundary face integrator on the
+       potential mass form can add to the row, but it is a form in (p, lambda)
+       and cannot cancel a term in q. This is the asymmetry that lets it:
+       @a C is dropped from the trace row on these attributes while @a C^T
+       stays on the flux row, which is what a boundary condition IS -- the
+       transmission condition is replaced, and the trace still enters the
+       element's local problem exactly as before.
+
+       **The row is then whatever the potential mass form's boundary face
+       integrators put there, and NOTHING ELSE.** A caller that marks an
+       attribute here owes it a complete condition; marking one and supplying
+       no boundary integrator leaves an empty row and a singular system, which
+       is a different failure from the zero-numerical-flux row that an
+       unmarked, un-datumed attribute produces.
+
+       Pass an empty array to clear. Call before Finalize(); the marker is read
+       there and at every trace-row assembly after it.
+
+       The caller this exists for is a CHARACTERISTIC outflow,
+       `B^ = A+_n (u - u^) - A-_n (u_inf - u^)`, which is a condition on the
+       trace alone and carries no viscous flux -- see miniapps/hdg/nsflux.hpp's
+       HDGCharacteristicBdrFlux and the boundary-condition step of
+       navierstokes.cpp. */
+   void SetTraceBCAttributes(const Array<int> &bdr_attr_marker);
+
+   /// The marker SetTraceBCAttributes() was given; empty when none was.
+   const Array<int> &GetTraceBCAttributes() const { return bc_trace_marker; }
+
    /// Specify essential VDOFs of the constraint (trace) space.
    /** Use either SetEssentialBC() or SetEssentialTrueDofs() if possible. */
    void SetEssentialVDofs(const Array<int> &ess_vdofs_list);
@@ -3062,12 +4237,20 @@ public:
    /// Assemble the boundary element matrix A into the hybridized system matrix.
    //void AssembleBdrMatrix(int bdr_el, const DenseMatrix &A);
 
-   /** @brief Does this mesh carry a nonconforming MASTER face with a local
-       slave -- the coarse side of a hanging node?
+   /** @brief Whether the mesh carries a nonconforming MASTER face at all --
+       the coarse side of a hanging node.
 
-       Public because it is the exact trigger of Finalize()'s refusal of a
-       nonlinear FACE constraint on such a mesh, and a caller (or a test) must
-       be able to ask without tripping it. */
+       The gate on every route that assembles a face term in that face's own
+       trace dofs; see GetNCMasterSlaves() for why a master cannot be one of
+       those. O(number of masters) and short-circuits on a conforming mesh.
+
+       Public, and it was private here until the trunk lifted it: on the trunk
+       it is the trigger of Finalize()'s refusal of a nonlinear face
+       constraint on such a mesh, so a caller -- or a test -- has to be able
+       to ask without tripping that. This branch implements the expansion the
+       trunk refuses and admits the configuration, but both branches ask the
+       question the same way, which is the point of lifting the accessor
+       rather than copying it. */
    bool HasNCMasterFaces() const;
 
    /// Finalize the construction of the hybridized matrix.
@@ -3341,6 +4524,27 @@ public:
    /// @a b is the outer residual; @a x comes back as the Newton CORRECTION,
    /// in that solver's convention of x_new = x - correction.
    void Mult(const Vector &b, Vector &x) const override;
+
+   /** @brief Apply the same factored Jacobian to several right-hand sides in
+       one pass.
+
+       The three legs block together: one pass over the mesh in
+       DarcyHybridization::NPCReduce(), one call to the trace solver's
+       ArrayMult(), one pass back in NPCRecover(). A trace solver that
+       overrides ArrayMult() -- MUMPSSolver, SuperLUSolver, STRUMPACKSolver,
+       CuDSSSolver, PardisoSolver -- then walks its factors once as well;
+       Operator::ArrayMult()'s base implementation loops Mult(), so any other
+       solver still works and simply saves nothing in that leg.
+
+       This is the entry point for a bordered, deflated, parameter-continued
+       or adjoint solve, which is where several right-hand sides share one
+       Jacobian. Because it is an Operator method, such a caller is written
+       against Operator and is not tied to hybridized Darcy at all.
+
+       @a X.Size() == 1 forwards to Mult() and allocates nothing, so the
+       single-right-hand-side path is exactly what it was. */
+   void ArrayMult(const Array<const Vector *> &X,
+                  Array<Vector *> &Y) const override;
 
 private:
    Solver &trace_solver;

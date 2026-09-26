@@ -73,10 +73,18 @@ struct LinearOutcome
 {
    TraceMatrix H;
    Vector rhs, flux, pot;
+   /// The rich reconstruction, filled only when @a reconstruct asks for it.
+   Vector ut, u_s, p_s, tr_s;
 };
 
+/// @a integ_thread_safe makes the caller's promise, which is what licenses
+/// the threaded element loop in DarcyForm::ReconstructFluxAndPot(); it is
+/// inert on every other loop here, all of which are already covered.
+/// @a reconstruct additionally runs that post-processing.
 LinearOutcome Assemble(Mesh &mesh, int order, Form form,
-                       DarcyHybridization::AssemblyMode mode)
+                       DarcyHybridization::AssemblyMode mode,
+                       bool integ_thread_safe = false,
+                       bool reconstruct = false)
 {
    const int dim = mesh.Dimension();
 
@@ -138,6 +146,10 @@ LinearOutcome Assemble(Mesh &mesh, int order, Form form,
 
    darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(),
                              ess_flux_tdofs);
+   if (integ_thread_safe)
+   {
+      darcy.GetHybridization()->SetIntegratorsThreadSafe();
+   }
    darcy.GetHybridization()->SetAssemblyMode(mode);
    darcy.Assemble();
 
@@ -163,6 +175,16 @@ LinearOutcome Assemble(Mesh &mesh, int order, Form form,
    darcy.RecoverFEMSolution(X, x, x);
    out.flux = x.GetBlock(0);
    out.pot = x.GetBlock(1);
+
+   if (reconstruct)
+   {
+      GridFunction ut, u_s, p_s, tr_s;
+      darcy.Reconstruct(x, X, ut, u_s, p_s, tr_s);
+      out.ut = ut;
+      out.u_s = u_s;
+      out.p_s = p_s;
+      out.tr_s = tr_s;
+   }
    return out;
 }
 
@@ -263,8 +285,13 @@ struct NLOutcome
    long local_nl_iters = 0;
 };
 
+/// @a integ_thread_safe is a parameter and not a constant so that the case
+/// which checks the REFUSAL can build the identical problem without the
+/// promise; see "A threaded element loop that evaluates an integrator is
+/// refused".
 NLOutcome EvaluateNL(Mesh &mesh, int order,
-                     DarcyHybridization::AssemblyMode mode)
+                     DarcyHybridization::AssemblyMode mode,
+                     bool integ_thread_safe = true)
 {
    const int dim = mesh.Dimension();
    L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
@@ -299,6 +326,14 @@ NLOutcome EvaluateNL(Mesh &mesh, int order,
    // Tight, so the local solve is not itself a source of disagreement.
    dh.SetLocalNLSolver(DarcyHybridization::LSsolveType::Newton, 100, 1e-12,
                        1e-16, -1);
+   // **CubeSource is reentrant, and that is checkable rather than hoped for:
+   // its only member is the read-only `c` and its `shape` is a local, so two
+   // threads inside AssembleElementVector() share nothing.** The HDG face
+   // integrators on Mnl_p are BilinearFormIntegrators and land on the linear
+   // c_bfi_p route, which the element loop never evaluates. So the promise
+   // below is true of this fixture, and without it AssemblyMode::Threaded is
+   // refused -- see the case that checks exactly that.
+   dh.SetIntegratorsThreadSafe(integ_thread_safe);
    dh.SetAssemblyMode(mode);
    darcy.Assemble();
 
@@ -559,6 +594,110 @@ TEST_CASE("A threaded nonlinear element loop is bit-for-bit the serial one",
 #endif
 }
 
+TEST_CASE("The threaded refusal asks which integrators the loop evaluates",
+          "[DarcyHybridization][AssemblyMode]")
+{
+   // The predicate behind the refusal, pinned where it can actually run --
+   // the abort itself needs MFEM_USE_EXCEPTIONS to be catchable and no tree
+   // here sets it, so what is asserted is the DECISION rather than the
+   // MFEM_VERIFY downstream of it.
+   //
+   // WHY THIS IS NOT A FORMALITY. It replaced `!CopyLinearGradBlocks()`,
+   // which was wrong in both directions. Over-refusing aborted "A threaded
+   // nonlinear element loop is bit-for-bit the serial one" above, whose
+   // CubeSource is reentrant and whose fixture was safe -- that routine
+   // declines for LocalOpType::PotNL whatever the integrators are, and meq
+   // reported the same against their own solver before it was noticed here.
+   // Under-refusing was worse and quieter: it asked only on GRADIENT passes,
+   // so every residual pass threaded whatever it liked, and this repository's
+   // own hdgperf was measured at eight threads while evaluating a
+   // VectorMassIntegrator -- one of the three MFEM classes whose scratch is
+   // NOT under #ifndef MFEM_THREAD_SAFE -- once per element.
+   //
+   // THE THIRD ROW IS THE ONE THAT SURPRISED. A face integrator added to the
+   // potential mass NONLINEAR form is usually folded onto the linear c_bfi_p
+   // route, where the element loop never evaluates it. Whether it is depends
+   // on FaceIntegratorsAreLinear(), which also asks whether there is
+   // nonlinearity ELSEWHERE -- so with no nonlinear domain term the same
+   // integrator stays on c_nlfi_p and IS evaluated per face. Measured, not
+   // assumed: the arms below were read out of the live handles.
+   struct Arm { const char *what; bool domain_nl; bool face; bool expect; };
+   const Arm arm = GENERATE(
+                      Arm{"nothing nonlinear",          false, false, false},
+                      Arm{"a nonlinear domain source",  true,  false, true},
+                      Arm{"face integrators only",      false, true,  true});
+   CAPTURE(arm.what, arm.domain_nl, arm.face);
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   L2_FECollection ucoll(1, 2, BasisType::GaussLobatto), pcoll(1, 2);
+   DG_Interface_FECollection tcoll(1, 2);
+   FiniteElementSpace Vh(&mesh, &ucoll, 2), Wh(&mesh, &pcoll), Mh(&mesh, &tcoll);
+   ConstantCoefficient one(1.0);
+   DarcyForm darcy(&Vh, &Wh);
+
+   // On the BILINEAR form, so it is linear and the element loop never
+   // evaluates it however much scratch it holds. That it is a
+   // VectorMassIntegrator is deliberate: the same class on the NONLINEAR
+   // flux mass is what hdgperf was threading.
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+
+   Array<int> all(mesh.bdr_attributes.Max());
+   all = 1;
+   // GetPotentialMassNonlinearForm() CONSTRUCTS the form, so the first arm
+   // must not ask for it at all -- see the accessor's own note.
+   if (arm.domain_nl || arm.face)
+   {
+      NonlinearForm *Mnl_p = darcy.GetPotentialMassNonlinearForm();
+      if (arm.domain_nl) { Mnl_p->AddDomainIntegrator(new CubeSource(1.0)); }
+      if (arm.face)
+      {
+         Mnl_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+         Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0), all);
+      }
+   }
+
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)), all);
+
+   Array<int> ess_flux;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+   DarcyHybridization &dh = *darcy.GetHybridization();
+
+   REQUIRE(dh.ElementLoopEvaluatesIntegrators() == arm.expect);
+
+   // And the promise does not change what the loop DOES, only whether it is
+   // allowed to run threaded. Asserting that keeps the two from being
+   // conflated, which is exactly how the old predicate went wrong.
+   dh.SetIntegratorsThreadSafe(true);
+   REQUIRE(dh.ElementLoopEvaluatesIntegrators() == arm.expect);
+}
+
+TEST_CASE("Integrators are not assumed thread-safe",
+          "[DarcyHybridization][AssemblyMode]")
+{
+   // The default is the safe one, and it is the default that decides what
+   // happens to a caller who never read SetIntegratorsThreadSafe(). Runs in
+   // every build, unlike the two cases above, because it turns nothing on.
+   Mesh mesh = Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL);
+   L2_FECollection ucoll(1, 2), pcoll(1, 2);
+   DG_Interface_FECollection tcoll(1, 2);
+   FiniteElementSpace Vh(&mesh, &ucoll, 2), Wh(&mesh, &pcoll), Mh(&mesh, &tcoll);
+   DarcyForm darcy(&Vh, &Wh);
+   Array<int> ess;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess);
+   DarcyHybridization &dh = *darcy.GetHybridization();
+
+   REQUIRE_FALSE(dh.GetIntegratorsThreadSafe());
+   dh.SetIntegratorsThreadSafe();
+   REQUIRE(dh.GetIntegratorsThreadSafe());
+   dh.SetIntegratorsThreadSafe(false);
+   REQUIRE_FALSE(dh.GetIntegratorsThreadSafe());
+}
+
 TEST_CASE("Serial assembly mode is the default",
           "[DarcyHybridization][AssemblyMode]")
 {
@@ -577,5 +716,147 @@ TEST_CASE("Serial assembly mode is the default",
    darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
 
    REQUIRE(darcy.GetHybridization()->GetAssemblyMode() ==
+           DarcyHybridization::AssemblyMode::Serial);
+}
+
+TEST_CASE("The threaded rich reconstruction is bit-for-bit the serial one",
+          "[DarcyHybridization][AssemblyMode][Reconstruction]")
+{
+#if defined(MFEM_USE_OPENMP) && defined(MFEM_THREAD_SAFE)
+   // See MKLPinnedToOneThread: a bitwise assertion across thread counts
+   // cannot survive MKL re-blocking its own GEMMs, and the local problems
+   // here are dense.
+   const MKLPinnedToOneThread mkl_pinned;
+   const int saved_threads = omp_get_max_threads();
+
+   // WHAT THIS CASE IS ACTUALLY GUARDING, because it is not the obvious
+   // thing. DarcyForm::ReconstructFluxAndPot() solves one local problem per
+   // element whose TRACE is free on every face, so the two elements either
+   // side of an interior face each produce a value for that face's enriched
+   // trace dofs -- and the scatter ASSIGNS. The serial answer is therefore
+   // "whichever element visited the face last", and it is a real dependence:
+   // reversing the element order leaves the enriched flux and potential
+   // identical to 17 digits and moves the enriched trace's norm by about 2%.
+   //
+   // So no colouring can reproduce the serial answer, and the routine
+   // computes in parallel and then REPLAYS the writes serially in element
+   // order. That replay is what this case exists to hold in place, and the
+   // check was falsified rather than argued: run the scatter inside the
+   // parallel region and this case fails on "enriched trace" and on nothing
+   // else -- 7.68e-02 at two threads on the first configuration below, with
+   // ut, u_s and p_s all still bit-identical.
+   //
+   // The RT arm is here because its enriched FLUX space is CONFORMING, so
+   // u_s is face-shared too and the same "last writer wins" formally reaches
+   // it. **It does not, to any size that matters, and that is a measurement
+   // rather than a prediction**: with the scatter raced, RT moves tr_s by
+   // 1.0e+00 to 8.5e+07 and u_s by 1.8e-15 to 6.0e-08 -- round-off against a
+   // trace of that magnitude. The two elements disagree about the trace and
+   // agree about the flux, whose normal component both pin to the same total
+   // flux on the face. The arm earns its place anyway: that RT configuration
+   // carries no potential face constraint, so its local problem is far worse
+   // conditioned than the DG one and its trace is correspondingly enormous,
+   // which makes the equality it still has to satisfy the sharper one.
+   for (Form form : {Form::DG, Form::RT})
+   {
+      for (int order : {0, 1})
+      {
+         Mesh quad = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+         Mesh hex  = Mesh::MakeCartesian3D(2, 2, 2, Element::HEXAHEDRON);
+
+         for (Mesh *mesh : {&quad, &hex})
+         {
+            CAPTURE(int(form), order, mesh->Dimension());
+
+            omp_set_num_threads(1);
+            const LinearOutcome ref =
+               Assemble(*mesh, order, form,
+                        DarcyHybridization::AssemblyMode::Serial, false, true);
+
+            for (int nt : {1, 2, 4, 8})
+            {
+               CAPTURE(nt);
+               omp_set_num_threads(nt);
+               const LinearOutcome got =
+                  Assemble(*mesh, order, form,
+                           DarcyHybridization::AssemblyMode::Threaded, true,
+                           true);
+
+               // The total flux first, and this line changed meaning:
+               // DarcyHybridization::ReconstructTotalFlux() used to be
+               // SERIAL, so a difference here would have said the comparison
+               // was measuring something else entirely. It is threaded now,
+               // in two passes -- faces then element interiors -- so this is
+               // the pin for it and not a control any more.
+               //
+               // **Neither of its passes needs a colouring**, unlike the
+               // three below: a face's dofs of @a ut belong to no other face
+               // and an element's INTERIOR dofs to no other element, so the
+               // destinations are disjoint and the answer cannot depend on
+               // who writes last. What the routine buffers is the WRITE
+               // PATH, not the order -- SetSubVector() is a Write() on the
+               // whole GridFunction.
+               //
+               // **Falsified, both passes separately**, because a race that
+               // does not fire is not a passing test. Sharing the FACE
+               // pass's FaceElementTransformations across threads fails
+               // here at two threads by 2.15 (order 0, 2-D, RT) and nowhere
+               // else; sharing the ELEMENT pass's IsoparametricTransformation
+               // fails here by 1.70 (order 1) and nowhere else. Order 0 does
+               // not see the second because an order-0 total flux has no
+               // element-interior dofs and that pass returns early.
+               RequireSameVector(ref.ut, got.ut, "total flux");
+               RequireSameVector(ref.u_s, got.u_s, "enriched flux");
+               RequireSameVector(ref.p_s, got.p_s, "enriched potential");
+               RequireSameVector(ref.tr_s, got.tr_s, "enriched trace");
+            }
+         }
+      }
+   }
+
+   omp_set_num_threads(saved_threads);
+#else
+   WARN("The threaded reconstruction needs MFEM_USE_OPENMP and "
+        "MFEM_THREAD_SAFE; this build has neither or only one, so nothing "
+        "was checked.");
+#endif
+}
+
+TEST_CASE("The reconstruction threads only when the caller has promised",
+          "[DarcyHybridization][AssemblyMode][Reconstruction]")
+{
+   // The gate is deliberately two conditions, not one. AssemblyMode::Threaded
+   // alone is what every other element loop here takes, and those loops
+   // evaluate only the nonlinear handles; this one additionally evaluates
+   // c_bfi's AssembleFaceMatrix() and c_bfi_p's AssembleHDGFaceMatrix(),
+   // which are LINEAR face integrators and so outside what MultNL()'s audit
+   // ever covered. SetIntegratorsThreadSafe() is where the caller takes
+   // those on, so without it this routine stays serial however the mode is
+   // set -- and a caller who never read any of this keeps the loop they had.
+   //
+   // Checked here rather than inferred, because the two accessors are the
+   // whole gate and a future edit that drops one of them would be silent:
+   // the answers agree either way, which is the point of the case above.
+   Mesh mesh = Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL);
+   L2_FECollection u_coll(0, 2, BasisType::GaussLobatto);
+   L2_FECollection p_coll(0, 2);
+   FiniteElementSpace fes_u(&mesh, &u_coll, 2);
+   FiniteElementSpace fes_p(&mesh, &p_coll);
+   DarcyForm darcy(&fes_u, &fes_p);
+
+   Array<int> ess;
+   DG_Interface_FECollection trace_coll(0, 2);
+   FiniteElementSpace fes_t(&mesh, &trace_coll);
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+
+   DarcyHybridization *dh = darcy.GetHybridization();
+   REQUIRE_FALSE(dh->GetIntegratorsThreadSafe());
+   REQUIRE(dh->GetAssemblyMode() ==
+           DarcyHybridization::AssemblyMode::Serial);
+
+   dh->SetIntegratorsThreadSafe();
+   REQUIRE(dh->GetIntegratorsThreadSafe());
+   // The mode is still Serial, so the promise on its own licenses nothing.
+   REQUIRE(dh->GetAssemblyMode() ==
            DarcyHybridization::AssemblyMode::Serial);
 }

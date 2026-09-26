@@ -150,6 +150,15 @@ struct DarcyHybridization::ResidualCache
    /// nothing: eight Vectors of na*NE / nd*NE / T*NE, which at order 3 on
    /// 48x48 quads is 4.7 MB of new/delete per call.
    Vector u_all, p_all, bu_all, bp_all, x_all, ru_all, rp_all, y_all;
+
+   /** @brief The quadrature tables NonlinearResidualBatched()'s kernel reads,
+       built once and only when that route is asked for.
+
+       One shape table for the mesh, which is what the single-geometry
+       single-dof-count condition buys, against per-element coordinates and
+       weights. @a q_nq is zero until they are built. */
+   int q_nq{0}, q_dim{0};
+   Vector q_shape, q_coord, q_weight;
 };
 
 struct DarcyHybridization::TraceHMap
@@ -185,6 +194,27 @@ struct DarcyHybridization::TraceHMap
        contributing to that (face, face) pair and 1 when it is the other one.
        Indexed `(el*nf + lf2)*nf + lf1`. */
    Array<int> el_slot;
+};
+
+/** @brief What the element-major NPC traversal reads besides the blocks
+    themselves; see CanBatchNPCTraversal().
+
+    Offsets and a mask, never values: the face blocks are read where they
+    live at every call, because E and G move under FaceConstraintMode::Live.
+    Built on the host once, like every other connectivity map here. */
+struct DarcyHybridization::NPCTraversalMap
+{
+   bool ok{false};
+   int nf{0}, nc{0}, na{0}, nd{0};
+   /// BuildElementHFaceMap()'s, without H: per (element, local face), the
+   /// offset of this element's side into Ct_data and into E_data / G_data.
+   Array<int> face_map;
+   /// (NE*nf) 1 where TraceRowIsBC() holds for the face, whose Ct^T term
+   /// NPCReduce() drops.
+   Array<int> bc;
+   /// Per-call workspace, (n, K, NE) each, so a call allocates nothing once
+   /// the column count has been seen.
+   Vector ru_all, rp_all, du_all, dp_all;
 };
 
 DarcyHybridization::~DarcyHybridization()
@@ -247,6 +277,19 @@ void DarcyHybridization::SetConstraintIntegrators(
    c_bfi_p.reset();
    c_nlfi_p.reset();
    c_nlfi.reset(c_integ);
+}
+
+void DarcyHybridization::SetPotConstraintNonlinearIntegrator(
+   NonlinearFormIntegrator *c_pot_integ)
+{
+   // c_bfi_p is deliberately NOT cleared; see the doxygen. c_nlfi is, because
+   // a BLOCK nonlinear face constraint writes the same E, G and H blocks and
+   // the two have never coexisted -- the backup below would have to be shared
+   // three ways and nothing asks for it.
+   MFEM_VERIFY(!c_nlfi, "a block nonlinear face constraint and a live "
+               "potential one write the same blocks; only one of them may be "
+               "set");
+   c_nlfi_p.reset(c_pot_integ);
 }
 
 void DarcyHybridization::SetFluxMassNonlinearIntegrator(
@@ -399,6 +442,12 @@ void DarcyHybridization::Init(const Array<int> &ess_flux_tdof_list)
    Af_data.SetSize(Af_offsets[NE]); Af_data = 0.;
    Af_ipiv.SetSize(Af_f_offsets[NE]);
 
+   // Everything about a restricted flux that does NOT depend on EnableNPC()
+   // having been called yet, so that ConstructC()'s shape guard below reports
+   // a wrong number of equations or a vector-range space as what it is rather
+   // than as a block of the wrong height.
+   CheckRestrictedFluxConfiguration();
+
    // Assemble the constraint matrix C
    ConstructC();
 
@@ -527,6 +576,50 @@ void DarcyHybridization::AssembleFluxMassMatrix(int el, const DenseMatrix &A)
                "flux mass element matrix is " << A.Height() << "x" << A.Width()
                << ", expected " << s << "x" << s
                << " -- see the note above on VectorMassIntegrator's vdim");
+
+   // **A non-finite entry, refused by name, and this is gffp's report.**
+   // It is the whole of what kappa = 0 does: VectorMassIntegrator(1/kappa)
+   // writes infinities, the LU turns them into NaNs, the trace solve returns
+   // NaNs -- and NOTHING SAYS SO. Vector::Norml2() guards its reduction with
+   // `fabs(v) > 0`, which is false for a NaN, so it SKIPS NaN entries and
+   // returns the norm of the remainder; an all-NaN vector reads as exactly 0.
+   // A caller checking a residual norm is therefore told the solve was
+   // perfect. Their measurement: an error norm of NaN, no abort, no exception
+   // and no solver failure flag.
+   //
+   // Here rather than in InvertA(), which is where the asymmetry with
+   // InvertD()'s two MFEM_ABORTs was reported: this is where the value
+   // ARRIVES from the integrator, it is host-resident by construction so no
+   // device sync is forced, it names the coefficient rather than a symptom
+   // three routines downstream, and it runs once per element per assembly
+   // rather than once per Newton step. An O(s^2) scan in front of an O(s^3)
+   // factorisation.
+   //
+   // Finiteness ONLY, and the non-positivity gffp also asked for is
+   // deliberately not checked: this routine ACCUMULATES -- domain integrators
+   // first, then any boundary face integrator -- so it cannot tell which pass
+   // it is looking at, and the flux mass legitimately receives nonsymmetric
+   // additions with no sign property at all (HDGExtensionIntegrator's lifting,
+   // on gf-hdg-subdomains-dev). A check that is right here and wrong on a
+   // sibling branch is worse than no check.
+   for (int j = 0; j < s; j++)
+   {
+      for (int i = 0; i < s; i++)
+      {
+         MFEM_VERIFY(IsFinite(A(i, j)),
+                     "the flux mass element matrix on element " << el
+                     << " has a non-finite entry at (" << i << ", " << j
+                     << "). A VectorMassIntegrator built on 1/kappa produces "
+                     "exactly this from kappa = 0: a direction in which the "
+                     "medium does not diffuse asks for an infinite "
+                     "coefficient. A flux that does not CARRY that direction "
+                     "is what such a problem wants -- see "
+                     "RestrictedVectorDivergenceIntegrator. Left alone this is "
+                     "silent, the NaNs it becomes being invisible to "
+                     "Vector::Norml2().");
+      }
+   }
+
    int Af_el_idx = Af_offsets[el];
 #ifdef MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
    int Ae_el_idx = Ae_offsets[el];
@@ -593,6 +686,25 @@ void DarcyHybridization::AssembleDivMatrix(int el, const DenseMatrix &B)
    const int o = hat_offsets[el];
    const int w = hat_offsets[el+1] - o;
    const int h = Df_f_offsets[el+1] - Df_f_offsets[el];
+
+   // **The shape, and this is a release-build VERIFY rather than an assert.**
+   // The loop below reads B(i, j) over the block it has SIZED, so an element
+   // matrix that is wider than the flux space owns is read as a prefix and
+   // the extra columns are silently discarded. That is not hypothetical: a
+   // scalar-range flux of vdim < sdim assembled with the stock
+   // VectorDivergenceIntegrator -- which sizes its block from
+   // Trans.GetSpaceDim() and not from the space -- returned err_p = 6.8e-01
+   // on a problem whose exact answer is in the discrete space and whose
+   // correct answer is 1.5e-15, with no abort anywhere and CheckFinite() == 0.
+   // One comparison per element per assembly buys the refusal.
+   MFEM_VERIFY(B.Height() == h && B.Width() == w,
+               "the divergence element matrix on element " << el << " is "
+               << B.Height() << " x " << B.Width() << " where the flux and "
+               "potential spaces own " << h << " x " << w << ". A flux space "
+               "carrying fewer components than the mesh has dimensions needs "
+               "RestrictedVectorDivergenceIntegrator, the stock "
+               "VectorDivergenceIntegrator sizing its block from the space "
+               "dimension.");
    int Bf_el_idx = Bf_offsets[el];
 #ifdef MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
    int Be_el_idx = Be_offsets[el];
@@ -1331,10 +1443,17 @@ void DarcyHybridization::PotBdrFaceLists(
 bool DarcyHybridization::CanBatchPotBdrFaceAssembly() const
 {
    if (asm_mode != AssemblyMode::Batched) { return false; }
-   // The same two refusals the interior pass carries, and for the same
-   // reasons: H's destination, and shared faces.
+   // H's destination, which is policy; see CanBatchPotFaceAssembly() for the
+   // decision and for what lifting it would cost.
    if (!NPCEnabled()) { return false; }
-   if (ParallelC()) { return false; }
+
+   /* Parallel was refused here too, "for the same reasons", and on this
+      predicate the shared-face half never applied at all: a boundary face is
+      rank-local by construction -- it has no second element on any rank -- so
+      there is no partition boundary for this list to drop. It was inherited
+      from the interior predicate's wording rather than asked. The interior
+      one is now measured and lifted, and this one is covered by the same
+      case, which asserts bdr_taken beside taken for exactly that reason. */
    if (NumBdrPotConstraintIntegrators() == 0) { return false; }
 
    std::vector<Array<int>> lists;
@@ -1383,18 +1502,61 @@ bool DarcyHybridization::CanBatchPotFaceAssembly() const
 {
    if (asm_mode != AssemblyMode::Batched) { return false; }
 
-   // The kernel writes H into H_data, which is where the per-face route puts
-   // it ONLY under NPC; otherwise that route scatters H into the assembled
-   // sparse matrix and nothing ever reads H_data. Taking the kernel there
-   // would put the face term where the reduced solve does not look. Refused
-   // rather than repaired here, because repairing it is a scatter the kernel
-   // does not have; see ComputeAndAssemblePotFaceMatrix().
+   /* **NPC only, and that is POLICY rather than a defect or a to-do.** The
+      kernel writes H into H_data, which is where the per-face route puts it
+      ONLY under NPC; otherwise that route scatters H straight into the
+      assembled sparse matrix during Assemble() and nothing ever reads H_data
+      (ComputeAndAssemblePotFaceMatrix()), so taking the kernel there would
+      put the face term where the reduced solve does not look.
+
+      Two destinations for one block is what makes this a policy question
+      rather than a missing scatter. Lifting it EITHER way was costed: a
+      second scatter H_data -> H after the kernel serves this predicate and
+      entrenches the split, leaving CanBatchTraceAssembly() refusing for the
+      same reason; unifying on H_data -- AllocH() ungated, the assembly
+      writing H_data always, and ComputeElementH() adding the face block in
+      ComputeHMode::Linear as it already does in Gradient -- removes the split
+      and both refusals at once, at the price of changing the accumulation
+      order of the assembled H for every non-NPC hybridized problem carrying
+      a face constraint, which this suite compares by exact iteration count.
+
+      **The caller's decision is that the non-NPC route is not owed the
+      device path**, which is this branch's standing scope: the job here is to
+      make classic NPC HDG work well, and a finding about the inherited
+      reduced route is recorded where the code is rather than becoming work.
+      So this refusal is where that decision lives, and the paragraph above is
+      the design, kept because the question will be asked again. */
    if (!NPCEnabled()) { return false; }
 
-   // A shared face is not interior by Mesh::FaceIsInterior(), which is what
-   // the face list is built from, so in parallel the kernel would silently
-   // drop every face on a partition boundary.
-   if (ParallelC()) { return false; }
+   /* **Parallel is NOT refused, and the refusal that stood here reasoned from
+      a true premise to a false conclusion.** It read: a shared face is not
+      interior by Mesh::FaceIsInterior(), which is what the face list is built
+      from, so in parallel the kernel would silently drop every face on a
+      partition boundary.
+
+      The premise is right -- FaceIsInterior() is `Elem2No >= 0` and a shared
+      face has no local Elem2 -- and the conclusion does not follow, because
+      the kernel REPLACES DarcyForm::AssemblePotHDGFaces()'s per-face loop and
+      that loop skips faces on exactly the same test. The partition boundary is
+      assembled by a different routine that this does not touch and does not
+      replace: ParDarcyForm::AssemblePotHDGSharedFaces(), a loop over
+      ParMesh::GetSharedFace() reaching ComputeAndAssemblePotFaceMatrix()'s own
+      shared branch. So InteriorFaceList() is not an incomplete list of the
+      faces of the mesh -- it is the exact list of faces the loop being
+      replaced would have visited.
+
+      Measured rather than re-reasoned, because a reading is what the refusal
+      was: "The batched HDG face kernel assembles the per-face operator in
+      parallel" in tests/unit/fem/test_darcy_batched_face.cpp applies both
+      operators to the same two globally-seeded trace vectors on more than one
+      rank. A dropped partition boundary would move exactly the trace rows the
+      ranks share, by O(1) -- an HDG stabilization is the largest term on those
+      rows -- and not by round-off. It reproduces the per-face route.
+
+      The shared faces now have a kernel of their own, and it is a third
+      routine rather than an extension of this list: see
+      CanBatchPotSharedFaceAssembly() and HDGSharedFaceScatterBatched(). This
+      one's list is unchanged and still means what it says. */
 
    Array<BilinearFormIntegrator*> integs;
    PotFaceConstraintIntegrators(integs);
@@ -1414,14 +1576,35 @@ bool DarcyHybridization::CanBatchLocalResidual() const
    // problem, and a precomputed residual is no use to a solve.
    if (!NPCEnabled()) { return false; }
 
-   // Parallel is refused, and the reason is NOT that the kernel needs
-   // anything from a neighbour. It does not: NPCCheck() refuses a conforming
-   // flux space, so every element's flux dofs are its own and this loop is
-   // rank-local exactly as NPCResidual()'s own comment says. It is refused
-   // because it has not been RUN on more than one rank -- this worktree is a
-   // serial build -- and a claim about behaviour on this branch is measured
-   // rather than argued from a code path. Lifting it is a test, not work.
-   if (ParallelU() || ParallelP()) { return false; }
+   /* **Parallel is NOT refused, and the refusal that stood here was a
+      statement about coverage rather than about behaviour.** It read: the
+      kernel needs nothing from a neighbour -- NPCCheck() refuses a conforming
+      flux space, so every element's flux dofs are its own and this loop is
+      rank-local, exactly as NPCResidual()'s own comment says -- and it is
+      declined only because it has never been RUN on more than one rank.
+      Which made lifting it a test, and the test is
+      "The batched local residual reaches an NPC caller in parallel" in
+      tests/unit/fem/test_darcy_batched_residual.cpp.
+
+      It holds. The NPC residual is identical between AssemblyMode::Serial and
+      Batched on two ranks at orders 0, 1 and 2, in all three rows, and the
+      case fails 3 assertions with the refusal restored -- the `taken` half,
+      which is what says the route was reached rather than fallen back to.
+
+      Why it was ever in doubt: BuildElementDofMaps() gathers darcy_u through
+      el_u_dofs, built from GetFDofs() over the LOCAL elements, and the kernel
+      writes one flat slice per local element. Both the element count and the
+      dof numbering move under a partition, so a map carrying a serial
+      assumption would hand the element loop another element's slice -- a
+      wrong answer and not a crash. It carries none: every index in that
+      routine is rank-local by construction.
+
+      Note what is NOT the same question. The face kernels each ask about a
+      LIST of faces, and this one touches no face at all -- the interior
+      kernel's list is exactly what DarcyForm::AssemblePotHDGFaces() would
+      have visited, and the partition boundary has a kernel of its own
+      (CanBatchPotSharedFaceAssembly()). This predicate never had a list to
+      be incomplete. */
 
    if (!m_nlfi) { return false; }
    if (!HDGMixedConductionResidualCanBatch(fes, m_nlfi)) { return false; }
@@ -1483,16 +1666,26 @@ bool DarcyHybridization::CanBatchNLFaceGrad() const
    // loop and are local to it.
    if (!NPCEnabled()) { return false; }
 
-   // A shared face is not Mesh::FaceIsInterior(), so in parallel the pair
-   // list would silently drop every partition boundary.
-   if (ParallelC()) { return false; }
-
    // A system's blocks are field-outermost, which is what byNODES gives and
    // what every integrator here indexes; byVDIM would interleave them.
    if (fes_p.GetVDim() > 1 && fes_p.GetOrdering() != Ordering::byNODES)
    { return false; }
    if (c_fes.GetVDim() > 1 && c_fes.GetOrdering() != Ordering::byNODES)
    { return false; }
+
+   // A LIVE constraint beside a frozen one: the kernel writes E and G for
+   // every interior face at once and knows nothing of the seeding
+   // ConstructGrad() does, so it would drop the frozen half. Refused rather
+   // than taught, the combination being new and the kernel opt-in.
+   if (E_lin_data.Size()) { return false; }
+
+   // A nonconforming MASTER face's coupling reaches the coarse element only
+   // through the master-to-slave transfer, and the pair kernels write one
+   // block per interior face in that face's OWN trace dofs. InteriorFaceList()
+   // does not list masters, so the kernel would not merely misplace the coarse
+   // side's blocks -- it would drop them. Refused rather than taught; the
+   // element loop handles the expansion.
+   if (HasNCMasterFaces()) { return false; }
 
    Array<NonlinearFormIntegrator*> integs;
    Array<BlockNonlinearFormIntegrator*> bintegs;
@@ -1501,7 +1694,68 @@ bool DarcyHybridization::CanBatchNLFaceGrad() const
 
    Array<int> flist;
    InteriorFaceList(flist);
-   return HDGNLFaceGradCanBatch(c_fes, fes_p, &fes, integs, bintegs, flist);
+   if (!HDGNLFaceGradCanBatch(c_fes, fes_p, &fes, integs, bintegs, flist))
+   { return false; }
+
+   /* **Parallel is no longer refused, and unlike the LINEAR face kernel's
+      refusal this one had to be EARNED rather than withdrawn.** It read: a
+      shared face is not Mesh::FaceIsInterior(), so in parallel the pair list
+      would silently drop every partition boundary. That is true here. The
+      element loop these kernels displace skips on `FTr->Elem2No >= 0`, and a
+      shared FaceElementTransformations HAS an Elem2No -- the neighbour's
+      shifted index -- so with batching on the loop would skip exactly the
+      faces InteriorFaceList() cannot contain. The linear kernel's twin of
+      this sentence did not follow because DarcyForm's loop skips on
+      FaceIsInterior() itself; this one does.
+
+      So the lift is a second LIST rather than a predicate change: the shared
+      faces are batched too, one pair per face instead of two, through the
+      same kernels with a ParMesh. A shared face is one-sided from this rank
+      and the element loop always treated it that way -- it never sets
+      `type |= 1` there, Elem1No being the local element -- so a shared face
+      IS a side-0 pair and needs no new arithmetic, only a source of
+      transformations and a side count. That is HDGFacePairSource.
+
+      Measured, and the arms separate the two halves of the claim: lifting
+      this predicate WITHOUT batching the shared faces passes at one rank and
+      fails at two by 2% to 8% relative, which is the drop the refusal named;
+      with them batched the two routes agree to 1e-11 relative at 1, 2, 3 and
+      4 ranks. And the per-pair route this is compared against was itself
+      checked first -- nothing in this tree had run a nonlinear face
+      constraint in parallel -- and is rank-independent to 15 digits. The case
+      is "The batched state-carrying face gradient agrees with the per-pair
+      route in parallel". */
+   return SharedNLFacesCanBatch(integs, bintegs, false);
+}
+
+/** @brief Whether this rank's SHARED faces admit the batched pair route.
+
+    True in serial and true where there are none, so a caller can ask
+    unconditionally. @a residual picks the stricter of the two predicates,
+    exactly as the interior list's caller does. */
+bool DarcyHybridization::SharedNLFacesCanBatch(
+   const Array<NonlinearFormIntegrator*> &integs,
+   const Array<BlockNonlinearFormIntegrator*> &bintegs, bool residual) const
+{
+#ifdef MFEM_USE_MPI
+   if (!ParallelC()) { return true; }
+
+   Array<int> sflist;
+   SharedFaceList(sflist);
+   if (sflist.Size() == 0) { return true; }
+
+   ParMesh *pmesh = c_pfes->GetParMesh();
+   return residual
+          ? HDGNLFaceResidualCanBatch(c_fes, fes_p, &fes, integs, bintegs,
+                                      sflist, pmesh)
+          : HDGNLFaceGradCanBatch(c_fes, fes_p, &fes, integs, bintegs, sflist,
+                                  pmesh);
+#else
+   MFEM_CONTRACT_VAR(integs);
+   MFEM_CONTRACT_VAR(bintegs);
+   MFEM_CONTRACT_VAR(residual);
+   return true;
+#endif
 }
 
 /** @brief The nonlinear interior-face constraint's RESIDUAL for every face at
@@ -1527,11 +1781,21 @@ bool DarcyHybridization::CanBatchNLFaceResidual() const
    NLFaceConstraintIntegrators(integs, bintegs);
    if (integs.Size() + bintegs.Size() == 0) { return false; }
 
-   if (!NPCEnabled() || ParallelC()) { return false; }
+   // Parallel is not refused; see CanBatchNLFaceGrad(), where the shared
+   // list and why it is needed are written up.
+   if (!NPCEnabled()) { return false; }
    if (fes_p.GetVDim() > 1 && fes_p.GetOrdering() != Ordering::byNODES)
    { return false; }
    if (c_fes.GetVDim() > 1 && c_fes.GetOrdering() != Ordering::byNODES)
    { return false; }
+
+   // A nonconforming MASTER face's coupling reaches the coarse element only
+   // through the master-to-slave transfer, and the pair kernels write one
+   // block per interior face in that face's OWN trace dofs. InteriorFaceList()
+   // does not list masters, so the kernel would not merely misplace the coarse
+   // side's blocks -- it would drop them. Refused rather than taught; the
+   // element loop handles the expansion.
+   if (HasNCMasterFaces()) { return false; }
 
    // **A boundary constraint is NOT a refusal, and asking for one was the
    // whole reason this predicate never fired.** Both skip sites -- MultNL()'s
@@ -1551,6 +1815,7 @@ bool DarcyHybridization::CanBatchNLFaceResidual() const
    if (flist.Size() == 0) { return false; }
    if (!HDGNLFaceResidualCanBatch(c_fes, fes_p, &fes, integs, bintegs, flist))
    { return false; }
+   if (!SharedNLFacesCanBatch(integs, bintegs, true)) { return false; }
 
    // The uniformity the pair gather needs, asked here rather than discovered
    // half way through the gather -- MultNL() has already SKIPPED the element
@@ -1560,6 +1825,28 @@ bool DarcyHybridization::CanBatchNLFaceResidual() const
    // CanBatchTraceAssembly() was rewritten for.
    const int LDD = Df_f_offsets[1] - Df_f_offsets[0];
    const int LDC = c_fes.GetFaceElement(flist[0])->GetDof() * c_fes.GetVDim();
+   if (!NLFacePairsUniform(flist, 2, LDD, LDC)) { return false; }
+
+#ifdef MFEM_USE_MPI
+   // The same question of the shared list, at ONE side. Its faces reach the
+   // same gather and the same block sizes, and a rank whose partition makes
+   // them non-uniform must refuse the whole route rather than half of it --
+   // MultNL() has already skipped the element loop's interior face work by
+   // the time the routine runs.
+   if (ParallelC())
+   {
+      Array<int> sflist;
+      SharedFaceList(sflist);
+      if (!NLFacePairsUniform(sflist, 1, LDD, LDC)) { return false; }
+   }
+#endif
+   return true;
+}
+
+/// The uniformity the pair gather needs, over @a flist at @a ns sides a face.
+bool DarcyHybridization::NLFacePairsUniform(const Array<int> &flist, int ns,
+                                            int LDD, int LDC) const
+{
    Mesh *mesh = fes_p.GetMesh();
    Array<int> p_dofs, c_dofs;
    for (int fi = 0; fi < flist.Size(); fi++)
@@ -1570,7 +1857,7 @@ bool DarcyHybridization::CanBatchNLFaceResidual() const
       int el1, el2;
       mesh->GetFaceElements(f, &el1, &el2);
       const int els[2] = { el1, el2 };
-      for (int side = 0; side < 2; side++)
+      for (int side = 0; side < ns; side++)
       {
          const int el = els[side];
          if (el < 0) { return false; }
@@ -1603,62 +1890,83 @@ bool DarcyHybridization::AssembleNLFaceResidualBatched(
    NLFaceConstraintIntegrators(integs, bintegs);
    Array<int> flist;
    InteriorFaceList(flist);
-   const int NF = flist.Size();
-   const int NP = 2 * NF;
    Mesh *mesh = fes_p.GetMesh();
    const int LDD = Df_f_offsets[1] - Df_f_offsets[0];
    const int LDC = c_fes.GetFaceElement(flist[0])->GetDof() * c_fes.GetVDim();
 
-   // The same gather AssembleNLFaceGradBatched() does, and it should be
-   // shared with it the moment either changes.
-   Vector el_state(NP * LDD), tr_state(NP * LDC);
+   // ONE PASS PER LIST, and the shared list is the second. A shared face is
+   // one pair rather than two and its transformations come from the ParMesh;
+   // everything else -- the gather, the kernel, the scatter -- is the same,
+   // which is why HDGFacePairSource exists and a second kernel does not. See
+   // CanBatchNLFaceGrad() for why the partition boundary has to be covered
+   // here rather than left to the element loop.
    Array<int> p_dofs, c_dofs;
-   Vector p_l, x_f;
-   Array<int> pair_el(NP), pair_face(NP);
-   for (int fi = 0; fi < NF; fi++)
+   Vector p_l, x_f, blk;
+   auto pass = [&](const Array<int> &list, int ns, ParMesh *pmesh)
    {
-      const int f = flist[fi];
-      int el1, el2;
-      mesh->GetFaceElements(f, &el1, &el2);
-      const int els[2] = { el1, el2 };
-      c_fes.GetFaceVDofs(f, c_dofs);
-      x.GetSubVector(c_dofs, x_f);
-      for (int side = 0; side < 2; side++)
+      const int NF = list.Size();
+      if (NF == 0) { return; }
+      const int NP = ns * NF;
+
+      // The same gather AssembleNLFaceGradBatched() does, and it should be
+      // shared with it the moment either changes.
+      Vector el_state(NP * LDD), tr_state(NP * LDC);
+      Array<int> pair_el(NP), pair_face(NP);
+      for (int fi = 0; fi < NF; fi++)
       {
-         const int p = 2 * fi + side;
-         const int el = els[side];
-         fes_p.GetElementVDofs(el, p_dofs);
-         darcy_p.GetSubVector(p_dofs, p_l);
-         for (int i = 0; i < LDD; i++) { el_state(p * LDD + i) = p_l(i); }
-         for (int i = 0; i < LDC; i++) { tr_state(p * LDC + i) = x_f(i); }
-         pair_el[p] = el;
-         pair_face[p] = f;
+         const int f = list[fi];
+         int el1, el2;
+         mesh->GetFaceElements(f, &el1, &el2);
+         const int els[2] = { el1, el2 };
+         c_fes.GetFaceVDofs(f, c_dofs);
+         x.GetSubVector(c_dofs, x_f);
+         for (int side = 0; side < ns; side++)
+         {
+            const int p = ns * fi + side;
+            const int el = els[side];
+            fes_p.GetElementVDofs(el, p_dofs);
+            darcy_p.GetSubVector(p_dofs, p_l);
+            for (int i = 0; i < LDD; i++) { el_state(p * LDD + i) = p_l(i); }
+            for (int i = 0; i < LDC; i++) { tr_state(p * LDC + i) = x_f(i); }
+            pair_el[p] = el;
+            pair_face[p] = f;
+         }
       }
-   }
 
-   Vector r_el, r_tr;
-   HDGNLFaceResidualBatched(c_fes, fes_p, &fes, integs, bintegs, flist,
-                            el_state, tr_state, r_el, r_tr);
+      Vector r_el, r_tr;
+      HDGNLFaceResidualBatched(c_fes, fes_p, &fes, integs, bintegs, list,
+                               el_state, tr_state, r_el, r_tr, pmesh);
 
-   // The scatter stays on the host: it is one AddElementVector per pair over
-   // dof lists this routine already has, and the pairs of an element collide
-   // on the potential row exactly as the element loop's faces do. Batching it
-   // wants the (element, local face) maps LinearResidualBatched() uses, which
-   // this route does not build -- a real next step, not a defect.
-   const real_t *pre = r_el.HostRead(), *prt = r_tr.HostRead();
-   Vector blk;
-   for (int p = 0; p < NP; p++)
+      // The scatter stays on the host: it is one AddElementVector per pair
+      // over dof lists this routine already has, and the pairs of an element
+      // collide on the potential row exactly as the element loop's faces do.
+      // Batching it wants the (element, local face) maps
+      // LinearResidualBatched() uses, which this route does not build -- a
+      // real next step, not a defect.
+      const real_t *pre = r_el.HostRead(), *prt = r_tr.HostRead();
+      for (int p = 0; p < NP; p++)
+      {
+         fes_p.GetElementVDofs(pair_el[p], p_dofs);
+         blk.SetSize(LDD);
+         for (int i = 0; i < LDD; i++) { blk(i) = pre[p * LDD + i]; }
+         r_local.GetBlock(1).AddElementVector(p_dofs, blk);
+
+         c_fes.GetFaceVDofs(pair_face[p], c_dofs);
+         blk.SetSize(LDC);
+         for (int i = 0; i < LDC; i++) { blk(i) = prt[p * LDC + i]; }
+         y.AddElementVector(c_dofs, blk);
+      }
+   };
+
+   pass(flist, 2, NULL);
+#ifdef MFEM_USE_MPI
+   if (ParallelC())
    {
-      fes_p.GetElementVDofs(pair_el[p], p_dofs);
-      blk.SetSize(LDD);
-      for (int i = 0; i < LDD; i++) { blk(i) = pre[p * LDD + i]; }
-      r_local.GetBlock(1).AddElementVector(p_dofs, blk);
-
-      c_fes.GetFaceVDofs(pair_face[p], c_dofs);
-      blk.SetSize(LDC);
-      for (int i = 0; i < LDC; i++) { blk(i) = prt[p * LDC + i]; }
-      y.AddElementVector(c_dofs, blk);
+      Array<int> sflist;
+      SharedFaceList(sflist);
+      pass(sflist, 1, c_pfes->GetParMesh());
    }
+#endif
    return true;
 }
 
@@ -1670,55 +1978,80 @@ bool DarcyHybridization::AssembleNLFaceGradBatched(const Vector &x) const
    Array<BlockNonlinearFormIntegrator*> bintegs;
    NLFaceConstraintIntegrators(integs, bintegs);
 
-   Array<int> flist;
+   Array<int> flist, sflist;
    InteriorFaceList(flist);
-   const int NF = flist.Size();
-   if (NF == 0) { return true; }
-   const int NP = 2 * NF;
+#ifdef MFEM_USE_MPI
+   if (ParallelC()) { SharedFaceList(sflist); }
+#endif
+   if (flist.Size() == 0 && sflist.Size() == 0) { return true; }
 
    Mesh *mesh = fes_p.GetMesh();
    const int LDD = Df_f_offsets[1] - Df_f_offsets[0];
-   const int LDC = c_fes.GetFaceElement(flist[0])->GetDof() * c_fes.GetVDim();
-
-   Array<int> D_off(NP), E_off(NP), G_off(NP), H_off(NP);
-   Vector el_state(NP * LDD), tr_state(NP * LDC);
+   const int LDC = c_fes.GetFaceElement(
+                      flist.Size() ? flist[0] : sflist[0])->GetDof() * c_fes.GetVDim();
 
    Array<int> p_dofs, c_dofs;
    Vector p_l, x_f;
-   for (int fi = 0; fi < NF; fi++)
+
+   // ONE PASS PER LIST; the shared list is the second and carries one pair
+   // per face rather than two. See CanBatchNLFaceGrad() for why the partition
+   // boundary has to be covered here rather than left to the element loop,
+   // and HDGFacePairSource for why this is a second list and not a second
+   // kernel.
+   auto pass = [&](const Array<int> &list, int ns, ParMesh *pmesh)
    {
-      const int f = flist[fi];
-      int el1, el2;
-      mesh->GetFaceElements(f, &el1, &el2);
-      const int els[2] = { el1, el2 };
+      const int NF = list.Size();
+      if (NF == 0) { return; }
+      const int NP = ns * NF;
 
-      c_fes.GetFaceVDofs(f, c_dofs);
-      x.GetSubVector(c_dofs, x_f);
-      MFEM_VERIFY(x_f.Size() == LDC, "trace block size is not uniform");
+      Array<int> D_off(NP), E_off(NP), G_off(NP), H_off(NP);
+      Vector el_state(NP * LDD), tr_state(NP * LDC);
 
-      for (int side = 0; side < 2; side++)
+      for (int fi = 0; fi < NF; fi++)
       {
-         const int p = 2 * fi + side;
-         const int el = els[side];
-         MFEM_VERIFY(Df_f_offsets[el+1] - Df_f_offsets[el] == LDD,
-                     "potential block size is not uniform");
+         const int f = list[fi];
+         int el1, el2;
+         mesh->GetFaceElements(f, &el1, &el2);
+         const int els[2] = { el1, el2 };
 
-         D_off[p] = Df_offsets[el];
-         // Side 2's E and G blocks follow side 1's, which is the offset
-         // AssembleHDGGrad() computes from ELEMENT 1's potential dof count.
-         const int eg = side ? (LDC * LDD) : 0;
-         E_off[p] = E_offsets[f] + eg;
-         G_off[p] = G_offsets[f] + eg;
-         H_off[p] = H_offsets[f];
+         c_fes.GetFaceVDofs(f, c_dofs);
+         x.GetSubVector(c_dofs, x_f);
+         MFEM_VERIFY(x_f.Size() == LDC, "trace block size is not uniform");
 
-         fes_p.GetElementVDofs(el, p_dofs);
-         MFEM_VERIFY(p_dofs.Size() == LDD, "potential vdof count is not "
-                     "uniform: " << p_dofs.Size() << " against " << LDD);
-         darcy_p.GetSubVector(p_dofs, p_l);
-         for (int i = 0; i < LDD; i++) { el_state(p * LDD + i) = p_l(i); }
-         for (int i = 0; i < LDC; i++) { tr_state(p * LDC + i) = x_f(i); }
+         for (int side = 0; side < ns; side++)
+         {
+            const int p = ns * fi + side;
+            const int el = els[side];
+            MFEM_VERIFY(Df_f_offsets[el+1] - Df_f_offsets[el] == LDD,
+                        "potential block size is not uniform");
+
+            D_off[p] = Df_offsets[el];
+            // Side 2's E and G blocks follow side 1's, which is the offset
+            // AssembleHDGGrad() computes from ELEMENT 1's potential dof
+            // count -- LDD here, the batched route having already refused a
+            // non-uniform potential block just above. A SHARED
+            // face has no side 2 and AllocEG() sized it for one, so ns == 1
+            // keeps this at zero -- which is where the per-pair route leaves
+            // that face's blocks too.
+            const int eg = side ? (LDC * LDD) : 0;
+            E_off[p] = E_offsets[f] + eg;
+            G_off[p] = G_offsets[f] + eg;
+            H_off[p] = H_offsets[f];
+
+            fes_p.GetElementVDofs(el, p_dofs);
+            MFEM_VERIFY(p_dofs.Size() == LDD, "potential vdof count is not "
+                        "uniform: " << p_dofs.Size() << " against " << LDD);
+            darcy_p.GetSubVector(p_dofs, p_l);
+            for (int i = 0; i < LDD; i++) { el_state(p * LDD + i) = p_l(i); }
+            for (int i = 0; i < LDC; i++) { tr_state(p * LDC + i) = x_f(i); }
+         }
       }
-   }
+
+      HDGNLFaceGradScatterBatched(c_fes, fes_p, &fes, integs, bintegs, list,
+                                  el_state, tr_state, D_off, E_off, G_off,
+                                  H_off, Df_data, E_data, G_data, H_data,
+                                  pmesh);
+   };
 
    // D, E, G and H arrive here from the HOST element loop, which reached them
    // through raw pointers -- and a raw host write does not invalidate a
@@ -1727,9 +2060,10 @@ bool DarcyHybridization::AssembleNLFaceGradBatched(const Vector &x) const
    // OWNERSHIP and not merely a readable copy; see the note there, which
    // carries the measurement. Without that this kernel accumulated onto the
    // previous gradient's device data from the second evaluation onward.
-   HDGNLFaceGradScatterBatched(c_fes, fes_p, &fes, integs, bintegs, flist,
-                               el_state, tr_state, D_off, E_off, G_off, H_off,
-                               Df_data, E_data, G_data, H_data);
+   pass(flist, 2, NULL);
+#ifdef MFEM_USE_MPI
+   if (sflist.Size()) { pass(sflist, 1, c_pfes->GetParMesh()); }
+#endif
 
    // The kernel took D, E, G and H through Vector::ReadWrite(), whose default
    // is on_dev = true, so they come back marked valid on the device -- and
@@ -1794,6 +2128,103 @@ bool DarcyHybridization::AssemblePotFaceMatricesBatched()
    // fault at all and the answer comes back 60% wrong.
    return true;
 }
+
+#ifdef MFEM_USE_MPI
+
+/// This rank's shared faces, by local face index.
+void DarcyHybridization::SharedFaceList(Array<int> &flist) const
+{
+   flist.SetSize(0);
+   if (!ParallelC()) { return; }
+
+   ParMesh *pmesh = c_pfes->GetParMesh();
+   const int nsf = pmesh->GetNSharedFaces();
+   flist.Reserve(nsf);
+   for (int i = 0; i < nsf; i++) { flist.Append(pmesh->GetSharedFace(i)); }
+}
+
+bool DarcyHybridization::CanBatchPotSharedFaceAssembly() const
+{
+   if (asm_mode != AssemblyMode::Batched) { return false; }
+
+   // NPC only, and it is CanBatchPotFaceAssembly()'s policy rather than a
+   // second decision: the kernel writes H into H_data, which is where the
+   // per-face route puts it only under NPC. The design for lifting it, and
+   // the caller's decision not to, are recorded there.
+   if (!NPCEnabled()) { return false; }
+
+   // A serial run of a parallel build has no shared faces and no ParMesh to
+   // ask; the empty list below would say the same thing, one virtual call
+   // later.
+   if (!ParallelC()) { return false; }
+
+   /* **A nonconforming shared face is refused, and this one IS a missing
+      road rather than an inherited wording.** ComputeAndAssemblePotFaceMatrix()
+      carries an NC branch for the slave faces -- AssembleNCSlaveEGFaceMatrix()
+      onto the master's slot, AssembleNCSlaveHFaceMatrix() for the trace block
+      -- and this kernel writes each face's own slot directly, so on a mesh
+      with hanging nodes it would put the slave's blocks where nothing reads
+      them. The element-major loops learned that transfer; these face kernels
+      have not, and CanBatchNLFaceGrad() declines HasNCMasterFaces() for the
+      same reason. Refused on the whole mesh rather than per face because the
+      kernel takes one list. */
+   Mesh *mesh = fes_p.GetMesh();
+   if (mesh->Nonconforming()) { return false; }
+
+   Array<BilinearFormIntegrator*> integs;
+   PotFaceConstraintIntegrators(integs);
+   if (integs.Size() == 0) { return false; }
+
+   Array<int> flist;
+   SharedFaceList(flist);
+   if (flist.Size() == 0) { return false; }
+
+   return HDGSharedFaceScatterCanBatch(c_fes, fes_p, *c_pfes->GetParMesh(),
+                                       integs, flist);
+}
+
+bool DarcyHybridization::AssemblePotSharedFaceMatricesBatched()
+{
+   if (!CanBatchPotSharedFaceAssembly()) { return false; }
+
+   Array<BilinearFormIntegrator*> integs;
+   PotFaceConstraintIntegrators(integs);
+
+   Array<int> flist;
+   SharedFaceList(flist);
+
+   // Vector views carrying the arrays' Memory -- not GetData(), for the
+   // reason on InvertA(): a raw pointer pins the kernel to the host.
+   Vector Ev, Gv, Hv, Dv;
+   Ev.NewMemoryAndSize(E_data.GetMemory(), E_data.Size(), false);
+   Gv.NewMemoryAndSize(G_data.GetMemory(), G_data.Size(), false);
+   Hv.NewMemoryAndSize(H_data.GetMemory(), H_data.Size(), false);
+   Dv.NewMemoryAndSize(Df_data.GetMemory(), Df_data.Size(), false);
+
+   HDGSharedFaceScatterBatched(c_fes, fes_p, *c_pfes->GetParMesh(), integs,
+                               flist, E_offsets, H_offsets, Df_offsets,
+                               Ev, Gv, Hv, Dv);
+
+   E_data.GetMemory().Sync(Ev.GetMemory());
+   G_data.GetMemory().Sync(Gv.GetMemory());
+   H_data.GetMemory().Sync(Hv.GetMemory());
+   Df_data.GetMemory().Sync(Dv.GetMemory());
+   D_empty = false;
+
+   // **The sync IS here, where the interior pass deliberately leaves it to its
+   // caller.** DarcyForm::AssemblePotHDGFaces() runs the interior and boundary
+   // passes back to back and syncs once after both; this pass runs from
+   // ParDarcyForm::AssemblePotHDGSharedFaces(), AFTER that sync has already
+   // happened, and nothing follows it. Leaving it out is not a warning: under
+   // Device("debug") the first host reader faults inside
+   // AssemblePotMassMatrix(), naming neither the array nor the routine that
+   // left it there, and under CUDA it does not fault at all.
+   SyncLocalBlocksToHost();
+
+   return true;
+}
+
+#endif // MFEM_USE_MPI
 
 void DarcyHybridization::ComputeAndAssemblePotBdrFaceMatrix(
    int bface, DenseMatrix &elmat1, Array<int> &vdofs, int skip_zeros)
@@ -2227,54 +2658,49 @@ void DarcyHybridization::AssembleCtSubMatrix(int el, const DenseMatrix &elmat,
    MFEM_ASSERT(row == Af_f_offsets[el+1] - Af_f_offsets[el], "Internal error.");
 }
 
-void DarcyHybridization::AssembleNCSlaveFaceMatrix(int f,
-                                                   face_getter fx_Ct, const DenseMatrix *Ct_,
-                                                   face_getter fx_C, const DenseMatrix *C_,
-                                                   face_getter fx_H, const DenseMatrix *H_)
+/** @brief The transfer matrix from a nonconforming MASTER face's trace dofs
+    to one SLAVE sub-face's, orientation and sign included.
+
+    `I` comes back with the slave's dof count as its height and the master's as
+    its width, so it maps master coefficients to slave ones: the trace function
+    the master carries, restricted to the slave. That direction is what both
+    consumers want -- the linear route compounds a slave block onto the master
+    as `I^T B_s I`, and the element-major nonlinear route evaluates at
+    `I lambda_m` and transfers the result back with `I^T`.
+
+    Returns false when @a slave_face is not a slave, or when its master is a
+    ghost (`>= GetNumFaces()`), which a caller must treat as "nothing to do"
+    rather than as an error.
+
+    **This was extracted rather than written.** It is the block that sat inside
+    AssembleNCSlaveFaceMatrix(), moved out unchanged, and the reason for moving
+    it is the acceptance test for a nonlinear face constraint on a hanging-node
+    mesh: the two routes must agree to round-off, which is a far weaker claim if
+    they build their transfers from two copies of this arithmetic. There is now
+    one copy. */
+bool DarcyHybridization::GetNCSlaveTransfer(int slave_face, DenseMatrix &I,
+                                            int &master_face) const
 {
    const Mesh *mesh = fes.GetMesh();
-#ifdef MFEM_DEBUG
-   int el1, el2, inf1, inf2, nc;
-   mesh->GetFaceElements(f, &el1, &el2);
-   mesh->GetFaceInfos(f, &inf1, &inf2, &nc);
-   MFEM_ASSERT(nc >= 0 && (el2 >= 0 || inf2 >= 0), "Not a slave face");
-#endif
+   if (!mesh->Nonconforming()) { return false; }
 
    const int dim = mesh->Dimension();
    const int num_faces = mesh->GetNumFaces();
    auto &nclist = mesh->ncmesh->GetNCList(dim-1);
    const FiniteElementCollection *c_fec = c_fes.FEColl();
 
-   auto find = nclist.GetMeshIdAndType(f);
-   MFEM_ASSERT(find.type == NCMesh::NCList::MeshIdType::SLAVE, "Not a slave face");
+   auto find = nclist.GetMeshIdAndType(slave_face);
+   if (find.type != NCMesh::NCList::MeshIdType::SLAVE) { return false; }
    const NCMesh::Slave &slave = static_cast<const NCMesh::Slave&>(*find.id);
+   if (slave.master >= num_faces) { return false; }
 
-   if (slave.master >= num_faces) { return; }
+   master_face = slave.master;
 
-#ifdef MFEM_DEBUG
-   mesh->GetFaceElements(slave.master, &el1, &el2);
-   mesh->GetFaceInfos(slave.master, &inf1, &inf2, &nc);
-   MFEM_ASSERT(nc >= 0 && el2 < 0, "Not a master face");
-#endif
    const Geometry::Type geom_m = mesh->GetFaceGeometry(slave.master);
    const Geometry::Type geom_s = slave.Geom();
 
    IsoparametricTransformation T;
-   DenseMatrix Ct_m, C_m, H_m, I, Io;
-
-   // compound the master matrix from the slave ones
-   if (fx_Ct)
-   {
-      fx_Ct(slave.master, Ct_m);
-   }
-   if (fx_C)
-   {
-      fx_C(slave.master, C_m);
-   }
-   if (fx_H)
-   {
-      fx_H(slave.master, H_m);
-   }
+   DenseMatrix Iraw;
 
    const FiniteElement *fe_m = c_fes.GetFaceElement(slave.master);
    switch (geom_m)
@@ -2287,7 +2713,7 @@ void DarcyHybridization::AssembleNCSlaveFaceMatrix(int f,
 
    nclist.OrientedPointMatrix(slave, T.GetPointMat());
    const FiniteElement *fe_s = c_fes.GetFaceElement(slave.index);
-   fe_s->GetTransferMatrix(*fe_m, T, I);
+   fe_s->GetTransferMatrix(*fe_m, T, Iraw);
 
    // get master/slave orientation and DOFs ordering
    int ori_m = 0, ori_s = 0;
@@ -2345,27 +2771,211 @@ void DarcyHybridization::AssembleNCSlaveFaceMatrix(int f,
    if (ori_m || ori_s)
    {
       // reorder the transfer matrix
-      Io.SetSize(I.Height(), I.Width());
+      I.SetSize(Iraw.Height(), Iraw.Width());
 
       Array<int> dofs_m, dofs_s;
       c_fec->SubDofOrder(geom_m, Geometry::Dimension[geom_m], ori_m, dofs_m);
       c_fec->SubDofOrder(geom_s, Geometry::Dimension[geom_s], ori_s, dofs_s);
 
-      for (int j = 0; j < I.Width(); j++)
-         for (int i = 0; i < I.Height(); i++)
+      for (int j = 0; j < Iraw.Width(); j++)
+         for (int i = 0; i < Iraw.Height(); i++)
          {
             const int io_i = UnsignIndex(dofs_s[i]);
             const int io_j = UnsignIndex(dofs_m[j]);
             bool sign = false;
             if (dofs_s[i] < 0) { sign = !sign; }
             if (dofs_m[j] < 0) { sign = !sign; }
-            Io(io_i, io_j) = (sign)?(-I(i,j)):(+I(i,j));
+            I(io_i, io_j) = (sign)?(-Iraw(i,j)):(+Iraw(i,j));
          }
    }
    else
    {
-      // no reordering needed
-      Io.Reset(I.GetData(), I.Height(), I.Width());
+      I = Iraw;
+   }
+   return true;
+}
+
+/** @brief Whether this mesh carries a nonconforming MASTER face.
+
+    The gate for every route that assembles a face term into the face's own
+    trace dofs: a master's term does not live there. O(number of masters),
+    and a conforming mesh answers without touching the NCList. */
+/** @brief Boundary attributes whose trace row is a boundary condition.
+
+    Stored as the marker rather than expanded per face: see the member. The
+    face-to-boundary-element map is forced here rather than left to Finalize(),
+    because a caller may read the flag before then and an empty @a f_2_b would
+    answer "no" for every face. */
+void DarcyHybridization::SetTraceBCAttributes(const Array<int> &bdr_attr_marker)
+{
+   bdr_attr_marker.Copy(bc_trace_marker);
+   // NPCTraversalMap carries a per-face copy of this marker.
+   npc_map.reset();
+   if (bc_trace_marker.Size() > 0 && f_2_b.Size() == 0)
+   {
+      f_2_b = fes.GetMesh()->GetFaceToBdrElMap();
+   }
+}
+
+bool DarcyHybridization::TraceRowIsBC(int face) const
+{
+   if (bc_trace_marker.Size() == 0) { return false; }
+   MFEM_ASSERT(f_2_b.Size() > 0, "the face-to-boundary map is not built");
+   const int be = f_2_b[face];
+   if (be < 0) { return false; }   // interior, or a nonconforming master
+   const int attr = fes.GetMesh()->GetBdrAttribute(be);
+   MFEM_ASSERT(attr >= 1 && attr <= bc_trace_marker.Size(),
+               "boundary attribute " << attr << " is outside the trace-BC "
+               "marker, which is " << bc_trace_marker.Size() << " long");
+   return bc_trace_marker[attr-1] != 0;
+}
+
+bool DarcyHybridization::HasNCMasterFaces() const
+{
+   const Mesh *mesh = fes.GetMesh();
+   if (!mesh->Nonconforming()) { return false; }
+
+   const int dim = mesh->Dimension();
+   const int num_faces = mesh->GetNumFaces();
+   auto &nclist = mesh->ncmesh->GetNCList(dim-1);
+   for (const NCMesh::Master &m : nclist.masters)
+   {
+      if (m.index < num_faces) { return true; }
+   }
+   return false;
+}
+
+/** @brief The slave sub-faces a nonconforming MASTER face is tiled by.
+
+    A master face is the coarse side of a hanging node: Mesh::GenerateNCFaceInfo()
+    leaves it `Elem2No == -1` and `Elem2Inf == -1` with an `NCFace` record, so
+    it looks like a boundary face to anything that tests only for a second
+    element and like an interior face to anything that tests only `NCFace`.
+    Neither is true, and the face term it carries belongs on the slaves.
+
+    @return false, with @a slaves emptied, for every other kind of face -- and
+            for a master whose slaves are all ghosts, which is a parallel
+            configuration this route does not serve. */
+bool DarcyHybridization::GetNCMasterSlaves(int face, Array<int> &slaves) const
+{
+   slaves.SetSize(0);
+
+   const Mesh *mesh = fes.GetMesh();
+   if (!mesh->Nonconforming()) { return false; }
+
+   int el1, el2, inf1, inf2, nc;
+   mesh->GetFaceElements(face, &el1, &el2);
+   mesh->GetFaceInfos(face, &inf1, &inf2, &nc);
+   // The three tests together are what identifies a master and nothing else:
+   // a slave has el2 >= 0, a conforming face has nc < 0, and a ghost slave --
+   // whose master is on another rank -- has inf2 >= 0.
+   if (el2 >= 0 || nc < 0 || inf2 >= 0) { return false; }
+
+   const int dim = mesh->Dimension();
+   const int num_faces = mesh->GetNumFaces();
+   auto &nclist = mesh->ncmesh->GetNCList(dim-1);
+
+   auto find = nclist.GetMeshIdAndType(face);
+   if (find.type != NCMesh::NCList::MeshIdType::MASTER) { return false; }
+   const NCMesh::Master &master = static_cast<const NCMesh::Master&>(*find.id);
+
+   for (int i = master.slaves_begin; i < master.slaves_end; i++)
+   {
+      const int s = nclist.slaves[i].index;
+      // A degenerate slave (< 0) has no face, and a ghost one (>= num_faces)
+      // has no local element -- GenerateNCFaceInfo() skips both, so neither
+      // has the face info an integrator would need.
+      if (s < 0 || s >= num_faces) { continue; }
+      slaves.Append(s);
+   }
+   return slaves.Size() > 0;
+}
+
+/** @brief One slave sub-face of a master face, set up for an element-major
+    nonlinear face integrator.
+
+    Everything the integrator needs that differs from the master: the slave's
+    own two-sided transformation, and the master trace restricted to it. The
+    trace element is the slave's and the caller takes that from
+    `c_fes.GetFaceElement(slave)`.
+
+    **@a x_s is computed as `I lambda_m` and not read out of the prolonged
+    trace vector at the slave's dofs**, though on a conforming trace vector
+    the two are the same number. The point is that the operator is then a
+    function of the master block it was handed, which is what makes the
+    transferred gradient its exact derivative and what lets GradMult apply
+    the assembled blocks to the same input. */
+FaceElementTransformations *DarcyHybridization::SetupNCSlaveFace(
+   int slave, const Vector &x_m, DenseMatrix &I, Vector &x_s,
+   FaceElementTransformations &FTr, IsoparametricTransformation &T1,
+   IsoparametricTransformation &T2) const
+{
+   int master_unused;
+   const bool ok = GetNCSlaveTransfer(slave, I, master_unused);
+   MFEM_ASSERT(ok, "not a slave face with a local master");
+   MFEM_CONTRACT_VAR(ok);
+   MFEM_ASSERT(I.Width() == x_m.Size(), "the master trace block is "
+               << x_m.Size() << " long and the transfer expects "
+               << I.Width());
+
+   x_s.SetSize(I.Height());
+   I.Mult(x_m, x_s);
+
+   fes.GetMesh()->GetFaceElementTransformations(slave, FTr, T1, T2);
+   MFEM_ASSERT(FTr.Elem2No >= 0, "a slave sub-face has two elements");
+   return &FTr;
+}
+
+void DarcyHybridization::AssembleNCSlaveFaceMatrix(int f,
+                                                   face_getter fx_Ct, const DenseMatrix *Ct_,
+                                                   face_getter fx_C, const DenseMatrix *C_,
+                                                   face_getter fx_H, const DenseMatrix *H_)
+{
+   const Mesh *mesh = fes.GetMesh();
+#ifdef MFEM_DEBUG
+   int el1, el2, inf1, inf2, nc;
+   mesh->GetFaceElements(f, &el1, &el2);
+   mesh->GetFaceInfos(f, &inf1, &inf2, &nc);
+   MFEM_ASSERT(nc >= 0 && (el2 >= 0 || inf2 >= 0), "Not a slave face");
+#endif
+
+   const int dim = mesh->Dimension();
+   const int num_faces = mesh->GetNumFaces();
+   auto &nclist = mesh->ncmesh->GetNCList(dim-1);
+   const FiniteElementCollection *c_fec = c_fes.FEColl();
+
+   auto find = nclist.GetMeshIdAndType(f);
+   MFEM_ASSERT(find.type == NCMesh::NCList::MeshIdType::SLAVE, "Not a slave face");
+   const NCMesh::Slave &slave = static_cast<const NCMesh::Slave&>(*find.id);
+
+   if (slave.master >= num_faces) { return; }
+
+#ifdef MFEM_DEBUG
+   mesh->GetFaceElements(slave.master, &el1, &el2);
+   mesh->GetFaceInfos(slave.master, &inf1, &inf2, &nc);
+   MFEM_ASSERT(nc >= 0 && el2 < 0, "Not a master face");
+#endif
+   DenseMatrix Ct_m, C_m, H_m, Io;
+
+   // compound the master matrix from the slave ones
+   if (fx_Ct)
+   {
+      fx_Ct(slave.master, Ct_m);
+   }
+   if (fx_C)
+   {
+      fx_C(slave.master, C_m);
+   }
+   if (fx_H)
+   {
+      fx_H(slave.master, H_m);
+   }
+
+   {
+      int master_unused;
+      const bool ok = GetNCSlaveTransfer(f, Io, master_unused);
+      MFEM_ASSERT(ok, "not a slave face with a local master");
+      MFEM_CONTRACT_VAR(ok);
    }
 
    if (c_fes.GetVDim() > 0)
@@ -2453,6 +3063,40 @@ void DarcyHybridization::AssembleNCSlaveHFaceMatrix(int face,
    [this](int f, DenseMatrix &m) { GetHFaceMatrix(f, m); }, &H);
 }
 
+/** @brief The flux-constraint element matrix has to have the shape
+    ConstructC() sized for, and until this existed nothing checked it.
+
+    AssembleCtSubMatrix() reads `elmat(i + ioff, j)` with @a ioff the FIRST
+    element's hat size, so an element matrix laid out at a larger stride --
+    which is what the stock NormalTraceJumpIntegrator produces for a flux
+    space of `vdim < dim`, it indexing its rows by the mesh dimension -- puts
+    element 2's block on top of element 1's second component. Measured: the
+    answer comes back finite, unflagged and 100% wrong. Once per face at
+    assembly.
+
+    The expected height is `(nd1 + nd2) * fes.GetVDim()` and that spelling is
+    right for both range types: a scalar-range space of vdim m owns
+    `GetDof() * m` per element, and an H(div) element owns `GetDof()` against
+    a vdim of 1. */
+static void CheckConstraintBlockShape(const DenseMatrix &elmat,
+                                      const FiniteElement &fe1,
+                                      const FiniteElement &fe2,
+                                      const FaceElementTransformations &FTr,
+                                      int flux_vdim, int c_size, int face)
+{
+   const int nd1 = fe1.GetDof();
+   const int nd2 = (FTr.Elem2No >= 0) ? fe2.GetDof() : 0;
+   const int expect = (nd1 + nd2) * flux_vdim;
+   MFEM_VERIFY(elmat.Height() == expect && elmat.Width() == c_size,
+               "the flux constraint element matrix on face " << face << " is "
+               << elmat.Height() << " x " << elmat.Width() << " where the flux "
+               "and trace spaces own " << expect << " x " << c_size << ". A "
+               "flux space carrying fewer components than the mesh has "
+               "dimensions needs RestrictedNormalTraceJumpIntegrator, the "
+               "stock NormalTraceJumpIntegrator indexing its rows by the mesh "
+               "dimension.");
+}
+
 void DarcyHybridization::ConstructC()
 {
    Mesh *mesh = fes.GetMesh();
@@ -2505,6 +3149,9 @@ void DarcyHybridization::ConstructC()
 
          c_bfi->AssembleFaceMatrix(*c_fes.GetFaceElement(f),
                                    *fe1, *fe2, *FTr, elmat);
+         CheckConstraintBlockShape(elmat, *fe1, *fe2, *FTr, fes.GetVDim(),
+                                   c_fes.GetFaceElement(f)->GetDof()
+                                   * c_fes.GetVDim(), f);
          // zero-out small elements in elmat
          elmat.Threshold(mtol * elmat.MaxMaxNorm());
 
@@ -2533,6 +3180,9 @@ void DarcyHybridization::ConstructC()
 
             c_bfi->AssembleFaceMatrix(*c_fes.GetFaceElement(f),
                                       *fe1, *fe2, *FTr, elmat);
+            CheckConstraintBlockShape(elmat, *fe1, *fe2, *FTr, fes.GetVDim(),
+                                      c_fes.GetFaceElement(f)->GetDof()
+                                      * c_fes.GetVDim(), f);
             // zero-out small elements in elmat
             elmat.Threshold(mtol * elmat.MaxMaxNorm());
 
@@ -2590,6 +3240,9 @@ void DarcyHybridization::ConstructC()
 
                boundary_constraint_integs[k]->AssembleFaceMatrix(*face_el, *fe1, *fe2, *FTr,
                                                                  elmat);
+               CheckConstraintBlockShape(elmat, *fe1, *fe2, *FTr, fes.GetVDim(),
+                                         face_el->GetDof() * c_fes.GetVDim(),
+                                         iface);
                // zero-out small elements in elmat
                elmat.Threshold(mtol * elmat.MaxMaxNorm());
 
@@ -2857,7 +3510,7 @@ int DarcyHybridization::AssemblyChunkSize(int NE) const
    // chunks is not the synchronisation point.
    int chunk = 256;
 #ifdef MFEM_USE_OPENMP
-   if (asm_mode == AssemblyMode::Threaded)
+   if (ThreadHostLoops())
    {
       chunk = std::max(chunk, 8 * omp_get_max_threads());
    }
@@ -3016,14 +3669,14 @@ void HDGPackElementH(const Vector &Hfull, int nc, int nf, int nel,
    });
 }
 
-bool DarcyHybridization::FactorElementsBatched(ComputeHMode mode,
-                                               Vector &AiBt_all) const
+bool DarcyHybridization::BatchedLocalFactorStorage(int &na, int &nd) const
 {
+   na = nd = 0;
    if (lfac_mode != LocalFactorMode::Batched) { return false; }
 
    const int NE = fes.GetNE();
-   const int na = UniformBlockSize(Af_f_offsets, NE);
-   const int nd = UniformBlockSize(Df_f_offsets, NE);
+   na = UniformBlockSize(Af_f_offsets, NE);
+   nd = UniformBlockSize(Df_f_offsets, NE);
    // The same STORAGE conditions CanBatchLocalSolve() asks for, and for the
    // same reason: what the DenseTensor views need is one block size and the
    // el*n*n layout, not a particular local operator. A zero size is uniform
@@ -3033,6 +3686,133 @@ bool DarcyHybridization::FactorElementsBatched(ComputeHMode mode,
        Df_data.Size() != Df_offsets.Last() ||
        Bf_data.Size() != Bf_offsets.Last()) { return false; }
 
+   return true;
+}
+
+/** @brief The blocks of ComputeElementH() that do not move across a Newton
+    loop; see the declaration for which they are and why.
+
+    Laid out per element with a base offset and a running pointer, rather than
+    one offset array per face, because the fill and the read walk the faces in
+    the same order and a running pointer is then exact whatever the widths.
+    That matters: a per-face trace width is not constant under p-adaptivity. */
+struct DarcyHybridization::CondensationCache
+{
+   Array<int> aict_el;   ///< element -> base offset into AiCt_all
+   Array<int> bc_el;     ///< element -> base offset into BAiCt_all / CAiBt_all
+   Array<int> pair_el;   ///< element -> base offset into CAiCt_all
+   Vector AiBt_all;      ///< A^-1 (-/+B^T), na*nd per element
+   Vector AiCt_all;      ///< A^-1 C^T, na*nc per element face
+   Vector BAiCt_all;     ///< B A^-1 C^T - E, nd*nc per element face
+   Vector CAiBt_all;     ///< C A^-1 B^T + G, nc*nd per element face
+   Vector CAiCt_all;     ///< C A^-1 C^T, nc*nc per element face PAIR
+   Array<char> filled;   ///< per element; the loop fills its own slice
+   /** @brief Whether @a AiBt_all is filled, which is a SEPARATE question from
+       @a filled and needs its own flag.
+
+       @a filled is per element and is about the face half, written at the end
+       of ComputeElementH(). FactorElementsBatched() fills AiBt for the whole
+       mesh in one call and never reaches that loop, so one flag cannot serve
+       both: a batched factorisation would otherwise have to claim the face
+       products it has not computed. */
+   bool aibt_filled = false;
+
+   /** @brief The face-pair half again, in the BATCHED route's layout.
+
+       Separate buffers rather than shared ones, and the reason is layout and
+       not caution. The serial route stores a face's block at
+       `cofs[f]*<rows>` -- a concatenation of nf blocks -- while the kernel
+       wants one (rows, T, nel) tensor per chunk, whose column j spans every
+       face. For BAiCt the two coincide; for C A^-1 B^T + G and for the pair
+       block they do not, and converting between them every gradient would
+       cost more than the solve being saved. Only one of the two routes ever
+       runs for a given mesh, so only one set is ever filled.
+
+       What is kept is what does NOT move across a Newton loop: the bracket
+       (B A^-1 C^T - E) before S^-1 is applied to it, (C A^-1 B^T + G), and
+       -C A^-1 C^T before the state-dependent product is added on top. The
+       Schur solve and that product are all a replayed gradient does. */
+   Vector bt_bracket;    ///< (nd, T) per element
+   Vector bt_CAiBt;      ///< (T, nd) per element
+   Vector bt_Hconst;     ///< (T, T) per element, -C A^-1 C^T only
+   Array<char> bt_filled;///< per element; a chunk fills its own slice
+
+   /// Size the batched slices for this mesh, once; @a T is nf*nc.
+   void SizeBatched(int NE, int nd, int T)
+   {
+      if (bt_filled.Size() == NE &&
+          bt_bracket.Size() == NE*nd*T &&
+          bt_CAiBt.Size() == NE*T*nd &&
+          bt_Hconst.Size() == NE*T*T) { return; }
+      /* **The MemoryType is named, and UseDevice() is not enough to get it.**
+         Vector::SetSize(int) PRESERVES the memory type it already has --
+         MemoryType::HOST on a fresh Vector -- and UseDevice() sets a flag
+         without changing it, so the buffer comes out an unregistered host
+         block. An alias Memory into an unregistered base is unregistered too,
+         and Memory::CopyFrom() then takes its `neither is Registered` branch,
+         which is a straight memcpy between two host pointers. Under
+         Device("debug") one of those pages is protected and it segfaults.
+
+         Measured rather than reasoned, and it took a backtrace: with
+         UseDevice() alone this faults on the REPLAY at
+         `Hfull = Hconst_c`, and at order 0 it silently returns a trace
+         operator of 24 nonzeros where the first gradient gave 132. With no
+         Device configured GetDeviceMemoryType() is HOST, so a host build
+         allocates exactly as it did before. */
+      const MemoryType dmt = Device::GetDeviceMemoryType();
+      bt_bracket.UseDevice(true);
+      bt_CAiBt.UseDevice(true);
+      bt_Hconst.UseDevice(true);
+      bt_bracket.SetSize(NE*nd*T, dmt);
+      bt_CAiBt.SetSize(NE*T*nd, dmt);
+      bt_Hconst.SetSize(NE*T*T, dmt);
+      bt_filled.SetSize(NE);
+      bt_filled = 0;
+   }
+};
+
+// Defined here rather than beside SerialHWorkspace because
+// FactorElementsBatched() below reads it: the batched factorisation
+// fills the cache's AiBt now instead of a local of ComputeH().
+namespace
+{
+/** @brief How many times FactorElementsBatched() has actually SOLVED for
+    A^-1(-/+B^T), as against replaying it from the condensation cache.
+
+    File static rather than a member, for the reason GetComputeHTime()'s
+    accumulator gives: a data member here is a class-layout change that every
+    translation unit including mfem.hpp sees. It exists because a cache cannot
+    be told from a recomputation by its answer -- that is what a cache IS --
+    so the only way to know the replay fires is to count. */
+long &BatchedAiBtSolves() { static long n = 0; return n; }
+/// The same, for the batched face-pair route's constant products.
+long &BatchedFaceFills() { static long n = 0; return n; }
+}
+
+long DarcyHybridization::GetBatchedAiBtSolves()
+{
+   return BatchedAiBtSolves();
+}
+
+long DarcyHybridization::GetBatchedFaceFills()
+{
+   return BatchedFaceFills();
+}
+
+void DarcyHybridization::ResetBatchedCacheCounts()
+{
+   BatchedAiBtSolves() = 0;
+   BatchedFaceFills() = 0;
+}
+
+bool DarcyHybridization::FactorElementsBatched(ComputeHMode mode,
+                                               Vector &AiBt_all,
+                                               CondensationCache *cc) const
+{
+   int na, nd;
+   if (!BatchedLocalFactorStorage(na, nd)) { return false; }
+
+   const int NE = fes.GetNE();
    const bool gradient = (mode != ComputeHMode::Linear);
    // Where the Schur complement goes -- the question ComputeElementH() asks,
    // and for the reason written there: in FluxNL, Df_data holds the factored
@@ -3055,19 +3835,34 @@ bool DarcyHybridization::FactorElementsBatched(ComputeHMode mode,
    // AiBt = A^-1 times the negated (0,1) block, one element's (na, nd) block
    // at Bf_offsets[el] -- the same slot B fills transposed, and the shape Bnl
    // is already stored in.
-   AiBt_all.SetSize(na*nd*NE);
-   AiBt_all.UseDevice(true);
-   TransposeBlocksScaled(Bf_data, na, nd, NE, (bsym)?(1.):(-1.), AiBt_all);
-   if (gradient && !Bnl_empty && Bnl_data.Size() == Bf_offsets.Last())
+   //
+   // **And it does not move across a Newton loop when @a cc says so**, which
+   // is the whole of the cache's overlap with this routine: A is constant
+   // under PotNL (nothing above refactors it) and B is the linear divergence
+   // block, so this product is state-independent and the caller has handed us
+   // its own storage to leave it in. CanCacheCondensation() requires
+   // Bnl_empty, so the subtraction below cannot be live when @a cc is.
+   if (!cc || !cc->aibt_filled)
    {
-      // The guard GetBnlMatrix() applies per element, applied once -- neither
-      // half of it depends on the element.
-      Vector Bnl_v;
-      Bnl_v.NewMemoryAndSize(Bnl_data.GetMemory(), Bnl_data.Size(), false);
-      Bnl_v.UseDevice(true);
-      AiBt_all -= Bnl_v;
+      MFEM_ASSERT(!cc || Bnl_empty,
+                  "a cached AiBt cannot carry a state-dependent (0,1) block");
+      AiBt_all.SetSize(na*nd*NE);
+      AiBt_all.UseDevice(true);
+      TransposeBlocksScaled(Bf_data, na, nd, NE, (bsym)?(1.):(-1.), AiBt_all);
+      if (gradient && !Bnl_empty && Bnl_data.Size() == Bf_offsets.Last())
+      {
+         // The guard GetBnlMatrix() applies per element, applied once --
+         // neither half of it depends on the element.
+         Vector Bnl_v;
+         Bnl_v.NewMemoryAndSize(Bnl_data.GetMemory(), Bnl_data.Size(), false);
+         Bnl_v.UseDevice(true);
+         AiBt_all -= Bnl_v;
+      }
+      BatchedLinAlg::LUSolve(A, Af_ipiv, AiBt_all);
+      BatchedAiBtSolves()++;
+      if (cc) { cc->aibt_filled = true; }
    }
-   BatchedLinAlg::LUSolve(A, Af_ipiv, AiBt_all);
+   MFEM_ASSERT(AiBt_all.Size() == na*nd*NE, "the replayed AiBt is the wrong size");
 
    // Construct and decompose the Schur complement
    // The (1,0) role. This B multiplies A^-1 B^T from the LEFT, so on a
@@ -3156,7 +3951,7 @@ bool DarcyHybridization::BuildElementHFaceMap(int na, int nd, bool with_h,
 void DarcyHybridization::ComputeElementsHBatched(
    ComputeHMode mode, int el_0, int nel, int na, int nd, int nf, int nc,
    const Vector &AiBt_all, const Array<int> &face_map,
-   ElementHWorkspace &ws, Vector &Hel) const
+   ElementHWorkspace &ws, Vector &Hel, CondensationCache *cc) const
 {
    const bool gradient = (mode != ComputeHMode::Linear);
    const bool with_eg = (c_bfi_p || mode == ComputeHMode::Gradient);
@@ -3203,52 +3998,113 @@ void DarcyHybridization::ComputeElementsHBatched(
    // enough is free; see ElementHWorkspace for what making these locals cost.
    Vector &Ct_el = ws.Ct, &AiCt = ws.AiCt, &BAiCt = ws.BAiCt,
            &CAiBt = ws.CAiBt, &Hfull = ws.Hfull;
-   Ct_el.SetSize(na*T*nel);
-   AiCt.SetSize(na*T*nel);
    BAiCt.SetSize(nd*T*nel);
    CAiBt.SetSize(T*nd*nel);
    Hfull.SetSize(T*T*nel);
 
-   HDGGatherFaceCols(Ct_data, face_map, 0, na, nc, nf, el_0, nel, Ct_el);
-
-   // A^-1 C^T, for every face of every element of the chunk in one solve.
-   AiCt = Ct_el;
-   BatchedLinAlg::LUSolve(A, A_ipiv, AiCt);
-
-   // S^-1 (B A^-1 C^T - E). The subtraction is its own pass and is NOT folded
-   // into the AddMult's beta: AddMult scales y before accumulating, so a
-   // pre-loaded -E would have the product summed on top of it, where the
-   // element loop sums the product and then subtracts. See MultInvBatched().
-   BatchedLinAlg::AddMult(B, AiCt, BAiCt, 1.0, 0.0);
-   if (with_eg)
+   /** **The chunk's slices of the condensation cache.** Alias Memory views
+       and never GetData(): a raw host pointer into a buffer a kernel wrote
+       is the defect this file records twice, and every read and write below
+       is a whole-Vector assignment, which Vector::operator= performs on
+       whichever side the data is valid -- it calls Write() on the destination
+       when either side has UseDevice, so a device build copies device to
+       device and a host build copies on the host. Neither route ever takes an
+       address here. */
+   Vector bracket_c, CAiBt_c, Hconst_c;
+   bool replay = false;
+   if (cc)
    {
-      Vector &E_el = ws.EG;
-      E_el.SetSize(nd*T*nel);
-      HDGGatherFaceCols(E_data, face_map, 1, nd, nc, nf, el_0, nel, E_el);
-      BAiCt -= E_el;
+      cc->SizeBatched(fes.GetNE(), nd, T);
+      Memory<real_t> br_mem(cc->bt_bracket.GetMemory(), el_0*nd*T, nel*nd*T);
+      bracket_c.NewMemoryAndSize(br_mem, nel*nd*T, false);
+      bracket_c.UseDevice(true);
+      Memory<real_t> cb_mem(cc->bt_CAiBt.GetMemory(), el_0*T*nd, nel*T*nd);
+      CAiBt_c.NewMemoryAndSize(cb_mem, nel*T*nd, false);
+      CAiBt_c.UseDevice(true);
+      Memory<real_t> hc_mem(cc->bt_Hconst.GetMemory(), el_0*T*T, nel*T*T);
+      Hconst_c.NewMemoryAndSize(hc_mem, nel*T*T, false);
+      Hconst_c.UseDevice(true);
+      // Keyed on the chunk's first element. Chunk boundaries are a function
+      // of the mesh size alone (AssemblyChunkSize), so they are the same on
+      // every gradient and a chunk is filled or not as a whole.
+      replay = (cc->bt_filled[el_0] != 0);
    }
+
+   if (!replay)
+   {
+      Ct_el.SetSize(na*T*nel);
+      AiCt.SetSize(na*T*nel);
+
+      HDGGatherFaceCols(Ct_data, face_map, 0, na, nc, nf, el_0, nel, Ct_el);
+
+      // A^-1 C^T, for every face of every element of the chunk in one solve.
+      AiCt = Ct_el;
+      BatchedLinAlg::LUSolve(A, A_ipiv, AiCt);
+
+      // S^-1 (B A^-1 C^T - E). The subtraction is its own pass and is NOT
+      // folded into the AddMult's beta: AddMult scales y before accumulating,
+      // so a pre-loaded -E would have the product summed on top of it, where
+      // the element loop sums the product and then subtracts. See
+      // MultInvBatched().
+      BatchedLinAlg::AddMult(B, AiCt, BAiCt, 1.0, 0.0);
+      if (with_eg)
+      {
+         Vector &E_el = ws.EG;
+         E_el.SetSize(nd*T*nel);
+         HDGGatherFaceCols(E_data, face_map, 1, nd, nc, nf, el_0, nel, E_el);
+         BAiCt -= E_el;
+      }
+      // The BRACKET, taken before S^-1 is applied to it: S moves with D and
+      // this does not.
+      if (cc) { bracket_c = BAiCt; }
+   }
+   else
+   {
+      BAiCt = bracket_c;
+   }
+
    BatchedLinAlg::LUSolve(S, S_ipiv, BAiCt);
 
-   // The tensor views of the two products come after the writes that fill
-   // them, and that is load-bearing on a device: a DenseTensor holds a COPY
-   // of the Memory, so it carries the validity flags as they stood when it
-   // was made. FactorElementsBatched() states the same thing from the other
-   // end, where it has to Sync() back.
-   DenseTensor Ct_t;
-   Ct_t.NewMemoryAndSize(Ct_el.GetMemory(), na, T, nel, false);
-
-   // -C A^-1 C^T
-   BatchedLinAlg::AddMult(Ct_t, AiCt, Hfull, 1.0, 0.0, BatchedLinAlg::Op::T);
-   Hfull.Neg();
-
-   // C A^-1 B^T + G
-   BatchedLinAlg::AddMult(Ct_t, AiBt, CAiBt, 1.0, 0.0, BatchedLinAlg::Op::T);
-   if (with_eg)
+   if (!replay)
    {
-      Vector &G_el = ws.EG;
-      G_el.SetSize(T*nd*nel);
-      HDGGatherFaceRows(G_data, face_map, 1, nc, nd, nf, el_0, nel, G_el);
-      CAiBt += G_el;
+      // The tensor views of the two products come after the writes that fill
+      // them, and that is load-bearing on a device: a DenseTensor holds a
+      // COPY of the Memory, so it carries the validity flags as they stood
+      // when it was made. FactorElementsBatched() states the same thing from
+      // the other end, where it has to Sync() back.
+      DenseTensor Ct_t;
+      Ct_t.NewMemoryAndSize(Ct_el.GetMemory(), na, T, nel, false);
+
+      // -C A^-1 C^T
+      BatchedLinAlg::AddMult(Ct_t, AiCt, Hfull, 1.0, 0.0, BatchedLinAlg::Op::T);
+      Hfull.Neg();
+      // Snapshot HERE and not after the product below, so that a replayed
+      // chunk adds the state-dependent term to the same starting value in the
+      // same order. Folding the H diagonal in as well would reassociate a
+      // three-term sum and cost the bitwise agreement with the element loop
+      // that test_darcy_batched_factor.cpp asserts.
+      if (cc) { Hconst_c = Hfull; }
+
+      // C A^-1 B^T + G
+      BatchedLinAlg::AddMult(Ct_t, AiBt, CAiBt, 1.0, 0.0, BatchedLinAlg::Op::T);
+      if (with_eg)
+      {
+         Vector &G_el = ws.EG;
+         G_el.SetSize(T*nd*nel);
+         HDGGatherFaceRows(G_data, face_map, 1, nc, nd, nf, el_0, nel, G_el);
+         CAiBt += G_el;
+      }
+      if (cc)
+      {
+         CAiBt_c = CAiBt;
+         for (int e = el_0; e < el_0 + nel; e++) { cc->bt_filled[e] = 1; }
+         BatchedFaceFills()++;
+      }
+   }
+   else
+   {
+      Hfull = Hconst_c;
+      CAiBt = CAiBt_c;
    }
 
    DenseTensor CAiBt_t;
@@ -3292,29 +4148,9 @@ struct DarcyHybridization::SerialHWorkspace
        not live, which owns that buffer itself; BAiCt_all always is, the S
        solve being in place and the cache's bracket having to survive it. */
    Vector AiCt_all, BAiCt_all;
-
    Array<int> cofs;     ///< where each face's block starts in @a CAiBt_all
 };
 
-/** @brief The blocks of ComputeElementH() that do not move across a Newton
-    loop; see the declaration for which they are and why.
-
-    Laid out per element with a base offset and a running pointer, rather than
-    one offset array per face, because the fill and the read walk the faces in
-    the same order and a running pointer is then exact whatever the widths.
-    That matters: a per-face trace width is not constant under p-adaptivity. */
-struct DarcyHybridization::CondensationCache
-{
-   Array<int> aict_el;   ///< element -> base offset into AiCt_all
-   Array<int> bc_el;     ///< element -> base offset into BAiCt_all / CAiBt_all
-   Array<int> pair_el;   ///< element -> base offset into CAiCt_all
-   Vector AiBt_all;      ///< A^-1 (-/+B^T), na*nd per element
-   Vector AiCt_all;      ///< A^-1 C^T, na*nc per element face
-   Vector BAiCt_all;     ///< B A^-1 C^T - E, nd*nc per element face
-   Vector CAiBt_all;     ///< C A^-1 B^T + G, nc*nd per element face
-   Vector CAiCt_all;     ///< C A^-1 C^T, nc*nc per element face PAIR
-   Array<char> filled;   ///< per element; the loop fills its own slice
-};
 
 bool DarcyHybridization::CanCacheCondensation() const
 {
@@ -3337,9 +4173,27 @@ bool DarcyHybridization::CanCacheCondensation() const
    if (!boundary_constraint_pot_nonlin_integs.empty()) { return false; }
    if (!boundary_constraint_nonlin_integs.empty()) { return false; }
 
-   // The batched factorisation owns AiBt and the Schur complement itself and
-   // hands them in; caching underneath it would be two owners of one buffer.
-   if (lfac_mode == LocalFactorMode::Batched) { return false; }
+   // **LocalFactorMode::Batched is NOT a refusal, and this is where that
+   // changed.** It used to be one, on the grounds that "the batched
+   // factorisation owns AiBt and the Schur complement itself and hands them
+   // in; caching underneath it would be two owners of one buffer". That was a
+   // true description of the STORAGE and never of the arithmetic: under
+   // PotNL, A is not refactored on a gradient at all (FactorElementsBatched()
+   // has the same guard), the Schur complement genuinely moves with D and is
+   // not cacheable in either route, and the one thing that route recomputes
+   // needlessly is A^-1(-/+B^T) -- which is exactly what this cache holds.
+   //
+   // The ownership question is answered by ComputeH() handing that routine
+   // the cache's own buffer as its destination, so there is one owner and the
+   // second gradient replays instead of solving. The layouts were already the
+   // same: both index element el at Bf_offsets[el], and the batched route
+   // refuses unless Bf_data.Size() == Bf_offsets.Last().
+   //
+   // What does NOT compose yet is the face half under the batched face-pair
+   // kernel: ComputeElementsHBatched() takes no cache and recomputes A^-1C^T,
+   // the bracket and the two products every gradient. A mesh that batches the
+   // factorisation but not the face loop -- mixed elements at order 0, where
+   // the blocks are uniform but the face COUNTS are not -- gets both halves.
 
    return fes.GetNE() > 0;
 }
@@ -3382,7 +4236,12 @@ DarcyHybridization::EnsureCondensationCache() const
       c->pair_el[el+1] = c->pair_el[el] + pair_sum;
    }
 
-   c->AiBt_all.SetSize(Bf_offsets.Last());
+   // UseDevice first, for the reason SizeBatched() gives at length: the
+   // batched factorisation writes this with a kernel and
+   // ComputeElementsHBatched() then reads it through an alias Memory, and an
+   // alias into an unregistered host block cannot carry device validity.
+   c->AiBt_all.UseDevice(true);
+   c->AiBt_all.SetSize(Bf_offsets.Last(), Device::GetDeviceMemoryType());
    c->AiCt_all.SetSize(c->aict_el.Last());
    c->BAiCt_all.SetSize(c->bc_el.Last());
    c->CAiBt_all.SetSize(c->bc_el.Last());
@@ -3607,7 +4466,11 @@ void DarcyHybridization::ComputeElementH(int el, ComputeHMode mode,
 
          DenseMatrix CAiBt_f(CAiBt_p + cofs[f]*B.Height(),
                              Ctf.Width(), B.Height());
-         mfem::MultAtB(Ctf, AiBt, CAiBt_f);
+         // A BOUNDARY-CONDITION row carries no flux constraint, so the
+         // `C A^-1 B^T` half of its (C A^-1 B^T + G) factor is dropped and
+         // only G survives; see SetTraceBCAttributes().
+         if (TraceRowIsBC(faces[f])) { CAiBt_f = 0.; }
+         else { mfem::MultAtB(Ctf, AiBt, CAiBt_f); }
          if (c_bfi_p || mode == ComputeHMode::Gradient)
          {
             DenseMatrix G;
@@ -3731,13 +4594,22 @@ void DarcyHybridization::ComputeElementH(int el, ComputeHMode mode,
          H_l.UseExternalData(Hp, Ct2.Width(), Ct1.Width());
 
          //- C A^-1 C^T, constant across a Newton loop
+         // The ROW is f2 -- H_l is Ct2.Width() tall -- so this is where a
+         // boundary-condition row drops its C. The COLUMN factor Ct1 is C^T
+         // and stays: the trace still enters the element's own problem.
+         const bool bc_row = TraceRowIsBC(faces[f2]);
          if (cc)
          {
             DenseMatrix CAiCt(pair_p, Ct2.Width(), Ct1.Width());
-            if (!cc_read) { mfem::MultAtB(Ct2, AiCt, CAiCt); }
+            if (!cc_read)
+            {
+               if (bc_row) { CAiCt = 0.; }
+               else { mfem::MultAtB(Ct2, AiCt, CAiCt); }
+            }
             H_l = CAiCt;
             pair_p += Ct2.Width() * Ct1.Width();
          }
+         else if (bc_row) { H_l = 0.; }
          else
          {
             mfem::MultAtB(Ct2, AiCt, H_l);
@@ -3920,6 +4792,30 @@ bool HDGIntegratorIsLinear(const NonlinearFormIntegrator *nlfi)
    return dynamic_cast<const BilinearFormIntegrator*>(nlfi) != NULL;
 }
 
+/** @brief The ONE integration rule @a nlfi is evaluated at, or null.
+
+    Looks through DarcyForm::EnableHybridization()'s SumNLFIntegrator wrapper,
+    which it installs unconditionally -- even for a single integrator -- so
+    asking the handle directly always returns null and always would have. That
+    is the whole reason this exists and it is the same trap
+    HDGIntegratorIsLinear() is written around.
+
+    **A sum of MORE THAN ONE is refused rather than resolved**, and not because
+    the rules might differ: a caller supplying one integrand is supplying it
+    for the whole slot, so a second integrator in the sum is a term the kernel
+    would silently drop. Refused where it can be seen. */
+static const IntegrationRule *HDGNLFIntegratorRule(
+   const NonlinearFormIntegrator *nlfi)
+{
+   if (!nlfi) { return NULL; }
+   if (auto *snlfi = dynamic_cast<const SumNLFIntegrator*>(nlfi))
+   {
+      if (snlfi->NumIntegrators() != 1) { return NULL; }
+      return HDGNLFIntegratorRule(snlfi->GetIntegrator(0));
+   }
+   return nlfi->GetIntRule();
+}
+
 /// Add @a nlfi's element matrices into @a p, an (n, n, NE) column-major store.
 static void HDGAddLinearNLF(const NonlinearFormIntegrator *nlfi,
                             FiniteElementSpace &fes, int n, real_t *p)
@@ -3973,6 +4869,19 @@ bool DarcyHybridization::CanBatchLinearResidual() const
    // A shared face has one of its elements on another rank, so neither the
    // element-blocked gather nor the two-contributions trace scatter survives.
    if (ParallelC()) { return false; }
+
+   // **A trace row that is a boundary condition cannot be expressed here.**
+   // SetTraceBCAttributes() drops C from the trace row of the marked faces
+   // and keeps C^T on the flux row; this route gathers Ct once per element
+   // into one blocked tensor and applies it with BatchedLinAlg, so the two
+   // directions are one product and there is no per-face row to leave out.
+   // Refused rather than branched, the same answer the batched ComputeH()
+   // and the batched face kernels give -- and it is not cosmetic: without
+   // it this route silently returns the UNMASKED residual, every mask in
+   // MultNL() being bypassed along with the element loop that carries them.
+   // That is what the unit case "A trace row that is a boundary condition
+   // drops the flux constraint" failed on.
+   if (HasTraceBCFaces()) { return false; }
 
    // **Every nonlinearity is a refusal, and that is the whole scope of this
    // routine.** A nonlinear integrator of any kind means the local residual
@@ -4209,8 +5118,13 @@ void HDGTraceEliminateRows(SparseMatrix &H, const Array<int> &rows,
     superconvergence and the reassembly saving justify it, and to take the
     deletion of items 1-4 as a consequence. Adopting it to delete cache code
     would be choosing a discretisation to suit an implementation.
-    doc/HDG-NPC-PARAMETRIC-COEFFICIENTS-REPLY-TO-GFFP.md sec. 8 carries the
-    open question. */
+
+    Where that decision is taken: `gf-interp-hdg-dev` builds the
+    interpolatory formulation (HDGInterpolatoryReactionIntegrator and
+    HDGPostprocessBlocks in fem/darcy/reaction_hdg.* and postprocess_hdg.*),
+    so the question "do the superconvergence and the reassembly saving
+    justify changing the discrete problem?" is answerable there and nowhere
+    else. It is open. */
 bool DarcyHybridization::EnsureResidualCache(int na, int nd) const
 {
    const int NE = fes.GetNE();
@@ -4255,9 +5169,17 @@ bool DarcyHybridization::EnsureResidualCache(int na, int nd) const
       // constant, so it is assembled ONCE here instead of per residual
       // evaluation by BilinearFormIntegrator::AssembleElementVector(). The
       // predicate has already established both are of that kind.
-      if (m_nlfi_u)
+      //
+      // **Gated on the LINEARITY and not on the slot being occupied**, because
+      // NonlinearResidualBatched() shares this cache with a slot that is
+      // genuinely nonlinear -- and HDGAssembleLinearNLF() aborts on one, by
+      // name, which is what it did the first time that route ran. A no-op for
+      // the linear route, whose predicate has already established both slots
+      // are bilinear; the nonlinear one leaves Dp_all empty and supplies that
+      // term from the caller's integrand instead.
+      if (m_nlfi_u && HDGIntegratorIsLinear(m_nlfi_u))
       { HDGAssembleLinearNLF(m_nlfi_u, fes, na, c->Au_all); }
-      if (m_nlfi_p)
+      if (m_nlfi_p && HDGIntegratorIsLinear(m_nlfi_p))
       { HDGAssembleLinearNLF(m_nlfi_p, fes_p, nd, c->Dp_all); }
       res_cache = std::move(c);
    }
@@ -4269,7 +5191,30 @@ bool DarcyHybridization::LinearResidualBatched(
    BlockVector &r_local, Vector &y) const
 {
    if (!CanBatchLinearResidual()) { return false; }
+   // `true`: the frozen Dp cache stands in for a bilinear m_nlfi_p, which is
+   // this route's whole premise and is exactly what the nonlinear sibling
+   // must NOT do.
+   if (!ResidualRowsBatched(x, bu, bp, true)) { return false; }
+   NonlinearResidualFinish(r_local, y);
+   return true;
+}
 
+/** @brief Every row of the local residual EXCEPT the scatter, shared by
+    LinearResidualBatched() and NonlinearResidualPrepare().
+
+    @a frozen_dp says whether a nonlinear potential mass slot is represented
+    by the once-assembled ResidualCache::Dp_all -- true for the linear route,
+    whose predicate has established the slot is bilinear, and false for the
+    nonlinear one, where the caller's integrand supplies that term afterwards
+    and adding both would count it twice.
+
+    Shared rather than copied because the two differ in one product out of
+    eleven, and a second copy of the sign conventions below is the kind of
+    thing this branch has had to withdraw before. */
+bool DarcyHybridization::ResidualRowsBatched(
+   const Vector &x, const Vector &bu, const Vector &bp,
+   bool frozen_dp) const
+{
    const int NE = fes.GetNE();
    const int na = UniformBlockSize(Af_f_offsets, NE);
    const int nd = UniformBlockSize(Df_f_offsets, NE);
@@ -4361,7 +5306,7 @@ bool DarcyHybridization::LinearResidualBatched(
    // loop negates its bp_l under bsym before subtracting.
    BatchedLinAlg::Mult(B, u_all, rp_all);                       // B u
    BatchedLinAlg::AddMult(D, p_all, rp_all, 1.0, 1.0);          // + D p
-   if (m_nlfi_p)
+   if (m_nlfi_p && frozen_dp)
    {
       DenseTensor Dp;
       Dp.NewMemoryAndSize(const_cast<Vector&>(rc.Dp_all).GetMemory(),
@@ -4378,19 +5323,308 @@ bool DarcyHybridization::LinearResidualBatched(
    BatchedLinAlg::AddMult(G, p_all, y_all, 1.0, 1.0);           // + G p
    BatchedLinAlg::AddMult(H, x_all, y_all, 1.0, 1.0);           // + H x
 
-   // ---- the scatters. The field rows are disjoint per element -- an L2
-   // element owns its dofs -- so they need no accumulation and no atomic;
-   // the trace row is the one that collides, and see HDGScatterTraceRows().
+
+   return true;
+}
+
+bool DarcyHybridization::CanBatchNonlinearResidual() const
+{
+   // Everything CanBatchLinearResidual() asks for its own reasons, restated
+   // rather than called: that predicate REFUSES the two conditions this one
+   // requires, so it cannot be delegated to.
+   if (!NPCEnabled()) { return false; }
+   if (ParallelC()) { return false; }
+   if (HasTraceBCFaces()) { return false; }
+   if (m_nlfi) { return false; }
+   if (c_nlfi_p || c_nlfi) { return false; }
+   if (!boundary_constraint_pot_nonlin_integs.empty()) { return false; }
+   if (!boundary_constraint_nonlin_integs.empty()) { return false; }
+   if (!c_bfi_p) { return false; }
+
+   // **The two this route exists for.** A genuinely nonlinear potential mass,
+   // which is the caller's integrand, and LocalOpType::PotNL, which is the
+   // mode that leaves it as the only nonlinearity. A bilinear slot belongs on
+   // the LINEAR route, which assembles it once and is strictly better.
+   if (!m_nlfi_p || HDGIntegratorIsLinear(m_nlfi_p)) { return false; }
+   if (lop_type != LocalOpType::PotNL) { return false; }
+   // PotNL implies these, and they are what makes the flux row expressible:
+   // a nonlinear flux mass would have to be evaluated too and there is no
+   // second integrand.
+   if (m_nlfi_u) { return false; }
+
+   // The rule is the integrator's and this does not choose one; see the
+   // doxygen. An integrator that leaves it null picks per element from the
+   // element, which a single mesh-wide table cannot reproduce.
+   if (!HDGNLFIntegratorRule(m_nlfi_p)) { return false; }
+
+   const int NE = fes.GetNE();
+   if (NE <= 0) { return false; }
+   const int na = UniformBlockSize(Af_f_offsets, NE);
+   const int nd = UniformBlockSize(Df_f_offsets, NE);
+   if (na <= 0 || nd <= 0) { return false; }
+
+   // PotNL backs BOTH of these up before it claims the live arrays -- see the
+   // doxygen, it is the fact the route rests on -- so this is a check that
+   // Finalize() ran and not a hope.
+   if (A_empty || D_empty) { return false; }
+   if (Af_lin_data.Size() != Af_offsets.Last()) { return false; }
+   if (Df_lin_data.Size() != Df_offsets.Last()) { return false; }
+   if (Bf_data.Size() != Bf_offsets.Last()) { return false; }
+
+   // One element geometry and one potential dof count, so one shape table
+   // serves the mesh -- HDGElementMassCanBatch()'s condition, asked here of
+   // the potential space.
+   Mesh *mesh = fes_p.GetMesh();
+   if (!mesh) { return false; }
+   const Geometry::Type g = mesh->GetElementBaseGeometry(0);
+   const int nd0 = fes_p.GetFE(0)->GetDof();
+   if (fes_p.GetVDim() != 1) { return false; }
+   if (nd0 * fes_p.GetVDim() != nd) { return false; }
+   for (int e = 1; e < NE; e++)
+   {
+      if (mesh->GetElementBaseGeometry(e) != g) { return false; }
+      if (fes_p.GetFE(e)->GetDof() != nd0) { return false; }
+   }
+
+   BuildElementDofMaps();
+   if (el_c_dofs.Size() == 0) { return false; }
+   return true;
+}
+
+/** @brief Build (once) the mesh-wide shape table and the per-point physical
+    coordinate and weight that both caller-integrand routes evaluate against,
+    and report the rule's size.
+
+    Extracted from NonlinearResidualPrepare() VERBATIM when the gradient route
+    arrived, because the two must quadrature identically or their outputs are
+    not a residual and its own Jacobian. Having one copy is the only thing
+    that makes that a fact rather than a convention. */
+void DarcyHybridization::EnsureElementQuadratureTables(int &nq_out,
+                                                       int &dim_out) const
+{
+   ResidualCache &rc = const_cast<ResidualCache&>(*res_cache);
+   const int NE = fes_p.GetNE();
+   const int nd = rc.nd;
+   Mesh *mesh = fes_p.GetMesh();
+   const IntegrationRule &ir = *HDGNLFIntegratorRule(m_nlfi_p);
+   const int nq = ir.GetNPoints();
+   const int dim = mesh->SpaceDimension();
+
+   // Built once. The mesh does not move inside a Newton loop, and a caller
+   // whose coefficients or mesh do move drops the whole cache through
+   // Reset(), exactly as for the face blocks beside these.
+   if (rc.q_nq != nq || rc.q_dim != dim || rc.q_shape.Size() != nq*nd)
+   {
+      rc.q_shape.SetSize(nq*nd);
+      rc.q_coord.SetSize(dim*nq*NE);
+      rc.q_weight.SetSize(nq*NE);
+      rc.q_shape.UseDevice(true);
+      rc.q_coord.UseDevice(true);
+      rc.q_weight.UseDevice(true);
+
+      rc.q_nq = nq;
+      rc.q_dim = dim;
+
+      real_t *d_sh = rc.q_shape.HostWrite();
+      real_t *d_x = rc.q_coord.HostWrite();
+      real_t *d_w = rc.q_weight.HostWrite();
+
+      // The REFERENCE shape, once: CalcShape() and not CalcPhysShape(),
+      // because an L2 potential is map_type VALUE and the two then agree,
+      // and because one table for the mesh is the whole point. A space whose
+      // map_type divided by Trans.Weight() would need a table per element and
+      // is refused by the vdim and dof-count conditions above being asked of
+      // fes_p rather than of a general space.
+      {
+         Vector shape(nd);
+         const FiniteElement &fe = *fes_p.GetFE(0);
+         for (int q = 0; q < nq; q++)
+         {
+            fe.CalcShape(ir.IntPoint(q), shape);
+            for (int j = 0; j < nd; j++) { d_sh[q + nq*j] = shape(j); }
+         }
+      }
+
+      Vector xq(dim);
+      for (int e = 0; e < NE; e++)
+      {
+         ElementTransformation *Tr = mesh->GetElementTransformation(e);
+         for (int q = 0; q < nq; q++)
+         {
+            const IntegrationPoint &ip = ir.IntPoint(q);
+            Tr->SetIntPoint(&ip);
+            Tr->Transform(ip, xq);
+            for (int d = 0; d < dim; d++)
+            { d_x[d + dim*(q + nq*e)] = xq(d); }
+            d_w[q + nq*e] = ip.weight * Tr->Weight();
+         }
+      }
+   }
+
+   nq_out = nq;
+   dim_out = dim;
+}
+
+
+bool DarcyHybridization::NonlinearResidualPrepare(
+   const Vector &x, const Vector &bu, const Vector &bp,
+   HDGNLResidualWork &w) const
+{
+   if (!CanBatchNonlinearResidual()) { return false; }
+   // `false`: the caller's integrand supplies the potential slot's term, so
+   // the frozen cache must NOT also supply it.
+   if (!ResidualRowsBatched(x, bu, bp, false)) { return false; }
+
+   ResidualCache &rc = const_cast<ResidualCache&>(*res_cache);
+   const int NE = fes_p.GetNE();
+   const int nd = rc.nd;
+   int nq = 0, dim = 0;
+   EnsureElementQuadratureTables(nq, dim);
+
+   w.NE = NE;
+   w.nd = nd;
+   w.nq = nq;
+   w.dim = dim;
+   w.shape = rc.q_shape.Read();
+   w.coord = rc.q_coord.Read();
+   w.weight = rc.q_weight.Read();
+   w.p = rc.p_all.Read();
+   w.rp = rc.rp_all.ReadWrite();
+   return true;
+}
+
+/** @brief The scatter, shared by both batched residual routes.
+
+    The field rows are disjoint per element -- an L2 element owns its dofs --
+    so they need no accumulation and no atomic; the trace row is the one that
+    collides, and see HDGScatterTraceRows().
+
+    **@a y IS ZEROED HERE, and it was not until this routine had a second
+    caller.** HDGScatterTraceRows() ACCUMULATES, an interior trace dof taking
+    a contribution from each of its two elements, so the destination has to
+    start at zero -- and it always did, because MultNL() opens with `y = 0.0`
+    and LinearResidualBatched() is called from inside it. The dependency was
+    invisible for exactly as long as there was one caller.
+
+    **What it cost to find is worth writing down.** The second caller reaches
+    this without going through MultNL() at all, and the symptom was a trace
+    row that was EXACT at order 1 and wrong on every interior face at order 2
+    -- because the order-1 output vector happened to come back from a fresh
+    allocation that was already zero. Everything up to the scatter was
+    identical between the two routes and measured so: the gathered face
+    blocks agree to ten digits, and `|u|`, `|p|`, `|x|`, `|ru|` and `|y_all|`
+    are equal digit for digit. Only the destination differed, and only in
+    what was in it beforehand. */
+void DarcyHybridization::NonlinearResidualFinish(BlockVector &r_local,
+                                                 Vector &y) const
+{
+   const ResidualCache &rc = *res_cache;
+   const int NE = fes.GetNE();
+
    r_local.GetBlock(0).UseDevice(true);
    r_local.GetBlock(1).UseDevice(true);
-   r_local.GetBlock(0).SetSubVector(el_u_dofs, ru_all);
-   r_local.GetBlock(1).SetSubVector(el_p_dofs, rp_all);
+   r_local.GetBlock(0).SetSubVector(el_u_dofs, rc.ru_all);
+   r_local.GetBlock(1).SetSubVector(el_p_dofs, rc.rp_all);
    r_local.GetBlock(0).SyncAliasMemory(r_local);
    r_local.GetBlock(1).SyncAliasMemory(r_local);
 
    y.UseDevice(true);
-   HDGScatterTraceRows(y_all, el_c_dofs, nf, nc, NE, y);
+   y = 0.0;
+   HDGScatterTraceRows(const_cast<Vector&>(rc.y_all), el_c_dofs, rc.nf, rc.nc,
+                       NE, y);
+}
+
+bool DarcyHybridization::CanBatchNonlinearGradient() const
+{
+   // DELEGATED rather than restated, which is the opposite of what
+   // CanBatchNonlinearResidual() does to CanBatchLinearResidual() and for the
+   // opposite reason: there the two predicates genuinely disagree -- one
+   // refuses the conditions the other requires -- while here the residual and
+   // its own Jacobian must be taken on the SAME configuration or they are not
+   // a pair. A gradient that batched where the residual did not would be a
+   // Jacobian of something else.
+   //
+   // It is therefore conservative in one known way, and deliberately: the
+   // residual predicate asks for Bf_data and Af_lin_data to be sized, which
+   // this route never reads, so a configuration could in principle batch its
+   // gradient and not its residual. Nobody wants that half, and widening a
+   // predicate is how the two drift apart.
+   if (!CanBatchNonlinearResidual()) { return false; }
+
+   // D is the destination. ReducedGradient() allocates it on entry and this
+   // runs BEFORE that, so allocate on the same rule rather than refusing a
+   // first linearisation.
+   if (!Df_data.Size()) { AllocD(); }
+   if (Df_data.Size() != Df_offsets.Last()) { return false; }
    return true;
+}
+
+bool DarcyHybridization::NonlinearGradientPrepare(HDGNLResidualWork &w) const
+{
+   if (!CanBatchNonlinearGradient()) { return false; }
+
+   const int NE = fes_p.GetNE();
+   const int na = UniformBlockSize(Af_f_offsets, NE);
+   const int nd = UniformBlockSize(Df_f_offsets, NE);
+   if (!EnsureResidualCache(na, nd)) { return false; }
+   ResidualCache &rc = const_cast<ResidualCache&>(*res_cache);
+
+   // The gather, and the ONE place this differs from the residual's: it reads
+   // @a darcy_p and nothing else. MultNlMode::GradAtFields linearises at the
+   // Newton state rather than at fields produced from the trace -- that is
+   // what the mode means -- so the state member IS the linearisation point,
+   // and there is no b, no bu and no bp to take part.
+   rc.p_all.SetSize(nd*NE);
+   rc.p_all.UseDevice(true);
+   darcy_p.GetSubVector(el_p_dofs, rc.p_all);
+
+   int nq = 0, dim = 0;
+   EnsureElementQuadratureTables(nq, dim);
+
+   w.NE = NE;
+   w.nd = nd;
+   w.nq = nq;
+   w.dim = dim;
+   w.shape = rc.q_shape.Read();
+   w.coord = rc.q_coord.Read();
+   w.weight = rc.q_weight.Read();
+   w.p = rc.p_all.Read();
+   /* The kernel indexes element e's block at `nd*nd*e`, which is
+      `Df_offsets[e]` exactly WHEN the blocks are uniform -- Init() builds
+      that array as a running sum of `d_size*d_size`. CanBatchNonlinearGradient()
+      has already required uniformity through UniformBlockSize(), so this
+      cannot fire; it is here because the kernel does the arithmetic itself
+      rather than reading the offsets, and a silent layout change there would
+      write one element's Jacobian over another's. */
+   MFEM_ASSERT(Df_offsets.Last() == nd*nd*NE,
+               "D is laid out " << Df_offsets.Last() << " long against the "
+               << nd*nd*NE << " the kernel's indexing assumes");
+   // Write(), not ReadWrite(): the kernel ASSIGNS every element's block, so
+   // the previous linearisation need not be faulted in from the device.
+   w.gD = Df_data.Write();
+   return true;
+}
+
+/** @brief Add the linear part of D, which the kernel deliberately does not.
+
+    This is ConstructGrad()'s
+
+        if (!ad_done && !D_empty && lop_type != FluxNL) { D += D_lin; }
+
+    with the loop taken off it. Both operands are laid out by @a Df_offsets
+    and both are the whole array, so the per-element DenseMatrix views the
+    element loop needs are not needed here and this is one vector add.
+
+    @a D_empty and the LocalOpType are not re-tested: CanBatchNonlinearGradient()
+    requires `!D_empty` (through the residual predicate's `A_empty || D_empty`
+    refusal) and `lop_type == PotNL` outright, so both conditions are already
+    facts here rather than questions. */
+void DarcyHybridization::NonlinearGradientFinish() const
+{
+   MFEM_ASSERT(Df_lin_data.Size() == Df_data.Size(),
+               "The linear D is sized " << Df_lin_data.Size()
+               << " against D's " << Df_data.Size());
+   Df_data += Df_lin_data;
 }
 
 void DarcyHybridization::SetTraceAssemblyMode(TraceAssemblyMode mode)
@@ -4407,8 +5641,12 @@ const DarcyHybridization::TraceHMap *DarcyHybridization::BuildTraceHMap() const
    TraceHMap &m = *trace_h_map;
 
    // A shared face has one of its elements on another rank, so neither the
-   // row ownership nor the two-contributions argument survives. The face
-   // kernels refuse ParallelC() for the same reason.
+   // row ownership nor the two-contributions argument survives -- this map
+   // assigns each entry from one of two passes chosen by element index, and
+   // the other element is not on this rank to be indexed. That is this map's
+   // own reason and not the face kernels': those once refused ParallelC() too
+   // and no longer do, the interior list being complete for the loop it
+   // replaces and the shared faces having a kernel of their own.
    if (ParallelC()) { return NULL; }
 
    // The pattern this mode builds is the STRUCTURAL one, which is what the
@@ -4626,8 +5864,10 @@ bool DarcyHybridization::CanBatchTraceAssembly() const
    // This is the offload plan's item 9 -- "the kernel writes H_data and the
    // reduced route reads an assembled sparse H" -- reaching a second kernel,
    // and it is a scope limit rather than a defect: NPC is what this branch is
-   // for. Lifting it means giving the face assembly a CSR destination too,
-   // which is the same map and a different scatter.
+   // for, and the caller has since made that explicit. The decision, and what
+   // lifting it would cost, are on CanBatchPotFaceAssembly(); this predicate
+   // is downstream of it, since what blocks the CSR here is exactly the
+   // sparse H that route fills.
    //
    // Asked of `H` and not of NPCEnabled() alone, because a problem with no
    // potential face term at all leaves H empty and is fine either way.
@@ -4708,6 +5948,31 @@ struct ComputeHTimer
    }
 };
 
+/** @brief The NPCReduce()/NPCRecover() accumulator behind
+    GetNPCTraversalTime().
+
+    File static for the reason ComputeHSeconds() is: a data member on
+    DarcyHybridization is a class-layout change every translation unit that
+    includes mfem.hpp would see. One accumulator for both routines rather than
+    two, because they are one leg -- the elimination traversal -- and every
+    caller that runs one runs the other. */
+real_t &NPCTraversalSeconds() { static real_t s = 0.0; return s; }
+long &NPCTraversalCalls() { static long n = 0; return n; }
+
+/// Accumulate into NPCTraversalSeconds(); see ComputeHTimer.
+struct NPCTraversalTimer
+{
+   std::chrono::steady_clock::time_point t0;
+   NPCTraversalTimer()
+      : t0(std::chrono::steady_clock::now()) { NPCTraversalCalls()++; }
+   ~NPCTraversalTimer()
+   {
+      const std::chrono::duration<real_t> dt =
+         std::chrono::steady_clock::now() - t0;
+      NPCTraversalSeconds() += dt.count();
+   }
+};
+
 } // namespace
 
 real_t DarcyHybridization::GetComputeHTime() { return ComputeHSeconds(); }
@@ -4719,6 +5984,19 @@ void DarcyHybridization::ResetComputeHTime()
 }
 
 long DarcyHybridization::GetComputeHCalls() { return ComputeHCalls(); }
+
+real_t DarcyHybridization::GetNPCTraversalTime()
+{
+   return NPCTraversalSeconds();
+}
+
+void DarcyHybridization::ResetNPCTraversalTime()
+{
+   NPCTraversalSeconds() = 0.0;
+   NPCTraversalCalls() = 0;
+}
+
+long DarcyHybridization::GetNPCTraversalCalls() { return NPCTraversalCalls(); }
 
 void DarcyHybridization::ComputeH(ComputeHMode mode,
                                   std::unique_ptr<SparseMatrix> &H_) const
@@ -4787,10 +6065,32 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
    // schedule, and the entries themselves are what the sum is over.
    const int chunk = AssemblyChunkSize(NE);
 
+   // **The cache is acquired BEFORE the factorisation, because the
+   // factorisation is one of its consumers.** It used to be taken inside the
+   // chunk loop and only when `!prefactored`, which is what made the batched
+   // local factorisation and the cache alternatives; the batched routine now
+   // fills A^-1(-/+B^T) into the cache's own buffer on the first gradient and
+   // replays it afterwards. See CanCacheCondensation().
+   //
+   // Still `assemble`: ComputeHMode::GradientFactorOnly returns before the
+   // face loop, so the per-element `filled` flags would be set on a pass that
+   // never computed the face half. That costs a MatrixFree gradient the AiBt
+   // replay it could otherwise have, which needs the two flags separated at
+   // the call site and is not this step.
+   CondensationCache * const cc =
+      (mode == ComputeHMode::Gradient && assemble)
+      ? EnsureCondensationCache() : NULL;
+
    // Every element's factorisation and Schur complement in one batch, when
    // that is asked for; the loop below then does the face pairs only.
-   Vector AiBt_all;
-   const bool prefactored = FactorElementsBatched(mode, AiBt_all);
+   //
+   // The destination is the cache's buffer when there is one, so that the
+   // routine has somewhere to leave the product rather than aliasing a local
+   // -- an alias would carry its own host/device validity flags, which is a
+   // defect this file records twice.
+   Vector AiBt_local;
+   Vector &AiBt_all = cc ? cc->AiBt_all : AiBt_local;
+   const bool prefactored = FactorElementsBatched(mode, AiBt_all, cc);
 
    // And the FACE-PAIR loop batches with it, when the mesh gives one face
    // count per element and one trace size per face. That turns the whole of
@@ -4811,7 +6111,11 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
       if (Ct_offsets.Size()) { Ct_offsets.HostRead(); }
       if (E_offsets.Size()) { E_offsets.HostRead(); }
       if (H_offsets.Size()) { H_offsets.HostRead(); }
-      batched_asm = (na > 0 && nd > 0) &&
+      // A trace row that is a BOUNDARY CONDITION drops C from that row alone,
+      // and the batched pass gathers C for every face into one tensor and
+      // contracts it -- there is no per-row omission in it. Refused rather
+      // than taught; the per-element loop below does the work.
+      batched_asm = (na > 0 && nd > 0) && !HasTraceBCFaces() &&
                     BuildElementHFaceMap(na, nd,
                                          mode == ComputeHMode::Gradient,
                                          nf, nc, face_map);
@@ -4895,24 +6199,17 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
          MFEM_ASSERT(Hel_offsets[nel] == nel*nf*nc*nf*nc,
                      "the batched face-pair loop needs one trace size");
          ComputeElementsHBatched(mode, el_0, nel, na, nd, nf, nc, AiBt_all,
-                                 face_map, ws, Hel_data);
+                                 face_map, ws, Hel_data, cc);
       }
       else
       {
          real_t * const Hbuf =
             (Hel_data.Size() > 0) ? Hel_data.HostWrite() : NULL;
 
-         // Outside the parallel region below, deliberately; see
-         // ComputeElementH(). Only on the assembling gradient: Linear runs
-         // once so there is nothing to amortise, and GradientFactorOnly
-         // returns before the face loop and would leave the per-face half
-         // unfilled with the `filled` flag already set.
-         CondensationCache * const cc =
-            (mode == ComputeHMode::Gradient && assemble && !prefactored)
-            ? EnsureCondensationCache() : NULL;
-
+         const bool thread_h_loop = ThreadHostLoops();
+         MFEM_CONTRACT_VAR(thread_h_loop);
 #ifdef MFEM_USE_OPENMP
-         #pragma omp parallel if (asm_mode == AssemblyMode::Threaded)
+         #pragma omp parallel if (thread_h_loop)
 #endif
          {
             // PER THREAD, and that is the whole reason this is a `parallel`
@@ -5205,6 +6502,21 @@ void DarcyHybridization::Mult(const Vector &x, Vector &y) const
       return;
    }
 
+   /* A restricted flux reaches HERE, and it works. This is the NONLINEAR
+      reduced route -- NPC never enters it, reaching the trace through
+      NPCResidual()/NPCGradient() instead -- and it used to refuse a flux
+      carrying fewer components than the mesh has dimensions, on the grounds
+      that nothing had run it.
+
+      Something has now. The refusal was policy and not a defect: the two
+      restricted integrators assemble blocks this route eliminates by the same
+      algebra, which is what the entry guessed, and the measurement is on
+      CheckRestrictedFluxConfiguration(), whose matching refusal for the
+      LINEAR reduced route went at the same time. The discriminator worth
+      knowing from here is that the two routes agree on a WRONG answer -- the
+      `-fc x` arm, which restricts the flux to the direction the problem does
+      not diffuse in -- and not merely on the exact one. */
+
    /* ParMultNL() rather than MultNL(), and the name is the only parallel
       thing about it: it is the wrapper that prolongs @a x from the trace's
       TRUE unknowns to the constraint space's VDOFs, runs the element loop
@@ -5228,7 +6540,18 @@ void DarcyHybridization::Mult(const Vector &x, Vector &y) const
       every nonlinear one is NOT hybridized and every hybridized one is
       linear, so nonconforming + hybridized + nonlinear had never been run.
       ComputeSolution() has always gone through the wrapper, so the recovery
-      half of the same solve was already right. */
+      half of the same solve was already right.
+
+      **AND THE OPERATOR'S ADVERTISED SIZE DID NOT FOLLOW.** Written here as
+      still open, in the same commit that closed it at the end of
+      Finalize() -- withdrawn in place rather than deleted, because the
+      paragraph that stood here told a reader the fix was somebody else's
+      job. Height() and Width() are Hybridization's, set once in its
+      constructor to c_fes.GetVSize(), while everything this routine
+      consumes and produces is in TRUE dofs; Finalize() now takes the size
+      from the trace prolongation and the check at the top of this routine
+      holds callers to it. The measurement, the three control arms and the
+      coverage gap are there, and the fix is on the trunk. */
    ParMultNL(MultNlMode::Mult, darcy_rhs, x, y);
 
    // Essential trace dofs. There is no assembled matrix on this path to move
@@ -5250,15 +6573,19 @@ Operator &DarcyHybridization::GetGradient(const Vector &x) const
 }
 
 Operator &DarcyHybridization::ReducedGradient(MultNlMode mode,
-                                              const Vector &x_tr) const
+                                              const Vector &x_tr,
+                                              bool ad_external) const
 {
    if (!Df_data.Size()) { AllocD(); }// D is resetted in ConstructGrad()
    if (!E_data.Size() || !G_data.Size()) { AllocEG(); }// E and G are rewritten
    if (!H_data.Size()) { AllocH(); }
    else if (c_nlfi_p || c_nlfi)
    {
-      // H is resetted here for additive double side integration
-      H_data = 0.;
+      // H is resetted here for additive double side integration -- to the
+      // FROZEN half when there is one, which is the same statement as
+      // `H_data = 0.` whenever there is not.
+      if (H_lin_data.Size() == H_data.Size()) { H_data = H_lin_data; }
+      else { H_data = 0.; }
    }
 
    Vector y;//dummy
@@ -5268,7 +6595,7 @@ Operator &DarcyHybridization::ReducedGradient(MultNlMode mode,
    // ParMultNL(), for the reason on Mult(): @a x_tr is in the trace's true
    // unknowns and the element loop reads VDOFs. This is the fourth site, and
    // the one the trunk does not have -- NPC reaches the gradient here.
-   ParMultNL(mode, b, x_tr, y);
+   ParMultNL(mode, b, x_tr, y, ad_external);
 
    if (grad_mode == GradientMode::Assembled)
    {
@@ -5318,9 +6645,55 @@ Operator &DarcyHybridization::ReducedGradient(MultNlMode mode,
    return *pGrad;
 }
 
+bool DarcyHybridization::ElementLoopEvaluatesIntegrators() const
+{
+   return (m_nlfi || m_nlfi_u || m_nlfi_p
+           || c_nlfi_p || c_nlfi
+           || !boundary_constraint_nonlin_integs.empty()
+           || !boundary_constraint_pot_nonlin_integs.empty());
+}
+
+bool DarcyHybridization::ThreadedLoopEvaluatesIntegrators(
+   MultNlMode mode, bool ad_done) const
+{
+   // GradMult applies the assembled Jacobian and nothing else: MultInv() on
+   // factored blocks, and the face term is excluded there by name because
+   // ConstructGrad() has already seeded E, G and H with it.
+   if (mode == MultNlMode::GradMult) { return false; }
+
+   // Per face, in ConstructGrad() and in LocalNLOperator alike. The two
+   // boundary arrays are only reachable today through their c_nlfi_p /
+   // c_nlfi branch, so naming them separately refuses nothing extra now and
+   // keeps this true if that ever changes.
+   const bool face_nl = (c_nlfi_p || c_nlfi
+                         || !boundary_constraint_nonlin_integs.empty()
+                         || !boundary_constraint_pot_nonlin_integs.empty());
+
+   // Per element.
+   const bool elem_nl = (m_nlfi || m_nlfi_u || m_nlfi_p);
+
+   MFEM_ASSERT(ElementLoopEvaluatesIntegrators() == (elem_nl || face_nl),
+               "the public worst case must bound the per-mode answer");
+
+   if (mode == MultNlMode::Grad || mode == MultNlMode::GradAtFields)
+   {
+      // ConstructGrad(). @a ad_done silences the ELEMENT branches only -- it
+      // makes them copy Af_lin_data/Df_lin_data -- and the face branches run
+      // regardless, which is the half the old predicate could not see.
+      return face_nl || (!ad_done && elem_nl);
+   }
+
+   // Mult, Sol and AtFields all reach LocalNLOperator, which evaluates the
+   // element integrators on every application and the face ones on every
+   // face. AtFields does it once per element; Sol does it once per local
+   // Newton iteration, which is where this is most expensive and most likely
+   // to be running.
+   return elem_nl || face_nl;
+}
+
 void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
                                 const Vector &bp, const Vector &x, Vector &y,
-                                BlockVector *r_local) const
+                                BlockVector *r_local, bool ad_external) const
 {
    /* @a x is in the constraint space's VDOFs, because that is what this
       routine indexes it by throughout. The vector a solver hands the operator
@@ -5404,7 +6777,21 @@ void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
    // Serial keeps the original element order exactly, so its answer is the one
    // it always was; threaded walks the colours, and within a colour no two
    // elements share a face. See BuildElementColouring().
-   const bool threaded = (asm_mode == AssemblyMode::Threaded);
+   //
+   // **AssemblyMode::Batched declines here where Threaded aborts below**, and
+   // the two have to be decided in different places because the colouring is
+   // built from this flag while the abort needs `ad_done`, which
+   // CopyLinearGradBlocks() has not produced yet and which it produces by
+   // COPYING. So the question is asked twice, once conservatively: with
+   // `ad_done` false ThreadedLoopEvaluatesIntegrators() returns the LARGER of
+   // its two answers, which is the safe one to refuse threading on. The cost
+   // is that a Batched caller with no promise loses the colouring on a
+   // problem where ad_done would have turned the element integrator off --
+   // serial, which is where that caller already was.
+   const bool threaded =
+      ThreadHostLoops()
+      && (integ_thread_safe || asm_mode == AssemblyMode::Threaded
+          || !ThreadedLoopEvaluatesIntegrators(mode, false));
    if (threaded) { BuildElementColouring(); }
    const int npasses = threaded ? colour_offsets.Size() - 1 : 1;
 
@@ -5424,7 +6811,91 @@ void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
    const bool grad_mode_pass = (mode == MultNlMode::GradAtFields ||
                                 mode == MultNlMode::GradMult ||
                                 mode == MultNlMode::Grad);
-   const bool ad_done = grad_mode_pass && CopyLinearGradBlocks();
+   // `ad_external ||` FIRST, and the short circuit is load-bearing:
+   // CopyLinearGradBlocks() WRITES A and D, so calling it after a batched
+   // gradient has already written D would overwrite the caller's Jacobian
+   // with the linear copy -- silently, and only where both routes apply.
+   const bool ad_done = grad_mode_pass &&
+                        (ad_external || CopyLinearGradBlocks());
+
+   // **The threaded element loop is safe exactly when it evaluates no
+   // integrator, and this is where that can first be asked.** It belongs on
+   // SetAssemblyMode() by rights -- it is a property of the mode -- and it
+   // cannot live there: ad_done comes from CopyLinearGradBlocks(), which
+   // reads A_empty, D_empty, the block array sizes and the residual cache,
+   // none of which exist until Assemble() has run. This file already records
+   // what happens when a predicate is asked before the state it describes.
+   //
+   // WHY AN INTEGRATOR IS THE DISCRIMINATOR. Everything else in the loop is
+   // dense linear algebra on blocks that are already assembled. An integrator
+   // call is the one place two threads meet in an object neither of them
+   // owns, and MFEM's integrators are not uniformly thread-safe:
+   // VectorMassIntegrator, MassIntegrator and DiffusionIntegrator hold their
+   // scratch as plain members with no #ifndef MFEM_THREAD_SAFE, where
+   // VectorFEMassIntegrator, ConvectionIntegrator and HyperbolicFormIntegrator
+   // guard theirs. 67 of the 99 integrator classes that carry scratch are
+   // unguarded, and the library cannot tell which is which -- so it refuses,
+   // and SetIntegratorsThreadSafe() is how a caller who KNOWS says so.
+   //
+   // **This predicate replaced `!ad_done`, which was wrong in both
+   // directions, and meq is who caught it.** It over-refused, because
+   // CopyLinearGradBlocks() also declines for LocalOpType::PotNL and FluxNL
+   // -- where the local block is prefactored and ConstructGrad() copies
+   // Af_lin_data/Df_lin_data rather than assembling -- which aborted every
+   // run of a consumer whose only live integrator was its own reentrant one.
+   // And it under-refused, twice: the residual and local-solve modes evaluate
+   // the same integrators through LocalNLOperator and were never asked about,
+   // and ConstructGrad()'s face branches run whatever the cache did.
+   //
+   // Measured: `convdiff -p 6 -nl -thr` returns NaN deterministically at two
+   // threads and above, from a flux block that is right on one thread and
+   // differently wrong on four; `-p 1` and `-p 2` agree with serial to every
+   // digit. Serialising every integrator call does NOT repair it, so this
+   // refuses rather than locking -- the honest fix is one integrator instance
+   // per thread, which MFEM has no facility for.
+   //
+   // ABORTS rather than falling back to the serial loop, which is
+   // SetAssemblyMode()'s own convention: a caller asking for Threaded is
+   // asking a performance question, and a silent downgrade answers it wrongly.
+   // The alternative to aborting is a Jacobian that is not the derivative of
+   // the residual, which NPC turns into a NaN only by luck.
+   //
+   // ABORT only where a race is POSSIBLE, and warn otherwise. At one thread
+   // the mode is provably safe -- measured, the answer is the serial one --
+   // and `-thr` at one thread is exactly how a caller checks that the mode is
+   // inert before turning it up. Refusing there would refuse the check. The
+   // warning is still emitted, because the verdict otherwise depends on an
+   // ENVIRONMENT variable: the same binary and the same flags are safe at
+   // OMP_NUM_THREADS=1 and corrupt at 2, and a silent pass at one thread
+   // would read as a licence for the configuration rather than for the run.
+   if (threaded && !integ_thread_safe
+       && ThreadedLoopEvaluatesIntegrators(mode, ad_done))
+   {
+#ifdef MFEM_USE_OPENMP
+      const bool can_race = (omp_get_max_threads() > 1);
+#else
+      const bool can_race = false;
+#endif
+      MFEM_VERIFY(!can_race,
+                  "AssemblyMode::Threaded is unsafe for this problem: this "
+                  "element loop evaluates a nonlinear integrator per element "
+                  "or per face, so the same integrator object is entered by "
+                  "several threads at once. MFEM's integrators are not "
+                  "uniformly thread-safe and this silently corrupts the "
+                  "Jacobian -- see SetAssemblyMode(). Use "
+                  "AssemblyMode::Serial, or, if you have checked that the "
+                  "integrators you installed are reentrant, say so with "
+                  "SetIntegratorsThreadSafe().");
+      static bool warned = false;
+      if (!warned)
+      {
+         warned = true;
+         MFEM_WARNING("AssemblyMode::Threaded is unsafe for this problem and "
+                      "is running only because there is one thread. It will "
+                      "corrupt the Jacobian at OMP_NUM_THREADS > 1; see "
+                      "SetAssemblyMode() and SetIntegratorsThreadSafe().");
+      }
+   }
 
    // Tier 1: the nonlinear interior-face constraint's RESIDUAL for every face
    // at once, after the loop, exactly as batch_nl_faces does for the
@@ -5678,7 +7149,11 @@ void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
                const Vector &x_f = x_l.GetBlock(f);
 
                y_l.SetSize(x_f.Size());
-               Ct.MultTranspose(u_l, y_l);
+               /* A BOUNDARY-CONDITION row carries no flux constraint; see
+                  SetTraceBCAttributes(). The block is still read for its
+                  SHAPE, and C^T is untouched on the flux row above. */
+               if (TraceRowIsBC(faces[f])) { y_l = 0.; }
+               else { Ct.MultTranspose(u_l, y_l); }
 
                //G p_l + H x_l
                if (c_bfi_p || mode == MultNlMode::GradMult)
@@ -5696,123 +7171,180 @@ void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
                      H.AddMult(x_f, y_l);
                   }
                }
-               else
+
+               // And the LIVE half, when one sits beside the frozen one. An
+               // `else` here was right while the two slots were exclusive and
+               // is a silent drop once they are not: each supplies a
+               // different part of the same face term. GradMult is excluded
+               // because there the blocks above ARE the assembled gradient
+               // and already carry both -- ConstructGrad() seeded them.
+               if (mode != MultNlMode::GradMult && (c_nlfi_p || c_nlfi))
                {
-                  //nonlinear
-                  if (c_nlfi_p)
+                  /* **A nonconforming MASTER face is visited once per slave
+                     sub-face.** The coarse element's face list holds the
+                     master, and the face term lives on the slaves -- so the
+                     integrator is evaluated on each of them, at the master
+                     trace restricted to it, with the slave's own
+                     transformation and trace element, and each trace row is
+                     carried back to the master's dofs with `I^T`. That is the
+                     residual counterpart of AssembleNCSlaveEGFaceMatrix(),
+                     and it shares GetNCSlaveTransfer() with it so the two
+                     routes cannot build the transfer two different ways.
+
+                     The LINEAR blocks above want none of this: ConstructC()
+                     and AssemblePotHDGFaces() have already compounded the
+                     coarse side onto the master's dofs, so Ct, E, G and H
+                     there are in the master's numbering and are read with the
+                     master's own trace block. H on a master slot is zero by
+                     the same construction -- the linear route leaves the
+                     trace-trace block on the slave, where the FINE element
+                     applies all of it.
+
+                     Every other face takes one pass with `nc_master` false
+                     and is bit-for-bit the loop this replaced. */
+                  Array<int> &nc_slaves = ws.nc_slaves;
+                  const bool nc_master = GetNCMasterSlaves(faces[f], nc_slaves);
+                  const int n_sub = nc_master ? nc_slaves.Size() : 1;
+
+                  for (int s = 0; s < n_sub; s++)
                   {
-                     int type = NonlinearFormIntegrator::HDGFaceType::CONSTR
-                                | NonlinearFormIntegrator::HDGFaceType::FACE;
-
-                     FaceElementTransformations *FTr = GetFaceTransformation(faces[f], ws);
-
-                     if (FTr->Elem2No >= 0 && batch_nl_res)
+                     const int face_s = nc_master ? nc_slaves[s] : faces[f];
+                     FaceElementTransformations *FTr_s = NULL;
+                     if (nc_master)
                      {
-                        // left to AssembleNLFaceResidualBatched()
+                        FTr_s = SetupNCSlaveFace(face_s, x_f, ws.nc_I, ws.nc_x,
+                                                 ws.nc_face, ws.nc_f1, ws.nc_f2);
+                        ws.nc_y.SetSize(ws.nc_I.Height());
+                        ws.nc_y = 0.;
                      }
-                     else if (FTr->Elem2No >= 0)
+                     const Vector &x_s = nc_master ? ws.nc_x : x_f;
+                     Vector &y_s = nc_master ? ws.nc_y : y_l;
+                     //nonlinear
+                     if (c_nlfi_p)
                      {
-                        //interior
-                        if (FTr->Elem1No != el) { type |= 1; }
+                        int type = NonlinearFormIntegrator::HDGFaceType::CONSTR
+                                   | NonlinearFormIntegrator::HDGFaceType::FACE;
 
-                        // Cleared before every call: GpHx_l is shared
-                        // scratch now, so it carries the last face's size in.
-                        // A fresh local arrived at size 0, and the `Size() > 0`
-                        // test below -- and `y_l += GpHx_l`'s own size check --
-                        // both depend on that. SetSize(0) keeps the buffer.
-                        GpHx_l.SetSize(0);
+                        FaceElementTransformations *FTr = FTr_s;
+                        if (!FTr) { FTr = GetFaceTransformation(face_s, ws); }
 
-                        c_nlfi_p->AssembleHDGFaceVector(type,
-                                                        *c_fes.GetFaceElement(faces[f]),
-                                                        *fes_p.GetFE(el),
-                                                        *FTr,
-                                                        x_f, p_l, GpHx_l);
-
-                        y_l += GpHx_l;
-                     }
-                     else
-                     {
-                        //boundary
-                        const int bdr_attr = fes.GetMesh()->GetBdrAttribute(f_2_b[faces[f]]);
-
-                        for (size_t i = 0; i < boundary_constraint_pot_nonlin_integs.size(); i++)
+                        if (FTr->Elem2No >= 0 && batch_nl_res)
                         {
-                           if (boundary_constraint_pot_nonlin_integs_marker[i]
-                               && (*boundary_constraint_pot_nonlin_integs_marker[i])[bdr_attr-1] == 0) { continue; }
+                           // left to AssembleNLFaceResidualBatched()
+                        }
+                        else if (FTr->Elem2No >= 0)
+                        {
+                           //interior
+                           if (FTr->Elem1No != el) { type |= 1; }
 
-                           GpHx_l.SetSize(0);   // per integrator; see above
+                           // Cleared before every call: GpHx_l is shared
+                           // scratch now, so it carries the last face's size in.
+                           // A fresh local arrived at size 0, and the `Size() > 0`
+                           // test below -- and `y_s += GpHx_l`'s own size check --
+                           // both depend on that. SetSize(0) keeps the buffer.
+                           GpHx_l.SetSize(0);
 
-                           boundary_constraint_pot_nonlin_integs[i]->AssembleHDGFaceVector(type,
-                                                                                           *c_fes.GetFaceElement(faces[f]),
-                                                                                           *fes_p.GetFE(el),
-                                                                                           *FTr,
-                                                                                           x_f, p_l, GpHx_l);
+                           c_nlfi_p->AssembleHDGFaceVector(type,
+                                                           *c_fes.GetFaceElement(face_s),
+                                                           *fes_p.GetFE(el),
+                                                           *FTr,
+                                                           x_s, p_l, GpHx_l);
 
-                           y_l += GpHx_l;
+                           y_s += GpHx_l;
+                        }
+                        else
+                        {
+                           //boundary
+                           const int bdr_attr = fes.GetMesh()->GetBdrAttribute(f_2_b[face_s]);
+
+                           for (size_t i = 0; i < boundary_constraint_pot_nonlin_integs.size(); i++)
+                           {
+                              if (boundary_constraint_pot_nonlin_integs_marker[i]
+                                  && (*boundary_constraint_pot_nonlin_integs_marker[i])[bdr_attr-1] == 0) { continue; }
+
+                              GpHx_l.SetSize(0);   // per integrator; see above
+
+                              boundary_constraint_pot_nonlin_integs[i]->AssembleHDGFaceVector(type,
+                                                                                              *c_fes.GetFaceElement(face_s),
+                                                                                              *fes_p.GetFE(el),
+                                                                                              *FTr,
+                                                                                              x_s, p_l, GpHx_l);
+
+                              y_s += GpHx_l;
+                           }
                         }
                      }
-                  }
 
-                  if (c_nlfi)
-                  {
-                     const FiniteElement *fe_u = fes.GetFE(el);
-                     const FiniteElement *fe_p = fes_p.GetFE(el);
-                     // From the per-thread block, not four locals per face;
-                     // an Array<T> from an initialiser list is a new[] per
-                     // construction. See the note on GpHx_l.
-                     Array<const FiniteElement*> &fe_arr = gp_fe_arr;
-                     Array<const Vector*> &x_arr = gp_x_arr;
-                     Array<Vector*> &y_arr = gp_y_arr;
-                     fe_arr.SetSize(2); fe_arr[0] = fe_u;  fe_arr[1] = fe_p;
-                     x_arr.SetSize(2);  x_arr[0] = &u_l;   x_arr[1] = &p_l;
-                     y_arr.SetSize(3);
-                     y_arr[0] = NULL; y_arr[1] = NULL; y_arr[2] = &GpHx_l;
-
-                     int type = BlockNonlinearFormIntegrator::HDGFaceType::CONSTR
-                                | BlockNonlinearFormIntegrator::HDGFaceType::FACE;
-
-                     FaceElementTransformations *FTr = GetFaceTransformation(faces[f], ws);
-
-                     if (FTr->Elem2No >= 0)
+                     if (c_nlfi)
                      {
-                        //interior
-                        if (FTr->Elem1No != el) { type |= 1; }
+                        const FiniteElement *fe_u = fes.GetFE(el);
+                        const FiniteElement *fe_p = fes_p.GetFE(el);
+                        // From the per-thread block, not four locals per face;
+                        // an Array<T> from an initialiser list is a new[] per
+                        // construction. See the note on GpHx_l.
+                        Array<const FiniteElement*> &fe_arr = gp_fe_arr;
+                        Array<const Vector*> &x_arr = gp_x_arr;
+                        Array<Vector*> &y_arr = gp_y_arr;
+                        fe_arr.SetSize(2); fe_arr[0] = fe_u;  fe_arr[1] = fe_p;
+                        x_arr.SetSize(2);  x_arr[0] = &u_l;   x_arr[1] = &p_l;
+                        y_arr.SetSize(3);
+                        y_arr[0] = NULL; y_arr[1] = NULL; y_arr[2] = &GpHx_l;
 
-                        // Cleared before every call: GpHx_l is shared
-                        // scratch now, so it carries the last face's size in.
-                        // A fresh local arrived at size 0, and the `Size() > 0`
-                        // test below -- and `y_l += GpHx_l`'s own size check --
-                        // both depend on that. SetSize(0) keeps the buffer.
-                        GpHx_l.SetSize(0);
+                        int type = BlockNonlinearFormIntegrator::HDGFaceType::CONSTR
+                                   | BlockNonlinearFormIntegrator::HDGFaceType::FACE;
 
-                        c_nlfi->AssembleHDGFaceVector(type,
-                                                      *c_fes.GetFaceElement(faces[f]),
-                                                      fe_arr,
-                                                      *FTr,
-                                                      x_f, x_arr, y_arr);
+                        FaceElementTransformations *FTr = FTr_s;
+                        if (!FTr) { FTr = GetFaceTransformation(face_s, ws); }
 
-                        if (GpHx_l.Size() > 0) { y_l += GpHx_l; }
-                     }
-                     else
-                     {
-                        //boundary
-                        const int bdr_attr = fes.GetMesh()->GetBdrAttribute(f_2_b[faces[f]]);
-
-                        for (size_t i = 0; i < boundary_constraint_nonlin_integs.size(); i++)
+                        if (FTr->Elem2No >= 0)
                         {
-                           if (boundary_constraint_nonlin_integs_marker[i]
-                               && (*boundary_constraint_nonlin_integs_marker[i])[bdr_attr-1] == 0) { continue; }
+                           //interior
+                           if (FTr->Elem1No != el) { type |= 1; }
 
-                           GpHx_l.SetSize(0);   // per integrator; see above
+                           // Cleared before every call: GpHx_l is shared
+                           // scratch now, so it carries the last face's size in.
+                           // A fresh local arrived at size 0, and the `Size() > 0`
+                           // test below -- and `y_s += GpHx_l`'s own size check --
+                           // both depend on that. SetSize(0) keeps the buffer.
+                           GpHx_l.SetSize(0);
 
-                           boundary_constraint_nonlin_integs[i]->AssembleHDGFaceVector(type,
-                                                                                       *c_fes.GetFaceElement(faces[f]),
-                                                                                       fe_arr,
-                                                                                       *FTr,
-                                                                                       x_f, x_arr, y_arr);
+                           c_nlfi->AssembleHDGFaceVector(type,
+                                                         *c_fes.GetFaceElement(face_s),
+                                                         fe_arr,
+                                                         *FTr,
+                                                         x_s, x_arr, y_arr);
 
-                           if (GpHx_l.Size() > 0) { y_l += GpHx_l; }
+                           if (GpHx_l.Size() > 0) { y_s += GpHx_l; }
                         }
+                        else
+                        {
+                           //boundary
+                           const int bdr_attr = fes.GetMesh()->GetBdrAttribute(f_2_b[face_s]);
+
+                           for (size_t i = 0; i < boundary_constraint_nonlin_integs.size(); i++)
+                           {
+                              if (boundary_constraint_nonlin_integs_marker[i]
+                                  && (*boundary_constraint_nonlin_integs_marker[i])[bdr_attr-1] == 0) { continue; }
+
+                              GpHx_l.SetSize(0);   // per integrator; see above
+
+                              boundary_constraint_nonlin_integs[i]->AssembleHDGFaceVector(type,
+                                                                                          *c_fes.GetFaceElement(face_s),
+                                                                                          fe_arr,
+                                                                                          *FTr,
+                                                                                          x_s, x_arr, y_arr);
+
+                              if (GpHx_l.Size() > 0) { y_s += GpHx_l; }
+                           }
+                        }
+                     }
+
+                     if (nc_master)
+                     {
+                        // I^T on the trace row: the slave's rows are the
+                        // master's, restricted. The one place the residual
+                        // needs the transfer explicitly.
+                        ws.nc_I.AddMultTranspose(ws.nc_y, y_l);
                      }
                   }
                }
@@ -5840,7 +7372,8 @@ void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
 }
 
 void DarcyHybridization::ParMultNL(MultNlMode mode, const BlockVector &b_t,
-                                   const Vector &x_t, Vector &y_t) const
+                                   const Vector &x_t, Vector &y_t,
+                                   bool ad_external) const
 {
    Vector x;
    const Operator *tr_cP;
@@ -5928,10 +7461,11 @@ void DarcyHybridization::ParMultNL(MultNlMode mode, const BlockVector &b_t,
    else if (mode == MultNlMode::Grad || mode == MultNlMode::GradAtFields)
    {
       /* A dummy, and deliberately left empty. MultNL() continues past the
-         trace scatter in this mode and never writes @a y, while the caller
+         trace scatter in these modes and never writes @a y, while the caller
          passes an empty Vector -- so aliasing a VSize-long view onto it
-         would claim storage that is not there. GetGradient() reaches here
-         now that it goes through this wrapper. */
+         would claim storage that is not there. GetGradient() and
+         ReducedGradient() both reach here now that they go through this
+         wrapper, and GradAtFields is NPC's gradient pass. */
    }
    else if (!ParallelC() && !tr_cP)
    {
@@ -5947,7 +7481,7 @@ void DarcyHybridization::ParMultNL(MultNlMode mode, const BlockVector &b_t,
       y.SetSize(c_fes.GetVSize());
    }
 
-   MultNL(mode, bu, bp, x, y);
+   MultNL(mode, bu, bp, x, y, nullptr, ad_external);
 
    if (mode == MultNlMode::Sol)
    {
@@ -6015,93 +7549,274 @@ void DarcyHybridization::ParMultNL(MultNlMode mode, const BlockVector &b_t,
    }
 }
 
-/** @brief Does this mesh carry a nonconforming MASTER face with a local
-    slave -- the coarse side of a hanging node?
-
-    Lifted from `gf-hdg-linearise-first`, where it gates the element-major
-    expansion that makes such a face work. Here it gates the REFUSAL of the
-    configuration that expansion exists for, so the two branches ask the
-    question the same way and a test can ask it without tripping the refusal.
-    O(number of masters) and short-circuits on a conforming mesh. */
-bool DarcyHybridization::HasNCMasterFaces() const
+void DarcyHybridization::CheckRestrictedFluxConfiguration() const
 {
-   const Mesh *mesh = fes.GetMesh();
-   if (!mesh->Nonconforming()) { return false; }
+   const Array<int> *comps = GetRestrictedFluxComponents(c_bfi.get());
+   if (!comps) { return; }
 
-   const int dim = mesh->Dimension();
-   const int num_faces = mesh->GetNumFaces();
-   auto &nclist = mesh->ncmesh->GetNCList(dim-1);
-   for (const NCMesh::Master &m : nclist.masters)
-   {
-      if (m.index < num_faces) { return true; }
-   }
-   return false;
+   const int sdim = fes.GetMesh()->SpaceDimension();
+   CheckFluxComponents(*comps, sdim, "DarcyHybridization");
+
+   MFEM_VERIFY(fes.GetVDim() == comps->Size(),
+               "the flux constraint restricts the flux to " << comps->Size()
+               << " component(s) and the flux space has vdim "
+               << fes.GetVDim() << "; they are the same number by definition");
+
+   MFEM_VERIFY(fes.GetNE() == 0 ||
+               fes.GetFE(0)->GetRangeType() == FiniteElement::SCALAR,
+               "a component-restricted flux needs a SCALAR-range space -- one "
+               "scalar basis per direction. An H(div) element's components are "
+               "intrinsic to it and cannot be dropped one at a time.");
+
+   /* The NPC-only refusal that stood here is GONE, and it was policy rather
+      than a defect: the condensation route solves a restricted flux, and both
+      halves of it do -- the linear reduced route this check guarded, and the
+      nonlinear one DarcyHybridization::Mult() guarded.
+
+      Measured on convdiff problem 11, whose exact solution is degree 2 and so
+      exactly representable, against the NPC route on the same command. Where
+      the answer is above the solver's noise floor the two agree TO EVERY
+      PRINTED DIGIT, at orders 1 to 3 and on 4x4 and 8x8:
+
+        -fc y   order 1, 8x8    1.53142e-03 / 9.89778e-04  both routes
+        -fc xy  order 1, 8x8    1.84773e-03 / 7.44754e-04  both routes
+        -fc x   every arm run   9.91827e-01 / 2.39953e-01  both routes
+
+      The `-fc x` row is the one that carries the argument, and it is the
+      falsification arm of the restricted-flux work reused as a discriminator:
+      it restricts the flux to the direction the problem does NOT diffuse in,
+      so the discrete problem is a different and WRONG one, and the two routes
+      agree on its wrong answer to six digits. Two routes agreeing on the right
+      answer could be two routes both landing on the exact solution; agreeing
+      on a wrong one means they built the same operator.
+
+      At order 2 and above the arms differ at 1e-15 against an exact discrete
+      solution -- that is the two solvers' round-off and not a disagreement,
+      per this branch's standing note that an equality test between two solvers
+      must not compare round-off relatively. */
+
+   MFEM_VERIFY(fes_p.GetVDim() == 1,
+               "a component-restricted flux is supported for one equation only; "
+               "the potential space has vdim " << fes_p.GetVDim() << ". A "
+               "system lays its flux out equation outermost and then component, "
+               "which is a different slice from the one the restricted "
+               "integrators take.");
+
+   MFEM_VERIFY(!m_nlfi,
+               "a component-restricted flux cannot be used with a BLOCK "
+               "nonlinear flux law. MixedConductionNLFIntegrator sizes its "
+               "element vector from the SPACE dimension and checks it only "
+               "under MFEM_DEBUG, so it would be silently wrong. A linear flux "
+               "mass is supported -- VectorMassIntegrator::SetVDim() takes the "
+               "component count from the caller.");
 }
 
 void DarcyHybridization::Finalize()
 {
    if (bfin) { return; }
 
-   /* **A nonlinear FACE constraint on a mesh with hanging nodes is refused,
-      because the element-local loops cannot express one and SEGFAULT rather
-      than say so.**
+   // Before anything is factored: the restricted-flux combinations that are
+   // not supported, refused by name. Here rather than in Init() because
+   // EnableNPC() is normally called AFTER EnableHybridization(), so Init()
+   // cannot see the answer to the question this asks.
+   CheckRestrictedFluxConfiguration();
 
-      The misclassification: every element-major face loop here decides
-      "boundary" by `Elem2No < 0`, which is Mesh::FaceIsInterior() inverted and
-      is right on a conforming mesh. On a nonconforming one a MASTER face --
-      the coarse side of a hanging node -- also has no second element, and
-      GetFaceToBdrElMap() maps it to -1, so the boundary branch runs
-      GetBdrAttribute(-1) and dereferences Mesh::boundary at -1. Reproduced on
-      `data/amr-quad.mesh` refined once, order 1, with an HDGDiffusionIntegrator
-      on the NONLINEAR potential mass form: SIGSEGV, with NO boundary
+   /* A nonlinear FACE constraint on a mesh with hanging nodes: the
+      element-major loops visit the SLAVE sub-faces, and the refusal that
+      stood here is gone.
+
+      The misclassification it was put there for: every element-major face
+      loop decided "boundary" by `Elem2No < 0`, which is
+      Mesh::FaceIsInterior() inverted and is right on a conforming mesh. On a
+      nonconforming one a MASTER face -- the coarse side of a hanging node --
+      also has no second element, and GetFaceToBdrElMap() maps it to -1, so
+      the boundary branch ran GetBdrAttribute(-1) and dereferenced
+      Mesh::boundary at -1. Measured on data/amr-quad.mesh refined once, 16
+      element-face slots are of that kind against 0 on a conforming mesh of
+      the same shape, and it died at element 6, face 19 -- with NO boundary
       integrator installed, the attribute being read before the loop that
-      would have been empty.
+      would have been empty. GetNCMasterSlaves() is now the first test in each
+      of those loops, so the branch is never reached for a master.
 
-      Why a refusal and not a guard. The linear route is face-major and
-      nonconforming-aware: FaceIsInterior() skips masters, the face term is
-      assembled on the SLAVE sub-faces, and AssembleNCSlaveEGFaceMatrix() and
-      its siblings transfer those blocks onto the master's dofs. The nonlinear
-      route is element-major over GetElementFaces(), and a coarse element's
-      list holds the MASTER face and not its slaves -- so there is no road by
-      which the slave contributions can reach it.
+      WHAT THE LOOPS DO, and it is the linear route's own arrangement rather
+      than a second scheme. A coarse element's GetElementFaces() holds the
+      master and the face term lives on the slaves, so each loop evaluates its
+      integrator once per slave -- at the master trace restricted to it,
+      `I lambda_m`, with the slave's own FaceElementTransformations and trace
+      element. Where the result goes is decided by which numbering the
+      destination is indexed in:
 
-      Treating a master face as a one-sided interior face was built and
-      MEASURED on `gf-hdg-linearise-first`, and is NOT the answer. An
-      HDGDiffusionIntegrator on the potential mass form solves the same
-      discrete problem through either route, so applying both to one fixed
-      trace vector must agree to round-off. It does on a conforming mesh --
-      max|diff| 1.1e-13 -- and with the one-sided treatment on amr-quad it is
-      3.9e-01, relative 5.8e-02. Shipping it would have traded a crash for a
-      silent six-percent error. That comparison is the acceptance test for
-      anyone implementing the real expansion: no exact solution, no solve and
-      no tolerance, only the two routes on one mesh.
+        * ELEMENT rows (the four LocalNLOperator loops, and D here) are the
+          coarse element's own, so the sum over slaves IS the row and nothing
+          is transferred.
+        * E and G are that element's rows against a trace it reaches only
+          through the MASTER's dofs, its local block structure having one
+          block per entry of its own face list. They go to the master's slot
+          carried by `E_s I` and `I^T G_s` -- exactly what
+          AssembleNCSlaveEGFaceMatrix() does for the linear blocks, from the
+          same GetNCSlaveTransfer().
+        * H stays on the SLAVE's slot in the slave's own dofs, which is where
+          the linear route leaves it; ComputeH()'s RAP against the trace
+          prolongation, or ParMultNL()'s prolong-restrict pair on the
+          matrix-free path, carries it to the master's true dofs. Each side
+          contributes its own half of tau, so the coarse element's visit and
+          the fine element's visit of the same slave add up to the single
+          block the linear route writes in one call.
+        * the trace ROW of the residual is the one place the transfer appears
+          explicitly on the way out: `I^T` in MultNL().
 
-      **The expansion IS implemented, on `gf-hdg-linearise-first`** --
-      GetNCMasterSlaves(), SetupNCSlaveFace() and one sub-loop per site -- and
-      it is trunk material by the same test this guard is. It has not been
-      lifted because it is written against that branch's TransWorkspace, which
-      this one does not have, so it is a re-expression rather than a
-      cherry-pick. Until it lands, this refuses instead of crashing. */
-   if ((c_nlfi || c_nlfi_p) && HasNCMasterFaces())
+      WHY visiting the slaves rather than rescaling the master, attributed on
+      one face. Treating a master as a one-sided interior face was built and
+      MEASURED first, and it is not the answer. An HDGDiffusionIntegrator on
+      the potential mass form solves the same discrete problem whether
+      FaceConstraintMode leaves it Frozen (the linear route) or Live (this
+      one), so applying both operators to one fixed trace vector must agree to
+      round-off; it does on a conforming mesh -- max|diff| 1.1e-13, relative
+      1.5e-14 -- and with the one-sided treatment on data/amr-quad.mesh it was
+      3.9e-01, relative 5.8e-02. That comparison is the acceptance test for
+      this code and it needs no exact solution, no solve and no tolerance,
+      only the two modes on one mesh.
+
+      The built-in stabilization is tau ~ q_e/h_e, formed as
+      `wq = ip.weight * |nor|^2 / |J_el|` in StabValue() -- QUADRATIC in the
+      face scale, where tiling a master with its slaves supplies only one
+      factor of it. So the two objects differ by exact rational factors that
+      come from the geometry and not from the state, one-sided against
+      compounded:
+
+                                        amr-quad (2 slaves)  amr-hex (4)
+          elem-trace, the coarse element's own constraint      2.0      4.0
+          trace-trace, which carries BOTH sides' tau         1:2.5    1:2.25
+
+      The arithmetic is exact and hand-checkable. A 2-D slave has
+      |nor| = |nor_m|/2 while the coarse |J| is unchanged, so the coarse side's
+      weight per slave is a QUARTER of the master's (2 x 1/4 = 1/2, hence 2.0);
+      the trace row adds the FINE side's, whose |J| is also quartered, so that
+      term comes back at the master's own weight undiminished
+      (2 x (1 + 1/4) = 2.5). Order-independent at 1, 2 and 3, refinement-
+      independent, and reproduced on fichera-amr and beam-quad-amr.
+
+      The two blocks want DIFFERENT factors, both moving with the dimension
+      and with the neighbour's size, so NO rescaling of a one-sided master
+      integral can reproduce the slave sum. The discrepancy is GEOMETRIC and
+      appears in a LINEAR integrator with a constant coefficient -- no
+      nonlinearity is needed to reproduce it, and no solve.
+
+      WITHDRAWN in favour of that: the reading that the difference is the fine
+      neighbour's STATE reaching the master's row through sum_s I^T B_s I,
+      "exactly the part of the integrand a stabilized HDG face term depends
+      on". The fine element does enter, and only through its SIZE in tau.
+
+      The factor measurement needs no transfer matrix, which is what makes it
+      one run: tested against the CONSTANT trace function, the transfer is the
+      identity (I*1 = 1), so sum_s Block_s . 1 and Block_m . 1 compare like
+      for like. That the trace prolongation carries the master's constant to
+      each slave unchanged is checked rather than assumed -- cP applied to an
+      all-ones true-dof vector is all ones to 1.1e-16 on amr-quad and 3.3e-16
+      on amr-hex.
+
+      The pin on the factors is "A one-sided master integral is not the
+      compounded slave sum" in tests/unit/fem/test_darcy_nonlinear.cpp. It is
+      the two SECTIONS together that discriminate: either alone would say only
+      that the two objects differ, and it is the factors differing BETWEEN the
+      blocks and MOVING with the dimension that rules out a rescaling.
+
+      WHAT IS REFUSED INSTEAD, and it is narrow. The batched pair kernels
+      write one block per interior face in that face's own trace dofs and
+      InteriorFaceList() does not list masters, so they would DROP the coarse
+      side rather than misplace it; CanBatchNLFaceGrad() and
+      CanBatchNLFaceResidual() both decline on HasNCMasterFaces(). A master
+      whose slaves are all ghosts is a parallel configuration this route does
+      not serve and GetNCMasterSlaves() reports as "not a master", which is
+      not a silent drop only because ParallelC() is refused above it.
+
+      Coverage was the reason this went unnoticed for so long and it is worth
+      stating: grouping the `_nc_` regression references by their recorded
+      options, every nonlinear one is NOT hybridized and every hybridized one
+      is linear. c_nlfi is filled only by a DarcyForm branch marked "REACHED
+      BY NOTHING IN THIS TREE". c_nlfi_p is genuinely reachable, through
+      SetFaceConstraintMode(Live), which is what made this a live defect and
+      not a note. */
+   /* c_nlfi and c_nlfi_p ALONE, and that breadth is measured rather than
+      chosen: all eight element-major face loops sit inside `if (c_nlfi)` or
+      `if (c_nlfi_p)`, so a configuration carrying only BOUNDARY nonlinear
+      integrators never reaches one and must not be refused.
+
+      What is refused is a master face whose slaves are not all LOCAL, which
+      is a partition cutting through a hanging node. GetNCMasterSlaves()
+      reports a master with no local slave as "not a master" -- so without
+      this the coarse element would fall through to the boundary branch and
+      read GetBdrAttribute(-1), which is the crash the whole expansion exists
+      to remove, arriving by a different road. A master with SOME local slaves
+      is worse, because it would run and silently drop the rest.
+
+      Refused rather than built: reaching a ghost slave's geometry and trace
+      element needs the shared-face entry points. The linear route handles the
+      mirror case -- this rank holding the SLAVES of a ghost master -- through
+      AssembleNCSlaveFaceMatrix(), and the nonlinear route needs nothing there
+      either, a slave face being an ordinary interior face to the fine element
+      that owns it.
+
+      **IT FIRES, and on a configuration a user would reach by accident.**
+      Written from reading the code, and then swept: `pconvdiff -p 6 -nl -hb
+      -dg -o 2` on data/amr-quad.mesh refined once RUNS at 1, 2 and 4 ranks --
+      agreeing with the serial answer to every printed digit, 1.83726e-04 --
+      and at THREE ranks this refuses, naming 6 non-local slave sub-faces.
+      METIS happens to keep each master with its slaves at the other three
+      counts. So the guard is not decoration: without it that run would have
+      read Mesh::boundary at -1, which is the crash the whole expansion exists
+      to remove, arriving by the other road. A rank count is not something a
+      caller chooses for the mesh's benefit. */
+   if (c_nlfi || c_nlfi_p)
    {
+      const Mesh *mesh = fes.GetMesh();
+      if (mesh->Nonconforming())
       {
-         const Mesh *mesh = fes.GetMesh();
-         if (f_2_b.Size() == 0) { f_2_b = mesh->GetFaceToBdrElMap(); }
-         int n_master = 0;
-         for (int f = 0; f < mesh->GetNumFaces(); f++)
+         const int dim = mesh->Dimension();
+         const int num_faces = mesh->GetNumFaces();
+         auto &nclist = mesh->ncmesh->GetNCList(dim-1);
+         int n_cut = 0;
+         for (const NCMesh::Master &m : nclist.masters)
          {
-            int el1, el2;
-            mesh->GetFaceElements(f, &el1, &el2);
-            if (el2 < 0 && f_2_b[f] < 0) { n_master++; }
+            if (m.index >= num_faces) { continue; }   // a ghost master
+            for (int i = m.slaves_begin; i < m.slaves_end; i++)
+            {
+               const int sl = nclist.slaves[i].index;
+               if (sl < 0 || sl >= num_faces) { n_cut++; }
+            }
          }
-         MFEM_VERIFY(n_master == 0,
-                     "a nonlinear face constraint is not supported on a mesh "
-                     "with hanging nodes: " << n_master << " nonconforming "
-                     "master face(s) carry no second element and no boundary "
-                     "attribute, and the element-local loops have no way to "
-                     "reach the slave faces that carry their coupling. Use a "
-                     "linear face constraint, or a conforming mesh.");
+         MFEM_VERIFY(n_cut == 0,
+                     "a nonlinear face constraint is not supported where a "
+                     "partition cuts a hanging node: " << n_cut << " slave "
+                     "sub-face(s) of a local master face are not local, and "
+                     "the element-major loops reach a slave through the mesh's "
+                     "own face transformations. Refine so that a master and "
+                     "its slaves share a rank, or use a linear face "
+                     "constraint (FaceConstraintMode::Frozen).");
       }
+   }
+
+
+   // A live face constraint beside a frozen one is supported on the NPC path
+   // and refused elsewhere. Out of scope rather than known broken: the
+   // reduced route builds its H from E, G and H once at this point and again
+   // per gradient, and nothing has run the seeding through it. The caller
+   // this exists for is on NPC.
+   MFEM_VERIFY(!(c_bfi_p && c_nlfi_p) || NPCEnabled(),
+               "a live potential face constraint beside a linear one needs "
+               "EnableNPC(); see SetPotConstraintNonlinearIntegrator()");
+
+   // The frozen half of the face constraint, kept because the live pass is
+   // about to overwrite the blocks that hold it. Only when BOTH slots are
+   // filled: with c_bfi_p alone nothing rewrites E, G or H, and with
+   // c_nlfi_p alone there is nothing frozen to keep. Assigning a Vector from
+   // a Vector copies, which is what is wanted -- E_data and friends are
+   // written in place from here on.
+   if (c_bfi_p && c_nlfi_p)
+   {
+      E_lin_data = E_data;
+      G_lin_data = G_data;
+      H_lin_data = H_data;
    }
 
    // ComputeH(Linear) factors each element's A and D IN PLACE and keeps no
@@ -6519,6 +8234,30 @@ void DarcyHybridization::EliminateTraceTrueDofsInRHS(const Vector &x, Vector &b)
    EliminateTraceTrueDofsInRHS(GetEssentialTrueDofs(), x, b);
 }
 
+/** @brief The hanging-node crash this routine used to take is ATTRIBUTED and
+    REFUSED now; see Finalize(). This note is what replaced it.
+
+    A hybridized NONLINEAR solve on a mesh with hanging nodes died in
+    LocalNLOperator::AddMultBlock() under the local Newton run here, and this
+    frame is where a backtrace landed. The cause was never in this routine: a
+    nonconforming MASTER face has no second element and no boundary
+    attribute, every element-major face loop calls `Elem2No < 0` a boundary
+    face, and GetBdrAttribute(-1) then dereferenced Mesh::boundary at -1.
+
+    **Withdraw this note's predecessor, which called it unattributed and said
+    the discriminator against convdiff was unknown.** It is neither. convdiff
+    is admitted because its face constraint goes down the LINEAR route --
+    every `-nld -hb` configuration also puts an HDGDiffusionIntegrator on the
+    potential mass form, so c_nlfi stays null; DarcyForm's own `else if
+    (Mnl)` branch, the only thing that fills it, is marked "REACHED BY
+    NOTHING IN THIS TREE" for exactly that reason. c_nlfi_p is reachable,
+    through DarcyForm::SetFaceConstraintMode(Live), which is what made this
+    worth refusing rather than noting.
+
+    Finalize() now refuses the combination, so this routine can no longer be
+    entered with a master face in an element's list. What that refusal does
+    NOT do is make the case work, and the repair is not the obvious one --
+    see it for the measurement that rules the obvious one out. */
 void DarcyHybridization::MultInvNL(int el, const Vector &bu_l,
                                    const Vector &bp_l, const BlockVector &x_l,
                                    Vector &u_l, Vector &p_l,
@@ -6684,8 +8423,23 @@ void DarcyHybridization::MultInvNL(int el, const Vector &bu_l,
    }
    else
    {
+      // Two things about this branch, found while chasing a set of unit
+      // failures that turned out to be somewhere else entirely, and recorded
+      // rather than changed because silencing a warning is the caller's call.
+      //
+      // It ignores lsolve.print_lvl, where the converged branch above honours
+      // it -- so SetLocalNLSolver(..., -1), which asks for silence, still
+      // prints one line per failing element per outer iteration. On the stiff
+      // pedestal at n = 32 that is a steady stream from a test that asked for
+      // none.
+      //
+      // And mfem::out here is unsynchronised, while this routine runs on the
+      // element loop that AssemblyMode::Threaded parallelises -- the atomic on
+      // num_local_nl_iters a few lines up is there for exactly that reason. A
+      // failing local solve under threading therefore races on the stream.
       mfem::out << "el: " << el
-                << " not convered in " << lsolver->GetNumIterations() << " iters"
+                << " not converged in " << lsolver->GetNumIterations()
+                << " iters"
                 << " rel. norm: " << lsolver->GetFinalRelNorm()
                 << std::endl;
    }
@@ -6805,6 +8559,29 @@ void DarcyHybridization::SetAssemblyMode(AssemblyMode mode)
                  "GetElementFaces() keeps its orientation scratch in a "
                  "function-local static that every thread would share.");
 #endif
+      // WARNED rather than aborted, and the asymmetry from the two above is
+      // that those are properties of the BUILD while this is a property of a
+      // Device the caller may well have configured for something else -- a
+      // trace solve on cuDSS, say. Aborting would refuse a configuration that
+      // is otherwise sound and merely runs these loops serially.
+      //
+      // Said once, because the alternative is a caller who asked for threads,
+      // did not get them, and has no way to find out but to time it. See
+      // ThreadHostLoops() for what was measured.
+      if (Device::Allows(Backend::DEVICE_MASK))
+      {
+         static bool warned = false;
+         if (!warned)
+         {
+            warned = true;
+            MFEM_WARNING("AssemblyMode::Threaded has been declined because a "
+                         "Device is configured: MFEM's memory bookkeeping is "
+                         "live only then and is not thread-safe, and these "
+                         "loops build per-thread scratch inside the parallel "
+                         "region. The element-local loops run serially; every "
+                         "answer is unchanged. See ThreadHostLoops().");
+         }
+      }
    }
 
    asm_mode = mode;
@@ -6952,6 +8729,76 @@ void DarcyHybridization::MultInv(int el, const Vector &bu, const Vector &bp,
    else { u -= AiBtSiBAibu; }
 }
 
+void DarcyHybridization::MultInvBlocked(int el, const DenseMatrix &bu,
+                                        const DenseMatrix &bp, DenseMatrix &u,
+                                        DenseMatrix &p, bool with_bnl,
+                                        DenseMatrix *wk) const
+{
+   // A transcription of MultInv() with the column count carried through.
+   // Every line below has a one-column counterpart there and the two are
+   // pinned against each other by a unit case; if one changes, so must the
+   // other.
+   DenseMatrix local_wk;
+   DenseMatrix &AiBtSiBAibu = wk ? *wk : local_wk;
+
+   const int a_dofs_size = Af_f_offsets[el+1] - Af_f_offsets[el];
+   const int d_dofs_size = Df_f_offsets[el+1] - Df_f_offsets[el];
+   const int ncols = bu.Width();
+
+   MFEM_ASSERT(bu.Height() == a_dofs_size && bp.Height() == d_dofs_size &&
+               bp.Width() == ncols, "Incompatible size");
+
+   // Load LU decomposition of A and Schur complement
+
+   LUFactors LU_A(&Af_data[Af_offsets[el]], &Af_ipiv[Af_f_offsets[el]]);
+   const bool fluxnl_schur = (with_bnl && lop_type == LocalOpType::FluxNL
+                              && Sf_data.Size() == Df_data.Size());
+   LUFactors LU_S(fluxnl_schur ? &Sf_data[Df_offsets[el]]
+                  : &Df_data[Df_offsets[el]],
+                  fluxnl_schur ? &Sf_ipiv[Df_f_offsets[el]]
+                  : &Df_ipiv[Df_f_offsets[el]]);
+
+   // Load B
+
+   const DenseMatrix B(const_cast<real_t*>(&Bf_data[Bf_offsets[el]]),
+                       d_dofs_size, a_dofs_size);
+
+   //u = A^-1 bu -- one LAPACK call for every column, LUFactors::Solve()'s
+   //second argument having been a column count all along
+   u.SetSize(a_dofs_size, ncols);
+   u = bu;
+   LU_A.Solve(a_dofs_size, ncols, u.Data());
+
+   //p = -S^-1 (B A^-1 bu - bp)
+   p.SetSize(d_dofs_size, ncols);
+   // Qualified: DarcyHybridization::Mult() hides the namespace-scope
+   // dense product, and so does AddMult() below.
+   mfem::Mult(B, u, p);
+
+   p -= bp;
+
+   LU_S.Solve(d_dofs_size, ncols, p.Data());
+   p.Neg();
+
+   //u += -A^-1 B^T S^-1 (B A^-1 bu - bp)
+   AiBtSiBAibu.SetSize(a_dofs_size, ncols);
+   mfem::MultAtB(B, p, AiBtSiBAibu);
+
+   if (with_bnl)
+   {
+      DenseMatrix Bnl;
+      if (GetBnlMatrix(el, Bnl))
+      {
+         mfem::AddMult_a((bsym)?(-1.):(1.), Bnl, p, AiBtSiBAibu);
+      }
+   }
+
+   LU_A.Solve(a_dofs_size, ncols, AiBtSiBAibu.Data());
+
+   if (bsym) { u += AiBtSiBAibu; }
+   else { u -= AiBtSiBAibu; }
+}
+
 bool DarcyHybridization::CanBatchLocalSolve() const
 {
    const int NE = fes.GetNE();
@@ -6986,8 +8833,11 @@ void DarcyHybridization::MultInvBatched(const Vector &bu, const Vector &bp,
    MFEM_VERIFY(na > 0 && nd > 0,
                "The local blocks are not all one size; CanBatchLocalSolve() "
                "answers that before this is called.");
-   MFEM_ASSERT(bu.Size() == na * NE && bp.Size() == nd * NE,
-               "Incompatible size");
+   // K right-hand sides per element, (n, K, NE); see the declaration.
+   const int ncols = (na * NE > 0) ? bu.Size() / (na * NE) : 0;
+   MFEM_ASSERT(ncols >= 1 && bu.Size() == na * ncols * NE
+               && bp.Size() == nd * ncols * NE, "Incompatible size");
+   MFEM_CONTRACT_VAR(ncols);
 
    // Which array holds the Schur complement -- the same question MultInv()
    // asks, and for the same reason.
@@ -7048,7 +8898,7 @@ void DarcyHybridization::MultInvBatched(const Vector &bu, const Vector &bp,
    p.Neg();
 
    //u += -A^-1 (B^T + Bnl) S^-1 (B A^-1 bu - bp)
-   Vector t(na * NE);
+   Vector t(bu.Size());
    t.UseDevice(true);
    BatchedLinAlg::AddMult(Bt, p, t, 1.0, 0.0, BatchedLinAlg::Op::T);
 
@@ -7217,14 +9067,30 @@ void DarcyHybridization::ConstructGrad(int el, const Array<int> &faces,
       // holds for every flux law, and NOT for a term evaluated at the
       // postprocessed potential, which depends on the flux through u*. It is
       // collected into Bg_data and read back through GetGradBMatrix().
-      Array<const FiniteElement*> fe_arr({fe_u, fe_p});
-      Array<const Vector*> x_arr({&u_l, &p_l});
-      Array2D<DenseMatrix*> grad_arr(2,2);
-      DenseMatrix grad_A, grad_D, grad_Aup, grad_Apu;
+      // Six of the seven out of @a ws; see cg_grad_A there for what they cost
+      // as locals and why the clear below is not optional. grad_Apu is a
+      // local because only an interpolatory reaction writes it -- an empty
+      // DenseMatrix allocates nothing -- and a member on the workspace would
+      // change a layout for it.
+      Array<const FiniteElement*> &fe_arr = ws.cg_fe_arr;
+      Array<const Vector*> &x_arr = ws.cg_x_arr;
+      Array2D<DenseMatrix*> &grad_arr = ws.cg_grad_arr;
+      DenseMatrix &grad_A = ws.cg_grad_A;
+      DenseMatrix &grad_D = ws.cg_grad_D;
+      DenseMatrix &grad_Aup = ws.cg_grad_Aup;
+      DenseMatrix grad_Apu;
+      fe_arr.SetSize(2); fe_arr[0] = fe_u;  fe_arr[1] = fe_p;
+      x_arr.SetSize(2);  x_arr[0] = &u_l;   x_arr[1] = &p_l;
+      grad_arr.SetSize(2,2);
       grad_arr(0,0) = &grad_A;
       grad_arr(1,0) = &grad_Apu;
       grad_arr(0,1) = &grad_Aup;
       grad_arr(1,1) = &grad_D;
+      // "The integrator wrote this block" is read off Height() below, so the
+      // previous element's size must not be carried in.
+      grad_A.SetSize(0, 0);
+      grad_D.SetSize(0, 0);
+      grad_Aup.SetSize(0, 0);
       // **Under PotNL the flux row is not asked for, and that is not an
       // optimisation.** A here is the FACTORED linear flux mass -- InvertA()
       // ran at Finalize() and nothing rebuilds it -- so writing anything into
@@ -7340,7 +9206,11 @@ void DarcyHybridization::ConstructGrad(int el, const Array<int> &faces,
    // before anything was read.
    if (!ad_done && m_nlfi_u)
    {
-      DenseMatrix grad_A;
+      // ws.cg_grad_A rather than a local; nothing reads its size here, the
+      // integrator sizing it itself, but it is the same object the block
+      // branch above uses and so is cleared on the same rule.
+      DenseMatrix &grad_A = ws.cg_grad_A;
+      grad_A.SetSize(0, 0);
       m_nlfi_u->AssembleElementGrad(*fe_u, *Tr, u_l, grad_A);
       A += grad_A;
    }
@@ -7353,7 +9223,8 @@ void DarcyHybridization::ConstructGrad(int el, const Array<int> &faces,
 
    if (!ad_done && m_nlfi_p)
    {
-      DenseMatrix grad_D;
+      DenseMatrix &grad_D = ws.cg_grad_D;
+      grad_D.SetSize(0, 0);
       m_nlfi_p->AssembleElementGrad(*fe_p, *Tr, p_l, grad_D);
       D += grad_D;
    }
@@ -7401,8 +9272,27 @@ void DarcyHybridization::ConstructGrad(int el, const Array<int> &faces,
    //
    // The flag is per face and spans BOTH loops below, since c_nlfi_p and
    // c_nlfi write the same block.
-   Array<bool> eg_written(faces.Size());
+   // From @a ws, not a local: one allocation per element per gradient, 512
+   // pairs on the DHAT command, and the last site in this routine after the
+   // six above. `= false` over the whole array is the initialisation it
+   // needs anyway, so the hoist changes nothing about its use.
+   Array<bool> &eg_written = ws.cg_eg_written;
+   eg_written.SetSize(faces.Size());
    eg_written = false;
+
+   // The frozen half of E and G, put back before the live pass accumulates on
+   // top of it. This is the E/G counterpart of the `D += D_lin` above and it
+   // has to go through @a eg_written rather than through an addition, because
+   // those blocks are REWRITTEN rather than reset: seeding them and then
+   // declaring them written is exactly what the flag is for. H needs nothing
+   // here -- ReducedGradient() seeds it where it used to zero it.
+   if (E_lin_data.Size())
+   {
+      for (int f = 0; f < faces.Size(); f++)
+      {
+         SeedLinearEG(el, faces[f], x_l.GetBlock(f).Size(), eg_written[f]);
+      }
+   }
 
    if (c_nlfi_p)
    {
@@ -7410,6 +9300,33 @@ void DarcyHybridization::ConstructGrad(int el, const Array<int> &faces,
       for (int f = 0; f < faces.Size(); f++)
       {
          const Vector &x_f = x_l.GetBlock(f);
+
+         /* **A nonconforming MASTER face's gradient goes to the slaves too.**
+            The same expansion the residual makes in MultNL(), and it has to be
+            the same one: E and G are the coarse element's rows against a trace
+            it reaches only through the master's dofs, so each slave's blocks
+            are carried onto the master's slot with `E_s I` and `I^T G_s` --
+            the transfer AssembleNCSlaveEGFaceMatrix() applies to the linear
+            blocks, from the same GetNCSlaveTransfer(). H is left in the
+            slave's own dofs, where the linear route leaves it and where
+            ComputeH()'s RAP against the trace prolongation picks it up.
+
+            @a eg_written is per face and therefore SHARED across the slaves of
+            one master: the first slave clears the master's block and the rest
+            accumulate onto it, which is exactly what the flag means one level
+            up. */
+         if (GetNCMasterSlaves(faces[f], ws.nc_slaves))
+         {
+            for (int s = 0; s < ws.nc_slaves.Size(); s++)
+            {
+               FaceElementTransformations *FTr_s =
+                  SetupNCSlaveFace(ws.nc_slaves[s], x_f, ws.nc_I, ws.nc_x,
+                                   ws.nc_face, ws.nc_f1, ws.nc_f2);
+               AssembleHDGGrad(el, FTr_s, *c_nlfi_p, ws.nc_x, p_l,
+                               eg_written[f], ws, &ws.nc_I, faces[f]);
+            }
+            continue;
+         }
 
          FaceElementTransformations *FTr = GetFaceTransformation(faces[f], ws);
 
@@ -7442,6 +9359,21 @@ void DarcyHybridization::ConstructGrad(int el, const Array<int> &faces,
       for (int f = 0; f < faces.Size(); f++)
       {
          const Vector &x_f = x_l.GetBlock(f);
+
+         /* The MASTER face, expanded exactly as the c_nlfi_p loop above
+            expands it; the note there carries the reasoning. */
+         if (GetNCMasterSlaves(faces[f], ws.nc_slaves))
+         {
+            for (int s = 0; s < ws.nc_slaves.Size(); s++)
+            {
+               FaceElementTransformations *FTr_s =
+                  SetupNCSlaveFace(ws.nc_slaves[s], x_f, ws.nc_I, ws.nc_x,
+                                   ws.nc_face, ws.nc_f1, ws.nc_f2);
+               AssembleHDGGrad(el, FTr_s, *c_nlfi, ws.nc_x, u_l, p_l,
+                               eg_written[f], &ws.nc_I, faces[f]);
+            }
+            continue;
+         }
 
          FaceElementTransformations *FTr = GetFaceTransformation(faces[f], ws);
 
@@ -7479,7 +9411,7 @@ void DarcyHybridization::ConstructGrad(int el, const Array<int> &faces,
 void DarcyHybridization::AssembleHDGGrad(
    int el, FaceElementTransformations *FTr, NonlinearFormIntegrator &nlfi,
    const Vector &x_f, const Vector &p_l, bool &eg_written,
-   TransWorkspace &ws) const
+   TransWorkspace &ws, const DenseMatrix *I, int face_eg) const
 {
    const int f = FTr->Face->ElementNo;
    const FiniteElement *fe_c = c_fes.GetFaceElement(f);
@@ -7505,42 +9437,108 @@ void DarcyHybridization::AssembleHDGGrad(
    blk.CopyMN(elmat, d_dofs_size, d_dofs_size, 0, 0);
    D += blk;
 
-   // assemble E constraint -- clearing on the first writer of this face and
-   // side, accumulating after it. See the note in ConstructGrad().
+   /* assemble E and G constraints -- clearing on the first writer of this
+      face and side, accumulating after it. See the note in ConstructGrad().
+
+      With @a I given, @a FTr is a SLAVE sub-face and these two blocks belong
+      to the MASTER @a face_eg: the coarse element's rows are indexed by its
+      own face list, which holds the master and not the slaves. `E_s I` and
+      `I^T G_s` carry them there, which is the transfer
+      AssembleNCSlaveEGFaceMatrix() applies to the linear blocks.
+
+      The SIDE is taken from the destination slot's own first element rather
+      than from @a FTr, which on a slave names the FINE element while the
+      block being written is the coarse one's. On every other face the two
+      are the same element. */
+   const int f_eg = (I)?(face_eg):(f);
+   const int c_eg = (I)?(I->Width()):(c_dofs_size);
+   int eg1, eg2;
+   fes.GetMesh()->GetFaceElements(f_eg, &eg1, &eg2);
    /* **The stride to the SECOND element's block is element 1's potential dof
       count, not this element's.** They are equal whenever the two neighbours
       carry the same degree, which was every configuration this tree ran until
       element degrees could differ. AllocEG() sizes the face at
       `c * (d(el1) + d(el2))` and GetEFaceMatrix() reads the second block at
       `d(el1) * c`; a writer striding by its own size disagrees with both.
-      Lifted from the trunk, where it is pinned. Spelled out rather than taken
-      from the accessors because these views are assigned into, and a Reset
-      view is the one thing that must not be handed a SetSize(). */
-   const int d_el1 = Df_f_offsets[FTr->Elem1No+1] - Df_f_offsets[FTr->Elem1No];
-   const int E_off = (FTr->Elem1No == el)?(0):(c_dofs_size*d_el1);
-   DenseMatrix E_f(&E_data[E_offsets[f] + E_off], d_dofs_size, c_dofs_size);
+      Lifted from the trunk, where it is pinned; this branch spells the offset
+      out rather than going through the accessors because it addresses the
+      MASTER face and the master's width. */
+   const int d_eg1 = Df_f_offsets[eg1+1] - Df_f_offsets[eg1];
+   const int E_off = (eg1 == el)?(0):(c_eg*d_eg1);
+
+   DenseMatrix E_f(&E_data[E_offsets[f_eg] + E_off], d_dofs_size, c_eg);
    blk.CopyMN(elmat, d_dofs_size, c_dofs_size, 0, d_dofs_size);
-   if (!eg_written) { E_f = blk; }
+   if (I)
+   {
+      DenseMatrix &EI = ws.nc_eg;
+      EI.SetSize(d_dofs_size, c_eg);
+      mfem::Mult(blk, *I, EI);
+      if (!eg_written) { E_f = EI; }
+      else { E_f += EI; }
+   }
+   else if (!eg_written) { E_f = blk; }
    else { E_f += blk; }
 
-   // assemble G constraint
    const int G_off = E_off;
-   DenseMatrix G_f(&G_data[G_offsets[f] + G_off], c_dofs_size, d_dofs_size);
+   DenseMatrix G_f(&G_data[G_offsets[f_eg] + G_off], c_eg, d_dofs_size);
    blk.CopyMN(elmat, c_dofs_size, d_dofs_size, d_dofs_size, 0);
-   if (!eg_written) { G_f = blk; }
+   if (I)
+   {
+      DenseMatrix &ItG = ws.nc_eg;
+      ItG.SetSize(c_eg, d_dofs_size);
+      mfem::MultAtB(*I, blk, ItG);
+      if (!eg_written) { G_f = ItG; }
+      else { G_f += ItG; }
+   }
+   else if (!eg_written) { G_f = blk; }
    else { G_f += blk; }
    eg_written = true;
 
-   // assemble H matrix
+   /* assemble H matrix -- on the SLAVE's own slot and in its own dofs even
+      when @a I is given, and NOT transferred. That is where the linear route
+      leaves the trace-trace block of a slave face, and ComputeH()'s
+      RAP(cP, H, cP) -- or, on the matrix-free path, ParMultNL()'s
+      prolong-restrict pair -- is what carries it to the master's true dofs.
+      Each side contributes its own half, so the coarse element's visit here
+      and the fine element's visit of the same slave add up to the one block
+      the linear route writes in a single call. */
    DenseMatrix H_f(&H_data[H_offsets[f]], c_dofs_size, c_dofs_size);
    blk.CopyMN(elmat, c_dofs_size, c_dofs_size, d_dofs_size, d_dofs_size);
    H_f += blk;
 }
 
+void DarcyHybridization::SeedLinearEG(int el, int face, int c_dofs_size,
+                                      bool &eg_written) const
+{
+   if (!E_lin_data.Size()) { return; }
+
+   int el1, el2;
+   fes.GetMesh()->GetFaceElements(face, &el1, &el2);
+
+   const int d_dofs_size = Df_f_offsets[el+1] - Df_f_offsets[el];
+   /* Exactly AssembleHDGGrad()'s offset, and G's is E's -- including its
+      defect, which is how this line came to be wrong too: the stride to the
+      second block is ELEMENT 1's potential dof count. The COPY LENGTH below
+      stays this element's, which is its own block's size and was always
+      right. */
+   const int d_el1 = Df_f_offsets[el1+1] - Df_f_offsets[el1];
+   const int off = (el1 == el) ? 0 : (c_dofs_size * d_el1);
+   const int n = c_dofs_size * d_dofs_size;
+
+   real_t *E_dst = &E_data[E_offsets[face] + off];
+   const real_t *E_src = &E_lin_data[E_offsets[face] + off];
+   real_t *G_dst = &G_data[G_offsets[face] + off];
+   const real_t *G_src = &G_lin_data[G_offsets[face] + off];
+   for (int i = 0; i < n; i++) { E_dst[i] = E_src[i]; }
+   for (int i = 0; i < n; i++) { G_dst[i] = G_src[i]; }
+
+   eg_written = true;
+}
+
 void DarcyHybridization::AssembleHDGGrad(
    int el, FaceElementTransformations *FTr, BlockNonlinearFormIntegrator &nlfi,
    const Vector &x_f, const Vector &u_l, const Vector &p_l,
-   bool &eg_written) const
+   bool &eg_written, const DenseMatrix *I, int face_eg) const
 {
    const int f = FTr->Face->ElementNo;
    const FiniteElement *fe_c = c_fes.GetFaceElement(f);
@@ -7589,39 +9587,61 @@ void DarcyHybridization::AssembleHDGGrad(
    // kept only the LAST integrator's blocks on a face reached by several.
    // @a eg_written separates the two: clear on the first writer of this face
    // and side, accumulate after it. See ConstructGrad().
+   //
+   // @a I and @a face_eg are the nonconforming MASTER case; the scalar
+   // overload above carries the account of why E and G move to the master's
+   // slot, why the side comes from that slot's own first element, and why H
+   // does not move.
+   const int f_eg = (I)?(face_eg):(f);
+   const int c_eg = (I)?(I->Width()):(c_dofs_size);
+   int eg1, eg2;
+   fes.GetMesh()->GetFaceElements(f_eg, &eg1, &eg2);
    /* **The stride to the SECOND element's block is element 1's potential dof
       count, not this element's.** They are equal whenever the two neighbours
       carry the same degree, which was every configuration this tree ran until
       element degrees could differ. AllocEG() sizes the face at
       `c * (d(el1) + d(el2))` and GetEFaceMatrix() reads the second block at
       `d(el1) * c`; a writer striding by its own size disagrees with both.
-      Lifted from the trunk, where it is pinned. Spelled out rather than taken
-      from the accessors because these views are assigned into, and a Reset
-      view is the one thing that must not be handed a SetSize(). */
-   const int d_el1 = Df_f_offsets[FTr->Elem1No+1] - Df_f_offsets[FTr->Elem1No];
-   const int E_off = (FTr->Elem1No == el)?(0):(c_dofs_size*d_el1);
-   DenseMatrix E_f(&E_data[E_offsets[f] + E_off], d_dofs_size, c_dofs_size);
-   DenseMatrix elmat_EG;
+      Lifted from the trunk, where it is pinned; this branch spells the offset
+      out rather than going through the accessors because it addresses the
+      MASTER face and the master's width. */
+   const int d_eg1 = Df_f_offsets[eg1+1] - Df_f_offsets[eg1];
+   const int E_off = (eg1 == el)?(0):(c_eg*d_eg1);
+   DenseMatrix E_f(&E_data[E_offsets[f_eg] + E_off], d_dofs_size, c_eg);
+   DenseMatrix elmat_EG, elmat_EGI;
    if (elmat_E.Height() != 0)
    {
       elmat_EG.CopyMN(elmat_E, d_dofs_size, c_dofs_size, 0, 0);
-      if (!eg_written) { E_f = elmat_EG; }
-      else { E_f += elmat_EG; }
+      if (I)
+      {
+         elmat_EGI.SetSize(d_dofs_size, c_eg);
+         mfem::Mult(elmat_EG, *I, elmat_EGI);
+      }
+      const DenseMatrix &blk = (I)?(elmat_EGI):(elmat_EG);
+      if (!eg_written) { E_f = blk; }
+      else { E_f += blk; }
    }
 
    // assemble G constraint
    const int G_off = E_off;
-   DenseMatrix G_f(&G_data[G_offsets[f] + G_off], c_dofs_size, d_dofs_size);
+   DenseMatrix G_f(&G_data[G_offsets[f_eg] + G_off], c_eg, d_dofs_size);
    if (elmat_G.Height() != 0)
    {
       elmat_EG.CopyMN(elmat_G, c_dofs_size, d_dofs_size, 0, 0);
-      if (!eg_written) { G_f = elmat_EG; }
-      else { G_f += elmat_EG; }
+      if (I)
+      {
+         elmat_EGI.SetSize(c_eg, d_dofs_size);
+         mfem::MultAtB(*I, elmat_EG, elmat_EGI);
+      }
+      const DenseMatrix &blk = (I)?(elmat_EGI):(elmat_EG);
+      if (!eg_written) { G_f = blk; }
+      else { G_f += blk; }
    }
 
    if (elmat_E.Height() != 0 || elmat_G.Height() != 0) { eg_written = true; }
 
-   // assemble H matrix
+   // assemble H matrix -- the slave's own slot and dofs; see the scalar
+   // overload.
    DenseMatrix H_f(&H_data[H_offsets[f]], c_dofs_size, c_dofs_size);
    if (elmat_H.Height() != 0) { H_f += elmat_H; }
 }
@@ -7787,7 +9807,7 @@ void DarcyHybridization::ReduceRHS(const BlockVector &b_t, Vector &b_tr) const
    // This loop scatters into the TRACE, so unlike the field loops it needs
    // the colouring -- and unlike them it is then safe whatever the flux space
    // is. Serial keeps the original element order exactly.
-   const bool threaded = (asm_mode == AssemblyMode::Threaded);
+   const bool threaded = ThreadHostLoops();
    if (threaded) { BuildElementColouring(); }
    const int npasses = threaded ? colour_offsets.Size() - 1 : 1;
 
@@ -7853,7 +9873,9 @@ void DarcyHybridization::ReduceRHS(const BlockVector &b_t, Vector &b_tr) const
                GetCtFaceMatrix(faces[f], el1 != el, Ct_l);
 
                b_rl.SetSize(Ct_l.Width());
-               Ct_l.MultTranspose(u_l, b_rl);
+               // See SetTraceBCAttributes().
+               if (TraceRowIsBC(faces[f])) { b_rl = 0.; }
+               else { Ct_l.MultTranspose(u_l, b_rl); }
 
                if (c_bfi_p)
                {
@@ -7996,12 +10018,35 @@ void DarcyHybridization::NPCResidual(const BlockVector &b, const BlockVector &x,
                                      const Vector &x_tr, BlockVector &r,
                                      Vector &r_tr)
 {
+   // The fields are state. MultNL reads them from darcy_u/darcy_p and does
+   // not touch them. They need no mapping: NPC refuses anything but a
+   // discontinuous flux space, so the local blocks are rank-local and their
+   // L-dofs are their true dofs.
+   Vector x_tr_l, r_tr_l;
+   NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
+
+   MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
+
+   NPCResidualFinish(r_tr_l, r_tr);
+}
+
+/** @brief NPCResidual()'s head, up to the element loop: the trace
+    prolongation, the state, and the two L-dof aliases.
+
+    Split out so that the templated overload -- the one a caller with a device
+    integrand uses -- shares every line of it rather than restating the
+    prolongation and the essential-dof convention. See
+    NonlinearResidualBatched(). */
+void DarcyHybridization::NPCResidualStart(const BlockVector &x,
+                                          const Vector &x_tr, BlockVector &r,
+                                          Vector &r_tr, Vector &x_tr_l,
+                                          Vector &r_tr_l)
+{
    NPCCheck();
 
    const Operator *tr_P = TraceProlongation();
 
    // The element loops work in L-dofs; the interface is in true dofs.
-   Vector x_tr_l;
    if (tr_P)
    {
       x_tr_l.SetSize(c_fes.GetVSize());
@@ -8012,7 +10057,6 @@ void DarcyHybridization::NPCResidual(const BlockVector &b, const BlockVector &x,
       x_tr_l.MakeRef(const_cast<Vector&>(x_tr), 0, x_tr.Size());
    }
 
-   Vector r_tr_l;
    if (tr_P)
    {
       r_tr_l.SetSize(c_fes.GetVSize());
@@ -8026,14 +10070,14 @@ void DarcyHybridization::NPCResidual(const BlockVector &b, const BlockVector &x,
 
    r = 0.;
 
-   // The fields are state. MultNL reads them from here and does not touch
-   // them. They need no mapping: NPC refuses anything but a discontinuous
-   // flux space, so the local blocks are rank-local and their L-dofs are
-   // their true dofs.
    darcy_u = x.GetBlock(0);
    darcy_p = x.GetBlock(1);
+}
 
-   MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
+/// NPCResidual()'s tail, after the element loop; see NPCResidualStart().
+void DarcyHybridization::NPCResidualFinish(Vector &r_tr_l, Vector &r_tr)
+{
+   const Operator *tr_P = TraceProlongation();
 
    // The trace row is the only one shared between ranks, so it is the only
    // one that has to be assembled.
@@ -8066,18 +10110,24 @@ void DarcyHybridization::NPCResidual(const BlockVector &b, const BlockVector &x,
 
 #ifdef MFEM_USE_MPI
 Operator &DarcyHybridization::ParReducedGradient(MultNlMode mode,
-                                                 const Vector &x_tr) const
+                                                 const Vector &x_tr,
+                                                 bool ad_external) const
 {
    if (!Df_data.Size()) { AllocD(); }// D is resetted in ConstructGrad()
    if (!E_data.Size() || !G_data.Size()) { AllocEG(); }// E and G are rewritten
    if (!H_data.Size()) { AllocH(); }
-   else if (c_nlfi_p || c_nlfi) { H_data = 0.; }
+   else if (c_nlfi_p || c_nlfi)
+   {
+      // The frozen half, exactly as the serial route seeds it; see there.
+      if (H_lin_data.Size() == H_data.Size()) { H_data = H_lin_data; }
+      else { H_data = 0.; }
+   }
 
    Vector y;//dummy
    BlockVector zero_b;
    const BlockVector &b = (mode == MultNlMode::GradAtFields)
                           ? (ZeroLoad(zero_b, true), zero_b) : darcy_rhs;
-   ParMultNL(mode, b, x_tr, y);
+   ParMultNL(mode, b, x_tr, y, ad_external);
 
    if (grad_mode == GradientMode::Assembled)
    {
@@ -8122,14 +10172,353 @@ Operator &DarcyHybridization::NPCGradient(const BlockVector &x,
    return ReducedGradient(MultNlMode::GradAtFields, x_tr);
 }
 
+/** @brief Gather column @a j of an element-blocked multi-column vector:
+    `dst(i, j, e) = src[map[e*n + i]]`, with @a dst laid out (@a n, @a K,
+    @a NE) as MultInvBatched() takes it.
+
+    Vector::GetSubVector() is this kernel for K = 1; it cannot write a strided
+    column, hence a routine of its own. The sign decoding is GetSubVector()'s,
+    so an orientation-flipped dof reads as it would there. Column 0 WRITES the
+    destination and later columns read-write it, so no stale host copy of the
+    workspace is ever pushed up. */
+void HDGNPCGatherColumn(const Vector &src, const Array<int> &map, int n,
+                        int K, int j, int NE, Vector &dst)
+{
+   const auto d_src = src.Read();
+   const auto d_map = map.Read();
+   real_t *d_dst = (j == 0) ? dst.Write() : dst.ReadWrite();
+   mfem::forall(n*NE, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int i = idx % n;
+      const int e = idx / n;
+      const int m = d_map[e*n + i];
+      d_dst[e*n*K + j*n + i] = (m >= 0) ? d_src[m] : -d_src[-1-m];
+   });
+}
+
+/** @brief The inverse of HDGNPCGatherColumn(), with SetSubVector()'s
+    semantics: `dst[map[e*n + i]] = src(i, j, e)`. Only valid where each dof
+    of @a dst is named once, which CanBatchNPCTraversal()'s element-local
+    condition guarantees. */
+void HDGNPCScatterColumn(const Vector &src, const Array<int> &map, int n,
+                         int K, int j, int NE, Vector &dst)
+{
+   const auto d_src = src.Read();
+   const auto d_map = map.Read();
+   auto d_dst = dst.ReadWrite();
+   mfem::forall(n*NE, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int i = idx % n;
+      const int e = idx / n;
+      const int m = d_map[e*n + i];
+      const real_t v = d_src[e*n*K + j*n + i];
+      if (m >= 0) { d_dst[m] = v; }
+      else { d_dst[-1-m] = -v; }
+   });
+}
+
+/** @brief NPCReduce()'s face loop for column @a j, one thread per (element,
+    local face): `b = Ct_f^T du_e` (zero on a trace-BC face) `+ G_f dp_e`,
+    added into @a y at the face's trace dofs.
+
+    **Written in the host loop's order, term for term**, which is what makes
+    the single-column route bit-for-bit the host one on a host backend:
+    kernels::MultTranspose() for the Ct^T product (a fresh sum from 0.0 in
+    row order) and DenseMatrix::AddMult() for the G product (accumulated into
+    the same value, column by column). The AtomicAdd is order-free here for
+    HDGScatterTraceRows()'s reason: at most two contributions per trace dof,
+    onto a zeroed @a y. */
+void HDGNPCReduceFaces(const Vector &Ct, const Vector &G, bool with_g,
+                       const Array<int> &face_map, const Array<int> &bc,
+                       const Array<int> &c_map, const Vector &du,
+                       const Vector &dp, int na, int nd, int nf, int nc,
+                       int K, int j, int NE, Vector &y)
+{
+   const auto d_Ct = Ct.Read();
+   const real_t *d_G = with_g ? G.Read() : nullptr;
+   const auto d_fm = face_map.Read();
+   const auto d_bc = bc.Read();
+   const auto d_cm = c_map.Read();
+   const auto d_du = du.Read();
+   const auto d_dp = dp.Read();
+   auto d_y = y.ReadWrite();
+   mfem::forall(NE*nf, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int lf = idx % nf;
+      const int e = idx / nf;
+      const int k = e*nf + lf;
+      const real_t *ct = d_Ct + d_fm[3*k];
+      const real_t *u = d_du + e*na*K + j*na;
+      const real_t *p = d_dp + e*nd*K + j*nd;
+      const int *m = d_cm + k*nc;
+      const bool is_bc = (d_bc[k] != 0);
+      for (int c = 0; c < nc; c++)
+      {
+         real_t b = 0.0;
+         if (!is_bc)
+         {
+            for (int i = 0; i < na; i++) { b += u[i] * ct[c*na + i]; }
+         }
+         if (with_g)
+         {
+            const real_t *g = d_G + d_fm[3*k + 1];
+            for (int q = 0; q < nd; q++) { b += p[q] * g[q*nc + c]; }
+         }
+         AtomicAdd(d_y[m[c]], b);
+      }
+   });
+}
+
+/** @brief NPCRecover()'s face loop for column @a j, one thread per (element,
+    local row): `ru += sum_f Ct_f dtr_f` and `rp += sum_f E_f dtr_f`, in
+    place on the gathered right-hand sides.
+
+    Each row is accumulated face by face and, within a face, trace dof by
+    trace dof -- DenseMatrix::AddMult()'s column loop -- so a row sees the
+    same sequence of additions as on the host. Only reads the trace, and
+    writes rows the thread owns, so there is nothing to make atomic. */
+void HDGNPCRecoverFaces(const Vector &Ct, const Vector &E, bool with_e,
+                        const Array<int> &face_map, const Array<int> &c_map,
+                        const Vector &dtr, int na, int nd, int nf, int nc,
+                        int K, int j, int NE, Vector &ru, Vector &rp)
+{
+   const auto d_Ct = Ct.Read();
+   const real_t *d_E = with_e ? E.Read() : nullptr;
+   const auto d_fm = face_map.Read();
+   const auto d_cm = c_map.Read();
+   const auto d_x = dtr.Read();
+   auto d_ru = ru.ReadWrite();
+   auto d_rp = rp.ReadWrite();
+   const int nrow = na + (with_e ? nd : 0);
+   mfem::forall(NE*nrow, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int row = idx % nrow;
+      const int e = idx / nrow;
+      const bool u_row = (row < na);
+      const int i = u_row ? row : row - na;
+      const int ld = u_row ? na : nd;
+      real_t *dst = u_row ? (d_ru + e*na*K + j*na + i)
+                    : (d_rp + e*nd*K + j*nd + i);
+      real_t val = *dst;
+      for (int lf = 0; lf < nf; lf++)
+      {
+         const int k = e*nf + lf;
+         const real_t *blk = u_row ? (d_Ct + d_fm[3*k]) : (d_E + d_fm[3*k + 1]);
+         const int *m = d_cm + k*nc;
+         for (int c = 0; c < nc; c++) { val += d_x[m[c]] * blk[c*ld + i]; }
+      }
+      *dst = val;
+   });
+}
+
+const DarcyHybridization::NPCTraversalMap *
+DarcyHybridization::BuildNPCTraversalMap() const
+{
+   if (npc_map) { return npc_map->ok ? npc_map.get() : NULL; }
+
+   // Built once and kept even when it fails, so a mesh that cannot supply
+   // the map is not re-walked on every call; Reset() drops it either way.
+   npc_map.reset(new NPCTraversalMap);
+   NPCTraversalMap &m = *npc_map;
+
+   const int NE = fes.GetNE();
+   const int na = UniformBlockSize(Af_f_offsets, NE);
+   const int nd = UniformBlockSize(Df_f_offsets, NE);
+   if (na <= 0 || nd <= 0) { return NULL; }
+
+   BuildElementDofMaps();
+   if (el_c_dofs.Size() == 0) { return NULL; }
+
+   int nf = 0, nc = 0;
+   if (!BuildElementHFaceMap(na, nd, false, nf, nc, m.face_map)) { return NULL; }
+   // The two maps are built by separate passes over the same face lists, so
+   // say they agree rather than assume it: the kernels index one by the
+   // other's stride.
+   if (el_c_dofs.Size() != NE*nf*nc) { return NULL; }
+
+   m.bc.SetSize(NE*nf);
+   Array<int> faces;
+   for (int el = 0; el < NE; el++)
+   {
+      GetElementFaces(el, faces);
+      for (int lf = 0; lf < nf; lf++)
+      {
+         m.bc[el*nf + lf] = TraceRowIsBC(faces[lf]) ? 1 : 0;
+      }
+   }
+   m.bc.UseDevice(true);
+
+   m.nf = nf;
+   m.nc = nc;
+   m.na = na;
+   m.nd = nd;
+   m.ru_all.UseDevice(true);
+   m.rp_all.UseDevice(true);
+   m.du_all.UseDevice(true);
+   m.dp_all.UseDevice(true);
+   m.ok = true;
+   return npc_map.get();
+}
+
+bool DarcyHybridization::CanBatchNPCTraversal() const
+{
+   if (!CanBatchLocalSolve()) { return false; }
+   // See the declaration: a threaded host keeps its OpenMP loops.
+   if (ThreadHostLoops()) { return false; }
+   if (!FieldDofsAreElementLocal()) { return false; }
+   if (HasNCMasterFaces()) { return false; }
+   // Asked per call rather than cached: these are VALUES' sizes, which a
+   // Reset() or a re-Finalize() can change under a map that is still valid.
+   if (Ct_data.Size() != Ct_offsets.Last()) { return false; }
+   if (E_data.Size() > 0 && E_data.Size() != E_offsets.Last()) { return false; }
+   if (G_data.Size() > 0 && G_data.Size() != G_offsets.Last()) { return false; }
+   return BuildNPCTraversalMap() != NULL;
+}
+
+void DarcyHybridization::NPCReduceBatched(const Array<const BlockVector *> &r,
+                                          const Array<Vector *> &y) const
+{
+   const NPCTraversalMap *mp = BuildNPCTraversalMap();
+   MFEM_VERIFY(mp, "CanBatchNPCTraversal() answers this before it is called");
+   NPCTraversalMap &m = *npc_map;
+
+   const int NE = fes.GetNE();
+   const int K = r.Size();
+   const int na = m.na, nd = m.nd, nf = m.nf, nc = m.nc;
+
+   m.ru_all.SetSize(na*K*NE);
+   m.rp_all.SetSize(nd*K*NE);
+   for (int j = 0; j < K; j++)
+   {
+      HDGNPCGatherColumn(r[j]->GetBlock(0), el_u_dofs, na, K, j, NE, m.ru_all);
+      HDGNPCGatherColumn(r[j]->GetBlock(1), el_p_dofs, nd, K, j, NE, m.rp_all);
+   }
+
+   // M^-1 F_local with the JACOBIAN's (0,1) block, as MultInv(.., true) in
+   // the host loop.
+   MultInvBatched(m.ru_all, m.rp_all, m.du_all, m.dp_all, true);
+
+   const bool with_g = (G_data.Size() > 0);
+   for (int j = 0; j < K; j++)
+   {
+      // Zeroed on the device. The caller's UseDevice() is put back by the
+      // caller of this routine, once the tail is done; see NPCRecoverBatched().
+      y[j]->UseDevice(true);
+      *y[j] = 0.;
+      HDGNPCReduceFaces(Ct_data, G_data, with_g, m.face_map, m.bc, el_c_dofs,
+                        m.du_all, m.dp_all, na, nd, nf, nc, K, j, NE, *y[j]);
+   }
+}
+
+void DarcyHybridization::NPCRecoverBatched(
+   const Array<const BlockVector *> &r, const Array<const Vector *> &dtr_l,
+   const Array<BlockVector *> &dx) const
+{
+   const NPCTraversalMap *mp = BuildNPCTraversalMap();
+   MFEM_VERIFY(mp, "CanBatchNPCTraversal() answers this before it is called");
+   NPCTraversalMap &m = *npc_map;
+
+   const int NE = fes.GetNE();
+   const int K = r.Size();
+   const int na = m.na, nd = m.nd, nf = m.nf, nc = m.nc;
+
+   m.ru_all.SetSize(na*K*NE);
+   m.rp_all.SetSize(nd*K*NE);
+   const bool with_e = (E_data.Size() > 0);
+   for (int j = 0; j < K; j++)
+   {
+      HDGNPCGatherColumn(r[j]->GetBlock(0), el_u_dofs, na, K, j, NE, m.ru_all);
+      HDGNPCGatherColumn(r[j]->GetBlock(1), el_p_dofs, nd, K, j, NE, m.rp_all);
+      HDGNPCRecoverFaces(Ct_data, E_data, with_e, m.face_map, el_c_dofs,
+                         *dtr_l[j], na, nd, nf, nc, K, j, NE,
+                         m.ru_all, m.rp_all);
+   }
+
+   MultInvBatched(m.ru_all, m.rp_all, m.du_all, m.dp_all, true);
+   m.du_all.Neg();
+   m.dp_all.Neg();
+
+   for (int j = 0; j < K; j++)
+   {
+      BlockVector &d = *dx[j];
+      /* **The caller's UseDevice() is restored, and that is load-bearing.**
+         The data stays where the kernels left it -- device-valid, which is
+         the point -- but the FLAG decides where the caller's own next
+         whole-vector operation runs. Left set, it moved an ordinary caller's
+         `x += dx` and `out = dx` onto the device, and those update only the
+         MONOLITHIC flags: the blocks are aliases with flags of their own, so
+         they went on claiming the stale host page. The next read of a block
+         through Memory::CopyFrom() -- NPCResidual()'s `darcy_u =
+         x.GetBlock(0)`, or a test comparing out.GetBlock(0) -- then took the
+         host page: a fault under Device("debug") and, under CUDA, the
+         previous values, silently. Measured on the first hardware run with
+         the flag left set: three [GPU] cases O(1) wrong and the debug arm
+         faulting. With it restored, a host caller's `x += dx` reads dx
+         through HostRead(), which syncs; a caller who set UseDevice() itself
+         has asked for device arithmetic and owns the block flags that come
+         with it, as for any BlockVector. The earlier batched route behaved
+         the same way -- it wrote the blocks through SetSubVector() kernels
+         and left the parent's flag alone.
+
+         Syncing the blocks from inside the library instead does NOT work, and
+         was tried: SyncToBlocks() on an input trusts the parent, which breaks
+         every caller who wrote a BLOCK (`b.GetBlock(1) += rhs`, as the tests
+         do) -- the Serial arm's residual came back exactly zero. The library
+         cannot know which side a caller wrote; only the caller can. */
+      const bool caller_dev = d.UseDevice();
+      d.UseDevice(true);
+      // Zeroed first because the free-dof maps need not name every dof: an
+      // essential flux dof is outside el_u_dofs and its increment is zero.
+      d = 0.;
+      HDGNPCScatterColumn(m.du_all, el_u_dofs, na, K, j, NE, d.GetBlock(0));
+      HDGNPCScatterColumn(m.dp_all, el_p_dofs, nd, K, j, NE, d.GetBlock(1));
+      // The blocks were written, not the parent; see ComputeSolution().
+      d.SyncFromBlocks();
+      d.UseDevice(caller_dev);
+   }
+}
+
 void DarcyHybridization::NPCReduce(const BlockVector &r, const Vector &r_tr,
                                    Vector &b_tr) const
 {
+   // Timed as half the elimination traversal; see GetNPCTraversalTime().
+   const NPCTraversalTimer npc_traversal_timer;
+
    // b_tr = -( F_lambda - C' M^-1 F_local ), which is eq (18)'s right-hand
    // side. The trace row of the Jacobian is [C' G | H], so the potential
    // enters through G here and through E in NPCRecover() -- the two are
    // different blocks and swapping them is silent.
    const Operator *tr_P = TraceProlongation();
+
+   // The whole routine as kernels, when it can be; see CanBatchNPCTraversal().
+   // Nothing below it runs: the host face loop and its HostRead() are the
+   // route this replaces.
+   if (CanBatchNPCTraversal())
+   {
+      const int tr_vsize = c_fes.GetVSize();
+      // Restored below, for the reason on NPCRecoverBatched().
+      const bool caller_dev = b_tr.UseDevice();
+      b_tr.UseDevice(true);
+      Vector b_tr_l;
+      if (tr_P)
+      {
+         b_tr_l.SetSize(tr_vsize);
+         if (b_tr.Size() != tr_P->Width()) { b_tr.SetSize(tr_P->Width()); }
+      }
+      else if (b_tr.Size() != tr_vsize) { b_tr.SetSize(tr_vsize); }
+
+      Array<const BlockVector *> rr(1);
+      Array<Vector *> yy(1);
+      rr[0] = &r;
+      yy[0] = tr_P ? &b_tr_l : &b_tr;
+      NPCReduceBatched(rr, yy);
+
+      if (tr_P) { tr_P->MultTranspose(b_tr_l, b_tr); }
+      b_tr -= r_tr;
+      b_tr.SetSubVector(ess_tdof_list, 0.);
+      b_tr.UseDevice(caller_dev);
+      return;
+   }
 
    Vector b_tr_l;
    if (tr_P)
@@ -8145,9 +10534,6 @@ void DarcyHybridization::NPCReduce(const BlockVector &r, const Vector &r_tr,
    b_tr_l = 0.;
 
    const int NE = fes.GetNE();
-   Array<int> u_vdofs, p_dofs, faces, c_dofs;
-   Vector ru_l, rp_l, du_l, dp_l, b_rl;
-   Vector mi_wk;   ///< MultInv()'s one temporary, hoisted above the loop
 
    // Every element's M^-1 F_local in one batch, when that is asked for. This
    // is the loop that runs once per NPC Newton step, so it is where batching
@@ -8171,48 +10557,90 @@ void DarcyHybridization::NPCReduce(const BlockVector &r, const Vector &r_tr,
       dp_all.HostRead();
    }
 
-   for (int el = 0; el < NE; el++)
+   // **The colouring, and not CanThreadFieldLoop(), and the difference is the
+   // whole reason this loop is harder than NPCRecover()'s.** This one
+   // SCATTERS into the trace -- b_tr_l.AddElementVector(c_dofs, ...) at face
+   // dofs, which both elements of a face reach -- while it only READS the
+   // field dofs. So it is exactly ReduceRHS()'s situation: the colouring is
+   // what it needs, and having it, the loop is safe whatever the flux space
+   // is, an H(div) flux included. Serial keeps the original element order.
+   //
+   // Threading this is integrator-free, which is what makes it safe where
+   // MultNL()'s element loop is not: the body is MultInv() (a dense LU
+   // backsolve), the face blocks read out of Ct/G, and dof lookups. No
+   // BilinearFormIntegrator is evaluated and no ElementTransformation is
+   // built, so the shared-scratch race that SetAssemblyMode() refuses
+   // AssemblyMode::Threaded for cannot arise here. That is why this is gated
+   // on asm_mode alone and needs no ad_done.
+   const bool threaded = ThreadHostLoops();
+   if (threaded) { BuildElementColouring(); }
+   const int npasses = threaded ? colour_offsets.Size() - 1 : 1;
+
+   for (int pass = 0; pass < npasses; pass++)
    {
-      if (batched_solve)
+      const int i0 = threaded ? colour_offsets[pass] : 0;
+      const int i1 = threaded ? colour_offsets[pass+1] : NE;
+
+#ifdef MFEM_USE_OPENMP
+      #pragma omp parallel if (threaded)
+#endif
       {
-         du_l.MakeRef(du_all, Af_f_offsets[el],
-                      Af_f_offsets[el+1] - Af_f_offsets[el]);
-         dp_l.MakeRef(dp_all, Df_f_offsets[el],
-                      Df_f_offsets[el+1] - Df_f_offsets[el]);
-      }
-      else
-      {
-         GetFDofs(el, u_vdofs);
-         r.GetBlock(0).GetSubVector(u_vdofs, ru_l);
-         fes_p.GetElementVDofs(el, p_dofs);
-         r.GetBlock(1).GetSubVector(p_dofs, rp_l);
+         Array<int> u_vdofs, p_dofs, faces, c_dofs;
+         Vector ru_l, rp_l, du_l, dp_l, b_rl;
+         Vector mi_wk;   ///< MultInv()'s one temporary, hoisted above the loop
 
-         // M^-1 F_local, with the JACOBIAN's (0,1) block. ReduceRHS() passes
-         // the linear one, which is right for a linear system and would be a
-         // different operator from the Schur complement here.
-         MultInv(el, ru_l, rp_l, du_l, dp_l, true, &mi_wk);
-      }
-
-      GetElementFaces(el, faces);
-      for (int f = 0; f < faces.Size(); f++)
-      {
-         int el1, el2;
-         fes.GetMesh()->GetFaceElements(faces[f], &el1, &el2);
-         DenseMatrix Ct_l;
-         GetCtFaceMatrix(faces[f], el1 != el, Ct_l);
-
-         b_rl.SetSize(Ct_l.Width());
-         Ct_l.MultTranspose(du_l, b_rl);
-
-         if (G_data.Size() > 0)
+#ifdef MFEM_USE_OPENMP
+         #pragma omp for schedule(dynamic)
+#endif
+         for (int i = i0; i < i1; i++)
          {
-            DenseMatrix G_l;
-            GetGFaceMatrix(faces[f], el1 != el, G_l);
-            G_l.AddMult(dp_l, b_rl);
-         }
+            const int el = threaded ? colour_order[i] : i;
 
-         c_fes.GetFaceVDofs(faces[f], c_dofs);
-         b_tr_l.AddElementVector(c_dofs, b_rl);
+            if (batched_solve)
+            {
+               du_l.MakeRef(du_all, Af_f_offsets[el],
+                            Af_f_offsets[el+1] - Af_f_offsets[el]);
+               dp_l.MakeRef(dp_all, Df_f_offsets[el],
+                            Df_f_offsets[el+1] - Df_f_offsets[el]);
+            }
+            else
+            {
+               GetFDofs(el, u_vdofs);
+               r.GetBlock(0).GetSubVector(u_vdofs, ru_l);
+               fes_p.GetElementVDofs(el, p_dofs);
+               r.GetBlock(1).GetSubVector(p_dofs, rp_l);
+
+               // M^-1 F_local, with the JACOBIAN's (0,1) block. ReduceRHS()
+               // passes the linear one, which is right for a linear system
+               // and would be a different operator from the Schur complement
+               // here.
+               MultInv(el, ru_l, rp_l, du_l, dp_l, true, &mi_wk);
+            }
+
+            GetElementFaces(el, faces);
+            for (int f = 0; f < faces.Size(); f++)
+            {
+               int el1, el2;
+               fes.GetMesh()->GetFaceElements(faces[f], &el1, &el2);
+               DenseMatrix Ct_l;
+               GetCtFaceMatrix(faces[f], el1 != el, Ct_l);
+
+               b_rl.SetSize(Ct_l.Width());
+               // See SetTraceBCAttributes().
+               if (TraceRowIsBC(faces[f])) { b_rl = 0.; }
+               else { Ct_l.MultTranspose(du_l, b_rl); }
+
+               if (G_data.Size() > 0)
+               {
+                  DenseMatrix G_l;
+                  GetGFaceMatrix(faces[f], el1 != el, G_l);
+                  G_l.AddMult(dp_l, b_rl);
+               }
+
+               c_fes.GetFaceVDofs(faces[f], c_dofs);
+               b_tr_l.AddElementVector(c_dofs, b_rl);
+            }
+         }
       }
    }
 
@@ -8228,9 +10656,34 @@ void DarcyHybridization::NPCReduce(const BlockVector &r, const Vector &r_tr,
 void DarcyHybridization::NPCRecover(const BlockVector &r, const Vector &dtr,
                                     BlockVector &dx) const
 {
+   // Timed as half the elimination traversal; see GetNPCTraversalTime().
+   const NPCTraversalTimer npc_traversal_timer;
+
    // dx_local = -M^-1 ( F_local + [C; E] dtr ). The flux row takes C^T dtr and
    // the potential row E dtr, which is the transpose pair of the blocks
    // NPCReduce() used.
+
+   // The whole routine as kernels, when it can be; see NPCReduce().
+   if (CanBatchNPCTraversal())
+   {
+      const Operator *tr_P = TraceProlongation();
+      Vector dtr_l;
+      if (tr_P)
+      {
+         dtr_l.SetSize(c_fes.GetVSize());
+         dtr_l.UseDevice(true);
+         tr_P->Mult(dtr, dtr_l);
+      }
+      Array<const BlockVector *> rr(1);
+      Array<const Vector *> tt(1);
+      Array<BlockVector *> xx(1);
+      rr[0] = &r;
+      tt[0] = tr_P ? &dtr_l : &dtr;
+      xx[0] = &dx;
+      NPCRecoverBatched(rr, tt, xx);
+      return;
+   }
+
    dx = 0.;
 
    const Operator *tr_P = TraceProlongation();
@@ -8246,9 +10699,6 @@ void DarcyHybridization::NPCRecover(const BlockVector &r, const Vector &dtr,
    }
 
    const int NE = fes.GetNE();
-   Array<int> u_vdofs, p_dofs, faces, c_dofs;
-   Vector ru_l, rp_l, du_l, dp_l, dtr_f;
-   Vector mi_wk;   ///< MultInv()'s one temporary, hoisted above the loop
 
    // Two passes rather than one, as in ComputeSolution() and for the same
    // reason: here the face terms build the local right-hand side BEFORE the
@@ -8261,48 +10711,75 @@ void DarcyHybridization::NPCRecover(const BlockVector &r, const Vector &dtr,
       rp_all.SetSize(Df_f_offsets.Last());
    }
 
-   for (int el = 0; el < NE; el++)
+   // **The easiest loop in the class to thread, and it needs no colouring.**
+   // Every write is at the CALLING element's own dofs -- dx's two blocks at
+   // u_vdofs/p_dofs, or the parked right-hand side at this element's slice of
+   // ru_all/rp_all, whose offsets are disjoint by construction. Everything
+   // else (r, dtr_l, Ct, E) is read-only. So CanThreadFieldLoop() is the
+   // whole precondition: with two discontinuous spaces each element's field
+   // dofs are its own, and with an H(div) flux they are not and this keeps
+   // the serial loop it has always had.
+   //
+   // Integrator-free, like NPCReduce() and unlike MultNL()'s element loop:
+   // the body is dense linear algebra and dof lookups, with no
+   // BilinearFormIntegrator evaluated and no ElementTransformation built, so
+   // the shared-scratch race SetAssemblyMode() refuses Threaded for cannot
+   // arise. Gated on asm_mode alone, and needs no ad_done.
+   const bool threaded = CanThreadFieldLoop();
+#ifdef MFEM_USE_OPENMP
+   #pragma omp parallel if (threaded)
+#endif
    {
-      GetFDofs(el, u_vdofs);
-      r.GetBlock(0).GetSubVector(u_vdofs, ru_l);
-      fes_p.GetElementVDofs(el, p_dofs);
-      r.GetBlock(1).GetSubVector(p_dofs, rp_l);
+      Array<int> u_vdofs, p_dofs, faces, c_dofs;
+      Vector ru_l, rp_l, du_l, dp_l, dtr_f;
+      Vector mi_wk;   ///< MultInv()'s one temporary, hoisted above the loop
 
-      GetElementFaces(el, faces);
-      for (int f = 0; f < faces.Size(); f++)
+#ifdef MFEM_USE_OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (int el = 0; el < NE; el++)
       {
-         int el1, el2;
-         fes.GetMesh()->GetFaceElements(faces[f], &el1, &el2);
-         c_fes.GetFaceVDofs(faces[f], c_dofs);
-         dtr_l.GetSubVector(c_dofs, dtr_f);
+         GetFDofs(el, u_vdofs);
+         r.GetBlock(0).GetSubVector(u_vdofs, ru_l);
+         fes_p.GetElementVDofs(el, p_dofs);
+         r.GetBlock(1).GetSubVector(p_dofs, rp_l);
 
-         DenseMatrix Ct_l;
-         GetCtFaceMatrix(faces[f], el1 != el, Ct_l);
-         Ct_l.AddMult(dtr_f, ru_l);
-
-         if (E_data.Size() > 0)
+         GetElementFaces(el, faces);
+         for (int f = 0; f < faces.Size(); f++)
          {
-            DenseMatrix E_l;
-            GetEFaceMatrix(faces[f], el1 != el, E_l);
-            E_l.AddMult(dtr_f, rp_l);
+            int el1, el2;
+            fes.GetMesh()->GetFaceElements(faces[f], &el1, &el2);
+            c_fes.GetFaceVDofs(faces[f], c_dofs);
+            dtr_l.GetSubVector(c_dofs, dtr_f);
+
+            DenseMatrix Ct_l;
+            GetCtFaceMatrix(faces[f], el1 != el, Ct_l);
+            Ct_l.AddMult(dtr_f, ru_l);
+
+            if (E_data.Size() > 0)
+            {
+               DenseMatrix E_l;
+               GetEFaceMatrix(faces[f], el1 != el, E_l);
+               E_l.AddMult(dtr_f, rp_l);
+            }
          }
+
+         if (batched_solve)
+         {
+            std::copy(ru_l.GetData(), ru_l.GetData() + ru_l.Size(),
+                      ru_all.GetData() + Af_f_offsets[el]);
+            std::copy(rp_l.GetData(), rp_l.GetData() + rp_l.Size(),
+                      rp_all.GetData() + Df_f_offsets[el]);
+            continue;
+         }
+
+         MultInv(el, ru_l, rp_l, du_l, dp_l, true, &mi_wk);
+         du_l.Neg();
+         dp_l.Neg();
+
+         dx.GetBlock(0).SetSubVector(u_vdofs, du_l);
+         dx.GetBlock(1).SetSubVector(p_dofs, dp_l);
       }
-
-      if (batched_solve)
-      {
-         std::copy(ru_l.GetData(), ru_l.GetData() + ru_l.Size(),
-                   ru_all.GetData() + Af_f_offsets[el]);
-         std::copy(rp_l.GetData(), rp_l.GetData() + rp_l.Size(),
-                   rp_all.GetData() + Df_f_offsets[el]);
-         continue;
-      }
-
-      MultInv(el, ru_l, rp_l, du_l, dp_l, true, &mi_wk);
-      du_l.Neg();
-      dp_l.Neg();
-
-      dx.GetBlock(0).SetSubVector(u_vdofs, du_l);
-      dx.GetBlock(1).SetSubVector(p_dofs, dp_l);
    }
 
    if (batched_solve)
@@ -8323,6 +10800,11 @@ void DarcyHybridization::NPCRecover(const BlockVector &r, const Vector &dtr,
          du_all.HostRead();
          dp_all.HostRead();
 
+         // Serial, and it is the H(div) branch by construction -- the
+         // element-local test above took the threadable one. Its scratch is
+         // its own now that the element loop's lives inside the parallel
+         // region.
+         Array<int> u_vdofs, p_dofs;
          for (int el = 0; el < NE; el++)
          {
             GetFDofs(el, u_vdofs);
@@ -8337,6 +10819,288 @@ void DarcyHybridization::NPCRecover(const BlockVector &r, const Vector &dtr,
 
    // The blocks were written, not the parent; see ComputeSolution().
    dx.SyncFromBlocks();
+}
+
+void DarcyHybridization::NPCReduce(const Array<const BlockVector *> &r,
+                                   const Array<const Vector *> &r_tr,
+                                   Array<Vector *> &b_tr) const
+{
+   // The single-vector NPCReduce() with a column count carried through. Read
+   // that one for what the arithmetic is; what this adds is that the mesh,
+   // the face lookups and the gathers are walked once for all the columns.
+   // Timed as half the elimination traversal; see GetNPCTraversalTime().
+   const NPCTraversalTimer npc_traversal_timer;
+
+   const int ncols = r.Size();
+   MFEM_VERIFY(r_tr.Size() == ncols && b_tr.Size() == ncols,
+               "NPCReduce(): r, r_tr and b_tr must have the same length");
+   if (ncols == 0) { return; }
+
+   const Operator *tr_P = TraceProlongation();
+   const int tr_vsize = c_fes.GetVSize();
+
+   // Every column at once, as kernels, when it can be; see
+   // CanBatchNPCTraversal(). This is the overload a bordered Newton spends
+   // its time in, and before this it did not batch at all.
+   if (CanBatchNPCTraversal())
+   {
+      std::vector<Vector> y_l(tr_P ? ncols : 0);
+      Array<Vector *> yy(ncols);
+      // Restored below, for the reason on NPCRecoverBatched().
+      std::vector<bool> caller_dev(ncols);
+      for (int j = 0; j < ncols; j++)
+      {
+         MFEM_ASSERT(r[j] && r_tr[j] && b_tr[j], "NPCReduce(): missing Vector");
+         caller_dev[j] = b_tr[j]->UseDevice();
+         b_tr[j]->UseDevice(true);
+         if (tr_P)
+         {
+            y_l[j].SetSize(tr_vsize);
+            if (b_tr[j]->Size() != tr_P->Width()) { b_tr[j]->SetSize(tr_P->Width()); }
+            yy[j] = &y_l[j];
+         }
+         else
+         {
+            if (b_tr[j]->Size() != tr_vsize) { b_tr[j]->SetSize(tr_vsize); }
+            yy[j] = b_tr[j];
+         }
+      }
+      NPCReduceBatched(r, yy);
+      for (int j = 0; j < ncols; j++)
+      {
+         if (tr_P) { tr_P->MultTranspose(y_l[j], *b_tr[j]); }
+         *b_tr[j] -= *r_tr[j];
+         b_tr[j]->SetSubVector(ess_tdof_list, 0.);
+         b_tr[j]->UseDevice(caller_dev[j]);
+      }
+      return;
+   }
+
+   // One local trace accumulator per column. With no prolongation these are
+   // references to the outputs, as in the single-vector routine; MakeRef and
+   // never `v = Vector(ptr, n)`, which move-assigns and aliases.
+   std::vector<Vector> b_tr_l(ncols);
+   for (int j = 0; j < ncols; j++)
+   {
+      MFEM_ASSERT(r[j] && r_tr[j] && b_tr[j], "NPCReduce(): missing Vector");
+      if (tr_P)
+      {
+         b_tr_l[j].SetSize(tr_vsize);
+         if (b_tr[j]->Size() != tr_P->Width()) { b_tr[j]->SetSize(tr_P->Width()); }
+      }
+      else
+      {
+         if (b_tr[j]->Size() != tr_vsize) { b_tr[j]->SetSize(tr_vsize); }
+         b_tr_l[j].MakeRef(*b_tr[j], 0, tr_vsize);
+      }
+      b_tr_l[j] = 0.;
+   }
+
+   const int NE = fes.GetNE();
+
+   // The colouring, exactly as the single-vector NPCReduce() takes it and for
+   // the same reason -- this scatters into the trace and only reads the field
+   // dofs. **This overload is the one a bordered Newton spends its time in**:
+   // the traversal is O(elements x columns) where the integrator-bound legs
+   // are O(elements), so the columns multiply this loop and nothing else.
+   const bool threaded = ThreadHostLoops();
+   if (threaded) { BuildElementColouring(); }
+   const int npasses = threaded ? colour_offsets.Size() - 1 : 1;
+
+   for (int pass = 0; pass < npasses; pass++)
+   {
+      const int i0 = threaded ? colour_offsets[pass] : 0;
+      const int i1 = threaded ? colour_offsets[pass+1] : NE;
+
+#ifdef MFEM_USE_OPENMP
+      #pragma omp parallel if (threaded)
+#endif
+      {
+         Array<int> u_vdofs, p_dofs, faces, c_dofs;
+         DenseMatrix ru_l, rp_l, du_l, dp_l, b_rl;
+         DenseMatrix mi_wk;   ///< MultInvBlocked()'s one temporary, hoisted
+
+#ifdef MFEM_USE_OPENMP
+         #pragma omp for schedule(dynamic)
+#endif
+         for (int i = i0; i < i1; i++)
+         {
+            const int el = threaded ? colour_order[i] : i;
+
+            GetFDofs(el, u_vdofs);
+            fes_p.GetElementVDofs(el, p_dofs);
+            ru_l.SetSize(u_vdofs.Size(), ncols);
+            rp_l.SetSize(p_dofs.Size(), ncols);
+            for (int j = 0; j < ncols; j++)
+            {
+               // The raw-pointer gather, so that the column view of the
+               // packed matrix is written in place and no Vector is resized
+               // under it.
+               r[j]->GetBlock(0).GetSubVector(u_vdofs, ru_l.GetColumn(j));
+               r[j]->GetBlock(1).GetSubVector(p_dofs, rp_l.GetColumn(j));
+            }
+
+            MultInvBlocked(el, ru_l, rp_l, du_l, dp_l, true, &mi_wk);
+
+            GetElementFaces(el, faces);
+            for (int f = 0; f < faces.Size(); f++)
+            {
+               int el1, el2;
+               fes.GetMesh()->GetFaceElements(faces[f], &el1, &el2);
+               DenseMatrix Ct_l;
+               GetCtFaceMatrix(faces[f], el1 != el, Ct_l);
+
+               b_rl.SetSize(Ct_l.Width(), ncols);
+               // See SetTraceBCAttributes().
+               if (TraceRowIsBC(faces[f])) { b_rl = 0.; }
+               else { mfem::MultAtB(Ct_l, du_l, b_rl); }
+
+               if (G_data.Size() > 0)
+               {
+                  DenseMatrix G_l;
+                  GetGFaceMatrix(faces[f], el1 != el, G_l);
+                  mfem::AddMult(G_l, dp_l, b_rl);
+               }
+
+               c_fes.GetFaceVDofs(faces[f], c_dofs);
+               for (int j = 0; j < ncols; j++)
+               {
+                  b_tr_l[j].AddElementVector(c_dofs, b_rl.GetColumn(j));
+               }
+            }
+         }
+      }
+   }
+
+   for (int j = 0; j < ncols; j++)
+   {
+      if (tr_P) { tr_P->MultTranspose(b_tr_l[j], *b_tr[j]); }
+      *b_tr[j] -= *r_tr[j];
+      b_tr[j]->SetSubVector(ess_tdof_list, 0.);
+   }
+}
+
+void DarcyHybridization::NPCRecover(const Array<const BlockVector *> &r,
+                                    const Array<const Vector *> &dtr,
+                                    Array<BlockVector *> &dx) const
+{
+   // Timed as half the elimination traversal; see GetNPCTraversalTime().
+   const NPCTraversalTimer npc_traversal_timer;
+
+   const int ncols = r.Size();
+   MFEM_VERIFY(dtr.Size() == ncols && dx.Size() == ncols,
+               "NPCRecover(): r, dtr and dx must have the same length");
+   if (ncols == 0) { return; }
+
+   const Operator *tr_P = TraceProlongation();
+   const int tr_vsize = c_fes.GetVSize();
+
+   // Every column at once, as kernels, when it can be; see NPCReduce().
+   if (CanBatchNPCTraversal())
+   {
+      std::vector<Vector> t_l(tr_P ? ncols : 0);
+      Array<const Vector *> tt(ncols);
+      for (int j = 0; j < ncols; j++)
+      {
+         MFEM_ASSERT(r[j] && dtr[j] && dx[j], "NPCRecover(): missing Vector");
+         if (tr_P)
+         {
+            t_l[j].SetSize(tr_vsize);
+            t_l[j].UseDevice(true);
+            tr_P->Mult(*dtr[j], t_l[j]);
+            tt[j] = &t_l[j];
+         }
+         else { tt[j] = dtr[j]; }
+      }
+      NPCRecoverBatched(r, tt, dx);
+      return;
+   }
+
+   std::vector<Vector> dtr_l(ncols);
+   for (int j = 0; j < ncols; j++)
+   {
+      MFEM_ASSERT(r[j] && dtr[j] && dx[j], "NPCRecover(): missing Vector");
+      if (tr_P)
+      {
+         dtr_l[j].SetSize(tr_vsize);
+         tr_P->Mult(*dtr[j], dtr_l[j]);
+      }
+      else
+      {
+         dtr_l[j].MakeRef(const_cast<Vector&>(*dtr[j]), 0, dtr[j]->Size());
+      }
+      *dx[j] = 0.;
+   }
+
+   const int NE = fes.GetNE();
+
+   // CanThreadFieldLoop(), as the single-vector NPCRecover() takes it: every
+   // write is at the calling element's own field dofs, in every column, so
+   // there is nothing to colour. **This overload is where a bordered Newton's
+   // recovery cost lives** -- it is O(elements x columns) against the
+   // integrator-bound legs' O(elements).
+   const bool threaded = CanThreadFieldLoop();
+#ifdef MFEM_USE_OPENMP
+   #pragma omp parallel if (threaded)
+#endif
+   {
+      Array<int> u_vdofs, p_dofs, faces, c_dofs;
+      DenseMatrix ru_l, rp_l, du_l, dp_l, dtr_f;
+      DenseMatrix mi_wk;
+
+#ifdef MFEM_USE_OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (int el = 0; el < NE; el++)
+      {
+         GetFDofs(el, u_vdofs);
+         fes_p.GetElementVDofs(el, p_dofs);
+         ru_l.SetSize(u_vdofs.Size(), ncols);
+         rp_l.SetSize(p_dofs.Size(), ncols);
+         for (int j = 0; j < ncols; j++)
+         {
+            r[j]->GetBlock(0).GetSubVector(u_vdofs, ru_l.GetColumn(j));
+            r[j]->GetBlock(1).GetSubVector(p_dofs, rp_l.GetColumn(j));
+         }
+
+         GetElementFaces(el, faces);
+         for (int f = 0; f < faces.Size(); f++)
+         {
+            int el1, el2;
+            fes.GetMesh()->GetFaceElements(faces[f], &el1, &el2);
+            c_fes.GetFaceVDofs(faces[f], c_dofs);
+            dtr_f.SetSize(c_dofs.Size(), ncols);
+            for (int j = 0; j < ncols; j++)
+            {
+               dtr_l[j].GetSubVector(c_dofs, dtr_f.GetColumn(j));
+            }
+
+            DenseMatrix Ct_l;
+            GetCtFaceMatrix(faces[f], el1 != el, Ct_l);
+            mfem::AddMult(Ct_l, dtr_f, ru_l);
+
+            if (E_data.Size() > 0)
+            {
+               DenseMatrix E_l;
+               GetEFaceMatrix(faces[f], el1 != el, E_l);
+               mfem::AddMult(E_l, dtr_f, rp_l);
+            }
+         }
+
+         MultInvBlocked(el, ru_l, rp_l, du_l, dp_l, true, &mi_wk);
+         du_l.Neg();
+         dp_l.Neg();
+
+         for (int j = 0; j < ncols; j++)
+         {
+            dx[j]->GetBlock(0).SetSubVector(u_vdofs, du_l.GetColumn(j));
+            dx[j]->GetBlock(1).SetSubVector(p_dofs, dp_l.GetColumn(j));
+         }
+      }
+   }
+
+   // The blocks were written, not the parent; see ComputeSolution().
+   for (int j = 0; j < ncols; j++) { dx[j]->SyncFromBlocks(); }
 }
 
 void DarcyHybridization::ComputeSolution(const BlockVector &b_t,
@@ -8562,8 +11326,8 @@ void DarcyHybridization::ComputeSolution(const BlockVector &b_t,
    // A BlockVector's blocks are aliases into its own storage, so a write made
    // through a block leaves the result in that alias's buffer while a second
    // view over the same range comes back marked host-valid whatever the
-   // underlying state. That is step 0's caller contract in
-   // doc/HDG-DEVICE-OFFLOAD.md, seen from the inside, and it is why the
+   // underlying state. That is the caller contract every device-capable
+   // route in this class owes, seen from the inside, and it is why the
    // batched route may leave the fields on the device at all: without this
    // the caller reads stale zeros, silently. Costs nothing when the write was
    // a host one -- SyncAlias only copies flags.
@@ -8631,16 +11395,6 @@ void DarcyHybridization::ReconstructTotalFlux(
 
    const int nfaces = mesh->GetNumFaces();
    Array<int> f_2_b = mesh->GetFaceToBdrElMap();
-   Array<int> vdofs_ut, vdofs_xf, vdofs1, vdofs2, dofs1, dofs2;
-   // Ct1 and Ct2 are made to *reference* the stored constraint blocks by
-   // GetCtFaceMatrix(), so nothing may be assembled into them: a DenseMatrix
-   // that already has the right shape keeps the pointer it was reset to, and
-   // the write lands in Ct_data. Ct_own is where every path that writes a
-   // constraint matrix puts it.
-   DenseMatrix Ct_l, Ct1, Ct2, Ct_own, Mf;
-   Vector u1, u2, p1, p2, xf, bf, bf1, bf2, ut_f;
-   MassIntegrator fbfi;
-   DenseMatrixInverse Mfi;
 
    // The number of fields. Every block below -- the constraint's rows, the
    // total flux's dofs, the potential's -- is this many copies of a scalar
@@ -8652,207 +11406,369 @@ void DarcyHybridization::ReconstructTotalFlux(
                "the same number of fields, got " << neq << ", "
                << c_fes.GetVDim() << " and " << fes_p.GetVDim());
 
-   for (int f = 0; f < nfaces; f++)
-   {
-      fes_ut.GetFaceVDofs(f, vdofs_ut);
-      MFEM_ASSERT(vdofs_ut.Size() == c_fes.GetFaceElement(f)->GetDof() *
-                  c_fes.GetVDim(), "Incompatible constraint and total flux spaces");
-      bf.SetSize(vdofs_ut.Size());
-      ut_f.SetSize(vdofs_ut.Size());
+   /* **Both loops below are threaded, and neither needs a colouring**, which
+      is the whole difference between this routine and
+      DarcyForm::ReconstructFluxAndPot(). There the enriched TRACE is written
+      once per element per face and the last writer decides the answer, so a
+      colouring cannot reproduce the serial result and the writes have to be
+      replayed in element order. Here the destinations are disjoint by
+      construction: the face pass writes face f's own dofs of @a ut, which
+      belong to no other face, and the element pass writes element z's
+      INTERIOR dofs, which belong to no other element and to no face. The
+      element pass READS the face dofs the first pass wrote, which is why
+      they are two passes and not one.
 
-      FaceElementTransformations *ftr = mesh->GetFaceElementTransformations(f);
-      const FiniteElement *fe_c = c_fes.GetFaceElement(f);
+      What is buffered is therefore not about ordering but about the WRITE
+      PATH. Vector::SetSubVector() begins with a Write(), which on a
+      registered buffer is a MemoryManager flag mutation and not a pure
+      store, so N threads calling it on one GridFunction is a race even when
+      the entries they touch are disjoint. Each pass computes into a plain
+      local buffer through a raw host pointer taken ONCE, and scatters
+      serially afterwards. That is bit for bit the serial answer by
+      construction rather than by measurement, and it costs one vector the
+      size of @a ut.
+
+      **What the caller is promising**, beyond SetIntegratorsThreadSafe()'s
+      existing reach: @a ut_fx is called from several threads at once. It is
+      the caller's own flux law and nothing in this class can audit it; a
+      callback holding scratch of its own must not be given to a threaded
+      reconstruction. That is now written on SetIntegratorsThreadSafe() too.
+
+      The integrators reached here are `c_bfi`'s AssembleFaceMatrix(),
+      `c_bfi_p`/`c_nlfi_p`'s AssembleHDGFaceVector() and the boundary
+      constraint lists', all of which the flag already covers, plus one
+      MassIntegrator and one VectorFEMassIntegrator that are this routine's
+      own and are per-thread below.
+
+      **Measured**, `MKL_NUM_THREADS=1 OMP_WAIT_POLICY=passive`, an order-2
+      DG problem on quads in the OpenMP tree, best of three per arm, and
+      every arm bit for bit against serial (max|diff| exactly 0.000e+00):
+
+      | elements | serial | 1 thr | 2 | 4 | 8 |
+      |---|---|---|---|---|---|
+      | 2,304 | 0.1398 s | 0.96x | 1.69x | 2.78x | **3.33x** |
+      | 9,216 | 0.5752 s | 1.00x | 1.82x | 3.08x | **3.85x** |
+
+      The one-thread column is the tax for entering a parallel region at
+      all, which this branch has measured on other loops and which is a
+      property of the region rather than of this routine. The scaling is
+      the same shape DarcyForm::ReconstructFluxAndPot() shows. */
+   bool threaded = ThreadHostLoops() && GetIntegratorsThreadSafe();
+#ifdef MFEM_USE_MPI
+   /* A shared face reads pu/pp's FaceNbrData, which is fine, and calls
+      ParMesh::GetSharedFaceTransformationsByLocalIndex(), which has a
+      user-allocated variant -- so this is not an obstacle in principle. It
+      is refused because it has not been RUN: neither HDG tree builds
+      punit_tests with OpenMP, so a threaded shared-face pass would be code
+      no configuration here can execute, and this branch has a standing note
+      that a test which cannot run cannot fail. Rank-local faces still
+      thread. */
+   if (pmesh && pmesh->GetNSharedFaces() > 0) { threaded = false; }
+#endif
+
+   /* One serial pass, and it does two jobs. It takes the per-face offsets
+      into the buffer, and it WARMS every lazily-built table the parallel
+      region will read -- the face-to-dof tables of both spaces and the
+      collections' face elements. A table built for the first time from
+      inside an OpenMP region is a race no amount of per-thread scratch can
+      fix, and this is the same pre-pass ReconstructFluxAndPot() takes. */
+   Array<int> f_offs(nfaces + 1);
+   {
+      Array<int> warm;
+      f_offs[0] = 0;
+      for (int f = 0; f < nfaces; f++)
+      {
+         fes_ut.GetFaceVDofs(f, warm);
+         f_offs[f+1] = f_offs[f] + warm.Size();
+         c_fes.GetFaceVDofs(f, warm);
+         c_fes.GetFaceElement(f);
+         fes_ut.GetFaceElement(f);
+      }
+   }
+
+   // The sources are read from every thread, so the one flag-mutating call
+   // on each is made here, serially. Afterwards GetSubVector()'s HostRead()
+   // is a pure read.
+   sol_u.HostRead();
+   sol_p.HostRead();
+   x.HostRead();
+
+   Vector ut_f_buf(f_offs[nfaces]);
+   real_t *ut_f_data = ut_f_buf.HostWrite();
+
+#ifdef MFEM_USE_OPENMP
+   #pragma omp parallel if (threaded)
+#endif
+   {
+      Array<int> vdofs_ut, vdofs_xf, vdofs1, vdofs2, dofs1, dofs2;
+      // Ct1 and Ct2 are made to *reference* the stored constraint blocks by
+      // GetCtFaceMatrix(), so nothing may be assembled into them: a DenseMatrix
+      // that already has the right shape keeps the pointer it was reset to, and
+      // the write lands in Ct_data. Ct_own is where every path that writes a
+      // constraint matrix puts it.
+      DenseMatrix Ct_l, Ct1, Ct2, Ct_own, Mf;
+      Vector u1, u2, p1, p2, xf, bf, bf1, bf2, ut_f;
+      // Every per-field view below is an ALIAS of the vector it looks into, and
+      // never `Vector v(other.GetData() + offset, n)`. A raw wrap owns nothing
+      // and is not registered, but Memory<T>::MakeAlias() and a device-class
+      // Read/Write/ReadWrite both REGISTER an unregistered base -- setting
+      // Registered|OWNS_INTERNAL on the view -- after which the view's own
+      // destructor erases the manager entry belonging to whoever really owns
+      // the buffer. For field 0 the view starts at the owner's base pointer, so
+      // it is the owner's entry that goes, and the next element's `b_z = 0.`
+      // aborts in MemoryManager::Write_ with "host pointer is not registered".
+      // Under Device("debug") that killed every Reconstruct(); see the case in
+      // tests/unit/miniapps/test_debug_device.cpp. An alias also syncs, where a
+      // raw GetData() is a host read of a possibly device-valid buffer.
+      Vector bf_e, ut_fe;
+      MassIntegrator fbfi;
+      DenseMatrixInverse Mfi;
+      /* In place of the Mesh's shared FaceElementTransformations, which is one
+         object per Mesh and so a race the moment two faces are live. The
+         three-argument accessor is const and allocates nothing per call. */
+      FaceElementTransformations facetrans;
+      IsoparametricTransformation ftr1, ftr2;
+
+#ifdef MFEM_USE_OPENMP
+      #pragma omp for schedule(static)
+#endif
+
+      for (int f = 0; f < nfaces; f++)
+      {
+         fes_ut.GetFaceVDofs(f, vdofs_ut);
+         MFEM_ASSERT(vdofs_ut.Size() == c_fes.GetFaceElement(f)->GetDof() *
+                     c_fes.GetVDim(), "Incompatible constraint and total flux spaces");
+         bf.SetSize(vdofs_ut.Size());
+         ut_f.SetSize(vdofs_ut.Size());
+
+         mesh->GetFaceElementTransformations(f, facetrans, ftr1, ftr2);
+         FaceElementTransformations *ftr = &facetrans;
+         const FiniteElement *fe_c = c_fes.GetFaceElement(f);
 
 #ifdef MFEM_USE_MPI
-      if (pmesh && pmesh->FaceIsTrueInterior(f) && ftr->Elem2No < 0)
-      {
-         // we do not store face neighbor constraint matrices so we must
-         // integrate here over the face
-         const FiniteElement *fe1 = fes.GetFE(ftr->Elem1No);
-         const int nbr_el = -1 - ftr->Elem2No;
-         const FiniteElement *fe2 = pfes->GetFaceNbrFE(nbr_el);
-         ftr = pmesh->GetSharedFaceTransformationsByLocalIndex(f);
-         c_bfi->AssembleFaceMatrix(*fe_c, *fe1, *fe2, *ftr, Ct_l);
-
-         //side 1
-         fes.GetElementVDofs(ftr->Elem1No, vdofs1);
-         sol_u.GetSubVector(vdofs1, u1);
-         Ct_own.SetSize(vdofs1.Size(), vdofs_ut.Size());
-         Ct_own.CopyMN(Ct_l, vdofs1.Size(), vdofs_ut.Size(), 0, 0);
-         Ct_own.MultTranspose(u1, bf);
-
-         //side 2
-         pfes->GetFaceNbrElementVDofs(nbr_el, vdofs2);
-         pu.FaceNbrData().GetSubVector(vdofs2, u2);
-         Ct_own.SetSize(vdofs2.Size(), vdofs_ut.Size());
-         Ct_own.CopyMN(Ct_l, vdofs2.Size(), vdofs_ut.Size(), vdofs1.Size(), 0);
-         // here we use the constraint integrator as well, but flip the sign
-         // corresponding to the opposite normal for the total flux
-         Ct_own.AddMultTranspose(u2, bf, -1.);
-      }
-      else
-#endif
-      {
-         //flux constraint
-
-         //side 1
-         const DenseMatrix *Ct1_p;
-         if (ftr->Elem2No >= 0)
+         if (pmesh && pmesh->FaceIsTrueInterior(f) && ftr->Elem2No < 0)
          {
-            GetCtFaceMatrix(f, 0, Ct1);
-            Ct1_p = &Ct1;
-         }
-         else
-         {
-            // we do not rely on the boundary constraint integrators, which
-            // might or might not be present, and apply the constraint
-            // integrator at the boundaries as well
+            // we do not store face neighbor constraint matrices so we must
+            // integrate here over the face
             const FiniteElement *fe1 = fes.GetFE(ftr->Elem1No);
-            c_bfi->AssembleFaceMatrix(*fe_c, *fe1, *fe1, *ftr, Ct_own);
-            Ct1_p = &Ct_own;
-         }
+            const int nbr_el = -1 - ftr->Elem2No;
+            const FiniteElement *fe2 = pfes->GetFaceNbrFE(nbr_el);
+            pmesh->GetSharedFaceTransformationsByLocalIndex(f, facetrans, ftr1,
+                                                            ftr2);
+            c_bfi->AssembleFaceMatrix(*fe_c, *fe1, *fe2, *ftr, Ct_l);
 
-         fes.GetElementVDofs(ftr->Elem1No, vdofs1);
-         sol_u.GetSubVector(vdofs1, u1);
-         Ct1_p->MultTranspose(u1, bf);
+            //side 1
+            fes.GetElementVDofs(ftr->Elem1No, vdofs1);
+            sol_u.GetSubVector(vdofs1, u1);
+            Ct_own.SetSize(vdofs1.Size(), vdofs_ut.Size());
+            Ct_own.CopyMN(Ct_l, vdofs1.Size(), vdofs_ut.Size(), 0, 0);
+            Ct_own.MultTranspose(u1, bf);
 
-         //side 2
-         if (ftr->Elem2No >= 0)
-         {
-            fes.GetElementVDofs(ftr->Elem2No, vdofs2);
-            sol_u.GetSubVector(vdofs2, u2);
-            GetCtFaceMatrix(f, 1, Ct2);
+            //side 2
+            pfes->GetFaceNbrElementVDofs(nbr_el, vdofs2);
+            pu.FaceNbrData().GetSubVector(vdofs2, u2);
+            Ct_own.SetSize(vdofs2.Size(), vdofs_ut.Size());
+            Ct_own.CopyMN(Ct_l, vdofs2.Size(), vdofs_ut.Size(), vdofs1.Size(), 0);
             // here we use the constraint integrator as well, but flip the sign
             // corresponding to the opposite normal for the total flux
-            Ct2.AddMultTranspose(u2, bf, -1.);
-         }
-      }
-
-      //potential constraint
-
-      if ((c_bfi_p || c_nlfi_p) && ftr->Elem2No >= 0)
-      {
-         // first side
-         fes_p.GetElementVDofs(ftr->Elem1No, dofs1);
-         sol_p.GetSubVector(dofs1, p1);
-         c_fes.GetFaceVDofs(f, vdofs_xf);
-         x.GetSubVector(vdofs_xf, xf);
-
-         const FiniteElement *fe1_p = fes_p.GetFE(ftr->Elem1No);
-         const FiniteElement *face_fe = c_fes.GetFaceElement(f);
-
-         int type = NonlinearFormIntegrator::HDGFaceType::CONSTR
-                    | NonlinearFormIntegrator::HDGFaceType::FACE;
-
-         if (c_bfi_p)
-         {
-            c_bfi_p->AssembleHDGFaceVector(type, *face_fe, *fe1_p, *ftr, xf, p1, bf1);
-         }
-         else
-         {
-            c_nlfi_p->AssembleHDGFaceVector(type, *face_fe, *fe1_p, *ftr, xf, p1, bf1);
-         }
-         bf += bf1;
-
-         // second side
-         const FiniteElement *fe2_p;
-#ifdef MFEM_USE_MPI
-         if (ftr->Elem2No >= NE)
-         {
-            const int nbr_el = ftr->Elem2No - NE;
-            pfes_p->GetFaceNbrElementVDofs(nbr_el, dofs2);
-            pp.FaceNbrData().GetSubVector(dofs2, p2);
-            fe2_p = pfes_p->GetFaceNbrFE(nbr_el);
+            Ct_own.AddMultTranspose(u2, bf, -1.);
          }
          else
 #endif
          {
-            fes_p.GetElementVDofs(ftr->Elem2No, dofs2);
-            sol_p.GetSubVector(dofs2, p2);
-            fe2_p = fes_p.GetFE(ftr->Elem2No);
+            //flux constraint
+
+            //side 1
+            const DenseMatrix *Ct1_p;
+            if (ftr->Elem2No >= 0)
+            {
+               GetCtFaceMatrix(f, 0, Ct1);
+               Ct1_p = &Ct1;
+            }
+            else
+            {
+               // we do not rely on the boundary constraint integrators, which
+               // might or might not be present, and apply the constraint
+               // integrator at the boundaries as well
+               const FiniteElement *fe1 = fes.GetFE(ftr->Elem1No);
+               c_bfi->AssembleFaceMatrix(*fe_c, *fe1, *fe1, *ftr, Ct_own);
+               Ct1_p = &Ct_own;
+            }
+
+            fes.GetElementVDofs(ftr->Elem1No, vdofs1);
+            sol_u.GetSubVector(vdofs1, u1);
+            Ct1_p->MultTranspose(u1, bf);
+
+            //side 2
+            if (ftr->Elem2No >= 0)
+            {
+               fes.GetElementVDofs(ftr->Elem2No, vdofs2);
+               sol_u.GetSubVector(vdofs2, u2);
+               GetCtFaceMatrix(f, 1, Ct2);
+               // here we use the constraint integrator as well, but flip the sign
+               // corresponding to the opposite normal for the total flux
+               Ct2.AddMultTranspose(u2, bf, -1.);
+            }
          }
 
-         type |= 1;
-         if (c_bfi_p)
+         //potential constraint
+
+         if ((c_bfi_p || c_nlfi_p) && ftr->Elem2No >= 0)
          {
-            c_bfi_p->AssembleHDGFaceVector(type, *face_fe, *fe2_p, *ftr, xf, p2, bf2);
-         }
-         else
-         {
-            c_nlfi_p->AssembleHDGFaceVector(type, *face_fe, *fe2_p, *ftr, xf, p2, bf2);
-         }
-         bf -= bf2;
-      }
+            // first side
+            fes_p.GetElementVDofs(ftr->Elem1No, dofs1);
+            sol_p.GetSubVector(dofs1, p1);
+            c_fes.GetFaceVDofs(f, vdofs_xf);
+            x.GetSubVector(vdofs_xf, xf);
 
-      // boundary potential constraint
-      if (ftr->Elem2No < 0 && (!boundary_constraint_pot_integs.empty() ||
-                               !boundary_constraint_pot_nonlin_integs.empty()))
-      {
-         constexpr int type = NonlinearFormIntegrator::HDGFaceType::CONSTR
-                              | NonlinearFormIntegrator::HDGFaceType::FACE;
+            const FiniteElement *fe1_p = fes_p.GetFE(ftr->Elem1No);
+            const FiniteElement *face_fe = c_fes.GetFaceElement(f);
 
-         const FiniteElement *fe_p = fes_p.GetFE(ftr->Elem1No);
-         const FiniteElement *face_fe = c_fes.GetFaceElement(f);
+            int type = NonlinearFormIntegrator::HDGFaceType::CONSTR
+                       | NonlinearFormIntegrator::HDGFaceType::FACE;
 
-         fes_p.GetElementVDofs(ftr->Elem1No, dofs1);
-         sol_p.GetSubVector(dofs1, p1);
-         c_fes.GetFaceVDofs(f, vdofs_xf);
-         x.GetSubVector(vdofs_xf, xf);
-
-         const int bdr_attr = mesh->GetBdrAttribute(f_2_b[f]);
-
-         // linear
-         for (size_t i = 0; i < boundary_constraint_pot_integs.size(); i++)
-         {
-            if (boundary_constraint_pot_integs_marker[i]
-                && (*boundary_constraint_pot_integs_marker[i])[bdr_attr-1] == 0) { continue; }
-
-            boundary_constraint_pot_integs[i]->AssembleHDGFaceVector(type, *face_fe, *fe_p,
-                                                                     *ftr, xf, p1, bf1);
-
+            if (c_bfi_p)
+            {
+               c_bfi_p->AssembleHDGFaceVector(type, *face_fe, *fe1_p, *ftr, xf, p1, bf1);
+            }
+            else
+            {
+               c_nlfi_p->AssembleHDGFaceVector(type, *face_fe, *fe1_p, *ftr, xf, p1, bf1);
+            }
             bf += bf1;
+
+            // second side
+            const FiniteElement *fe2_p;
+#ifdef MFEM_USE_MPI
+            if (ftr->Elem2No >= NE)
+            {
+               const int nbr_el = ftr->Elem2No - NE;
+               pfes_p->GetFaceNbrElementVDofs(nbr_el, dofs2);
+               pp.FaceNbrData().GetSubVector(dofs2, p2);
+               fe2_p = pfes_p->GetFaceNbrFE(nbr_el);
+            }
+            else
+#endif
+            {
+               fes_p.GetElementVDofs(ftr->Elem2No, dofs2);
+               sol_p.GetSubVector(dofs2, p2);
+               fe2_p = fes_p.GetFE(ftr->Elem2No);
+            }
+
+            type |= 1;
+            if (c_bfi_p)
+            {
+               c_bfi_p->AssembleHDGFaceVector(type, *face_fe, *fe2_p, *ftr, xf, p2, bf2);
+            }
+            else
+            {
+               c_nlfi_p->AssembleHDGFaceVector(type, *face_fe, *fe2_p, *ftr, xf, p2, bf2);
+            }
+            bf -= bf2;
          }
 
-         // nonlinear
-         for (size_t i = 0; i < boundary_constraint_pot_nonlin_integs.size(); i++)
+         // boundary potential constraint
+         // f_2_b[f] >= 0 keeps a nonconforming MASTER face out of this. It has
+         // no second element, so Elem2No < 0 alone calls it a boundary face --
+         // true on a conforming mesh and false on this one, where it is the
+         // COARSE side of a hanging node. GetFaceToBdrElMap() maps it to -1 and
+         // GetBdrAttribute(-1) below indexes Mesh::boundary at -1, which is a
+         // segfault rather than a wrong answer. See Finalize()'s refusal for
+         // the same misclassification in the nonlinear element loop, which is
+         // where it was found. Whether a master face owes a contribution here,
+         // and by which road, is a separate question this guard does not
+         // answer: it only keeps BOUNDARY integrators off a face that has no
+         // boundary attribute to be selected by.
+         if (ftr->Elem2No < 0 && f_2_b[f] >= 0
+             && (!boundary_constraint_pot_integs.empty() ||
+                 !boundary_constraint_pot_nonlin_integs.empty()))
          {
-            if (boundary_constraint_pot_nonlin_integs_marker[i]
-                && (*boundary_constraint_pot_nonlin_integs_marker[i])[bdr_attr-1] == 0) { continue; }
+            constexpr int type = NonlinearFormIntegrator::HDGFaceType::CONSTR
+                                 | NonlinearFormIntegrator::HDGFaceType::FACE;
 
-            boundary_constraint_pot_nonlin_integs[i]->AssembleHDGFaceVector(type, *face_fe,
-                                                                            *fe_p, *ftr, xf, p1, bf1);
+            const FiniteElement *fe_p = fes_p.GetFE(ftr->Elem1No);
+            const FiniteElement *face_fe = c_fes.GetFaceElement(f);
 
-            bf += bf1;
+            fes_p.GetElementVDofs(ftr->Elem1No, dofs1);
+            sol_p.GetSubVector(dofs1, p1);
+            c_fes.GetFaceVDofs(f, vdofs_xf);
+            x.GetSubVector(vdofs_xf, xf);
+
+            const int bdr_attr = mesh->GetBdrAttribute(f_2_b[f]);
+
+            // linear
+            for (size_t i = 0; i < boundary_constraint_pot_integs.size(); i++)
+            {
+               if (boundary_constraint_pot_integs_marker[i]
+                   && (*boundary_constraint_pot_integs_marker[i])[bdr_attr-1] == 0) { continue; }
+
+               boundary_constraint_pot_integs[i]->AssembleHDGFaceVector(type, *face_fe, *fe_p,
+                                                                        *ftr, xf, p1, bf1);
+
+               bf += bf1;
+            }
+
+            // nonlinear
+            for (size_t i = 0; i < boundary_constraint_pot_nonlin_integs.size(); i++)
+            {
+               if (boundary_constraint_pot_nonlin_integs_marker[i]
+                   && (*boundary_constraint_pot_nonlin_integs_marker[i])[bdr_attr-1] == 0) { continue; }
+
+               boundary_constraint_pot_nonlin_integs[i]->AssembleHDGFaceVector(type, *face_fe,
+                                                                               *fe_p, *ftr, xf, p1, bf1);
+
+               bf += bf1;
+            }
+         }
+
+         //face
+         const FiniteElement *fe_utf = fes_ut.GetFaceElement(f);
+         fbfi.AssembleElementMatrix2(*fe_utf, *fe_c, *ftr, Mf);
+
+         // Mf is the *scalar* face mass -- MassIntegrator knows nothing of vdim
+         // -- while bf and ut_f carry neq blocks. The mass is the same for every
+         // field, so factor once and solve neq times against it. Before this the
+         // solve was a single scalar one against an neq-times-too-long right-hand
+         // side, which for one field is right and for more is a read past the
+         // end of the factorisation.
+         const int nd_utf = fe_utf->GetDof();
+         const int nd_cf = fe_c->GetDof();
+         Mfi.Factor(Mf);
+         for (int e = 0; e < neq; e++)
+         {
+            bf_e.MakeRef(bf, e * nd_cf, nd_cf);
+            ut_fe.MakeRef(ut_f, e * nd_utf, nd_utf);
+            Mfi.Mult(bf_e, ut_fe);
+         }
+         if (ftr->Elem2No >= 0)
+         {
+            // the face term should be double integrated to account for both sides
+            // so divide the values by two after inversion
+            ut_f *= .5;
+         }
+
+         // Into the buffer through the raw host pointer, not into @a ut: the
+         // entries are disjoint across faces but Vector::SetSubVector() is a
+         // Write() on the whole GridFunction and that is not disjoint. The
+         // scatter below is serial and identical to what this line used to be.
+         {
+            real_t *d = ut_f_data + f_offs[f];
+            for (int i = 0; i < ut_f.Size(); i++) { d[i] = ut_f(i); }
          }
       }
+   }   // omp parallel
 
-      //face
-      const FiniteElement *fe_utf = fes_ut.GetFaceElement(f);
-      fbfi.AssembleElementMatrix2(*fe_utf, *fe_c, *ftr, Mf);
-
-      // Mf is the *scalar* face mass -- MassIntegrator knows nothing of vdim
-      // -- while bf and ut_f carry neq blocks. The mass is the same for every
-      // field, so factor once and solve neq times against it. Before this the
-      // solve was a single scalar one against an neq-times-too-long right-hand
-      // side, which for one field is right and for more is a read past the
-      // end of the factorisation.
-      const int nd_utf = fe_utf->GetDof();
-      const int nd_cf = fe_c->GetDof();
-      Mfi.Factor(Mf);
-      for (int e = 0; e < neq; e++)
+   // The scatter, serial and in face order, which is what makes the whole
+   // pass bit for bit the loop it replaced.
+   {
+      Array<int> vdofs_ut;
+      Vector ut_f;
+      for (int f = 0; f < nfaces; f++)
       {
-         const Vector bf_e(bf.GetData() + e * nd_cf, nd_cf);
-         Vector ut_fe(ut_f.GetData() + e * nd_utf, nd_utf);
-         Mfi.Mult(bf_e, ut_fe);
+         fes_ut.GetFaceVDofs(f, vdofs_ut);
+         ut_f.MakeRef(ut_f_buf, f_offs[f], f_offs[f+1] - f_offs[f]);
+         ut.SetSubVector(vdofs_ut, ut_f);
       }
-      if (ftr->Elem2No >= 0)
-      {
-         // the face term should be double integrated to account for both sides
-         // so divide the values by two after inversion
-         ut_f *= .5;
-      }
-
-      ut.SetSubVector(vdofs_ut, ut_f);
    }
 
    if (fes_ut.FEColl()->GetOrder() <= 1) { return; }
@@ -8860,159 +11776,231 @@ void DarcyHybridization::ReconstructTotalFlux(
    //element interior
 
    const int dim = mesh->Dimension();
-   VectorFEMassIntegrator Mut;
-   Array<int> vdofs, dofs, vdofs_ut_b, vdofs_ut_i;
-   DenseMatrix Mut_z, Mut_zi;
-   DenseMatrix vshape_u, vshape_ut;
-   // The flux law is stated per equation throughout: the potential it is
-   // handed has neq entries and the flux and total flux neq*dim, the block of
-   // equation e occupying [e*dim, (e+1)*dim). One field is the case neq == 1,
-   // not the only case.
-   Vector shape_u, shape_ut, shape_p;
-   Vector u_q(neq * dim), ut_q(neq * dim), p_q(neq);
-   Vector u_z, p_z, b_z, b_zi, ut_zb, ut_zi;
-   DenseMatrixInverse Muti_zi;
+   const int nelem = fes.GetNE();
 
-   for (int z = 0; z < fes.GetNE(); z++)
+   /* The same two jobs as the face pass's pre-pass: the per-element offsets
+      into the interior buffer, and warming the element-to-dof tables. The
+      interior count is a SCALAR one, so an element contributes neq blocks of
+      it -- the same per-field split the solve below makes. */
+   Array<int> e_offs(nelem + 1);
    {
-      const FiniteElement *fe_ut = fes_ut.GetFE(z);
-      const FiniteElement *fe_u = fes.GetFE(z);
-      const FiniteElement *fe_p = fes_p.GetFE(z);
-
-      ElementTransformation *Tr = mesh->GetElementTransformation(z);
-
-      fes.GetElementVDofs(z, vdofs);
-      sol_u.GetSubVector(vdofs, u_z);
-
-      fes_p.GetElementVDofs(z, dofs);
-      sol_p.GetSubVector(dofs, p_z);
-
-      fes_ut.GetElementVDofs(z, vdofs_ut);
-      const int nvdofs = vdofs_ut.Size();
-      // Every shape below is the SCALAR one -- the element's, not the vdof
-      // list's. A shape matrix sized to the vdof count is not merely wasteful:
-      // CalcVShape() writes GetDof() rows, so the rest is uninitialised and
-      // the contraction that follows mixes fields together.
-      const int nd_u = fe_u->GetDof();
-      const int nd_p = fe_p->GetDof();
-      const int nd_ut = fe_ut->GetDof();
-      MFEM_ASSERT(nvdofs == nd_ut * neq, "unexpected total flux vdof count");
-
-      //integrate rhs
-
-      const bool u_is_vector = (fe_u->GetRangeType() == FiniteElement::VECTOR);
-      if (u_is_vector)
+      Array<int> warm;
+      e_offs[0] = 0;
+      for (int z = 0; z < nelem; z++)
       {
-         vshape_u.SetSize(nd_u, dim);
+         fes.GetElementVDofs(z, warm);
+         fes_p.GetElementVDofs(z, warm);
+         fes_ut.GetElementVDofs(z, warm);
+         fes.GetFE(z);
+         fes_p.GetFE(z);
+         fes_ut.GetFE(z);
+         e_offs[z+1] = e_offs[z] + neq * fes_ut.GetNumElementInteriorDofs(z);
       }
-      else
+   }
+   // Written by the face pass and read here from every thread, so the one
+   // flag-mutating call is made serially, as for the three sources above.
+   ut.HostRead();
+
+   Vector ut_i_buf(e_offs[nelem]);
+   real_t *ut_i_data = ut_i_buf.HostWrite();
+
+#ifdef MFEM_USE_OPENMP
+   #pragma omp parallel if (threaded)
+#endif
+   {
+      VectorFEMassIntegrator Mut;
+      Array<int> vdofs, dofs, vdofs_ut, vdofs_ut_b, vdofs_ut_i;
+      DenseMatrix Mut_z, Mut_zi;
+      DenseMatrix vshape_u, vshape_ut;
+      // The flux law is stated per equation throughout: the potential it is
+      // handed has neq entries and the flux and total flux neq*dim, the block of
+      // equation e occupying [e*dim, (e+1)*dim). One field is the case neq == 1,
+      // not the only case.
+      Vector shape_u, shape_ut, shape_p;
+      Vector u_q(neq * dim), ut_q(neq * dim), p_q(neq);
+      Vector u_z, p_z, b_z, b_zi, ut_zb, ut_zi;
+      Vector u_ze, u_qe, ut_qe, b_ze;
+      DenseMatrixInverse Muti_zi;
+      /// In place of the Mesh's shared element transformation; see the face pass.
+      IsoparametricTransformation eltrans;
+
+#ifdef MFEM_USE_OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (int z = 0; z < nelem; z++)
       {
-         shape_u.SetSize(nd_u);
-      }
-      // One scalar shape per potential dof; the equations share it, which is
-      // why this is GetDof() and not the vdof count that fills p_z.
-      shape_p.SetSize(nd_p);
-      vshape_ut.SetSize(nd_ut, dim);
-      shape_ut.SetSize(nd_ut);
+         const FiniteElement *fe_ut = fes_ut.GetFE(z);
+         const FiniteElement *fe_u = fes.GetFE(z);
+         const FiniteElement *fe_p = fes_p.GetFE(z);
 
-      b_z.SetSize(nvdofs);
-      b_z = 0.;
+         mesh->GetElementTransformation(z, &eltrans);
+         ElementTransformation *Tr = &eltrans;
 
-      const int order = Tr->OrderW()
-                        + std::max(fe_u->GetOrder(), fe_p->GetOrder())
-                        + fe_ut->GetOrder();
-      const IntegrationRule *ir = &IntRules.Get(fe_ut->GetGeomType(), order);
+         fes.GetElementVDofs(z, vdofs);
+         sol_u.GetSubVector(vdofs, u_z);
 
-      for (int i = 0; i < ir->GetNPoints(); i++)
-      {
-         const IntegrationPoint &ip = ir->IntPoint(i);
+         fes_p.GetElementVDofs(z, dofs);
+         sol_p.GetSubVector(dofs, p_z);
 
-         Tr->SetIntPoint(&ip);
+         fes_ut.GetElementVDofs(z, vdofs_ut);
+         const int nvdofs = vdofs_ut.Size();
+         // Every shape below is the SCALAR one -- the element's, not the vdof
+         // list's. A shape matrix sized to the vdof count is not merely wasteful:
+         // CalcVShape() writes GetDof() rows, so the rest is uninitialised and
+         // the contraction that follows mixes fields together.
+         const int nd_u = fe_u->GetDof();
+         const int nd_p = fe_p->GetDof();
+         const int nd_ut = fe_ut->GetDof();
+         MFEM_ASSERT(nvdofs == nd_ut * neq, "unexpected total flux vdof count");
 
+         //integrate rhs
+
+         const bool u_is_vector = (fe_u->GetRangeType() == FiniteElement::VECTOR);
          if (u_is_vector)
          {
-            // An H(div) flux carries the vector in the element, so vdim ==
-            // neq and field e is one scalar component: its coefficients are
-            // nd_u apart and share the one vector shape.
-            fe_u->CalcVShape(*Tr, vshape_u);
-            for (int e = 0; e < neq; e++)
-            {
-               const Vector u_ze(u_z.GetData() + e * nd_u, nd_u);
-               Vector u_qe(u_q.GetData() + e * dim, dim);
-               vshape_u.MultTranspose(u_ze, u_qe);
-            }
+            vshape_u.SetSize(nd_u, dim);
          }
          else
          {
-            // A scalar-range flux carries it in vdim, so vdim == neq*dim and
-            // component e*dim+d is field e's d-th. One reshape covers every
-            // field at once, and at neq == 1 it is the reshape that was here.
-            fe_u->CalcPhysShape(*Tr, shape_u);
-            DenseMatrix u_zm(u_z.GetData(), nd_u, neq * dim);
-            u_zm.MultTranspose(shape_u, u_q);
+            shape_u.SetSize(nd_u);
          }
+         // One scalar shape per potential dof; the equations share it, which is
+         // why this is GetDof() and not the vdof count that fills p_z.
+         shape_p.SetSize(nd_p);
+         vshape_ut.SetSize(nd_ut, dim);
+         shape_ut.SetSize(nd_ut);
 
-         fe_p->CalcShape(ip, shape_p);
-         // p_z holds the element's potential vdofs, equation-major under
-         // byNODES, so this reshape gives one value per equation.
-         const DenseMatrix p_zm(p_z.GetData(), nd_p, neq);
-         p_zm.MultTranspose(shape_p, p_q);
+         b_z.SetSize(nvdofs);
+         b_z = 0.;
 
-         ut_fx(*Tr, u_q, p_q, ut_q);
+         const int order = Tr->OrderW()
+                           + std::max(fe_u->GetOrder(), fe_p->GetOrder())
+                           + fe_ut->GetOrder();
+         const IntegrationRule *ir = &IntRules.Get(fe_ut->GetGeomType(), order);
 
-         fe_ut->CalcVShape(*Tr, vshape_ut);
-
-         const real_t w = ip.weight * Tr->Weight();
-         for (int e = 0; e < neq; e++)
+         for (int i = 0; i < ir->GetNPoints(); i++)
          {
-            const Vector ut_qe(ut_q.GetData() + e * dim, dim);
-            vshape_ut.Mult(ut_qe, shape_ut);
-            Vector b_ze(b_z.GetData() + e * nd_ut, nd_ut);
-            b_ze.Add(w, shape_ut);
-         }
-      }
+            const IntegrationPoint &ip = ir->IntPoint(i);
 
-      //assemble mass matrix
+            Tr->SetIntPoint(&ip);
 
-      Mut.AssembleElementMatrix(*fe_ut, *Tr, Mut_z);
-
-      //eliminate boundary rows
-
-      // GetNumElementInteriorDofs() is a SCALAR count, so the interior dofs
-      // are the tail of each FIELD's block of the vdof list, not the tail of
-      // the list. Taking them as `nvdofs - nidofs` and slicing from the front
-      // is right when there is one field and wrong for every other -- it puts
-      // most of field 0 in the "boundary" set and reads field neq-1's block as
-      // the interior. Both the elimination and the solve are therefore per
-      // field, against the one scalar mass, which is the same for all of them.
-      const int nidofs = fes_ut.GetNumElementInteriorDofs(z);
-      const int nbdofs = nd_ut - nidofs;
-
-      Mut_zi.CopyMN(Mut_z, nidofs, nidofs, nbdofs, nbdofs);
-      Muti_zi.Factor(Mut_zi);
-
-      for (int e = 0; e < neq; e++)
-      {
-         vdofs_ut_b.MakeRef(vdofs_ut.GetData() + e * nd_ut, nbdofs);
-         ut.GetSubVector(vdofs_ut_b, ut_zb);
-
-         Vector b_ze(b_z.GetData() + e * nd_ut, nd_ut);
-         for (int j = 0; j < nbdofs; j++)
-         {
-            for (int i = 0; i < nidofs; i++)
+            if (u_is_vector)
             {
-               b_ze(i+nbdofs) -= Mut_z(i+nbdofs,j) * ut_zb(j);
+               // An H(div) flux carries the vector in the element, so vdim ==
+               // neq and field e is one scalar component: its coefficients are
+               // nd_u apart and share the one vector shape.
+               fe_u->CalcVShape(*Tr, vshape_u);
+               for (int e = 0; e < neq; e++)
+               {
+                  u_ze.MakeRef(u_z, e * nd_u, nd_u);
+                  u_qe.MakeRef(u_q, e * dim, dim);
+                  vshape_u.MultTranspose(u_ze, u_qe);
+               }
+            }
+            else
+            {
+               // A scalar-range flux carries it in vdim, so vdim == neq*dim and
+               // component e*dim+d is field e's d-th. One reshape covers every
+               // field at once, and at neq == 1 it is the reshape that was here.
+               fe_u->CalcPhysShape(*Tr, shape_u);
+               // A reshape rather than an alias, and inert for the reason the
+               // note above gives: nothing takes a MakeRef out of it and
+               // DenseMatrix's products are host-only, so this wrap is never
+               // registered. Measured -- restoring the raw Vector wrap here
+               // keeps the debug-device case green while restoring the one the
+               // elimination aliases out of fails it. Anything added here that
+               // aliases or reaches a device class makes it live.
+               DenseMatrix u_zm(u_z.GetData(), nd_u, neq * dim);
+               u_zm.MultTranspose(shape_u, u_q);
+            }
+
+            fe_p->CalcShape(ip, shape_p);
+            // p_z holds the element's potential vdofs, equation-major under
+            // byNODES, so this reshape gives one value per equation.
+            const DenseMatrix p_zm(p_z.GetData(), nd_p, neq);
+            p_zm.MultTranspose(shape_p, p_q);
+
+            ut_fx(*Tr, u_q, p_q, ut_q);
+
+            fe_ut->CalcVShape(*Tr, vshape_ut);
+
+            const real_t w = ip.weight * Tr->Weight();
+            for (int e = 0; e < neq; e++)
+            {
+               ut_qe.MakeRef(ut_q, e * dim, dim);
+               vshape_ut.Mult(ut_qe, shape_ut);
+               b_ze.MakeRef(b_z, e * nd_ut, nd_ut);
+               b_ze.Add(w, shape_ut);
             }
          }
 
-         //solve for the interior dofs
+         //assemble mass matrix
 
-         ut_zi.SetSize(Mut_zi.Width());
-         b_zi.MakeRef(b_ze, nbdofs, nidofs);
-         Muti_zi.Mult(b_zi, ut_zi);
+         Mut.AssembleElementMatrix(*fe_ut, *Tr, Mut_z);
 
-         vdofs_ut_i.MakeRef(vdofs_ut.GetData() + e * nd_ut + nbdofs, nidofs);
-         ut.SetSubVector(vdofs_ut_i, ut_zi);
+         //eliminate boundary rows
+
+         // GetNumElementInteriorDofs() is a SCALAR count, so the interior dofs
+         // are the tail of each FIELD's block of the vdof list, not the tail of
+         // the list. Taking them as `nvdofs - nidofs` and slicing from the front
+         // is right when there is one field and wrong for every other -- it puts
+         // most of field 0 in the "boundary" set and reads field neq-1's block as
+         // the interior. Both the elimination and the solve are therefore per
+         // field, against the one scalar mass, which is the same for all of them.
+         const int nidofs = fes_ut.GetNumElementInteriorDofs(z);
+         const int nbdofs = nd_ut - nidofs;
+
+         Mut_zi.CopyMN(Mut_z, nidofs, nidofs, nbdofs, nbdofs);
+         Muti_zi.Factor(Mut_zi);
+
+         for (int e = 0; e < neq; e++)
+         {
+            vdofs_ut_b.MakeRef(vdofs_ut.GetMemory(), e * nd_ut, nbdofs);
+            ut.GetSubVector(vdofs_ut_b, ut_zb);
+
+            b_ze.MakeRef(b_z, e * nd_ut, nd_ut);
+            for (int j = 0; j < nbdofs; j++)
+            {
+               for (int i = 0; i < nidofs; i++)
+               {
+                  b_ze(i+nbdofs) -= Mut_z(i+nbdofs,j) * ut_zb(j);
+               }
+            }
+
+            //solve for the interior dofs
+
+            ut_zi.SetSize(Mut_zi.Width());
+            b_zi.MakeRef(b_z, e * nd_ut + nbdofs, nidofs);
+            Muti_zi.Mult(b_zi, ut_zi);
+
+            // Into the buffer, for the face pass's reason. Field e's block sits
+            // at e * nidofs within the element's slice, which is the order the
+            // scatter below reads them back in.
+            {
+               real_t *d = ut_i_data + e_offs[z] + e * nidofs;
+               for (int i = 0; i < nidofs; i++) { d[i] = ut_zi(i); }
+            }
+         }
+      }
+   }   // omp parallel
+
+   // The scatter, serial and in element order.
+   {
+      Array<int> vdofs_ut, vdofs_ut_i;
+      Vector ut_zi;
+      for (int z = 0; z < nelem; z++)
+      {
+         const int nidofs = fes_ut.GetNumElementInteriorDofs(z);
+         if (nidofs == 0) { continue; }
+         const int nd_ut = fes_ut.GetFE(z)->GetDof();
+         const int nbdofs = nd_ut - nidofs;
+         fes_ut.GetElementVDofs(z, vdofs_ut);
+         for (int e = 0; e < neq; e++)
+         {
+            vdofs_ut_i.MakeRef(vdofs_ut.GetMemory(), e * nd_ut + nbdofs, nidofs);
+            ut_zi.MakeRef(ut_i_buf, e_offs[z] + e * nidofs, nidofs);
+            ut.SetSubVector(vdofs_ut_i, ut_zi);
+         }
       }
    }
 }
@@ -9032,9 +12020,18 @@ void DarcyHybridization::Reset()
    // would invalidate every offset in it. Dropped, and rebuilt lazily on the
    // next ComputeH(); it costs one host pass over the elements.
    trace_h_map.reset();
+   npc_map.reset();
    // The face blocks it holds are re-assembled by whatever follows a Reset().
    res_cache.reset();
    cond_cache.reset();
+
+   // Refilled by the next Finalize(), and dropped here rather than left
+   // stale: a Reset() is what a caller runs before reconfiguring, and a
+   // backup of a constraint that is no longer installed would be added to
+   // every gradient.
+   E_lin_data.SetSize(0);
+   G_lin_data.SetSize(0);
+   H_lin_data.SetSize(0);
 
    A_empty = true;
    Af_data = 0.;
@@ -9050,6 +12047,34 @@ void DarcyHybridization::Reset()
 #endif //MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
 }
 
+/** @brief `y[rows[k]] = x[rows[k]]` for every k, as one kernel: the unit rows
+    of an operator that is applied rather than assembled. A free function for
+    the nvcc reason on TransposeBlocksScaled(). */
+void HDGCopyRows(const Array<int> &rows, const Vector &x, Vector &y)
+{
+   if (rows.Size() == 0) { return; }
+   const auto d_r = rows.Read();
+   const auto d_x = x.Read();
+   auto d_y = y.ReadWrite();
+   mfem::forall(rows.Size(), [=] MFEM_HOST_DEVICE (int k)
+   {
+      d_y[d_r[k]] = d_x[d_r[k]];
+   });
+}
+
+/// The same for the rows @a marker flags nonzero, @a marker being y's size.
+void HDGCopyMarkedRows(const Array<int> &marker, const Vector &x, Vector &y)
+{
+   if (marker.Size() == 0) { return; }
+   const auto d_m = marker.Read();
+   const auto d_x = x.Read();
+   auto d_y = y.ReadWrite();
+   mfem::forall(marker.Size(), [=] MFEM_HOST_DEVICE (int i)
+   {
+      if (d_m[i]) { d_y[i] = d_x[i]; }
+   });
+}
+
 void DarcyHybridization::Gradient::Mult(const Vector &x, Vector &y) const
 {
    //note that rhs is not used, it is only a dummy
@@ -9060,21 +12085,23 @@ void DarcyHybridization::Gradient::Mult(const Vector &x, Vector &y) const
    // it these rows come back as whatever the Schur complement makes of them
    // and the two modes are different operators -- and this one is singular
    // against a residual that is zero there.
-   for (int i = 0; i < dh.ess_tdof_list.Size(); i++)
-   {
-      const int dof = dh.ess_tdof_list[i];
-      y(dof) = x(dof);
-   }
+   //
+   // **A kernel and not `y(dof) = x(dof)`**, and that is a defect fixed rather
+   // than a style choice. Vector::operator() is a raw host access, which is
+   // right only while the Krylov vectors live on the host -- and they did,
+   // only because NPCReduce() used to hand its right-hand side back host-valid.
+   // With the traversal on the device (CanBatchNPCTraversal()) the right-hand
+   // side arrives device-resident, GMRES keeps its basis there, and
+   // Device("debug") faulted on the first of these rows. Under CUDA the same
+   // line would have read a stale host copy, silently.
+   HDGCopyRows(dh.ess_tdof_list, x, y);
 
    // And the unit row the assembled mode gets from SetDiagIdentity(), which
    // regularises rows nothing contributed to. There is no matrix here for it
    // to act on, so it is applied by hand; see mf_diag_marker.
    if (dh.diag_policy == DIAG_ONE)
    {
-      for (int i = 0; i < dh.mf_diag_marker.Size(); i++)
-      {
-         if (dh.mf_diag_marker[i]) { y(i) = x(i); }
-      }
+      HDGCopyMarkedRows(dh.mf_diag_marker, x, y);
    }
 }
 
@@ -9349,48 +12376,77 @@ void DarcyHybridization::LocalNLOperator::AddMultBlock(const Vector &u_l,
 
       for (int f = 0; f < faces.Size(); f++)
       {
-         FaceElementTransformations *FTr = &ws.lop_faces[f];
+         /* **The nonconforming MASTER face, expanded onto its slave
+            sub-faces.** A coarse element's face list holds the master while
+            the face term lives on the slaves, so the integrator is evaluated
+            once per slave -- at the master trace restricted to it, with the
+            slave's own transformation and trace element. These four
+            LocalNLOperator loops produce ELEMENT rows only, so nothing has to
+            be carried back: the sum over slaves IS the coarse element's row,
+            which is why the transfer appears here on the input alone.
 
-         int type = BlockNonlinearFormIntegrator::HDGFaceType::ELEM
-                    | BlockNonlinearFormIntegrator::HDGFaceType::TRACE;
+            `FTr->Elem1No != el` needs no change and sets the side bit as it
+            always did -- on a slave sub-face the coarse element is the second
+            one. Every other face takes a single pass with @a nc_master false.
 
-         const Vector &trp_f = trps.GetBlock(f);
+            See DarcyHybridization::MultNL() for the trace row, which does
+            need `I^T`, and AssembleHDGGrad() for E and G. */
+         Array<int> &nc_slaves = ws.nc_slaves;
+         const bool nc_master = dh.GetNCMasterSlaves(faces[f], nc_slaves);
+         const int n_sub = nc_master ? nc_slaves.Size() : 1;
+         const Vector &trp_m = trps.GetBlock(f);
 
-         if (FTr->Elem2No >= 0)
+         for (int s = 0; s < n_sub; s++)
          {
-            //interior
-            if (FTr->Elem1No != el) { type |= 1; }
-
-            // Per FACE, for the reason given at the element call above.
-            Au.SetSize(0); Dp.SetSize(0);
-
-            dh.c_nlfi->AssembleHDGFaceVector(type, *dh.c_fes.GetFaceElement(faces[f]),
-                                             fe_arr, *FTr, trp_f, x_arr, y_arr);
-
-            if (Au.Size() != 0) { bu += Au; }
-            if (Dp.Size() != 0) { bp += Dp; }
-         }
-         else
-         {
-            //boundary
-            const int bdr_attr = dh.fes.GetMesh()->GetBdrAttribute(dh.f_2_b[faces[f]]);
-
-            for (size_t i = 0; i < dh.boundary_constraint_nonlin_integs.size(); i++)
+            const int face_s = nc_master ? nc_slaves[s] : faces[f];
+            FaceElementTransformations *FTr = &ws.lop_faces[f];
+            if (nc_master)
             {
-               if (dh.boundary_constraint_nonlin_integs_marker[i]
-                   && (*dh.boundary_constraint_nonlin_integs_marker[i])[bdr_attr-1] == 0) { continue; }
+               FTr = dh.SetupNCSlaveFace(face_s, trp_m, ws.nc_I, ws.nc_x,
+                                         ws.nc_face, ws.nc_f1, ws.nc_f2);
+            }
 
-               // Per boundary INTEGRATOR, same reason again.
+            int type = BlockNonlinearFormIntegrator::HDGFaceType::ELEM
+                       | BlockNonlinearFormIntegrator::HDGFaceType::TRACE;
+
+            const Vector &trp_f = nc_master ? ws.nc_x : trp_m;
+
+            if (FTr->Elem2No >= 0)
+            {
+               //interior
+               if (FTr->Elem1No != el) { type |= 1; }
+
+               // Per FACE, for the reason given at the element call above.
                Au.SetSize(0); Dp.SetSize(0);
 
-               dh.boundary_constraint_nonlin_integs[i]->AssembleHDGFaceVector(type,
-                                                                              *dh.c_fes.GetFaceElement(faces[f]),
-                                                                              fe_arr,
-                                                                              *FTr,
-                                                                              trp_f, x_arr, y_arr);
+               dh.c_nlfi->AssembleHDGFaceVector(type, *dh.c_fes.GetFaceElement(face_s),
+                                                fe_arr, *FTr, trp_f, x_arr, y_arr);
 
                if (Au.Size() != 0) { bu += Au; }
                if (Dp.Size() != 0) { bp += Dp; }
+            }
+            else
+            {
+               //boundary
+               const int bdr_attr = dh.fes.GetMesh()->GetBdrAttribute(dh.f_2_b[face_s]);
+
+               for (size_t i = 0; i < dh.boundary_constraint_nonlin_integs.size(); i++)
+               {
+                  if (dh.boundary_constraint_nonlin_integs_marker[i]
+                      && (*dh.boundary_constraint_nonlin_integs_marker[i])[bdr_attr-1] == 0) { continue; }
+
+                  // Per boundary INTEGRATOR, same reason again.
+                  Au.SetSize(0); Dp.SetSize(0);
+
+                  dh.boundary_constraint_nonlin_integs[i]->AssembleHDGFaceVector(type,
+                                                                                 *dh.c_fes.GetFaceElement(face_s),
+                                                                                 fe_arr,
+                                                                                 *FTr,
+                                                                                 trp_f, x_arr, y_arr);
+
+                  if (Au.Size() != 0) { bu += Au; }
+                  if (Dp.Size() != 0) { bp += Dp; }
+               }
             }
          }
       }
@@ -9440,40 +12496,56 @@ void DarcyHybridization::LocalNLOperator::AddMultDE(const Vector &p_l,
       //bp += E x
       for (int f = 0; f < faces.Size(); f++)
       {
-         FaceElementTransformations *FTr = &ws.lop_faces[f];
+         /* The MASTER face, expanded onto its slave sub-faces; the
+            account is on the same expansion in AddMultBlock(). */
+         Array<int> &nc_slaves = ws.nc_slaves;
+         const bool nc_master = dh.GetNCMasterSlaves(faces[f], nc_slaves);
+         const int n_sub = nc_master ? nc_slaves.Size() : 1;
+         const Vector &trp_m = trps.GetBlock(f);
 
-         int type = NonlinearFormIntegrator::HDGFaceType::ELEM
-                    | NonlinearFormIntegrator::HDGFaceType::TRACE;
-
-         const Vector &trp_f = trps.GetBlock(f);
-
-         if (FTr->Elem2No >= 0)
+         for (int s = 0; s < n_sub; s++)
          {
-            //interior -- left to AssembleNLFaceResidualBatched() when asked,
-            //exactly as ConstructGrad() leaves it to the gradient's kernel
-            if (skip_int_faces) { continue; }
-            if (FTr->Elem1No != el) { type |= 1; }
-
-            dh.c_nlfi_p->AssembleHDGFaceVector(type, *dh.c_fes.GetFaceElement(faces[f]),
-                                               *fe_p, *FTr, trp_f, p_l, DpEx);
-
-            bp += DpEx;
-         }
-         else
-         {
-            //boundary
-            const int bdr_attr = dh.fes.GetMesh()->GetBdrAttribute(dh.f_2_b[faces[f]]);
-
-            for (size_t i = 0; i < dh.boundary_constraint_pot_nonlin_integs.size(); i++)
+            const int face_s = nc_master ? nc_slaves[s] : faces[f];
+            FaceElementTransformations *FTr = &ws.lop_faces[f];
+            if (nc_master)
             {
-               if (dh.boundary_constraint_pot_nonlin_integs_marker[i]
-                   && (*dh.boundary_constraint_pot_nonlin_integs_marker[i])[bdr_attr-1] == 0) { continue; }
+               FTr = dh.SetupNCSlaveFace(face_s, trp_m, ws.nc_I, ws.nc_x,
+                                         ws.nc_face, ws.nc_f1, ws.nc_f2);
+            }
 
-               dh.boundary_constraint_pot_nonlin_integs[i]->AssembleHDGFaceVector(type,
-                                                                                  *dh.c_fes.GetFaceElement(faces[f]),
-                                                                                  *fe_p, *FTr, trp_f, p_l, DpEx);
+            int type = NonlinearFormIntegrator::HDGFaceType::ELEM
+                       | NonlinearFormIntegrator::HDGFaceType::TRACE;
+
+            const Vector &trp_f = nc_master ? ws.nc_x : trp_m;
+
+            if (FTr->Elem2No >= 0)
+            {
+               //interior -- left to AssembleNLFaceResidualBatched() when asked,
+               //exactly as ConstructGrad() leaves it to the gradient's kernel
+               if (skip_int_faces) { continue; }
+               if (FTr->Elem1No != el) { type |= 1; }
+
+               dh.c_nlfi_p->AssembleHDGFaceVector(type, *dh.c_fes.GetFaceElement(face_s),
+                                                  *fe_p, *FTr, trp_f, p_l, DpEx);
 
                bp += DpEx;
+            }
+            else
+            {
+               //boundary
+               const int bdr_attr = dh.fes.GetMesh()->GetBdrAttribute(dh.f_2_b[face_s]);
+
+               for (size_t i = 0; i < dh.boundary_constraint_pot_nonlin_integs.size(); i++)
+               {
+                  if (dh.boundary_constraint_pot_nonlin_integs_marker[i]
+                      && (*dh.boundary_constraint_pot_nonlin_integs_marker[i])[bdr_attr-1] == 0) { continue; }
+
+                  dh.boundary_constraint_pot_nonlin_integs[i]->AssembleHDGFaceVector(type,
+                                                                                     *dh.c_fes.GetFaceElement(face_s),
+                                                                                     *fe_p, *FTr, trp_f, p_l, DpEx);
+
+                  bp += DpEx;
+               }
             }
          }
       }
@@ -9549,47 +12621,63 @@ void DarcyHybridization::LocalNLOperator::AddGradBlock(const Vector &u_l,
 
       for (int f = 0; f < faces.Size(); f++)
       {
-         FaceElementTransformations *FTr = &ws.lop_faces[f];
+         /* The MASTER face, expanded onto its slave sub-faces; the
+            account is on the same expansion in AddMultBlock(). */
+         Array<int> &nc_slaves = ws.nc_slaves;
+         const bool nc_master = dh.GetNCMasterSlaves(faces[f], nc_slaves);
+         const int n_sub = nc_master ? nc_slaves.Size() : 1;
+         const Vector &trp_m = trps.GetBlock(f);
 
-         int type = BlockNonlinearFormIntegrator::HDGFaceType::ELEM;
-
-         const Vector &trp_f = trps.GetBlock(f);
-
-         if (FTr->Elem2No >= 0)
+         for (int s = 0; s < n_sub; s++)
          {
-            //interior
-            if (FTr->Elem1No != el) { type |= 1; }
-
-            // Per FACE; see the element call above.
-            gA.SetSize(0,0); gD.SetSize(0,0);
-
-            dh.c_nlfi->AssembleHDGFaceGrad(type, *dh.c_fes.GetFaceElement(faces[f]),
-                                           fe_arr, *FTr, trp_f, x_arr, grad_arr);
-
-            if (gA.Height() != 0) { grad_A += gA; }
-            if (gD.Height() != 0) { grad_D += gD; }
-         }
-         else
-         {
-            //boundary
-            const int bdr_attr = dh.fes.GetMesh()->GetBdrAttribute(dh.f_2_b[faces[f]]);
-
-            for (size_t i = 0; i < dh.boundary_constraint_nonlin_integs.size(); i++)
+            const int face_s = nc_master ? nc_slaves[s] : faces[f];
+            FaceElementTransformations *FTr = &ws.lop_faces[f];
+            if (nc_master)
             {
-               if (dh.boundary_constraint_nonlin_integs_marker[i]
-                   && (*dh.boundary_constraint_nonlin_integs_marker[i])[bdr_attr-1] == 0) { continue; }
+               FTr = dh.SetupNCSlaveFace(face_s, trp_m, ws.nc_I, ws.nc_x,
+                                         ws.nc_face, ws.nc_f1, ws.nc_f2);
+            }
 
-               // Per boundary INTEGRATOR; see the element call above.
+            int type = BlockNonlinearFormIntegrator::HDGFaceType::ELEM;
+
+            const Vector &trp_f = nc_master ? ws.nc_x : trp_m;
+
+            if (FTr->Elem2No >= 0)
+            {
+               //interior
+               if (FTr->Elem1No != el) { type |= 1; }
+
+               // Per FACE; see the element call above.
                gA.SetSize(0,0); gD.SetSize(0,0);
 
-               dh.boundary_constraint_nonlin_integs[i]->AssembleHDGFaceGrad(type,
-                                                                            *dh.c_fes.GetFaceElement(faces[f]),
-                                                                            fe_arr,
-                                                                            *FTr,
-                                                                            trp_f, x_arr, grad_arr);
+               dh.c_nlfi->AssembleHDGFaceGrad(type, *dh.c_fes.GetFaceElement(face_s),
+                                              fe_arr, *FTr, trp_f, x_arr, grad_arr);
 
                if (gA.Height() != 0) { grad_A += gA; }
                if (gD.Height() != 0) { grad_D += gD; }
+            }
+            else
+            {
+               //boundary
+               const int bdr_attr = dh.fes.GetMesh()->GetBdrAttribute(dh.f_2_b[face_s]);
+
+               for (size_t i = 0; i < dh.boundary_constraint_nonlin_integs.size(); i++)
+               {
+                  if (dh.boundary_constraint_nonlin_integs_marker[i]
+                      && (*dh.boundary_constraint_nonlin_integs_marker[i])[bdr_attr-1] == 0) { continue; }
+
+                  // Per boundary INTEGRATOR; see the element call above.
+                  gA.SetSize(0,0); gD.SetSize(0,0);
+
+                  dh.boundary_constraint_nonlin_integs[i]->AssembleHDGFaceGrad(type,
+                                                                               *dh.c_fes.GetFaceElement(face_s),
+                                                                               fe_arr,
+                                                                               *FTr,
+                                                                               trp_f, x_arr, grad_arr);
+
+                  if (gA.Height() != 0) { grad_A += gA; }
+                  if (gD.Height() != 0) { grad_D += gD; }
+               }
             }
          }
       }
@@ -9669,37 +12757,53 @@ void DarcyHybridization::LocalNLOperator::AddGradDE(const Vector &p_l,
       //grad += D_f
       for (int f = 0; f < faces.Size(); f++)
       {
-         FaceElementTransformations *FTr = &ws.lop_faces[f];
+         /* The MASTER face, expanded onto its slave sub-faces; the
+            account is on the same expansion in AddMultBlock(). */
+         Array<int> &nc_slaves = ws.nc_slaves;
+         const bool nc_master = dh.GetNCMasterSlaves(faces[f], nc_slaves);
+         const int n_sub = nc_master ? nc_slaves.Size() : 1;
+         const Vector &trp_m = trps.GetBlock(f);
 
-         int type = NonlinearFormIntegrator::HDGFaceType::ELEM;
-
-         const Vector &trp_f = trps.GetBlock(f);
-
-         if (FTr->Elem2No >= 0)
+         for (int s = 0; s < n_sub; s++)
          {
-            //interior
-            if (FTr->Elem1No != el) { type |= 1; }
-
-            dh.c_nlfi_p->AssembleHDGFaceGrad(type, *dh.c_fes.GetFaceElement(faces[f]),
-                                             *fe_p, *FTr, trp_f, p_l, grad_Df);
-
-            grad += grad_Df;
-         }
-         else
-         {
-            //boundary
-            const int bdr_attr = dh.fes.GetMesh()->GetBdrAttribute(dh.f_2_b[faces[f]]);
-
-            for (size_t i = 0; i < dh.boundary_constraint_pot_nonlin_integs.size(); i++)
+            const int face_s = nc_master ? nc_slaves[s] : faces[f];
+            FaceElementTransformations *FTr = &ws.lop_faces[f];
+            if (nc_master)
             {
-               if (dh.boundary_constraint_pot_nonlin_integs_marker[i]
-                   && (*dh.boundary_constraint_pot_nonlin_integs_marker[i])[bdr_attr-1] == 0) { continue; }
+               FTr = dh.SetupNCSlaveFace(face_s, trp_m, ws.nc_I, ws.nc_x,
+                                         ws.nc_face, ws.nc_f1, ws.nc_f2);
+            }
 
-               dh.boundary_constraint_pot_nonlin_integs[i]->AssembleHDGFaceGrad(type,
-                                                                                *dh.c_fes.GetFaceElement(faces[f]),
-                                                                                *fe_p, *FTr, trp_f, p_l, grad_Df);
+            int type = NonlinearFormIntegrator::HDGFaceType::ELEM;
+
+            const Vector &trp_f = nc_master ? ws.nc_x : trp_m;
+
+            if (FTr->Elem2No >= 0)
+            {
+               //interior
+               if (FTr->Elem1No != el) { type |= 1; }
+
+               dh.c_nlfi_p->AssembleHDGFaceGrad(type, *dh.c_fes.GetFaceElement(face_s),
+                                                *fe_p, *FTr, trp_f, p_l, grad_Df);
 
                grad += grad_Df;
+            }
+            else
+            {
+               //boundary
+               const int bdr_attr = dh.fes.GetMesh()->GetBdrAttribute(dh.f_2_b[face_s]);
+
+               for (size_t i = 0; i < dh.boundary_constraint_pot_nonlin_integs.size(); i++)
+               {
+                  if (dh.boundary_constraint_pot_nonlin_integs_marker[i]
+                      && (*dh.boundary_constraint_pot_nonlin_integs_marker[i])[bdr_attr-1] == 0) { continue; }
+
+                  dh.boundary_constraint_pot_nonlin_integs[i]->AssembleHDGFaceGrad(type,
+                                                                                   *dh.c_fes.GetFaceElement(face_s),
+                                                                                   *fe_p, *FTr, trp_f, p_l, grad_Df);
+
+                  grad += grad_Df;
+               }
             }
          }
       }
@@ -10121,6 +13225,86 @@ void DarcyNPCSolver::Mult(const Vector &b, Vector &x) const
    xb.SyncFromBlocks();
    xb.Neg();
    xb.SyncAliasMemory(x);
+}
+
+void DarcyNPCSolver::ArrayMult(const Array<const Vector *> &X,
+                               Array<Vector *> &Y) const
+{
+   MFEM_VERIFY(jac, "SetOperator() first");
+   MFEM_VERIFY(X.Size() == Y.Size(),
+               "Number of columns mismatch in DarcyNPCSolver::Mult!");
+
+   const int ncols = X.Size();
+   if (ncols == 0) { return; }
+
+   if (ncols == 1)
+   {
+      MFEM_ASSERT(X[0] && Y[0], "Missing Vector in DarcyNPCSolver::Mult!");
+      Mult(*X[0], *Y[0]);
+      return;
+   }
+
+   // Scratch is local and deliberately NOT a member. Mult()'s scratch is a
+   // member because there is one of each; here there are ncols, and a member
+   // array would be a change to this class's layout -- which every caller
+   // that holds a DarcyNPCSolver by value would have to be rebuilt for. The
+   // allocations are a handful per call against a factored trace solve, and
+   // this routine runs once per Newton step, not once per element.
+   std::vector<BlockVector> r_locs(ncols), dx_locs(ncols);
+   std::vector<Vector> r_trs(ncols), b_trs(ncols), dtrs(ncols);
+
+   Array<const BlockVector *> r_ptr(ncols);
+   Array<BlockVector *> dx_ptr(ncols);
+   Array<const Vector *> r_tr_ptr(ncols), dtr_cptr(ncols);
+   Array<Vector *> b_tr_ptr(ncols), dtr_ptr(ncols);
+
+   for (int j = 0; j < ncols; j++)
+   {
+      MFEM_ASSERT(X[j] && Y[j], "Missing Vector in DarcyNPCSolver::Mult!");
+      const BlockVector bb(const_cast<Vector&>(*X[j]), jac->offsets);
+
+      r_locs[j].Update(jac->loc_offsets);
+      r_locs[j].GetBlock(0) = bb.GetBlock(0);
+      r_locs[j].GetBlock(1) = bb.GetBlock(1);
+      r_trs[j] = bb.GetBlock(2);
+      dx_locs[j].Update(jac->loc_offsets);
+
+      r_ptr[j] = &r_locs[j];
+      r_tr_ptr[j] = &r_trs[j];
+      b_tr_ptr[j] = &b_trs[j];
+      dtr_ptr[j] = &dtrs[j];
+      dtr_cptr[j] = &dtrs[j];
+      dx_ptr[j] = &dx_locs[j];
+   }
+
+   // eq (18), all the columns at once: one pass over the mesh to reduce, one
+   // call to the trace solver, one pass back to recover.
+   jac->dh.NPCReduce(r_ptr, r_tr_ptr, b_tr_ptr);
+
+   for (int j = 0; j < ncols; j++)
+   {
+      dtrs[j].SetSize(b_trs[j].Size());
+      dtrs[j] = 0.;
+   }
+   // Solver::ArrayMult() and not a loop over Mult(): a trace solver that
+   // overrides it walks its factors once, and Operator::ArrayMult()'s base
+   // implementation is that loop for one that does not.
+   trace_solver.ArrayMult(b_tr_ptr, dtr_ptr);
+
+   jac->dh.NPCRecover(r_ptr, dtr_cptr, dx_ptr);
+
+   for (int j = 0; j < ncols; j++)
+   {
+      BlockVector xb(*Y[j], jac->offsets);
+      xb.GetBlock(0) = dx_locs[j].GetBlock(0);
+      xb.GetBlock(1) = dx_locs[j].GetBlock(1);
+      xb.GetBlock(2) = dtrs[j];
+      // The sign and the two hops, exactly as in Mult(); see the note there
+      // on why the order of these three is a constraint and not a habit.
+      xb.SyncFromBlocks();
+      xb.Neg();
+      xb.SyncAliasMemory(*Y[j]);
+   }
 }
 
 }

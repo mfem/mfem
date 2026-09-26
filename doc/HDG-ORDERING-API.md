@@ -1,12 +1,5 @@
 # Nonlinear `DarcyHybridization`: the reduced operator, and NPC
 
-> **A fork of `gf-hdg-linearise-first`'s file, and divergence from it is
-> CORRECT.** This branch descends from that one but merges the **trunk**, so
-> the parent's newer entries describe code that is not here. Do not sync this
-> file to it: check the symbol on this branch before carrying a claim across.
-> Roadmap §12/§13 names two whole sections that are absent for this reason.
-
-
 A technical reference for the two ways this class solves a nonlinear
 hybridized system: the **reduced trace operator**, which condenses first and
 linearises second and hands the outer solver an `Operator` on the **trace**,
@@ -214,7 +207,10 @@ case, both converged to round-off.
 virtual, and backtracking on the full residual is what NPC wants — well
 defined here precisely because the fields and the trace are one vector and
 scale together. A dozen-line subclass converges three stiff configurations
-that the deleted trace-only mode could not, in 13, 10 and 17 steps. Nothing
+that the deleted trace-only mode could not, in 13, 10 and 17 steps -- the
+first two counts on every arm of a perturbation sweep, the third only after
+the pedestal width moved off a convergence boundary; see the note under the
+line-search table below. Nothing
 about it is Darcy-specific, so it is not in the library;
 `miniapps/hdg/navierstokes.cpp` carries one behind `-ls` as a worked example.
 
@@ -249,6 +245,58 @@ apply the Jacobian's `(0,1)` block rather than the linear one.
 
 `r`'s potential block carries the symmetrized sign convention when that is in
 force. Its norm is unaffected and nothing but the calls above should read it.
+
+### 3.2a Several right-hand sides against one Jacobian
+
+`NPCGradient()` factors the local blocks once and every application
+afterwards only reads them, so one handle may be applied any number of times.
+A bordered, deflated, parameter-continued or adjoint Newton has several
+right-hand sides known at the same moment, and applying `J⁻¹` to them one at
+a time walks the mesh, the face lookups and the factors once per column.
+
+The blocked forms take one column per right-hand side:
+
+```cpp
+void NPCReduce (const Array<const BlockVector *> &r,
+                const Array<const Vector *> &r_tr, Array<Vector *> &b_tr);
+void NPCRecover(const Array<const BlockVector *> &r,
+                const Array<const Vector *> &dtr, Array<BlockVector *> &dx);
+```
+
+and the whole step is one call on the wrapper:
+
+```cpp
+void DarcyNPCSolver::ArrayMult(const Array<const Vector *> &X,
+                               Array<Vector *> &Y) const;   // Operator's
+```
+
+`ArrayMult()` is `Operator`'s own multi-right-hand-side interface, not
+something this class invented, so a bordered solve written against it is not
+tied to hybridized Darcy. It composes the three legs blocked: one pass over
+the mesh to reduce, **one call to the trace solver's `ArrayMult()`**, one pass
+back to recover. A trace solver that overrides `ArrayMult()` — `MUMPSSolver`,
+`SuperLUSolver`, `STRUMPACKSolver`, `CuDSSSolver`, `PardisoSolver` — then
+walks its factors once too; `Operator::ArrayMult()`'s base implementation is
+a loop over `Mult()`, so any other solver still works and saves nothing in
+that leg.
+
+Three things to know before reaching for it.
+
+* **Every column must belong to the same `NPCGradient()` call.** There is no
+  check for this and there cannot be: the factors are the hybridization's
+  state, not the argument's.
+* **The arithmetic on any one column is unchanged.** Each local solve becomes
+  one `LUFactors::Solve()` over all the columns and each face product becomes
+  a matrix-matrix one, so what is saved is the traversal and the memory
+  traffic, not flops. Expect the answers to match the single-vector route to
+  round-off and no better.
+* **This is a different axis from `LocalFactorMode::Batched`**, which blocks
+  the same local solve over *elements* at one column. The two do not compose
+  and the blocked legs take no notice of it. A caller with one right-hand
+  side should stay where it is.
+
+`X.Size() == 1` forwards to `Mult()` and allocates nothing, so nothing about
+the single-right-hand-side path changes.
 
 ### 3.3 The gradient, and not assembling it
 
@@ -319,16 +367,17 @@ Missing rather than refused — **and two of the three entries that stood here
 were stale, both overtaken by work that had already been done**:
 
 * ~~The trace right-hand side has no slot~~ — **built, and this entry told a
-  caller to work around something that exists.** `DarcyForm::GetTraceRHS()` is
-  the third load beside `GetFluxRHS()` and `GetPotentialRHS()`, and **both
-  routes carry it with no caller wiring**: `ReduceRHS()` adds `P^T b_λ` to the
-  reduced right-hand side and `NPCResidual()` subtracts it from the trace
-  block, which is the same convention read off `r = A x - b`. The sign, the
-  API and why the registration happens at construction rather than at
-  `Assemble()` are on the accessor; the pin is "A load on the skeleton reaches
-  both routes" in `tests/unit/fem/test_darcy_npc.cpp`. The entry's own
-  reasoning — that a real slot "would move the reduced route too, and nobody
-  has asked" — was right about the first half and is why the slot serves both;
+  caller to work around something that exists.** `DarcyForm::GetTraceRHS()`
+  (`fem/darcy/darcyform.hpp:501`) is the third load beside `GetFluxRHS()` and
+  `GetPotentialRHS()`, and **both routes carry it with no caller wiring**:
+  `ReduceRHS()` adds `P^T b_λ` to the reduced right-hand side and
+  `NPCResidual()` subtracts it from the trace block, which is the same
+  convention read off `r = A x - b`. The sign, the API and why the
+  registration happens at construction rather than at `Assemble()` are on the
+  accessor; the pin is "A load on the skeleton reaches both routes" in
+  `tests/unit/fem/test_darcy_npc.cpp`. The entry's own reasoning — that a real
+  slot "would move the reduced route too, and nobody has asked" — was right
+  about the first half and is why the slot serves both;
 * ~~No NPC regression reference exists~~ — **there are 23 serial and 23
   parallel `*_npc.txt`.** No suite total here on purpose: 23 is a property of
   NPC, the total is a property of the branch, and the total this used to carry
@@ -540,10 +589,13 @@ These apply to the nonlinear hybridized operator generally.
    Any finite-difference check of the gradient must mask them or it is
    meaningless — the accessor `GetEssentialTrueDofs()` exists for exactly that
    and says so (`fem/darcy/darcyhybridization.hpp:1098-1104`).
-6. **`ComputeSolution()` has not been exercised against an NPC solution.**
-   It reconstructs the fields from the trace, which is what condensation
-   wants; under NPC the fields are already Newton state and the
-   back-substitution is redundant at best. Unchecked either way.
+6. ~~**`ComputeSolution()` has not been exercised against an NPC
+   solution.**~~ — **stale, and §3.5 on this same page had already struck
+   it.** "ComputeSolution reproduces the fields NPC already holds" in
+   `tests/unit/fem/test_darcy_npc.cpp` does exactly that. The standing
+   observation survives and is not a defect: under NPC the fields are
+   already Newton state, so the back-substitution is redundant rather than
+   wrong.
 
 7. **Moot.** It described `SetNonlinearOrdering()`'s cache invalidation, and
    both the method and the cache are deleted.
@@ -600,6 +652,38 @@ residual, at the four configurations §7 used to cite:
 | n=12 k=3 | ok, 12 steps | ok, 10 steps |
 | n=32 k=1 | fails, 4.9e-01 | **ok, 17 steps** |
 | n=24 k=1 | fails, 1.4e+00 | fails, 2.9e-03 |
+
+**Two of those backtracking counts are properties of the method and one was a
+draw, and the table cannot tell you which.** Perturbing the initial trace by
+1e-13 -- fifteen orders below the state -- and crossing that with
+`MKL_NUM_THREADS` in {1,2,4,8} gives 13 steps on every arm for n=8 k=2 and 10
+on every arm for n=12 k=3. The n=32 k=1 row, at the pedestal width 0.003 these
+were taken with, gives 18, 22, 25, 28 or 40: it sits on this method's
+convergence boundary, where width <= 0.0025 stalls on every arm and
+width >= 0.004 converges in five or six on every arm. At 0.0032 it is 17 on all
+sixteen arms, which is the width the unit cases now pin and the source of the
+17 quoted above.
+
+It is not a defect in the operator, and the check that settles that is cheap:
+normalise the step to unit length and finite-difference `NPCResidual` along it.
+The elimination's claim `J.delta = -r` holds to six to eight digits at every
+healthy iterate -- so the gradient is right -- and the same measurement shows
+`|J d|` falling to 1.3e-09 at `|d| = 1`. The Jacobian is going singular along
+the direction Newton is heading in; the problem has several roots, and the
+iterate is approaching a fold between them. Condensation reaches a root there
+in 7 to 9 steps and `NPCResidual` sees that root at 1.8e-12.
+
+A step-norm cap looks like the answer and is not: bounding `|dx|` at 10
+converges in 15 steps on all twelve arms of the perturbation sweep, but
+sweeping the cap shows 10 works while 15 and 30 do not, and any cap breaks the
+two configurations that converge without one. Near a fold the cap only changes
+which trajectory round-off picks.
+
+**The operational half, for anyone reading a red suite:** a configuration on
+that boundary fails only when something pins the BLAS thread count, because
+UMFPack's reduction order is where the round-off enters. Three unit cases on it
+were green for months and failed the first time a run set
+`MKL_NUM_THREADS=1`, with no library change behind them.
 
 So on *this* problem the line search earns its place, and the baseline is
 plain undamped `NewtonSolver` on NPC — not the deleted mode, which is what
@@ -688,22 +772,60 @@ is two claims — that the guard is missing, and that something reaches the gap
 — and the second is the one nobody checks.** These eleven were found by
 reading rather than by running, which is why they needed this treatment at all.
 
-Two remain open, both pre-existing and neither reachable with this tree's
-spaces:
+**Item 11 is fixed.** `ParOperator::GetGradient()` passed an empty dummy
+`Vector y` to `ParMultNL()`, which aliased a `c_fes.GetVSize()`-long view onto
+it. The wrapper now branches on `Grad`/`GradAtFields` before reaching that
+`MakeRef` and leaves `y` empty deliberately, which it has to, because
+`GetGradient()` and `ReducedGradient()` both reach it now. The sibling defect
+that came with the routing — `GradMult` dereferencing a default-constructed
+`darcy_rhs` — is `93c3687b84` and is on the trunk.
 
-**10. The trace prolongation is applied inconsistently.** `Operator::Height()`
-is `c_fes.GetVSize()` (`fem/hybridization.cpp:33`), `ReduceRHS()` sizes the
-reduced right-hand side to the *conforming* width, and the serial
-`Mult()`/`GetGradient()` index `x` by face VDofs with no prolongation, while
-`ParMultNL()` does prolong. For a `DG_Interface` trace space the conforming
-prolongation is null and all four agree, which is every case in this tree; for
-an `H1_Trace` (EDG) trace space with a nonlinear problem they would not.
-`doc/HDG-HDIV-OPTIONAL.md` §6 has the current line numbers.
+**Item 10 is fixed too, and nothing in §7 is open any more.** Three of its
+four sites were closed by the routing lift: `Mult()`, `GetGradient()` and
+`ReducedGradient()` all go through `ParMultNL()`, which prolongs, and
+`MultNL()` opens with `MFEM_VERIFY(x.Size() == c_fes.GetVSize())` so the
+convention cannot be skipped again. The fourth was the operator's own
+advertised size, which `Hybridization`'s constructor sets to
+`c_fes.GetVSize()` while every entry point works in TRUE dofs;
+`Finalize()` now announces `tr_cP->Width()` when a trace prolongation
+exists, which is `ReduceRHS()`'s expression written the same way, and
+`Mult()` checks both its arguments against it. **That fourth site is on the
+trunk**, `e81b711dae`, and merged out to all four descendants, the three
+routines it touches predating every one of them.
 
-**11. Low confidence, probably unreachable:** `ParOperator::GetGradient()`
-passes an empty dummy `Vector y` to `ParMultNL()`, which for `!ParallelC()` and
-a null trace restriction does `y.MakeRef(y_t, 0, c_fes.GetVSize())` on that
-empty vector. Nothing subsequently reads or writes `y` on a `Grad` pass, so the
-alias itself is the only hazard, and it needs a `ParOperator` over a serial
-trace space — which `ParDarcyForm` should never build. The serial
-`GetGradient()` avoids it because `MultNL` never touches `y` in `Grad` mode.
+**The entry's own scope note was wrong and that is the part worth keeping.**
+It said the disagreement was reachable only with an `H1_Trace` (EDG) space.
+`DG_Interface_FECollection` derives from `RT_FECollection` and reports
+`GetContType() == NORMAL`, so `BuildConformingInterpolation()` does not take
+its early exit and a plain DG trace on a NONCONFORMING mesh has a real
+prolongation -- measured on `data/amr-quad.mesh` with one refinement, `cP`
+non-null at every order, VSize/TrueVSize 528/464 at order 1 and 1056/928 at
+order 3.
+
+It was a read past the end rather than a wrong answer, which is why it
+survived: `NewtonSolver` sizes its correction from `Width()` and GMRES sizes
+its Krylov vectors from the assembled gradient, so `Update()` ran off them --
+**512 invalid reads under valgrind**, against **0** on three control arms
+that all print the same answer to six digits (the same mesh linear, the same
+mesh under `-npc`, and the same nonlinear problem on a conforming mesh). The
+pin is "The reduced trace operator is sized in the trace's TRUE dofs" in
+`tests/unit/fem/test_darcy_nonlinear.cpp`; it asserts SIZES, because a defect
+that cannot move an answer cannot be caught by comparing answers.
+
+Nothing in either reference set covered the combination when this was
+written -- grouping the `_nc_` references by their options, every nonlinear
+one was NOT hybridized and every hybridized one was linear.
+`p6_o2_dg_nc_hb_nl_newton.txt` closed that, and closing it is what the entry
+below is about.
+
+**One thing it uncovered was chased and is now BUILT.** A nonconforming
+master face has no second element and no boundary attribute, and every
+element-major face loop called that a boundary face; `GetBdrAttribute(-1)`
+did the rest. Those loops now test for a master first and expand it onto its
+slave sub-faces, evaluating the integrator per slave and carrying the trace
+row back with `I^T` -- the same transfer the linear route uses, from the same
+`GetNCSlaveTransfer()`. The one-sided repair that looks cheapest was built
+and measured wrong by six percent; see `DarcyHybridization::Finalize()` for
+that attribution, and roadmap §13 for what is still open (a partition
+cutting a hanging node, and the batched pair kernels, both refused by
+name).

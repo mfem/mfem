@@ -13,7 +13,9 @@
 #include "unit_tests.hpp"
 
 #include <cstring>
+#include <algorithm>
 #include <memory>
+#include <vector>
 
 using namespace mfem;
 
@@ -329,6 +331,16 @@ struct NPCOutcome
    Vector dtr;
    real_t n0 = 0.0, n1 = 0.0;
    bool can_batch_solve = false;
+   /// Whether NPCReduce()/NPCRecover() ran their face loops as kernels too.
+   bool can_batch_traversal = false;
+   /** @brief Whether the condensation cache is available -- a DIFFERENT
+       question from can_batch_solve, and the point of asking both is that the
+       batched local factorisation and the cache are alternatives. */
+   bool can_cache = false;
+   /// How many times the batched factorisation solved for AiBt; see the test.
+   long aibt_solves = 0;
+   /// How many chunks the batched face-pair route FILLED rather than replayed.
+   long face_fills = 0;
    NPCOutcome() : dx() { }
 };
 
@@ -345,10 +357,17 @@ struct NPCOutcome
 /// What this does NOT cover: the Bnl term inside MultInvBatched(). It is
 /// reached only when the flux law depends on the potential
 /// (LocalOpType::FluxNL), and a potential-mass nonlinearity leaves Bnl empty.
+/** @a linear_face puts the HDG face term on the LINEAR potential mass form
+    rather than the non-linear one, which is what decides whether the
+    condensation cache can be reached: a constraint landing on c_nlfi_p
+    rewrites E, G and H at every gradient and CanCacheCondensation() refuses
+    it. With it linear the problem is LocalOpType::PotNL with a linear
+    constraint, which is the cacheable shape -- and it is meq's. */
 void NPCStep(Mesh &mesh, int order, real_t c,
              DarcyHybridization::LocalFactorMode mode, NPCOutcome &out,
              DarcyHybridization::GradientMode gmode =
-                DarcyHybridization::GradientMode::Assembled)
+                DarcyHybridization::GradientMode::Assembled,
+             bool linear_face = false, int steps = 1)
 {
    const int dim = mesh.Dimension();
 
@@ -374,8 +393,20 @@ void NPCStep(Mesh &mesh, int order, real_t c,
 
    NonlinearForm *Mnl_p = darcy.GetPotentialMassNonlinearForm();
    Mnl_p->AddDomainIntegrator(new SquareSource(c));
-   Mnl_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
-   Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+   if (linear_face)
+   {
+      // Asked for ONLY here: GetPotentialMassForm() CONSTRUCTS the form, and
+      // merely constructing it silences a face constraint placed on the
+      // non-linear one.
+      BilinearForm *M_p = darcy.GetPotentialMassForm();
+      M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+      M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+   }
+   else
+   {
+      Mnl_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+      Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+   }
 
    Array<int> ess_flux;
    darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
@@ -408,43 +439,58 @@ void NPCStep(Mesh &mesh, int order, real_t c,
       return std::sqrt(rl*rl + rt*rt);
    };
 
-   dh->NPCResidual(b, x, x_tr, r, r_tr);
-   out.n0 = full_norm(r, r_tr);
+   DarcyHybridization::ResetBatchedCacheCounts();
 
-   Operator &S = dh->NPCGradient(x, x_tr);
-   out.can_batch_solve = dh->CanBatchLocalSolve();
-   dh->NPCReduce(r, r_tr, b_tr);
-
-   dtr.SetSize(b_tr.Size());
-   dtr = 0.0;
+   // **@a steps > 1 is what reaches a REPLAY.** Everything the condensation
+   // cache holds is filled on the first gradient and replayed on the second,
+   // so a one-step harness exercises the fill and never the replay -- and the
+   // replay is the half that can be wrong.
+   for (int it = 0; it < steps; it++)
    {
-      SparseMatrix *Sm = dynamic_cast<SparseMatrix*>(&S);
-      // GradientMode::MatrixFree carries no matrix, so it runs
-      // unpreconditioned; see SetGradientMode().
-      std::unique_ptr<GSSmoother> prec;
-      if (Sm) { prec.reset(new GSSmoother(*Sm)); }
-      GMRESSolver gmres;
-      gmres.SetOperator(S);
-      if (prec) { gmres.SetPreconditioner(*prec); }
-      gmres.SetKDim(200);
-      gmres.SetMaxIter(2000);
-      gmres.SetRelTol(1e-14);
-      gmres.SetAbsTol(0.0);
-      gmres.SetPrintLevel(-1);
-      gmres.Mult(b_tr, dtr);
-   }
+      dh->NPCResidual(b, x, x_tr, r, r_tr);
+      if (it == 0) { out.n0 = full_norm(r, r_tr); }
 
-   BlockVector dx(darcy.GetOffsets());
-   dh->NPCRecover(r, dtr, dx);
-   x += dx;
-   x_tr += dtr;
+      Operator &S = dh->NPCGradient(x, x_tr);
+      out.can_batch_solve = dh->CanBatchLocalSolve();
+      out.can_batch_traversal = dh->CanBatchNPCTraversal();
+      out.can_cache = dh->CanCacheCondensation();
+      dh->NPCReduce(r, r_tr, b_tr);
+
+      dtr.SetSize(b_tr.Size());
+      dtr = 0.0;
+      {
+         SparseMatrix *Sm = dynamic_cast<SparseMatrix*>(&S);
+         // GradientMode::MatrixFree carries no matrix, so it runs
+         // unpreconditioned; see SetGradientMode().
+         std::unique_ptr<GSSmoother> prec;
+         if (Sm) { prec.reset(new GSSmoother(*Sm)); }
+         GMRESSolver gmres;
+         gmres.SetOperator(S);
+         if (prec) { gmres.SetPreconditioner(*prec); }
+         gmres.SetKDim(200);
+         gmres.SetMaxIter(2000);
+         gmres.SetRelTol(1e-14);
+         gmres.SetAbsTol(0.0);
+         gmres.SetPrintLevel(-1);
+         gmres.Mult(b_tr, dtr);
+      }
+
+      BlockVector dx(darcy.GetOffsets());
+      dh->NPCRecover(r, dtr, dx);
+      x += dx;
+      x_tr += dtr;
+
+      // The LAST step's, so a two-step run compares the step taken after the
+      // cache was filled rather than the one that filled it.
+      out.dx.Update(darcy.GetOffsets());
+      out.dx = dx;
+      out.dtr = dtr;
+   }
 
    dh->NPCResidual(b, x, x_tr, r, r_tr);
    out.n1 = full_norm(r, r_tr);
-
-   out.dx.Update(darcy.GetOffsets());
-   out.dx = dx;
-   out.dtr = dtr;
+   out.aibt_solves = DarcyHybridization::GetBatchedAiBtSolves();
+   out.face_fills = DarcyHybridization::GetBatchedFaceFills();
 }
 
 /// One NPC Newton step on a LocalOpType::FluxNL problem.
@@ -560,6 +606,186 @@ void FluxNLStep(Mesh &mesh, int order,
    out.dtr = dtr;
 }
 
+/// What the two NPC legs return for @a ncols right-hand sides, through the
+/// blocked overloads and column by column through the single ones.
+struct TraversalLegs
+{
+   bool can_batch_traversal = false;
+   std::vector<Vector> b_blk, b_one;
+   std::vector<BlockVector> dx_blk, dx_one;
+};
+
+/** @brief Drive NPCReduce() and NPCRecover() directly, both overloads, at a
+    state where every block they read is live.
+
+    @a face picks what carries the potential face constraint: 0 nothing, so E
+    and G are absent and the kernels' `with_g`/`with_e` branches are off; 1
+    the NONLINEAR potential mass form, so E and G are the Jacobian's and are
+    rewritten by NPCGradient(); 2 the linear one. @a mask marks one boundary
+    attribute through SetTraceBCAttributes(), which is what drops the Ct^T
+    term on those faces in NPCReduce() -- a branch of its own in the kernel
+    and in nothing else here. Only attribute 1 is essential, so the masked
+    faces' rows are not simply zeroed afterwards by ess_tdof_list, which
+    would hide a wrong mask.
+
+    The right-hand sides are pairwise different and none is a multiple of
+    another, so a column read from the wrong slot cannot land on a right
+    answer. */
+void RunTraversalLegs(Mesh &mesh, int order,
+                      DarcyHybridization::LocalFactorMode mode, int face,
+                      bool mask, int ncols, TraversalLegs &out)
+{
+   const int dim = mesh.Dimension();
+
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim);
+   FiniteElementSpace Wh(&mesh, &p_coll);
+   FiniteElementSpace Mh(&mesh, &t_coll);
+
+   DarcyForm darcy(&Vh, &Wh);
+   ConstantCoefficient one(1.0);
+
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   darcy.GetFluxDivForm()->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   darcy.GetFluxDivForm()->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+
+   NonlinearForm *Mnl_p = darcy.GetPotentialMassNonlinearForm();
+   Mnl_p->AddDomainIntegrator(new SquareSource(5.0));
+   if (face == 1)
+   {
+      Mnl_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+      Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+   }
+   else if (face == 2)
+   {
+      BilinearForm *M_p = darcy.GetPotentialMassForm();
+      M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+      M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+   }
+
+   Array<int> ess_flux;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+
+   DarcyHybridization *dh = darcy.GetHybridization();
+   dh->SetLocalFactorMode(mode);
+   dh->EnableNPC();
+   Array<int> ess_bdr(mesh.bdr_attributes.Max());
+   ess_bdr = 0;
+   ess_bdr[0] = 1;
+   dh->SetEssentialBC(ess_bdr);
+   if (mask)
+   {
+      Array<int> bdr_bc(mesh.bdr_attributes.Max());
+      bdr_bc = 0;
+      bdr_bc[1] = 1;
+      dh->SetTraceBCAttributes(bdr_bc);
+   }
+
+   darcy.Assemble();
+   darcy.Finalize();
+
+   const Array<int> &offs = darcy.GetOffsets();
+   BlockVector b(offs), x(offs), r(offs);
+   b = 0.0;
+   for (int i = 0; i < x.Size(); i++) { x(i) = 0.25 + 0.5*std::sin(1.0*i); }
+   Vector x_tr(Mh.GetTrueVSize()), r_tr;
+   for (int i = 0; i < x_tr.Size(); i++) { x_tr(i) = 0.3*std::cos(2.0*i); }
+
+   dh->NPCResidual(b, x, x_tr, r, r_tr);
+   dh->NPCGradient(x, x_tr);
+   out.can_batch_traversal = dh->CanBatchNPCTraversal();
+
+   const int ntr = x_tr.Size();
+   std::vector<BlockVector> rj(ncols);
+   std::vector<Vector> rtj(ncols), dtrj(ncols);
+   out.b_blk.resize(ncols);
+   out.b_one.resize(ncols);
+   out.dx_blk.resize(ncols);
+   out.dx_one.resize(ncols);
+   Array<const BlockVector *> r_ptr(ncols);
+   Array<const Vector *> rt_ptr(ncols), dtr_ptr(ncols);
+   Array<Vector *> b_ptr(ncols);
+   Array<BlockVector *> dx_ptr(ncols);
+   for (int j = 0; j < ncols; j++)
+   {
+      rj[j].Update(offs);
+      for (int i = 0; i < rj[j].Size(); i++)
+      {
+         rj[j](i) = std::sin(0.37*i + 1.7*j) + 0.25*(j + 1)*std::cos(0.11*i);
+      }
+      rtj[j].SetSize(ntr);
+      dtrj[j].SetSize(ntr);
+      for (int i = 0; i < ntr; i++)
+      {
+         rtj[j](i) = std::cos(0.23*i + 0.9*j);
+         dtrj[j](i) = std::sin(0.53*i - 1.3*j) + 0.1*j;
+      }
+      out.dx_blk[j].Update(offs);
+      out.dx_one[j].Update(offs);
+      r_ptr[j] = &rj[j];
+      rt_ptr[j] = &rtj[j];
+      dtr_ptr[j] = &dtrj[j];
+      b_ptr[j] = &out.b_blk[j];
+      dx_ptr[j] = &out.dx_blk[j];
+   }
+
+   dh->NPCReduce(r_ptr, rt_ptr, b_ptr);
+   dh->NPCRecover(r_ptr, dtr_ptr, dx_ptr);
+   for (int j = 0; j < ncols; j++)
+   {
+      dh->NPCReduce(rj[j], rtj[j], out.b_one[j]);
+      dh->NPCRecover(rj[j], dtrj[j], out.dx_one[j]);
+   }
+
+   // Read back here, while the hybridization that wrote them is alive.
+   for (int j = 0; j < ncols; j++)
+   {
+      out.b_blk[j].HostRead();
+      out.b_one[j].HostRead();
+      out.dx_blk[j].HostRead();
+      out.dx_one[j].HostRead();
+   }
+}
+
+/// Agreement to round-off, and a NaN refused first: Vector::Normlinf()
+/// skips NaN entries rather than propagating them.
+void RequireClose(const Vector &ref, const Vector &got, real_t tol)
+{
+   REQUIRE(ref.Size() == got.Size());
+   REQUIRE(got.CheckFinite() == 0);
+   Vector d(ref);
+   d -= got;
+   const real_t scale = std::max(ref.Normlinf(), real_t(1e-12));
+   REQUIRE(d.Normlinf() <= tol * scale);
+}
+
+/** RequireSame(), with the device arm RELATIVE, and at 1e-10.
+
+    RequireSame()'s device tolerance is an absolute 1e-12, which is round-off
+    only for vectors of order one; the legs below reach 1e3 with no face
+    constraint. Measured on an RTX 2070 SUPER, cuBLAS's batched LU against
+    the native loop: 1.3e-14 to 1.1e-13 relative wherever a face constraint
+    is present, and up to 1.05e-12 on the UNSTABILISED arm (face = 0, order 2,
+    quads), whose local blocks are the worst conditioned here -- round-off
+    amplified by the conditioning, landing just above a 1e-12 line. 1e-10 is
+    two orders clear of that and eight below any real defect this case has
+    caught (the falsified kernels miss by O(1)). Bitwise on a host backend,
+    unchanged. */
+void RequireSameRel(const Vector &ref, const Vector &got)
+{
+#ifndef MFEM_USE_LAPACK
+   if (!Device::Allows(Backend::DEVICE_MASK))
+   {
+      REQUIRE(BitwiseEqual(ref, got));
+      return;
+   }
+#endif
+   RequireClose(ref, got, 1e-10);
+}
+
 } // namespace darcy_batched_factor
 
 TEST_CASE("The batched local factorisation gives the serial one's answer",
@@ -602,45 +828,39 @@ TEST_CASE("The batched local factorisation gives the serial one's answer",
       Mesh mesh_a("../../data/square-mixed.mesh", 1, 1);
       Mesh mesh_b("../../data/square-mixed.mesh", 1, 1);
 
-      // Five steps, and convergence deliberately not required. A mixed-element
-      // mesh at order >= 1 does not converge here, and that is a defect in the
-      // hybridization rather than anything to do with this setting: the
-      // residual is right and the Jacobian is not. Measured on this mesh at
-      // order 1, with a *direct* trace solve so the linear solver is not in
-      // question -- Newton falls by a constant factor of about 1.7 per step
-      // and stalls at 1.2e-08 after 30, while LBFGS, which never asks for a
-      // gradient, reaches 5.5e-14 in 36 and lands on the same solution to six
-      // digits. The same problem on all-quadrilateral and on all-triangle
-      // meshes converges in three Newton steps to 2e-16. Nothing else in the
-      // suite runs Darcy on a mixed mesh, which is why it had not been seen.
-      //
-      // FIXING IT IS NOT THIS BRANCH'S, AND THE TWO HALVES NEVER MEET HERE.
-      // gf-hdg-p-adaptivity wants a mixed mesh -- variable order needs an NC
-      // mesh, and its hp work reaches simplices and 3D -- so the repair
-      // belongs there and arrives with that branch. But that branch is off
-      // the trunk and this file is this branch's alone: it does not exist
-      // there, so whoever fixes the Jacobian will not see this comment, and
-      // the fix and this reproduction first coexist in the meq-integration
-      // tree, which carries both.
-      //
-      // So this section is the thing to revisit at that merge, and it will
-      // then be asserting the wrong property. `max_it` of five and a
-      // deliberate silence about convergence are here only because the
-      // Jacobian is wrong; once it is right, this section should converge and
-      // be asserted to, the way every other section in this file is. Do not
-      // read a passing run as evidence either way in the meantime -- what is
-      // asserted below is only that requesting Batched changes nothing.
-      //
-      // What this section can still assert, and does, is that requesting
-      // Batched on a problem that cannot batch changes nothing at all --
-      // which is the whole content of the fallback, since the code executed
-      // is then identical to Serial's.
-      const int max_it = 5;
+      /* **THE JACOBIAN DEFECT THIS SECTION USED TO WORK AROUND NO LONGER
+         REPRODUCES, AND I DID NOT ESTABLISH WHAT CLOSED IT.** What stood here
+         recorded that a mixed mesh at order >= 1 does not converge -- Newton
+         falling by a constant factor of about 1.7 per step and stalling at
+         1.2e-08 after 30, while LBFGS, which never asks for a gradient,
+         reached 5.5e-14 and the same solution to six digits -- and it ran with
+         max_it of five, asserting nothing about convergence, saying "this
+         section is the thing to revisit at that merge".
+
+         This is that merge, and the section converges: 3 Newton iterations to
+         about 2e-16 at orders 0, 1 and 2, at the same c = 5.
+
+         **It is NOT the E/G stride fix that closed it**, which is what one
+         would assume, the stride being wrong exactly when two neighbours carry
+         different potential dof counts and a mesh of triangles and squares at
+         order >= 1 being exactly that. Measured rather than assumed: reverting
+         all three of this branch's stride sites and rebuilding leaves this
+         section converging in 3 iterations at every order. So something else
+         fixed it between that comment and now, and the honest state is that
+         the symptom is gone and the cause is unattributed.
+
+         The section asserts convergence now, the way every other one in this
+         file does. It does NOT discriminate on the stride -- said plainly so
+         nobody reads a passing run as evidence about that. */
+      const int max_it = 30;
       const Outcome ref = Solve(mesh_a, order, c, LFM::Serial, max_it);
       const Outcome got = Solve(mesh_b, order, c, LFM::Batched, max_it);
 
       CAPTURE(order);
       REQUIRE(got.can_batch == (order == 0));
+
+      REQUIRE(ref.converged);
+      REQUIRE(got.converged);
 
       RequireSame(ref.p, got.p);
       RequireSame(ref.q, got.q);
@@ -849,6 +1069,12 @@ TEST_CASE("The batched local solve gives the serial one's NPC step",
 
    REQUIRE_FALSE(ref.can_batch_solve);
    REQUIRE(got.can_batch_solve);
+   // And the face loops ran as kernels too, so what is compared bitwise
+   // below is the device traversal against the host one -- which is the only
+   // reason this case can be bitwise at all: every product in the kernels is
+   // written in the host routine's loop order. See CanBatchNPCTraversal().
+   REQUIRE_FALSE(ref.can_batch_traversal);
+   REQUIRE(got.can_batch_traversal);
 
    // There has to be a step to compare: a residual that starts small, or a
    // Newton step that achieves nothing, would make the comparison below
@@ -898,4 +1124,161 @@ TEST_CASE("The batched routes agree with the loop in LocalOpType::FluxNL",
    RequireSame(ref.dtr, got.dtr);
    RequireSame(ref.dx.GetBlock(0), got.dx.GetBlock(0));
    RequireSame(ref.dx.GetBlock(1), got.dx.GetBlock(1));
+}
+
+TEST_CASE("The batched factorisation and the condensation cache compose",
+          "[DarcyHybridization][BatchedLinAlg][NPC]")
+{
+   using namespace darcy_batched_factor;
+   using LFM = DarcyHybridization::LocalFactorMode;
+
+   // **These two used to be alternatives, and the reason was storage rather
+   // than arithmetic.** CanCacheCondensation() refused LocalFactorMode::
+   // Batched outright, on the grounds that the batched factorisation owns
+   // A^-1(-/+B^T) and the Schur complement and hands them in. But under
+   // LocalOpType::PotNL that route does not refactor A at all, the Schur
+   // complement moves with D and is cacheable in neither route, and the one
+   // thing it recomputes needlessly every gradient is A^-1(-/+B^T) -- which
+   // is precisely what the cache holds. ComputeH() now hands the routine the
+   // cache's own buffer, so there is one owner, and the second gradient
+   // replays instead of solving.
+   //
+   // Three things must hold at once to reach the cache at all, which is why
+   // nothing else in this file can ask this: NPC, because lop_type is
+   // inferred only inside Finalize()'s NPCEnabled() branch and a plain
+   // hybridized solve is therefore never PotNL; a LINEAR face constraint, a
+   // non-linear one rewriting E, G and H at every gradient and being refused
+   // for its own reason; and more than one Newton step, without which the
+   // fill is exercised and the replay is not.
+   const int order = GENERATE(0, 1, 2);
+   const int mixed = GENERATE(0, 1);
+   CAPTURE(order, mixed);
+
+   // Two shapes, because they take different routes through ComputeH() and
+   // only one of them was ever going to be reachable. A uniform mesh batches
+   // the factorisation AND the face-pair loop, so the cache serves only the
+   // AiBt half there. The mixed mesh is 8 triangles and 12 squares: at order
+   // 0 both carry one potential dof so the BLOCKS are uniform and the
+   // factorisation batches, while the face COUNTS differ so the face-pair
+   // kernel refuses and the serial loop runs with the cache in full.
+   auto make = [&]()
+   {
+      return mixed ? Mesh("../../data/square-mixed.mesh", 1, 1)
+             : Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   };
+   Mesh mesh_a = make(), mesh_b = make();
+
+   const int steps = 2;
+   Mesh mesh_c = make();
+   NPCOutcome ref, got, one;
+   NPCStep(mesh_a, order, 5.0, LFM::Serial, ref,
+           DarcyHybridization::GradientMode::Assembled, true, steps);
+   NPCStep(mesh_b, order, 5.0, LFM::Batched, got,
+           DarcyHybridization::GradientMode::Assembled, true, steps);
+   // The SAME configuration at one step, which is what turns the counts below
+   // into a statement about the replay rather than about the mesh: a second
+   // gradient must cost no further fill of either half.
+   NPCStep(mesh_c, order, 5.0, LFM::Batched, one,
+           DarcyHybridization::GradientMode::Assembled, true, 1);
+
+   // The control. Without it this passes on a configuration that is not
+   // cacheable for some unrelated reason -- which is what the linear
+   // fixture's mixed-mesh section is, NPC being absent there.
+   REQUIRE(ref.can_cache);
+
+   // The point: asking for the batched factorisation no longer costs it.
+   REQUIRE(got.can_cache);
+
+   // And the batched route really is taken where it can be, so the line above
+   // is not passing because nothing batched.
+   REQUIRE(got.can_batch_solve == (mixed == 0 || order == 0));
+
+   // There has to be a step to compare.
+   CAPTURE(ref.n0, ref.n1);
+   REQUIRE(ref.n0 > 1e-3);
+
+   // **The count, because the answer cannot tell a replay from a solve.**
+   // Where the batched factorisation runs, two gradients cost ONE solve: the
+   // second replays out of the cache. Where it is refused on storage -- the
+   // mixed mesh at order >= 1 -- it never solves at all, and the per-element
+   // loop fills the same cache instead. The serial arm never enters that
+   // routine in either case, which is the other half of the reading.
+   REQUIRE(ref.aibt_solves == 0);
+   REQUIRE(ref.face_fills == 0);
+   REQUIRE(got.aibt_solves == (got.can_batch_solve ? 1 : 0));
+
+   // **A second gradient fills nothing**, which is the whole claim and is
+   // independent of how many chunks the mesh happens to make.
+   REQUIRE(got.aibt_solves == one.aibt_solves);
+   REQUIRE(got.face_fills == one.face_fills);
+
+   // And the face half is genuinely exercised where its route runs -- a
+   // uniform mesh takes the batched face-pair kernel, the mixed one does not
+   // (its face COUNTS differ, so BuildElementHFaceMap refuses) and there the
+   // serial loop fills the other set of buffers instead.
+   if (mixed == 0) { REQUIRE(one.face_fills > 0); }
+   else { REQUIRE(one.face_fills == 0); }
+
+   // The replayed step, bit for bit against the arm that recomputes it.
+   RequireSame(ref.dtr, got.dtr);
+   RequireSame(ref.dx.GetBlock(0), got.dx.GetBlock(0));
+   RequireSame(ref.dx.GetBlock(1), got.dx.GetBlock(1));
+}
+
+TEST_CASE("The NPC traversal runs as kernels and gives the host loop's answer",
+          "[DarcyHybridization][BatchedLinAlg][NPC][GPU]")
+{
+   using namespace darcy_batched_factor;
+   using LFM = DarcyHybridization::LocalFactorMode;
+
+   // Both overloads of both legs, the boundary-row mask, and the three ways
+   // E and G can be present. The single-column case above already compares
+   // a whole Newton step bitwise; what this adds is the BLOCKED overloads --
+   // which did not batch at all before CanBatchNPCTraversal(), so they are
+   // the route a bordered Newton was paying the host for -- and the branches
+   // of the two face kernels that a plain step never takes.
+   const int face = GENERATE(0, 1, 2);
+   const bool mask = GENERATE(false, true);
+   const int order = GENERATE(1, 2);
+   const auto geom = GENERATE(Element::QUADRILATERAL, Element::TRIANGLE);
+   CAPTURE(face, mask, order, geom);
+
+   const int ncols = 3;
+   Mesh mesh_a = Mesh::MakeCartesian2D(3, 3, geom);
+   Mesh mesh_b = Mesh::MakeCartesian2D(3, 3, geom);
+
+   TraversalLegs ref, got;
+   RunTraversalLegs(mesh_a, order, LFM::Serial, face, mask, ncols, ref);
+   RunTraversalLegs(mesh_b, order, LFM::Batched, face, mask, ncols, got);
+
+   // The route under test is the one that ran.
+   REQUIRE_FALSE(ref.can_batch_traversal);
+   REQUIRE(got.can_batch_traversal);
+
+   for (int j = 0; j < ncols; j++)
+   {
+      CAPTURE(j);
+      // Something to compare: an empty leg would agree with anything.
+      REQUIRE(ref.b_one[j].Normlinf() > 1e-6);
+      REQUIRE(ref.dx_one[j].Normlinf() > 1e-6);
+
+      CAPTURE(ref.b_one[j].Normlinf(), ref.dx_one[j].Normlinf());
+      // One column: the kernels against the host face loop, bit for bit on
+      // a host backend without LAPACK (see RequireSame()).
+      RequireSameRel(ref.b_one[j], got.b_one[j]);
+      RequireSameRel(ref.dx_one[j], got.dx_one[j]);
+
+      // The blocked kernels are the one-column kernels column by column:
+      // every column is solved and contracted exactly as alone, so a stride
+      // error between columns is the only thing that could separate them.
+      RequireSameRel(got.b_one[j], got.b_blk[j]);
+      RequireSameRel(got.dx_one[j], got.dx_blk[j]);
+
+      // And the blocked kernels against the blocked HOST route, which is
+      // MultInvBlocked() and dense matrix-matrix products: the same
+      // arithmetic in a different order, so round-off and not bits.
+      const real_t tol = Device::Allows(Backend::DEVICE_MASK) ? 1e-10 : 1e-12;
+      RequireClose(ref.b_blk[j], got.b_blk[j], tol);
+      RequireClose(ref.dx_blk[j], got.dx_blk[j], tol);
+   }
 }

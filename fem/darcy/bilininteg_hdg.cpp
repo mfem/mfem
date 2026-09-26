@@ -10,10 +10,14 @@
 // CONTRIBUTING.md for details.
 
 #include "bilininteg_hdg.hpp"
+#include "../linearform.hpp"
 #include "../hyperbolic.hpp"
 #include "../nonlininteg_mixed.hpp"
 #include "../../general/forall.hpp"
 #include "../../linalg/dtensor.hpp"
+#ifdef MFEM_USE_MPI
+#include "../../mesh/pmesh.hpp"
+#endif
 
 using std::min;
 using std::max;
@@ -77,6 +81,26 @@ const IntegrationRule &HDGConvectionCenteredIntegrator::GetHDGFaceIntRule(
    return IntRules.Get(Trans.GetGeometryType(), order);
 }
 
+const IntegrationRule &HDGConvectionCenteredIntegrator::GetHDGFaceIntRule(
+   int side, const FiniteElement &trace_el, const FiniteElement &el,
+   FaceElementTransformations &Trans) const
+{
+   // The one-sided rule, and it is NOT the two-sided one with el2 == el1:
+   // OrderW() is taken from the side being integrated rather than min'd over
+   // the two, and the max runs over one element. On a shared face -- the case
+   // the batched pass exists for -- Trans.Elem2No is >= 0 and yet only side 0
+   // is this rank's, so asking the two-sided overload would sample the wrong
+   // rule the moment the neighbour's order differed.
+   // Assuming order(u)==order(mesh)
+   int order = (side != 0) ? Trans.Elem2->OrderW() : Trans.Elem1->OrderW();
+   order += 2*max(el.GetOrder(), trace_el.GetOrder());
+   if (el.Space() == FunctionSpace::Pk)
+   {
+      order++;
+   }
+   return IntRules.Get(Trans.GetGeometryType(), order);
+}
+
 const IntegrationRule &HDGConvectionUpwindedIntegrator::GetHDGFaceIntRule(
    const FiniteElement &trace_el, const FiniteElement &el1,
    const FiniteElement &el2, FaceElementTransformations &Trans) const
@@ -92,6 +116,26 @@ const IntegrationRule &HDGConvectionUpwindedIntegrator::GetHDGFaceIntRule(
       order = Trans.Elem1->OrderW() + 2*max(el1.GetOrder(), trace_el.GetOrder());
    }
    if (el1.Space() == FunctionSpace::Pk)
+   {
+      order++;
+   }
+   return IntRules.Get(Trans.GetGeometryType(), order);
+}
+
+const IntegrationRule &HDGConvectionUpwindedIntegrator::GetHDGFaceIntRule(
+   int side, const FiniteElement &trace_el, const FiniteElement &el,
+   FaceElementTransformations &Trans) const
+{
+   // The one-sided rule, and it is NOT the two-sided one with el2 == el1:
+   // OrderW() is taken from the side being integrated rather than min'd over
+   // the two, and the max runs over one element. On a shared face -- the case
+   // the batched pass exists for -- Trans.Elem2No is >= 0 and yet only side 0
+   // is this rank's, so asking the two-sided overload would sample the wrong
+   // rule the moment the neighbour's order differed.
+   // Assuming order(u)==order(mesh)
+   int order = (side != 0) ? Trans.Elem2->OrderW() : Trans.Elem1->OrderW();
+   order += 2*max(el.GetOrder(), trace_el.GetOrder());
+   if (el.Space() == FunctionSpace::Pk)
    {
       order++;
    }
@@ -279,22 +323,7 @@ void HDGConvectionCenteredIntegrator::AssembleHDGFaceMatrix(
    const IntegrationRule *ir = IntRule;
    if (ir == NULL)
    {
-      int order;
-      // Assuming order(u)==order(mesh)
-      if (side != 0)
-      {
-         order = Trans.Elem2->OrderW();
-      }
-      else
-      {
-         order = Trans.Elem1->OrderW();
-      }
-      order += 2*max(el.GetOrder(), trace_el.GetOrder());
-      if (el.Space() == FunctionSpace::Pk)
-      {
-         order++;
-      }
-      ir = &IntRules.Get(Trans.GetGeometryType(), order);
+      ir = &GetHDGFaceIntRule(side, trace_el, el, Trans);
    }
 
    for (int p = 0; p < ir->GetNPoints(); p++)
@@ -690,22 +719,7 @@ void HDGConvectionUpwindedIntegrator::AssembleHDGFaceMatrix(
    const IntegrationRule *ir = IntRule;
    if (ir == NULL)
    {
-      int order;
-      // Assuming order(u)==order(mesh)
-      if (side != 0)
-      {
-         order = Trans.Elem2->OrderW();
-      }
-      else
-      {
-         order = Trans.Elem1->OrderW();
-      }
-      order += 2*max(el.GetOrder(), trace_el.GetOrder());
-      if (el.Space() == FunctionSpace::Pk)
-      {
-         order++;
-      }
-      ir = &IntRules.Get(Trans.GetGeometryType(), order);
+      ir = &GetHDGFaceIntRule(side, trace_el, el, Trans);
    }
 
    for (int p = 0; p < ir->GetNPoints(); p++)
@@ -2423,6 +2437,31 @@ const IntegrationRule *HDGBatchRule(const BilinearFormIntegrator *bfi,
    return NULL;
 }
 
+/** @brief The rule @a bfi integrates ONE SIDE of this face at, asked of the
+    integrator exactly as HDGBatchRule() asks for the two-sided one.
+
+    Not the same rule, and the difference is not cosmetic: the one-sided
+    routines take their OrderW() from the side being integrated and their max
+    over one element, so on a mesh whose neighbours differ in order the two
+    expressions part company. The shared-face pass is one-sided from this rank
+    and must sample where ComputeAndAssemblePotFaceMatrix()'s own shared
+    branch does. */
+const IntegrationRule *HDGBatchSideRule(const BilinearFormIntegrator *bfi,
+                                        int side,
+                                        const FiniteElement &tr_fe,
+                                        const FiniteElement &el,
+                                        FaceElementTransformations &ftr)
+{
+   if (const IntegrationRule *ir = bfi->GetIntRule()) { return ir; }
+   if (auto *d = dynamic_cast<const HDGDiffusionIntegrator*>(bfi))
+   { return &d->GetHDGFaceIntRule(tr_fe, el, ftr); }
+   if (auto *c = dynamic_cast<const HDGConvectionCenteredIntegrator*>(bfi))
+   { return &c->GetHDGFaceIntRule(side, tr_fe, el, ftr); }
+   if (auto *u = dynamic_cast<const HDGConvectionUpwindedIntegrator*>(bfi))
+   { return &u->GetHDGFaceIntRule(side, tr_fe, el, ftr); }
+   return NULL;
+}
+
 /** @brief One diagonal block of a face constraint: which equation it belongs
     to and the SCALAR integrator that supplies it. */
 struct HDGFaceBlock
@@ -2503,8 +2542,9 @@ namespace
     was: ablation inside it found the shape evaluation, the coefficient
     evaluation, the per-point transformation update and the shape-table
     stores ALL innocent, and the cost survived deleting the entire quadrature
-    loop -- so it was the per-face frame, not the integrand. See
-    doc/HDG-DEVICE-OFFLOAD.md step 2 for the tables.
+    loop -- so it was the per-face frame, not the integrand. The ablation is
+    the attribution; the wall-clock pairs behind it are on
+    HDGFaceScatterBatched() in the header, which is the routine this serves.
 
     Two facts make this exact, and both were measured rather than reasoned:
 
@@ -3986,6 +4026,353 @@ void HDGBdrFaceScatterBatched(const FiniteElementSpace &tr_fes,
    }
 }
 
+#ifdef MFEM_USE_MPI
+
+bool HDGSharedFaceScatterCanBatch(const FiniteElementSpace &tr_fes,
+                                  const FiniteElementSpace &el_fes,
+                                  ParMesh &pmesh,
+                                  const Array<BilinearFormIntegrator*> &integs,
+                                  const Array<int> &face_list)
+{
+   if (integs.Size() == 0) { return false; }
+   if (!HDGFaceSpacesCanBatch(tr_fes, el_fes)) { return false; }
+   if (face_list.Size() == 0) { return true; }
+
+   const int VD = el_fes.GetVDim();
+   std::vector<HDGFaceBlock> blocks;
+   for (BilinearFormIntegrator *bfi : integs)
+   {
+      if (!HDGFaceBlocksOf(bfi, VD, blocks)) { return false; }
+      for (const HDGFaceBlock &blk : blocks)
+      {
+         // A state dependent stabilization is not a bilinear form at all; the
+         // per-face routine refuses it too.
+         if (auto *d = dynamic_cast<const HDGDiffusionIntegrator*>(blk.bfi))
+         {
+            const HDGStabilization *st = d->GetStabilization();
+            if (st && !st->IsConstant()) { return false; }
+         }
+
+         // ONE rule across the shared list, PER BLOCK, and taken from the
+         // ONE-SIDED accessor because that is what the routine this replaces
+         // calls. See HDGSharedFaceScatterBatched().
+         const IntegrationRule *ir0 = NULL;
+         for (int fi = 0; fi < face_list.Size(); fi++)
+         {
+            const int face = face_list[fi];
+            if (!pmesh.FaceIsTrueInterior(face)) { return false; }
+            FaceElementTransformations *ftr =
+               pmesh.GetSharedFaceTransformationsByLocalIndex(face);
+            if (!ftr) { return false; }
+            const IntegrationRule *ir =
+               HDGBatchSideRule(blk.bfi, 0, *tr_fes.GetFaceElement(face),
+                                *el_fes.GetFE(ftr->Elem1No), *ftr);
+            if (!ir) { return false; }
+            if (!ir0) { ir0 = ir; }
+            else if (ir != ir0) { return false; }
+         }
+      }
+   }
+   return true;
+}
+
+void HDGSharedFaceScatterBatched(const FiniteElementSpace &tr_fes,
+                                 const FiniteElementSpace &el_fes,
+                                 ParMesh &pmesh,
+                                 const Array<BilinearFormIntegrator*> &integs,
+                                 const Array<int> &face_list,
+                                 const Array<int> &E_offsets,
+                                 const Array<int> &H_offsets,
+                                 const Array<int> &Df_offsets,
+                                 Vector &E_data, Vector &G_data,
+                                 Vector &H_data, Vector &Df_data)
+{
+   MFEM_VERIFY(HDGSharedFaceScatterCanBatch(tr_fes, el_fes, pmesh, integs,
+                                            face_list),
+               "these integrators do not admit the batched shared-face "
+               "assembly");
+
+   const int NF = face_list.Size();
+   if (NF == 0) { return; }
+
+   const int TRD = tr_fes.GetFaceElement(face_list[0])->GetDof();
+   const int ND = el_fes.GetFE(0)->GetDof();
+   const int dim = pmesh.Dimension();
+   // See HDGFaceScatterBatched(): the stored blocks carry the space's vector
+   // dimension and a pass writes one equation's diagonal sub-block of them.
+   const int VD = el_fes.GetVDim();
+   const int NDT = ND * VD, TRDT = TRD * VD;
+
+   {
+      // E, G and H, zeroed once. The stored E and G of a shared face are
+      // ONE-SIDED -- AllocEG() sizes a face from its local elements alone and
+      // a shared face has one -- so this is the boundary kernel's zero pass
+      // and not the interior one's, which has a second side to clear.
+      Array<int> eo(NF), ho(NF);
+      for (int fi = 0; fi < NF; fi++)
+      {
+         eo[fi] = E_offsets[face_list[fi]];
+         ho[fi] = H_offsets[face_list[fi]];
+      }
+      const int *d_eo = eo.Read(), *d_ho = ho.Read();
+      real_t *d_E = E_data.ReadWrite();
+      real_t *d_G = G_data.ReadWrite();
+      real_t *d_H = H_data.ReadWrite();
+      const int nd = NDT, trd = TRDT;
+      mfem::forall(NF, [=] MFEM_HOST_DEVICE (int f)
+      {
+         const int e0 = d_eo[f], h0 = d_ho[f];
+         for (int j = 0; j < trd; j++)
+            for (int i = 0; i < nd; i++)
+            {
+               d_E[e0 + i + nd * j] = 0.0;
+               d_G[e0 + j + trd * i] = 0.0;
+            }
+         for (int j = 0; j < trd; j++)
+            for (int i = 0; i < trd; i++)
+            {
+               d_H[h0 + i + trd * j] = 0.0;
+            }
+      });
+   }
+
+   std::vector<HDGFaceBlock> blocks;
+   for (BilinearFormIntegrator *bfi_v : integs)
+   {
+      MFEM_VERIFY(HDGFaceBlocksOf(bfi_v, VD, blocks),
+                  "integrator does not resolve into scalar diagonal blocks");
+      for (const HDGFaceBlock &blk : blocks)
+      {
+         const BilinearFormIntegrator *bfi = blk.bfi;
+         const int EQ = blk.eq;
+         const HDGBatchKind kind = HDGBatchKindOf(bfi);
+         auto *dif = dynamic_cast<const HDGDiffusionIntegrator*>(bfi);
+         auto *tr_bfi = dynamic_cast<const DGTraceIntegrator*>(bfi);
+
+         const FiniteElement *tr_fe0 = tr_fes.GetFaceElement(face_list[0]);
+         FaceElementTransformations *ftr0 =
+            pmesh.GetSharedFaceTransformationsByLocalIndex(face_list[0]);
+         const IntegrationRule &ir =
+            *HDGBatchSideRule(bfi, 0, *tr_fe0, *el_fes.GetFE(ftr0->Elem1No),
+                              *ftr0);
+         const int NQ = ir.GetNPoints();
+
+         // Zeroed as well as sized; Vector(int) does not initialise and these
+         // are accumulated into. The boundary kernel's own comment records
+         // what an uninitialised weight looked like: a plausible face integral
+         // and an answer 46% out.
+         Vector wd(NQ * NF), we(NQ * NF), wg(NQ * NF), wh(NQ * NF);
+         Vector sh(NQ * ND * NF), trs(NQ * TRD);
+         Array<int> eo(NF), ho(NF), dof(NF);
+         wd = 0.;
+         we = 0.;
+         wg = 0.;
+         wh = 0.;
+         wd.UseDevice(true);
+         we.UseDevice(true);
+         wg.UseDevice(true);
+         wh.UseDevice(true);
+         sh.UseDevice(true);
+         trs.UseDevice(true);
+
+         {
+            Vector t(TRD);
+            for (int q = 0; q < NQ; q++)
+            {
+               tr_fe0->CalcShape(ir.IntPoint(q), t);
+               for (int i = 0; i < TRD; i++) { trs(q + i * NQ) = t(i); }
+            }
+         }
+
+         {
+            Vector nor(dim), vu(dim), nh(dim), ni(dim), sv(ND);
+            DenseMatrix mq(dim);
+            // Caller-allocated, for the reason at the call below.
+            FaceElementTransformations ws_face;
+            IsoparametricTransformation ws_e1, ws_e2;
+            real_t *pd = wd.HostWrite(), *pe = we.HostWrite();
+            real_t *pg = wg.HostWrite(), *ph = wh.HostWrite();
+            real_t *ps = sh.HostWrite();
+
+            for (int fi = 0; fi < NF; fi++)
+            {
+               const int face = face_list[fi];
+               // CALLER-ALLOCATED, and that is not a preference: the
+               // no-argument overload returns a pointer into the ParMesh's ONE
+               // cached FaceElementTransformations, so a second call would
+               // move the first face's geometry underneath this loop. The
+               // interior kernel makes the same point about
+               // Mesh::GetElementTransformation().
+               pmesh.GetSharedFaceTransformationsByLocalIndex(face, ws_face,
+                                                              ws_e1, ws_e2);
+               FaceElementTransformations *ftr = &ws_face;
+               const FiniteElement &fe = *el_fes.GetFE(ftr->Elem1No);
+               eo[fi] = E_offsets[face];
+               ho[fi] = H_offsets[face];
+               dof[fi] = Df_offsets[ftr->Elem1No];
+
+               for (int q = 0; q < NQ; q++)
+               {
+                  const IntegrationPoint &ip = ir.IntPoint(q);
+                  ftr->SetAllIntPoints(&ip);
+                  const IntegrationPoint &eip1 = ftr->GetElement1IntPoint();
+
+                  if (dim == 1) { nor(0) = 2 * eip1.x - 1.0; }
+                  else { CalcOrtho(ftr->Jacobian(), nor); }
+
+                  fe.CalcPhysShape(*ftr->Elem1, sv);
+                  for (int i = 0; i < ND; i++)
+                  {
+                     ps[q + NQ * (i + ND * fi)] = sv(i);
+                  }
+
+                  const int o = q + fi * NQ;
+                  if (kind == HDGBatchKind::Diffusion)
+                  {
+                     real_t un = 0.;
+                     if (VectorCoefficient *v = dif->GetVelocity())
+                     {
+                        v->Eval(vu, *ftr->Elem1, eip1);
+                        un = vu * nor;
+                     }
+                     const real_t un_raw = un;
+                     real_t a, b;
+                     if (un != 0.)
+                     {
+                        un /= std::fabs(un);
+                        a = 0.5 * dif->GetAlpha() * un;
+                        b = dif->GetBeta() * std::fabs(un);
+                     }
+                     else { a = 0.; b = dif->GetBeta(); }
+
+                     Coefficient *Q = dif->GetCoefficient();
+                     MatrixCoefficient *MQ = dif->GetMatrixCoefficient();
+                     const real_t wn = ip.weight / ftr->Elem1->Weight();
+                     if (!MQ)
+                     {
+                        ni.Set(Q ? (wn * Q->Eval(*ftr->Elem1, eip1)) : wn, nor);
+                     }
+                     else
+                     {
+                        nh.Set(wn, nor);
+                        MQ->Eval(mq, *ftr->Elem1, eip1);
+                        mq.MultTranspose(nh, ni);
+                     }
+                     const real_t wq1 = ni * nor;
+                     const real_t face_w = ip.weight * nor.Norml2();
+                     const real_t w1 = dif->EvalStabilization(
+                                          wq1, b + a, un_raw, face_w, 0., 0., *ftr->Elem1);
+                     // One weight for all four, the diffusion form's one-sided
+                     // routine writing side 1's stabilization into every block
+                     // -- which is the BOUNDARY kernel's arithmetic exactly.
+                     // The other rank supplies the trace row's other half from
+                     // its own element, and the two sum to the interior
+                     // kernel's w1 + w2 under the global assembly.
+                     pd[o] += w1;  pe[o] += w1;  pg[o] += w1;  ph[o] += w1;
+                  }
+                  else
+                  {
+                     tr_bfi->GetVelocity()->Eval(vu, *ftr->Elem1, eip1);
+                     const real_t un = vu * nor;
+                     const real_t alpha = tr_bfi->GetAlpha();
+                     if (kind == HDGBatchKind::ConvCentered)
+                     {
+                        const real_t a = alpha * un, b = std::fabs(alpha * un);
+                        pd[o] += ip.weight * b;
+                        pg[o] += ip.weight * b;
+                        pe[o] += ip.weight * (b - a);
+                        // **(b - a), where the BOUNDARY kernel takes b and the
+                        // interior one takes 2b.** The one-sided routine
+                        // branches on Trans.Elem2No, and a shared face has one
+                        // -- the neighbour's shifted index -- so it is the
+                        // interior expression that fires, halved. The advective
+                        // part is dropped only where there is genuinely no
+                        // second element, and a partition boundary is not that.
+                        ph[o] += ip.weight * (b - a);
+                     }
+                     else
+                     {
+                        const real_t a = 0.5 * alpha * un;
+                        const real_t b = tr_bfi->GetBeta() * std::fabs(un);
+                        pd[o] += ip.weight * (b + a);
+                        pg[o] += ip.weight * (b + a);
+                        pe[o] += ip.weight * (b - a);
+                        // (b - a) and not 2b, for the reason above. The other
+                        // rank's own pass sees the opposite normal and so
+                        // contributes (b + a); the two sum to the interior
+                        // kernel's wp + wm on the trace row they share.
+                        ph[o] += ip.weight * (b - a);
+                     }
+                  }
+               }
+            }
+         }
+
+         const auto d_wd = Reshape(wd.Read(), NQ, NF);
+         const auto d_we = Reshape(we.Read(), NQ, NF);
+         const auto d_wg = Reshape(wg.Read(), NQ, NF);
+         const auto d_wh = Reshape(wh.Read(), NQ, NF);
+         const auto d_s = Reshape(sh.Read(), NQ, ND, NF);
+         const auto d_tr = Reshape(trs.Read(), NQ, TRD);
+         const int *d_eo = eo.Read(), *d_ho = ho.Read(), *d_do = dof.Read();
+
+         real_t *d_E = E_data.ReadWrite();
+         real_t *d_G = G_data.ReadWrite();
+         real_t *d_H = H_data.ReadWrite();
+         real_t *d_D = Df_data.ReadWrite();
+
+         const int nd = ND, trd = TRD, nq = NQ;
+         const int ndt = NDT, trdt = TRDT;
+         const int roff = EQ * ND, toff = EQ * TRD;
+
+         mfem::forall(NF, [=] MFEM_HOST_DEVICE (int f)
+         {
+            const int e0 = d_eo[f], h0 = d_ho[f], o1 = d_do[f];
+
+            for (int q = 0; q < nq; q++)
+            {
+               const real_t ad = d_wd(q, f), ae = d_we(q, f);
+               const real_t ag = d_wg(q, f), ah = d_wh(q, f);
+
+               for (int i = 0; i < nd; i++)
+               {
+                  const real_t si = d_s(q, i, f);
+                  const int ri = roff + i;
+                  // Two shared faces of one element collide in D -- a corner
+                  // element of a partition has them -- so the atomics are
+                  // needed here for the same reason as on the interior, and
+                  // D is accumulated into by the interior and boundary passes
+                  // as well.
+                  for (int j = 0; j < nd; j++)
+                  {
+                     AtomicAdd(d_D[o1 + ri + ndt * (roff + j)],
+                               ad * si * d_s(q, j, f));
+                  }
+                  for (int j = 0; j < trd; j++)
+                  {
+                     const real_t t = d_tr(q, j);
+                     const int tj = toff + j;
+                     d_E[e0 + ri + ndt * tj] -= ae * si * t;
+                     d_G[e0 + tj + trdt * ri] += ag * t * si;
+                  }
+               }
+
+               for (int i = 0; i < trd; i++)
+               {
+                  const real_t t = ah * d_tr(q, i);
+                  for (int j = 0; j < trd; j++)
+                  {
+                     d_H[h0 + (toff + i) + trdt * (toff + j)] -= t * d_tr(q, j);
+                  }
+               }
+            }
+         });
+      }
+   }
+}
+
+#endif // MFEM_USE_MPI
+
 void HDGDiffusionFaceScatterBatched(const FiniteElementSpace &tr_fes,
                                     const FiniteElementSpace &el_fes,
                                     Coefficient *Q, real_t beta,
@@ -4233,6 +4620,47 @@ const IntegrationRule *HDGNLGradRule(const BlockNonlinearFormIntegrator *nlfi,
 }
 
 /// The geometry, dof-count and space conditions the kernel needs.
+/** @brief Where a batched face pass gets its transformations, and how many
+    PAIRS one face of its list contributes.
+
+    Two sources rather than two kernels, and the reason is arithmetic: a
+    shared face is one-sided from this rank -- a local Elem1, no local Elem2 --
+    so it contributes ONE pair where an interior face contributes two, and
+    Mesh::GetInteriorFaceTransformations() returns NULL for it because
+    Mesh::FaceIsInterior() is `Elem2No >= 0`. Nothing else about the two
+    passes differs: the weights are the one-sided routines' either way, the
+    destinations are caller-supplied per pair, and the side-2 arithmetic is
+    reached only through the side loop this bounds. Duplicating the two
+    kernels for the shared case would have been six hundred lines of near
+    copy, and the copy is where the two would then have parted company.
+
+    The transformation pointer is the mesh's own cached object in both cases
+    and so must be consumed before the next call, which is what every caller
+    here does. */
+struct HDGFacePairSource
+{
+   Mesh *mesh;
+#ifdef MFEM_USE_MPI
+   ParMesh *pmesh;
+   HDGFacePairSource(Mesh *m, ParMesh *pm) : mesh(m), pmesh(pm) { }
+   int NumSides() const { return pmesh ? 1 : 2; }
+   FaceElementTransformations *Get(int face) const
+   {
+      if (pmesh)
+      {
+         return pmesh->FaceIsTrueInterior(face)
+                ? pmesh->GetSharedFaceTransformationsByLocalIndex(face) : NULL;
+      }
+      return mesh->GetInteriorFaceTransformations(face);
+   }
+#else
+   HDGFacePairSource(Mesh *m, ParMesh *) : mesh(m) { }
+   int NumSides() const { return 2; }
+   FaceElementTransformations *Get(int face) const
+   { return mesh->GetInteriorFaceTransformations(face); }
+#endif
+};
+
 bool HDGNLFaceGradGeometryOK(const FiniteElementSpace &tr_fes,
                              const FiniteElementSpace &el_fes,
                              const Array<int> &face_list,
@@ -4273,7 +4701,7 @@ bool HDGNLFaceGradCanBatch(const FiniteElementSpace &tr_fes,
                            const FiniteElementSpace *fl_fes,
                            const Array<NonlinearFormIntegrator*> &integs,
                            const Array<BlockNonlinearFormIntegrator*> &bintegs,
-                           const Array<int> &face_list)
+                           const Array<int> &face_list, ParMesh *pmesh)
 {
    if (integs.Size() + bintegs.Size() == 0) { return false; }
 
@@ -4282,7 +4710,8 @@ bool HDGNLFaceGradCanBatch(const FiniteElementSpace &tr_fes,
    { return false; }
 
    const int neq = el_fes.GetVDim();
-   Mesh *mesh = el_fes.GetMesh();
+   const HDGFacePairSource src(el_fes.GetMesh(), pmesh);
+   const int ns = src.NumSides();
 
    for (int k = 0; k < integs.Size(); k++)
    {
@@ -4309,12 +4738,13 @@ bool HDGNLFaceGradCanBatch(const FiniteElementSpace &tr_fes,
       const IntegrationRule *ir0 = NULL;
       for (int fi = 0; fi < face_list.Size(); fi++)
       {
-         FaceElementTransformations *ftr =
-            mesh->GetInteriorFaceTransformations(face_list[fi]);
+         FaceElementTransformations *ftr = src.Get(face_list[fi]);
          if (!ftr) { return false; }
          const FiniteElement &tr_fe = *tr_fes.GetFaceElement(face_list[fi]);
-         const int els[2] = { ftr->Elem1No, ftr->Elem2No };
-         for (int side = 0; side < 2; side++)
+         // Elem2No on a SHARED face is the neighbour's shifted index and is
+         // not an el_fes element at all; ns == 1 is what keeps it unread.
+         const int els[2] = { ftr->Elem1No, (ns == 2) ? ftr->Elem2No : -1 };
+         for (int side = 0; side < ns; side++)
          {
             const FiniteElement &el_fe = *el_fes.GetFE(els[side]);
             const FiniteElement *fl_fe =
@@ -4337,12 +4767,12 @@ bool HDGNLFaceResidualCanBatch(
    const FiniteElementSpace *fl_fes,
    const Array<NonlinearFormIntegrator*> &integs,
    const Array<BlockNonlinearFormIntegrator*> &bintegs,
-   const Array<int> &face_list)
+   const Array<int> &face_list, ParMesh *pmesh)
 {
    // Everything the GRADIENT pass needs, because the families and the
    // geometry conditions are the same and there must not be two dispatches.
    if (!HDGNLFaceGradCanBatch(tr_fes, el_fes, fl_fes, integs, bintegs,
-                              face_list)) { return false; }
+                              face_list, pmesh)) { return false; }
 
    // **And one refusal the gradient does not have.** That pass implements
    // MixedConductionNLFIntegrator and this one does not, deliberately: the
@@ -4371,16 +4801,18 @@ void HDGNLFaceResidualBatched(
    const Array<BlockNonlinearFormIntegrator*> &bintegs,
    const Array<int> &face_list,
    const Vector &el_state, const Vector &tr_state,
-   Vector &r_el, Vector &r_tr)
+   Vector &r_el, Vector &r_tr, ParMesh *pmesh)
 {
    MFEM_VERIFY(HDGNLFaceResidualCanBatch(tr_fes, el_fes, fl_fes, integs,
-                                         bintegs, face_list),
+                                         bintegs, face_list, pmesh),
                "these integrators do not admit the batched face residual");
 
    Mesh *mesh = el_fes.GetMesh();
+   const HDGFacePairSource src(mesh, pmesh);
+   const int ns = src.NumSides();
    const int NF = face_list.Size();
    if (NF == 0) { r_el.SetSize(0); r_tr.SetSize(0); return; }
-   const int NP = 2 * NF;
+   const int NP = ns * NF;
    const int neq = el_fes.GetVDim();
 
    int ND = 0, TRD = 0;
@@ -4407,8 +4839,7 @@ void HDGNLFaceResidualBatched(
       const HDGNLGradKind kind = nlfi ? HDGNLGradKindOf(nlfi)
                                  : HDGNLGradKindOf(bnlfi);
 
-      FaceElementTransformations *ftr0 =
-         mesh->GetInteriorFaceTransformations(face_list[0]);
+      FaceElementTransformations *ftr0 = src.Get(face_list[0]);
       const FiniteElement &tr_fe0 = *tr_fes.GetFaceElement(face_list[0]);
       const IntegrationRule &ir = nlfi
                                   ? *HDGNLGradRule(nlfi, tr_fe0, *el_fes.GetFE(ftr0->Elem1No),
@@ -4456,13 +4887,14 @@ void HDGNLFaceResidualBatched(
 
          for (int fi = 0; fi < NF; fi++)
          {
-            FaceElementTransformations *ftr =
-               mesh->GetInteriorFaceTransformations(face_list[fi]);
-            const int els[2] = { ftr->Elem1No, ftr->Elem2No };
+            FaceElementTransformations *ftr = src.Get(face_list[fi]);
+            // Elem2No on a SHARED face is the neighbour's shifted index, not
+            // an el_fes element; ns == 1 is what keeps it unread.
+            const int els[2] = { ftr->Elem1No, (ns == 2) ? ftr->Elem2No : -1 };
 
-            for (int side = 0; side < 2; side++)
+            for (int side = 0; side < ns; side++)
             {
-               const int p = 2 * fi + side;
+               const int p = ns * fi + side;
                const FiniteElement &el_fe = *el_fes.GetFE(els[side]);
                const DenseMatrix el_mat(const_cast<real_t*>(pes + p * LDD),
                                         ND, neq);
@@ -4632,16 +5064,19 @@ void HDGNLFaceGradScatterBatched(
    const Vector &el_state, const Vector &tr_state,
    const Array<int> &D_off, const Array<int> &E_off,
    const Array<int> &G_off, const Array<int> &H_off,
-   Vector &Df_data, Vector &E_data, Vector &G_data, Vector &H_data)
+   Vector &Df_data, Vector &E_data, Vector &G_data, Vector &H_data,
+   ParMesh *pmesh)
 {
    MFEM_VERIFY(HDGNLFaceGradCanBatch(tr_fes, el_fes, fl_fes, integs, bintegs,
-                                     face_list),
+                                     face_list, pmesh),
                "these integrators do not admit the batched face gradient");
 
    Mesh *mesh = el_fes.GetMesh();
+   const HDGFacePairSource src(mesh, pmesh);
+   const int ns = src.NumSides();
    const int NF = face_list.Size();
    if (NF == 0) { return; }
-   const int NP = 2 * NF;
+   const int NP = ns * NF;
    const int neq = el_fes.GetVDim();
 
    int ND = 0, TRD = 0;
@@ -4689,8 +5124,7 @@ void HDGNLFaceGradScatterBatched(
       const HDGNLGradKind kind = nlfi ? HDGNLGradKindOf(nlfi)
                                  : HDGNLGradKindOf(bnlfi);
 
-      FaceElementTransformations *ftr0 =
-         mesh->GetInteriorFaceTransformations(face_list[0]);
+      FaceElementTransformations *ftr0 = src.Get(face_list[0]);
       const FiniteElement &tr_fe0 = *tr_fes.GetFaceElement(face_list[0]);
       const IntegrationRule &ir = nlfi
                                   ? *HDGNLGradRule(nlfi, tr_fe0, *el_fes.GetFE(ftr0->Elem1No),
@@ -4738,13 +5172,14 @@ void HDGNLFaceGradScatterBatched(
 
          for (int fi = 0; fi < NF; fi++)
          {
-            FaceElementTransformations *ftr =
-               mesh->GetInteriorFaceTransformations(face_list[fi]);
-            const int els[2] = { ftr->Elem1No, ftr->Elem2No };
+            FaceElementTransformations *ftr = src.Get(face_list[fi]);
+            // Elem2No on a SHARED face is the neighbour's shifted index, not
+            // an el_fes element; ns == 1 is what keeps it unread.
+            const int els[2] = { ftr->Elem1No, (ns == 2) ? ftr->Elem2No : -1 };
 
-            for (int side = 0; side < 2; side++)
+            for (int side = 0; side < ns; side++)
             {
-               const int p = 2 * fi + side;
+               const int p = ns * fi + side;
                const FiniteElement &el_fe = *el_fes.GetFE(els[side]);
                const DenseMatrix el_mat(const_cast<real_t*>(pes + p * LDD),
                                         ND, neq);
@@ -4894,11 +5329,12 @@ void HDGNLFaceGradScatterBatched(
       // loop in ComputeElementsHBatched()'s first version; and a thread per
       // FACE rather than per PAIR makes H exclusive, since only the two sides
       // of one face write it.
+      const int nsides = ns;
       mfem::forall(NF, [=] MFEM_HOST_DEVICE (int f)
       {
-         for (int side = 0; side < 2; side++)
+         for (int side = 0; side < nsides; side++)
          {
-            const int p = 2 * f + side;
+            const int p = nsides * f + side;
             const int dO = d_Do[p], eO = d_Eo[p];
             const int gO = d_Go[p], hO = d_Ho[p];
 
@@ -4943,6 +5379,185 @@ void HDGNLFaceGradScatterBatched(
                   }
          }
       });
+   }
+}
+
+
+const Array<int> *GetRestrictedFluxComponents(const BilinearFormIntegrator *bfi)
+{
+   if (auto *d = dynamic_cast<const RestrictedVectorDivergenceIntegrator*>(bfi))
+   {
+      return &d->GetFluxComponents();
+   }
+   if (auto *c = dynamic_cast<const RestrictedNormalTraceJumpIntegrator*>(bfi))
+   {
+      return &c->GetFluxComponents();
+   }
+   return NULL;
+}
+
+void CheckFluxComponents(const Array<int> &comps, int sdim, const char *what)
+{
+   for (int c = 0; c < comps.Size(); c++)
+   {
+      MFEM_VERIFY(comps[c] >= 0 && comps[c] < sdim,
+                  what << ": flux component " << c << " names direction "
+                  << comps[c] << ", which is not in [0, " << sdim << ")");
+      MFEM_VERIFY(c == 0 || comps[c] > comps[c-1],
+                  what << ": the flux components must be strictly increasing, "
+                  "the order being the layout of the flux space itself; got "
+                  << comps[c-1] << " then " << comps[c]);
+   }
+   MFEM_VERIFY(comps.Size() <= sdim,
+               what << ": " << comps.Size() << " flux components in "
+               << sdim << " dimensions");
+}
+
+void RestrictedVectorDivergenceIntegrator::AssembleElementMatrix2(
+   const FiniteElement &trial_fe, const FiniteElement &test_fe,
+   ElementTransformation &Trans, DenseMatrix &elmat)
+{
+#ifdef MFEM_THREAD_SAFE
+   DenseMatrix full;
+#endif
+   MFEM_VERIFY(trial_fe.GetRangeType() == FiniteElement::SCALAR,
+               "RestrictedVectorDivergenceIntegrator needs a SCALAR-range flux "
+               "space -- one scalar basis per direction. An H(div) element's "
+               "components are intrinsic and there is no column block to drop; "
+               "use VectorFEDivergenceIntegrator and a full flux.");
+   const int sdim = Trans.GetSpaceDim();
+   CheckFluxComponents(comps, sdim, "RestrictedVectorDivergenceIntegrator");
+
+   base.AssembleElementMatrix2(trial_fe, test_fe, Trans, full);
+
+   const int nd = trial_fe.GetDof();
+   const int m = comps.Size();
+   MFEM_ASSERT(full.Width() == sdim * nd, "the base block is not sdim wide");
+   elmat.SetSize(full.Height(), m * nd);
+   for (int c = 0; c < m; c++)
+   {
+      const int off = comps[c] * nd;
+      for (int j = 0; j < nd; j++)
+         for (int i = 0; i < full.Height(); i++)
+         {
+            elmat(i, c * nd + j) = full(i, off + j);
+         }
+   }
+}
+
+void RestrictedNormalTraceJumpIntegrator::AssembleFaceMatrix(
+   const FiniteElement &trial_face_fe, const FiniteElement &test_fe1,
+   const FiniteElement &test_fe2, FaceElementTransformations &Trans,
+   DenseMatrix &elmat)
+{
+#ifdef MFEM_THREAD_SAFE
+   DenseMatrix full;
+#endif
+   MFEM_VERIFY(test_fe1.GetRangeType() == FiniteElement::SCALAR,
+               "RestrictedNormalTraceJumpIntegrator needs a SCALAR-range flux "
+               "space -- one scalar basis per direction. An H(div) element's "
+               "components are intrinsic and there are no rows to drop; use "
+               "NormalTraceJumpIntegrator and a full flux.");
+   // test_fe1.GetDim() and not Trans.GetSpaceDim(): the base indexes its rows
+   // by the ELEMENT's dimension, which is what its own `const int dim =
+   // test_fe1.GetDim()` says, so the slice has to agree with that and not with
+   // the space dimension it may differ from on a surface mesh.
+   const int dim = test_fe1.GetDim();
+   CheckFluxComponents(comps, dim, "RestrictedNormalTraceJumpIntegrator");
+
+   base.AssembleFaceMatrix(trial_face_fe, test_fe1, test_fe2, Trans, full);
+
+   const int nd1 = test_fe1.GetDof();
+   const int nd2 = (Trans.Elem2No >= 0) ? test_fe2.GetDof() : 0;
+   const int nf = trial_face_fe.GetDof();
+   const int m = comps.Size();
+   MFEM_ASSERT(full.Height() == (nd1 + nd2) * dim,
+               "the base block is not dim tall");
+   elmat.SetSize((nd1 + nd2) * m, nf);
+   elmat = 0.0;
+   for (int c = 0; c < m; c++)
+   {
+      const int off1 = comps[c] * nd1;
+      for (int i = 0; i < nd1; i++)
+         for (int j = 0; j < nf; j++)
+         {
+            elmat(c * nd1 + i, j) = full(off1 + i, j);
+         }
+      // Element 2 sits at dim*nd1 in the base and at m*nd1 here, which is the
+      // whole reason the unrestricted block cannot simply be truncated.
+      const int off2 = dim * nd1 + comps[c] * nd2;
+      for (int i = 0; i < nd2; i++)
+         for (int j = 0; j < nf; j++)
+         {
+            elmat(m * nd1 + c * nd2 + i, j) = full(off2 + i, j);
+         }
+   }
+}
+
+void RestrictedVectorBoundaryFluxLFIntegrator::AssembleRHSElementVect(
+   const FiniteElement &el, ElementTransformation &Tr, Vector &elvect)
+{
+   MFEM_CONTRACT_VAR(el);
+   MFEM_CONTRACT_VAR(Tr);
+   MFEM_CONTRACT_VAR(elvect);
+   MFEM_ABORT("RestrictedVectorBoundaryFluxLFIntegrator carries a normal, so "
+              "it belongs on the FACES: use "
+              "LinearForm::AddBdrFaceIntegrator() and not "
+              "AddBoundaryIntegrator().");
+}
+
+void RestrictedVectorBoundaryFluxLFIntegrator::AssembleRHSElementVect(
+   const FiniteElement &el, FaceElementTransformations &Tr, Vector &elvect)
+{
+#ifdef MFEM_THREAD_SAFE
+   Vector full;
+#endif
+   MFEM_VERIFY(el.GetRangeType() == FiniteElement::SCALAR,
+               "RestrictedVectorBoundaryFluxLFIntegrator needs a SCALAR-range "
+               "flux space -- one scalar basis per direction. An H(div) "
+               "element's components are intrinsic and there is nothing to "
+               "slice; use VectorFEBoundaryFluxLFIntegrator and a full flux.");
+   // el.GetDim() and not Tr.GetSpaceDim(), for the reason
+   // RestrictedNormalTraceJumpIntegrator::AssembleFaceMatrix() gives: the base
+   // indexes by the ELEMENT dimension and the slice has to agree with it.
+   const int dim = el.GetDim();
+   CheckFluxComponents(comps, dim, "RestrictedVectorBoundaryFluxLFIntegrator");
+
+   base.AssembleRHSElementVect(el, Tr, full);
+
+   const int dof = el.GetDof();
+   const int m = comps.Size();
+   MFEM_ASSERT(full.Size() == dim * dof, "the base vector is not dim tall");
+   elvect.SetSize(m * dof);
+   for (int c = 0; c < m; c++)
+   {
+      const int off = comps[c] * dof;
+      for (int j = 0; j < dof; j++)
+      {
+         elvect(c * dof + j) = full(off + j);
+      }
+   }
+}
+
+void CheckRestrictedFluxLoad(LinearForm *b_u, int vdim, int sdim)
+{
+   if (!b_u || vdim >= sdim) { return; }
+
+   // The boundary FACE list is the one a DG flux space uses; the boundary
+   // ELEMENT list cannot carry a normal-trace datum at all and the class
+   // above refuses it by name, so there is nothing to check there.
+   const Array<LinearFormIntegrator*> *bfli = b_u->GetBFLFI();
+   if (!bfli) { return; }
+   for (int i = 0; i < bfli->Size(); i++)
+   {
+      MFEM_VERIFY(!dynamic_cast<VectorBoundaryFluxLFIntegrator*>((*bfli)[i]),
+                  "the flux space carries " << vdim << " of " << sdim
+                  << " directions, and VectorBoundaryFluxLFIntegrator sizes "
+                  "its element vector from the MESH dimension: the load would "
+                  "be read into the wrong component and no size check would "
+                  "notice. Use RestrictedVectorBoundaryFluxLFIntegrator with "
+                  "the same component list the divergence and the constraint "
+                  "carry.");
    }
 }
 

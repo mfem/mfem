@@ -1,12 +1,5 @@
 # H(div), RT and broken-RT: everything open, in one place
 
-> **A fork of `gf-hdg-linearise-first`'s file, and divergence from it is
-> CORRECT.** This branch descends from that one but merges the **trunk**, so
-> the parent's newer entries describe code that is not here. Do not sync this
-> file to it: check the symbol on this branch before carrying a claim across.
-> Roadmap §12/§13 names two whole sections that are absent for this reason.
-
-
 **All of it is optional and none of it blocks anything here.** This branch's
 users want HDG spaces — a discontinuous L2 flux with a `DG_Interface` trace —
 and every item below concerns a flux space that is not that: `RT_FECollection`
@@ -145,21 +138,19 @@ space this branch does not use.
 
 **§6 used to sit here and has moved out of this file**, because the premise
 that put it here turned out to be false. It said the trace prolongation is
-applied inconsistently at four sites, and that "for a `DG_Interface` trace
+applied inconsistently at four sites and that "for a `DG_Interface` trace
 space the conforming prolongation is null and all four agree, which is every
 case in this tree". It is not null: `DG_Interface_FECollection` derives from
-`RT_FECollection` and so reports `GetContType() == NORMAL`, which means
+`RT_FECollection` and reports `GetContType() == NORMAL`, so
 `FiniteElementSpace::BuildConformingInterpolation()` never takes its early
-exit — a plain DG trace on a NONCONFORMING mesh has a real prolongation.
+exit and a plain DG trace on a NONCONFORMING mesh has a real prolongation
+(measured on `data/amr-quad.mesh`, `cP` non-null at every order). All four
+sites are fixed now -- three routed through `ParMultNL()` and the fourth,
+the operator's advertised `Height()`, announced by `Finalize()`; the
+account is `HDG-ORDERING-API.md` §7 item 10. **It was not H(div)'s and not
+EDG's, so it never belonged in this file.**
 
-All four sites are fixed **on this branch**, by the trunk lift this branch
-merged: three are routed through `ParMultNL()`, guarded by the size check at
-the top of `MultNL()`, and the fourth, the operator's advertised size, is
-taken from the trace prolongation in `Finalize()`. The account is on those
-two routines rather than here. **It was not H(div)'s and not EDG's, so it
-never belonged in this file.**
-
-### 6. `ProjectSolution()` refuses a continuous trace collection outright
+### 7. `ProjectSolution()` refuses a continuous trace collection outright
 
 `darcyhybridization.cpp:3523`: `MFEM_VERIFY(c_fes.FEColl()->GetContType() !=
 CONTINUOUS, ...)`. `H1_Trace_FECollection` derives from `H1_FECollection`,

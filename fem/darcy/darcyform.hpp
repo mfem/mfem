@@ -98,6 +98,43 @@ namespace mfem
  */
 class DarcyForm : public Operator
 {
+public:
+   /** @brief Whether a FACE constraint on the NONLINEAR potential mass form
+       is assembled once or read at every residual.
+
+       Both are bilinear in the unknowns -- an HDG face stabilization is a
+       BilinearFormIntegrator and so is an upwinded convection -- so the type
+       cannot tell them apart and the caller has to say. The question is not
+       what the integrator IS, it is whether its COEFFICIENT moves.
+
+       @a Frozen is the default and is what every existing caller gets: the
+       nonlinear form's face integrators are folded in with the linear form's
+       and assembled once, which is what makes E, G, H and D one-off and the
+       batched face kernel reachable.
+
+       @a Live keeps them on the hybridization's nonlinear slot, where they
+       are evaluated at every residual and every gradient. For a coefficient
+       that is a function of another field of a coupled system -- a drift
+       velocity carrying an unknown, which moves at every Newton step -- that
+       is the difference between re-reading it and re-assembling the whole
+       form to move it. The caller who asked for this measured 92.7 ms of
+       Update() + Assemble() + Finalize() against 8.9 ms for the gradient and
+       1.0 ms for the trace solve: 90% of a coupled Newton step spent
+       assembling in order to move one coefficient.
+
+       It costs the face term's assembly per evaluation, which is the price
+       the frozen route exists to avoid. Ask for it on the form that moves and
+       leave the rest on GetPotentialMassForm(), which stays frozen either
+       way -- the two halves coexist. */
+   enum class FaceConstraintMode
+   {
+      /// Fold into the linear constraint and assemble once (the default).
+      Frozen,
+      /// Keep on the nonlinear slot and re-evaluate at every residual.
+      Live,
+   };
+
+private:
 protected:
    Array<int> offsets;      ///< block offsets (VDOFs)
    Array<int> toffsets;     ///< block offsets (TDOFs)
@@ -106,6 +143,9 @@ protected:
    FiniteElementSpace *fes_p;   ///< potential FE space
 
    bool bsym;   ///< sign convention, see DarcyForm()
+
+   /// See FaceConstraintMode; read by EnableHybridization() and only there.
+   FaceConstraintMode fc_mode{FaceConstraintMode::Frozen};
 
    std::unique_ptr<BilinearForm> M_u;       ///< flux mass form
    std::unique_ptr<BilinearForm> M_p;       ///< potential mass form
@@ -197,6 +237,26 @@ protected:
        (tests/unit/fem/test_darcy_hybridization.cpp and
        test_darcy_reconstruction.cpp), and the batched pass adds a third.
 
+       @note **"IN THIS TREE" IS DOING REAL WORK IN THE NOTE ABOVE, AND ONE
+       BRANCH FALSIFIES IT.** mfem::HDGExtensionIntegrator, on
+       gf-hdg-subdomains-dev, is exactly the class the paragraph says the
+       library does not contain: a BilinearFormIntegrator whose
+       AssembleFaceMatrix() returns `elmat.SetSize(dof * dim)` over the
+       adjacent element alone, registered with
+       GetFluxMassForm()->AddBdrFaceIntegrator() on a marker, and it is what
+       this routine was written for in the first place. MEQ install it on
+       every curved and free-boundary problem they run, so in their
+       integration tree this path is not merely reachable, it is the
+       production one.
+
+       Two consequences that only exist where the branches meet. The size
+       MFEM_VERIFY in AssembleFluxMassBdrMatricesBatched() is satisfied by
+       that class -- checked by reading extension_hdg.cpp, since neither
+       branch alone can run the pair -- and the batched pass is
+       integrator-agnostic by construction, so it needs nothing from that
+       class and that class needs nothing from it. What neither branch can
+       do is TEST the combination, and nothing has.
+
        @note **And it is not called at all in parallel.**
        ParDarcyForm::Assemble() has the element loop but no boundary flux mass
        pass, so a boundary face integrator on pM_u is silently dropped on more
@@ -208,6 +268,62 @@ protected:
    void AssembleDivLDGFaces(int skip_zeros);
    void AssemblePotLDGFaces(int skip_zeros);
    void AssemblePotHDGFaces(int skip_zeros);
+
+   /** @brief Whether Assemble()'s three hybridized element loops may run on
+       several threads.
+
+       They are embarrassingly parallel for a reason that is worth stating,
+       because it is NOT true of DarcyHybridization::ComputeH()'s scatter and
+       that is the loop this one gets compared to: with
+       MFEM_DARCY_HYBRIDIZATION_ELIM_BCS defined -- and it is, in
+       darcyhybridization.hpp -- the `M->AssembleElementMatrix()` call that
+       would scatter into an unfinalized SparseMatrix is compiled OUT of all
+       three, so nothing in the loop body touches a shared sparse structure.
+       What is left writes element @a i's own slice of Af_data / Ae_data (and
+       the divergence and potential equivalents), whose offsets are disjoint
+       by construction. There is no colouring to build and no partial matrix
+       to reduce.
+
+       The one shared write left is `A_empty = false` and the two like it,
+       which every thread sets to the same value on every element.
+
+       Three things must hold, and each is checked rather than assumed:
+       OpenMP must be compiled in; the ELIM_BCS macro must be defined, or the
+       sparse scatter above comes back and the loop is unsafe; and the caller
+       must have promised that the registered integrators are reentrant, via
+       DarcyHybridization::SetIntegratorsThreadSafe(). That last one is not
+       optional here the way it is for MultNL(): these loops exist to
+       EVALUATE domain integrators, so unlike the element-local loops -- where
+       a linear integrator is never evaluated and the promise is only needed
+       when a nonlinear one is installed -- there is no configuration in which
+       this loop is safe without it.
+
+       **And that last point WIDENS what SetIntegratorsThreadSafe() promises,
+       which is an ordering hazard rather than a documentation nicety.** Its
+       existing doxygen, and hdgperf's justification for making the promise
+       under `-lin`, both reason about the integrators MultNL()'s element loop
+       evaluates -- and argue that a LINEAR VectorMassIntegrator does not
+       count because that loop never evaluates it. This loop does. So the same
+       flag now also has to cover the linear DOMAIN integrators. Of the six
+       reachable ones, `VectorMassIntegrator` and `VectorDivergenceIntegrator`
+       -- the two the discontinuous (L2) path installs -- were the only two
+       whose scratch was not declared under `#ifndef MFEM_THREAD_SAFE`;
+       `VectorFEMassIntegrator`, `VectorFEDivergenceIntegrator` and
+       `ConvectionIntegrator` already were. **Both are guarded now**, by the
+       commit that put eight integrators behind that macro, and that commit is
+       a PRECONDITION of this one rather than a companion to it: with those
+       two unguarded, `hdgperf -lin -thr` -- which makes the promise -- would
+       have started racing the moment this landed. The ordering is the whole
+       reason the two changes are separate commits.
+
+       `RestrictedVectorDivergenceIntegrator` is worth knowing about
+       separately: it guards its own `full` but holds a
+       `VectorDivergenceIntegrator` BY VALUE, so it inherited that one's
+       unguarded scratch and guarding it alone would have achieved nothing.
+       Guarding the base fixes it, and changes this class's layout too --
+       which is the layout trap this family has paid for eight times, and why
+       every tree needed a clean build. */
+   bool CanThreadAssembly() const;
 
    void AllocBlockOp(bool nonconforming = false);
    void AllocRHS();
@@ -297,6 +413,63 @@ public:
        is already hybridized and cannot go back. */
    NonlinearForm *GetPotentialMassNonlinearForm();
    const NonlinearForm *GetPotentialMassNonlinearForm() const { return Mnl_p.get(); }
+
+   /** @brief Ask for this form's nonlinear face constraint to be read live.
+
+       Must be set BEFORE EnableHybridization(), which is the only reader:
+       it is what routes GetPotentialMassNonlinearForm()'s face integrators
+       to the hybridization's live slot instead of folding them into the
+       frozen one, and the hybridization is built there. Setting it
+       afterwards does nothing, silently, for the same reason an integrator
+       added to a form afterwards does.
+
+       Live mode needs DarcyHybridization::EnableNPC(); Finalize() refuses
+       otherwise rather than producing a frozen answer.
+
+       **IT COVERS INTERIOR AND BOUNDARY FACES ALIKE**, and it is worth saying
+       because the opposite was reported and measured. DarcyForm::Assemble()
+       sends GetPotentialMassNonlinearForm()'s BOUNDARY face integrators to
+       AddBdrPotConstraintIntegrator()'s NONLINEAR overload under this mode,
+       which is the list ConstructGrad()'s and LocalNLOperator's boundary
+       loops read, and both of those loops sit inside `if (c_nlfi_p)`, which
+       live mode fills. The interior and boundary choices are made from the
+       same flag a few lines apart and cannot disagree. Measured, by moving
+       the BOUNDARY integrator's coefficient alone and leaving the interior
+       one still: the residual and the reduced gradient both track it to
+       1e-16, on 2-D quads, 3-D hexes and 3-D wedges, with and without a
+       boundary face integrator on B or a boundary stabilization on M_p, and
+       on a mesh periodic in one direction.
+
+       **WHAT IT DOES NOT COVER IS A LOAD, AND THAT IS WHERE A CALLER WILL
+       LOSE A DAY.** This mode is about the OPERATOR. A LinearForm carrying
+       the same moving coefficient -- GetPotentialRHS() with a
+       BoundaryFlowIntegrator holding the velocity is the case that arose --
+       has no live route at all and is assembled when Assemble() is called
+       and never again. The caller owes it a re-assembly, which is
+       `rhs->Assemble()` and a copy into the right-hand side, with no
+       Update() and no Finalize() so the gradient is not destroyed.
+
+       **The failure is quiet and it looks exactly like this mode not
+       working.** A consumer measured their live arm at 4.6e-03 from the
+       correctly-assembled operator where an interior-only arm reached
+       3.2e-18, and read it as the boundary faces staying frozen. Reproduced
+       here and attributed by three controls, each of which removes the
+       residue while leaving the constraint untouched: refreshing the load
+       takes 2.2e-02 to 1.8e-16, removing the load integrator gives 1.8e-16,
+       and making the velocity's boundary-NORMAL component zero gives
+       1.8e-16 -- that last being why their interior-only arm looked perfect,
+       since a load whose boundary term is identically zero has nothing to
+       freeze. The discriminator is cheap and worth running before suspecting
+       this mode: **re-assemble the loads and see whether the residue goes.**
+
+       @note An operator taken from NPCGradient() is frozen at the state and
+       the coefficient it was taken at; a later move does not leak into an
+       application of it. Measured bit-identical, which is what makes a
+       gradient safe to hold across a coefficient change. */
+   void SetFaceConstraintMode(FaceConstraintMode mode) { fc_mode = mode; }
+
+   /// See SetFaceConstraintMode().
+   FaceConstraintMode GetFaceConstraintMode() const { return fc_mode; }
 
    ///@}
 
@@ -634,7 +807,79 @@ public:
        space has this at every neq, measured on the coupled nonlinear
        manufactured problem in tests/unit/fem/test_darcy_nonlinear_mms.cpp:
        k+1 in the computed potential going to k+2 in the postprocessed one, in
-       both fields, at k = 1 and k = 2. */
+       both fields, at k = 1 and k = 2.
+
+       @note **THE ENRICHED TRACE IS WHICHEVER ELEMENT VISITED THE FACE LAST,
+       and nothing said so before this note.** Each element solves a local
+       problem whose trace is free on every one of its faces, boundary faces
+       included, so the two elements either side of an interior face each
+       produce a value for that face's enriched trace dofs -- and the scatter
+       ASSIGNS, rather than accumulating or averaging. Measured by reversing
+       the element order on one fixed solution: |u*| = 7.9321522926801267 and
+       |p*| = 5.7077841841727244 are identical to seventeen digits both ways,
+       while |tr*| moves 5.4581137616313953 -> 5.3635341954733962, about 2% of
+       its own norm.
+
+       The enriched FLUX shares its face dofs as well whenever its space is
+       conforming -- an RT or broken-RT flux, whose enriched clone is H(div)
+       too -- so formally the same "last writer wins" reaches it. **Measured,
+       it does not matter there, and that is worth knowing rather than
+       assuming.** Scattering from several threads on the RT configuration of
+       tests/unit/fem/test_darcy_threaded_assembly.cpp moves the enriched
+       trace by 1.0e+00 to 8.5e+07 and the enriched flux by 1.8e-15 to
+       6.0e-08 -- round-off against a trace of that size. The two local
+       problems disagree about the trace and agree about the flux, whose
+       normal component both of them pin to the same total flux on the face.
+       The enriched potential is discontinuous in every configuration and is
+       exactly order independent.
+
+       Neither trace value is more right than the other: the two local
+       problems genuinely disagree on the face, that disagreement being the
+       same thing that makes the postprocessed potential superconverge. What a
+       caller comparing two runs needs to know is that the trace is the one
+       field of the three a reordering can move by more than round-off.
+
+       @note **Threaded, and the arrangement is FORCED by the note above.**
+       The element loop runs in parallel when the hybridization is in
+       DarcyHybridization::AssemblyMode::Threaded AND the caller has made the
+       DarcyHybridization::SetIntegratorsThreadSafe() promise. Both, because
+       this loop evaluates two LINEAR FACE integrators -- the flux
+       constraint's AssembleFaceMatrix() and the potential constraint's
+       AssembleHDGFaceMatrix() -- which MultNL()'s audit behind that flag
+       never covered, so a caller who has promised only for that loop has not
+       promised for this one. Without the promise this routine is exactly the
+       serial loop it always was, whatever the mode.
+
+       Because the writes are order dependent, **no colouring can reproduce
+       the serial answer** -- a colouring changes which element writes last,
+       which changes the trace. So the routine SOLVES in parallel and REPLAYS
+       the writes serially in element order, a chunk of elements at a time so
+       that the buffered local solutions are bounded rather than proportional
+       to the mesh. That is bit for bit the serial result at every thread
+       count, pinned by "The threaded rich reconstruction is bit-for-bit the
+       serial one" in tests/unit/fem/test_darcy_threaded_assembly.cpp. Move
+       the scatter inside the parallel region and that case fails on the
+       enriched trace and on nothing else -- 7.7e-02 at two threads on the
+       smallest DG configuration it carries, with the total flux, the enriched
+       flux and the enriched potential all still bit-identical.
+
+       **Measured, MKL pinned to one thread and OMP_WAIT_POLICY=passive**, on
+       DG quadrilaterals and hexahedra, speedup of the whole routine against
+       the serial mode:
+
+           2-D  64^2  k=2   4096 el   0.99  1.74  2.63  4.65 x
+           2-D  96^2  k=1   9216 el   0.92  1.79  2.29  3.47 x
+           3-D  12^3  k=2   1728 el   0.98  1.61  3.03  4.54 x
+                                      nt=1     2     4     8
+
+       The one-thread column is a TAX, not noise: entering a parallel region
+       and rebuilding the per-thread workspace costs 1-8% and the same tax is
+       recorded on the NPC traversal. The k=1 row scales worst because the
+       serial replay is a larger share of a cheaper solve, which is the
+       Amdahl bound this arrangement buys the bit-for-bit answer with.
+
+       DarcyHybridization::ReconstructTotalFlux(), the other half of
+       Reconstruct(), is still serial. */
    void ReconstructFluxAndPot(const BlockVector &sol, const GridFunction &ut,
                               GridFunction &u, GridFunction &p, GridFunction &tr) const;
 

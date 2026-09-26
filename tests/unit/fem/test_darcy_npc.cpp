@@ -1245,14 +1245,23 @@ struct PedestalHDG
       // factor of four and the NPC section did not move at all, that was the
       // cap being the mechanism rather than the assembly being wrong.
       //
-      // With the cap at 5000 the local solves converge, both orders take 9,
-      // and the case stops being chaotic. It is also FASTER -- 3.8 s against
-      // 7.7 s -- because grinding to a 100-iteration cap on every one of 44
-      // outer steps costs more than converging once on each of 9.
+      // With the cap at 5000 both orders take 9, and it is also FASTER -- 3.8 s
+      // against 7.7 s -- because grinding to a 100-iteration cap on every one
+      // of 44 outer steps costs more than converging once on each of 9.
       //
       // This is the file's own standing lesson arriving again: when a constant
       // is hard-coded and undocumented, sweep it before theorising about
       // anything downstream of it.
+      //
+      // **Two claims that stood here are withdrawn, both about (32, 0.003).**
+      // It said the local solves CONVERGE at a cap of 5000: they do not. A
+      // handful of elements still stop at the cap, at relative norms of 0.007
+      // to 0.19, and say so on stdout -- 1054, 1080, 1082, 1021, 1026 on the
+      // run that checked. And it said the cap made the case "stop being
+      // chaotic". The condensation section did settle; the NPC section did not,
+      // and stayed a coin toss for as long as any test ran it at that width.
+      // See stiff_sigma_n32 below, which is why no case runs 0.003 at n = 32
+      // any more; at 0.0032 the local solves are silent and converge.
       darcy.GetHybridization()->SetLocalNLSolver(
          DarcyHybridization::LSsolveType::Newton, 5000, 1e-12, 1e-16, -1);
       darcy.Assemble();
@@ -1720,6 +1729,18 @@ std::vector<real_t> RunNPCHdiv(HdivHDG &P, int max_it,
    }
    return norms;
 }
+
+/** @brief The pedestal width of the n = 32, k = 1 stiff row, shared by the
+    three cases that use it so that moving it moves all of them together --
+    and so that the guard case "A stiff NPC row must be off the convergence
+    boundary" is guarding the value they actually run.
+
+    It is 0.0032 and not the 0.003 of its neighbours BY MEASUREMENT: 0.003 is
+    the convergence boundary of this method on this problem and the outcome
+    there is a draw rather than a property. The evidence is on the first of
+    the three, "A stiff source converges by condensation and by NPC alike". */
+constexpr real_t stiff_sigma_n32 = 0.0032;
+
 } // namespace darcy_npc
 
 TEST_CASE("A stiff source converges by condensation and by NPC alike",
@@ -1740,9 +1761,43 @@ TEST_CASE("A stiff source converges by condensation and by NPC alike",
    // They are different methods reaching the same discrete solution, so what
    // is required of them is only that both get there. The second row is where
    // the deleted mode failed at sixty iterations.
+   //
+   // **The pedestal width for the n = 32, k = 1 row is 0.0032 and NOT 0.003,
+   // and the difference is the whole of a session.** At 0.003 that
+   // configuration sits exactly on this method's convergence boundary: sigma
+   // <= 0.0025 stalls whatever you do, sigma >= 0.004 converges in five or six
+   // steps, and 0.003 is the knife edge between them. On the edge the outcome
+   // of a 40-step damped Newton is not a property of the method at all -- it
+   // is a draw. Measured three ways, each of which flips it:
+   //
+   //     MKL_NUM_THREADS     1 and 2 stall at 5.4e-04 / 1.3e-03,
+   //                         4, 8 and unpinned converge
+   //     initial trace x (1 + 1e-14)      converged-in-28 becomes a stall
+   //     the same, at other signs/sizes   18, 22, 25, 28 and 40 steps
+   //
+   // 1e-14 is fifteen orders below the state, so the BLAS thread count is not
+   // special -- it is one way of supplying round-off, and UMFPack's reduction
+   // order changes with it. **That is why these three cases failed under the
+   // MKL_NUM_THREADS=1 that a timing run pins, and passed without it**, which
+   // reads as a regression and is not one.
+   //
+   // At 0.0032 the damped run takes 17 steps on ALL SIXTEEN arms of
+   // MKL_NUM_THREADS in {1,2,4,8} crossed with an initial-trace perturbation
+   // in {0, +-1e-13, +1e-12}, and the undamped run fails on fifteen of the
+   // sixteen. Condensation takes 7 there at every thread count and lands on
+   // the same root, which the NPC residual sees at 9.4e-12. So the number 17
+   // this branch has quoted since NPC was built is now a property; at 0.003 it
+   // was a draw that happened to come up 17.
+   //
+   // **A step cap was built, measured, and rejected** -- worth knowing before
+   // building it again. Bounding |dx| at 10 converges in 15 on all twelve arms
+   // of the perturbation sweep, which looks exactly like a trust region
+   // earning its keep. Sweeping the cap kills it: 10 works, 15 and 30 do not,
+   // and a cap BREAKS the two configurations below that converge without one.
+   // The cap is not a globalisation here, it is another draw.
    const int idx = GENERATE(0, 1);
    const int n = (idx == 0) ? 24 : 32;
-   const real_t sigma = (idx == 0) ? 0.005 : 0.003;
+   const real_t sigma = (idx == 0) ? 0.005 : stiff_sigma_n32;
    CAPTURE(n, sigma);
 
    SECTION("by condensation, on the trace alone")
@@ -1921,10 +1976,20 @@ TEST_CASE("NPC solves stiff problems LineariseThenCondense cannot",
    // 0.003, stalls at 2.9e-03 with the line search grinding -- ordinary Newton
    // stagnation, not an artefact of the ordering, and CondenseThenLinearise
    // needs 22 iterations there.
+   //
+   // **Two of those three numbers are properties and the third was a draw**,
+   // which nothing knew until the configurations were perturbed. Over
+   // MKL_NUM_THREADS in {1,2,4,8} crossed with an initial-trace perturbation
+   // in {0, +-1e-13, +1e-12, +-1e-14}, k = 2 n = 8 takes 13 steps on every arm
+   // and k = 3 n = 12 takes 10 on every arm -- identical counts, so those two
+   // are the method. The third, at the 0.003 this row used to carry, gave 18,
+   // 22, 25, 28 and 40: see the note on the case above, which is why this row
+   // now reads 0.0032 and takes 17 on all sixteen arms.
    const int idx = GENERATE(0, 1, 2);
    const int n     = (idx == 0) ? 8     : (idx == 1) ? 12    : 32;
    const int order = (idx == 0) ? 2     : (idx == 1) ? 3     : 1;
-   const real_t sg = (idx == 0) ? 0.003 : (idx == 1) ? 0.002 : 0.003;
+   const real_t sg = (idx == 0) ? 0.003 : (idx == 1) ? 0.002
+                     : stiff_sigma_n32;
    CAPTURE(n, order, sg);
 
    PedestalHDG P(n, order, sg);
@@ -2019,27 +2084,45 @@ TEST_CASE("The line search earns its place on the pedestal, and says which",
    // conflates "wanders" with "did not reach 1e-12 in 40 steps". Printing the
    // residual the undamped run stops at separates them:
    //
-   //     n = 8,  order 2   undamped stalls at 8.4e-01 -- it wanders
-   //     n = 32, order 1   undamped stops at 1.1e-11  -- it nearly converged
+   //     n = 8,  order 2,  0.003    undamped stalls at 4.2e-01 -- it wanders
+   //     n = 32, order 1,  0.0032   undamped stalls at 8.7e-01 -- so does this
    //
-   // The second is a budget away from success, and duly crossed the line (37
-   // steps) when a change elsewhere in the library moved the operator in its
-   // last bits -- routing a LINEAR face constraint on a nonlinear form to the
-   // linear assembly path, which leaves every answer identical and moves
-   // iteration counts on stiff cases by 10-40%. The convergence FLAG was a
-   // property of the budget, not of the method, so it is not asserted there
-   // any more. What is asserted instead is the claim section 6 actually makes
-   // and which holds on both routes: the damped run costs materially less.
-   // Same problem, damped against undamped: 18 vs 41 and 25 vs 37.
+   // **That second line used to read 1.1e-11 and "it nearly converged", and it
+   // said so about the 0.003 this row no longer carries.** At 0.003 the
+   // undamped run really did stop a budget away from success, and duly crossed
+   // the line (37 steps) when a change elsewhere in the library moved the
+   // operator in its last bits -- routing a LINEAR face constraint on a
+   // nonlinear form to the linear assembly path, which leaves every answer
+   // identical and moves iteration counts on stiff cases by 10-40%. Read with
+   // what is now known about that configuration, an iterate poised at 1.1e-11
+   // and a flag that flips on the library's last bits was the convergence
+   // boundary showing itself, two sessions before anyone went looking.
+   //
+   // The FLAG is still not asserted on the second row, and now for a measured
+   // reason rather than a suspicion: over the sixteen arms of MKL_NUM_THREADS
+   // in {1,2,4,8} crossed with an initial-trace perturbation in {0, +-1e-13,
+   // +1e-12}, the undamped run at 0.0032 wanders on fifteen and converges in
+   // 24 steps on the sixteenth. What is asserted instead is the claim section
+   // 6 actually makes and which holds on every arm of both rows: the damped
+   // run costs materially less. Damped against undamped, as norms.size():
+   // 14 vs 41 and 18 vs 41, the 18 being 17 steps plus the initial residual.
    //
    // If someone improves NPC so that the FIRST configuration's undamped run
    // stops wandering, this test fails, and that failure is the finding rather
    // than a nuisance: it would mean section 6's recommendation no longer rests
    // on anything and should be rewritten.
+   //
+   // **The second row is at 0.0032 and the first at 0.003**, which is not an
+   // oversight: at 0.003 the n = 32 row is on the convergence boundary and its
+   // damped count is a draw from round-off, so BOTH of this case's assertions
+   // on it were chaotic. The note on "A stiff source converges by condensation
+   // and by NPC alike" carries the measurement. At 0.0032 the damped run takes
+   // 17 steps on all sixteen arms and the undamped one fails on fifteen of
+   // them, so "the line search pays" is a property here rather than a draw.
    const int idx = GENERATE(0, 1);
    const int n     = (idx == 0) ? 8     : 32;
    const int order = (idx == 0) ? 2     : 1;
-   const real_t sg = 0.003;
+   const real_t sg = (idx == 0) ? 0.003 : stiff_sigma_n32;
    CAPTURE(n, order, sg);
 
    PedestalHDG Pd(n, order, sg);
@@ -2236,6 +2319,307 @@ TEST_CASE("ComputeSolution reproduces the fields NPC already holds",
 }
 
 
+namespace darcy_npc
+{
+
+/** @brief Build @a ncols pairwise-different columns off one real residual.
+
+    Shared by the blocked-agreement case and the threading case below. The
+    columns are not multiples of one another, so a blocked route that read a
+    column from the wrong place cannot come out right by symmetry -- the
+    discriminator the blocked case then asserts directly. */
+struct NPCColumns
+{
+   std::vector<BlockVector> r, dx;
+   std::vector<Vector> r_tr, b_tr, dtr;
+   Array<const BlockVector *> r_ptr;
+   Array<const Vector *> r_tr_ptr, dtr_ptr;
+   Array<Vector *> b_tr_ptr;
+   Array<BlockVector *> dx_ptr;
+
+   NPCColumns(PedestalHDG &P, const BlockVector &r0, const Vector &r_tr0,
+              int ncols)
+      : r(ncols), dx(ncols), r_tr(ncols), b_tr(ncols), dtr(ncols),
+        r_ptr(ncols), r_tr_ptr(ncols), dtr_ptr(ncols), b_tr_ptr(ncols),
+        dx_ptr(ncols)
+   {
+      for (int j = 0; j < ncols; j++)
+      {
+         r[j].Update(P.darcy.GetOffsets());
+         r_tr[j] = r_tr0;
+         // Written through the BLOCKS and not the parent, since the legs read
+         // the blocks and a BlockVector's two views have their own Memory
+         // flags.
+         for (int blk = 0; blk < 2; blk++)
+         {
+            Vector &rb = r[j].GetBlock(blk);
+            const Vector &r0b = r0.GetBlock(blk);
+            for (int i = 0; i < rb.Size(); i++)
+            {
+               rb(i) = r0b(i) * (1.0 + 0.3 * j) + std::sin(0.41 * i + 1.3 * j);
+            }
+         }
+         r[j].SyncFromBlocks();
+         for (int i = 0; i < r_tr[j].Size(); i++)
+         {
+            r_tr[j](i) = r_tr0(i) * (1.0 + 0.3 * j)
+                         + std::cos(0.29 * i + 0.7 * j);
+         }
+         dx[j].Update(P.darcy.GetOffsets());
+
+         r_ptr[j] = &r[j];
+         r_tr_ptr[j] = &r_tr[j];
+         b_tr_ptr[j] = &b_tr[j];
+         dx_ptr[j] = &dx[j];
+      }
+   }
+
+   /// Trace increments, once the reduce has sized them.
+   void MakeIncrements()
+   {
+      for (int j = 0; j < dtr.size(); j++)
+      {
+         dtr[j].SetSize(b_tr[j].Size());
+         for (int i = 0; i < dtr[j].Size(); i++)
+         {
+            dtr[j](i) = std::cos(0.23 * i + 0.9 * j);
+         }
+         dtr_ptr[j] = &dtr[j];
+      }
+   }
+};
+
+/// Relative closeness. CheckFinite() first, because Vector::Norml2() cannot
+/// detect a NaN -- its reduction guard `fabs(x) > 0` is false for one, so the
+/// norm of the remainder comes back and an all-NaN vector reads as 0.
+inline void RequireClose(const Vector &got, const Vector &want, real_t tol)
+{
+   REQUIRE(got.CheckFinite() == 0);
+   REQUIRE(got.Size() == want.Size());
+   Vector d(got);
+   d -= want;
+   REQUIRE(d.Norml2() <= tol * std::max(want.Norml2(), 1e-12));
+}
+
+/// Bitwise equality, which is what the threaded traversal owes the serial
+/// one; see the case that uses it for why that is the right assertion.
+inline void RequireIdentical(const Vector &got, const Vector &want)
+{
+   REQUIRE(got.CheckFinite() == 0);
+   REQUIRE(got.Size() == want.Size());
+   Vector d(got);
+   d -= want;
+   REQUIRE(d.Normlinf() == 0.0);
+}
+
+} // namespace darcy_npc
+
+TEST_CASE("A stiff NPC row must be off the convergence boundary",
+          "[DarcyForm][NonlinearDarcy][HDG][NPC]")
+{
+   using namespace darcy_npc;
+   using GM = DarcyHybridization::GradientMode;
+
+   // Three cases assert that damped NPC converges on the n = 32, k = 1
+   // pedestal, and for a while they were asserting a coin toss. This case
+   // exists so that they cannot go back to it without saying so.
+   //
+   // It asserts no iteration count. What it asserts is that the count is
+   // INVARIANT under a perturbation of the initial trace far below anything
+   // the discretisation can resolve -- which is the difference between a
+   // number that is a property of the method and a number that is a draw from
+   // round-off. 1e-13 is the size to use because it is well above the 1e-16
+   // the arithmetic supplies on its own and well below the 1e-12 the runs are
+   // converged to, so a configuration off the boundary cannot notice it and
+   // one on the boundary cannot do anything else.
+   //
+   // **Falsified by setting stiff_sigma_n32 back to 0.003 -- in both halves
+   // and at every thread count, which is why the constant is 0.0032:**
+   //
+   //     MKL_NUM_THREADS 1, 2   neither arm converges at all, and the two
+   //                            end states differ by 2.2e-02 relative
+   //     MKL_NUM_THREADS 4, 8   both converge, in 28 steps and in 18
+   //
+   // At 0.0032 both arms take 17 steps and agree to 9.6e-14 relative, on all
+   // sixteen arms of {1,2,4,8} threads crossed with {0, +-1e-13, +1e-12}.
+   //
+   // The reason this matters beyond tidiness is that the failure mode is
+   // silent and reads as someone else's regression: the suite is green until
+   // a timing run pins MKL_NUM_THREADS=1, and then three cases fail with no
+   // library change behind them.
+   PedestalHDG Pa(32, 1, stiff_sigma_n32);
+   PedestalHDG Pb(32, 1, stiff_sigma_n32);
+   for (int i = 0; i < Pb.X.Size(); i++) { Pb.X(i) *= (1.0 + 1e-13); }
+
+   const NPCOutcome a = RunNPC(Pa, 40, true, GM::Assembled);
+   const NPCOutcome b = RunNPC(Pb, 40, true, GM::Assembled);
+   CAPTURE(a.norms.size(), a.norms.back(), b.norms.size(), b.norms.back());
+
+   REQUIRE(a.converged);
+   REQUIRE(b.converged);
+   REQUIRE(a.norms.size() == b.norms.size());
+
+   // And they must reach the same root. The problem has several -- damped NPC
+   // has been watched to land on states of norm 44.923, 44.922 and 44.827 from
+   // the same start under different arms -- so agreeing on the step count
+   // without agreeing on the answer would not be the property wanted here.
+   RequireClose(Pb.sol, Pa.sol, 1e-11);
+}
+
+TEST_CASE("The blocked NPC legs agree with the single-vector legs",
+          "[DarcyForm][NonlinearDarcy][HDG][NPC]")
+{
+   using namespace darcy_npc;
+
+   // **The serial twin the parallel case of this name says covers "the
+   // element loop and the local solve" -- and which did not exist.** The
+   // blocked overloads were reachable from `unit_tests` through nothing at
+   // all: their only case carried the [Parallel] tag, and the two mains
+   // partition the suite on it, so the whole of NPCReduce(Array...) and
+   // NPCRecover(Array...) ran only under `punit_tests`. Neither HDG tree
+   // builds that with MFEM_USE_OPENMP, so their element loops additionally
+   // had no threaded coverage anywhere.
+   PedestalHDG P(8, 1, 0.05, 0.0);
+   DarcyHybridization &dh = *P.darcy.GetHybridization();
+
+   BlockVector b = P.load(), x = P.state();
+   Vector &x_tr = P.X;
+
+   BlockVector r0(P.darcy.GetOffsets());
+   Vector r_tr0;
+   dh.NPCResidual(b, x, x_tr, r0, r_tr0);
+   dh.NPCGradient(x, x_tr);
+
+   const int ncols = 3;
+   NPCColumns C(P, r0, r_tr0, ncols);
+
+   std::vector<Vector> b_tr_ref(ncols);
+   std::vector<BlockVector> dx_ref(ncols);
+
+   dh.NPCReduce(C.r_ptr, C.r_tr_ptr, C.b_tr_ptr);
+   for (int j = 0; j < ncols; j++)
+   {
+      CAPTURE(j);
+      dh.NPCReduce(C.r[j], C.r_tr[j], b_tr_ref[j]);
+      RequireClose(C.b_tr[j], b_tr_ref[j], 1e-11);
+   }
+
+   C.MakeIncrements();
+   dh.NPCRecover(C.r_ptr, C.dtr_ptr, C.dx_ptr);
+   for (int j = 0; j < ncols; j++)
+   {
+      CAPTURE(j);
+      dx_ref[j].Update(P.darcy.GetOffsets());
+      dh.NPCRecover(C.r[j], C.dtr[j], dx_ref[j]);
+      RequireClose(C.dx[j].GetBlock(0), dx_ref[j].GetBlock(0), 1e-11);
+      RequireClose(C.dx[j].GetBlock(1), dx_ref[j].GetBlock(1), 1e-11);
+   }
+
+   // The comparison can fail: the three columns are genuinely different, so a
+   // blocked route returning one of them three times would not have passed.
+   for (int j = 1; j < ncols; j++)
+   {
+      CAPTURE(j);
+      Vector d(b_tr_ref[j]);
+      d -= b_tr_ref[0];
+      REQUIRE(d.Norml2() > 1e-8 * std::max(b_tr_ref[0].Norml2(), 1e-12));
+   }
+}
+
+TEST_CASE("The threaded NPC traversal agrees with the serial one",
+          "[DarcyForm][NonlinearDarcy][HDG][NPC]")
+{
+#if defined(MFEM_USE_OPENMP) && defined(MFEM_THREAD_SAFE)
+   using namespace darcy_npc;
+   using AM = DarcyHybridization::AssemblyMode;
+
+   // **Everything but the thing under test is held fixed, and that is what
+   // makes this sharp.** The gradient is taken ONCE, in Serial, so the
+   // factored local blocks and the Schur complement both routes read are
+   // literally the same memory; only asm_mode changes between the two
+   // measurements. NPCReduce() and NPCRecover() do not go through MultNL(),
+   // so flipping the mode afterwards reaches their element loops and nothing
+   // else -- which is also why this does not trip MultNL()'s refusal of
+   // Threaded on a problem whose gradient blocks cannot be cached.
+   PedestalHDG P(32, 1, 0.05, 0.0);
+   DarcyHybridization &dh = *P.darcy.GetHybridization();
+
+   BlockVector b = P.load(), x = P.state();
+   Vector &x_tr = P.X;
+
+   BlockVector r0(P.darcy.GetOffsets());
+   Vector r_tr0;
+   dh.NPCResidual(b, x, x_tr, r0, r_tr0);
+   dh.NPCGradient(x, x_tr);
+
+   const int ncols = 3;
+   NPCColumns S(P, r0, r_tr0, ncols);   // serial reference
+   NPCColumns T(P, r0, r_tr0, ncols);   // threaded, same inputs by construction
+
+   REQUIRE(dh.GetAssemblyMode() == AM::Serial);
+   Vector b_tr_s, b_tr_t;
+   BlockVector dx_s(P.darcy.GetOffsets()), dx_t(P.darcy.GetOffsets());
+
+   dh.NPCReduce(S.r[0], S.r_tr[0], b_tr_s);
+   dh.NPCReduce(S.r_ptr, S.r_tr_ptr, S.b_tr_ptr);
+   S.MakeIncrements();
+   dh.NPCRecover(S.r[0], S.dtr[0], dx_s);
+   dh.NPCRecover(S.r_ptr, S.dtr_ptr, S.dx_ptr);
+
+   // There was something to get wrong.
+   REQUIRE(b_tr_s.Norml2() > 1e-8);
+   REQUIRE(dx_s.GetBlock(0).Norml2() > 1e-8);
+
+   dh.SetAssemblyMode(AM::Threaded);
+
+   dh.NPCReduce(T.r[0], T.r_tr[0], b_tr_t);
+   dh.NPCReduce(T.r_ptr, T.r_tr_ptr, T.b_tr_ptr);
+   T.MakeIncrements();
+   dh.NPCRecover(T.r[0], T.dtr[0], dx_t);
+   dh.NPCRecover(T.r_ptr, T.dtr_ptr, T.dx_ptr);
+
+   // **BITWISE, and that is the right assertion rather than a tight
+   // tolerance.** NPCRecover() is bitwise because every element writes only
+   // its own dofs. NPCReduce() is bitwise for the reason SetAssemblyMode()
+   // already gives for MultNL(): the colouring changes the ORDER in which a
+   // face's two elements accumulate into a trace dof, and with exactly TWO
+   // contributions `a + b == b + a` exactly. It would stop being bitwise on a
+   // trace space whose dofs are shared between faces -- an H1_Trace (EDG) one
+   // -- where a dof sees more than two contributions and associativity would
+   // start to matter. **Measured before being asserted**: a first draft of
+   // this case compared at 1e-11, on my own reasoning that a reordered sum
+   // cannot be exact, and exact equality then passed at 2 and at 8 threads.
+   //
+   // **What this case does and does not discriminate, checked rather than
+   // claimed.** Sharing the per-thread scratch -- hoisting `ru_l`, `mi_wk`
+   // and the dof Arrays out of the parallel region, which is the bug this
+   // change could most easily have shipped -- fails it decisively: 4 and 6
+   // assertions on two runs and a SIGSEGV on a third. Collapsing
+   // NPCReduce()'s colour passes into one, so the trace scatter races, does
+   // NOT fail it: tried at 128 and at 2048 elements, three runs each, all
+   // passed. So the colouring is NOT pinned here, and a reader should not
+   // take a green run as evidence for it -- the argument for the colouring is
+   // that two elements of one colour never share a face, and the pin for the
+   // mechanism is ReduceRHS(), which has used it since before this.
+   RequireIdentical(b_tr_t, b_tr_s);
+   RequireIdentical(dx_t.GetBlock(0), dx_s.GetBlock(0));
+   RequireIdentical(dx_t.GetBlock(1), dx_s.GetBlock(1));
+
+   for (int j = 0; j < ncols; j++)
+   {
+      CAPTURE(j);
+      RequireIdentical(T.b_tr[j], S.b_tr[j]);
+      RequireIdentical(T.dx[j].GetBlock(0), S.dx[j].GetBlock(0));
+      RequireIdentical(T.dx[j].GetBlock(1), S.dx[j].GetBlock(1));
+   }
+#else
+   WARN("The threaded NPC traversal needs MFEM_USE_OPENMP and "
+        "MFEM_THREAD_SAFE; this build has neither or only one, so the "
+        "element loops in NPCReduce() and NPCRecover() ran serially and "
+        "nothing was compared.");
+#endif
+}
+
 #ifdef MFEM_USE_MPI
 
 namespace darcy_npc
@@ -2404,6 +2788,121 @@ TEST_CASE("One NPC step is exact on a linear problem, in parallel",
    REQUIRE(dh.GetNumLocalNLIterations() == 0);
 }
 
+
+TEST_CASE("The blocked NPC legs agree with the single-vector legs in parallel",
+          "[DarcyForm][NonlinearDarcy][HDG][NPC][Parallel]")
+{
+   using namespace darcy_npc;
+
+   // The serial case of the same name covers the element loop and the local
+   // solve. What only more than one rank can reach is the trace: the blocked
+   // legs prolong ncols trace increments on the way in and assemble ncols
+   // reduced right-hand sides on the way out, where the single-vector legs do
+   // one of each. That loop is the whole of what is parallel-specific here,
+   // and a serial case gives it no coverage at all.
+   //
+   // The flux and the potential are L2 and so rank-local; a difference in
+   // them is visible on the rank that owns them, and the trace comparison is
+   // in true dofs, so a per-rank norm of the difference is the right test and
+   // needs no reduction.
+   CAPTURE(Mpi::WorldSize());
+
+   ParPedestalHDG P(8, 1, 0.05, 0.0);
+   DarcyHybridization &dh = *P.darcy.GetHybridization();
+
+   BlockVector b = P.load(), x = P.state();
+   Vector &x_tr = P.X;
+
+   // A real residual, so the columns below are the right sizes and carry
+   // something, and a factored Jacobian for the legs to read.
+   BlockVector r0(P.darcy.GetOffsets());
+   Vector r_tr0;
+   dh.NPCResidual(b, x, x_tr, r0, r_tr0);
+   dh.NPCGradient(x, x_tr);
+
+   const int ncols = 3;
+   std::vector<BlockVector> r(ncols), dx_blk(ncols), dx_ref(ncols);
+   std::vector<Vector> r_tr(ncols), b_tr_blk(ncols), b_tr_ref(ncols), dtr(ncols);
+
+   Array<const BlockVector *> r_ptr(ncols);
+   Array<const Vector *> r_tr_ptr(ncols), dtr_ptr(ncols);
+   Array<Vector *> b_tr_ptr(ncols);
+   Array<BlockVector *> dx_ptr(ncols);
+
+   for (int j = 0; j < ncols; j++)
+   {
+      r[j].Update(P.darcy.GetOffsets());
+      r_tr[j] = r_tr0;
+      // Pairwise different, and not multiples of one another, so a column
+      // read from the wrong place cannot be right by symmetry. Written
+      // through the BLOCKS and not the parent, since the legs read the
+      // blocks and a BlockVector's two views have their own Memory flags.
+      for (int blk = 0; blk < 2; blk++)
+      {
+         Vector &rb = r[j].GetBlock(blk);
+         const Vector &r0b = r0.GetBlock(blk);
+         for (int i = 0; i < rb.Size(); i++)
+         {
+            rb(i) = r0b(i) * (1.0 + 0.3 * j) + std::sin(0.41 * i + 1.3 * j);
+         }
+      }
+      r[j].SyncFromBlocks();
+      for (int i = 0; i < r_tr[j].Size(); i++)
+      {
+         r_tr[j](i) = r_tr0(i) * (1.0 + 0.3 * j) + std::cos(0.29 * i + 0.7 * j);
+      }
+      dx_blk[j].Update(P.darcy.GetOffsets());
+      dx_ref[j].Update(P.darcy.GetOffsets());
+
+      r_ptr[j] = &r[j];
+      r_tr_ptr[j] = &r_tr[j];
+      b_tr_ptr[j] = &b_tr_blk[j];
+      dx_ptr[j] = &dx_blk[j];
+   }
+
+   auto require_matches = [](const Vector &got, const Vector &want, int j)
+   {
+      CAPTURE(j);
+      REQUIRE(got.CheckFinite() == 0);
+      Vector d(got);
+      d -= want;
+      REQUIRE(d.Norml2() <= 1e-11 * std::max(want.Norml2(), 1e-12));
+   };
+
+   dh.NPCReduce(r_ptr, r_tr_ptr, b_tr_ptr);
+
+   for (int j = 0; j < ncols; j++)
+   {
+      dh.NPCReduce(r[j], r_tr[j], b_tr_ref[j]);
+      require_matches(b_tr_blk[j], b_tr_ref[j], j);
+
+      dtr[j].SetSize(b_tr_ref[j].Size());
+      for (int i = 0; i < dtr[j].Size(); i++)
+      {
+         dtr[j](i) = std::cos(0.23 * i + 0.9 * j);
+      }
+      dtr_ptr[j] = &dtr[j];
+   }
+
+   dh.NPCRecover(r_ptr, dtr_ptr, dx_ptr);
+
+   for (int j = 0; j < ncols; j++)
+   {
+      dh.NPCRecover(r[j], dtr[j], dx_ref[j]);
+      require_matches(dx_blk[j].GetBlock(0), dx_ref[j].GetBlock(0), j);
+      require_matches(dx_blk[j].GetBlock(1), dx_ref[j].GetBlock(1), j);
+   }
+
+   // The comparison can fail: the three columns are genuinely different, so
+   // a blocked route returning one of them three times would not pass above.
+   for (int j = 1; j < ncols; j++)
+   {
+      Vector d(b_tr_ref[j]);
+      d -= b_tr_ref[0];
+      CAPTURE(j);
+      REQUIRE(d.Norml2() > 1e-8 * std::max(b_tr_ref[0].Norml2(), 1e-12));
+   }
+}
 
 #endif // MFEM_USE_MPI
 
@@ -3120,5 +3619,800 @@ TEST_CASE("A load on the skeleton reaches both routes",
       REQUIRE(r.GetBlock(0).Norml2() < 1e-10);
       REQUIRE(r.GetBlock(1).Norml2() < 1e-10);
       REQUIRE(r_tr.Norml2() < 1e-10);
+   }
+}
+
+TEST_CASE("One factored NPC Jacobian applies to several right-hand sides at "
+          "once", "[DarcyForm][NonlinearDarcy][HDG][NPC]")
+{
+   using namespace darcy_npc;
+
+   // A bordered, deflated, parameter-continued or adjoint Newton has one
+   // Jacobian and several right-hand sides known at the same moment.
+   // DarcyNPCSolver::ArrayMult() is that: one pass over the mesh to reduce,
+   // one call to the trace solver, one pass back to recover.
+   //
+   // The reference is the single-vector route column by column, because that
+   // is the route being replaced and it is what the rest of this file pins.
+   // Two things make the comparison discriminate rather than merely agree:
+   //
+   //  * the right-hand sides are pairwise different and none is a multiple of
+   //    another, so a packing that read the wrong column cannot land on a
+   //    right answer by symmetry; and
+   //  * the same columns are put through a SECOND blocked call in a different
+   //    order and a different count, which is the check no single blocked
+   //    call can make -- a stride or offset error contaminates a column with
+   //    its neighbour, and that only shows when the neighbours change.
+   //
+   // It also pins the premise the whole request rests on: the local blocks
+   // are factored once by NPCGradient() and every application afterwards only
+   // reads them, so the same handle may be applied any number of times.
+   PedestalHDG P(8, 1, 0.05);
+   BlockVector load = P.load();
+   DarcyNPCOperator npc(*P.darcy.GetHybridization(), P.offs, load);
+
+   // The ramp datum has driven the fields to O(1), so the local blocks are
+   // not trivial and the (0,1) coupling is live.
+   Vector x(P.sol.GetData(), npc.Height());
+
+   UMFPackSolver trace;
+   DarcyNPCSolver lin(trace);
+   lin.SetOperator(npc.GetGradient(x));
+
+   const int n = npc.Height();
+   const int ncols = 3;
+
+   std::vector<Vector> B(ncols), Xref(ncols), Xblk(ncols);
+   for (int j = 0; j < ncols; j++)
+   {
+      B[j].SetSize(n);
+      Xref[j].SetSize(n);
+      Xblk[j].SetSize(n);
+      for (int i = 0; i < n; i++)
+      {
+         B[j](i) = std::sin(0.37*i + 1.7*j) + 0.25*(j + 1)*std::cos(0.11*i);
+      }
+      Xref[j] = 0.0;
+      Xblk[j] = 0.0;
+   }
+
+   // The reference, one column at a time.
+   for (int j = 0; j < ncols; j++) { lin.Mult(B[j], Xref[j]); }
+
+   Array<Vector *> BB(ncols), XX(ncols);
+   for (int j = 0; j < ncols; j++) { BB[j] = &B[j]; XX[j] = &Xblk[j]; }
+
+   // A norm is taken below, and Vector::Norml2() cannot see a NaN: its
+   // reduction is guarded by fabs(v) > 0, which is false for NaN, so NaN
+   // entries are skipped and the norm of the remainder is returned.
+   auto require_matches = [&](const Vector &got, const Vector &want, int j)
+   {
+      CAPTURE(j);
+      REQUIRE(got.CheckFinite() == 0);
+      Vector d(got);
+      d -= want;
+      const real_t scale = std::max(want.Norml2(), 1e-12);
+      REQUIRE(d.Norml2() <= 1e-11 * scale);
+   };
+
+   SECTION("Every column is the answer the single-vector route gives")
+   {
+      lin.ArrayMult(BB, XX);
+
+      for (int j = 0; j < ncols; j++)
+      {
+         // There was something to solve, or the comparison is vacuous.
+         REQUIRE(Xref[j].Norml2() > 1e-6);
+         require_matches(Xblk[j], Xref[j], j);
+      }
+
+      // Pairwise different answers, which is what makes the per-column
+      // comparison above capable of failing: if the columns coincided, a
+      // blocked route that returned column 0 three times would pass.
+      for (int j = 1; j < ncols; j++)
+      {
+         Vector d(Xref[j]);
+         d -= Xref[0];
+         CAPTURE(j);
+         REQUIRE(d.Norml2() > 1e-6 * Xref[0].Norml2());
+      }
+   }
+
+   SECTION("A column does not depend on the columns beside it")
+   {
+      lin.ArrayMult(BB, XX);
+
+      // The same two right-hand sides, reversed, in a shorter block. A
+      // stride or offset error survives the first section -- every column is
+      // wrong in the same consistent way only if the packing is right -- but
+      // it cannot survive the neighbours changing.
+      Vector y0(n), y2(n);
+      y0 = 0.0;
+      y2 = 0.0;
+      Array<const Vector *> B2(2);
+      Array<Vector *> X2(2);
+      B2[0] = &B[2];
+      B2[1] = &B[0];
+      X2[0] = &y2;
+      X2[1] = &y0;
+      lin.ArrayMult(B2, X2);
+
+      require_matches(y2, Xref[2], 2);
+      require_matches(y0, Xref[0], 0);
+   }
+
+   SECTION("One column forwards to the single-vector route")
+   {
+      Vector y(n);
+      y = 0.0;
+      Array<const Vector *> B1(1);
+      Array<Vector *> X1(1);
+      B1[0] = &B[1];
+      X1[0] = &y;
+      lin.ArrayMult(B1, X1);
+      require_matches(y, Xref[1], 1);
+   }
+
+   SECTION("The blocked legs are the single-vector legs, column by column")
+   {
+      // The two legs are public, and a caller that wants to do its own thing
+      // between them -- which is what a bordered solve does with the trace
+      // increments -- drives them directly. So they are pinned here as well
+      // as through ArrayMult() above.
+      DarcyHybridization &dh = *P.darcy.GetHybridization();
+      const Array<int> &loc = npc.LocalOffsets();
+
+      std::vector<BlockVector> r(ncols), dx_blk(ncols), dx_ref(ncols);
+      std::vector<Vector> r_tr(ncols), b_tr_blk(ncols), b_tr_ref(ncols);
+      std::vector<Vector> dtr(ncols);
+
+      Array<const BlockVector *> r_ptr(ncols);
+      Array<const Vector *> r_tr_ptr(ncols), dtr_ptr(ncols);
+      Array<Vector *> b_tr_ptr(ncols);
+      Array<BlockVector *> dx_ptr(ncols);
+
+      for (int j = 0; j < ncols; j++)
+      {
+         const BlockVector bb(B[j], P.offs);
+         r[j].Update(loc);
+         r[j].GetBlock(0) = bb.GetBlock(0);
+         r[j].GetBlock(1) = bb.GetBlock(1);
+         r_tr[j] = bb.GetBlock(2);
+         dx_blk[j].Update(loc);
+         dx_ref[j].Update(loc);
+
+         r_ptr[j] = &r[j];
+         r_tr_ptr[j] = &r_tr[j];
+         b_tr_ptr[j] = &b_tr_blk[j];
+         dx_ptr[j] = &dx_blk[j];
+      }
+
+      dh.NPCReduce(r_ptr, r_tr_ptr, b_tr_ptr);
+
+      for (int j = 0; j < ncols; j++)
+      {
+         dh.NPCReduce(r[j], r_tr[j], b_tr_ref[j]);
+         require_matches(b_tr_blk[j], b_tr_ref[j], j);
+         // The reduced right-hand side is not zero, or the next leg is being
+         // handed nothing and the recovery comparison proves nothing.
+         REQUIRE(b_tr_ref[j].Norml2() > 1e-6);
+
+         // Any trace increment will do for the recovery: NPCRecover() is
+         // linear in it and this is a comparison of two routes, not a solve.
+         dtr[j].SetSize(b_tr_ref[j].Size());
+         for (int i = 0; i < dtr[j].Size(); i++)
+         {
+            dtr[j](i) = std::cos(0.23*i + 0.9*j);
+         }
+         dtr_ptr[j] = &dtr[j];
+      }
+
+      dh.NPCRecover(r_ptr, dtr_ptr, dx_ptr);
+
+      for (int j = 0; j < ncols; j++)
+      {
+         dh.NPCRecover(r[j], dtr[j], dx_ref[j]);
+         CAPTURE(j);
+         require_matches(dx_blk[j].GetBlock(0), dx_ref[j].GetBlock(0), j);
+         require_matches(dx_blk[j].GetBlock(1), dx_ref[j].GetBlock(1), j);
+         REQUIRE(dx_ref[j].Norml2() > 1e-6);
+      }
+   }
+}
+
+namespace darcy_live_face_constraint
+{
+
+// A FACE constraint whose coefficient moves between residuals.
+//
+// The caller's case: an upwinded convection whose drift velocity carries an
+// unknown of another equation, so it is a different velocity at every Newton
+// step. The integrator is bilinear in (u, uhat) either way, so nothing about
+// its type says which it is, and DarcyForm::EnableHybridization() folds it in
+// with the HDG stabilization and assembles the pair ONCE. The coefficient is
+// then frozen at whatever it was, silently -- the answer is simply the one
+// the first assembly implied -- and the only way to move it was
+// Update() + Assemble() + Finalize().
+//
+// FaceConstraintMode::Live keeps the nonlinear form's face integrators on the
+// hybridization's live slot while the linear form's stay frozen beside them.
+// The three arms below are what that has to mean:
+//
+//   live, assembled at a0 and evaluated at a1  ==  frozen, assembled at a1
+//   live, assembled at a1                      ==  frozen, assembled at a1
+//   frozen, assembled at a0 and "moved" to a1  !=  frozen, assembled at a1
+//
+// The second is the null test -- with nothing moving the two routes must be
+// the same operator, which is what catches a frozen half lost or counted
+// twice by the E, G and H seeding. The third is the defect being repaired,
+// and without it the first would pass on a route that ignored a0 entirely.
+
+struct Result
+{
+   Vector r_tr;   ///< the trace residual
+   Vector Sy;     ///< the reduced gradient applied to a fixed vector
+};
+
+/** @a a0 is the velocity the form is ASSEMBLED at, @a a1 the one in force
+    when the residual and gradient are taken. They differ only in the arms
+    that are meant to show the difference. */
+Result Run(DarcyForm::FaceConstraintMode mode, real_t a0, real_t a1)
+{
+   const int dim = 2, order = 1, n = 4;
+   Mesh mesh = Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL);
+
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim), Wh(&mesh, &p_coll),
+                      Mh(&mesh, &t_coll);
+
+   // Read at every evaluation, which is the whole subject: the lambda closes
+   // over @a alpha by reference and alpha moves after Assemble().
+   real_t alpha = a0;
+   VectorFunctionCoefficient ccoeff(dim, [&alpha](const Vector &x, Vector &v)
+   {
+      v.SetSize(x.Size());
+      v = 0.;
+      v(0) = alpha;
+      v(1) = 0.5 * alpha * x(0);
+   });
+
+   DarcyForm darcy(&Vh, &Wh);
+   darcy.SetFaceConstraintMode(mode);
+
+   ConstantCoefficient one(1.0), zero(0.0);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   darcy.GetFluxDivForm()->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   Array<int> all(mesh.bdr_attributes.Max());
+   all = 1;
+   darcy.GetFluxDivForm()->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)), all);
+
+   // The FROZEN half: an HDG stabilization, on the LINEAR potential mass
+   // form, with a coefficient that does not move.
+   BilinearForm *M_p = darcy.GetPotentialMassForm();
+   M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+   M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+
+   // The LIVE half: the same class convdiff installs, on the NONLINEAR form.
+   NonlinearForm *Mnl_p = darcy.GetPotentialMassNonlinearForm();
+   Mnl_p->AddDomainIntegrator(new MassIntegrator(zero));
+   Mnl_p->AddInteriorFaceIntegrator(new HDGConvectionUpwindedIntegrator(ccoeff));
+   Mnl_p->AddBdrFaceIntegrator(new HDGConvectionUpwindedIntegrator(ccoeff));
+
+   Array<int> ess_flux;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+   DarcyHybridization *dh = darcy.GetHybridization();
+   dh->EnableNPC();
+
+   darcy.Assemble();
+   darcy.Finalize();
+
+   // and the coefficient moves, with no re-assembly of any kind
+   alpha = a1;
+
+   BlockVector b(darcy.GetOffsets()), x(darcy.GetOffsets());
+   b = 0.0;
+   // A deterministic, asymmetric state: a constant one would be annihilated
+   // by half the face terms and would not tell the arms apart.
+   for (int i = 0; i < x.Size(); i++) { x(i) = 0.25 + 0.5 * sin(1.0 * i); }
+   Vector x_tr(Mh.GetVSize());
+   for (int i = 0; i < x_tr.Size(); i++) { x_tr(i) = 0.3 * cos(2.0 * i); }
+
+   Result res;
+   BlockVector r(darcy.GetOffsets());
+   dh->NPCResidual(b, x, x_tr, r, res.r_tr);
+
+   Operator &S = dh->NPCGradient(x, x_tr);
+   Vector y(x_tr.Size());
+   for (int i = 0; i < y.Size(); i++) { y(i) = 1.0 / (1.0 + i); }
+   res.Sy.SetSize(x_tr.Size());
+   S.Mult(y, res.Sy);
+
+   REQUIRE(res.r_tr.CheckFinite() == 0);
+   REQUIRE(res.Sy.CheckFinite() == 0);
+   return res;
+}
+
+real_t RelDiff(const Vector &a, const Vector &b)
+{
+   Vector d(a);
+   d -= b;
+   const real_t nb = b.Norml2();
+   return (nb > 0.) ? (d.Norml2() / nb) : d.Norml2();
+}
+
+} // namespace darcy_live_face_constraint
+
+TEST_CASE("A live face constraint reads its coefficient at every residual",
+          "[DarcyForm][DarcyHybridization][NonlinearDarcy][HDG][NPC]")
+{
+   using namespace darcy_live_face_constraint;
+   using Mode = DarcyForm::FaceConstraintMode;
+
+   constexpr real_t a0 = 1.0, a1 = 2.5;
+
+   // What the answer at a1 IS, by the route that has always been right:
+   // assemble the form at a1 and never move it.
+   const Result ref = Run(Mode::Frozen, a1, a1);
+
+   SECTION("with nothing moving, live and frozen are the same operator")
+   {
+      // The null test, and it is what checks the seeding of E, G and H:
+      // the frozen half is copied at Finalize() and put back before every
+      // gradient, so losing it or adding it twice shows up here and nowhere
+      // else. Both the residual and the gradient, because a fast path that
+      // is right in one and wrong in the other is the normal failure.
+      const Result live = Run(Mode::Live, a1, a1);
+      const real_t dr = RelDiff(live.r_tr, ref.r_tr);
+      const real_t dS = RelDiff(live.Sy, ref.Sy);
+      CAPTURE(dr, dS);
+      REQUIRE(dr < 1e-12);
+      REQUIRE(dS < 1e-12);
+   }
+
+   SECTION("a coefficient moved after Assemble() reaches the live route")
+   {
+      const Result live = Run(Mode::Live, a0, a1);
+      const real_t dr = RelDiff(live.r_tr, ref.r_tr);
+      const real_t dS = RelDiff(live.Sy, ref.Sy);
+      CAPTURE(dr, dS);
+      REQUIRE(dr < 1e-12);
+      REQUIRE(dS < 1e-12);
+   }
+
+   SECTION("and the frozen route does not see it move, which is the defect")
+   {
+      // Without this the two sections above would pass just as well on a
+      // route that never looked at a0 -- and the freeze is silent, so
+      // nothing else in the suite can tell the two apart.
+      const Result frozen = Run(Mode::Frozen, a0, a1);
+      const real_t dr = RelDiff(frozen.r_tr, ref.r_tr);
+      const real_t dS = RelDiff(frozen.Sy, ref.Sy);
+      CAPTURE(dr, dS);
+      REQUIRE(dr > 1e-3);
+      REQUIRE(dS > 1e-3);
+   }
+}
+
+namespace darcy_live_face_constraint_boundary
+{
+
+// Does FaceConstraintMode::Live cover BOUNDARY faces, and if a caller's
+// answer still moves, what is actually frozen?
+//
+// It was reported that the live slot covers interior faces only and that the
+// boundary faces stay frozen beside it, measured at 4.6e-03 from the
+// correctly-assembled operator where an interior-only arm reached 3.2e-18.
+// It does cover them. What the report's own fixture had frozen is a LOAD --
+// a BoundaryFlowIntegrator on the potential right-hand side carrying the SAME
+// velocity as the face constraint, and a LinearForm has no live route.
+//
+// The two halves are separated here in the one way the existing case cannot
+// do it: the interior and the boundary integrator are given their OWN
+// coefficients, so either can be moved with the other held still.
+//
+// The mesh is periodic in y, so the only boundary faces are the x ones and
+// the velocity's boundary-NORMAL component is `bn * alpha` alone. At bn = 0
+// nothing on a boundary face depends on alpha, which is why the reporter's
+// interior-only arm looked perfect: a load whose boundary term is
+// identically zero has nothing to freeze. That is the inert control here.
+
+struct Result { Vector full; real_t load_norm; };
+
+/** @a a0i / @a a0b are the interior and boundary velocities the form is
+    ASSEMBLED at, @a a1i / @a a1b the ones in force when the residual is
+    taken. @a bn scales the component normal to the boundary faces.
+    @a with_load installs the velocity-carrying load; @a refresh_load
+    re-assembles it after the move, which is all a caller has to do. */
+Result Run(DarcyForm::FaceConstraintMode mode, real_t a0i, real_t a0b,
+           real_t a1i, real_t a1b, real_t bn, bool with_load,
+           bool refresh_load)
+{
+   const int dim = 2, order = 1, n = 4;
+   Mesh base = Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL);
+   Vector ty(dim); ty = 0.; ty(1) = 1.0;
+   std::vector<Vector> trans{ty};
+   Mesh mesh = Mesh::MakePeriodic(base, base.CreatePeriodicVertexMapping(trans));
+
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim), Wh(&mesh, &p_coll),
+                      Mh(&mesh, &t_coll);
+
+   real_t ai = a0i, ab = a0b;
+   VectorFunctionCoefficient ci(dim, [&ai, bn](const Vector &, Vector &v)
+   {
+      v.SetSize(2); v(0) = bn * ai; v(1) = ai;
+   });
+   VectorFunctionCoefficient cb(dim, [&ab, bn](const Vector &, Vector &v)
+   {
+      v.SetSize(2); v(0) = bn * ab; v(1) = ab;
+   });
+   FunctionCoefficient datum([](const Vector &x)
+   {
+      return 0.3 + x(0) + 0.2 * x(1);
+   });
+
+   DarcyForm darcy(&Vh, &Wh);
+   darcy.SetFaceConstraintMode(mode);
+
+   ConstantCoefficient one(1.0);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   darcy.GetFluxDivForm()->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   darcy.GetFluxDivForm()->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 1.0));
+
+   NonlinearForm *Mnl_p = darcy.GetPotentialMassNonlinearForm();
+   Mnl_p->AddDomainIntegrator(new ConservativeConvectionIntegrator(ci));
+   Mnl_p->AddInteriorFaceIntegrator(new HDGConvectionUpwindedIntegrator(ci));
+   Mnl_p->AddBdrFaceIntegrator(new HDGConvectionUpwindedIntegrator(cb));
+
+   // The load, and it is the subject rather than scenery: it carries the same
+   // velocity the boundary face constraint does and it is a LinearForm.
+   if (with_load)
+   {
+      darcy.GetPotentialRHS()->AddBdrFaceIntegrator(
+         new BoundaryFlowIntegrator(datum, cb, +1.0));
+   }
+
+   Array<int> ess_flux;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+   DarcyHybridization *dh = darcy.GetHybridization();
+   dh->EnableNPC();
+
+   darcy.Assemble();
+   darcy.Finalize();
+
+   BlockVector b(darcy.GetOffsets());
+   b = 0.0;
+   if (with_load) { b.GetBlock(1) = *darcy.GetPotentialRHS(); }
+
+   ai = a1i; ab = a1b;   // the move, after Assemble() and with no re-assembly
+
+   if (with_load && refresh_load)
+   {
+      // A caller's whole obligation: no Update(), no Finalize(), so the
+      // gradient is not destroyed.
+      darcy.GetPotentialRHS()->Assemble();
+      b.GetBlock(1) = *darcy.GetPotentialRHS();
+   }
+
+   BlockVector x(darcy.GetOffsets());
+   for (int i = 0; i < x.Size(); i++) { x(i) = 0.25 + 0.5 * sin(1.0 * i); }
+   Vector x_tr(Mh.GetVSize());
+   for (int i = 0; i < x_tr.Size(); i++) { x_tr(i) = 0.3 * cos(2.0 * i); }
+
+   BlockVector r(darcy.GetOffsets());
+   Vector r_tr;
+   dh->NPCResidual(b, x, x_tr, r, r_tr);
+
+   // CheckFinite BEFORE any norm: Vector::Norml2() guards its reduction with
+   // fabs(v) > 0, which is false for a NaN, so an all-NaN vector reads as
+   // exactly zero and a relative difference of 0 is indistinguishable from
+   // agreement.
+   REQUIRE(r.CheckFinite() == 0);
+   REQUIRE(r_tr.CheckFinite() == 0);
+
+   // The WHOLE residual. A load reaches the field blocks and not the trace
+   // one, so a comparison over r_tr alone cannot see it -- which is how the
+   // first attempt at this measurement missed the cause entirely.
+   Result res;
+   res.full.SetSize(r.Size() + r_tr.Size());
+   for (int i = 0; i < r.Size(); i++) { res.full(i) = r(i); }
+   for (int i = 0; i < r_tr.Size(); i++) { res.full(r.Size() + i) = r_tr(i); }
+   res.load_norm = b.GetBlock(1).Norml2();
+   return res;
+}
+
+real_t RelDiff(const Vector &a, const Vector &b)
+{
+   Vector d(a);
+   d -= b;
+   const real_t nb = b.Norml2();
+   return (nb > 0.) ? (d.Norml2() / nb) : d.Norml2();
+}
+
+} // namespace darcy_live_face_constraint_boundary
+
+TEST_CASE("A live face constraint covers boundary faces, and a load does not",
+          "[DarcyForm][DarcyHybridization][NonlinearDarcy][HDG][NPC]")
+{
+   using namespace darcy_live_face_constraint_boundary;
+   using Mode = DarcyForm::FaceConstraintMode;
+
+   constexpr real_t a0 = 1.0, a1 = 2.5, bn = 0.75;
+
+   SECTION("the BOUNDARY integrator's coefficient alone is tracked")
+   {
+      // The claim this refutes, and the only arm that can: the interior
+      // coefficient is held STILL at a1 and the boundary one moves a0 -> a1.
+      // If the live slot covered interior faces only, this is exactly the
+      // configuration that would freeze.
+      const Result ref  = Run(Mode::Frozen, a1, a1, a1, a1, bn, false, false);
+      const Result live = Run(Mode::Live,   a1, a0, a1, a1, bn, false, false);
+      const real_t d = RelDiff(live.full, ref.full);
+      CAPTURE(d);
+      REQUIRE(d < 1e-12);
+
+      // and the frozen route on the same move does NOT track it, which is
+      // what says the arm above is discriminating rather than vacuous.
+      const Result frozen = Run(Mode::Frozen, a1, a0, a1, a1, bn, false, false);
+      const real_t df = RelDiff(frozen.full, ref.full);
+      CAPTURE(df);
+      REQUIRE(df > 1e-3);
+   }
+
+   SECTION("a velocity-carrying LOAD is what stays frozen, and refreshing it closes the gap")
+   {
+      // The reporter's arm: everything live, and the answer still moves.
+      const Result ref   = Run(Mode::Live, a1, a1, a1, a1, bn, true, false);
+      const Result stale = Run(Mode::Live, a0, a0, a1, a1, bn, true, false);
+      const real_t d_stale = RelDiff(stale.full, ref.full);
+      CAPTURE(d_stale, ref.load_norm, stale.load_norm);
+      REQUIRE(d_stale > 1e-3);
+
+      // The load really is the thing that differs, so the measurement above
+      // is not being read off something else.
+      REQUIRE(RelDiff(Vector({stale.load_norm}), Vector({ref.load_norm})) > 1e-3);
+
+      // Re-assembling the load ALONE -- no Update(), no Finalize(), nothing
+      // touched on the constraint -- closes it.
+      const Result fresh = Run(Mode::Live, a0, a0, a1, a1, bn, true, true);
+      const real_t d_fresh = RelDiff(fresh.full, ref.full);
+      CAPTURE(d_fresh);
+      REQUIRE(d_fresh < 1e-12);
+
+      // And so does removing the load, which says the residue is the load and
+      // not a second thing that a re-assembly happens to repair.
+      const Result no_ref  = Run(Mode::Live, a1, a1, a1, a1, bn, false, false);
+      const Result no_live = Run(Mode::Live, a0, a0, a1, a1, bn, false, false);
+      const real_t d_none = RelDiff(no_live.full, no_ref.full);
+      CAPTURE(d_none);
+      REQUIRE(d_none < 1e-12);
+   }
+
+   SECTION("a boundary-normal component of zero is the inert control")
+   {
+      // Why the reporter's interior-only arm looked perfect. With bn = 0 the
+      // velocity is tangential to every boundary face, so the load's boundary
+      // term is identically zero and CANNOT move -- the stale-load arm above
+      // must go quiet without anything being fixed. An arm that passes for
+      // this reason is not evidence about the face constraint.
+      const Result ref   = Run(Mode::Live, a1, a1, a1, a1, 0.0, true, false);
+      const Result stale = Run(Mode::Live, a0, a0, a1, a1, 0.0, true, false);
+      CAPTURE(ref.load_norm, stale.load_norm);
+      REQUIRE(ref.load_norm < 1e-12);
+      REQUIRE(stale.load_norm < 1e-12);
+
+      const real_t d = RelDiff(stale.full, ref.full);
+      CAPTURE(d);
+      REQUIRE(d < 1e-12);
+   }
+}
+
+namespace darcy_outflow_trace
+{
+
+// A boundary face whose trace is NOT essential, and what its one-sided
+// constraint row actually imposes.
+//
+// miniapps/hdg/pnavierstokes.cpp records this for the artificial-
+// compressibility SYSTEM: a boundary trace component left free keeps the row
+// <(F^ + q^).n, mu> = 0, which on a one-sided face has nothing to cancel it
+// and so imposes ZERO NUMERICAL FLUX -- a wall where an outflow was wanted.
+// The question asked of us was whether that is a property of the system or of
+// the hybridization. It is the hybridization: the three sections below are a
+// SCALAR convection-diffusion problem and the row behaves identically.
+//
+// p = x y + y^2 on the unit square, c = (1,0), diffusion in both directions,
+// so the outflow at x = 1 carries a non-zero convective flux (y + y^2) AND a
+// non-zero diffusive one (q.n = -y). Degree 2, hence exact in the discrete
+// spaces: any error here is the boundary condition and not the discretisation,
+// which is why the wrong arms do not converge with the mesh.
+real_t PExact(const Vector &x) { return x(0)*x(1) + x(1)*x(1); }
+real_t FExact(const Vector &x) { return -2.0 + x(1); }
+void QExact(const Vector &x, Vector &q)
+{ q(0) = -x(1); q(1) = -(x(0) + 2.0*x(1)); }
+
+enum class Outflow
+{
+   Dirichlet,   ///< the datum on every attribute, outflow included
+   Constrained, ///< the flux constraint at the outflow and NO datum
+   Prescribed,  ///< as Constrained, plus the numerical flux on the trace load
+};
+
+real_t Solve(Outflow arm, int order, int n)
+{
+   const int dim = 2;
+   Mesh mesh = Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL);
+
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim), Wh(&mesh, &p_coll),
+                      Mh(&mesh, &t_coll);
+
+   DarcyForm darcy(&Vh, &Wh);
+   ConstantCoefficient one(1.0), zero(0.0);
+   FunctionCoefficient pcoeff(PExact), fcoeff(FExact);
+   ProductCoefficient mpcoeff(-1.0, pcoeff);
+   VectorFunctionCoefficient qcoeff(dim, QExact);
+   Vector cvec(dim); cvec(0) = 1.0; cvec(1) = 0.0;
+   VectorConstantCoefficient ccoeff(cvec);
+
+   // 1 = bottom, 2 = right (the OUTFLOW, c.n > 0), 3 = top, 4 = left
+   const int na = mesh.bdr_attributes.Max();
+   Array<int> all(na), not_out(na), out(na);
+   all = 1; not_out = 1; out = 0;
+   not_out[1] = 0; out[1] = 1;
+   Array<int> &weak = (arm == Outflow::Dirichlet) ? all : not_out;
+
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   // Read for its MARKER: this is what puts the flux constraint -- and so the
+   // trace unknown in the flux row, and so the one-sided constraint row -- on
+   // those attributes. The Dirichlet arm gets NONE, and that is not an
+   // omission: the datum arrives as <g, v.n> on the flux load, and a
+   // constraint row on the same face would add <uhat, v.n> beside it and
+   // count the boundary potential twice. Measured: 8.4e-02 with both.
+   if (arm != Outflow::Dirichlet)
+   {
+      B->AddBdrFaceIntegrator(
+         new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)), out);
+   }
+
+   NonlinearForm *Mnl_p = darcy.GetPotentialMassNonlinearForm();
+   Mnl_p->AddDomainIntegrator(new MassIntegrator(zero));
+   Mnl_p->AddDomainIntegrator(new ConservativeConvectionIntegrator(ccoeff));
+   Mnl_p->AddInteriorFaceIntegrator(new HDGConvectionUpwindedIntegrator(ccoeff));
+   Mnl_p->AddBdrFaceIntegrator(new HDGConvectionUpwindedIntegrator(ccoeff));
+   Mnl_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+   Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+
+   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(fcoeff));
+   darcy.GetFluxRHS()->AddBdrFaceIntegrator(
+      new VectorBoundaryFluxLFIntegrator(pcoeff), weak);
+   darcy.GetPotentialRHS()->AddBdrFaceIntegrator(
+      new BoundaryFlowIntegrator(mpcoeff, ccoeff, +1.0), weak);
+
+   Array<int> ess_flux;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+
+   if (arm == Outflow::Prescribed)
+   {
+      // The repair the pnavierstokes note names first: the prescribed
+      // numerical flux as a LINEAR FORM ON THE TRACE. It has to follow
+      // EnableHybridization(), which is what makes the constraint space.
+      darcy.GetTraceRHS()->AddBoundaryIntegrator(
+         new BoundaryNormalLFIntegrator(qcoeff, 2), out);
+   }
+
+   DarcyHybridization *dh = darcy.GetHybridization();
+   dh->EnableNPC();
+
+   darcy.Assemble();
+   darcy.Finalize();
+
+   BlockVector b(darcy.GetOffsets()), x(darcy.GetOffsets());
+   b = 0.0;
+   darcy.GetFluxRHS()->Assemble();
+   darcy.GetPotentialRHS()->Assemble();
+   b.GetBlock(0) -= *darcy.GetFluxRHS();
+   b.GetBlock(1) -= *darcy.GetPotentialRHS();
+   b.GetBlock(0).SyncAliasMemory(b);
+   b.GetBlock(1).SyncAliasMemory(b);
+
+   x = 1.0;
+   Vector x_tr(Mh.GetVSize());
+   x_tr = 0.0;
+
+   BlockVector r(darcy.GetOffsets());
+   Vector r_tr, b_tr, dtr;
+   dh->NPCResidual(b, x, x_tr, r, r_tr);
+   Operator &S = dh->NPCGradient(x, x_tr);
+   dh->NPCReduce(r, r_tr, b_tr);
+
+   dtr.SetSize(b_tr.Size());
+   dtr = 0.0;
+   SparseMatrix *Sm = dynamic_cast<SparseMatrix*>(&S);
+   REQUIRE(Sm != nullptr);
+#ifdef MFEM_USE_SUITESPARSE
+   UMFPackSolver umf(*Sm);
+   umf.Mult(b_tr, dtr);
+#else
+   GSSmoother prec(*Sm);
+   GMRESSolver gmres;
+   gmres.SetOperator(S);
+   gmres.SetPreconditioner(prec);
+   gmres.SetKDim(200);
+   gmres.SetMaxIter(5000);
+   gmres.SetRelTol(1e-14);
+   gmres.SetAbsTol(0.0);
+   gmres.SetPrintLevel(-1);
+   gmres.Mult(b_tr, dtr);
+#endif
+
+   BlockVector dx(darcy.GetOffsets());
+   dx = 0.0;
+   dh->NPCRecover(r, dtr, dx);
+   x += dx;
+   REQUIRE(x.CheckFinite() == 0);
+
+   GridFunction p(&Wh);
+   p.MakeRef(&Wh, x.GetBlock(1), 0);
+   return p.ComputeL2Error(pcoeff);
+}
+
+} // namespace darcy_outflow_trace
+
+TEST_CASE("A non-essential boundary trace with no datum imposes zero flux",
+          "[DarcyForm][DarcyHybridization][NonlinearDarcy][HDG][NPC]")
+{
+   using namespace darcy_outflow_trace;
+
+   SECTION("the datum on every attribute is exact")
+   {
+      // The control, and it is also the configuration a caller following
+      // convdiff's default reaches: weak Dirichlet everywhere, trace
+      // non-essential everywhere, and the solution not zero on any of it.
+      for (int n : {4, 8})
+      {
+         const real_t err = Solve(Outflow::Dirichlet, 2, n);
+         CAPTURE(n, err);
+         REQUIRE(err < 1e-10);
+      }
+   }
+
+   SECTION("leaving the outflow constrained and undetermined is not")
+   {
+      // The pnavierstokes shape, in a scalar problem. It does NOT converge
+      // with the mesh -- the error is the same to three digits at 4x4 and
+      // 8x8 -- which is what separates a wrong boundary condition from a
+      // discretisation error and is why refining cannot rescue it.
+      const real_t e4 = Solve(Outflow::Constrained, 2, 4);
+      const real_t e8 = Solve(Outflow::Constrained, 2, 8);
+      CAPTURE(e4, e8);
+      REQUIRE(e4 > 1e-3);
+      REQUIRE(e8 > 1e-3);
+      REQUIRE(fabs(e4 - e8) / e4 < 0.05);
+   }
+
+   SECTION("and the prescribed numerical flux on the trace load repairs it")
+   {
+      // Same operator as the section above, one linear form added. That is
+      // the whole difference, and it is the route DarcyForm::GetTraceRHS()
+      // exists for.
+      for (int n : {4, 8})
+      {
+         const real_t err = Solve(Outflow::Prescribed, 2, n);
+         CAPTURE(n, err);
+         REQUIRE(err < 1e-10);
+      }
    }
 }

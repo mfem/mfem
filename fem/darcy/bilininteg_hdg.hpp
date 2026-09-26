@@ -13,8 +13,11 @@
 #define MFEM_BILININTEG_HDG
 
 #include "../bilininteg.hpp"
+#include "../lininteg.hpp"
 
 #include <vector>
+
+namespace mfem { class ParMesh; }
 
 namespace mfem
 {
@@ -57,6 +60,26 @@ public:
    const IntegrationRule &GetHDGFaceIntRule(
       const FiniteElement &trace_el, const FiniteElement &el1,
       const FiniteElement &el2, FaceElementTransformations &Trans) const;
+
+   /** @brief The rule the SINGLE-SIDE AssembleHDGFaceMatrix() integrates
+       @a side of this face at.
+
+       A separate overload for the same reason HDGDiffusionIntegrator has one:
+       the one-sided routine takes the max over ONE element and the trace, and
+       its OrderW() from that side's element alone, so on a mesh whose two
+       neighbours differ in order the two rules are genuinely different. The
+       side matters here where it does not for the diffusion form, OrderW()
+       being the one term that is a property of an element rather than of an
+       order.
+
+       ONE SOURCE OF TRUTH, and this one arrived late: the expression lived
+       inline in the one-sided AssembleHDGFaceMatrix() while the two-sided
+       twin had already been lifted, so the batched SHARED-face pass -- which
+       is the one-sided route on a partition boundary -- had nothing to ask
+       and would have had to copy it. */
+   const IntegrationRule &GetHDGFaceIntRule(
+      int side, const FiniteElement &trace_el, const FiniteElement &el,
+      FaceElementTransformations &Trans) const;
 
    void AssembleHDGFaceMatrix(const FiniteElement &trace_el,
                               const FiniteElement &el1,
@@ -119,6 +142,26 @@ public:
    const IntegrationRule &GetHDGFaceIntRule(
       const FiniteElement &trace_el, const FiniteElement &el1,
       const FiniteElement &el2, FaceElementTransformations &Trans) const;
+
+   /** @brief The rule the SINGLE-SIDE AssembleHDGFaceMatrix() integrates
+       @a side of this face at.
+
+       A separate overload for the same reason HDGDiffusionIntegrator has one:
+       the one-sided routine takes the max over ONE element and the trace, and
+       its OrderW() from that side's element alone, so on a mesh whose two
+       neighbours differ in order the two rules are genuinely different. The
+       side matters here where it does not for the diffusion form, OrderW()
+       being the one term that is a property of an element rather than of an
+       order.
+
+       ONE SOURCE OF TRUTH, and this one arrived late: the expression lived
+       inline in the one-sided AssembleHDGFaceMatrix() while the two-sided
+       twin had already been lifted, so the batched SHARED-face pass -- which
+       is the one-sided route on a partition boundary -- had nothing to ask
+       and would have had to copy it. */
+   const IntegrationRule &GetHDGFaceIntRule(
+      int side, const FiniteElement &trace_el, const FiniteElement &el,
+      FaceElementTransformations &Trans) const;
 
    void AssembleHDGFaceMatrix(const FiniteElement &trace_el,
                               const FiniteElement &el1,
@@ -203,8 +246,9 @@ public:
     INTERIOR-face matrices: every face's matrix in one mfem::forall instead of
     one host call per face.
 
-    Roadmap: step 2 of doc/HDG-DEVICE-OFFLOAD.md, and the first kernel of the
-    five. The face term reduces to two scalars per quadrature point -- the
+    The first of the five device kernels this directory grew, and the one the
+    other four were shaped after. The face term reduces to two scalars per
+    quadrature point -- the
     stabilization weight on each side, which absorbs the coefficient, the
     HDGStabilization hook and the geometry -- and a set of outer products in
     the trace and element shapes. The outer products are O(NQ*SZ^2) against
@@ -251,7 +295,10 @@ void HDGDiffusionFaceMatricesBatched(const FiniteElementSpace &tr_fes,
     @note E, G and H are written per face and race with nothing. D ACCUMULATES
           per element, and two faces of the same element collide, so it goes
           through AtomicAdd -- which is why this needs no colouring where the
-          host loop does.
+          host loop does. **And why D is not bit-reproducible run to run on a
+          device**: measured 3.5e-16 to 4.7e-16 relative between runs on an
+          RTX 2070 SUPER, the only batched route that varies at all; see
+          DarcyHybridization::SetAssemblyMode().
     @note @a Df_data is added to and must be zeroed by the caller;
           @a E_data, @a G_data and @a H_data are overwritten.
 
@@ -299,7 +346,8 @@ void HDGDiffusionFaceMatricesBatched(const FiniteElementSpace &tr_fes,
 
     **The vdim > 1 case was TWO refusals and the plan recorded one.**
     HDGFaceSpacesCanBatch()'s predecessor rejected `vdim != 1` outright, and
-    doc/HDG-DEVICE-OFFLOAD.md filed that as the whole of the item. Measured:
+    the plan that asked for this filed that as the whole of the item.
+    Measured:
     relaxing the vdim test alone leaves the kernel refused on every system,
     because at vdim > 1 the only shape any caller installs is a
     VectorBlockDiagonalIntegrator and the kind test reported that Unsupported.
@@ -396,9 +444,13 @@ bool HDGFaceScatterCanBatch(const FiniteElementSpace &tr_fes,
           So 2-6% slower, and the sign is the same in all nine pairs even
           though the magnitude is inside the run-to-run spread. What the
           vdim > 1 path buys is that a system's face constraint is
-          EXPRESSIBLE on a device at all, which is the gate
-          doc/HDG-DEVICE-OFFLOAD.md sets for every step of it: nothing here
-          pays until the whole chain is device-resident. */
+          EXPRESSIBLE on a device at all. **That is the standing gate on
+          every device step in this directory and it is worth restating
+          wherever one is measured: nothing here pays until the whole chain
+          is device-resident**, because a kernel whose neighbours are on the
+          host pays more in transfer than it saves. Measured end to end by
+          miniapps/hdg/hdgdevice, the crossover is between 1024 and 4096
+          elements -- below it every device setting is a loss. */
 void HDGFaceScatterBatched(const FiniteElementSpace &tr_fes,
                            const FiniteElementSpace &el_fes,
                            const Array<BilinearFormIntegrator*> &integs,
@@ -576,6 +628,74 @@ void HDGBdrFaceScatterBatched(const FiniteElementSpace &tr_fes,
                               const Array<int> &Df_offsets,
                               Vector &E_data, Vector &G_data,
                               Vector &H_data, Vector &Df_data);
+
+#ifdef MFEM_USE_MPI
+
+/** @brief Whether HDGSharedFaceScatterBatched() can take @a integs on
+    @a face_list, the local indices of this rank's shared faces.
+
+    The same three questions HDGFaceScatterCanBatch() asks -- the spaces, a
+    constant stabilization, one rule across the list -- with the rule taken
+    from the ONE-SIDED accessor, which is what the routine being replaced
+    calls. */
+bool HDGSharedFaceScatterCanBatch(const FiniteElementSpace &tr_fes,
+                                  const FiniteElementSpace &el_fes,
+                                  ParMesh &pmesh,
+                                  const Array<BilinearFormIntegrator*> &integs,
+                                  const Array<int> &face_list);
+
+/** @brief The HDG constraint on this rank's SHARED faces, scattered straight
+    into E, G, H and D.
+
+    The third of the three face kernels, and the one a refusal on
+    DarcyHybridization::CanBatchPotFaceAssembly() predicted would need
+    machinery neither of the other two has. It needs none: a shared face is
+    one-sided from this rank, its E and G slots are sized for one element by
+    AllocEG(), and the per-face route it replaces --
+    ComputeAndAssemblePotFaceMatrix()'s shared branch, driven by
+    ParDarcyForm::AssemblePotHDGSharedFaces() -- reaches it through the
+    single-side AssembleHDGFaceMatrix(int side, ...). So the SCATTER is the
+    boundary kernel's, byte for byte, and only the weights and the
+    transformation source differ.
+
+    **The weights are the interior form's, halved, and NOT the boundary
+    form's**, which is the one place reading the boundary twin would have
+    misled. A shared FaceElementTransformations carries Elem2No >= 0 -- the
+    neighbour's shifted index -- so the one-sided routines take their interior
+    branch: the convection forms' trace weight is (b - a) here where a genuine
+    boundary takes b (centred) or 2b (upwinded). The other rank's own pass
+    sees the opposite normal and contributes (b + a), and the global assembly
+    sums the two into the interior kernel's whole-face weight.
+
+    **What that sum makes observable, and what it hides, was measured rather
+    than assumed, and the answer differs between the two forms.** Substituting
+    the boundary expression here fails the UPWINDED arm of
+    "The batched HDG shared-face kernel assembles the partition boundary" at
+    every order and mesh, by 0.27 to 0.71 against a tolerance of 1e-11 -- 2b
+    from each rank is 4b where the face wants 2b. It does NOT fail the CENTRED
+    arm, and that is arithmetic rather than a gap in the case: b from each rank
+    is 2b, which is exactly (b - a) + (b + a). For the centred form the SPLIT of
+    a face's trace weight between the two ranks is invisible to anything that
+    reads the assembled operator, and only the sum is real. The weight written
+    here is still the per-face route's, because agreeing with the routine being
+    replaced block by block is cheaper than depending on that cancellation --
+    and the case pins it through a substitution that does change the sum
+    (halving it fails 6 of 6 centred sections).
+
+    @a face_list holds LOCAL face indices, so E_offsets, H_offsets and
+    Df_offsets are indexed as they are everywhere else. */
+void HDGSharedFaceScatterBatched(const FiniteElementSpace &tr_fes,
+                                 const FiniteElementSpace &el_fes,
+                                 ParMesh &pmesh,
+                                 const Array<BilinearFormIntegrator*> &integs,
+                                 const Array<int> &face_list,
+                                 const Array<int> &E_offsets,
+                                 const Array<int> &H_offsets,
+                                 const Array<int> &Df_offsets,
+                                 Vector &E_data, Vector &G_data,
+                                 Vector &H_data, Vector &Df_data);
+
+#endif // MFEM_USE_MPI
 
 void HDGDiffusionFaceScatterBatched(const FiniteElementSpace &tr_fes,
                                     const FiniteElementSpace &el_fes,
@@ -840,6 +960,243 @@ public:
                                Vector *d_energy = NULL) override;
 };
 
+/** @brief The flux components a restricted integrator carries, or NULL when
+    @a bfi is not one of them.
+
+    ONE place that knows which classes below are "restricted", so that
+    DarcyForm and DarcyHybridization ask the same question rather than each
+    keeping its own list of types to try. */
+const Array<int> *GetRestrictedFluxComponents(const BilinearFormIntegrator
+                                              *bfi);
+
+/** @brief Check a flux component list against a space dimension: non-empty or
+    empty, strictly increasing, and every entry in [0, @a sdim).
+
+    Strictly increasing rather than merely distinct, because the component
+    order IS the layout of the flux space: component @a c of the space is the
+    physical direction `comps[c]`, and two lists that are permutations of each
+    other describe different spaces. Aborts with a message naming @a what. */
+void CheckFluxComponents(const Array<int> &comps, int sdim, const char *what);
+
+/** @brief The divergence of a flux that carries only SOME of the Cartesian
+    directions,
+    $$ \Big(Q \sum_{d \in S} \partial_d u_d,\ v\Big), $$
+    for a scalar-range flux space of `vdim = |S|` whose component @a c is the
+    physical direction `S[c]`.
+
+    **What this is for, and why a small coefficient is not the answer.**
+    DarcyForm's flux mass is a VectorMassIntegrator$(1/\kappa)$, so a direction
+    in which the medium does not diffuse asks for an infinite coefficient. A
+    kinetic equation whose collision operator diffuses in the velocity
+    coordinates only is exactly that: along the field line the operator is pure
+    advection, so the diffusion tensor carries a structural zero eigenvalue at
+    every point and permanently, not in some limit. Floored, the answer is
+    reported insensitive to $\kappa$ over eight decades and then breaks -- there
+    is a window in which it is right and a cliff below it, and a floored
+    stabilization moves the cliff and turns an astronomical failure into a
+    plausible-looking one. The fix is a flux unknown that does not exist in that
+    direction, which is what this and RestrictedNormalTraceJumpIntegrator build.
+
+    **It is a SLICE of the full block, and that is arithmetic rather than a
+    claim.** MFEM lays a scalar-range vector space out component-outermost, so
+    column block @a d of VectorDivergenceIntegrator's element matrix is exactly
+    $(Q\,\partial_d u_d, v)$. Measured against DerivativeIntegrator(1, d) forced
+    onto the same rule: `max|slice - DerivativeIntegrator(d)| = 0` in both
+    components on a 2-D quad. So this DELEGATES and slices rather than
+    reproducing the loop -- the base's rule, its adjugate and its `dim != sdim`
+    scaling cannot drift from a copy that does not exist, which is the
+    one-source-of-truth argument the batched kernels in this file make about
+    quadrature rules.
+
+    The cost of delegating is the $|S|/\mathrm{sdim}$ of the block that is
+    thrown away. B is assembled once, so that is a one-off; a native loop is
+    available the day it is not.
+
+    @note `|S| == sdim` is the identity and is supported deliberately, so that
+          a test can run the wrapper against the stock integrator on the same
+          problem and require them equal. Measured: bit-identical.
+    @note A VECTOR-range (RT or broken-RT) flux is REFUSED. Its components are
+          intrinsic to the element and there is no column block to drop; the
+          whole idea only makes sense for a scalar-range space carrying one
+          basis per direction. */
+class RestrictedVectorDivergenceIntegrator : public BilinearFormIntegrator
+{
+   Array<int> comps;
+   VectorDivergenceIntegrator base;
+#ifndef MFEM_THREAD_SAFE
+   DenseMatrix full;
+#endif
+
+public:
+   RestrictedVectorDivergenceIntegrator(const Array<int> &comps_)
+   { comps_.Copy(comps); }
+   RestrictedVectorDivergenceIntegrator(const Array<int> &comps_, Coefficient &q)
+      : base(q) { comps_.Copy(comps); }
+
+   /// The physical directions the flux carries, in the space's own order.
+   const Array<int> &GetFluxComponents() const { return comps; }
+
+   /// The scalar coefficient handed to the base, or null.
+   Coefficient *GetCoefficient() const { return base.GetCoefficient(); }
+
+   /// Forwarded, so a caller-set rule reaches the integrator that uses it.
+   void SetIntRule(const IntegrationRule *ir) override
+   { BilinearFormIntegrator::SetIntRule(ir); base.SetIntRule(ir); }
+
+   void AssembleElementMatrix2(const FiniteElement &trial_fe,
+                               const FiniteElement &test_fe,
+                               ElementTransformation &Trans,
+                               DenseMatrix &elmat) override;
+};
+
+/** @brief The normal trace of a flux that carries only SOME of the Cartesian
+    directions,
+    $$ \Big\langle \lambda,\ \sum_{d \in S} u_d n_d \Big\rangle, $$
+    the constraint matching RestrictedVectorDivergenceIntegrator.
+
+    A ROW slice of NormalTraceJumpIntegrator, by the same argument and with the
+    same delegation: its scalar-range branch accumulates
+    `elmat(i + d*ndof1, j) += shape1(i) face_shape(j) normal(d)` and the
+    element-2 block the same at an offset of `dim*ndof1`, so the rows belonging
+    to direction @a d are exactly $\langle \lambda, u_d n_d \rangle$.
+
+    **The two offsets are the whole content of the class**, and getting them
+    wrong is silent: DarcyHybridization::AssembleCtFaceMatrix() places
+    element 2 at `hat_size_1`, which is `ndof1*|S|`, while the base placed it
+    at `ndof1*sdim`. Handed the unrestricted block at `|S| < sdim` the
+    hybridization therefore reads element 2's rows out of element 1's SECOND
+    COMPONENT -- measured on a problem whose exact answer is in the discrete
+    space, it returns `err_p = 6.8e-01` against a correct `1.5e-15`, finite,
+    with no abort anywhere. That is why the shape guards in
+    AssembleDivMatrix() and AssembleCtFaceMatrix() exist regardless of this
+    class.
+
+    @note The same object serves the interior and the boundary faces:
+          DarcyForm::Assemble() installs the flux constraint integrator it was
+          given as the boundary constraint on the attributes carrying a face
+          integrator on B. A boundary face has `ndof2 == 0` and the base sizes
+          for it, so nothing here is conditional on which it is.
+    @note A VECTOR-range flux is REFUSED, for the reason given on
+          RestrictedVectorDivergenceIntegrator. */
+class RestrictedNormalTraceJumpIntegrator : public BilinearFormIntegrator
+{
+   Array<int> comps;
+   NormalTraceJumpIntegrator base;
+#ifndef MFEM_THREAD_SAFE
+   DenseMatrix full;
+#endif
+
+public:
+   RestrictedNormalTraceJumpIntegrator(const Array<int> &comps_,
+                                       real_t sign_ = 1.)
+      : base(sign_) { comps_.Copy(comps); }
+
+   /// The physical directions the flux carries, in the space's own order.
+   const Array<int> &GetFluxComponents() const { return comps; }
+
+   /// Forwarded, so a caller-set rule reaches the integrator that uses it.
+   void SetIntRule(const IntegrationRule *ir) override
+   { BilinearFormIntegrator::SetIntRule(ir); base.SetIntRule(ir); }
+
+   using BilinearFormIntegrator::AssembleFaceMatrix;
+   void AssembleFaceMatrix(const FiniteElement &trial_face_fe,
+                           const FiniteElement &test_fe1,
+                           const FiniteElement &test_fe2,
+                           FaceElementTransformations &Trans,
+                           DenseMatrix &elmat) override;
+};
+
+/** @brief The boundary term $\langle g,\ \sum_{d \in S} v_d n_d \rangle$ of the
+    FLUX load, for a flux space carrying only the directions in @a S.
+
+    The third member of the restricted family, and the one that decides whether
+    a restricted flux can take its Dirichlet datum WEAKLY. The other two make
+    the operator right on a non-essential trace; this makes the load right, and
+    without it the two cannot be used together at all.
+
+    **It is a row slice, by the same delegation argument the other two make.**
+    VectorBoundaryFluxLFIntegrator's scalar-coefficient branch accumulates
+    `elvect(dof*k + j) += w nor(k) shape(j)`, so the entries belonging to
+    direction @a d are exactly $\langle g, v_d n_d \rangle$ and the slice is
+    contiguous.
+
+    **Why it has to exist, measured rather than argued.** That integrator sizes
+    its element vector `dim*dof` from the ELEMENT dimension while the flux space
+    owns `|S|*dof` vdofs, and LinearForm::Assemble() hands the two to
+    Vector::AddElementVector(), which reads the first `|S|*dof` entries and
+    returns. At `|S| < dim` the load therefore lands in the wrong direction --
+    the k = 0 block, i.e. $n_x$ -- with no abort and no NaN. On a problem whose
+    discrete answer is exact (p = xy + y^2 on the unit square, diffusion in y
+    only, weak Dirichlet on every attribute, order 2 on 4x4 quads) it returns
+    `err_p = 9.3e-01` where this class returns `2.1e-15`. That is the same
+    `dim` versus `vdim` confusion RestrictedNormalTraceJumpIntegrator's
+    doxygen records for the constraint, in a third place, and it is silent for
+    the same reason.
+
+    **And it is what makes a genuine outflow work.** With no flux component
+    along the outflow normal there is nothing for the one-sided constraint row
+    to impose -- the row is the upwinded convective one alone, which reads
+    $\hat u = u_h$ -- so the outflow needs no datum, no constraint and no
+    special treatment. Measured on the problem above with the outflow at
+    x = 1 given, in turn, the Dirichlet datum, nothing at all, and a flux
+    constraint with nothing at all: **2.1139e-15 in all three, bit-identical**.
+    A flux that DOES carry the outflow normal has no such luck and needs the
+    prescribed numerical flux on DarcyForm::GetTraceRHS(); see there.
+
+    @note A VECTOR-valued datum is REFUSED. The base interleaves it as
+          `(v*dim + k)*dof + j`, so a vector datum on a restricted space is a
+          different expression rather than a slice, and nothing asks for one.
+    @note A VECTOR-range (RT or broken-RT) flux is REFUSED, for the reason
+          given on RestrictedVectorDivergenceIntegrator. */
+class RestrictedVectorBoundaryFluxLFIntegrator : public LinearFormIntegrator
+{
+   Array<int> comps;
+   VectorBoundaryFluxLFIntegrator base;
+#ifndef MFEM_THREAD_SAFE
+   Vector full;
+#endif
+
+public:
+   RestrictedVectorBoundaryFluxLFIntegrator(const Array<int> &comps_,
+                                            Coefficient &f, real_t s = 1.0)
+      : base(f, s) { comps_.Copy(comps); }
+
+   /// The physical directions the flux carries, in the space's own order.
+   const Array<int> &GetFluxComponents() const { return comps; }
+
+   /// Forwarded, so a caller-set rule reaches the integrator that uses it.
+   void SetIntRule(const IntegrationRule *ir) override
+   { LinearFormIntegrator::SetIntRule(ir); base.SetIntRule(ir); }
+
+   /** @brief Refused: the datum belongs on the faces, where the normal is.
+
+       LinearForm::Assemble() reaches this overload from
+       AddBoundaryIntegrator() and the face one from AddBdrFaceIntegrator();
+       a flux space here is L2, so it is the second that a caller wants and
+       the first would silently assemble nothing useful. */
+   void AssembleRHSElementVect(const FiniteElement &el,
+                               ElementTransformation &Tr,
+                               Vector &elvect) override;
+
+   void AssembleRHSElementVect(const FiniteElement &el,
+                               FaceElementTransformations &Tr,
+                               Vector &elvect) override;
+
+   using LinearFormIntegrator::AssembleRHSElementVect;
+};
+
+class LinearForm;
+
+/** @brief Refuse a flux load that is not restriction-aware, naming the repair.
+
+    Called by DarcyForm::Assemble() when the flux space carries fewer
+    components than the mesh has dimensions. Precise rather than general on
+    purpose: VectorBoundaryFluxLFIntegrator is the one class in the tree that
+    is wrong in this configuration and is the one every caller reaches for,
+    `miniapps/hdg/convdiff.cpp` included, so naming it is worth more than a
+    predicate over everything a caller might write. */
+void CheckRestrictedFluxLoad(LinearForm *b_u, int vdim, int sdim);
+
 /** @brief Whether HDGNLFaceGradScatterBatched() can take these integrators.
 
     False means the caller keeps its per-element-face loop, not that anything
@@ -858,12 +1215,17 @@ public:
     * @a neq == 1 wherever an HDGDiffusionIntegrator is present, since that
       integrator is scalar and a system wraps it in a
       VectorBlockDiagonalIntegrator, which the kernel does not look inside. */
+/** The optional @a pmesh says the list is this rank's SHARED faces: one pair
+    per face rather than two, side 0 only, and the transformations from the
+    ParMesh. NULL -- the default -- is the interior list and the serial path,
+    which is then provably the code it always was. */
 bool HDGNLFaceGradCanBatch(const FiniteElementSpace &tr_fes,
                            const FiniteElementSpace &el_fes,
                            const FiniteElementSpace *fl_fes,
                            const Array<NonlinearFormIntegrator*> &integs,
                            const Array<BlockNonlinearFormIntegrator*> &bintegs,
-                           const Array<int> &face_list);
+                           const Array<int> &face_list,
+                           ParMesh *pmesh = NULL);
 
 /** @brief The STATE-CARRYING HDG face constraint GRADIENT, for every
     (element, face) pair at once, scattered straight into D, E, G and H.
@@ -949,7 +1311,8 @@ void HDGNLFaceGradScatterBatched(
    const Vector &el_state, const Vector &tr_state,
    const Array<int> &D_off, const Array<int> &E_off,
    const Array<int> &G_off, const Array<int> &H_off,
-   Vector &Df_data, Vector &E_data, Vector &G_data, Vector &H_data);
+   Vector &Df_data, Vector &E_data, Vector &G_data, Vector &H_data,
+   ParMesh *pmesh = NULL);
 
 /** @brief The RESIDUAL counterpart of HDGNLFaceGradScatterBatched(): every
     interior face's nonlinear constraint contribution to the potential row and
@@ -982,7 +1345,7 @@ bool HDGNLFaceResidualCanBatch(
    const FiniteElementSpace *fl_fes,
    const Array<NonlinearFormIntegrator*> &integs,
    const Array<BlockNonlinearFormIntegrator*> &bintegs,
-   const Array<int> &face_list);
+   const Array<int> &face_list, ParMesh *pmesh = NULL);
 
 void HDGNLFaceResidualBatched(
    const FiniteElementSpace &tr_fes, const FiniteElementSpace &el_fes,
@@ -991,7 +1354,7 @@ void HDGNLFaceResidualBatched(
    const Array<BlockNonlinearFormIntegrator*> &bintegs,
    const Array<int> &face_list,
    const Vector &el_state, const Vector &tr_state,
-   Vector &r_el, Vector &r_tr);
+   Vector &r_el, Vector &r_tr, ParMesh *pmesh = NULL);
 
 }
 

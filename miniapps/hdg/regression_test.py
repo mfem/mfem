@@ -16,7 +16,15 @@ class bcolors:
 
 tol = 1e-4
 def equal(a, b):
-	return abs(a - b) / (abs(a) + abs(b)) < tol
+	# Both exactly zero is equality and not a division. A flux space that
+	# carries NO direction reports || q_h - q_ex || / || q_ex || = 0 exactly,
+	# and the relative test cannot be formed on it -- before this the harness
+	# died with a ZeroDivisionError mid-suite, which reads as a broken script
+	# rather than as a reference it cannot compare.
+	d = abs(a) + abs(b)
+	if d == 0.:
+		return a == b
+	return abs(a - b) / d < tol
 
 print('Running Regression Testing:')
 parallel = False
@@ -114,6 +122,7 @@ for i, filename in enumerate(filenames):
 	nonlin_diff = get_ref_option(filename, '--nonlinear-diffusion')
 	npc = get_ref_option(filename, '--npc')
 	postproc = get_ref_option(filename, '--postprocess')
+	ofl = get_ref_option(filename, '--free-outflow')
 
 	def get_ref_param(file, param, default=""):
 		ref_out = subprocess.getoutput("grep '^   "+param+"' "+file+" | cut -d ' ' -f 5")
@@ -149,6 +158,11 @@ for i, filename in enumerate(filenames):
 	tf = float(get_ref_param(filename, '--time-final', "1"))
 	nt = int(get_ref_param(filename, '--ntimesteps', "0"))
 	ode = int(get_ref_param(filename, '--ode-solver', "1"))
+	# The flux components. Defaults to the miniapp's own, so every reference
+	# written before it existed reconstructs the command it always did. -fc is
+	# a STRING and an empty one means "all of them", which is what
+	# get_ref_param returns for a line the miniapp printed with no value.
+	fc = str(get_ref_param(filename, '--flux-components', ""))
 
 	file = open(filename, "r")
 	ref_out = file.readlines()
@@ -284,6 +298,11 @@ for i, filename in enumerate(filenames):
 	# is the local solver's noise floor, not the discretisation's.
 	if rtol > 0.:
 		command_line += f' -rtol {rtol}'
+	if len(fc) > 0:
+		command_line += f' -fc {fc}'
+	if ofl:
+		command_line += ' -ofl'
+
 	# A reference that records the ITERATIVE preconditioner is run with it
 	# forced, whether or not it says so as an option.
 	#

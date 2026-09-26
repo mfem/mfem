@@ -53,14 +53,27 @@ which is why the measurement goes into the code where they will meet it. And
 directed work still overrides this: when the caller asks for one of them, it
 gets done, as §4's first two pieces were.
 
-## The branch topology, because three sections turn on it
+## The branch topology, because four sections turn on it
 
 ```
 gf-hdg-dev  (trunk)
   |- gf-hdg-subdomains-dev     extension/lifting       -> its own PR
   |- gf-hdg-linearise-first    NPC  <-- this branch    -> its own PR
+  |    `- gf-interp-hdg-dev    interpolatory HDG       -> its own PR
   `- gf-hdg-p-adaptivity       per-face trace order    -> its own PR
 ```
+
+`gf-interp-hdg-dev` is the one DESCENDANT here rather than a sibling, and that
+is forced: its work is built on this branch's `LocalOpType`, batched local
+routes and block-nonlinear-integrator path. So §10 is the one section whose
+machinery lives downstream rather than sideways.
+
+**And it merges `gf-hdg-linearise-first`, not the trunk**, since 2026-09-25.
+Until then it merged the trunk, so everything lf gained after it branched --
+48 commits by then, §12 and §13 among them -- could never arrive, and this
+file had to say which of lf's sections were absent. lf merges the trunk, so the
+trunk still reaches it, one hop further out. On this branch every section here
+but §10 is lf's text, and §10 is this branch's own.
 
 **These are reviewed by upstream separately and are not merged into each
 other**, so a section whose machinery lives on a sibling is not blocked work —
@@ -194,13 +207,11 @@ two-directional exact solution is what would settle the general question**, and
 `anisodiff -p 11` on `gf-hdg-subdomains-dev` is the linear-diffusion shape of
 it — so this half belongs there.
 
-A library constraint bounding how far this can go:
-`MixedConductionNLFIntegrator`'s HDG face stabilization for more than one
-equation is `face_w * TauVar(e)`, one constant per equation through
-`SetVariableStabilization()`. It cannot express a stabilization depending on
-the state or the face normal. The Navier-Stokes driver sidesteps it by carrying
-the convective stabilization on the `NumericalFlux`; a *viscous* stabilization
-varying with direction could not.
+The library constraint that bounds how far this can go is no longer written
+here: one scalar per equation, no dependence on the state or the face normal,
+and what the Navier-Stokes driver does instead, are on
+`MixedConductionNLFIntegrator::SetVariableStabilization()`, which is where a
+caller meets it.
 
 ## 6. Functionals of the solution — DONE
 
@@ -242,89 +253,47 @@ built from, is §1's and not on this branch.
 
 ## 8. Time integration of the DAE
 
-**The integrators work.** `DarcyOperator` is a `TimeDependentOperator(IMPLICIT)`
-with `ImplicitSolve`; `convdiff`/`pconvdiff` have four ODE solvers behind
-`-ode` (backward Euler and three SDIRK, formally orders 1-4) and four transient
-problems. Problem 4 reproduces its recorded table exactly, both transient
-sample runs in the header run, the parallel miniapp matches the serial one to
-every printed digit and is rank-independent at 1, 2, 3 and 4 ranks, and `-npc`
-agrees with condensation digit-for-digit on problems 7 and 9 under `-ode` 1, 3
-and 4 -- a combination nothing had run before. Two defects were found and
-fixed earlier: the missing `SetTime()` on the exact-solution coefficients, and
-problem 4's exact solution spreading as `2s^2 + 4kt*pi/4` where the PDE
-requires `2s^2 + 4kt`.
+**The integrators work and problem 4 is verified.** `DarcyOperator` is a
+`TimeDependentOperator(IMPLICIT)` with `ImplicitSolve`; `convdiff` has four ODE
+solvers behind `-ode` (backward Euler and three SDIRK, formally orders 1–4) and
+four transient problems. Observed temporal orders 1, 2.00, 3 and 4, and order
+4 = `k+1` in space at `k = 3`; the table is in the header comment of
+`miniapps/hdg/convdiff.cpp`, which is where it belongs. Two defects found and
+fixed on the way: `convdiff` never called `SetTime()` on the exact-solution
+coefficients, so every transient error it had ever printed compared against
+`t = 0`; and problem 4's exact solution spread as `2σ² + 4kt·π/4` where the PDE
+requires `2σ² + 4kt`, so it solved no equation the miniapp poses.
 
-**Problems 5, 7 and 9 have now been checked.** 7 and 9 are sound and are
-temporal-study material: both manufacture the source with the `du/dt` term
-present (`ft = exp(t)*ux*uy`), which is exactly what problem 4 lacked, and both
-vanish on the whole boundary so their data is homogeneous and time-independent
--- they exercise the integrator but not the time-varying-datum path, and only
-problem 4 does both. **Problem 5 is not a verification problem and cannot be
-made into a reference**: `GetQFun` returns `v = 0` for `KovasznayFlow`, so
-`q_err` prints `inf` at every step, and its `GetTFun` ignores `t` -- it is the
-injection profile the loop re-projects and adds, not a solution -- so `t_err`
-climbs past 1. `equal(inf, inf)` is `nan < tol`, i.e. `False`, so even a
-byte-identical rerun would fail the comparator.
+**Correcting the first of those two, which this entry got wrong.** The error
+was not compared against `t = 0`. `gcoeff` is built unconditionally as
+`ProductCoefficient(-1., tcoeff)` and `ProductCoefficient::SetTime` propagates
+to its operands, so `tcoeff` was always being advanced — to the time
+`DarcyOperator` last set, which is the **stage** time `t + c_i·dt`. That
+distinction is the content of the defect, because it says which solvers are
+hit: backward Euler's one stage is at `c = 1` and is exactly unaffected, while
+`-ode 2`, `3` and `4` land at `c = 0.707`, `0.211` and `1 - a < 0`. And
+`pconvdiff` never had the fix at all until the trunk merge that brought this
+note.
 
-**And the order story is not what the miniapp's header said**; it is corrected
-in place there, with the numbers. The potential is the only field carrying a
-time derivative, so this is an index-1 DAE, and only backward Euler is stiffly
-accurate among the four -- for the three SDIRKs `b` is not the last row of `A`
-(`linalg/ode.cpp`). A DIRK has stage order 1, so **the flux is capped at second
-order in time whatever solver is chosen**, and `-ode 4` does not reach fourth
-order in the potential either: its rate peaks at 3.78 and falls to 2.62 by
-`nt = 512`. Measured by self-convergence in `dt` on a fixed mesh, which cancels
-the spatial error exactly. The previous "already at the spatial floor"
-explanation is **withdrawn**: holding `nt = 128` and refining `n = 48 -> 96`
-moves the answer 0.9%, so that point was better than 99% temporal.
-
-**The three blockers are gone and problems 7 and 9 now carry references.**
-Sixteen of them -- four per problem per arm, one per ODE solver -- came in with
-the trunk merge, along with the fixes that made them possible:
-`regression_test.py` reconstructs `-tf`, `-nt` and `-ode` like any other
-option and finds the solver line by its own text rather than at `[-4]`; and
-both miniapps now end a transient run with the two error lines a steady run
-ends with, so the comparator reads the same two lines for every reference in
-the suite. The `ValueError` crash on a transient reference file is gone with
-them.
-
-**And one more defect came out of it, on the trunk**: the error was taken at
-the LAST STAGE TIME of the step, `t + c_i*dt`, not at the end. This branch's
-own note that it was compared against `t = 0` is **withdrawn** -- `gcoeff` is
-`ProductCoefficient(-1., tcoeff)` and `ProductCoefficient::SetTime` propagates,
-so `tcoeff` was always advancing, to the wrong time. Backward Euler is exactly
-unaffected (`c = 1`); the three SDIRKs are not, and `-ode 4`'s last stage is at
-`c = 1 - a < 0`, before the step begins.
-
-The references are sized so they discriminate: `-tf 0.5 -nt 2` separates the
-four `-ode` answers by far more than the 1e-4 comparison (0.0557, 0.0191,
-0.0176, 0.0165 on problem 7), which the earlier draft of this section warned
-was the thing to get right -- at `n = 12`, order 2, `nt = 16` the same problem
-is spatially floored and all of `-ode` 2, 3 and 4 return `t_err` within 3e-6 of
-each other, a reference that could not fail if the integrator broke.
+**Problems 7 and 9 now carry transient references** — four each per arm,
+sixteen in all, one per ODE solver, at `-tf 0.5 -nt 2`, coarse enough that the
+four `-ode` answers are separated by far more than the suite's `1e-4`. They are
+the right two: `u = (exp(t) − 1)·ux·uy` is identically zero at `t = 0`, so the
+initial condition is exact in every space, and their data is homogeneous and
+time-independent.
 
 What is left:
 
-* **No unit coverage either, and there cannot be any as things stand.** No test
-  under `tests/unit` mentions `ImplicitSolve`, `ODESolver`, `SDIRK` or
-  `TimeDependentOperator`; `fem/darcy` contains no time-integration code at
-  all. The whole time advance is `miniapps/hdg/darcyop.cpp`, so the regression
-  suite is the only mechanism that can reach it -- which it now does, but at
-  the granularity of two printed error norms and an iteration count, not of an
-  assertion on a stage vector.
-* **A pure-diffusion transient problem is the missing piece**, and it would pay
-  twice: it is the well-conditioned temporal-order reference this suite wants,
-  and it is the only thing that would reach `convdiff`'s potential-reduction
-  branch, which is unreachable today (noted at the site).
-* **The DAE questions proper.** Stage-order reduction on the constraint is now
-  measured and is the cap above. Index and consistent initialisation of the
-  algebraic blocks are still open -- `x` starts with the potential projected
-  and the flux and trace at zero, which is inconsistent; it is harmless for the
-  solution, the old flux and trace entering `ImplicitSolve` only as an initial
-  guess, but nothing has checked what the DIRK stage combination of those
-  blocks means. Whether a stiffly accurate SDIRK would lift the flux cap is the
-  obvious next experiment and needs one new tableau, not new Darcy code.
-* ~~The `vdim == 1` refusal in the H(div) time mass~~ -- H(div), so not ours;
+* **Problem 5 is not a temporal study and never was** — `GetQFun` returns zero
+  for `KovasznayFlow`, so `q_err` prints `inf`, and its `GetTFun` ignores `t`.
+  Problem 4 is checked and has no reference; it is the only one with
+  time-varying boundary data.
+* **The DAE questions proper**: index, consistent initialisation of the
+  algebraic trace block — which problems 7 and 9 dodge by starting from zero
+  rather than answering — and stage-order reduction on the constraint under a
+  DIRK method. The last of these is measured: `convdiff.cpp`'s header comment
+  carries the self-convergence table showing the flux capped at `min(p, 2)`.
+* ~~The `vdim == 1` refusal in the H(div) time mass~~ — H(div), so not ours;
   `doc/HDG-HDIV-OPTIONAL.md` §3 has it.
 
 **ARKODE is present and not usable here**, which is worth knowing before
@@ -334,12 +303,8 @@ explicit `f(t, y)` — plus `LinSysSetup`/`LinSysSolve`, and runs its own Newton
 `DarcyOperator` defines **no `Mult` at all**, only `ImplicitSolve`, and cannot
 meaningfully define one, the trace block having no time derivative. Reaching
 ARKODE means either its mass-matrix/DAE facilities or a reformulation — the DAE
-questions above, not a wiring job. MFEM's own SDIRK methods give orders 1
-through 4 on an ODE; on THIS DAE they give 1, 2, 3 and 3-falling in the
-potential and never better than 2 in the flux, per the cap above -- so the
-argument "we already have 1 through 4, ARKODE would add nothing" is weaker
-than it reads, and a stiffly accurate tableau is the cheaper thing to try
-first.
+questions above, not a wiring job. MFEM's own SDIRK methods already give orders
+1 through 4.
 
 ## 9. Superconvergence at `k = 0` — the HHO-inspired methods
 
@@ -383,8 +348,8 @@ branch that built the thing. `gf-hdg-linearise-first`'s copy predicted exactly
 this ("true HERE and false there; it is a statement about this branch, not
 about the family") and the prediction went unactioned for want of anyone
 re-reading this file. The mechanism is visible in the history: lf's §10 was
-updated to point here, and this branch never received it because it merges the
-**trunk**, not lf.
+updated to point here, and this branch never received it because it merged the
+**trunk**, not lf -- which it no longer does; see the topology section.
 
 **What CCSZ-I does not give us** is in §6 of the plan and is a property of the
 method rather than a task: no nonlinear diffusion, no theory for systems, no
@@ -398,67 +363,175 @@ has not been true since stage 0.
 **Built**: `DarcyHybridization::NPCResidual/NPCGradient/NPCReduce/NPCRecover`,
 wrapped as `DarcyNPCOperator` + `DarcyNPCSolver`, serial and parallel, with
 `[NPC]` cases in `tests/unit/fem/test_darcy_npc.cpp` — including this tree's
-first `[Parallel]` Darcy test. `miniapps/hdg/navierstokes.cpp` is driven by it,
+first `[Parallel]` Darcy test. `NPCReduce()` and `NPCRecover()` have blocked
+forms taking one column per right-hand side, and `DarcyNPCSolver::ArrayMult()`
+composes them, for a bordered or adjoint solve applying one factored Jacobian
+to several right-hand sides known at once; `doc/HDG-ORDERING-API.md` §3.2a is
+the contract. `miniapps/hdg/navierstokes.cpp` is driven by it,
 and `convdiff`/`pconvdiff` expose it as `-npc`. **The mechanism and every
 measurement are in the code**, on `NPCResidual()`; `doc/HDG-ORDERING-API.md` §3
 is the API reference for a caller.
 
-The reference set exists — 23 serial and 23 parallel `*_npc.txt`. (The suite is
-165 + 132 on this branch; the count used to be quoted here as 152 + 121 and was
-overtaken twice, by the transient references and by this branch's own problem
-10, which is what a total written into prose does.) They compare the local nonlinear iteration count
+The reference set exists — 23 serial and 23 parallel `*_npc.txt`. (The suite
+is 160 + 129 on this branch; the count used to be quoted here as 152 + 121 and
+was overtaken by the sixteen transient references, which is what a total
+written into prose does.) They compare the local nonlinear iteration count
 as well as the solver, the Krylov count and the two error norms, without which
 an NPC reference would pass even if `-npc` became a no-op, both routes reaching
 the same discrete solution. NPC runs no local nonlinear solve, so the count is
 identically zero and the check fails loudly if the flag stops taking effect.
 
-What is left:
-
-Settled, and no longer open: **the H(div) refusal**, which is measured and
-stands for a better reason than the one it used to give, with
-`BrokenRT_FECollection` as the H(div)-shaped space that does work and is
-covered. It is also not ours by the scope note. The numbers are on
+**Nothing is left of this section, and it is kept only so commit messages
+citing "§11" land somewhere.** Everything that stood under "what is left" is
+built and pinned: the trace-assembled load (`DarcyForm::GetTraceRHS()`, third
+beside the flux and potential loads, carried by BOTH routes with no caller
+wiring), the regression case (`55465de4e9`), and the live face constraint
+(`DarcyForm::SetFaceConstraintMode(Live)`). The H(div) refusal is settled
+rather than open -- measured, with `BrokenRT_FECollection` as the H(div)-shaped
+space that does work, and not ours by the scope note; the numbers are on
 `NPCCheck()`.
 
-* ~~A trace-assembled load still has no slot~~ — **built.**
-  `DarcyForm::GetTraceRHS()` is the third load beside `GetFluxRHS()` and
-  `GetPotentialRHS()`, and **both routes carry it with no caller wiring**:
-  `DarcyHybridization::ReduceRHS()` adds `P^T b_λ` to the reduced right-hand
-  side and `NPCResidual()` subtracts it from the trace block, which is the
-  same convention read off `r = A x - b`. The sign, the API and the reason
-  the registration happens at construction rather than at `Assemble()` are on
-  the accessor; the pin is "A load on the skeleton reaches both routes" in
-  `tests/unit/fem/test_darcy_npc.cpp`, which compares VECTORS against the
-  hand-added answer because a wrong sign converges.
-* ~~A regression case is on offer and has not been taken~~ — **taken**, in
-  `55465de4e9`: "A transport barrier diverges without going non-finite",
-  `tests/unit/fem/test_darcy_npc.cpp:2441`. This entry outlived the commit
-  that closed it by two sessions, which is the reason for the scope note at
-  the top of this file about what markdown is for.
+**One thing that WAS open here is fixed, on the trunk, and one it uncovered
+is not.** The reduced (condense-then-linearise) operator advertised
+`Height() == c_fes.GetVSize()` while `Mult()` and `GetGradient()` consume
+and produce TRUE dofs, which on a nonconforming mesh is 512 invalid reads
+under valgrind and zero on three controls. `Finalize()` announces the right
+size now and `Mult()` checks both its arguments against it. **It is on
+`gf-hdg-dev` and merged out to all four descendants** -- `Finalize()`,
+`Mult()` and `ReduceRHS()` all predate every descendant and none of it has
+anything to do with NPC. `doc/HDG-ORDERING-API.md` §7 item 10 is the long
+form.
 
-## 12 and 13 exist on the parent branch and the code is NOT here
+The separate defect that uncovered is **fixed in serial** -- the
+element-major loops now expand a nonconforming master face onto its slaves;
+**see §13** for what is still open (parallel, and the batched kernels).
 
-Numbered so that a commit message on `gf-hdg-linearise-first` citing "§12" or
-"§13" lands somewhere, and stated as absences so nobody reads the gap as a
-numbering error.
+## 12. A flux that carries fewer directions than the mesh has
 
-**This branch descends from `gf-hdg-linearise-first` but MERGES THE TRUNK**,
-so anything committed on the parent after this branch left it can never
-arrive here through an ordinary merge. Both of these are that.
+**Built**, on the NPC path only: `RestrictedVectorDivergenceIntegrator` and
+`RestrictedNormalTraceJumpIntegrator` in `fem/darcy/bilininteg_hdg.hpp`, with
+`tests/unit/fem/test_darcy_restricted_flux.cpp` serial and parallel. Asked for
+by gffp, whose collision operator diffuses in the velocity coordinates only, so
+the parallel direction has a structural zero diffusion at every point and
+permanently — `VectorMassIntegrator(1/kappa)` asks for an infinite coefficient
+there and no floor is a limit, only a window. **The mechanism, the slice
+identity and every measurement are in the code**, on the two classes and on the
+guards in `AssembleDivMatrix()`, `ConstructC()` and `AssembleFluxMassMatrix()`.
 
-* **§12, a flux that carries fewer directions than the mesh has.**
-  `RestrictedVectorDivergenceIntegrator` and its siblings, asked for by gffp.
-  Checked rather than assumed: `git grep -l CheckRestrictedFluxConfiguration`
-  finds two files on the parent and **none here**.
-* **§13, a nonlinear face constraint on a mesh with hanging nodes.** The eight
-  element-major face loops expanding a nonconforming master onto its slave
-  sub-faces. `git grep -l GetNCMasterSlaves` finds two files on the parent and
-  **none here**, so the refusal §13 removed is still in force on this branch.
+`vdim = 0` — no flux unknown at all, i.e. pure HDG advection — needed nothing
+new and is pinned in the same file.
 
-Neither is owed here. If either is ever wanted, the route is the documented
-one -- lift to the trunk, then merge the trunk out -- and not a cherry-pick
-from the parent, whose patches are written against routines this branch's
-`darcyhybridization.cpp` has since diverged from.
+What is left:
+
+* ~~No miniapp and no regression reference~~ — **built.** `convdiff`/
+  `pconvdiff` problem **11**, `-fc` and `-ofl`, with six references per arm.
+  `p = x y + y^2` on the unit square, `c = (1,0)`, diffusion in `y`: degree 2
+  and so exact in the discrete spaces, `d_xx p = 0` so a flux that also
+  carries `x` solves the same problem, and NOT zero on the boundary, which is
+  what every other problem in the file fails to test. The arms are `xy` and
+  `y` (exact), `x` (the falsification — restricting to the direction the
+  problem does not diffuse in, 0.99 against 7e-16), `none` with `-k 0` (no
+  flux unknown at all, pure advection, exact) and the two `-ofl` arms below.
+  The problem is numbered 11 and not 10 because `gf-interp-hdg-dev` uses 10
+  and both branches merge into `meq-integration`.
+* **Only an axis-aligned subset of directions.** A general injection matrix is
+  a linear combination of directional derivatives rather than a column slice,
+  so it is not a wrapper. Nobody has asked for it.
+* ~~The weak Dirichlet route does not carry the restriction~~ — **built**:
+  `RestrictedVectorBoundaryFluxLFIntegrator`, the third member of the family.
+  `VectorBoundaryFluxLFIntegrator` sizes its element vector from the MESH
+  dimension while the space owns `|S|*dof`, and `Vector::AddElementVector()`
+  reads the first `|S|*dof` entries and returns, so the load landed in the
+  wrong direction with nothing to notice — 9.3e-01 where the restricted class
+  gives 2.1e-15. `DarcyForm::Assemble()` now refuses the stock class by name
+  when the flux space carries fewer components than the mesh. This is the
+  same `dim`-versus-`vdim` confusion the constraint had, in a third place.
+* ~~The reduced route refuses it~~ — **measured, and the refusal was POLICY.
+  Lifted.** Both halves went: `Mult()`'s, which guarded the nonlinear reduced
+  route, and `CheckRestrictedFluxConfiguration()`'s NPC clause, which guarded
+  the linear one. The condensation route solves a restricted flux and
+  reproduces NPC **to every printed digit** wherever the answer is above the
+  solver's noise floor, at orders 1 to 3 on 4x4 and 8x8.
+
+  **The discriminator is `-fc x`, and it is this section's own falsification
+  arm reused**: it restricts the flux to the direction the problem does not
+  diffuse in, so the discrete problem is a different and WRONG one, and the
+  routes agree on its wrong answer (0.991827 / 0.239953) to six digits. Two
+  routes agreeing on the RIGHT answer could be two routes both landing on an
+  exact solution; agreeing on a wrong one means they built the same operator.
+  At order 2 and above the exact arms differ at 1e-15 — two solvers' round-off
+  against an exact discrete solution, not a disagreement.
+
+  Six new references cover it, four nonlinear-reduced and two linear-reduced,
+  each checked to be RUN rather than skipped by perturbing it and requiring a
+  failure. `convdiff`/`pconvdiff` now ask `-fc` for `-dg -hb` and no longer for
+  `-npc`. The measurement is on `CheckRestrictedFluxConfiguration()`.
+* ~~A one-sided physical inflow/outflow trace is unbuilt~~ — **measured, and
+  it needed no library change for the case this section is about.** With no
+  flux component along the outflow normal the one-sided constraint row is the
+  upwinded convective one alone, which reads `uhat = u_h`: the transmissive
+  outflow, for free. `-fc y -ofl` is bit-identical to `-fc y`, because a datum
+  there contributes nothing anyway. A flux that DOES reach the outflow has no
+  such luck — `-fc xy -ofl` is 1.6 and does not converge with the mesh — and
+  the repair is the prescribed numerical flux on `DarcyForm::GetTraceRHS()`,
+  which already exists and is measured exact. Pinned by "A non-essential
+  boundary trace with no datum imposes zero flux" in
+  `tests/unit/fem/test_darcy_npc.cpp`, which is a SCALAR problem and so
+  answers the question `pnavierstokes.cpp`'s note left open: that note is
+  about the hybridization and not about the artificial-compressibility system.
+
+## 13. A nonlinear face constraint on a mesh with hanging nodes
+
+**BUILT in serial, and what is left is parallel, the batched kernels, and the
+lift to the trunk.** The eight element-major face loops in
+`DarcyHybridization` now expand a nonconforming MASTER face onto its slave
+sub-faces. The mechanism, the attribution that decided it, the rejected
+one-sided repair and the three falsifications are on
+`DarcyHybridization::Finalize()` and on `AssembleHDGGrad()`; the acceptance is
+**"Frozen and Live agree at a hanging node"** in
+`tests/unit/fem/test_darcy_nonlinear.cpp` and the reference is
+`p6_o2_dg_nc_hb_nl_newton.txt` in both arms. Read those, not this section.
+
+### What is left
+
+* **A partition that cuts a hanging node is REFUSED**, in `Finalize()`, by
+  name and with a count -- and **it is reachable, which was not expected**.
+  `pconvdiff -p 6 -nl -hb -dg -o 2` on `data/amr-quad.mesh` refined once runs
+  at 1, 2 and 4 ranks and agrees with the serial answer to every printed
+  digit; at **3 ranks it refuses, naming 6 non-local slave sub-faces**. METIS
+  keeps each master with its slaves at the other three counts. A rank count is
+  not something a caller picks for the mesh's benefit, so **this is the item
+  to build next if anyone wants AMR in parallel**, and it is a capability
+  rather than a defect: reaching a ghost slave's geometry and trace element
+  needs the shared-face entry points. The mirror case -- this rank holding the
+  SLAVES of a ghost master -- needs nothing, a slave being an ordinary
+  interior face to the fine element that owns it.
+* **The batched pair kernels refuse on a master face.**
+  `CanBatchNLFaceGrad()` and `CanBatchNLFaceResidual()` decline on
+  `HasNCMasterFaces()`: they write one block per interior face in that face's
+  own trace dofs, and `InteriorFaceList()` does not list masters, so they
+  would DROP the coarse side rather than misplace it. Teaching them the
+  expansion is a kernel job and is not started.
+* **The lift.** The eight loops are the trunk's, so this is trunk material by
+  the same test the trace-size fix passed -- and the same test says the lift is
+  a rewrite rather than a cherry-pick in at least one place, `AssembleHDGGrad()`
+  taking its workspace from a `TransWorkspace` that only this branch has.
+  `gf-interp-hdg-dev` needs it adapted separately, as ever: it descends from
+  this branch and merges the TRUNK.
+* **`c_nlfi` has no acceptance of its own.** The Frozen-against-Live
+  comparison goes through `c_nlfi_p`, and nothing in the tree fills `c_nlfi`
+  through `DarcyForm`. What covers the `c_nlfi` half of the expansion is the
+  section "and a nonlinear face constraint on such a mesh now builds", which
+  asserts that a system is produced and is the right size, and the
+  `MixedConductionNLFIntegrator` face term in `OneNewtonStep()` that reaches
+  it. That is weaker than round-off agreement and says so.
+
+### Who wanted it
+
+`c_nlfi_p` is reachable through `DarcyForm::SetFaceConstraintMode(Live)`,
+which is gffp's, and through `convdiff -p 6 -nl` (problem 6 puts a
+`HyperbolicFormIntegrator` on the potential mass nonlinear form). **§7's
+estimator work was on the other side of this** and no longer is.
 
 ## Deliberately not being done here
 

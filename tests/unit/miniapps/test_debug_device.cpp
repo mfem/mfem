@@ -28,6 +28,7 @@ struct NullBuf: public std::streambuf { int overflow(int c) override { return c;
 #include <csetjmp>
 #include <csignal>
 #include <memory>
+#include <vector>
 
 static void TestMemoryTypes(MemoryType mt, bool use_dev, int N = 1024)
 {
@@ -117,6 +118,69 @@ TEST_CASE("Array::MakeRef", "[DebugDevice]")
    y.MakeRef(x);
    x.Read();
    REQUIRE_NOTHROW(y.Read());
+}
+
+TEST_CASE("The system total-flux reconstruction survives a debug device",
+          "[DebugDevice]")
+{
+   // ReconstructTotalFlux()'s element-interior block builds one view per
+   // field as `Vector b_ze(b_z.GetData() + e * nd_ut, nd_ut)` and then takes
+   // `b_zi.MakeRef(b_ze, nbdofs, nidofs)` out of it. For e == 0 the view
+   // wraps b_z's own base pointer, and Memory<T>::MakeAlias() REGISTERS an
+   // unregistered base whenever the device memory type is a device type --
+   // which sets Registered|OWNS_INTERNAL on the view, so the view's
+   // destructor erases the manager entry belonging to b_z. The next
+   // element's `b_z = 0.` then aborts in MemoryManager::Write_ with
+   // "host pointer is not registered".
+   //
+   // Reported by meq against their own build. Only the two branches carrying
+   // the neq > 1 reconstruction have those views: the trunk's scalar version
+   // aliases b_z itself, which is registered, and is unaffected.
+   const int order = 1, nx = 3;
+
+   Mesh mesh = Mesh::MakeCartesian2D(nx, nx, Element::QUADRILATERAL, false,
+                                     1.0, 1.0);
+   const int dim = mesh.Dimension();
+
+   L2_FECollection u_coll(order, dim), p_coll(order, dim);
+   FiniteElementSpace fes_u(&mesh, &u_coll, dim), fes_p(&mesh, &p_coll);
+
+   ConstantCoefficient one(1.0);
+
+   DarcyForm darcy(&fes_u, &fes_p);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 0.5));
+
+   Array<int> ess;
+   DG_Interface_FECollection trace_coll(order, dim);
+   FiniteElementSpace fes_t(&mesh, &trace_coll);
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   darcy.Assemble();
+
+   BlockVector x(darcy.GetOffsets());
+   x.Randomize(1);
+   OperatorPtr A;
+   Vector X, RHS;
+   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+
+   // The total flux carries the element interior at RT order >= 1, which is
+   // where the views are; nothing here needs the solve, the fault being in
+   // the memory manager rather than in the arithmetic.
+   RT_FECollection ut_coll(order, dim);
+   FiniteElementSpace fes_ut(&mesh, &ut_coll);
+   GridFunction ut(&fes_ut);
+   ut = 0.0;
+
+   DarcyHybridization *h = darcy.GetHybridization();
+   REQUIRE_NOTHROW(h->ReconstructTotalFlux(
+                      x, X, [](ElementTransformation &, const Vector &u,
+   const Vector &, Vector &t) { t = u; }, ut));
+   REQUIRE(ut.CheckFinite() == 0);
 }
 
 TEST_CASE("Alias a per-field view out of its owner, never out of a raw wrap",
@@ -1096,6 +1160,121 @@ TEST_CASE("Darcy batched local algebra under a device on the NPC route",
 }
 
 /**
+ * @brief Under a Device the NPC legs leave their outputs on the device, in
+ * both overloads.
+ *
+ * The case above compares answers, and an answer cannot show WHERE it was
+ * computed: before CanBatchNPCTraversal() the batched NPCReduce() read its
+ * element solves back with HostRead() and ran the face loop on the host, so
+ * its output was host-valid and just as right. What changed is residency,
+ * so residency is what is asserted -- the Memory flags of the outputs, which
+ * the host route sets and the kernel route does not. Falsified: with the
+ * kernel route declined inside the four entry points (and the predicate left
+ * saying yes), both sections fail at their first HostIsValid(), on b_tr.
+ *
+ * Under Device("debug") a raw host access to device-valid memory faults, so
+ * the same run also says no kernel-route step reads a device array through
+ * GetData().
+ */
+TEST_CASE("The NPC legs leave their outputs on the device", "[DebugDevice]")
+{
+   using namespace darcy_alias;
+   using LFM = DarcyHybridization::LocalFactorMode;
+
+   const int n = 4, order = 1, dim = 2;
+   Mesh mesh = Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL, false,
+                                     0.8, 1.2);
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim), Wh(&mesh, &p_coll),
+                      Mh(&mesh, &t_coll);
+
+   DarcyForm darcy(&Vh, &Wh);
+   ConstantCoefficient one(1.0);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   darcy.GetFluxDivForm()->AddDomainIntegrator(
+      new VectorDivergenceIntegrator());
+   darcy.GetFluxDivForm()->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   NonlinearForm *Mnl_p = darcy.GetPotentialMassNonlinearForm();
+   Mnl_p->AddDomainIntegrator(new SquareSource(5.0));
+   Mnl_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+   Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+
+   Array<int> ess_flux;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+   DarcyHybridization *dh = darcy.GetHybridization();
+   dh->SetLocalFactorMode(LFM::Batched);
+   dh->EnableNPC();
+   Array<int> all(mesh.bdr_attributes.Max());
+   all = 1;
+   dh->SetEssentialBC(all);
+   darcy.Assemble();
+   darcy.Finalize();
+
+   const Array<int> &offs = darcy.GetOffsets();
+   BlockVector b(offs), x(offs), r(offs);
+   b = 0.0;
+   x = 0.5;
+   Vector x_tr(Mh.GetVSize()), r_tr;
+   x_tr = 0.25;
+   dh->NPCResidual(b, x, x_tr, r, r_tr);
+   dh->NPCGradient(x, x_tr);
+   REQUIRE(dh->CanBatchNPCTraversal());
+
+   // Patterned legs' inputs, not the residual: at this state the residual's
+   // reduction is round-off, which would make "something was left on the
+   // device" vacuous. Written on the host, so the legs must take them up.
+   for (int i = 0; i < r.Size(); i++) { r(i) = std::sin(0.37*i) + 0.2; }
+   for (int i = 0; i < r_tr.Size(); i++) { r_tr(i) = std::cos(0.23*i); }
+   Vector dtr(x_tr.Size());
+   for (int i = 0; i < dtr.Size(); i++) { dtr(i) = std::sin(0.53*i) + 0.1; }
+
+   SECTION("One column")
+   {
+      Vector b_tr;
+      BlockVector dx(offs);
+      dh->NPCReduce(r, r_tr, b_tr);
+      dh->NPCRecover(r, dtr, dx);
+      REQUIRE_FALSE(b_tr.GetMemory().HostIsValid());
+      REQUIRE_FALSE(dx.GetMemory().HostIsValid());
+      // And there was something there to leave on the device.
+      REQUIRE(b_tr.Normlinf() > 1e-6);
+      REQUIRE(dx.Normlinf() > 1e-6);
+   }
+
+   SECTION("Several columns")
+   {
+      const int ncols = 3;
+      std::vector<Vector> b_tr(ncols);
+      std::vector<BlockVector> dx(ncols);
+      Array<const BlockVector *> r_ptr(ncols);
+      Array<const Vector *> rt_ptr(ncols), dtr_ptr(ncols);
+      Array<Vector *> b_ptr(ncols);
+      Array<BlockVector *> dx_ptr(ncols);
+      for (int j = 0; j < ncols; j++)
+      {
+         dx[j].Update(offs);
+         r_ptr[j] = &r;
+         rt_ptr[j] = &r_tr;
+         dtr_ptr[j] = &dtr;
+         b_ptr[j] = &b_tr[j];
+         dx_ptr[j] = &dx[j];
+      }
+      dh->NPCReduce(r_ptr, rt_ptr, b_ptr);
+      dh->NPCRecover(r_ptr, dtr_ptr, dx_ptr);
+      for (int j = 0; j < ncols; j++)
+      {
+         CAPTURE(j);
+         REQUIRE_FALSE(b_tr[j].GetMemory().HostIsValid());
+         REQUIRE_FALSE(dx[j].GetMemory().HostIsValid());
+         REQUIRE(b_tr[j].Normlinf() > 1e-6);
+      }
+   }
+}
+
+/**
  * @brief AssemblyMode::Batched's face kernel under a Device gives the
  * per-face loop's answer, and its results reach the host code that follows.
  *
@@ -1346,7 +1525,8 @@ TEST_CASE("The batched boundary flux mass under a device", "[DebugDevice]")
 static void TwoGradients(DarcyHybridization::AssemblyMode am,
                          DarcyHybridization::LocalFactorMode lfm,
                          DarcyHybridization::TraceAssemblyMode tam,
-                         int order, Vector &first, Vector &second)
+                         int order, Vector &first, Vector &second,
+                         bool linear_face = false)
 {
    const int n = 3, dim = 2;
    Mesh mesh = Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL);
@@ -1370,14 +1550,35 @@ static void TwoGradients(DarcyHybridization::AssemblyMode am,
    // A NONLINEAR interior-face constraint, which is what puts the face
    // gradient on the batchable route at all; a domain nonlinearity alone
    // leaves CanBatchNLFaceGrad() false.
+   //
+   // **@a linear_face is the opposite choice, and it is the only way to reach
+   // the condensation cache from here.** CanCacheCondensation() refuses a
+   // non-linear face constraint outright -- it rewrites E, G and H at every
+   // gradient, and three of the products the cache holds are built from them
+   // -- so the sections above run with the cache OFF however the modes are
+   // set. With the face terms on the linear potential mass and the domain
+   // non-linearity kept, the problem is LocalOpType::PotNL with a linear
+   // constraint, which is the shape the cache exists for.
    NonlinearForm *Mnl_p = darcy.GetPotentialMassNonlinearForm();
    Mnl_p->AddDomainIntegrator(new HyperbolicFormIntegrator(num_flux, 0, -1.0));
-   Mnl_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 0.5));
-   Mnl_p->AddInteriorFaceIntegrator(
-      new HyperbolicFormIntegrator(num_flux, 0, -1.0));
-   Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(one, 0.5));
-   Mnl_p->AddBdrFaceIntegrator(
-      new HyperbolicFormIntegrator(num_flux, 0, -1.0));
+   if (linear_face)
+   {
+      // Asked for ONLY here: GetPotentialMassForm() CONSTRUCTS the form, and
+      // constructing it silences a face constraint placed on the non-linear
+      // one.
+      BilinearForm *M_p = darcy.GetPotentialMassForm();
+      M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 0.5));
+      M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(one, 0.5));
+   }
+   else
+   {
+      Mnl_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 0.5));
+      Mnl_p->AddInteriorFaceIntegrator(
+         new HyperbolicFormIntegrator(num_flux, 0, -1.0));
+      Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(one, 0.5));
+      Mnl_p->AddBdrFaceIntegrator(
+         new HyperbolicFormIntegrator(num_flux, 0, -1.0));
+   }
 
    darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
 
@@ -1412,6 +1613,11 @@ static void TwoGradients(DarcyHybridization::AssemblyMode am,
       REQUIRE_FALSE(dh->CanBatchNLFaceGrad());
       REQUIRE(dh->CanBatchLocalFactor());
    }
+
+   // The cache is the lever of the linear-face section and is off in every
+   // other one, so both halves are asserted rather than assumed -- the guard
+   // this file already carries for the three modes, applied to a fourth.
+   REQUIRE(dh->CanCacheCondensation() == linear_face);
 
    BlockVector x(darcy.GetOffsets());
    Vector x_tr(Mh.GetVSize());
@@ -1478,6 +1684,20 @@ TEST_CASE("Two gradients in a row are the same operator under a device",
    {
       TwoGradients(AM::Serial, LFM::Serial, TAM::Batched, order, first,
                    second);
+   }
+
+   // **The condensation cache, which only this section can reach**, and the
+   // property is the same one: the second gradient replays A^-1(-/+B^T), the
+   // bracket, C A^-1 B^T + G and -C A^-1 C^T out of buffers a kernel wrote,
+   // so it must produce the operator the first one computed. Under
+   // Device("debug") it also answers the question a host build cannot: every
+   // one of those buffers is written and read through whole-Vector
+   // assignment and alias Memory views, so a raw host pointer into any of
+   // them would fault here rather than quietly returning a stale page.
+   SECTION("LocalFactorMode::Batched with the condensation cache live")
+   {
+      TwoGradients(AM::Serial, LFM::Batched, TAM::Serial, order, first,
+                   second, true);
    }
 
    REQUIRE(first.Size() == second.Size());
