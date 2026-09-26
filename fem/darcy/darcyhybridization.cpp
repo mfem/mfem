@@ -10302,6 +10302,21 @@ void DarcyHybridization::NPCReduceBatched(const Array<const BlockVector *> &r,
       HDGNPCReduceFaces(Ct_data, G_data, with_g, m.face_map, m.bc, el_c_dofs,
                         m.du_all, m.dp_all, na, nd, nf, nc, K, j, NE, *y[j]);
    }
+   /* **The face blocks go back to the host readable.** The kernels above
+      read Ct and G on the device, and everywhere else in this class such a
+      kernel is followed by SyncLocalBlocksToHost(), whose standing promise
+      is that Ct stays host-READABLE because host loops index it raw --
+      GetCtFaceMatrix(), and through it ReconstructTotalFlux(),
+      ComputeSolution(), ReduceRHS() and the host legs. These two routines
+      were the exception. Under Device("debug") the next such reader faulted
+      on the protected host page (meq: SIGABRT in DenseMatrix::MultTranspose()
+      from ReconstructTotalFlux(), after a correct solve). The kernels only
+      read these blocks, so under CUDA the host copy was already current and
+      this is a flag update, not a copy. HostRead() and not the ownership
+      SyncLocalBlocksToHost() takes: nothing here wrote them, and the next
+      kernel should find its device copy still valid. */
+   Ct_data.HostRead();
+   if (with_g) { G_data.HostRead(); }
 }
 
 void DarcyHybridization::NPCRecoverBatched(
@@ -10370,6 +10385,9 @@ void DarcyHybridization::NPCRecoverBatched(
       d.SyncFromBlocks();
       d.UseDevice(caller_dev);
    }
+   // Back to host-readable, for the reason at the end of NPCReduceBatched().
+   Ct_data.HostRead();
+   if (with_e) { E_data.HostRead(); }
 }
 
 void DarcyHybridization::NPCReduce(const BlockVector &r, const Vector &r_tr,
