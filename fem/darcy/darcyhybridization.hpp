@@ -1864,6 +1864,9 @@ private:
 
    /// The scatter, after the kernel; see NonlinearResidualBatched().
    void NonlinearResidualFinish(BlockVector &r_local, Vector &y) const;
+   /// Carry ResidualRowsBatched()'s view flags back to their arrays.
+   void SyncResidualViews(const DenseTensor &A, const DenseTensor &B,
+                          const DenseTensor &D) const;
 
    /** @brief The mesh-wide shape table and the per-point physical coordinate
        and weight, built once and shared by the residual and gradient routes.

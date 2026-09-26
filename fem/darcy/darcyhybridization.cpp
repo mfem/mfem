@@ -5199,6 +5199,41 @@ bool DarcyHybridization::LinearResidualBatched(
    return true;
 }
 
+/** @brief Carry the validity flags of ResidualRowsBatched()'s views back to
+    the arrays they view.
+
+    **A DenseTensor built with NewMemoryAndSize(X.GetMemory(), ...) is a COPY
+    of X's Memory object, not an alias**, so reading it on the device moves
+    X's data up and records that in the COPY's flags alone. X itself goes on
+    saying its device copy is invalid, and the next direct device read of X
+    copies host-to-device again -- from a host page Device("debug") has by
+    then protected. meq reported the fault at NonlinearGradientFinish()'s
+    `Df_data += Df_lin_data`, reached only when the caller-integrand residual
+    had run between two caller-integrand gradients, and it reproduces here as
+    "The caller-integrand NPC gradient under a device" at order 2 with three
+    calls: this routine's D view of Df_lin_data is the other Memory. Under
+    CUDA the same bookkeeping gap is not a fault but a redundant h2d copy per
+    evaluation.
+
+    The same idiom as the four `Df_data.GetMemory().Sync(Dv.GetMemory())`
+    sites elsewhere in this file. Only the three views of arrays the library
+    also reads DIRECTLY are carried back; the rest view ResidualCache storage
+    that nothing reads except through a view like these. **The D line is the
+    measured one** -- without it the case faults again, exactly where meq
+    said; A and B are carried on the same reasoning and were not separately
+    falsified. */
+void DarcyHybridization::SyncResidualViews(const DenseTensor &A,
+                                           const DenseTensor &B,
+                                           const DenseTensor &D) const
+{
+   if (!m_nlfi_u)
+   {
+      const_cast<Array<real_t>&>(Af_lin_data).GetMemory().Sync(A.GetMemory());
+   }
+   Bf_data.GetMemory().Sync(B.GetMemory());
+   Df_lin_data.GetMemory().Sync(D.GetMemory());
+}
+
 /** @brief Every row of the local residual EXCEPT the scatter, shared by
     LinearResidualBatched() and NonlinearResidualPrepare().
 
@@ -5323,6 +5358,7 @@ bool DarcyHybridization::ResidualRowsBatched(
    BatchedLinAlg::AddMult(G, p_all, y_all, 1.0, 1.0);           // + G p
    BatchedLinAlg::AddMult(H, x_all, y_all, 1.0, 1.0);           // + H x
 
+   SyncResidualViews(A, B, D);
 
    return true;
 }
@@ -10647,6 +10683,22 @@ void DarcyHybridization::NPCReduce(const BlockVector &r, const Vector &r_tr,
    // C' M^-1 F_local, assembled across ranks: the trace row is the only one
    // a face shares, and a face on the partition boundary is summed here.
    if (tr_P) { tr_P->MultTranspose(b_tr_l, b_tr); }
+   // **With no prolongation b_tr_l is an ALIAS of b_tr, and what was written
+   // through it has to be carried up before b_tr is used as a whole.** An
+   // alias has validity flags of its own. So on a SECOND call with the same
+   // b_tr -- which the previous call's `b_tr -= r_tr` left device-valid under
+   // a Device -- the zeroing above ran on the device and the host face loop's
+   // scatter on the host copy, correctly synced for the alias; but b_tr itself
+   // still named its device copy, the zeros, and the subtraction below read
+   // those. The reduced right-hand side was wrong from the second application
+   // on and the Newton correction with it. DarcyNPCSolver keeps b_tr as a
+   // member, so every Newton step after the first took it: reported by meq
+   // as an increment 36x too small on a case running this operator, and
+   // measured here as the NPC operator taking 9-11 Newton steps where the
+   // legs take 6-7 under Device("debug"). Bisected to this vector by
+   // resetting each of the solver's five members in turn. The residual's
+   // r_tr_l carries the same sync for the same reason (NPCResidualFinish()).
+   else { b_tr_l.SyncAliasMemory(b_tr); }
 
    // and r_tr is already in true dofs
    b_tr -= r_tr;
@@ -10975,6 +11027,8 @@ void DarcyHybridization::NPCReduce(const Array<const BlockVector *> &r,
    for (int j = 0; j < ncols; j++)
    {
       if (tr_P) { tr_P->MultTranspose(b_tr_l[j], *b_tr[j]); }
+      // The alias sync, for the single-column routine's reason.
+      else { b_tr_l[j].SyncAliasMemory(*b_tr[j]); }
       *b_tr[j] -= *r_tr[j];
       b_tr[j]->SetSubVector(ess_tdof_list, 0.);
    }
@@ -13121,6 +13175,22 @@ void DarcyNPCOperator::Mult(const Vector &x, Vector &y) const
    x_loc.Update(loc_offsets);
    x_loc.GetBlock(0) = xb.GetBlock(0);
    x_loc.GetBlock(1) = xb.GetBlock(1);
+   // The INPUT half of the sync below. The two assignments write x_loc's
+   // BLOCKS, which are aliases with validity flags of their own, and leave
+   // x_loc itself naming whatever copy it held before. This routine wrote the
+   // blocks, so this routine carries them up; see GetGradient().
+   //
+   // **Kept because it makes the flags right, NOT because it was measured to
+   // matter here**, and the difference is worth stating. meq reported this
+   // pair as the cause of a Newton that took 4x the steps under CUDA. Nothing
+   // in this class reads x_loc as a whole: NPCResidual() and both
+   // NPCGradient() overloads take x.GetBlock(0) and x.GetBlock(1). Removing
+   // both syncs changes nothing on the reproducer in
+   // tests/unit/fem/darcy_plain_npc.hpp. What that reproducer DID convict
+   // -- 9-11 Newton steps against the legs' 6-7 under Device("debug") -- was
+   // NPCReduce()'s unsynced alias of b_tr, which DarcyNPCSolver reuses across
+   // steps; see the note there.
+   x_loc.SyncFromBlocks();
    r_loc.Update(loc_offsets);
 
    dh->NPCResidual(load, x_loc, xb.GetBlock(2), r_loc, r_tr);
@@ -13168,6 +13238,7 @@ Operator &DarcyNPCOperator::GetGradient(const Vector &x) const
    x_loc.Update(loc_offsets);
    x_loc.GetBlock(0) = xb.GetBlock(0);
    x_loc.GetBlock(1) = xb.GetBlock(1);
+   x_loc.SyncFromBlocks();   // see Mult()
 
    Operator &S = dh->NPCGradient(x_loc, xb.GetBlock(2));
    jac.reset(new Jacobian(*dh, S, offsets, loc_offsets));

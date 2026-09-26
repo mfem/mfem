@@ -400,6 +400,414 @@ inline Result Solve(int order, int n, Element::Type geom, real_t mass = 0.0,
    return res;
 }
 
+/// A potential mass `(c p^3, w)`: nonlinear, so the Jacobian depends on the
+/// state and a Jacobian taken at the wrong state is a wrong Jacobian. The
+/// affine problem above cannot tell the two apart.
+class CubicMass : public NonlinearFormIntegrator
+{
+public:
+   explicit CubicMass(real_t c_) : c(c_) { }
+
+   void AssembleElementVector(const FiniteElement &el,
+                              ElementTransformation &Tr,
+                              const Vector &elfun, Vector &elvect) override
+   {
+      const int dof = el.GetDof();
+      shape.SetSize(dof);
+      elvect.SetSize(dof);
+      elvect = 0.0;
+      const IntegrationRule &ir = IntRules.Get(el.GetGeomType(),
+                                               4*el.GetOrder() + 2);
+      for (int q = 0; q < ir.GetNPoints(); q++)
+      {
+         const IntegrationPoint &ip = ir.IntPoint(q);
+         Tr.SetIntPoint(&ip);
+         el.CalcPhysShape(Tr, shape);
+         const real_t u = shape * elfun;
+         elvect.Add(ip.weight * Tr.Weight() * c * u * u * u, shape);
+      }
+   }
+
+   void AssembleElementGrad(const FiniteElement &el, ElementTransformation &Tr,
+                            const Vector &elfun, DenseMatrix &elmat) override
+   {
+      const int dof = el.GetDof();
+      shape.SetSize(dof);
+      elmat.SetSize(dof);
+      elmat = 0.0;
+      const IntegrationRule &ir = IntRules.Get(el.GetGeomType(),
+                                               4*el.GetOrder() + 2);
+      for (int q = 0; q < ir.GetNPoints(); q++)
+      {
+         const IntegrationPoint &ip = ir.IntPoint(q);
+         Tr.SetIntPoint(&ip);
+         el.CalcPhysShape(Tr, shape);
+         const real_t u = shape * elfun;
+         AddMult_a_VVt(ip.weight * Tr.Weight() * 3.0 * c * u * u, shape, elmat);
+      }
+   }
+
+private:
+   real_t c;
+   Vector shape;
+};
+
+/// The two Newton runs NonlinearNewton() compares.
+struct NewtonAgreement
+{
+   int its_operator{-1}, its_legs{-1};
+   bool converged_operator{}, converged_legs{};
+   real_t first_step_operator{}, first_step_legs{};
+   real_t diff{};    ///< ||X_operator - X_legs||_inf at the end
+   real_t scale{};   ///< ||X_legs||_inf
+   int nonfinite{};
+};
+
+/** @brief A NONLINEAR NPC solve two ways in one process: through
+    DarcyNPCOperator + DarcyNPCSolver under a NewtonSolver, and through a
+    Newton loop written out on the legs (NPCResidual, NPCGradient, NPCReduce,
+    a direct trace solve, NPCRecover) on host-synced vectors.
+
+    **This is meq's defect, and the affine Solve() above could not see it.**
+    DarcyNPCOperator::Mult() and GetGradient() copy the state into @a x_loc's
+    BLOCKS; a block is an alias with its own validity flags, so under a Device
+    @a x_loc itself went on claiming a stale copy, and the Jacobian was
+    assembled at the wrong state. On an affine problem the Jacobian does not
+    depend on the state, so a Jacobian at the wrong state is still the right
+    one and every assertion passes. meq measured the symptom on their real
+    case as a Newton increment 36x too small and 4x the iterations, with the
+    answer right in the end -- so a convergence assertion cannot catch it
+    either. What catches it is agreement STEP BY STEP with a route that does
+    not go through the operator: the first increment and the iteration count.
+    Under no Device the two arms are the same arithmetic. */
+inline NewtonAgreement NonlinearNewton(int order, int n, Element::Type geom)
+{
+   const int dim = 2;
+   Mesh mesh = Mesh::MakeCartesian2D(n, n, geom);
+
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim), Wh(&mesh, &p_coll),
+                      Mh(&mesh, &t_coll);
+
+   DarcyForm darcy(&Vh, &Wh);
+   ConstantCoefficient one(1.0);
+   Array<int> all(mesh.bdr_attributes.Max());
+   all = 1;
+
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)), all);
+   NonlinearForm *Mnl_p = darcy.GetPotentialMassNonlinearForm();
+   Mnl_p->AddDomainIntegrator(new CubicMass(4.0));
+   Mnl_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+   Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+
+   Array<int> ess_flux;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+   DarcyHybridization *dh = darcy.GetHybridization();
+   dh->EnableNPC();
+   dh->SetEssentialBC(all);
+   darcy.Assemble();
+   darcy.Finalize();
+
+   // The datum drives it: p = x + 2y on the boundary, a unit source inside.
+   GridFunction tr(&Mh);
+   tr = 0.0;
+   FunctionCoefficient pcoeff(PExact);
+   tr.ProjectBdrCoefficient(pcoeff, all);
+   Vector x_tr0(Mh.GetVSize());
+   x_tr0 = 0.0;
+   Array<int> bdr_dofs;
+   Mh.GetEssentialTrueDofs(all, bdr_dofs);
+   for (int i = 0; i < bdr_dofs.Size(); i++) { x_tr0(bdr_dofs[i]) = tr(bdr_dofs[i]); }
+
+   BlockVector b(darcy.GetOffsets());
+   b = 0.0;
+   b.GetBlock(1) = -1.0;   // minus: see Solve()'s note on the sign
+   b.GetBlock(1).SyncAliasMemory(b);
+
+   Array<int> npc_offs(4);
+   npc_offs[0] = 0;
+   npc_offs[1] = Vh.GetVSize();
+   npc_offs[2] = npc_offs[1] + Wh.GetVSize();
+   npc_offs[3] = npc_offs[2] + Mh.GetVSize();
+
+   NewtonAgreement res;
+   const real_t rtol = 1e-12;
+   const int max_it = 30;
+
+   // ---- the legs, on host-synced vectors: the reference.
+   Vector X_legs;
+   {
+      BlockVector x(darcy.GetOffsets()), r(darcy.GetOffsets()),
+                  dx(darcy.GetOffsets());
+      x = 1.0;
+      Vector x_tr(x_tr0), r_tr, b_tr, dtr;
+      real_t r0 = -1.0;
+      UMFPackSolver umf;
+      for (int it = 0; it <= max_it; it++)
+      {
+         dh->NPCResidual(b, x, x_tr, r, r_tr);
+         r.HostRead(); r_tr.HostRead();
+         const real_t nr = std::sqrt(r*r + r_tr*r_tr);
+         if (it == 0) { r0 = nr; }
+         if (nr <= rtol * r0) { res.its_legs = it; res.converged_legs = true; break; }
+         if (it == max_it) { res.its_legs = it; break; }
+         Operator &S = dh->NPCGradient(x, x_tr);
+         dh->NPCReduce(r, r_tr, b_tr);
+         umf.SetOperator(S);
+         dtr.SetSize(b_tr.Size());
+         dtr = 0.0;
+         umf.Mult(b_tr, dtr);
+         dh->NPCRecover(r, dtr, dx);
+         dx.HostRead(); dtr.HostRead();
+         if (it == 0)
+         {
+            res.first_step_legs = std::sqrt(dx*dx + dtr*dtr);
+         }
+         x.HostReadWrite();
+         x += dx;
+         x_tr.HostReadWrite();
+         x_tr += dtr;
+      }
+      X_legs.SetSize(npc_offs.Last());
+      BlockVector Xb(X_legs, npc_offs);
+      x.HostRead(); x_tr.HostRead();
+      Xb.GetBlock(0) = x.GetBlock(0);
+      Xb.GetBlock(1) = x.GetBlock(1);
+      Xb.GetBlock(2) = x_tr;
+      Xb.SyncFromBlocks();
+      X_legs.HostRead();
+      res.nonfinite += X_legs.CheckFinite();
+   }
+
+   // ---- the operator, the layer a caller runs.
+   BlockVector X(npc_offs);
+   X.GetBlock(0) = 1.0;
+   X.GetBlock(1) = 1.0;
+   X.GetBlock(2) = x_tr0;
+   X.SyncFromBlocks();
+   // The Newton state lives where NewtonSolver's work vectors live, as it
+   // does for any caller: its update x -= c is a device operation under a
+   // Device, so every iterate after the first reaches the operator
+   // device-resident.
+   X.UseDevice(true);
+
+   DarcyNPCOperator npc(*dh, npc_offs, b);
+   UMFPackSolver umf;
+   DarcyNPCSolver lin(umf);
+   {
+      // The first increment through the operator's own Jacobian.
+      Vector c(X.Size()), R(X.Size());
+      c.UseDevice(true);
+      R.UseDevice(true);
+      npc.Mult(X, R);
+      lin.SetOperator(npc.GetGradient(X));
+      c = 0.0;
+      lin.Mult(R, c);
+      c.HostRead();
+      res.first_step_operator = c.Norml2();
+      res.nonfinite += c.CheckFinite();
+   }
+   NewtonSolver newton;
+   newton.SetOperator(npc);
+   newton.SetSolver(lin);
+   newton.SetRelTol(rtol);
+   newton.SetAbsTol(0.0);
+   newton.SetMaxIter(max_it);
+   newton.SetPrintLevel(-1);
+   Vector zero(X.Size());
+   zero = 0.0;
+   newton.Mult(zero, X);
+   res.its_operator = newton.GetNumIterations();
+   res.converged_operator = newton.GetConverged();
+
+   X.HostRead();
+   res.nonfinite += X.CheckFinite();
+   Vector d(X);
+   d -= X_legs;
+   res.diff = d.Normlinf();
+   res.scale = X_legs.Normlinf();
+   return res;
+}
+
+inline real_t CallerLaw(real_t u, real_t c) { return u + c * u * u * u; }
+inline real_t CallerDLaw(real_t u, real_t c) { return 1.0 + 3.0 * c * u * u; }
+
+/// The caller-integrand fixture's potential mass, `F(u) = u + c u^3` on an
+/// explicit rule -- the shape NonlinearGradientBatched() accepts.
+class CallerCubicNLF : public NonlinearFormIntegrator
+{
+   const real_t c;
+public:
+   CallerCubicNLF(real_t c_, const IntegrationRule *ir)
+      : NonlinearFormIntegrator(ir), c(c_) { }
+   void AssembleElementVector(const FiniteElement &el, ElementTransformation &Tr,
+                              const Vector &elfun, Vector &elvect) override
+   {
+      const int nd = el.GetDof();
+      Vector shape(nd);
+      elvect.SetSize(nd);
+      elvect = 0.0;
+      for (int q = 0; q < IntRule->GetNPoints(); q++)
+      {
+         const IntegrationPoint &ip = IntRule->IntPoint(q);
+         Tr.SetIntPoint(&ip);
+         el.CalcShape(ip, shape);
+         elvect.Add(ip.weight * Tr.Weight() * CallerLaw(shape * elfun, c), shape);
+      }
+   }
+   void AssembleElementGrad(const FiniteElement &el, ElementTransformation &Tr,
+                            const Vector &elfun, DenseMatrix &elmat) override
+   {
+      const int nd = el.GetDof();
+      Vector shape(nd);
+      elmat.SetSize(nd);
+      elmat = 0.0;
+      for (int q = 0; q < IntRule->GetNPoints(); q++)
+      {
+         const IntegrationPoint &ip = IntRule->IntPoint(q);
+         Tr.SetIntPoint(&ip);
+         el.CalcShape(ip, shape);
+         AddMult_a_VVt(ip.weight * Tr.Weight() * CallerDLaw(shape * elfun, c),
+                       shape, elmat);
+      }
+   }
+};
+
+/// What the caller-integrand gradient gave against the element loop.
+struct CallerGradientOutcome
+{
+   bool took_route{};    ///< CanBatchNonlinearGradient() after the call
+   real_t worst{}, scale{};
+   int nonfinite{};
+};
+
+/** @brief The caller-integrand NPC gradient against the element loop's, on
+    one discrete problem built twice, compared by applying both operators.
+
+    A copy of test_darcy_batched_residual.cpp's fixture, here because that
+    file is compiled into unit_tests alone and meq's report is that this
+    route FAULTS under Device("debug") -- in NonlinearGradientFinish()'s
+    `Df_data += Df_lin_data` -- which only a debug_device_tests case can see. */
+inline CallerGradientOutcome CallerGradient(int order,
+                                            bool batched_factor = false,
+                                            int calls = 1)
+{
+   const real_t c = 0.35;
+   struct Fx
+   {
+      std::unique_ptr<Mesh> mesh;
+      std::unique_ptr<L2_FECollection> u_coll, p_coll;
+      std::unique_ptr<DG_Interface_FECollection> t_coll;
+      std::unique_ptr<FiniteElementSpace> Vh, Wh, Mh;
+      std::unique_ptr<DarcyForm> darcy;
+      ConstantCoefficient one{1.0};
+      DarcyHybridization *dh{nullptr};
+      std::unique_ptr<BlockVector> x;
+      Vector x_tr;
+   };
+   auto build = [&](Fx &F)
+   {
+      const int dim = 2, n = 4;
+      F.mesh.reset(new Mesh(Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL,
+                                                  false, 0.8, 1.2)));
+      F.u_coll.reset(new L2_FECollection(order, dim, BasisType::GaussLobatto));
+      F.p_coll.reset(new L2_FECollection(order, dim));
+      F.t_coll.reset(new DG_Interface_FECollection(order, dim));
+      F.Vh.reset(new FiniteElementSpace(F.mesh.get(), F.u_coll.get(), dim));
+      F.Wh.reset(new FiniteElementSpace(F.mesh.get(), F.p_coll.get()));
+      F.Mh.reset(new FiniteElementSpace(F.mesh.get(), F.t_coll.get()));
+      F.darcy.reset(new DarcyForm(F.Vh.get(), F.Wh.get()));
+      F.darcy->GetFluxDivForm()->AddDomainIntegrator(
+         new VectorDivergenceIntegrator());
+      F.darcy->GetFluxDivForm()->AddBdrFaceIntegrator(
+         new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+      F.darcy->GetFluxMassForm()->AddDomainIntegrator(
+         new VectorMassIntegrator(F.one));
+      const IntegrationRule &ir = IntRules.Get(Geometry::SQUARE, 2 * order + 3);
+      F.darcy->GetPotentialMassNonlinearForm()->AddDomainIntegrator(
+         new CallerCubicNLF(c, &ir));
+      BilinearForm *M_p = F.darcy->GetPotentialMassForm();
+      M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+      M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+      Array<int> ess_flux;
+      F.darcy->EnableHybridization(F.Mh.get(), new NormalTraceJumpIntegrator(),
+                                   ess_flux);
+      F.dh = F.darcy->GetHybridization();
+      F.dh->EnableNPC();
+      if (batched_factor)
+      { F.dh->SetLocalFactorMode(DarcyHybridization::LocalFactorMode::Batched); }
+      Array<int> all(F.mesh->bdr_attributes.Max());
+      all = 1;
+      F.dh->SetEssentialBC(all);
+      F.darcy->Assemble();
+      F.darcy->Finalize();
+      F.x.reset(new BlockVector(F.darcy->GetOffsets()));
+      for (int i = 0; i < F.x->Size(); i++)
+      { (*F.x)(i) = std::sin(0.71 * i + 0.5) + 0.5 * std::cos(0.113 * i); }
+      F.x_tr.SetSize(F.Mh->GetVSize());
+      for (int i = 0; i < F.x_tr.Size(); i++)
+      { F.x_tr(i) = std::sin(0.71 * i + 2.1) + 0.5 * std::cos(0.113 * i); }
+   };
+   Fx ref, bat;
+   build(ref);
+   build(bat);
+
+   CallerGradientOutcome out;
+   // @a calls > 1 is a Newton's shape: the gradient re-entered at a moved
+   // state, with a residual between, on the same hybridization.
+   Operator *pG_ref = nullptr, *pG_bat = nullptr;
+   for (int k = 0; k < calls; k++)
+   {
+      if (k > 0)
+      {
+         *ref.x *= 1.1; *bat.x *= 1.1;
+         BlockVector b(ref.darcy->GetOffsets()), r(ref.darcy->GetOffsets());
+         b = 0.0;
+         Vector r_tr;
+         ref.dh->NPCResidual(b, *ref.x, ref.x_tr, r, r_tr);
+         BlockVector rb(bat.darcy->GetOffsets());
+         Vector rb_tr;
+         bat.dh->NPCResidual(b, *bat.x, bat.x_tr, rb, rb_tr,
+                             [c] MFEM_HOST_DEVICE (int, int, real_t, real_t,
+                                                   real_t u)
+         { return CallerLaw(u, c); });
+      }
+      pG_ref = &ref.dh->NPCGradient(*ref.x, ref.x_tr);
+      pG_bat = &bat.dh->NPCGradient(*bat.x, bat.x_tr,
+                                    [c] MFEM_HOST_DEVICE (int, int, real_t,
+                                                          real_t, real_t u)
+      {
+         return CallerDLaw(u, c);
+      });
+   }
+   Operator &G_ref = *pG_ref;
+   Operator &G_bat = *pG_bat;
+   out.took_route = bat.dh->CanBatchNonlinearGradient();
+   for (int k = 0; k < 2; k++)
+   {
+      Vector v(G_ref.Width()), y_ref(G_ref.Height()), y_bat(G_ref.Height());
+      for (int i = 0; i < v.Size(); i++) { v(i) = std::sin(0.3 * i + 1.7 * k); }
+      G_ref.Mult(v, y_ref);
+      G_bat.Mult(v, y_bat);
+      y_ref.HostRead();
+      y_bat.HostRead();
+      out.nonfinite += y_bat.CheckFinite();
+      for (int i = 0; i < y_ref.Size(); i++)
+      {
+         out.worst = std::max(out.worst, std::abs(y_ref(i) - y_bat(i)));
+         out.scale = std::max(out.scale, std::abs(y_ref(i)));
+      }
+   }
+   return out;
+}
+
+
 } // namespace darcy_plain_npc
 
 #endif // MFEM_UNIT_FEM_DARCY_PLAIN_NPC_HPP
