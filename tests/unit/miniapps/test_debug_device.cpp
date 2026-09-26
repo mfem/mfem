@@ -1272,6 +1272,35 @@ TEST_CASE("The NPC legs leave their outputs on the device", "[DebugDevice]")
          REQUIRE(b_tr[j].Normlinf() > 1e-6);
       }
    }
+
+   SECTION("A host reader after the legs")
+   {
+      // The face kernels read Ct, E and G on the device, and the debug
+      // backend protects the host page of anything a kernel has read.
+      // ReconstructTotalFlux() reads Ct raw on the host, through
+      // GetCtFaceMatrix(), after the solve. Reported by meq as a SIGABRT in
+      // DenseMatrix::MultTranspose() under LocalFactorMode::Batched; under
+      // CUDA the host copy is still current, so this fault is the only
+      // symptom, and it is what this section is for.
+      RT_FECollection ut_coll(order, dim);
+      FiniteElementSpace fes_ut(&mesh, &ut_coll);
+      DarcyHybridization::total_flux_sys_fun fx =
+         [](ElementTransformation &, const Vector &u, const Vector &,
+      Vector &t) { t = u; };
+      GridFunction ut_ref(&fes_ut), ut(&fes_ut);
+      dh->ReconstructTotalFlux(x, x_tr, fx, ut_ref);
+
+      Vector b_tr;
+      BlockVector dx(offs);
+      dh->NPCReduce(r, r_tr, b_tr);
+      dh->NPCRecover(r, dtr, dx);
+
+      dh->ReconstructTotalFlux(x, x_tr, fx, ut);
+      REQUIRE(ut.CheckFinite() == 0);
+      REQUIRE(ut_ref.Normlinf() > 1e-6);
+      ut -= ut_ref;
+      REQUIRE(ut.Normlinf() == 0.0);
+   }
 }
 
 /**
