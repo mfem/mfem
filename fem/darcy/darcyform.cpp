@@ -792,6 +792,7 @@ void DarcyForm::Assemble(int skip_zeros)
             const int NE = fes_u->GetNE();
 
             // Element-wise integration
+            ThreadedExceptionTrap trap;
 #ifdef MFEM_USE_OPENMP
             #pragma omp parallel if (threaded)
 #endif
@@ -805,13 +806,19 @@ void DarcyForm::Assemble(int skip_zeros)
 #endif
                for (int i = 0; i < NE; i++)
                {
-                  M_u->ComputeElementMatrix(i, elmat, eltrans, work);
+                  if (trap.Raised()) { continue; }
+                  try
+                  {
+                     M_u->ComputeElementMatrix(i, elmat, eltrans, work);
 #ifndef MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
-                  M_u->AssembleElementMatrix(i, elmat, skip_zeros);
+                     M_u->AssembleElementMatrix(i, elmat, skip_zeros);
 #endif //!MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
-                  hybridization->AssembleFluxMassMatrix(i, elmat);
+                     hybridization->AssembleFluxMassMatrix(i, elmat);
+                  }
+                  catch (...) { trap.Capture(); }
                }
             }
+            trap.Rethrow();
          }
 
          AssembleFluxMassBdrFaces(skip_zeros);
@@ -864,6 +871,7 @@ void DarcyForm::Assemble(int skip_zeros)
             const int NE = fes_u->GetNE();
 
             // Element-wise integration
+            ThreadedExceptionTrap trap;
 #ifdef MFEM_USE_OPENMP
             #pragma omp parallel if (threaded)
 #endif
@@ -875,13 +883,19 @@ void DarcyForm::Assemble(int skip_zeros)
 #endif
                for (int i = 0; i < NE; i++)
                {
-                  B->ComputeElementMatrix(i, elmat, eltrans, work);
+                  if (trap.Raised()) { continue; }
+                  try
+                  {
+                     B->ComputeElementMatrix(i, elmat, eltrans, work);
 #ifndef MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
-                  B->AssembleElementMatrix(i, elmat, skip_zeros);
+                     B->AssembleElementMatrix(i, elmat, skip_zeros);
 #endif //!MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
-                  hybridization->AssembleDivMatrix(i, elmat);
+                     hybridization->AssembleDivMatrix(i, elmat);
+                  }
+                  catch (...) { trap.Capture(); }
                }
             }
+            trap.Rethrow();
          }
       }
       else if (reduction)
@@ -918,6 +932,7 @@ void DarcyForm::Assemble(int skip_zeros)
             const int NE = fes_p->GetNE();
 
             // Element-wise integration
+            ThreadedExceptionTrap trap;
 #ifdef MFEM_USE_OPENMP
             #pragma omp parallel if (threaded)
 #endif
@@ -929,13 +944,19 @@ void DarcyForm::Assemble(int skip_zeros)
 #endif
                for (int i = 0; i < NE; i++)
                {
-                  M_p->ComputeElementMatrix(i, elmat, eltrans, work);
+                  if (trap.Raised()) { continue; }
+                  try
+                  {
+                     M_p->ComputeElementMatrix(i, elmat, eltrans, work);
 #ifndef MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
-                  M_p->AssembleElementMatrix(i, elmat, skip_zeros);
+                     M_p->AssembleElementMatrix(i, elmat, skip_zeros);
 #endif //!MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
-                  hybridization->AssemblePotMassMatrix(i, elmat);
+                     hybridization->AssemblePotMassMatrix(i, elmat);
+                  }
+                  catch (...) { trap.Capture(); }
                }
             }
+            trap.Rethrow();
          }
 
          AssemblePotHDGFaces(skip_zeros);
@@ -2504,6 +2525,7 @@ const
       const int base = sol_offs[z_beg];
       sol_buf.SetSize(sol_offs[z_end] - base);
 
+      ThreadedExceptionTrap trap;
 #ifdef MFEM_USE_OPENMP
       #pragma omp parallel
 #endif
@@ -2519,21 +2541,27 @@ const
 #endif
          for (int z = z_beg; z < z_end; z++)
          {
-            faces.MakeRef(all_faces.GetData() + face_offs[z],
-                          face_offs[z + 1] - face_offs[z]);
-            sol.MakeRef(sol_buf, sol_offs[z] - base,
-                        sol_offs[z + 1] - sol_offs[z]);
-            solve_element(z, faces, w, sol);
-            // The slice was sized from the same three counts the local problem
-            // is built from, so a mismatch means one of them moved between the
-            // two passes -- and Vector::SetSize() would have shrunk the view
-            // rather than said so, leaving the tail of the slice unwritten.
-            MFEM_ASSERT(sol.Size() == sol_offs[z + 1] - sol_offs[z],
-                        "element " << z << "'s local problem is "
-                        << sol.Size() << " rows, its slice "
-                        << sol_offs[z + 1] - sol_offs[z]);
+            if (trap.Raised()) { continue; }
+            try
+            {
+               faces.MakeRef(all_faces.GetData() + face_offs[z],
+                             face_offs[z + 1] - face_offs[z]);
+               sol.MakeRef(sol_buf, sol_offs[z] - base,
+                           sol_offs[z + 1] - sol_offs[z]);
+               solve_element(z, faces, w, sol);
+               // The slice was sized from the same three counts the local problem
+               // is built from, so a mismatch means one of them moved between the
+               // two passes -- and Vector::SetSize() would have shrunk the view
+               // rather than said so, leaving the tail of the slice unwritten.
+               MFEM_ASSERT(sol.Size() == sol_offs[z + 1] - sol_offs[z],
+                           "element " << z << "'s local problem is "
+                           << sol.Size() << " rows, its slice "
+                           << sol_offs[z + 1] - sol_offs[z]);
+            }
+            catch (...) { trap.Capture(); }
          }
       }
+      trap.Rethrow();
 
       // The replay, serial and in element order. See the note above.
       for (int z = z_beg; z < z_end; z++)

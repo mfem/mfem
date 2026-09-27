@@ -860,3 +860,221 @@ TEST_CASE("The reconstruction threads only when the caller has promised",
    REQUIRE(dh->GetAssemblyMode() ==
            DarcyHybridization::AssemblyMode::Serial);
 }
+
+namespace darcy_threaded_assembly
+{
+
+/// A coefficient that throws on one element and is 1 everywhere else. It
+/// throws a std::runtime_error rather than calling MFEM_ABORT so that the
+/// cases below run in a build without MFEM_USE_EXCEPTIONS too: what they are
+/// about is the OpenMP region, which does not care what was thrown.
+class ThrowOnElement : public Coefficient
+{
+   const int el;
+public:
+   explicit ThrowOnElement(int el_) : el(el_) { }
+   real_t Eval(ElementTransformation &T, const IntegrationPoint &) override
+   {
+      if (T.ElementNo == el) { throw std::runtime_error("ThrowOnElement"); }
+      return 1.0;
+   }
+};
+
+/// CubeSource that throws on one element once armed, so the forms assemble
+/// and the throw lands in the residual's element loop.
+class ThrowingCube : public CubeSource
+{
+   const int el;
+public:
+   bool armed = false;
+   explicit ThrowingCube(int el_) : CubeSource(1.0), el(el_) { }
+   void AssembleElementVector(const FiniteElement &fe, ElementTransformation &Tr,
+                              const Vector &elfun, Vector &elvect) override
+   {
+      if (armed && Tr.ElementNo == el)
+      {
+         throw std::runtime_error("ThrowingCube");
+      }
+      CubeSource::AssembleElementVector(fe, Tr, elfun, elvect);
+   }
+};
+
+enum class Thrower { FluxMass, PotMass, Residual };
+
+/// Build a small hybridized problem whose @a which part throws on element
+/// @a el, and run it as far as the throw.
+void RunToThrow(Thrower which, int el, DarcyHybridization::AssemblyMode mode)
+{
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   const int order = 1, dim = 2;
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim), Wh(&mesh, &p_coll),
+                      Mh(&mesh, &t_coll);
+
+   ConstantCoefficient one(1.0);
+   ThrowOnElement thrower(el);
+   DarcyForm darcy(&Vh, &Wh);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                   (which == Thrower::FluxMass) ? (Coefficient&)thrower : one));
+
+   Array<int> all(mesh.bdr_attributes.Max());
+   all = 1;
+   ThrowingCube *cube = nullptr;
+   if (which == Thrower::Residual)
+   {
+      NonlinearForm *Mnl_p = darcy.GetPotentialMassNonlinearForm();
+      cube = new ThrowingCube(el);
+      Mnl_p->AddDomainIntegrator(cube);
+      Mnl_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+      Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0), all);
+   }
+   else
+   {
+      BilinearForm *M_p = darcy.GetPotentialMassForm();
+      M_p->AddDomainIntegrator(new MassIntegrator(
+                                  (which == Thrower::PotMass) ? (Coefficient&)thrower : one));
+      M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
+      M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0), all);
+   }
+
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)), all);
+
+   Array<int> ess_flux;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+   DarcyHybridization &dh = *darcy.GetHybridization();
+   dh.SetEssentialBC(all);
+   dh.SetLocalNLSolver(DarcyHybridization::LSsolveType::Newton, 100, 1e-12,
+                       1e-16, -1);
+   // True of every integrator here: the coefficient and ThrowingCube share
+   // nothing between threads, throwing aside.
+   dh.SetIntegratorsThreadSafe();
+   dh.SetAssemblyMode(mode);
+   darcy.Assemble();   // the two mass cases throw here
+
+   Array<int> offs(4);
+   offs[0] = 0;
+   offs[1] = Vh.GetVSize();
+   offs[2] = Wh.GetVSize();
+   offs[3] = Mh.GetVSize();
+   offs.PartialSum();
+   BlockVector sol(offs), rhs(offs);
+   sol = 0.0;
+   rhs = 0.0;
+   Vector X, RHS;
+   OperatorPtr R;
+   X.MakeRef(sol, offs[2], Mh.GetVSize());
+   RHS.MakeRef(rhs, offs[2], Mh.GetVSize());
+   BlockVector dsol(sol, darcy.GetOffsets()), drhs(rhs, darcy.GetOffsets());
+   darcy.FormLinearSystem(ess_flux, dsol, drhs, R, X, RHS, true);
+
+   Vector x(Mh.GetVSize()), r(Mh.GetVSize());
+   for (int i = 0; i < x.Size(); i++) { x(i) = 0.25 * std::sin(1.0 + 3.0 * i); }
+   if (cube) { cube->armed = true; }
+   R->Mult(x, r);      // and the residual case here
+}
+
+/// gffp's configuration: a flux mass on 1/kappa at kappa = 0.
+void AssembleAtZeroKappa(DarcyHybridization::AssemblyMode mode)
+{
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   L2_FECollection u_coll(1, 2, BasisType::GaussLobatto), p_coll(1, 2);
+   DG_Interface_FECollection t_coll(1, 2);
+   FiniteElementSpace Vh(&mesh, &u_coll, 2), Wh(&mesh, &p_coll),
+                      Mh(&mesh, &t_coll);
+   ConstantCoefficient kappa(0.0), one(1.0);
+   RatioCoefficient ik(1.0, kappa);
+   DarcyForm darcy(&Vh, &Wh);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(ik));
+   darcy.GetFluxDivForm()->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 1.0));
+   Array<int> ess_flux;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+   darcy.GetHybridization()->SetIntegratorsThreadSafe();
+   darcy.GetHybridization()->SetAssemblyMode(mode);
+   darcy.Assemble();
+}
+
+/// AssemblyMode::Threaded is refused (MFEM_ABORT) unless the build has both.
+bool CanRequestThreaded()
+{
+#if defined(MFEM_USE_OPENMP) && defined(MFEM_THREAD_SAFE)
+   return true;
+#else
+   return false;
+#endif
+}
+
+/// Run @a check at one thread and at four, or once without OpenMP. One thread
+/// is not the trivial arm: the region is opened all the same.
+template <typename F> void AtOneAndFourThreads(F &&check)
+{
+#ifdef MFEM_USE_OPENMP
+   const int saved_threads = omp_get_max_threads();
+   for (int nt : {1, 4})
+   {
+      CAPTURE(nt);
+      omp_set_num_threads(nt);
+      check();
+   }
+   omp_set_num_threads(saved_threads);
+#else
+   check();
+#endif
+}
+
+} // namespace darcy_threaded_assembly
+
+TEST_CASE("An exception inside a threaded element loop reaches the caller",
+          "[DarcyHybridization][AssemblyMode]")
+{
+   // gffp's report, 2026-09-25. An exception may not leave an OpenMP
+   // structured block, and `#pragma omp parallel if (false)` still opens one,
+   // so once DarcyForm::Assemble()'s loops were threaded every error raised
+   // inside them became std::terminate -- in AssemblyMode::Serial too, and at
+   // one thread. Each arm below aborted the process before
+   // ThreadedExceptionTrap. Without MFEM_USE_OPENMP there is no region and
+   // the case is a plain check that the throw propagates.
+   using AM = DarcyHybridization::AssemblyMode;
+   const Thrower which = GENERATE(Thrower::FluxMass, Thrower::PotMass,
+                                  Thrower::Residual);
+   const AM mode = GENERATE(AM::Serial, AM::Threaded);
+   // Two elements a colour apart, so that at four threads two throws can be
+   // in flight at once -- the "terminate called recursively" of the report.
+   const int el = GENERATE(0, 5);
+   CAPTURE((int)which, (int)mode, el);
+
+   if (mode == AM::Threaded && !CanRequestThreaded()) { return; }
+   AtOneAndFourThreads([&]()
+   {
+      REQUIRE_THROWS_AS(RunToThrow(which, el, mode), std::runtime_error);
+   });
+}
+
+#ifdef MFEM_USE_EXCEPTIONS
+TEST_CASE("A non-finite flux mass is refused from a threaded loop too",
+          "[DarcyHybridization][AssemblyMode]")
+{
+   // gffp's literal configuration: VectorMassIntegrator(1/kappa) at
+   // kappa = 0, which AssembleFluxMassMatrix()'s finiteness guard refuses by
+   // name. The message is asserted, not just the throw, because it is what
+   // told gffp what to do instead.
+   using AM = DarcyHybridization::AssemblyMode;
+   const AM mode = GENERATE(AM::Serial, AM::Threaded);
+   CAPTURE((int)mode);
+   if (mode == AM::Threaded && !CanRequestThreaded()) { return; }
+
+   AtOneAndFourThreads([&]()
+   {
+      REQUIRE_THROWS_WITH(AssembleAtZeroKappa(mode),
+                          Catch::Matchers::Contains("has a non-finite entry"));
+   });
+}
+#endif // MFEM_USE_EXCEPTIONS
