@@ -21,6 +21,8 @@
 #include "../pnonlinearform.hpp"
 #endif //MFEM_USE_MPI
 
+#include <atomic>
+#include <exception>
 #include <functional>
 
 #define MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
@@ -31,6 +33,70 @@ namespace mfem
 {
 
 class HDGDiffusionIntegrator;
+
+/** @brief Carries the first exception thrown inside an OpenMP parallel region
+    out of it, so that it reaches the caller instead of std::terminate().
+
+    An exception may not leave an OpenMP structured block; the runtime
+    terminates the process. `#pragma omp parallel if (false)` still opens the
+    block -- the clause chooses the team size, not whether the region exists --
+    so this applies to every element loop in DarcyForm and DarcyHybridization
+    that carries the pragma, at one thread and in AssemblyMode::Serial as much
+    as when threaded. gffp measured it (2026-09-25): the finiteness guard in
+    AssembleFluxMassMatrix(), a catchable ErrorException before those loops
+    were threaded, became `terminate called after throwing` and a SIGABRT, and
+    no configuration of the caller's could get the exception back.
+
+    The pattern, with Rethrow() straight after the region closes:
+
+        ThreadedExceptionTrap trap;
+        #pragma omp parallel if (threaded)
+        {
+           #pragma omp for
+           for (int i = 0; i < n; i++)
+           {
+              if (trap.Raised()) { continue; }
+              try { ... }
+              catch (...) { trap.Capture(); }
+           }
+        }
+        trap.Rethrow();
+
+    The FIRST exception is rethrown unchanged, type and message; later ones are
+    dropped. Iterations not yet started when it is raised are skipped, while
+    those already running on other threads finish, so the loop's outputs are
+    as partial as a serial throw would have left them. Without OpenMP the
+    pattern is an ordinary try/catch that defers the throw to the end of the
+    loop. */
+class ThreadedExceptionTrap
+{
+   std::atomic<bool> raised{false};
+   std::exception_ptr first;
+
+public:
+   /// Whether an exception has been captured; a hint, read without ordering.
+   bool Raised() const { return raised.load(std::memory_order_relaxed); }
+
+   /// Record the exception being handled, if it is the first. Call only from
+   /// inside a catch handler.
+   void Capture()
+   {
+      bool expected = false;
+      // Only the thread that wins the exchange writes @a first, and the
+      // region's closing barrier orders that write before Rethrow() reads it.
+      if (raised.compare_exchange_strong(expected, true))
+      {
+         first = std::current_exception();
+      }
+   }
+
+   /// Rethrow the captured exception, if any. Call after the region has
+   /// closed, on the thread that opened it.
+   void Rethrow() const
+   {
+      if (first) { std::rethrow_exception(first); }
+   }
+};
 
 /// Class for total flux hybridization of Darcy-like mixed systems
 /** Class DarcyHybridization performs total flux hybridization of mixed systems
