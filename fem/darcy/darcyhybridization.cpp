@@ -6886,6 +6886,24 @@ void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
       }
    }
 
+   // **Bnl_data is sized HERE when the loop is threaded, and not by the
+   // first element to write it.** ConstructGrad() allocates it lazily, which
+   // inside the region frees the buffer other threads are writing their own
+   // (0,1) blocks through, and lets two threads both see it unallocated and
+   // both allocate it. gffp, 2026-09-30: 14 glibc arena assertions and a
+   // stack smash at eight threads, the first time a flux law that depends on
+   // the potential was threaded. This is what ReducedGradient() already does
+   // for D, E, G and H. Zero is what an unwritten block holds, so sizing it
+   // early changes nothing a reader sees: every reader consults Bnl_empty,
+   // which stays true until an element writes.
+   if (threaded && m_nlfi
+       && (mode == MultNlMode::Grad || mode == MultNlMode::GradAtFields)
+       && Bnl_data.Size() != Bf_offsets.Last())
+   {
+      Bnl_data.SetSize(Bf_offsets.Last());
+      Bnl_data = 0.;
+   }
+
    // Tier 1: the nonlinear interior-face constraint's RESIDUAL for every face
    // at once, after the loop, exactly as batch_nl_faces does for the
    // gradient. Decided once here for the same reason -- asking per element
@@ -9077,19 +9095,43 @@ void DarcyHybridization::ConstructGrad(int el, const Array<int> &faces,
                      "The (0,1) element gradient block is "
                      << grad_Aup.Height() << "x" << grad_Aup.Width()
                      << ", expected " << a_dofs_size << "x" << d_dofs_size);
+         // Never inside an active parallel region: MultNL() sizes the array
+         // before a threaded loop, because reallocating it here frees the
+         // buffer every other thread is writing through.
          if (Bnl_data.Size() != Bf_offsets.Last())
          {
+#ifdef MFEM_USE_OPENMP
+            MFEM_ASSERT(!omp_in_parallel(), "Bnl_data reallocated inside a "
+                        "threaded element loop");
+#endif
             Bnl_data.SetSize(Bf_offsets.Last());
             Bnl_data = 0.;
          }
          DenseMatrix Bnl(&Bnl_data[Bf_offsets[el]], a_dofs_size, d_dofs_size);
          Bnl = grad_Aup;
+         // The flag is the one member every thread of the loop may write, so
+         // the write and the read below are atomic. A stale read is harmless:
+         // it only skips zeroing the block of an element that wrote none, and
+         // while the flag reads true no call has written that block, so it is
+         // still the zero it was sized with.
+#ifdef MFEM_USE_OPENMP
+         #pragma omp atomic write
+#endif
          Bnl_empty = false;
       }
-      else if (!Bnl_empty)
+      else
       {
-         DenseMatrix Bnl(&Bnl_data[Bf_offsets[el]], a_dofs_size, d_dofs_size);
-         Bnl = 0.;
+         bool bnl_empty;
+#ifdef MFEM_USE_OPENMP
+         #pragma omp atomic read
+#endif
+         bnl_empty = Bnl_empty;
+         if (!bnl_empty)
+         {
+            DenseMatrix Bnl(&Bnl_data[Bf_offsets[el]], a_dofs_size,
+                            d_dofs_size);
+            Bnl = 0.;
+         }
       }
    }
    else if (!ad_done)

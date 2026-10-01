@@ -276,6 +276,54 @@ private:
    real_t c;
 };
 
+/** @brief An inverse conductivity that depends on the potential,
+    @f$a(p) = 1 + p^2/2@f$, so the flux row's derivative in the potential --
+    the (0,1) block of the element gradient -- is nonzero.
+
+    That block is collected into DarcyHybridization's Bnl_data, which is
+    allocated by the first element to write one; see the case that threads
+    it. Reentrant: every method is const and uses locals only. */
+class PotentialDependentFlux : public MixedFluxFunction
+{
+   const bool depends;
+
+public:
+   /// @a depends_ false gives a(p) = 1, the same law without the (0,1) block.
+   PotentialDependentFlux(int dim_, bool depends_ = true)
+      : MixedFluxFunction(1, dim_), depends(depends_) { }
+
+   real_t ComputeDualFlux(const Vector &u, const DenseMatrix &flux,
+                          ElementTransformation &, DenseMatrix &df) const override
+   {
+      const real_t a = 1.0 + (depends ? 0.5 * u(0) * u(0) : 0.0);
+      df.SetSize(1, dim);
+      for (int d = 0; d < dim; d++) { df(0, d) = a * flux(0, d); }
+      return a;
+   }
+
+   real_t ComputeFlux(const Vector &, ElementTransformation &,
+                      DenseMatrix &flux) const override
+   {
+      flux = 0.0;
+      return 0.0;
+   }
+
+   void ComputeDualFluxJacobian(const Vector &u, const DenseMatrix &flux,
+                                ElementTransformation &,
+                                DenseMatrix &J_u, DenseMatrix &J_F) const override
+   {
+      const real_t a = 1.0 + (depends ? 0.5 * u(0) * u(0) : 0.0);
+      J_F.SetSize(dim, dim);
+      J_F = 0.0;
+      J_u.SetSize(dim, 1);
+      for (int d = 0; d < dim; d++)
+      {
+         J_F(d, d) = a;
+         J_u(d, 0) = depends ? u(0) * flux(0, d) : 0.0;
+      }
+   }
+};
+
 /// What one evaluation of the reduced nonlinear operator produces: the
 /// residual, the gradient there, and the local nonlinear work it took.
 struct NLOutcome
@@ -289,9 +337,13 @@ struct NLOutcome
 /// which checks the REFUSAL can build the identical problem without the
 /// promise; see "A threaded element loop that evaluates an integrator is
 /// refused".
+///
+/// With @a law the flux mass is that law on the block nonlinear form instead
+/// of the linear VectorMassIntegrator.
 NLOutcome EvaluateNL(Mesh &mesh, int order,
                      DarcyHybridization::AssemblyMode mode,
-                     bool integ_thread_safe = true)
+                     bool integ_thread_safe = true,
+                     const MixedFluxFunction *law = nullptr)
 {
    const int dim = mesh.Dimension();
    L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
@@ -302,7 +354,16 @@ NLOutcome EvaluateNL(Mesh &mesh, int order,
 
    ConstantCoefficient one(1.0);
    DarcyForm darcy(&Vh, &Wh);
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   if (law)
+   {
+      darcy.GetBlockNonlinearForm()->AddDomainIntegrator(
+         new MixedConductionNLFIntegrator(*law));
+   }
+   else
+   {
+      darcy.GetFluxMassForm()->AddDomainIntegrator(
+         new VectorMassIntegrator(one));
+   }
 
    Array<int> all(mesh.bdr_attributes.Max());
    all = 1;
@@ -591,6 +652,68 @@ TEST_CASE("A threaded nonlinear element loop is bit-for-bit the serial one",
         "make hpc enables OpenMP without thread safety, and only the "
         "deprecated MFEM_USE_LEGACY_OPENMP forces it -- so this case is "
         "inert unless someone configures for it deliberately.");
+#endif
+}
+
+TEST_CASE("A gradient block first written inside the threaded loop is "
+          "allocated outside it",
+          "[DarcyHybridization][AssemblyMode]")
+{
+   // gffp's report, 2026-09-30. ConstructGrad() allocated Bnl_data -- the
+   // (0,1) block of the element gradient, written only by a flux law that
+   // depends on the potential -- on the FIRST element to write one, inside
+   // MultNL()'s threaded element loop. The reallocation freed the buffer that
+   // other threads were writing their blocks through, and two threads could
+   // each see it unallocated and each allocate it. In gffp's run that was 14
+   // glibc arena assertions and a stack smash at eight threads; here it is
+   // whatever the heap does, so the assertion is the one the case above
+   // makes: the threaded loop gives the serial residual and gradient bit for
+   // bit. Each EvaluateNL() builds a fresh DarcyHybridization, so every
+   // threaded arm is a first call and reaches the allocation.
+#if defined(MFEM_USE_OPENMP) && defined(MFEM_THREAD_SAFE)
+   using AM = DarcyHybridization::AssemblyMode;
+   const MKLPinnedToOneThread mkl_pinned;
+   const int saved_threads = omp_get_max_threads();
+
+   for (int order : {1, 2})
+   {
+      Mesh tri = Mesh::MakeCartesian2D(8, 8, Element::TRIANGLE);
+      CAPTURE(order);
+      const PotentialDependentFlux law(2), flat(2, false);
+
+      omp_set_num_threads(1);
+      const NLOutcome ref = EvaluateNL(tri, order, AM::Serial, true, &law);
+
+      // The block has to reach the gradient, or the arms below compare two
+      // gradients that never read it.
+      const NLOutcome ref_flat = EvaluateNL(tri, order, AM::Serial, true,
+                                            &flat);
+      // A different pattern says so already.
+      bool block_reached = (ref_flat.grad.nnz != ref.grad.nnz);
+      for (int k = 0; !block_reached && k < ref.grad.nnz; k++)
+      {
+         block_reached = std::abs(ref.grad.A[k] - ref_flat.grad.A[k]) > 1e-3;
+      }
+      REQUIRE(block_reached);
+
+      // Repeated, because the window is the first element of each thread
+      // and one evaluation opens it only once per pass. Before the fix this
+      // size failed one run in three at a single repetition.
+      for (int nt : {2, 4, 8})
+         for (int rep = 0; rep < 4; rep++)
+         {
+            CAPTURE(nt, rep);
+            omp_set_num_threads(nt);
+            const NLOutcome got = EvaluateNL(tri, order, AM::Threaded, true,
+                                             &law);
+            RequireSameVector(ref.residual, got.residual, "residual");
+            RequireIdentical(ref.grad, got.grad);
+         }
+   }
+
+   omp_set_num_threads(saved_threads);
+#else
+   WARN("Needs MFEM_USE_OPENMP and MFEM_THREAD_SAFE; nothing was checked.");
 #endif
 }
 
