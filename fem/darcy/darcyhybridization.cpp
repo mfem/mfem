@@ -6958,6 +6958,21 @@ void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
       Bnl_data = 0.;
    }
 
+   // Bg_data likewise, for the same reason -- gffp's case was this one, an
+   // interpolatory-style (1,0) block under LocalOpType::PotNL. Seeded with
+   // the LINEAR block, as ConstructGrad() seeds it and for the reason it
+   // gives there, and re-seeded on every call while Bg_empty holds: a thread
+   // that reads the flag stale leaves its element's block as the seed, so
+   // the seed must be the current Bf_data and not the one of an earlier call
+   // that a moving coefficient has since rewritten.
+   if (threaded && m_nlfi
+       && (mode == MultNlMode::Grad || mode == MultNlMode::GradAtFields)
+       && Bg_empty)
+   {
+      Bg_data.SetSize(Bf_offsets.Last());
+      Bg_data = Bf_data;
+   }
+
    // Tier 1: the nonlinear interior-face constraint's RESIDUAL for every face
    // at once, after the loop, exactly as batch_nl_faces does for the
    // gradient. Decided once here for the same reason -- asking per element
@@ -9245,8 +9260,14 @@ void DarcyHybridization::ConstructGrad(int el, const Array<int> &faces,
                      "The (1,0) element gradient block is "
                      << grad_Apu.Height() << "x" << grad_Apu.Width()
                      << ", expected " << d_dofs_size << "x" << a_dofs_size);
+         // Never inside an active parallel region; MultNL() sizes and seeds
+         // the array before a threaded loop.
          if (Bg_data.Size() != Bf_offsets.Last())
          {
+#ifdef MFEM_USE_OPENMP
+            MFEM_ASSERT(!omp_in_parallel(), "Bg_data reallocated inside a "
+                        "threaded element loop");
+#endif
             Bg_data.SetSize(Bf_offsets.Last());
             // Seeded with the LINEAR block, not with zero, and that is not
             // tidiness. Bnl_data can be zero-filled because it is an ADDEND:
@@ -9266,14 +9287,28 @@ void DarcyHybridization::ConstructGrad(int el, const Array<int> &faces,
                               d_dofs_size, a_dofs_size);
          Bg = Bl;
          Bg += grad_Apu;
+         // Atomic for the reason Bnl_empty's is above. A stale read here
+         // leaves an element that wrote nothing at the seed, which MultNL()
+         // made the current Bf_data.
+#ifdef MFEM_USE_OPENMP
+         #pragma omp atomic write
+#endif
          Bg_empty = false;
       }
-      else if (!Bg_empty)
+      else
       {
-         DenseMatrix Bg(&Bg_data[Bf_offsets[el]], d_dofs_size, a_dofs_size);
-         const DenseMatrix Bl(const_cast<real_t*>(&Bf_data[Bf_offsets[el]]),
-                              d_dofs_size, a_dofs_size);
-         Bg = Bl;
+         bool bg_empty;
+#ifdef MFEM_USE_OPENMP
+         #pragma omp atomic read
+#endif
+         bg_empty = Bg_empty;
+         if (!bg_empty)
+         {
+            DenseMatrix Bg(&Bg_data[Bf_offsets[el]], d_dofs_size, a_dofs_size);
+            const DenseMatrix Bl(const_cast<real_t*>(&Bf_data[Bf_offsets[el]]),
+                                 d_dofs_size, a_dofs_size);
+            Bg = Bl;
+         }
       }
    }
    else if (!ad_done)

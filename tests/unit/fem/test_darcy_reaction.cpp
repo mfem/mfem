@@ -15,6 +15,10 @@
 #include <cmath>
 #include <vector>
 
+#ifdef MFEM_USE_OPENMP
+#include <omp.h>
+#endif
+
 using namespace mfem;
 
 namespace darcy_reaction
@@ -507,7 +511,9 @@ struct FullMaskReaction : public HDGInterpolatoryReactionIntegrator
 };
 
 void RunAffine(DarcyHybridization::LocalFactorMode mode, AffineRun &out,
-               bool honour_mask = true)
+               bool honour_mask = true,
+               DarcyHybridization::AssemblyMode am =
+                  DarcyHybridization::AssemblyMode::Serial)
 {
    const int order = 1, dim = 2, n = 4;
    Mesh mesh = Mesh::MakeCartesian2D(n, n, Element::TRIANGLE);
@@ -562,6 +568,13 @@ void RunAffine(DarcyHybridization::LocalFactorMode mode, AffineRun &out,
    darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
    DarcyHybridization *dh = darcy.GetHybridization();
    dh->SetLocalFactorMode(mode);
+   if (am != DarcyHybridization::AssemblyMode::Serial)
+   {
+      // The reaction integrator, its blocks and Affine hold no scratch of
+      // their own: every evaluation writes into the caller's matrices.
+      dh->SetIntegratorsThreadSafe(true);
+      dh->SetAssemblyMode(am);
+   }
    // Anything on the block nonlinear form forces FullNL, whose local solve
    // defaults to rtol 1e-6 and would cap the outer Newton at ~1e-5.
    dh->SetLocalNLSolver(
@@ -686,6 +699,56 @@ TEST_CASE("The batched local routes carry the (1,0) gradient block",
    CAPTURE(rel, ser.err, bat.err);
    REQUIRE(std::isfinite(rel));
    REQUIRE(rel < 1e-12);
+}
+
+TEST_CASE("The (1,0) gradient store is allocated outside the threaded loop",
+          "[DarcyForm][Postprocess][Reaction][AssemblyMode]")
+{
+   // gffp's report, 2026-09-30. ConstructGrad() allocated Bg_data -- the
+   // Jacobian's (1,0) block, which only a term like this one writes -- on
+   // the first element to write it, and seeded it with Bf_data, inside
+   // MultNL()'s threaded element loop. The reallocation freed the buffer
+   // other threads were writing their blocks through. gffp saw 14 glibc
+   // arena assertions and a stack smash at eight threads.
+   //
+   // One Newton step is the assertion that the block arrived, as in the
+   // batched case above. A tolerance, not the bits, because the outer solve
+   // is UMFPack and MKL reblocks with the thread count. Every RunAffine()
+   // builds a fresh hybridization, so every arm is a first call.
+#if defined(MFEM_USE_OPENMP) && defined(MFEM_THREAD_SAFE)
+   using namespace darcy_reaction;
+   using LF = DarcyHybridization::LocalFactorMode;
+   using AM = DarcyHybridization::AssemblyMode;
+   const int saved_threads = omp_get_max_threads();
+
+   AffineRun ser;
+   omp_set_num_threads(1);
+   RunAffine(LF::Serial, ser);
+   REQUIRE(ser.iters == 1);
+
+   // Repeated, because the window is each thread's first element: before
+   // the fix four repetitions failed four runs in five, and eight are cheap.
+   for (int nt : {2, 4, 8})
+      for (int rep = 0; rep < 8; rep++)
+      {
+         CAPTURE(nt, rep);
+         omp_set_num_threads(nt);
+         AffineRun thr;
+         RunAffine(LF::Serial, thr, true, AM::Threaded);
+         REQUIRE(thr.iters == 1);
+         REQUIRE(thr.p.Size() == ser.p.Size());
+         REQUIRE(thr.p.CheckFinite() == 0);
+         Vector d(thr.p);
+         d -= ser.p;
+         const real_t rel = d.Normlinf() / ser.p.Normlinf();
+         CAPTURE(rel);
+         REQUIRE(rel < 1e-12);
+      }
+
+   omp_set_num_threads(saved_threads);
+#else
+   WARN("Needs MFEM_USE_OPENMP and MFEM_THREAD_SAFE; nothing was checked.");
+#endif
 }
 
 TEST_CASE("GetBlockRowMask() keeps the flux mass factored once",
