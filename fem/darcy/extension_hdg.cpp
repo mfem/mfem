@@ -599,6 +599,29 @@ real_t PathTraceCoefficient::Eval(ElementTransformation &T,
    return g(xbar);
 }
 
+void HDGExtensionIntegrator::SetLineRule(const IntegrationRule *ir)
+{
+   if (ir)
+   {
+      // A rule on some other interval, or one that does not sum to one, is a
+      // lifting scaled or shifted along the path, and every result built from
+      // it is wrong without anything aborting.
+      real_t wsum = 0.;
+      for (int i = 0; i < ir->GetNPoints(); i++)
+      {
+         const IntegrationPoint &ip = ir->IntPoint(i);
+         MFEM_VERIFY(ip.x >= 0. && ip.x <= 1.,
+                     "the line rule's point " << i << " is at t = " << ip.x
+                     << ", outside the path [0,1]");
+         wsum += ip.weight;
+      }
+      MFEM_VERIFY(std::abs(wsum - 1.)
+                  < 100 * std::numeric_limits<real_t>::epsilon(),
+                  "the line rule's weights sum to " << wsum << ", not to one");
+   }
+   line_ir = ir;
+}
+
 void HDGExtensionIntegrator::AssembleFaceMatrix(
    const FiniteElement &el1, const FiniteElement &el2,
    FaceElementTransformations &Trans, DenseMatrix &elmat)

@@ -1834,6 +1834,163 @@ TEST_CASE("Extension from subdomains: the imposed datum is reachable after "
    REQUIRE(worst_coeff < 1e-12 * scale);
 }
 
+/// A composite Gauss rule on [0,1], its subintervals shrinking geometrically
+/// by @a q towards t = 1, which is where a path reaches Gamma.
+IntegrationRule GradedLineRule(real_t q, int levels, int order)
+{
+   const IntegrationRule &g = IntRules.Get(Geometry::SEGMENT, order);
+   const int np = g.GetNPoints();
+   IntegrationRule ir((levels + 1) * np);
+   real_t a = 0., len = 1. - q;
+   for (int l = 0, k = 0; l <= levels; l++)
+   {
+      const real_t b = (l == levels) ? 1. : a + len;
+      for (int i = 0; i < np; i++, k++)
+      {
+         ir.IntPoint(k).x = a + (b - a) * g.IntPoint(i).x;
+         ir.IntPoint(k).weight = (b - a) * g.IntPoint(i).weight;
+      }
+      a = b;
+      len *= q;
+   }
+   return ir;
+}
+
+TEST_CASE("Extension from subdomains: a line rule of the caller's is the one "
+          "used",
+          "[DarcyExtension]")
+{
+   // An order selects a Gauss rule, which integrates the lifting exactly only
+   // while C is a polynomial along the path -- and every case above has a
+   // constant C, under which no rule can be told from another. Here C grows
+   // without bound towards the line the disc is tangent to, which is how a
+   // degenerate diffusion tensor meets a boundary, so the default rule and a
+   // graded one give different numbers. The check is that the block, the
+   // lift and the coefficient each give the GRADED number once given the
+   // graded rule, and the default one again once it is withdrawn.
+   const int n = 8;
+   const int order = GENERATE(1, 2);
+
+   Subdomain s = BuildSubdomain(n);
+
+   L2_FECollection fec(order, 2, BasisType::GaussLobatto);
+   FiniteElementSpace fes(s.D_h.get(), &fec, 2);
+   GridFunction u_h(&fes);
+   VectorFunctionCoefficient ucoeff(2, uSin);
+   u_h.ProjectCoefficient(ucoeff);
+
+   Vector c; DiscCentre(c);
+   const real_t y_line = c(1) - disc_R;
+   auto Cfun = [y_line](const Vector &y)
+   { return 1. / (y(1) - y_line + 1e-4); };
+   FunctionCoefficient C(Cfun);
+   ClosestPointPath path(ClosestPointPath::Sphere(c, disc_R));
+
+   const IntegrationRule graded = GradedLineRule(0.15, 24, 2 * order + 2);
+   const IntegrationRule &gauss = IntRules.Get(Geometry::SEGMENT,
+                                               2 * order + 2);
+   const IntegrationRule &fir = IntRules.Get(Geometry::SEGMENT,
+                                             2 * order + 2);
+
+   HDGExtensionIntegrator integ(path, C);
+   integ.SetIntRule(&fir);
+   PathLiftCoefficient lift_coeff(path, u_h, C);
+   REQUIRE(integ.GetLineRule() == nullptr);
+
+   IsoparametricTransformation el_tr;
+   ElementExtension ext;
+   DenseMatrix elmat;
+   Array<int> vdofs;
+   Vector uloc, got, want, shape, nor(2), x, xbar;
+   real_t worst_block = 0., worst_lift = 0., worst_coeff = 0.;
+   real_t worst_default = 0., gap = 0., scale = 0.;
+   real_t bscale = 0.;
+   int faces = 0;
+
+   for (int be = 0; be < s.D_h->GetNBE(); be++)
+   {
+      if (s.D_h->GetBdrAttribute(be) != s.gamma_h_attr) { continue; }
+      FaceElementTransformations *FTr = s.D_h->GetBdrFaceTransformations(be);
+      if (!FTr) { continue; }
+
+      const int el = FTr->Elem1No;
+      const FiniteElement *fe = fes.GetFE(el);
+      const int dof = fe->GetDof();
+      fes.GetElementVDofs(el, vdofs);
+      u_h.GetSubVector(vdofs, uloc);
+
+      s.D_h->GetElementTransformation(el, &el_tr);
+      ext.SetElement(el_tr);
+      auto Cu = [&](const Vector &y, Vector &v)
+      {
+         IntegrationPoint eip;
+         MFEM_VERIFY(ext.TransformBack(y, eip), "no convergence");
+         u_h.GetVectorValue(el, eip, v);
+         v *= Cfun(y);
+      };
+
+      integ.SetLineRule(&graded);
+      lift_coeff.SetLineRule(&graded);
+      integ.AssembleFaceMatrix(*fe, *fe, *FTr, elmat);
+      got.SetSize(elmat.Height());
+      elmat.Mult(uloc, got);
+
+      want.SetSize(elmat.Height());
+      want = 0.;
+      shape.SetSize(dof);
+      for (int q = 0; q < fir.GetNPoints(); q++)
+      {
+         const IntegrationPoint &ip = fir.IntPoint(q);
+
+         // Both move the transformations, so they go before the reference.
+         const real_t lift = integ.ComputeLift(*fe, *FTr, ip, uloc);
+         const real_t lift_c = lift_coeff.Eval(*FTr, ip);
+         integ.SetLineRule(nullptr);
+         const real_t lift_d = integ.ComputeLift(*fe, *FTr, ip, uloc);
+         integ.SetLineRule(&graded);
+
+         FTr->SetAllIntPoints(&ip);
+         CalcOrtho(FTr->Jacobian(), nor);
+         fe->CalcPhysShape(*FTr->Elem1, shape);
+         FTr->Transform(ip, x);
+         path.Endpoint(*FTr, ip, xbar);
+
+         const real_t L_g = PathIntegral(Cu, x, xbar, graded);
+         const real_t L_d = PathIntegral(Cu, x, xbar, gauss);
+         for (int d = 0; d < 2; d++)
+            for (int i = 0; i < dof; i++)
+            {
+               want(dof * d + i) += ip.weight * nor(d) * shape(i) * L_g;
+            }
+
+         worst_lift = std::max(worst_lift, std::abs(lift - L_g));
+         worst_coeff = std::max(worst_coeff, std::abs(lift_c - L_g));
+         worst_default = std::max(worst_default, std::abs(lift_d - L_d));
+         gap = std::max(gap, std::abs(L_g - L_d));
+         scale = std::max(scale, std::abs(L_g));
+      }
+
+      for (int i = 0; i < got.Size(); i++)
+      {
+         worst_block = std::max(worst_block, std::abs(got(i) - want(i)));
+         bscale = std::max(bscale, std::abs(want(i)));
+      }
+      faces++;
+   }
+
+   CAPTURE(order, faces, worst_block, bscale, worst_lift, worst_coeff,
+           worst_default, gap, scale);
+   REQUIRE(faces > 0);
+   REQUIRE(scale > 0.);
+   // The case can tell the two rules apart, or it says nothing.
+   REQUIRE(gap > 1e-3 * scale);
+   REQUIRE(bscale > 0.);
+   REQUIRE(worst_block < 1e-12 * bscale);
+   REQUIRE(worst_lift < 1e-12 * scale);
+   REQUIRE(worst_coeff < 1e-12 * scale);
+   REQUIRE(worst_default < 1e-12 * scale);
+}
+
 TEST_CASE("Extension from subdomains: the transferred datum is the potential "
           "on Gamma_h",
           "[DarcyExtension]")

@@ -459,10 +459,17 @@ public:
                     @a y, which lies outside the mesh. Its output is passed in
                     already sized, as MFEM's vector functions expect.
     @param line_ir  a rule on Geometry::SEGMENT. On a straight-sided element the
-                    integrand is a polynomial of the degree of the flux space,
-                    so a rule exact to that degree integrates it exactly; the
-                    outer integral over the face is the one that is not exact,
-                    because @f$a(x)@f$ is not polynomial in @f$x@f$.
+                    flux is a polynomial of the degree of the flux space along
+                    the path, so while @f$C@f$ is constant a rule exact to that
+                    degree integrates the integrand exactly; the outer integral
+                    over the face is the one that is not exact, because
+                    @f$a(x)@f$ is not polynomial in @f$x@f$. **A @f$C@f$ that
+                    varies along the path is not covered by that**, and no
+                    Gauss rule of fixed order is exact for it;
+                    HDGExtensionIntegrator::SetLineRule() takes a rule built for
+                    the integrand instead. See the note on
+                    HDGExtensionIntegrator for what that does and does not buy
+                    when @f$C@f$ is near-singular.
 
     This is the whole of the lifting apart from the datum @f$g(a(x))@f$, and it
     is stated as a free function because that makes it checkable on its own:
@@ -539,7 +546,34 @@ public:
 
     The space is assumed fully discontinuous with @a vdim equal to the space
     dimension -- the arrangement `VectorMassIntegrator` also assumes, and the
-    one the HDG configuration of `DarcyForm` uses. */
+    one the HDG configuration of `DarcyForm` uses.
+
+    @note **A @a C that grows without bound towards @f$\Gamma@f$ costs order,
+    and the line rule is not where it is lost.** Measured on the disc of the
+    unit tests (radius 0.45, tangent at its lowest point to the line
+    @f$y = y_0@f$) with @f$K = \mathrm{diag}(1, y - y_0 + \epsilon)@f$, a
+    tensor degenerating linearly on a line the boundary touches, as a
+    velocity-space collision operator's does on @f$\mu = 0@f$ where a loss
+    parabola meets it. Uniform doublings, n = 16 to 256:
+    - The lifted datum of the projected flux, integrated exactly (a graded
+      rule that a finer one reproduces to three digits), converges at about
+      k+1 at orders 1 and 2, against k+2 for @f$K = I@f$.
+    - In the solve at order 1 the potential keeps k+1 to n = 128 and the flux
+      error stalls between n = 128 and 256: rate 0.05 with the converged
+      rule, 0.47 with the default one. All of the excess lies within 0.1 of
+      the tangent point, and away from it the flux converges at 2.1. With
+      @f$K = I@f$ the transfer matches the boundary-fitted solve on the same
+      @f$D_h@f$ to n = 256. At order 2 the flux rate falls to 2.47 by n = 128.
+    - The default Gauss rule, Gauss of order 20 and the converged graded rule
+      give the same rates to n = 128, and at n = 256 the default's flux error
+      is the SMALLER, 7.55e-6 against 1.01e-5. A better rule moved the
+      results away from the boundary-fitted answer, never towards it.
+      @f$\epsilon@f$ from 1e-9 to 1e-6 changes nothing, consistent with no
+      path ending that close to the line at these resolutions, and 1e-3
+      changes little.
+
+    SetLineRule() resolves the line integral. It does not recover this order,
+    and the mechanism has not been established. */
 class HDGExtensionIntegrator : public BilinearFormIntegrator
 {
    const TransferPath &path;
@@ -547,6 +581,7 @@ class HDGExtensionIntegrator : public BilinearFormIntegrator
    MatrixCoefficient *MC{};
    real_t sign;
    int line_order;
+   const IntegrationRule *line_ir{};
 
    /** @brief Per-face and per-point scratch, behind MFEM's guard.
 
@@ -592,6 +627,26 @@ public:
                           real_t sign_ = +1., int line_order_ = -1)
       : path(path_), MC(&C_), sign(sign_), line_order(line_order_) { }
 
+   /** @brief Use @a ir along every path instead of the Gauss rule the order
+       selects; nullptr restores that rule.
+
+       @a ir is on Geometry::SEGMENT, @f$t = 0@f$ at the face point of
+       @f$\Gamma_h@f$ and @f$t = 1@f$ at its image on @f$\Gamma@f$, and it must
+       integrate the constant exactly: its points lie in @f$[0,1]@f$ and its
+       weights sum to one. Both are checked here. The rule is not copied, so it
+       must outlive this object, as one passed to SetIntRule() must.
+
+       An order selects a Gauss rule, which is exact only while @a C is a
+       polynomial along the path; see PathIntegral(). This is for a rule built
+       to the caller's integrand instead -- a composite one graded towards
+       @f$t = 1@f$ where @a C grows there. Pass the same rule to any
+       PathLiftCoefficient or TransferredDatumCoefficient that is to report
+       the datum this one imposes. */
+   void SetLineRule(const IntegrationRule *ir);
+
+   /// The rule set by SetLineRule(), or nullptr if the order selects it.
+   const IntegrationRule *GetLineRule() const { return line_ir; }
+
    void AssembleFaceMatrix(const FiniteElement &el1, const FiniteElement &el2,
                            FaceElementTransformations &Trans,
                            DenseMatrix &elmat) override;
@@ -627,6 +682,7 @@ private:
    /// drift apart on it -- a different rule is a different lifting.
    const IntegrationRule &LineRule(const FiniteElement &el1) const
    {
+      if (line_ir) { return *line_ir; }
       return IntRules.Get(Geometry::SEGMENT,
                           (line_order >= 0) ? line_order
                           : (2 * el1.GetOrder() + 2));
@@ -716,6 +772,10 @@ public:
                        MatrixCoefficient &C_, int line_order_ = -1)
       : u(u_), integ(path_, C_, +1., line_order_) { }
 
+   /// The rule along the path; pass what the integrator was given. See
+   /// HDGExtensionIntegrator::SetLineRule().
+   void SetLineRule(const IntegrationRule *ir) { integ.SetLineRule(ir); }
+
    real_t Eval(ElementTransformation &T, const IntegrationPoint &ip) override;
 };
 
@@ -747,6 +807,10 @@ public:
                                const GridFunction &u_, MatrixCoefficient &C_,
                                int line_order_ = -1)
       : trace(path_, std::move(g_)), lift(path_, u_, C_, line_order_) { }
+
+   /// The rule along the path; pass what the integrator was given. See
+   /// HDGExtensionIntegrator::SetLineRule().
+   void SetLineRule(const IntegrationRule *ir) { lift.SetLineRule(ir); }
 
    real_t Eval(ElementTransformation &T, const IntegrationPoint &ip) override
    { return trace.Eval(T, ip) + lift.Eval(T, ip); }
