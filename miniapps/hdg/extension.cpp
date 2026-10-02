@@ -917,9 +917,7 @@ int main(int argc, char *argv[])
                   "Apply CS-Extensions section 2.4.1's cone to the vertex "
                   "search of the 'vc' family. OFF by default: it does not "
                   "close this problem's flux order, which is pre-asymptotic "
-                  "and recovers on its own, and it roughens the foot map along "
-                  "a face, which costs the boundary quadrature accuracy at a "
-                  "fixed rule. See VertexConePath.");
+                  "and recovers on its own. See VertexConePath.");
    args.AddOption(&path_type, "-path", "--path-family",
                   "'cp' for the closest-point map, 'ls' for a normal ray "
                   "bisected on the level set, 'vc' for the general family "

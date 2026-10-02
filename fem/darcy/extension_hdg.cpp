@@ -75,12 +75,29 @@ VectorPositionFunction ClosestPointPath::Sphere(const Vector &c, real_t R)
 namespace
 {
 
+/// The distance along a ray from @a x below which a crossing cannot be told
+/// from the origin: the bisection's bracket, or what the format resolves about
+/// @a x, whichever is the larger.
+real_t CrossingResolution(const Vector &x, real_t length, real_t tol)
+{
+   return std::max(tol * length, std::numeric_limits<real_t>::epsilon()
+                   * (x.Normlinf() + length));
+}
+
 /** @brief March from @a x along the unit direction @a dir and bisect the first
     crossing of the zero level set, returning its parameter in @a t.
 
     Returns false when there is no crossing within @a length -- which is a real
     outcome and not an error: a ray can leave the domain without ever meeting
-    the boundary, and on a shape with a thin feature many of them do. */
+    the boundary, and on a shape with a thin feature many of them do.
+
+    An origin outside @f$\Gamma@f$ by less than CrossingResolution() -- the
+    level set positive there and not one resolution step back along the ray --
+    is ON @f$\Gamma@f$, and gets @a t = 0. Where @f$\Gamma@f$ meets the
+    background's boundary at a vertex, or a face lies along it, the level set
+    is zero by construction and its computed sign is round-off: at +1e-16 every
+    ray used to be refused and the caller aborted (gffp). A point outside by
+    more than that is still refused. */
 bool FirstCrossing(const PositionFunction &phi, const Vector &x,
                    const Vector &dir, real_t length, int steps, real_t tol,
                    int max_iter, real_t &t)
@@ -93,7 +110,12 @@ bool FirstCrossing(const PositionFunction &phi, const Vector &x,
       return phi(y);
    };
 
-   if (phi_at(0.) > 0.) { return false; }
+   if (phi_at(0.) > 0.)
+   {
+      if (phi_at(-CrossingResolution(x, length, tol)) > 0.) { return false; }
+      t = 0.;
+      return true;
+   }
 
    real_t ta = 0., tb = -1.;
    const real_t du = length / steps;
@@ -455,6 +477,28 @@ bool VertexConePath::VertexDirection(const Vector &x,
       n_coned++;
    }
 
+   // A vertex ON Gamma -- where Gamma meets the background's boundary, or
+   // passes exactly through a mesh vertex, the level set is zero there and its
+   // sign is round-off -- has a path of no length, and every outward ray meets
+   // Gamma inside the bisection's bracket. The rays then tie, and the nearest
+   // few below were the first few in the fan's order: +41 degrees off the
+   // normal where a vertex 1e-6 inside got -29.5 (the unit test "a vertex of
+   // Gamma_h lying on Gamma"), and on the unit tests' own disc a foot map that
+   // ran backwards (see the note on the class). At +1e-16 no ray was marched
+   // at all, and the constructor aborted (gffp). Such a vertex instead takes the LIMIT of the rule
+   // below as it approaches Gamma: a crossing at s = |phi| / slope ranks the
+   // rays by the slope of phi along them, and the mean of the nearest
+   // endpoints weights each direction by 1 / slope. The switch is where the
+   // bisection's error in s (CrossingResolution(), r) and the limit's own
+   // (s times the curvature, taken on the scale of the search) are equal,
+   // sqrt(r L); either side of it the two agree to that, and the direction
+   // is continuous through it.
+   const real_t phi0 = phi(x);
+   const real_t eps = std::numeric_limits<real_t>::epsilon();
+   const real_t on_gamma = std::sqrt(CrossingResolution(x, search_length, tol)
+                                     * search_length);
+   const real_t ds = std::sqrt(eps) * search_length;
+
    // Search the admissible fan, then the half-circle about the mean normal,
    // then everything. The widenings leave Assumption P.1 behind and are
    // counted so that a driver can say so.
@@ -464,16 +508,52 @@ bool VertexConePath::VertexDirection(const Vector &x,
       const real_t w = widths[pass];
       if (w <= 0.) { continue; }
       const real_t use = (pass == 0) ? 0.98 * w : 0.98 * w;
-
-      // Endpoints found, sorted by distance, keeping the nearest few.
-      std::vector<std::pair<real_t, std::array<real_t, 2>>> hits;
-      Vector d(2);
-      for (int i = 0; i < n_rays; i++)
+      auto ray = [&](int i, Vector &d)
       {
          const real_t a = centre_angle
                           + ((n_rays == 1) ? 0.
                              : (-use + 2. * use * i / (n_rays - 1)));
          d(0) = cos(a); d(1) = sin(a);
+      };
+
+      // The slope of phi along each ray, steepest first; only rays along
+      // which phi increases leave through Gamma.
+      std::vector<std::pair<real_t, int>> slopes;
+      Vector d(2), y(2);
+      for (int i = 0; i < n_rays; i++)
+      {
+         ray(i, d);
+         add(x, ds, d, y);
+         const real_t slope = (phi(y) - phi0) / ds;
+         if (slope > 0.) { slopes.push_back({slope, i}); }
+      }
+      std::sort(slopes.begin(), slopes.end(),
+                [](const std::pair<real_t, int> &a,
+                   const std::pair<real_t, int> &b)
+      { return a.first > b.first; });
+
+      if (!slopes.empty() && std::abs(phi0) <= on_gamma * slopes[0].first)
+      {
+         const int keep = std::min<int>(n_keep, slopes.size());
+         t.SetSize(2);
+         t = 0.;
+         for (int k = 0; k < keep; k++)
+         {
+            ray(slopes[k].second, d);
+            t.Add(1. / slopes[k].first, d);
+         }
+         const real_t len = t.Norml2();
+         if (len <= 0.) { continue; }
+         t /= len;
+         if (pass > 0) { n_widened++; }
+         return true;
+      }
+
+      // Endpoints found, sorted by distance, keeping the nearest few.
+      std::vector<std::pair<real_t, std::array<real_t, 2>>> hits;
+      for (int i = 0; i < n_rays; i++)
+      {
+         ray(i, d);
          real_t s;
          if (!FirstCrossing(phi, x, d, search_length, search_steps, tol,
                             max_iter, s)) { continue; }
@@ -1271,15 +1351,14 @@ void ExtensionBoundaryQuadrature(
       // outward normal of Gamma.
       //
       // AND THE SAME TEST GIVES THE WEIGHT ITS SIGN, WHICH IS NOT COSMETIC.
-      // The map xi -> a(x(xi)) is not required to be monotone along Gamma, and
-      // for a staircase Gamma_h it is not: measured on a circle cut from a
-      // diagonally split Cartesian mesh, most faces traverse their arc once but
-      // a short "pinch" face runs forward, back and forward again, traversing
-      // 0.0163 of arc length to cover 0.0060 of Gamma.  An UNSIGNED weight
-      // integrates the traversed length, so those faces are counted two and
-      // three times over and the sweep overcounts |Gamma| by O(h) -- which is
-      // the accuracy the transfer technique exists to buy, thrown away in the
-      // quadrature.
+      // The map xi -> a(x(xi)) is not required to be monotone along Gamma.
+      // Where it runs forward, back and forward again, an UNSIGNED weight
+      // integrates the traversed length, counting that stretch two and three
+      // times over. The case first measured here -- a "pinch" face on a
+      // staircase circle, overcounting |Gamma| by O(h) -- turned out to be
+      // VertexConePath's defect at a vertex lying on Gamma, not the staircase
+      // (see VertexConePath); the sign is what this routine owes a family that
+      // does reverse, and the unit test builds one.
       //
       // A SIGNED weight cancels the backtracking exactly: where the map
       // reverses, dadxi reverses, CalcOrtho()'s normal turns inward, this test

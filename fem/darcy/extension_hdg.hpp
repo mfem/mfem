@@ -301,29 +301,32 @@ public:
     agree to the fourth digit. That order loss turned out to be pre-asymptotic
     and to recover on its own -- see the miniapp's header comment.
 
-    **And it costs the far face's quadrature, which is how MEQ found it.**
-    Summing ExtensionBoundaryQuadrature() over a circle at a fixed rule, the
-    residual against @f$|\Gamma|@f$ is a mesh-independent 1e-11 floor without
-    the cone and as much as 6e-5 with it, converging with @f$h@f$ -- which
-    reads exactly like a coverage failure.
+    **WITHDRAWN: "it costs the far face's quadrature".** This note used to say
+    that, summed over a circle at a fixed rule, ExtensionBoundaryQuadrature()'s
+    residual against @f$|\Gamma|@f$ was a 1e-11 floor without the cone and as
+    much as 6e-5 with it (MEQ), that a 40th- or 80th-order rule recovered it,
+    and so that the cone roughened the foot map along a face and a caller
+    wanting it should raise the face rule. The numbers were right and the
+    mechanism was not. The circle (radius 0.45 about the centre of the unit
+    square) passes exactly through four mesh vertices at n = 20 and 40 and
+    through none at n = 24 -- which is the "mesh dependence" this note
+    recorded -- and at such a vertex the direction search below was broken.
+    Moving the radius by 1e-9 takes the 6.1e-5 to 9.7e-11 with the old code,
+    and the fix takes it to 2e-10 or better at every n and every rule, cone or
+    no cone. The cone costs no quadrature that has been measured.
 
-    **It is not one, and the test that separates them is refining the RULE
-    rather than the mesh.** At a 40th- and 80th-order face rule the same
-    cone-on sums fall to 1.5e-09 and 6.1e-10, the instrument's own floor. So
-    the images do cover @f$\Gamma@f$ exactly; what the cone costs is the
-    SMOOTHNESS of @f$\xi \mapsto a(x(\xi))@f$ along a face, because it moves
-    the two vertex directions being interpolated further apart. A fixed-order
-    Gauss rule then under-resolves the curve, and refining @f$h@f$ straightens
-    it, which is what makes the error look like a geometric rate. Whether a
-    given mesh produces a rough face at all is mesh-dependent: at n = 24 the
-    cone-on sum is already at the floor while at n = 20 and n = 40 it is not.
-
-    So a caller who wants the cone should raise the face rule with it, and this
-    class does not choose that for them. Coverage is exact either way, which is
-    the property ExtensionBoundaryQuadrature() actually needs. In a solve,
-    raise the rule on the HDGExtensionIntegrator and give the datum through an
-    ExtensionDatumLFIntegrator, which follows it. Raising one half alone
-    costs order; see HDGExtensionIntegrator::GetFaceRule().
+    **A vertex of @f$\Gamma_h@f$ lying on @f$\Gamma@f$** -- where
+    @f$\Gamma@f$ meets the background's boundary, or passes exactly through a
+    mesh vertex, so the level set there is zero and its computed sign is
+    round-off -- takes the limit of the nearest-endpoint rule as the vertex
+    approaches @f$\Gamma@f$: the rays are ranked by the slope of the level set
+    along them, rather than by a bisection that can no longer tell them apart.
+    Before that, such a vertex aborted at +1e-16 (gffp). At 0 or -1e-16 it
+    built, but took the first rays in the fan's order, 70 degrees from the
+    direction a vertex 1e-6 inside gets. The interpolated foot map then ran
+    backwards along the faces there, which is what the withdrawn note above
+    measured, and what ExtensionBoundaryQuadrature()'s note used to call a
+    pinch face.
 
     Must be evaluated through the FaceElementTransformations overload: a
     direction interpolated along a face is not a function of the point alone.
@@ -1271,11 +1274,13 @@ struct ExtensionBoundaryPoint
 
     **The weight is SIGNED, and that is what makes this a quadrature over
     @f$\Gamma@f$ rather than over the path the foot map traces.** The map is
-    not required to be monotone along @f$\Gamma@f$, and for a staircase
-    @f$\Gamma_h@f$ it is not: measured on a circle cut from a diagonally split
-    Cartesian mesh, most faces traverse their arc once, while a short pinch face
-    runs forward, back and forward again -- traversing 0.0163 of arc length to
-    cover 0.0060 of @f$\Gamma@f$. Where the map reverses, so does
+    not required to be monotone along @f$\Gamma@f$. (This note used to give a
+    staircase @f$\Gamma_h@f$ as the case: a "pinch face" on a circle cut from
+    a diagonally split Cartesian mesh, traversing 0.0163 of arc to cover
+    0.0060. That was VertexConePath's defect at a vertex lying on
+    @f$\Gamma@f$, which the circle passed through; with it fixed, nothing on
+    that circle backtracks. The unit test now makes a family that does.)
+    Where the map reverses, so does
     @f$\partial a/\partial\xi@f$, so CalcOrtho()'s normal turns inward, the
     orientation test fires and the segment is subtracted. What survives is the
     net multiplicity, which is one.

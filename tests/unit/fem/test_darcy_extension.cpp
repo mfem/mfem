@@ -921,8 +921,135 @@ TEST_CASE("Extension from subdomains: the searched path family",
    REQUIRE(std::abs(swept - truth) < 1e-8 * truth);
 }
 
+TEST_CASE("Extension from subdomains: a vertex of Gamma_h lying on Gamma",
+          "[DarcyExtension]")
+{
+   // Where Gamma meets the background's boundary at a vertex of Gamma_h, the
+   // level set there is zero by construction and its computed sign is
+   // round-off (gffp, whose loss boundary meets the axis at |w| = v0). At
+   // +1e-16 VertexConePath aborted: FirstCrossing() refused every ray from an
+   // origin outside Gamma. At 0 or -1e-16 it built, but every outward ray met
+   // Gamma inside the bisection's own bracket, so they all tied and the three
+   // kept were the first in the fan's order -- +41 degrees from the normal,
+   // where a vertex 1e-6 inside gets -29.5. The direction at a vertex must not
+   // depend on which side of Gamma round-off put it.
+   //
+   // The unit square, Gamma_h its top edge, Gamma the line y = 1 + x/2 through
+   // its corner (0, 1), where the level set is delta exactly. The path from
+   // that corner has no length; the face there interpolates its direction.
+   const int n = 8;
+   Mesh m = Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL, true);
+   const int top = 3;
+
+   // The direction of the path from 5% along the face at the corner, and the
+   // length of the path from the corner itself.
+   auto probe = [&](real_t delta, real_t &angle, real_t &corner_len)
+   {
+      auto phi = [delta](const Vector &x)
+      { return x(1) - 1. - 0.5 * x(0) + delta; };
+      VertexConePath path(m, top, phi, 1.0);
+      REQUIRE(path.NumWidened() == 0);
+
+      int found = 0;
+      for (int be = 0; be < m.GetNBE(); be++)
+      {
+         if (m.GetBdrAttribute(be) != top) { continue; }
+         FaceElementTransformations *FTr = m.GetBdrFaceTransformations(be);
+         IntegrationPoint ip;
+         ip.Set1w(0., 1.);
+         Vector x(2), xbar;
+         FTr->SetAllIntPoints(&ip);
+         FTr->Transform(ip, x);
+         const bool at0 = std::abs(x(0)) < 1e-14;
+         ip.x = 1.;
+         FTr->SetAllIntPoints(&ip);
+         FTr->Transform(ip, x);
+         if (!at0 && std::abs(x(0)) >= 1e-14) { continue; }
+         found++;
+
+         ip.x = at0 ? 0. : 1.;
+         FTr->SetAllIntPoints(&ip);
+         FTr->Transform(ip, x);
+         path.Endpoint(*FTr, ip, xbar);
+         xbar -= x;
+         corner_len = xbar.Norml2();
+
+         ip.x = at0 ? 0.05 : 0.95;
+         FTr->SetAllIntPoints(&ip);
+         FTr->Transform(ip, x);
+         path.Endpoint(*FTr, ip, xbar);
+         REQUIRE(std::abs(phi(xbar)) < 1e-10);
+         angle = std::atan2(xbar(0) - x(0), xbar(1) - x(1));
+      }
+      REQUIRE(found == 1);
+   };
+
+   // A vertex resolved inside Gamma: the bisection ranks the rays, and their
+   // mean leans towards Gamma's own normal, at -26.6 degrees.
+   real_t ref, len;
+   probe(-1e-6, ref, len);
+   CAPTURE(ref * 180. / M_PI);
+   REQUIRE(ref < 0.);
+
+   // The positive residues last: before the fix they abort the run.
+   const real_t delta = GENERATE(-1e-9, -1e-12, -1e-14, -1e-16, 0., 1e-16,
+                                 1e-14);
+   real_t angle;
+   probe(delta, angle, len);
+   CAPTURE(delta, angle * 180. / M_PI, len);
+   REQUIRE(std::abs(angle - ref) < 1e-4);
+   REQUIRE(len < 2. * std::abs(delta) + 1e-10);
+}
+
+TEST_CASE("Extension from subdomains: a point on Gamma by round-off has a "
+          "path of no length", "[DarcyExtension]")
+{
+   // FirstCrossing() is shared by every family, so a face of Gamma_h lying on
+   // Gamma (a level set the mesh fits exactly) put every quadrature point at a
+   // round-off value of either sign, and the positive ones aborted. A point
+   // on Gamma to the precision a crossing is located is on it.
+   Vector x(2), n(2), xbar;
+   x(0) = 0.3; x(1) = 1.0;
+   n(0) = 0.0; n(1) = 1.0;
+   for (real_t delta : {real_t(1e-16), real_t(0.), real_t(-1e-16)})
+   {
+      auto phi = [delta](const Vector &y) { return y(1) - 1. + delta; };
+      LevelSetPath path(phi, 1.0, 1);
+      path.Endpoint(x, n, xbar);
+      xbar -= x;
+      CAPTURE(delta, xbar(0), xbar(1));
+      REQUIRE(xbar.Norml2() < 1e-12);
+   }
+}
+
 namespace darcy_extension
 {
+
+/// The closest-point foot on the disc, pushed along Gamma by a wave that
+/// vanishes at both ends of every face: the images still cover Gamma exactly,
+/// face by face, but along each face the foot runs forward, back and forward
+/// again. A family that backtracks by construction, for the signed weight.
+class WobblePath : public TransferPath
+{
+   const real_t amp;
+public:
+   explicit WobblePath(real_t amp_) : amp(amp_) { }
+   void Endpoint(const Vector &, const Vector &, Vector &) const override
+   { MFEM_ABORT("WobblePath is defined face by face"); }
+   void Endpoint(FaceElementTransformations &FTr, const IntegrationPoint &ip,
+                 Vector &xbar) const override
+   {
+      Vector x(2), c;
+      FTr.SetAllIntPoints(&ip);
+      FTr.Transform(ip, x);
+      DiscCentre(c);
+      const real_t th = std::atan2(x(1) - c(1), x(0) - c(0))
+                        + amp * std::sin(2. * M_PI * ip.x);
+      xbar.SetSize(2);
+      xbar(0) = c(0) + disc_R * std::cos(th);
+      xbar(1) = c(1) + disc_R * std::sin(th);
+   }
+};
 
 /// Sum the boundary quadrature over Gamma_h. @a absolute sums |weight| instead,
 /// which is the length the foot map TRAVERSES rather than the measure of
@@ -998,8 +1125,8 @@ TEST_CASE("Extension from subdomains: quadrature over Gamma",
    LevelSetPath ls(DiscPhi, 8.0 / n);
    VertexConePath vc(*s.D_h, s.gamma_h_attr, DiscPhi, 4.0 / n);
    // The same family with CS-Extensions section 2.4.1's cone asked for. It is
-   // off by default; see the note on the class for why, and the two sections
-   // below for what it does to this routine.
+   // off by default; see the note on the class for why. It costs this routine
+   // nothing.
    VertexConePath coned(*s.D_h, s.gamma_h_attr, DiscPhi, 4.0 / n,
                         16, 3, 32, 1e-13, 100, true);
 
@@ -1012,9 +1139,10 @@ TEST_CASE("Extension from subdomains: quadrature over Gamma",
       // routine aborted on the simplest family there is.
       // One tolerance for all three, and an earlier version of this case had
       // three -- it gave VertexConePath 1e-5 and blamed "the search's own
-      // tolerance", which was wrong. What cost it that accuracy was the CONE,
-      // which is off by default now; see the section below and the note on the
-      // class. A searched family is as accurate here as a closed-form one.
+      // tolerance", and then the cone. Both were wrong: what cost it that
+      // accuracy was the vertices of Gamma_h this circle passes through; see
+      // "a vertex lying on Gamma" below. A searched family is as accurate here
+      // as a closed-form one.
       for (const TransferPath *p :
            {
               (const TransferPath *)&cp, (const TransferPath *)&cpj,
@@ -1044,72 +1172,81 @@ TEST_CASE("Extension from subdomains: quadrature over Gamma",
 
    SECTION("and the weight has to be signed to say so")
    {
-      // The discriminating half. The foot map is not monotone along Gamma: on
-      // a staircase Gamma_h a short pinch face runs forward, back and forward
-      // again. An UNSIGNED weight integrates the length traversed, counting
-      // those stretches two and three times, and the sum then overcounts
-      // |Gamma| by O(h) -- which is the accuracy the transfer technique exists
-      // to buy, thrown away in the quadrature. Signing cancels the
-      // backtracking exactly.
+      // The discriminating half. A family is not required to be monotone
+      // along Gamma, and where the foot map runs forward, back and forward
+      // again an UNSIGNED weight integrates the length traversed, counting
+      // those stretches two and three times. Signing cancels the backtracking
+      // exactly. So the two sums must DIFFER, and the signed one must be the
+      // right answer: a routine that returned |Gamma| by accident would pass
+      // the section above and fail here.
       //
-      // So the two sums must DIFFER, and the signed one must be the right
-      // answer. Both halves are asserted: a routine that returned |Gamma| by
-      // accident would pass the section above and fail here.
-      // THE CONED family is the one that backtracks here, and that is the
-      // sharpest thing this case knows about the cone: restricting the
-      // direction at each vertex is what drives neighbouring feet apart enough
-      // for the foot map to reverse. Without it -- and without it is the
-      // default -- VertexConePath is monotone like the closest-point map, and
-      // this section would prove nothing on either.
+      // Nothing on this disc backtracks of its own accord. This section used
+      // to lean on the coned VertexConePath, whose excess of 5.3e-2 and 2.8e-2
+      // at n = 20 and 40 it put down to the cone. That was the vertices the
+      // circle passes through at those n (see the section below and
+      // VertexConePath), so the backtracking is made deliberately instead.
+      WobblePath wob(0.1);
       const real_t signed_sum =
-         BoundarySum(*s.D_h, s.gamma_h_attr, coned, false);
+         BoundarySum(*s.D_h, s.gamma_h_attr, wob, false);
       const real_t traversed =
-         BoundarySum(*s.D_h, s.gamma_h_attr, coned, true);
-      const real_t cp_signed = BoundarySum(*s.D_h, s.gamma_h_attr, cp, false);
-      const real_t cp_trav   = BoundarySum(*s.D_h, s.gamma_h_attr, cp, true);
-      CAPTURE(signed_sum, traversed, truth, cp_signed, cp_trav);
-      REQUIRE(signed_sum == Approx(truth).epsilon(1e-5));
-      // Traversing at least as much as you cover is the invariant, and holds
-      // whatever the family does.
-      REQUIRE(traversed >= signed_sum * (1. - 1e-9));
+         BoundarySum(*s.D_h, s.gamma_h_attr, wob, true);
+      CAPTURE(signed_sum, traversed, truth);
+      REQUIRE(signed_sum == Approx(truth).epsilon(1e-8));
+      REQUIRE(traversed > 1.5 * truth);
 
-      // WHETHER a face pinches is a property of the mesh, not of the family:
-      // at n = 10 none does and the two sums agree to 4e-16, while from n = 20
-      // the excess is 5.3e-2 and then 2.8e-2, halving with h. So the magnitude
-      // is asserted only where the phenomenon exists, and its absence at
-      // n = 10 is recorded rather than tolerated.
-      if (n >= 20) { REQUIRE(traversed > truth * (1. + 0.4 / n)); }
-      else { REQUIRE(traversed == Approx(signed_sum).epsilon(1e-12)); }
-
-      REQUIRE(cp_trav == Approx(cp_signed).epsilon(1e-9));
+      // And the families that are meant to be monotone are, the searched
+      // ones included.
+      for (const TransferPath *p :
+           {
+              (const TransferPath *)&cp, (const TransferPath *)&vc,
+              (const TransferPath *)&coned
+           })
+      {
+         const real_t sum = BoundarySum(*s.D_h, s.gamma_h_attr, *p, false);
+         const real_t trav = BoundarySum(*s.D_h, s.gamma_h_attr, *p, true);
+         CAPTURE(sum, trav);
+         REQUIRE(trav == Approx(sum).epsilon(1e-9));
+      }
    }
 
-   SECTION("the cone costs the rule, not the coverage")
+   SECTION("a vertex lying on Gamma costs neither the rule nor the coverage")
    {
       // Reported by MEQ against gf-hdg-subdomains-dev at 7255bd9ebd: with the
-      // cone on, this sum stops being a mesh-independent floor and becomes a
-      // converging rate, which reads as the images ceasing to cover Gamma.
-      // Reproduced here -- and it is not a coverage failure.
+      // cone on, this sum at a fixed rule stopped being a mesh-independent
+      // floor -- 6.1e-5 at n = 20 and an 8th-order rule -- and recovered at a
+      // 40th- or 80th-order one. This section used to read that as the cone
+      // roughening the foot map, so that a caller wanting the cone should
+      // raise the rule. It was not the cone. The circle passes exactly
+      // through four vertices of Gamma_h at n = 20 and 40 and none at n = 10,
+      // and at such a vertex VertexConePath's search tied every ray; moving
+      // the radius by 1e-9 removed the 6.1e-5 with the code as it was. Both
+      // families, at a coarse rule and a fine one, are now at the floor.
       //
-      // The separating experiment is refining the RULE rather than the mesh.
-      // If the images had stopped covering Gamma, no rule would recover the
-      // answer; a curve the rule under-resolves is recovered by a better rule,
-      // and that is what happens. So the cone is paid for in quadrature
-      // smoothness -- it moves the two vertex directions being interpolated
-      // apart, and the foot map along the face roughens -- while coverage
-      // stays exact. That is the answer to MEQ's question of whether the cone
-      // is meant to preserve tiling: it does.
+      // The fixture is asserted to still have those vertices, so that this
+      // cannot pass by a change of mesh.
+      int on_gamma = 0;
+      for (int v = 0; v < s.D_h->GetNV(); v++)
+      {
+         Vector x(s.D_h->GetVertex(v), 2);
+         if (std::abs(DiscPhi(x)) < 1e-14) { on_gamma++; }
+      }
+      REQUIRE(on_gamma == ((n >= 20) ? 4 : 0));
+
       REQUIRE(coned.HasCone());
       REQUIRE_FALSE(vc.HasCone());          // one variable, and it is the cone
       REQUIRE(coned.NumConeRestricted() == coned.NumVertices());
 
-      const real_t coarse = BoundarySum(*s.D_h, s.gamma_h_attr, coned, false, 8);
-      const real_t fine   = BoundarySum(*s.D_h, s.gamma_h_attr, coned, false, 80);
-      CAPTURE(coarse, fine, truth);
-      // Whether a given mesh roughens a face at all is mesh-dependent, so the
-      // coarse rule is not asserted to be bad -- only that the fine one is
-      // good, which is the half that says coverage is intact.
-      REQUIRE(fine == Approx(truth).epsilon(1e-8));
+      for (const TransferPath *p :
+           {
+              (const TransferPath *)&vc, (const TransferPath *)&coned
+           })
+      {
+         const real_t coarse = BoundarySum(*s.D_h, s.gamma_h_attr, *p, false, 8);
+         const real_t fine   = BoundarySum(*s.D_h, s.gamma_h_attr, *p, false, 80);
+         CAPTURE(coarse, fine, truth);
+         REQUIRE(coarse == Approx(truth).epsilon(1e-8));
+         REQUIRE(fine == Approx(truth).epsilon(1e-8));
+      }
    }
 
    SECTION("the reported normal is Gamma's own")
@@ -1259,7 +1396,8 @@ TEST_CASE("Extension from subdomains: a feature thinner than the mesh tiles "
    // |det J|: an UNSIGNED weight integrates the swept area WITH MULTIPLICITY,
    // so a fold is counted twice instead of cancelling. That is the same defect
    // ExtensionBoundaryQuadrature() was written with and had fixed first, on a
-   // staircase Gamma_h where the foot map backtracks; the O(h) overcount is
+   // circle where the foot map backtracked (because of a vertex lying on
+   // Gamma, it later turned out; see VertexConePath); the O(h) overcount is
    // the same signature in both.
    //
    // Signed, the fold subtracts and what survives is the net multiplicity,
