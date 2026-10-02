@@ -46,29 +46,24 @@
 //                    the reference's most difficult case (section 3.4,
 //                    Table 6).
 //
-//                    ITS FLUX ORDER RECOVERS, AND THE DIP IS PRE-ASYMPTOTIC.
-//                    At the reference's own tail, order 1, the flux rate reads
-//                    2.08, 1.46, 1.53, 2.50 as n runs 32 to 256 -- it dips
-//                    while the tail is thinner than a mesh width and comes
-//                    back, overshooting to catch up the deficit, once the mesh
-//                    resolves it. The blunt tail (-lam 0.05), resolved at every
-//                    n, reads 2.01, 2.03, 2.01, 2.01 throughout, and the two
-//                    error curves converge: the sharp case is 1.0, 1.5, 2.1 and
-//                    1.5 times the blunt one over the same range. The potential
-//                    holds 2.00 the whole way in both.
+//                    ITS FLUX KEEPS k+1, AND THE DIP RECORDED HERE WAS A
+//                    QUADRATURE MISMATCH. At the reference's own tail, order 1,
+//                    n = 32 to 256, the flux rate reads 2.02, 2.01, 2.00, and
+//                    the sharp tail's error is the blunt tail's (-lam 0.05) to
+//                    within 1% at every n. The potential reads 2.00 throughout
+//                    in both.
 //
-//                    So there is no order loss to repair here, which is worth
-//                    saying because several things were tried as though there
-//                    were. The datum transferred from the exact flux is exact
-//                    at the cusp (2.3e-16), the datum from a projected flux
-//                    converges at k+2 like the blunt tail's, the flux mass
-//                    block M+L is as well conditioned there as anywhere
-//                    (25-44, no spike), and with the datum read on Gamma_h
-//                    instead the rate is 2.00 -- so the geometry, the paths,
-//                    the datum, the coupling and the discretisation on D_h are
-//                    each innocent. What the coarse meshes see is a feature
-//                    the mesh cannot yet represent, and the answer to it is a
-//                    finer mesh.
+//                    This header used to record 2.08, 1.46, 1.53, 2.50 here,
+//                    and to call the dip pre-asymptotic: a tail thinner than
+//                    the mesh. That explanation is WITHDRAWN. The two halves
+//                    of the transferred datum, the linear form and
+//                    HDGExtensionIntegrator's block, were integrated with
+//                    different face rules (2k against 2k+2). VertexConePath
+//                    interpolates its directions along a face, so its
+//                    end-point map is rough there, and that is exactly where
+//                    the mismatch costs (see GetFaceRule()). The datum now
+//                    goes through ExtensionDatumLFIntegrator, which shares the
+//                    rule, and the dip has gone.
 //
 //               The miniapp solves on a sequence of background meshes and
 //               prints the history of convergence, because the claim being
@@ -101,91 +96,80 @@
 //                    sphere.
 //
 //                    THE POTENTIAL CONVERGES AT k+1 AND THE FLUX DOES NOT.
-//                    Order 1 on successive DOUBLINGS, n = 4, 8, 16, 32, 64 --
-//                    3.4M trace dofs at the last, which is four refinements
-//                    past where this study used to stop:
+//                    Order 1 on successive DOUBLINGS, n = 4, 8, 16, 32:
 //
-//                      ||p-p_h||   1.71, 1.75, 1.90, 1.96   -> 2, cleanly
-//                      ||u-u_h||   1.81, 1.59, 1.44, 1.63   -> about 1.6
+//                      ||p-p_h||   1.67, 1.75, 1.91         -> 2, cleanly
+//                      ||u-u_h||   1.29, 1.63, 1.51         -> about 1.5
 //
-//                    So the flux is short of k+1 by about 0.4, and it does not
-//                    collapse: the dip at 16 -> 32 comes back up. Order 2 does
-//                    the same thing one order up, 1.63, 2.57, 2.13 against a
-//                    design order of 3.
+//                    An earlier study to n = 64 (3.4M trace dofs) read the
+//                    potential the same, and the flux at 1.81, 1.59, 1.44,
+//                    1.63, with the face rules still mismatched. So the flux
+//                    is short of k+1 by about half an order, with or without
+//                    the fix.
 //
-//                    TAKE RATES OVER DOUBLINGS ONLY. The sequence 1.81, 1.59,
-//                    1.28 this branch recorded for several sessions, and read as
-//                    a collapse, mixes a 16 -> 24 ratio in with two doublings
-//                    and is not a comparable sequence; nor is the 1.67 that
-//                    follows it and looks like a recovery, which is a 24 -> 32
-//                    step. Neither number is wrong and the pair of them means
-//                    nothing.
+//                    TAKE RATES OVER DOUBLINGS ONLY. A sequence that mixes a
+//                    16 -> 24 ratio in with two doublings is not a comparable
+//                    sequence, and this branch once read such a sequence
+//                    (1.81, 1.59, 1.28, then 1.67) as a collapse followed by a
+//                    recovery. Neither number was wrong, and the pair of them
+//                    meant nothing.
 //
 //                    AND THE DEFICIT IS NOT THE EXTENSION'S. -no-ext solves
 //                    the boundary-fitted problem on the SAME D_h -- the datum
 //                    read on Gamma_h, which the exact solution satisfies there
 //                    -- and it is the thing the transfer is trying to match. It
-//                    has the same flux rate: 0.94, 1.39, 1.47 against 1.81,
-//                    1.59, 1.44, landing at 9.088e-05 against 1.070e-04 at
-//                    n = 32, so the
-//                    transfer costs a constant and nothing in the order, and
-//                    -ctl reports that constant directly: ratio_u falls 2.429,
-//                    1.329, 1.158 as the mesh refines while ratio_p sits at
-//                    1.010, 1.003, 1.004. The potentials are indistinguishable,
-//                    1.7049e-05 against 1.7144e-05. Whatever limits the flux to
-//                    about 1.45 here limits it with no extension present at
-//                    all, and that is a question about HDG on a level-set-carved
-//                    tetrahedral subdomain rather than about this method.
+//                    has the same flux rate (0.94, 1.39, 1.47 for n = 4 to
+//                    32), and
+//                    the transfer now does BETTER than it: -ctl's ratio_u
+//                    reads 1.18, 0.93, 0.79, 0.77 for n = 4 to 32, while
+//                    ratio_p sits between 0.98 and 1.005. At n = 32 the flux
+//                    error is 6.952e-05 against -no-ext's 9.088e-05. (With
+//                    the face rules mismatched the transfer cost a factor:
+//                    ratio_u read 2.429, 1.329, 1.158 for n = 4 to 16, and the
+//                    n = 32 error was 1.070e-04.) Whatever limits the flux to about 1.5
+//                    here limits it with no extension present at all. That
+//                    is a question about HDG on a level-set-carved tetrahedral
+//                    subdomain rather than about this method.
 //
-//                    The postprocessing follows the flux down, as it must: p*
-//                    reads 2.45, 1.88, 1.77 where two dimensions gives 2.83 on
-//                    its way to k+2 = 3. p_h is the only quantity here that
-//                    reaches its design order.
+//                    The postprocessing follows the flux down, as it must:
+//                    p* reads 1.15, 2.22, 2.25 for n = 4 to 32, where two
+//                    dimensions gives about 3 = k+2. p_h is the only quantity
+//                    here that reaches its design order.
 //
-//                    THE SWEEP HAS BEEN TAKEN AND dist(Gamma_h, Gamma) IS NOT
-//                    THE MECHANISM. -d at a fixed mesh, problem 4, order 1,
-//                    one mesh per run, ratio_u being -ctl's in-process ratio
-//                    of this arm to the boundary-fitted one:
+//                    THE SWEEP OVER dist(Gamma_h, Gamma). -d at a fixed mesh,
+//                    problem 4, order 1, one mesh per run, ratio_u being
+//                    -ctl's in-process ratio of this arm to the
+//                    boundary-fitted one. The -no-ext column does not depend
+//                    on the extension and is the earlier measurement:
 //
 //                      n=16  -d      dist      ||u-u_h||   -no-ext    ratio_u
-//                            0       8.48e-02  2.9106e-04  2.5142e-04  1.158
-//                            0.005   9.22e-02  1.3006e-03  2.5309e-04  5.139
-//                            0.010   1.06e-01  3.0839e-04  2.3827e-04  1.294
-//                            0.015   1.06e-01  3.0308e-04  2.3928e-04  1.267
-//                            0.020   1.15e-01  3.2586e-04  2.3923e-04  1.362
-//                      n=32  0       4.75e-02  1.0699e-04  --          1.177
-//                            0.0025  4.98e-02  1.7754e-04  9.0880e-05  1.954
-//                            0.0050  4.98e-02  1.0964e-04  8.9748e-05  1.222
-//                            0.0100  5.70e-02  3.4229e-04  8.8309e-05  3.876
+//                            0       8.48e-02  1.9784e-04  2.5142e-04  0.787
+//                            0.005   9.22e-02  4.8844e-04  2.5309e-04  1.930
+//                            0.010   1.06e-01  2.0797e-04  2.3827e-04  0.873
+//                            0.015   1.06e-01  2.0849e-04  2.3928e-04  0.871
+//                            0.020   1.15e-01  2.1544e-04  2.3923e-04  0.901
+//                      n=32  0       4.75e-02  6.9520e-05  9.088e-05   0.765
+//                            0.0025  4.98e-02  2.3483e-04  9.0880e-05  2.584
+//                            0.0050  4.98e-02  7.1004e-05  8.9748e-05  0.791
+//                            0.0100  5.70e-02  1.6111e-04  8.8309e-05  1.824
 //
-//                    The decisive rows are the two at n = 32 with dist =
-//                    4.98e-02: the SAME distance, ratio_u 1.954 against
-//                    1.222. A quantity that takes two values at one dist is
-//                    not a function of it. And across the whole n = 16 sweep
-//                    dist rises 36% while the error rises 12%, part of which
-//                    is the smaller D_h the offset selects -- so dist^0.36 is
-//                    an upper bound on the sensitivity, and the refinement
-//                    ratios of 1.95 and 1.79 against 2 can move the rate by
-//                    at most 0.06 where the deficit is about 0.5.
+//                    dist is not the mechanism. The two rows at n = 32 with
+//                    dist = 4.98e-02 have the SAME distance, and ratio_u is
+//                    2.584 in one and 0.791 in the other.
 //
-//                    What the sweep DID find is larger than what it ruled
-//                    out: the transfer's cost is a SELECTION effect. ratio_u
-//                    swings between 1.16 and 5.14 at a fixed mesh while
-//                    -no-ext moves 3% (2.51, 2.53, 2.38, 2.39, 2.39 e-04),
-//                    the swept regions still tile D_h^c to 1e-11 in every one
-//                    of these runs, and ratio_p stays inside 1.00 to 1.17. So
-//                    the geometry is innocent and the potential is untouched,
-//                    and something about WHICH elements D_h contains costs
-//                    the flux up to a factor of five. That is the next
-//                    question and it is a different one from the rate.
+//                    What remains is a SELECTION effect: something about
+//                    WHICH elements D_h contains costs the flux up to a factor
+//                    of 2.6, while -no-ext moves 3% and ratio_p stays within
+//                    1.00 to 1.03. With the face rules mismatched, ratio_u
+//                    swung between 1.16 and 5.14 over these rows. So most of
+//                    the effect recorded then was the mismatch, but not all
+//                    of it. The remainder is the next question, and it is a
+//                    different one from the rate.
 //
-//                    Third mechanism on this branch specified well and shown
-//                    innocent by a sweep, after the vertex cone and the
-//                    Navier-Stokes outflow row. One row is EXCLUDED: n = 16
-//                    at -d 0.03 reports 3.17e-01 with [GMRES did not
-//                    converge], and would have read as a catastrophe. The
-//                    iteration count is a column of the table for exactly
-//                    this reason.
+//                    One row is EXCLUDED from the earlier sweep: n = 16 at
+//                    -d 0.03 reported 3.17e-01 with [GMRES did not converge],
+//                    and would have read as a catastrophe. The iteration count
+//                    is a column of the table for exactly this reason.
 //
 //               THE TRACE SOLVE IS WHAT LIMITS A RATE STUDY, and until this
 //               session it was what stopped problem 4 at n = 16. The
@@ -533,13 +517,14 @@ Result Solve(int n, int order, real_t tau, real_t offset,
    DarcyForm darcy(&fes_u, &fes_p);
 
    darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(C));
+   HDGExtensionIntegrator *ext = nullptr;
    if (extend)
    {
       // The solution-dependent half of the transferred datum. It is local to
       // the element owning the face, so it goes into that element's own flux
       // mass block and the hybridization never sees it.
-      darcy.GetFluxMassForm()->AddBdrFaceIntegrator(
-         new HDGExtensionIntegrator(*path, C, +1.0, line_order), bdr_gamma_h);
+      ext = new HDGExtensionIntegrator(*path, C, +1.0, line_order);
+      darcy.GetFluxMassForm()->AddBdrFaceIntegrator(ext, bdr_gamma_h);
    }
 
    MixedBilinearForm *B = darcy.GetFluxDivForm();
@@ -557,8 +542,19 @@ Result Solve(int n, int order, real_t tau, real_t offset,
 
    LinearForm *fform = darcy.GetFluxRHS();
    fform->AddDomainIntegrator(new VectorDomainLFIntegrator(zero));
-   fform->AddBdrFaceIntegrator(new VectorBoundaryFluxLFIntegrator(datum),
-                               bdr_gamma_h);
+   // The datum half goes through ExtensionDatumLFIntegrator so that it is
+   // integrated with the extension's own face rule; the two halves must
+   // share one (see HDGExtensionIntegrator::GetFaceRule()).
+   if (ext)
+   {
+      fform->AddBdrFaceIntegrator(new ExtensionDatumLFIntegrator(*ext, datum),
+                                  bdr_gamma_h);
+   }
+   else
+   {
+      fform->AddBdrFaceIntegrator(new VectorBoundaryFluxLFIntegrator(datum),
+                                  bdr_gamma_h);
+   }
    if (any_fitted)
    {
       fform->AddBdrFaceIntegrator(

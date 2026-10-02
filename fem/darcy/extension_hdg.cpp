@@ -649,11 +649,9 @@ void HDGExtensionIntegrator::AssembleFaceMatrix(
    L.SetSize(dof, dim);
    if (MC) { Cmat.SetSize(dim); }
 
-   const IntegrationRule *ir = IntRule;
-   if (!ir)
-   {
-      ir = &IntRules.Get(Trans.GetGeometryType(), 2 * el1.GetOrder() + 2);
-   }
+   // The datum's linear form must integrate with this same rule; see
+   // GetFaceRule().
+   const IntegrationRule *ir = &GetFaceRule(el1, Trans.GetGeometryType());
    const IntegrationRule &lir = LineRule(el1);
 
    ext.SetElement(*Trans.Elem1);
@@ -794,6 +792,56 @@ real_t HDGExtensionIntegrator::ComputeLift(
          lift += L(j, d) * elfun(dof * d + j);
       }
    return lift;
+}
+
+void ExtensionDatumLFIntegrator::AssembleRHSElementVect(
+   const FiniteElement &el, ElementTransformation &Tr, Vector &elvect)
+{
+   MFEM_ABORT("ExtensionDatumLFIntegrator is a boundary-face integrator: add "
+              "it with LinearForm::AddBdrFaceIntegrator()");
+}
+
+void ExtensionDatumLFIntegrator::AssembleRHSElementVect(
+   const FiniteElement &el, FaceElementTransformations &Tr, Vector &elvect)
+{
+   const int dim = el.GetDim();
+   const int dof = el.GetDof();
+#ifdef MFEM_THREAD_SAFE
+   Vector shape, nor;
+#endif
+   shape.SetSize(dof);
+   nor.SetSize(dim);
+   elvect.SetSize(dim * dof);
+   elvect = 0.0;
+
+   // The extension integrator's rule, so that the two halves of the datum are
+   // integrated alike; see HDGExtensionIntegrator::GetFaceRule().
+   const IntegrationRule &ir = ext.GetFaceRule(el, Tr.GetGeometryType());
+
+   for (int q = 0; q < ir.GetNPoints(); q++)
+   {
+      const IntegrationPoint &ip = ir.IntPoint(q);
+      Tr.SetAllIntPoints(&ip);
+
+      if (dim == 1)
+      {
+         nor(0) = 2 * Tr.GetElement1IntPoint().x - 1.0;
+      }
+      else
+      {
+         CalcOrtho(Tr.Jacobian(), nor);
+      }
+      el.CalcPhysShape(*Tr.Elem1, shape);
+
+      // g is evaluated last: a PathTraceCoefficient moves the transformations
+      // to find the end of the path, and everything above reads them first.
+      const real_t w = sign * ip.weight * g.Eval(Tr, ip);
+      for (int d = 0; d < dim; d++)
+         for (int j = 0; j < dof; j++)
+         {
+            elvect(dof * d + j) += w * nor(d) * shape(j);
+         }
+   }
 }
 
 real_t PathLiftCoefficient::Eval(ElementTransformation &T,

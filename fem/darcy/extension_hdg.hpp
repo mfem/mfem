@@ -17,6 +17,7 @@
 #include "../coefficient.hpp"
 #include "../eltrans.hpp"
 #include "../gridfunc.hpp"
+#include "../lininteg.hpp"
 #include "../../mesh/mesh.hpp"
 
 #include <functional>
@@ -316,7 +317,10 @@ public:
 
     So a caller who wants the cone should raise the face rule with it, and this
     class does not choose that for them. Coverage is exact either way, which is
-    the property ExtensionBoundaryQuadrature() actually needs.
+    the property ExtensionBoundaryQuadrature() actually needs. In a solve,
+    raise the rule on the HDGExtensionIntegrator and give the datum through an
+    ExtensionDatumLFIntegrator, which follows it. Raising one half alone
+    costs order; see HDGExtensionIntegrator::GetFaceRule().
 
     Must be evaluated through the FaceElementTransformations overload: a
     direction interpolated along a face is not a function of the point alone.
@@ -586,28 +590,22 @@ public:
     @a C falls along each of them. A 15-degree corner costs a constant, about
     20 times the no-transfer error at n = 512, but not a rate.
 
-    **A corner on the degenerate set, interior angle above 90 degrees: not
-    settled, because the transfer itself loses order there.** Paths close to
-    the outward normal would cross into @f$y < y_0@f$, where @a K is not
-    defined. Every family tried that ends its paths on the true
-    @f$\Gamma@f$ loses the FLUX order next to the corner, already with
-    @f$K = I@f$ and an exact datum, while the potential keeps k+1. The
-    families were: the closest point onto the arc, clamped to the corner; the
-    radial ray stopped at the chord; the closest point onto arc and chord;
-    and VertexConePath on the segment. At 120 to 165 degrees, order 1, the
-    flux rate near the corners is 0.3 to 1.5. The lifting of the projected
-    flux is consistent at k+2 for each of them, and no path re-enters
-    @f$D_h@f$. Only paths ending on the circle's continuation below the
-    chord, outside @f$\Omega@f$, recover rate 2. The mechanism has not been
-    established. With degenerate @a K on top (VertexConePath, 165 degrees),
-    the line rule moves the potential by up to a factor of 6:
-    - At order 1 to n = 256, the Gauss rules keep the potential at rate 2.
-      The graded rule makes it 6 times worse, at rate 0.9.
-    - At order 2 to n = 128, a better rule helps, by 3 times. Every rule's
-      potential is still about 200 times the no-transfer error.
-
-    None of that can be attributed to the rule while the @f$K = I@f$
-    control fails.
+    **A corner on the degenerate set, interior angle above 90 degrees: the
+    line rule does not help, and the converged graded rule can hurt.** Paths
+    close to the outward normal would cross into @f$y < y_0@f$, where @a K is
+    not defined. So the paths next to the corner must end at the corner or on
+    the chord, and their end-point map has a kink inside a face. That makes
+    GetFaceRule()'s requirement bite: with mismatched face rules, every such
+    family loses the flux order there, already with @f$K = I@f$ (rate 0.3 to
+    1.5 at 120 to 165 degrees). With a shared rule, a clamped closest-point
+    family and VertexConePath on the segment both keep rate 2.00. With
+    degenerate @a K, shared rules, VertexConePath at 165 degrees, the chord
+    in @f$\Gamma@f$ and an exact datum:
+    - At order 1 to n = 256, the Gauss rules keep the potential at rate 2,
+      within 8% of the no-transfer error. The graded rule breaks at n = 256,
+      where the potential's rate falls to 0.75.
+    - At order 2 to n = 128, every rule gives the potential rate about 3,
+      and the rules differ by at most 1.4 times.
 
     An application has this obtuse configuration: a loss parabola meeting
     the degenerate boundary @f$\mu = 0@f$ at about 15 degrees, so the domain's
@@ -695,6 +693,34 @@ public:
    /// The rule set by SetLineRule(), or nullptr if the order selects it.
    const IntegrationRule *GetLineRule() const { return line_ir; }
 
+   /** @brief The rule over a face of @f$\Gamma_h@f$ that AssembleFaceMatrix()
+       uses: the one given to SetIntRule(), or else order @f$2k@f$ on
+       @a face_geom, with @f$k@f$ the order of @a el1.
+
+       **The linear form that carries the other half of the datum,
+       @f$\langle g\circ a, v\cdot n\rangle_e@f$, must integrate with this
+       same rule.** For the exact solution the two halves sum to the
+       potential, which is smooth whatever the paths. Each half alone is
+       smooth only where the end-point map @f$a(x)@f$ is, and that map has a
+       kink inside any face whose paths are split between the corner of
+       @f$\Omega@f$ and an arc beside it. There the two quadrature errors
+       cancel only under one rule. Measured on a disc segment with a
+       120-degree corner, @f$K = I@f$ and an exact datum, at n = 32:
+       - Mismatched rules make the flux error 8 times the no-transfer error
+         at order 1, and 845 times at order 2.
+       - A shared rule, of any order, makes it 1.04 and 1.34 times.
+
+       The @f$2k@f$ default is chosen to be VectorBoundaryFluxLFIntegrator's,
+       so two integrators left on their defaults agree. Once either is given a
+       rule of its own they no longer do, so the safe route is
+       ExtensionDatumLFIntegrator, which reads this rule face by face. */
+   const IntegrationRule &GetFaceRule(const FiniteElement &el1,
+                                      Geometry::Type face_geom) const
+   {
+      if (IntRule) { return *IntRule; }
+      return IntRules.Get(face_geom, 2 * el1.GetOrder());
+   }
+
    void AssembleFaceMatrix(const FiniteElement &el1, const FiniteElement &el2,
                            FaceElementTransformations &Trans,
                            DenseMatrix &elmat) override;
@@ -756,6 +782,53 @@ private:
                   const IntegrationRule &lir, ElementExtension &ext_w,
                   Vector &shape_w, Vector &y_w, Vector &CTm_w,
                   DenseMatrix &Cmat_w, DenseMatrix &Lmat);
+};
+
+
+/** @brief The datum half of the transferred Dirichlet datum,
+    @f$s\,\langle g, v\cdot n\rangle_e@f$ on a face of @f$\Gamma_h@f$,
+    integrated with the face rule of the HDGExtensionIntegrator that carries
+    the other half.
+
+    It is VectorBoundaryFluxLFIntegrator's arithmetic, a scalar @a g against
+    the normal component of a vector test function, with the rule taken from
+    HDGExtensionIntegrator::GetFaceRule() on every face. A later
+    SetIntRule() on the extension integrator therefore moves both halves
+    together. See GetFaceRule() for why the rule must be shared, and what a
+    mismatch costs.
+
+    @a g is normally a PathTraceCoefficient. The sign convention is
+    VectorBoundaryFluxLFIntegrator's: the harnesses hand it the *negated*
+    potential with @a s = 1, and pair that with the extension integrator's
+    default sign of +1.
+
+    Add it with LinearForm::AddBdrFaceIntegrator(), on the same boundary
+    marker as the extension integrator. It holds a reference to @a ext, so it
+    must not outlive the form that owns @a ext. */
+class ExtensionDatumLFIntegrator : public LinearFormIntegrator
+{
+   const HDGExtensionIntegrator &ext;
+   Coefficient &g;
+   real_t sign;
+#ifndef MFEM_THREAD_SAFE
+   Vector shape, nor;
+#endif
+
+public:
+   ExtensionDatumLFIntegrator(const HDGExtensionIntegrator &ext_,
+                              Coefficient &g_, real_t s = 1.0)
+      : ext(ext_), g(g_), sign(s) { }
+
+   /// Not available: the datum lives on faces of @f$\Gamma_h@f$ only.
+   void AssembleRHSElementVect(const FiniteElement &el,
+                               ElementTransformation &Tr,
+                               Vector &elvect) override;
+
+   void AssembleRHSElementVect(const FiniteElement &el,
+                               FaceElementTransformations &Tr,
+                               Vector &elvect) override;
+
+   using LinearFormIntegrator::AssembleRHSElementVect;
 };
 
 

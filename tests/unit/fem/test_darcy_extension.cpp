@@ -2536,4 +2536,237 @@ TEST_CASE("Extension from subdomains: the boundary sweep cannot silently yield "
 #endif
 }
 
+
+// -- The two halves of the transferred datum share one face rule ---------------
+
+// The datum a face of Gamma_h receives is g(a(x)) + L_e(u_h)(x). The first half
+// is a linear form (VectorBoundaryFluxLFIntegrator of a PathTraceCoefficient);
+// the second is HDGExtensionIntegrator's block. For the exact solution their
+// sum is p(x), smooth whatever the path. Each half on its own is smooth only
+// where the end-point map a(x) is: where a(x) has a kink inside a face, as it
+// does wherever paths next to a corner of Omega are sent to the corner, both
+// halves have the kink, and the two face quadratures' errors cancel only if
+// they are the SAME rule. Mismatched, the flux loses its order next to the
+// corner, already with K = I and an exact datum.
+//
+// The geometry is the part of a disc above the bottom edge y = 0 of the unit
+// square, cut so that the arc meets the edge at an interior angle of 120
+// degrees. The edge is fitted by the mesh and carries zero normal flux, which
+// the solution below satisfies exactly; the arc is Gamma. The closest point of
+// the arc is the radial projection, clamped to the corner where that would
+// fall below the edge -- which it does for a handful of points next to each
+// corner, so the map has a kink there and nowhere else.
+
+const real_t seg_alpha = 2. * M_PI / 3.;                     // 120 degrees
+const real_t seg_R = 0.45;
+const real_t seg_cy = -seg_R * std::cos(seg_alpha);          // centre height
+const real_t seg_half = seg_R * std::sin(seg_alpha);         // half chord
+
+real_t SegPhi(const Vector &x)
+{ return std::hypot(x(0) - 0.5, x(1) - seg_cy) - seg_R; }
+
+// d/dy p = 0 on y = 0, so zero flux on the chord is exact for K = I.
+real_t pSeg(const Vector &x) { return std::sin(x(0)) * std::cos(x(1)); }
+real_t pSegNatural(const Vector &x) { return -pSeg(x); }
+real_t gSeg(const Vector &x) { return -2.0 * pSeg(x); }
+void uSeg(const Vector &x, Vector &u)
+{
+   u.SetSize(2);
+   u(0) = -std::cos(x(0)) * std::cos(x(1));
+   u(1) = std::sin(x(0)) * std::sin(x(1));
+}
+
+/// The radial projection onto the circle, and whether it had to be clamped to
+/// a corner because it fell below the chord.
+bool SegArcPoint(const Vector &x, Vector &a)
+{
+   a.SetSize(2);
+   const real_t dx = x(0) - 0.5, dy = x(1) - seg_cy;
+   const real_t r = std::hypot(dx, dy);
+   a(0) = 0.5 + seg_R * dx / r;
+   a(1) = seg_cy + seg_R * dy / r;
+   if (a(1) >= 0.) { return false; }
+   a(0) = 0.5 + (dx > 0. ? seg_half : -seg_half);
+   a(1) = 0.;
+   return true;
+}
+
+/// How the face rule of the datum's linear form is chosen.
+enum class DatumRule
+{
+   NoTransfer,   ///< the datum read on Gamma_h itself: the reference
+   Defaults,     ///< both integrators on their own defaults
+   Mismatched,   ///< the extension on 2k+2, the linear form on its 2k
+   ByHand,       ///< one rule handed to both
+   Helper,       ///< ExtensionDatumLFIntegrator, both on the defaults
+   HelperRaised  ///< ExtensionDatumLFIntegrator after the extension's rule
+   ///< alone is raised: the helper must follow it
+};
+
+/// The flux error on D_h of the solve on the 120-degree segment.
+real_t SegmentFluxError(int n, int order, DatumRule rule, int &clamped)
+{
+   const int dim = 2;
+   Mesh bg = Mesh::MakeCartesian2D(n, n, Element::TRIANGLE);
+   Array<int> marker;
+   REQUIRE(MarkLevelSetSubdomain(bg, SegPhi, 0., marker) > 0);
+   for (int i = 0; i < bg.GetNE(); i++) { bg.SetAttribute(i, marker[i] ? 1 : 2); }
+   bg.SetAttributes();
+   Array<int> domain_attr(1);
+   domain_attr[0] = 1;
+   SubMesh D_h = SubMesh::CreateFromDomain(bg, domain_attr);
+
+   // The bottom edge of the square keeps its attribute 1; the generated
+   // boundary is the one past the background's four.
+   const int nb = D_h.bdr_attributes.Max();
+   REQUIRE(nb == 5);
+   REQUIRE(D_h.bdr_attributes.Find(1) >= 0);
+   Array<int> gamma_h(nb), chord(nb);
+   gamma_h = 0; gamma_h[nb - 1] = 1;
+   chord = 0; chord[0] = 1;
+
+   ClosestPointPath path([](const Vector &x, Vector &a) { SegArcPoint(x, a); });
+
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, dim);
+   FiniteElementSpace fes_u(&D_h, &u_coll, dim);
+   FiniteElementSpace fes_p(&D_h, &p_coll);
+
+   // The case is only a test of the kink if some points are clamped.
+   clamped = 0;
+   {
+      Vector xq(dim), a(dim);
+      const IntegrationRule &ir = IntRules.Get(Geometry::SEGMENT, 2 * order + 2);
+      for (int be = 0; be < D_h.GetNBE(); be++)
+      {
+         if (D_h.GetBdrAttribute(be) != nb) { continue; }
+         ElementTransformation *T = D_h.GetBdrElementTransformation(be);
+         for (int q = 0; q < ir.GetNPoints(); q++)
+         {
+            T->Transform(ir.IntPoint(q), xq);
+            clamped += SegArcPoint(xq, a);
+         }
+      }
+   }
+
+   ConstantCoefficient C(1.0);
+   VectorFunctionCoefficient zero(dim, [](const Vector &, Vector &f) { f = 0.0; });
+   FunctionCoefficient gcoeff(gSeg);
+   VectorFunctionCoefficient ucoeff(dim, uSeg);
+   FunctionCoefficient datum_here(pSegNatural);
+   PathTraceCoefficient datum_there(path, pSegNatural);
+
+   const IntegrationRule &hand_rule = IntRules.Get(Geometry::SEGMENT,
+                                                   2 * order + 3);
+   const IntegrationRule &wide_rule = IntRules.Get(Geometry::SEGMENT,
+                                                   2 * order + 2);
+   const real_t tau = 1.0;
+
+   DarcyForm darcy(&fes_u, &fes_p);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(C));
+   LinearForm *fform = darcy.GetFluxRHS();
+   fform->AddDomainIntegrator(new VectorDomainLFIntegrator(zero));
+   if (rule == DatumRule::NoTransfer)
+   {
+      fform->AddBdrFaceIntegrator(new VectorBoundaryFluxLFIntegrator(datum_here),
+                                  gamma_h);
+   }
+   else
+   {
+      auto *ext = new HDGExtensionIntegrator(path, C);
+      darcy.GetFluxMassForm()->AddBdrFaceIntegrator(ext, gamma_h);
+      if (rule == DatumRule::Helper || rule == DatumRule::HelperRaised)
+      {
+         fform->AddBdrFaceIntegrator(
+            new ExtensionDatumLFIntegrator(*ext, datum_there), gamma_h);
+         // Raised AFTER the helper was built, which it must still see.
+         if (rule == DatumRule::HelperRaised) { ext->SetIntRule(&hand_rule); }
+      }
+      else
+      {
+         auto *lfi = new VectorBoundaryFluxLFIntegrator(datum_there);
+         if (rule == DatumRule::Mismatched) { ext->SetIntRule(&wide_rule); }
+         if (rule == DatumRule::ByHand)
+         {
+            ext->SetIntRule(&hand_rule);
+            lfi->SetIntRule(&hand_rule);
+         }
+         fform->AddBdrFaceIntegrator(lfi, gamma_h);
+      }
+   }
+
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)), chord);
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(C, tau / n));
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(C, tau / n), chord);
+   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(gcoeff));
+
+   Array<int> ess_flux_tdofs;
+   DG_Interface_FECollection trace_coll(order, dim);
+   FiniteElementSpace fes_t(&D_h, &trace_coll);
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(),
+                             ess_flux_tdofs);
+   darcy.Assemble();
+
+   BlockVector x(darcy.GetOffsets());
+   x = 0.0;
+   OperatorPtr A;
+   Vector X, RHS;
+   darcy.FormLinearSystem(ess_flux_tdofs, x, A, X, RHS, true);
+
+   GSSmoother prec;
+   GMRESSolver solver;
+   solver.SetKDim(500);
+   solver.SetMaxIter(5000);
+   solver.SetRelTol(0.0);
+   solver.SetAbsTol(1e-12);
+   solver.SetPreconditioner(prec);
+   solver.SetOperator(*A);
+   solver.Mult(RHS, X);
+   REQUIRE(solver.GetConverged());
+
+   darcy.RecoverFEMSolution(X, x);
+   REQUIRE(x.CheckFinite() == 0);
+   GridFunction u_h;
+   u_h.MakeRef(&fes_u, x.GetBlock(0), 0);
+   return u_h.ComputeL2Error(ucoeff);
+}
+
+TEST_CASE("Extension from subdomains: the two halves of the datum share a "
+          "face rule", "[DarcyExtension][HDG]")
+{
+   const int n = 32;
+   const int order = GENERATE(1, 2);
+   int clamped = 0;
+   const real_t ref = SegmentFluxError(n, order, DatumRule::NoTransfer, clamped);
+   REQUIRE(clamped > 0);
+
+   const real_t bad = SegmentFluxError(n, order, DatumRule::Mismatched, clamped);
+   const real_t hand = SegmentFluxError(n, order, DatumRule::ByHand, clamped);
+   const real_t dflt = SegmentFluxError(n, order, DatumRule::Defaults, clamped);
+   const real_t help = SegmentFluxError(n, order, DatumRule::Helper, clamped);
+   const real_t help_up = SegmentFluxError(n, order, DatumRule::HelperRaised,
+                                           clamped);
+   CAPTURE(order, clamped, ref, bad, hand, dflt, help, help_up);
+
+   // Measured: at n = 32 a shared rule is within 4% (order 1) and 34% (order
+   // 2) of the no-transfer error, and the mismatch is 8 and 845 times it.
+   REQUIRE(hand < 1.5 * ref);
+   // Both default-constructed integrators take 2k, so old code agrees.
+   REQUIRE(dflt < 1.5 * ref);
+   REQUIRE(help < 1.5 * ref);
+   REQUIRE(help_up < 1.5 * ref);
+   // On the defaults the helper and a plain VectorBoundaryFluxLFIntegrator
+   // integrate with the same rule, so they are the same assembly.
+   REQUIRE(help == MFEM_Approx(dflt));
+   // The mismatch must still fail, or the case has stopped testing anything.
+   REQUIRE(bad > 5.0 * ref);
+}
+
 } // namespace darcy_extension
