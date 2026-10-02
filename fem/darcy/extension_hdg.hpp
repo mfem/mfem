@@ -548,16 +548,20 @@ public:
     dimension -- the arrangement `VectorMassIntegrator` also assumes, and the
     one the HDG configuration of `DarcyForm` uses.
 
-    @note **A @a C that grows without bound towards @f$\Gamma@f$ costs order.
-    Whether the line rule is where the order is lost depends on how
-    @f$\Gamma@f$ meets the place where @a C blows up.** There are two
-    measurements, and they disagree.
+    @note **What a @a C that grows without bound towards @f$\Gamma@f$ costs
+    depends on how @f$\Gamma@f$ meets the place where it blows up.** Three
+    configurations have been measured. In all of them the datum was
+    consistent with the exact solution at every end of every path, which is a
+    precondition for reading any of these numbers: a datum wrong only where
+    paths end on the degenerate set was, in an application, the whole of an
+    order loss first attributed to the transfer.
 
-    **Tangent contact: the rule is not where it is lost.** This was measured
-    on the disc of the unit tests (radius 0.45, centre (0.5, 0.5)). Its lowest
-    point touches the line @f$y = y_0@f$, and the line otherwise lies outside
-    @f$\Omega@f$. The tensor is @f$K = \mathrm{diag}(1, y - y_0 + \epsilon)@f$,
-    which degenerates linearly on the line. Uniform doublings, n = 16 to 256:
+    **Tangent contact: the line rule is not where the order is lost.** This
+    was measured on the disc of the unit tests (radius 0.45, centre
+    (0.5, 0.5)). Its lowest point touches the line @f$y = y_0@f$, and the line
+    otherwise lies outside @f$\Omega@f$. The tensor is
+    @f$K = \mathrm{diag}(1, y - y_0 + \epsilon)@f$, which degenerates linearly
+    on the line. Uniform doublings, n = 16 to 256:
     - The lifted datum of the projected flux, integrated exactly (a graded
       rule that a finer one reproduces to three digits), converges at about
       k+1 at orders 1 and 2, against k+2 for @f$K = I@f$.
@@ -569,30 +573,55 @@ public:
       @f$D_h@f$ to n = 256. At order 2 the flux rate falls to 2.47 by n = 128.
     - The default Gauss rule, Gauss of order 20 and the converged graded rule
       give the same rates to n = 128, and at n = 256 the default's flux error
-      is the SMALLER, 7.55e-6 against 1.01e-5. On this geometry a better
-      rule moved the results away from the boundary-fitted answer, never
-      towards it. @f$\epsilon@f$ from 1e-9 to 1e-6 changes nothing, and 1e-3
-      changes little.
+      is the SMALLER, 7.55e-6 against 1.01e-5. @f$\epsilon@f$ from 1e-9 to
+      1e-6 changes nothing, and 1e-3 changes little.
 
-    **Transversal corner: the rule matters.** The case is a velocity-space
-    collision operator on @f$\mu \in [0, \infty)@f$. @f$K@f$ degenerates on
-    the boundary @f$\mu = 0@f$, which carries only a regularity condition.
-    @f$\Gamma@f$ is a loss parabola, and it meets @f$\mu = 0@f$ at a corner
-    at about 15 degrees, so paths near the corner end on the degenerate
-    boundary. It was reported from an application (order 2, two meshes of
-    5324 and 11994 triangles), and only the rule varied:
-    - On the finest mesh, the error falls monotonically with the rule:
-      8.78e-6 with the default Gauss rule, 6.50e-6 with Gauss 20, 4.90e-6
-      with Gauss 80, and 3.54e-6 with a graded rule. The graded rule is
-      converged: 20 and 28 levels agree to five figures.
-    - The rate over the one pair of meshes rises from 0.76 to 1.82.
-    - The distance to the boundary-fitted solve falls 4.1-fold.
-    - The boundary-fitted solve itself converges at 2.98, so the converged
-      rule still leaves a cap that is not the rule's.
+    **A corner on the degenerate set, interior angle 90 degrees or less: the
+    rule is irrelevant.** The domain is a disc segment above @f$y = y_0@f$
+    with the same @f$K@f$. The fitted chord carries zero normal flux, and the
+    arc is @f$\Gamma@f$. Corners of 15, 45 and 90 degrees were measured at
+    orders 1 and 2, with closest-point paths onto the arc. Five line rules
+    (the default, Gauss 20 and 80, two graded rules) agree to about 1% at
+    every n. At such a corner the paths run AWAY from the degenerate line, so
+    @a C falls along each of them. A 15-degree corner costs a constant, about
+    20 times the no-transfer error at n = 512, but not a rate.
 
-    In both cases SetLineRule() resolves the line integral. It recovers the
-    full order in neither, and the mechanism of the remaining loss has not
-    been established. */
+    **A corner on the degenerate set, interior angle above 90 degrees: not
+    settled, because the transfer itself loses order there.** Paths close to
+    the outward normal would cross into @f$y < y_0@f$, where @a K is not
+    defined. Every family tried that ends its paths on the true
+    @f$\Gamma@f$ loses the FLUX order next to the corner, already with
+    @f$K = I@f$ and an exact datum, while the potential keeps k+1. The
+    families were: the closest point onto the arc, clamped to the corner; the
+    radial ray stopped at the chord; the closest point onto arc and chord;
+    and VertexConePath on the segment. At 120 to 165 degrees, order 1, the
+    flux rate near the corners is 0.3 to 1.5. The lifting of the projected
+    flux is consistent at k+2 for each of them, and no path re-enters
+    @f$D_h@f$. Only paths ending on the circle's continuation below the
+    chord, outside @f$\Omega@f$, recover rate 2. The mechanism has not been
+    established. With degenerate @a K on top (VertexConePath, 165 degrees),
+    the line rule moves the potential by up to a factor of 6:
+    - At order 1 to n = 256, the Gauss rules keep the potential at rate 2.
+      The graded rule makes it 6 times worse, at rate 0.9.
+    - At order 2 to n = 128, a better rule helps, by 3 times. Every rule's
+      potential is still about 200 times the no-transfer error.
+
+    None of that can be attributed to the rule while the @f$K = I@f$
+    control fails.
+
+    An application has this obtuse configuration: a loss parabola meeting
+    the degenerate boundary @f$\mu = 0@f$ at about 15 degrees, so the domain's
+    interior angle is about 165 degrees, with a Dirichlet datum on the axis
+    segment between the tips. It reports two results:
+    - **Inconsistent datum.** Its datum was wrong on that segment. With it,
+      a graded rule took the potential's rate over one pair of meshes from
+      0.76 to 1.82, at order 2.
+    - **Consistent datum.** With the manufactured solution made to vanish on
+      the whole of @f$\Gamma@f$, it measures the potential at k+1 for
+      k = 1, 2, 3, using the graded rule.
+
+    Whether the default rule also reaches k+1 on the consistent problem has
+    not been reported, nor has the flux. */
 class HDGExtensionIntegrator : public BilinearFormIntegrator
 {
    const TransferPath &path;
