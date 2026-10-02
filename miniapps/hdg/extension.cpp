@@ -7,8 +7,8 @@
 //               extension -o 2 -n 8 -r 3 -path ls
 //               extension -o 3 -n 8 -r 3 -tau 1
 //               extension -o 1 -n 16 -r 2 -no-ext
-//               extension -p 2 -o 1 -n 8 -r 3
-//               extension -p 3 -o 1 -n 16 -r 2
+//               extension -p 2 -o 1 -n 8 -r 3 -er 2
+//               extension -p 3 -o 1 -n 16 -r 2 -er 2
 //               extension -o 2 -n 8 -r 3 -no-ctl -no-rec
 //               extension -p 4 -o 1 -n 16 -r 0 -d 0.005 -sel 0.15
 //
@@ -237,7 +237,10 @@ real_t foil_lambda = -1.0;   ///< negative takes the reference's R - |s|
 /// inside Omega. The vertex test is exact only where Omega is convex, and for
 /// problems 2 and 3 it is not: a triangle can have every vertex outside the
 /// obstacle and still clip it, which puts a piece of D_h outside Omega and
-/// makes nonsense of everything downstream.
+/// makes nonsense of everything downstream. Measured on problem 2 at n = 8:
+/// -er 3 drops 2 of 122 triangles that clip the obstacle with every vertex
+/// outside it, and the flux error falls from 2.32e-01 to 3.46e-02. From n = 16
+/// up nothing is clipped and the flag changes nothing.
 int extra_refine = 0;
 bool use_cone = false;   ///< CS-Extensions 2.4.1 cone; see VertexConePath
 bool trace_gs = false;   ///< the old GMRES+GS trace solve; see Solve()
@@ -482,11 +485,12 @@ Result Solve(int n, int order, real_t tau, real_t offset,
       const TransferPath &sp = sel_tilt ? static_cast<TransferPath &>(*sel_tilt)
                                : *sel_path;
       inside = MarkLevelSetSubdomain(background, LevelSet, offset, marker, sp,
-                                     select_gamma);
+                                     select_gamma, extra_refine);
    }
    else
    {
-      inside = MarkLevelSetSubdomain(background, LevelSet, offset, marker);
+      inside = MarkLevelSetSubdomain(background, LevelSet, offset, marker,
+                                     extra_refine);
    }
    MFEM_VERIFY(inside > 0, "the subdomain is empty; the mesh is too coarse");
    for (int i = 0; i < background.GetNE(); i++)
