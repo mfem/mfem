@@ -653,16 +653,24 @@ public:
     - The lifted datum of the projected flux, integrated exactly (a graded
       rule that a finer one reproduces to three digits), converges at about
       k+1 at orders 1 and 2, against k+2 for @f$K = I@f$.
-    - In the solve at order 1 the potential keeps k+1 to n = 128 and the flux
-      error stalls between n = 128 and 256: rate 0.05 with the converged
-      rule, 0.47 with the default one. All of the excess lies within 0.1 of
-      the tangent point, and away from it the flux converges at 2.1. With
+    - In the solve at order 1 (both face rules on the shared 2k default) the
+      potential keeps k+1 throughout, and the flux stalls between n = 128 and
+      256: rate 0.83 with the default line rule, 0.73 with Gauss 20 and with a
+      converged graded rule. The excess lies next to the tangent point. With
       @f$K = I@f$ the transfer matches the boundary-fitted solve on the same
-      @f$D_h@f$ to n = 256. At order 2 the flux rate falls to 2.47 by n = 128.
+      @f$D_h@f$ to n = 256. At order 2 the flux rate falls to 1.81 by n = 128.
     - The default Gauss rule, Gauss of order 20 and the converged graded rule
       give the same rates to n = 128, and at n = 256 the default's flux error
-      is the SMALLER, 7.55e-6 against 1.01e-5. @f$\epsilon@f$ from 1e-9 to
-      1e-6 changes nothing, and 1e-3 changes little.
+      is the SMALLER, 5.28e-6 against 5.65e-6. @f$\epsilon@f$ from 1e-9 to
+      1e-6 changes nothing, and 1e-3 changes little. (These figures were
+      7.55e-6, 1.01e-5 and rates 0.47, 0.05 before the face rules were
+      shared; see GetFaceRule().)
+    - The mechanism is the lifting's amplification: the element's flux error
+      is multiplied by @f$\int C\,ds@f$ along the path. Here that levels off
+      near 7 while the paths shorten like h, so relative to @f$K = I@f$ it
+      grows like 1/h. The quadrature points never come within about
+      @f$h^2@f$ of the line, which is why @f$\epsilon@f$ is not the knob.
+      SetProjectedLift() removes it and restores k+1; see there.
 
     **A corner on the degenerate set, interior angle 90 degrees or less: the
     rule is irrelevant.** The domain is a disc segment above @f$y = y_0@f$
@@ -712,6 +720,7 @@ class HDGExtensionIntegrator : public BilinearFormIntegrator
    real_t sign;
    int line_order;
    const IntegrationRule *line_ir{};
+   bool projected_lift{};
 
    /** @brief Per-face and per-point scratch, behind MFEM's guard.
 
@@ -777,6 +786,67 @@ public:
    /// The rule set by SetLineRule(), or nullptr if the order selects it.
    const IntegrationRule *GetLineRule() const { return line_ir; }
 
+   /** @brief Lift @f$q_h = \Pi_K(C\boldsymbol{u}_h)@f$, the element's own
+       @f$L^2@f$ projection of @f$C\boldsymbol{u}_h@f$, instead of integrating
+       @a C along the path. **Opt-in.**
+
+       This is the three-field form @f$q = -\nabla p@f$,
+       @f$C\boldsymbol{u} = q@f$, @f$-\nabla\cdot\boldsymbol{u} = g@f$, with
+       @f$q_h@f$ in the flux space and @f$q@f$ as the extended variable. Its
+       constitutive equation @f$(q_h, v) = (C\boldsymbol{u}_h, v)@f$ makes
+       @f$q_h@f$ that projection, so the discrete system is the two-field
+       one, and only the lifting changes. The lifting becomes
+       @f$\int_\sigma E_h(q_h)\cdot\boldsymbol{m}\,ds@f$. @a C is evaluated
+       only inside the element, through the same @f$C@f$-weighted mass matrix
+       the flux mass form uses, and never along the path. The integrand along
+       a straight path is then a polynomial, so the order's Gauss rule is
+       exact and SetLineRule() is not needed.
+
+       With @a C constant on the element the projection is the identity, and
+       this is the default lifting. It differs where @a C varies strongly
+       beyond @f$\Gamma_h@f$.
+
+       **This is the fix to use where @a C diverges like 1/x towards the
+       Dirichlet boundary**, that is, where @f$K@f$ degenerates on or near
+       @f$\Gamma@f$. The default lifting multiplies the element's flux error
+       by @f$\int_\sigma C\,ds@f$. With @f$C \sim 1/x@f$ that is O(1) along a
+       path of length O(h) instead of O(h), so it costs the flux an order.
+       The projected lifting integrates @f$E_h(q_h)@f$, which approximates the
+       smooth @f$-\nabla p@f$, so no divergent factor appears along the path.
+
+       Measured on the disc tangent to @f$y = y_0@f$, with
+       @f$K = \mathrm{diag}(1, y - y_0 + \epsilon)@f$, closest-point paths,
+       and the flux error on @f$D_h@f$ against the boundary-fitted solve on the
+       same @f$D_h@f$:
+
+       | order | n   | default lifting      | projected lifting    | fitted   |
+       |-------|-----|----------------------|----------------------|----------|
+       | 1     | 256 | 5.28e-06 (rate 0.83) | 1.14e-06 (rate 1.64) | 7.92e-07 |
+       | 1     | 512 | 9.20e-07 (rate 2.52) | 2.71e-07 (rate 2.08) | 1.99e-07 |
+       | 2     | 128 | 5.16e-08 (rate 1.81) | 5.44e-09 (rate 3.06) | 5.12e-09 |
+       | 2     | 256 | 2.89e-08 (rate 0.84) | 6.83e-10 (rate 2.99) | 6.43e-10 |
+
+       At order 1 the default lifting's rate is erratic (1.84, 0.83, 2.52 from
+       n = 64 to 512), at 3 to 7 times the fitted error. That is because the
+       amplification depends on how close the nearest quadrature point comes
+       to the tangent point. At order 2 it loses the order outright: 45 times
+       the fitted error at n = 256, and its potential falls to rate 2.44 as
+       well. The projected lifting stays within 1.06 to 1.44 times the fitted
+       error throughout, and its potential keeps k+1. Its excess over the
+       fitted solve sits next to the tangent point, and away from it the two
+       agree. Every line rule (the default, Gauss 20,
+       graded) gives the same numbers here, as the polynomial integrand
+       predicts. With @f$K = I@f$ it reproduces the default lifting to every
+       printed digit.
+
+       The projection uses the flux mass form's default rule, and the two
+       must agree. Raising the projection's rule alone broke the solve at
+       n = 256 (3.8e-05). Raising both made it no better than the defaults. */
+   void SetProjectedLift(bool on = true) { projected_lift = on; }
+
+   /// Whether SetProjectedLift() is on.
+   bool GetProjectedLift() const { return projected_lift; }
+
    /** @brief The rule over a face of @f$\Gamma_h@f$ that AssembleFaceMatrix()
        uses: the one given to SetIntRule(), or else order @f$2k@f$ on
        @a face_geom, with @f$k@f$ the order of @a el1.
@@ -836,6 +906,17 @@ public:
                       const IntegrationPoint &ip, const Vector &elfun);
 
 private:
+   /// The projection @f$P = M^{-1}M_C@f$ of SetProjectedLift(), for the
+   /// element behind @a Tr. @f$M@f$ is the vector mass matrix and @f$M_C@f$
+   /// the @f$C@f$-weighted one, both on Ordering::byNODES.
+   void ProjectionMatrix(const FiniteElement &el1, ElementTransformation &Tr,
+                         DenseMatrix &P);
+
+   /// Replace each lifted basis function by the lifting of its projection:
+   /// @a Lmat(j,d) becomes the sum over (i,e) of @a Lmat(i,e) P(dof*e+i,
+   /// dof*d+j).
+   static void ApplyProjection(const DenseMatrix &P, DenseMatrix &Lmat);
+
    /// The rule along the path, so that the assembly and ComputeLift() cannot
    /// drift apart on it -- a different rule is a different lifting.
    const IntegrationRule &LineRule(const FiniteElement &el1) const
@@ -977,6 +1058,10 @@ public:
                        MatrixCoefficient &C_, int line_order_ = -1)
       : u(u_), integ(path_, C_, +1., line_order_) { }
 
+   /// As HDGExtensionIntegrator::SetProjectedLift(); pass what the integrator
+   /// was given.
+   void SetProjectedLift(bool on = true) { integ.SetProjectedLift(on); }
+
    /// The rule along the path; pass what the integrator was given. See
    /// HDGExtensionIntegrator::SetLineRule().
    void SetLineRule(const IntegrationRule *ir) { integ.SetLineRule(ir); }
@@ -1016,6 +1101,10 @@ public:
    /// The rule along the path; pass what the integrator was given. See
    /// HDGExtensionIntegrator::SetLineRule().
    void SetLineRule(const IntegrationRule *ir) { lift.SetLineRule(ir); }
+
+   /// As HDGExtensionIntegrator::SetProjectedLift(); pass what the integrator
+   /// was given.
+   void SetProjectedLift(bool on = true) { lift.SetProjectedLift(on); }
 
    real_t Eval(ElementTransformation &T, const IntegrationPoint &ip) override
    { return trace.Eval(T, ip) + lift.Eval(T, ip); }

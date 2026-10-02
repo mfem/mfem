@@ -750,6 +750,11 @@ void HDGExtensionIntegrator::AssembleFaceMatrix(
    const IntegrationRule *ir = &GetFaceRule(el1, Trans.GetGeometryType());
    const IntegrationRule &lir = LineRule(el1);
 
+   // The projection reads the element's transformation at its own points, so
+   // it is formed before the face loop resets them.
+   DenseMatrix P;
+   if (projected_lift) { ProjectionMatrix(el1, *Trans.Elem1, P); }
+
    ext.SetElement(*Trans.Elem1);
 
    for (int q = 0; q < ir->GetNPoints(); q++)
@@ -779,6 +784,7 @@ void HDGExtensionIntegrator::AssembleFaceMatrix(
       // The lifting of every basis function of the element, at this point of
       // the face.
       LiftBasis(el1, *Trans.Elem1, x, m, lir, ext, shape_ext, y, CTm, Cmat, L);
+      if (projected_lift) { ApplyProjection(P, L); }
 
       const real_t w = sign * ip.weight;
       for (int di = 0; di < dim; di++)
@@ -824,8 +830,13 @@ void HDGExtensionIntegrator::LiftBasis(
       elem_tr.SetIntPoint(&eip);
       el1.CalcPhysShape(elem_tr, shape_w);
 
-      // (C phi_j) . m = phi_j . (C^T m), and phi_j = shape_j e_d.
-      if (MC)
+      // (C phi_j) . m = phi_j . (C^T m), and phi_j = shape_j e_d. With the
+      // projected lifting C has already been applied inside the element.
+      if (projected_lift)
+      {
+         CTm_w = m;
+      }
+      else if (MC)
       {
          MC->Eval(Cmat_w, elem_tr, eip);
          Cmat_w.MultTranspose(m, CTm_w);
@@ -845,6 +856,57 @@ void HDGExtensionIntegrator::LiftBasis(
          }
       }
    }
+}
+
+void HDGExtensionIntegrator::ProjectionMatrix(const FiniteElement &el1,
+                                              ElementTransformation &Tr,
+                                              DenseMatrix &P)
+{
+   const int dof = el1.GetDof();
+   const int dim = Tr.GetSpaceDim();
+
+   // M_C as the flux mass form assembles it, rule and all, so that
+   // (q_h, v) = (C u_h, v) holds for the system actually solved.
+   DenseMatrix MCm;
+   if (MC)
+   {
+      VectorMassIntegrator vmi(*MC);
+      vmi.AssembleElementMatrix(el1, Tr, MCm);
+   }
+   else
+   {
+      VectorMassIntegrator vmi(*C);
+      vmi.AssembleElementMatrix(el1, Tr, MCm);
+   }
+   MFEM_VERIFY(MCm.Height() == dof * dim, "unexpected C-weighted mass size");
+
+   DenseMatrix M;
+   MassIntegrator mi;
+   mi.AssembleElementMatrix(el1, Tr, M);
+   DenseMatrixInverse Minv(M);
+
+   // P = blockdiag(M^-1) M_C, one dof x dof block per pair of components.
+   P.SetSize(dof * dim);
+   DenseMatrix blk(dof), res(dof);
+   for (int a = 0; a < dim; a++)
+      for (int b = 0; b < dim; b++)
+      {
+         MCm.GetSubMatrix(dof * a, dof * (a + 1), dof * b, dof * (b + 1), blk);
+         Minv.Mult(blk, res);
+         P.SetSubMatrix(dof * a, dof * b, res);
+      }
+}
+
+void HDGExtensionIntegrator::ApplyProjection(const DenseMatrix &P,
+                                             DenseMatrix &Lmat)
+{
+   const int dof = Lmat.Height(), dim = Lmat.Width();
+   Vector l0(dof * dim), l1(dof * dim);
+   for (int d = 0; d < dim; d++)
+      for (int j = 0; j < dof; j++) { l0(dof * d + j) = Lmat(j, d); }
+   P.MultTranspose(l0, l1);
+   for (int d = 0; d < dim; d++)
+      for (int j = 0; j < dof; j++) { Lmat(j, d) = l1(dof * d + j); }
 }
 
 real_t HDGExtensionIntegrator::ComputeLift(
@@ -877,9 +939,12 @@ real_t HDGExtensionIntegrator::ComputeLift(
    path.Endpoint(Trans, ip, xbar);
    subtract(xbar, x, m);
 
+   DenseMatrix P;
+   if (projected_lift) { ProjectionMatrix(el1, *Trans.Elem1, P); }
    ext.SetElement(*Trans.Elem1);
    LiftBasis(el1, *Trans.Elem1, x, m, LineRule(el1), ext, shape_ext, y, CTm,
              Cmat, L);
+   if (projected_lift) { ApplyProjection(P, L); }
 
    real_t lift = 0.;
    for (int d = 0; d < dim; d++)

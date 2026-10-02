@@ -3005,4 +3005,153 @@ TEST_CASE("Extension from subdomains: a path along its face costs the flux, "
    REQUIRE(m1.Sum() < m0.Sum());
 }
 
+
+// -- A C that diverges like 1/x towards Gamma ---------------------------------
+
+// The disc of the unit tests touches y = 0.05 at its lowest point, and K =
+// diag(1, y - 0.05 + eps) degenerates there. The default lifting multiplies an
+// element's flux error by the integral of C along its path. That integral is
+// O(1) next to the tangent point while the path is O(h) long, so the flux
+// loses an order. The projected lifting integrates the extension of Pi_K(C u_h)
+// instead and does not see C beyond the element.
+
+const real_t tan_y0 = 0.05, tan_eps = 1e-9;
+real_t TanKappa(const Vector &x) { return x(1) - tan_y0 + tan_eps; }
+
+enum class TanLift { NoTransfer, Plain, Projected, ProjectedGraded };
+
+/// The flux error on D_h of the tangent disc with degenerate K, or with K = I
+/// when @a identity is set.
+real_t TangentFluxError(int n, int order, TanLift lift, bool identity)
+{
+   const int dim = 2;
+   Subdomain s = BuildSubdomain(n);
+   Array<int> gamma_h(s.gamma_h_attr);
+   gamma_h = 0;
+   gamma_h[s.gamma_h_attr - 1] = 1;
+   Vector c; DiscCentre(c);
+   ClosestPointPath path(ClosestPointPath::Sphere(c, disc_R));
+
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, dim);
+   FiniteElementSpace fes_u(s.D_h.get(), &u_coll, dim);
+   FiniteElementSpace fes_p(s.D_h.get(), &p_coll);
+
+   auto kap = [identity](const Vector &x) { return identity ? 1.0 : TanKappa(x); };
+   MatrixFunctionCoefficient C(dim, [kap](const Vector &x, DenseMatrix &M)
+   { M.SetSize(2); M = 0.; M(0,0) = 1.; M(1,1) = 1. / kap(x); });
+   ConstantCoefficient one(1.0);
+   VectorFunctionCoefficient zero(dim, [](const Vector &, Vector &f) { f = 0.0; });
+   // p = sin x sin y, u = -K grad p, g = -div u
+   FunctionCoefficient gcoeff([kap, identity](const Vector &x)
+   {
+      const real_t s0 = std::sin(x(0)), s1 = std::sin(x(1)), c1 = std::cos(x(1));
+      const real_t dk = identity ? 0.0 : 1.0;
+      return -(s0 * s1 - dk * s0 * c1 + kap(x) * s0 * s1);
+   });
+   VectorFunctionCoefficient ucoeff(dim, [kap](const Vector &x, Vector &u)
+   {
+      u.SetSize(2);
+      u(0) = -std::cos(x(0)) * std::sin(x(1));
+      u(1) = -kap(x) * std::sin(x(0)) * std::cos(x(1));
+   });
+   FunctionCoefficient datum_here(pSinNatural);
+   PathTraceCoefficient datum_there(path, pSinNatural);
+   const IntegrationRule graded = GradedLineRule(0.15, 24, order + 4);
+
+   DarcyForm darcy(&fes_u, &fes_p);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(C));
+   LinearForm *fform = darcy.GetFluxRHS();
+   fform->AddDomainIntegrator(new VectorDomainLFIntegrator(zero));
+   if (lift == TanLift::NoTransfer)
+   {
+      fform->AddBdrFaceIntegrator(new VectorBoundaryFluxLFIntegrator(datum_here),
+                                  gamma_h);
+   }
+   else
+   {
+      auto *ext = new HDGExtensionIntegrator(path, C);
+      if (lift != TanLift::Plain) { ext->SetProjectedLift(); }
+      if (lift == TanLift::ProjectedGraded) { ext->SetLineRule(&graded); }
+      darcy.GetFluxMassForm()->AddBdrFaceIntegrator(ext, gamma_h);
+      fform->AddBdrFaceIntegrator(new ExtensionDatumLFIntegrator(*ext,
+                                                                 datum_there),
+                                  gamma_h);
+   }
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 1.0 / n));
+   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(gcoeff));
+
+   Array<int> ess_flux_tdofs;
+   DG_Interface_FECollection trace_coll(order, dim);
+   FiniteElementSpace fes_t(s.D_h.get(), &trace_coll);
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(),
+                             ess_flux_tdofs);
+   darcy.Assemble();
+
+   BlockVector x(darcy.GetOffsets());
+   x = 0.0;
+   OperatorPtr A;
+   Vector X, RHS;
+   darcy.FormLinearSystem(ess_flux_tdofs, x, A, X, RHS, true);
+#ifdef MFEM_USE_SUITESPARSE
+   UMFPackSolver solver;
+   solver.SetOperator(*A);
+   solver.Mult(RHS, X);
+#else
+   GSSmoother prec;
+   GMRESSolver solver;
+   solver.SetKDim(500);
+   solver.SetMaxIter(10000);
+   solver.SetRelTol(0.0);
+   solver.SetAbsTol(1e-13);
+   solver.SetPreconditioner(prec);
+   solver.SetOperator(*A);
+   solver.Mult(RHS, X);
+   REQUIRE(solver.GetConverged());
+#endif
+   REQUIRE(X.CheckFinite() == 0);
+   darcy.RecoverFEMSolution(X, x);
+   GridFunction u_h;
+   u_h.MakeRef(&fes_u, x.GetBlock(0), 0);
+   return u_h.ComputeL2Error(ucoeff);
+}
+
+TEST_CASE("Extension from subdomains: the projected lifting does not see a "
+          "C diverging towards Gamma", "[DarcyExtension][HDG]")
+{
+   SECTION("with K degenerate at the tangent point, it keeps the order")
+   {
+      // Order 2, n = 64. Measured: the default lifting is 4.4 times the
+      // boundary-fitted error on the same D_h, and the projected one 1.12
+      // times.
+      const int n = 64, order = 2;
+      const real_t fit = TangentFluxError(n, order, TanLift::NoTransfer, false);
+      const real_t plain = TangentFluxError(n, order, TanLift::Plain, false);
+      const real_t proj = TangentFluxError(n, order, TanLift::Projected, false);
+      const real_t projg = TangentFluxError(n, order, TanLift::ProjectedGraded,
+                                            false);
+      CAPTURE(fit, plain, proj, projg, plain / fit, proj / fit);
+      REQUIRE(proj < 1.3 * fit);
+      // The defect must still be there, or the case has stopped testing it.
+      REQUIRE(plain > 2.5 * fit);
+      // Along a straight path the projected integrand is a polynomial, so a
+      // graded line rule changes nothing.
+      REQUIRE(projg == MFEM_Approx(proj, 1e-8));
+   }
+
+   SECTION("with K = I the projection is the identity")
+   {
+      const int n = 16, order = 1;
+      const real_t plain = TangentFluxError(n, order, TanLift::Plain, true);
+      const real_t proj = TangentFluxError(n, order, TanLift::Projected, true);
+      CAPTURE(plain, proj);
+      REQUIRE(proj == MFEM_Approx(plain, 1e-10));
+   }
+}
+
 } // namespace darcy_extension
