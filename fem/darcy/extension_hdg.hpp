@@ -257,7 +257,10 @@ public:
 
 
 /** @brief The general path family: a direction chosen at each vertex of
-    @f$\Gamma_h@f$ by a search, and interpolated along the faces.
+    @f$\Gamma_h@f$ by a search, and interpolated along the faces. **The
+    cone of CS-Extensions section 2.4.1 is OFF unless @a use_cone_ is set**:
+    by default the search is restricted by the half space alone, and
+    HasCone() reports which.
 
     The two closed-form families above are enough where @f$\Gamma@f$ has a
     closest-point map, or where every face normal reaches it. Neither holds in
@@ -699,19 +702,23 @@ public:
     - At order 2 to n = 128, every rule gives the potential rate about 3,
       and the rules differ by at most 1.4 times.
 
-    An application has this obtuse configuration: a loss parabola meeting
-    the degenerate boundary @f$\mu = 0@f$ at about 15 degrees, so the domain's
-    interior angle is about 165 degrees, with a Dirichlet datum on the axis
-    segment between the tips. It reports two results:
-    - **Inconsistent datum.** Its datum was wrong on that segment. With it,
-      a graded rule took the potential's rate over one pair of meshes from
-      0.76 to 1.82, at order 2.
-    - **Consistent datum.** With the manufactured solution made to vanish on
-      the whole of @f$\Gamma@f$, it measures the potential at k+1 for
-      k = 1, 2, 3, using the graded rule.
+    An application has this obtuse configuration. A loss parabola meets the
+    degenerate boundary @f$\mu = 0@f$ at about 15 degrees, so the domain's
+    interior angle is about 165 degrees. The parabola is Dirichlet and the
+    axis carries regularity. With a mesh line on the parabola's foot, so that
+    no element of @f$\Gamma_h@f$ reaches out over the axis, no path comes near
+    the degeneracy. There the default and a converged graded line rule agree
+    to four figures, and the potential converges at k+1 for k = 1, 2, 3
+    (3.10, 3.03 at k = 2; 4.27, 4.10 at k = 3).
 
-    Whether the default rule also reaches k+1 on the consistent problem has
-    not been reported, nor has the flux. */
+    So what decides whether the rule matters is whether the paths approach
+    the degeneracy, not the corner angle: at the acute corners above the
+    angle is what keeps them away, and here the mesh is. Where they do
+    approach it, as at a tangent contact, SetProjectedLift() is the remedy.
+    The application's earlier report of a graded rule lifting the rate from
+    0.76 to 1.82 was taken while paths from a misplaced face of
+    @f$\Gamma_h@f$ ended on the axis with a datum imposed there. Its authors
+    have withdrawn it. */
 class HDGExtensionIntegrator : public BilinearFormIntegrator
 {
    const TransferPath &path;

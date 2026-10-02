@@ -105,10 +105,17 @@ bool FirstCrossing(const PositionFunction &phi, const Vector &x,
    }
    if (tb < 0.) { return false; }
 
+   // The bracket target tol * length is absolute, and with the 1e-13 default
+   // it is below what single precision can represent. So the loop also stops
+   // when the midpoint no longer moves: the crossing is then located as well
+   // as the format allows. Without that, every ray in a single build ran to
+   // max_iter at the right answer (MEQ: 27 s of setup against 9). In double
+   // the bracket target is reached first, so nothing changes there.
    const real_t ttol = tol * length;
    for (int it = 0; it < max_iter && tb - ta > ttol; it++)
    {
       const real_t tm = 0.5 * (ta + tb);
+      if (tm <= ta || tm >= tb) { break; }
       if (phi_at(tm) > 0.) { tb = tm; }
       else { ta = tm; }
    }

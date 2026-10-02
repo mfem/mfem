@@ -1419,6 +1419,41 @@ TEST_CASE("Extension from subdomains: the closest-point map of a sphere",
    REQUIRE(worst_radial < 1e-14);
 }
 
+TEST_CASE("Extension from subdomains: the bisection stops when it can no "
+          "longer move", "[DarcyExtension]")
+{
+   // FirstCrossing() bisects to an absolute bracket of tol * length. In single
+   // precision the 1e-13 default is below what the format can represent, so
+   // the loop used to run to max_iter on every ray, at the right answer but
+   // three times the cost (MEQ: 27 s of setup against 9). This is the same
+   // situation in double: a tolerance no double bracket can reach, with a
+   // large cap, counted in level-set calls.
+   int calls = 0;
+   auto phi = [&calls](const Vector &y) { calls++; return y(0) - 0.3719; };
+
+   Vector x(2), n(2), xbar;
+   x = 0.0;
+   n(0) = 1.0; n(1) = 0.0;
+
+   const int max_iter = 10000;
+   LevelSetPath unreachable(phi, 1.0, 1, 1e-30, max_iter);
+   unreachable.Endpoint(x, n, xbar);
+   CAPTURE(calls, xbar(0));
+   // A double bracket on [0, 1] stops moving after about 55 halvings.
+   REQUIRE(calls < 100);
+   REQUIRE(std::abs(xbar(0) - 0.3719) < 4 *
+           std::numeric_limits<real_t>::epsilon());
+
+   // At the default tolerance nothing changes: the 1e-13 bracket is reached
+   // first, after about 43 halvings, and the end point is as close as before.
+   calls = 0;
+   LevelSetPath standard(phi, 1.0, 1);
+   standard.Endpoint(x, n, xbar);
+   CAPTURE(calls, xbar(0));
+   REQUIRE(calls < 60);
+   REQUIRE(std::abs(xbar(0) - 0.3719) < 1e-13);
+}
+
 TEST_CASE("Extension from subdomains: the level set is bracketed in steps",
           "[DarcyExtension]")
 {
