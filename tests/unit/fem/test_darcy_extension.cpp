@@ -2769,4 +2769,240 @@ TEST_CASE("Extension from subdomains: the two halves of the datum share a "
    REQUIRE(bad > 5.0 * ref);
 }
 
+
+// -- A path that runs along its own face --------------------------------------
+
+// The analysis wants every path to leave its face at an angle, t.n >= gamma >
+// 0. A closest-point map onto a sphere sends radial paths, so a face of
+// Gamma_h lying in a plane through the centre has its paths in the face. The
+// background meshes here have faces in the planes through (0.5, 0.5), so such
+// faces appear on Gamma_h whenever the staircase puts one there.
+
+TEST_CASE("Extension from subdomains: a path along its face is reported, "
+          "tilted and selected away", "[DarcyExtension]")
+{
+   // n = 20 on the disc: four faces of Gamma_h lie on the axes through the
+   // centre, and three points on each have paths at a cosine of 0.
+   const int n = 20;
+   const real_t gamma = 0.15;
+   Subdomain s = BuildSubdomain(n);
+   Vector c; DiscCentre(c);
+   ClosestPointPath cp(ClosestPointPath::Sphere(c, disc_R),
+                       ClosestPointPath::SphereJacobian(c, disc_R));
+
+   const PathAngleReport r = CheckPathAngles(*s.D_h, s.gamma_h_attr, cp, gamma);
+   CAPTURE(r.min_cos, r.below, r.points, r.faces_below);
+   REQUIRE(r.points > 0);
+   REQUIRE(std::abs(r.min_cos) < 1e-12);
+   REQUIRE(r.below > 0);
+   REQUIRE(r.faces_below > 0);
+
+   SECTION("TiltedPath keeps every steep path and tilts the rest onto Gamma")
+   {
+      TiltedPath tp(cp, DiscPhi, gamma, 0.5);
+      const PathAngleReport rt = CheckPathAngles(*s.D_h, s.gamma_h_attr, tp,
+                                                 gamma);
+      CAPTURE(rt.min_cos, rt.below);
+      REQUIRE(rt.min_cos > gamma - 1e-10);
+      REQUIRE(rt.points == r.points);
+
+      Vector x, nor, a_cp, a_tp, m;
+      int kept = 0, tilted = 0;
+      for (int be = 0; be < s.D_h->GetNBE(); be++)
+      {
+         if (s.D_h->GetBdrAttribute(be) != s.gamma_h_attr) { continue; }
+         FaceElementTransformations *FTr = s.D_h->GetBdrFaceTransformations(be);
+         const IntegrationRule &ir = IntRules.Get(FTr->GetGeometryType(), 4);
+         for (int q = 0; q < ir.GetNPoints(); q++)
+         {
+            const IntegrationPoint &ip = ir.IntPoint(q);
+            FTr->SetAllIntPoints(&ip);
+            x.SetSize(2); nor.SetSize(2);
+            FTr->Transform(ip, x);
+            CalcOrtho(FTr->Jacobian(), nor);
+            nor /= nor.Norml2();
+            cp.Endpoint(*FTr, ip, a_cp);
+            tp.Endpoint(*FTr, ip, a_tp);
+            m = a_cp; m -= x;
+            const real_t cos_cp = (m * nor) / m.Norml2();
+            if (cos_cp >= gamma)
+            {
+               // Untouched, to the bit.
+               kept++;
+               REQUIRE(a_tp(0) == a_cp(0));
+               REQUIRE(a_tp(1) == a_cp(1));
+            }
+            else
+            {
+               // On Gamma, and at exactly the angle asked for.
+               tilted++;
+               REQUIRE(std::abs(DiscPhi(a_tp)) < 1e-10);
+               m = a_tp; m -= x;
+               REQUIRE((m * nor) / m.Norml2() == MFEM_Approx(gamma, 1e-10));
+            }
+         }
+      }
+      REQUIRE(tilted == r.below);
+      REQUIRE(kept + tilted == r.points);
+   }
+
+   SECTION("The selection removes elements until no path is that flat")
+   {
+      Array<int> m0, m1;
+      const int c0 = MarkLevelSetSubdomain(*s.background, DiscPhi, 0., m0);
+      const int c1 = MarkLevelSetSubdomain(*s.background, DiscPhi, 0., m1, cp,
+                                           gamma);
+      CAPTURE(c0, c1);
+      REQUIRE(c1 < c0);
+      for (int e = 0; e < m0.Size(); e++) { REQUIRE((m1[e] == 0 || m0[e] == 1)); }
+
+      Mesh bg(*s.background);
+      for (int e = 0; e < bg.GetNE(); e++) { bg.SetAttribute(e, m1[e] ? 1 : 2); }
+      bg.SetAttributes();
+      Array<int> da(1); da[0] = 1;
+      SubMesh D2 = SubMesh::CreateFromDomain(bg, da);
+      REQUIRE(D2.GetNE() == c1);
+      const PathAngleReport r2 = CheckPathAngles(D2, D2.bdr_attributes.Max(), cp,
+                                                 gamma);
+      CAPTURE(r2.min_cos);
+      REQUIRE(r2.min_cos >= gamma);
+      REQUIRE(r2.below == 0);
+   }
+}
+
+/// The flux error on the ball's D_h at order 1, selected by @a marker, with the
+/// datum transferred along @a path, or read on Gamma_h if it is null.
+real_t BallFluxError(int n, const Array<int> &marker, const TransferPath *path)
+{
+   const int dim = 3, order = 1;
+   Mesh bg = Mesh::MakeCartesian3D(n, n, n, Element::TETRAHEDRON);
+   for (int i = 0; i < bg.GetNE(); i++) { bg.SetAttribute(i, marker[i] ? 1 : 2); }
+   bg.SetAttributes();
+   Array<int> domain_attr(1);
+   domain_attr[0] = 1;
+   SubMesh D_h = SubMesh::CreateFromDomain(bg, domain_attr);
+   REQUIRE(D_h.bdr_attributes.Size() == 1);
+   const int attr = D_h.bdr_attributes.Max();
+   Array<int> gamma_h(attr);
+   gamma_h = 0;
+   gamma_h[attr - 1] = 1;
+
+   auto p3 = [](const Vector &x) { return std::sin(x(0)) * std::sin(x(1)) * std::sin(x(2)); };
+   auto p3nat = [p3](const Vector &x) { return -p3(x); };
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, dim);
+   FiniteElementSpace fes_u(&D_h, &u_coll, dim);
+   FiniteElementSpace fes_p(&D_h, &p_coll);
+   ConstantCoefficient C(1.0);
+   VectorFunctionCoefficient zero(dim, [](const Vector &, Vector &f) { f = 0.0; });
+   FunctionCoefficient gcoeff([p3](const Vector &x) { return -3.0 * p3(x); });
+   VectorFunctionCoefficient ucoeff(dim, [](const Vector &x, Vector &u)
+   {
+      const real_t s0 = std::sin(x(0)), s1 = std::sin(x(1)), s2 = std::sin(x(2));
+      u.SetSize(3);
+      u(0) = -std::cos(x(0)) * s1 * s2;
+      u(1) = -s0 * std::cos(x(1)) * s2;
+      u(2) = -s0 * s1 * std::cos(x(2));
+   });
+   FunctionCoefficient datum_here(p3nat);
+   std::unique_ptr<PathTraceCoefficient> datum_there;
+
+   DarcyForm darcy(&fes_u, &fes_p);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(C));
+   LinearForm *fform = darcy.GetFluxRHS();
+   fform->AddDomainIntegrator(new VectorDomainLFIntegrator(zero));
+   if (path)
+   {
+      datum_there.reset(new PathTraceCoefficient(*path, p3nat));
+      auto *ext = new HDGExtensionIntegrator(*path, C);
+      darcy.GetFluxMassForm()->AddBdrFaceIntegrator(ext, gamma_h);
+      fform->AddBdrFaceIntegrator(new ExtensionDatumLFIntegrator(*ext,
+                                                                 *datum_there),
+                                  gamma_h);
+   }
+   else
+   {
+      fform->AddBdrFaceIntegrator(new VectorBoundaryFluxLFIntegrator(datum_here),
+                                  gamma_h);
+   }
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(C, 1.0 / n));
+   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(gcoeff));
+
+   Array<int> ess_flux_tdofs;
+   DG_Interface_FECollection trace_coll(order, dim);
+   FiniteElementSpace fes_t(&D_h, &trace_coll);
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(),
+                             ess_flux_tdofs);
+   darcy.Assemble();
+
+   BlockVector x(darcy.GetOffsets());
+   x = 0.0;
+   OperatorPtr A;
+   Vector X, RHS;
+   darcy.FormLinearSystem(ess_flux_tdofs, x, A, X, RHS, true);
+
+   // The extension miniapp's trace solve: the matrix is not symmetric once the
+   // transfer is on, and BlockILU over faces is what keeps it cheap in 3D.
+   SparseMatrix *Hm = dynamic_cast<SparseMatrix *>(A.Ptr());
+   REQUIRE(Hm);
+   BlockILU prec(*Hm, fes_t.GetFaceElement(0)->GetDof(),
+                 BlockILU::Reordering::MINIMUM_DISCARDED_FILL, 0);
+   BiCGSTABSolver solver;
+   solver.SetMaxIter(5000);
+   solver.SetRelTol(0.0);
+   solver.SetAbsTol(1e-12);
+   solver.SetPreconditioner(prec);
+   solver.SetOperator(*A);
+   solver.Mult(RHS, X);
+   REQUIRE(solver.GetConverged());
+   REQUIRE(X.CheckFinite() == 0);
+
+   darcy.RecoverFEMSolution(X, x);
+   GridFunction u_h;
+   u_h.MakeRef(&fes_u, x.GetBlock(0), 0);
+   return u_h.ComputeL2Error(ucoeff);
+}
+
+TEST_CASE("Extension from subdomains: a path along its face costs the flux, "
+          "and both remedies recover it", "[DarcyExtension][HDG]")
+{
+   // The extension miniapp's ball (problem 4) at n = 16 and offset 0.005,
+   // where the six symmetric pole tetrahedra have a face of Gamma_h in a
+   // coordinate plane through the centre.
+   const int n = 16;
+   const real_t offset = 0.005, gamma = 0.15;
+   Mesh bg = Mesh::MakeCartesian3D(n, n, n, Element::TETRAHEDRON);
+   Vector c; BallCentre(c);
+   ClosestPointPath cp(ClosestPointPath::Sphere(c, ball_R),
+                       ClosestPointPath::SphereJacobian(c, ball_R));
+
+   Array<int> m0, m1;
+   MarkLevelSetSubdomain(bg, BallPhi, offset, m0);
+   MarkLevelSetSubdomain(bg, BallPhi, offset, m1, cp, gamma);
+
+   const real_t fit0 = BallFluxError(n, m0, nullptr);
+   const real_t plain = BallFluxError(n, m0, &cp);
+   TiltedPath tp(cp, BallPhi, 0.3, 0.5);
+   const real_t tilted = BallFluxError(n, m0, &tp);
+   const real_t fit1 = BallFluxError(n, m1, nullptr);
+   const real_t selected = BallFluxError(n, m1, &cp);
+   CAPTURE(plain / fit0, tilted / fit0, selected / fit1, m0.Sum(), m1.Sum());
+
+   // Measured: 1.930 times the boundary-fitted error on the same D_h with the
+   // closest-point paths, 0.811 tilted, and 0.779 on the D_h the path-checking
+   // selection makes (120 of 6936 tetrahedra fewer). Neighbouring offsets,
+   // which select no such face, give 0.79 to 0.90.
+   //
+   // The effect must still be there, or the case has stopped testing it.
+   REQUIRE(plain > 1.5 * fit0);
+   REQUIRE(tilted < fit0);
+   REQUIRE(selected < fit1);
+   REQUIRE(m1.Sum() < m0.Sum());
+}
+
 } // namespace darcy_extension

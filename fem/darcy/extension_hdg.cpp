@@ -549,6 +549,102 @@ void VertexConePath::Endpoint(FaceElementTransformations &FTr,
    xbar(1) = x(1) + s * t(1);
 }
 
+TiltedPath::TiltedPath(const TransferPath &base_, PositionFunction phi_,
+                       real_t gamma_, real_t search_length_, int search_steps_,
+                       real_t tol_, int max_iter_)
+   : base(base_), phi(std::move(phi_)), gamma(gamma_),
+     search_length(search_length_), search_steps(search_steps_), tol(tol_),
+     max_iter(max_iter_)
+{
+   MFEM_VERIFY(gamma > 0. && gamma < 1., "TiltedPath: gamma must lie in "
+               "(0, 1), not " << gamma);
+}
+
+bool TiltedPath::Tilt(const Vector &x, const Vector &n, Vector &xbar) const
+{
+   const int dim = x.Size();
+   Vector m(xbar);
+   m -= x;
+   const real_t L = m.Norml2();
+   if (L == 0.) { return false; }    // already on Gamma
+   m /= L;
+   const real_t c = m * n;
+   if (c >= gamma) { return false; }
+
+   // t = gamma n + sqrt(1 - gamma^2) w, with w the unit part of m orthogonal
+   // to n. A path pointing straight back along -n has no such part, and is
+   // replaced by the normal itself.
+   Vector w(m);
+   w.Add(-c, n);
+   const real_t wn = w.Norml2();
+   Vector t(n);
+   if (wn > 0.)
+   {
+      t *= gamma;
+      t.Add(std::sqrt(1. - gamma * gamma) / wn, w);
+   }
+
+   real_t s;
+   MFEM_VERIFY(FirstCrossing(phi, x, t, search_length, search_steps, tol,
+                             max_iter, s),
+               "TiltedPath: the tilted ray never meets the level set within "
+               "the search length " << search_length);
+   for (int d = 0; d < dim; d++) { xbar(d) = x(d) + s * t(d); }
+   return true;
+}
+
+void TiltedPath::Endpoint(const Vector &x, const Vector &n, Vector &xbar) const
+{
+   base.Endpoint(x, n, xbar);
+   Vector nn(n);
+   nn /= nn.Norml2();
+   Tilt(x, nn, xbar);
+}
+
+namespace
+{
+/// The physical point and the unit outward normal of a face point, read
+/// before any family's Endpoint() is allowed to move the transformations.
+void FacePointAndNormal(FaceElementTransformations &FTr,
+                        const IntegrationPoint &ip, Vector &x, Vector &nor)
+{
+   const int sdim = FTr.GetSpaceDim();
+   x.SetSize(sdim);
+   nor.SetSize(sdim);
+   FTr.SetAllIntPoints(&ip);
+   FTr.Transform(ip, x);
+   if (sdim == 1)
+   {
+      nor(0) = 2. * FTr.GetElement1IntPoint().x - 1.;
+   }
+   else
+   {
+      CalcOrtho(FTr.Jacobian(), nor);
+      nor /= nor.Norml2();
+   }
+}
+} // namespace
+
+void TiltedPath::Endpoint(FaceElementTransformations &FTr,
+                          const IntegrationPoint &ip, Vector &xbar) const
+{
+   Vector x, nor;
+   FacePointAndNormal(FTr, ip, x, nor);
+   base.Endpoint(FTr, ip, xbar);
+   Tilt(x, nor, xbar);
+}
+
+bool TiltedPath::EndpointJacobian(FaceElementTransformations &FTr,
+                                  const IntegrationPoint &ip,
+                                  DenseMatrix &dadxi) const
+{
+   Vector x, nor, xbar;
+   FacePointAndNormal(FTr, ip, x, nor);
+   base.Endpoint(FTr, ip, xbar);
+   if (Tilt(x, nor, xbar)) { return false; }
+   return base.EndpointJacobian(FTr, ip, dadxi);
+}
+
 ElementExtension::ElementExtension()
 {
    // The default #NewtonElementProject solver projects every iterate back into
@@ -1176,6 +1272,93 @@ int MarkLevelSetSubdomain(const Mesh &mesh, const PositionFunction &phi,
    }
 
    return count;
+}
+
+
+int MarkLevelSetSubdomain(const Mesh &mesh, const PositionFunction &phi,
+                          real_t offset, Array<int> &marker,
+                          const TransferPath &path, real_t min_cos,
+                          int extra_refine, int max_sweeps)
+{
+   int count = MarkLevelSetSubdomain(mesh, phi, offset, marker, extra_refine);
+   const int sdim = mesh.SpaceDimension();
+   if (sdim == 1 || mesh.Dimension() != sdim) { return count; }
+
+   FaceElementTransformations FTr;
+   IsoparametricTransformation T1, T2;
+   Vector x(sdim), nor(sdim), xbar(sdim), m(sdim);
+   Array<int> drop;
+
+   for (int sweep = 0; sweep < max_sweeps; sweep++)
+   {
+      drop.SetSize(0);
+      for (int f = 0; f < mesh.GetNumFaces(); f++)
+      {
+         int e1, e2;
+         mesh.GetFaceElements(f, &e1, &e2);
+         if (e2 < 0) { continue; }                 // the background's boundary
+         if (marker[e1] == marker[e2]) { continue; }
+         const int inner = marker[e1] ? e1 : e2;
+         const real_t flip = marker[e1] ? 1. : -1.;
+
+         mesh.GetFaceElementTransformations(f, FTr, T1, T2);
+         const IntegrationRule &ir = IntRules.Get(FTr.GetGeometryType(), 4);
+         for (int q = 0; q < ir.GetNPoints(); q++)
+         {
+            const IntegrationPoint &ip = ir.IntPoint(q);
+            FTr.SetAllIntPoints(&ip);
+            FTr.Transform(ip, x);
+            CalcOrtho(FTr.Jacobian(), nor);
+            nor *= flip / nor.Norml2();
+            path.Endpoint(x, nor, xbar);
+            subtract(xbar, x, m);
+            const real_t L = m.Norml2();
+            if (L > 0. && (m * nor) / L < min_cos)
+            {
+               drop.Append(inner);
+               break;
+            }
+         }
+      }
+      if (drop.Size() == 0) { break; }
+      for (int k = 0; k < drop.Size(); k++)
+      {
+         if (marker[drop[k]]) { marker[drop[k]] = 0; count--; }
+      }
+   }
+   return count;
+}
+
+PathAngleReport CheckPathAngles(Mesh &D_h, int gamma_h_attr,
+                                const TransferPath &path, real_t threshold,
+                                int order)
+{
+   PathAngleReport r;
+   Vector x, nor, xbar, m;
+   for (int be = 0; be < D_h.GetNBE(); be++)
+   {
+      if (D_h.GetBdrAttribute(be) != gamma_h_attr) { continue; }
+      FaceElementTransformations *FTr = D_h.GetBdrFaceTransformations(be);
+      if (!FTr) { continue; }
+      const IntegrationRule &ir = IntRules.Get(FTr->GetGeometryType(), order);
+      bool face_below = false;
+      for (int q = 0; q < ir.GetNPoints(); q++)
+      {
+         const IntegrationPoint &ip = ir.IntPoint(q);
+         FacePointAndNormal(*FTr, ip, x, nor);
+         path.Endpoint(*FTr, ip, xbar);
+         m = xbar;
+         m -= x;
+         const real_t L = m.Norml2();
+         if (L == 0.) { continue; }
+         const real_t c = (m * nor) / L;
+         r.points++;
+         if (c < threshold) { r.below++; face_below = true; }
+         if (c < r.min_cos) { r.min_cos = c; r.worst_bdr = be; }
+      }
+      if (face_below) { r.faces_below++; }
+   }
+   return r;
 }
 
 } // namespace mfem

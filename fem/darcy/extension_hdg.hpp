@@ -408,6 +408,90 @@ public:
 };
 
 
+/** @brief A family that keeps the paths of another, except where a path runs
+    too close to the plane of the face it leaves; there it is tilted towards
+    the face normal. **Opt-in, and it costs the exact tiling of
+    @f$D_h^c@f$.**
+
+    The analysis asks of a path direction @f$t@f$ that
+    @f$t\cdot n_e \ge \gamma > 0@f$ (Cockburn, Qiu and Solano 2014, section
+    5). Nothing in a closest-point map guarantees it. Onto a sphere the
+    closest-point paths are radial, so on a face lying in a plane through the
+    centre every path runs inside the face. Background meshes built on the
+    centre's coordinate planes have such faces, and whether one ends up on
+    @f$\Gamma_h@f$ depends on which elements were selected. CheckPathAngles()
+    reports it.
+
+    It is not harmless. On the extension miniapp's ball (problem 4, order 1,
+    closest-point paths), the elements with such a face carry 65% to 92% of
+    the transfer's excess flux error. There the flux error is 1.82 to 2.58
+    times that of the boundary-fitted solve on the same @f$D_h@f$, against
+    0.77 to 0.90 at offsets that select no such face. Tilting only the paths
+    with @f$t\cdot n_e < \gamma@f$ brings every offset to 0.69 to 0.90, for
+    @f$\gamma@f$ from 0.15 to 0.5, and leaves the potential's ratio at 1.00
+    to 1.02.
+
+    A path with @f$\hat m\cdot n_e < \gamma@f$, where @f$\hat m@f$ is the
+    unit direction of the wrapped family's path, is replaced by the ray along
+    @f$\gamma n_e + \sqrt{1-\gamma^2}\,\hat w@f$. Here @f$\hat w@f$ is the
+    part of @f$\hat m@f$ orthogonal to @f$n_e@f$. The ray is run to the first
+    crossing of the level set. Every other path is the wrapped family's,
+    unchanged.
+
+    **The cost:** tilted paths no longer tile the region beyond
+    @f$\Gamma_h@f$ exactly. On the ball the measure of @f$D_h^c@f$ is off by
+    0.7% at @f$\gamma = 0.15@f$ and 4% at 0.5, against 2e-12 untilted. The
+    solve on @f$D_h@f$ does not use that measure. ExtensionRegionQuadrature()
+    and the estimator terms built on it do. Take the smallest @f$\gamma@f$
+    that clears the faces CheckPathAngles() reports.
+    MarkLevelSetSubdomain()'s path-checking overload is the alternative that
+    keeps the tiling, by choosing @f$D_h@f$ so that no such face arises.
+
+    Like every family here it is `const` after construction and holds no
+    per-call state. It holds a reference to @a base, which must outlive it. */
+class TiltedPath : public TransferPath
+{
+   const TransferPath &base;
+   PositionFunction phi;
+   real_t gamma;
+   real_t search_length;
+   int search_steps;
+   real_t tol;
+   int max_iter;
+
+   /// Replace @a xbar by the tilted path's end if the path from @a x is too
+   /// close to the face. Returns whether it was.
+   bool Tilt(const Vector &x, const Vector &n, Vector &xbar) const;
+
+public:
+   /** @param base_           the family whose paths are kept where they are
+                              steep enough.
+       @param phi_            the level set: negative inside @f$\Omega@f$.
+       @param gamma_          the smallest cosine between a path and the
+                              outward face normal that is kept, in (0, 1).
+       @param search_length_  how far along a tilted ray to look for
+                              @f$\Gamma@f$, as for LevelSetPath.
+       @param search_steps_   how many steps bracket the crossing. */
+   TiltedPath(const TransferPath &base_, PositionFunction phi_, real_t gamma_,
+              real_t search_length_, int search_steps_ = 32,
+              real_t tol_ = 1e-13, int max_iter_ = 100);
+
+   /// The wrapped family's path from @a x, tilted if need be.
+   void Endpoint(const Vector &x, const Vector &n,
+                 Vector &xbar) const override;
+
+   /// The wrapped family's face-based path, tilted if need be.
+   void Endpoint(FaceElementTransformations &FTr, const IntegrationPoint &ip,
+                 Vector &xbar) const override;
+
+   /// The wrapped family's Jacobian where the path is not tilted. Where it
+   /// is, false, so that the caller falls back to a central difference.
+   bool EndpointJacobian(FaceElementTransformations &FTr,
+                         const IntegrationPoint &ip,
+                         DenseMatrix &dadxi) const override;
+};
+
+
 /** @brief The extension operator @f$E_h@f$: an element's own polynomial,
     evaluated outside the element.
 
@@ -1176,6 +1260,69 @@ void ExtensionBoundaryQuadrature(
 int MarkLevelSetSubdomain(const Mesh &mesh, const PositionFunction &phi,
                           real_t offset, Array<int> &marker,
                           int extra_refine = 0);
+
+/** @brief The selection above, followed by the removal of every element that
+    would give @f$\Gamma_h@f$ a face whose paths run too close to its plane.
+    **Opt-in.**
+
+    The selection is made as by the other overload. Then, for every face
+    between a selected element and an unselected one, the paths of @a path
+    are evaluated at the face's quadrature points, with the normal pointing
+    out of the selected element. If any has a cosine to that normal below
+    @a min_cos, the selected element is removed. Removing elements creates
+    new faces, so this repeats until none is found or @a max_sweeps is
+    reached.
+
+    Elements are only ever REMOVED, so @f$D_h@f$ stays inside @f$\Omega@f$
+    and keeps whatever the first selection guaranteed. The price is a
+    @f$\Gamma_h@f$ locally further from @f$\Gamma@f$, and so locally longer
+    paths. Unlike TiltedPath it leaves the path family, and with it the exact
+    tiling of @f$D_h^c@f$, untouched. See TiltedPath for why the condition
+    matters and what it costs to ignore it.
+
+    @a path is evaluated through its point-and-normal Endpoint(), on the
+    background mesh, before @f$D_h@f$ exists. ClosestPointPath,
+    LevelSetPath and TiltedPath wrapping either of them can be used.
+    VertexConePath cannot, being defined face by face on @f$D_h@f$ itself.
+    In one dimension there is no such face, and this is the other overload.
+
+    @returns the number of elements selected. Check the outcome with
+    CheckPathAngles(): if @a max_sweeps ran out, some faces may remain. */
+int MarkLevelSetSubdomain(const Mesh &mesh, const PositionFunction &phi,
+                          real_t offset, Array<int> &marker,
+                          const TransferPath &path, real_t min_cos,
+                          int extra_refine = 0, int max_sweeps = 20);
+
+/// What CheckPathAngles() found.
+struct PathAngleReport
+{
+   real_t min_cos = 1.0;  ///< smallest cosine of a path to its face normal
+   int points = 0;        ///< quadrature points examined
+   int below = 0;         ///< of them, those below the threshold
+   int faces_below = 0;   ///< faces of @f$\Gamma_h@f$ with at least one
+   int worst_bdr = -1;    ///< the boundary element where min_cos was found
+};
+
+/** @brief How steeply the paths leave @f$\Gamma_h@f$: the cosine between
+    each path and the outward normal of its face, over the quadrature points
+    of every face of @f$\Gamma_h@f$.
+
+    The analysis needs that cosine bounded below by a positive constant, and
+    TiltedPath explains what a family that gets close to zero costs. On the
+    extension miniapp's ball, faces at cosines of 0 and 0.07 carried most of
+    an excess flux error, while 0.14 and above cost nothing measurable. Hence
+    the default threshold of 0.15. Paths of zero length, from points already
+    on @f$\Gamma@f$, are skipped.
+
+    @param D_h           the subdomain mesh.
+    @param gamma_h_attr  the boundary attribute of @f$\Gamma_h@f$.
+    @param path          the family to examine.
+    @param threshold     a point below this cosine counts in
+                         PathAngleReport::below.
+    @param order         the face rule's order. */
+PathAngleReport CheckPathAngles(Mesh &D_h, int gamma_h_attr,
+                                const TransferPath &path,
+                                real_t threshold = 0.15, int order = 4);
 
 } // namespace mfem
 

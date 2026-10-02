@@ -10,6 +10,7 @@
 //               extension -p 2 -o 1 -n 8 -r 3
 //               extension -p 3 -o 1 -n 16 -r 2
 //               extension -o 2 -n 8 -r 3 -no-ctl -no-rec
+//               extension -p 4 -o 1 -n 16 -r 0 -d 0.005 -sel 0.15
 //
 // Description:  Solves the Darcy problem
 //
@@ -157,14 +158,37 @@
 //                    dist = 4.98e-02 have the SAME distance, and ratio_u is
 //                    2.584 in one and 0.791 in the other.
 //
-//                    What remains is a SELECTION effect: something about
-//                    WHICH elements D_h contains costs the flux up to a factor
-//                    of 2.6, while -no-ext moves 3% and ratio_p stays within
-//                    1.00 to 1.03. With the face rules mismatched, ratio_u
-//                    swung between 1.16 and 5.14 over these rows. So most of
-//                    the effect recorded then was the mismatch, but not all
-//                    of it. The remainder is the next question, and it is a
-//                    different one from the rate.
+//                    WHAT REMAINS IS A PATH RUNNING ALONG ITS OWN FACE. The
+//                    closest-point paths onto the sphere are radial. So a face
+//                    of Gamma_h lying in a plane through the centre has its
+//                    paths inside the face: the min_cos column, which
+//                    CheckPathAngles() fills, reads 0. The background mesh
+//                    has faces in the coordinate planes and the diagonal
+//                    planes through the centre, and the offset decides whether
+//                    one of them reaches Gamma_h at a pole.
+//
+//                    Element by element, the six symmetric pole tetrahedra
+//                    with such a face carry 65% to 92% of the excess, at a
+//                    local flux error 30 to 100 times the boundary-fitted
+//                    one. The analysis asks for t.n >= gamma > 0, and this is
+//                    where the closest-point family fails it. Faces at 0.14
+//                    and above cost nothing measurable, and two-dimensional
+//                    discs, which also have faces at 0, show no excess at all.
+//
+//                    Two opt-in remedies, each recovering the bad rows:
+//
+//                      -tilt 0.3   the near-flat paths only are tilted towards
+//                                  the normal: n = 16 -d 0.005 goes from 1.930
+//                                  to 0.811, and n = 32 -d 0.0025 from 2.584
+//                                  to 0.746. The tiling of D_h^c is lost,
+//                                  1.8e-02 here against 2.4e-12.
+//                      -sel 0.15   D_h is chosen without such faces (120 of
+//                                  6936 tetrahedra fewer at n = 16): 0.779,
+//                                  with the tiling kept at 1.7e-12.
+//
+//                    With the face rules mismatched, ratio_u swung between 1.16
+//                    and 5.14 over these rows. Most of that was the mismatch,
+//                    and the rest is this.
 //
 //                    One row is EXCLUDED from the earlier sweep: n = 16 at
 //                    -d 0.03 reported 3.17e-01 with [GMRES did not converge],
@@ -217,6 +241,10 @@ real_t foil_lambda = -1.0;   ///< negative takes the reference's R - |s|
 int extra_refine = 0;
 bool use_cone = false;   ///< CS-Extensions 2.4.1 cone; see VertexConePath
 bool trace_gs = false;   ///< the old GMRES+GS trace solve; see Solve()
+/// Opt-in remedies for paths that run along their own face; see TiltedPath
+/// and the path-checking MarkLevelSetSubdomain(). Zero is off.
+real_t tilt_gamma = 0.0;
+real_t select_gamma = 0.0;
 
 const real_t cx = 0.5, cy = 0.5, cz = 0.5;
 
@@ -394,6 +422,7 @@ struct Result
    real_t area_c{};                ///< the measure of D_h^c, as swept
    real_t area_err{};              ///< how far that is from |Omega| - |D_h|
    real_t dist{};        ///< the largest distance from Gamma_h to Gamma
+   real_t min_cos{};     ///< the flattest path, as CheckPathAngles() sees it
    int    widened{};     ///< vertices whose admissible fan had to be widened
    int    dofs{};        ///< size of the hybridized system
    int    iters{};       ///< iterations the trace solve took
@@ -420,9 +449,45 @@ Result Solve(int n, int order, real_t tau, real_t offset,
                      ? Mesh::MakeCartesian3D(n, n, n, Element::TETRAHEDRON)
                      : Mesh::MakeCartesian2D(n, n, Element::TRIANGLE);
 
+   Vector centre(dim);
+   centre(0) = cx; centre(1) = cy;
+   if (dim == 3) { centre(2) = cz; }
+
    Array<int> marker;
-   const int inside = MarkLevelSetSubdomain(background, LevelSet, offset,
-                                            marker);
+   int inside;
+   if (select_gamma > 0.)
+   {
+      // The path-checking selection evaluates the family on the background
+      // mesh, before D_h exists, so it takes the point-and-normal families
+      // only, built here exactly as they are below.
+      MFEM_VERIFY(path_family != PathFamily::VertexCone,
+                  "-sel needs a family defined by position: cp or ls");
+      unique_ptr<TransferPath> sel_path;
+      if (path_family == PathFamily::LevelSet)
+      {
+         sel_path = make_unique<LevelSetPath>(LevelSet, 4.0 / n);
+      }
+      else
+      {
+         const real_t R = (problem == 2) ? obst_R : disc_R;
+         sel_path = make_unique<ClosestPointPath>(
+                       ClosestPointPath::Sphere(centre, R));
+      }
+      unique_ptr<TiltedPath> sel_tilt;
+      if (tilt_gamma > 0.)
+      {
+         sel_tilt = make_unique<TiltedPath>(*sel_path, LevelSet, tilt_gamma,
+                                            4.0 / n);
+      }
+      const TransferPath &sp = sel_tilt ? static_cast<TransferPath &>(*sel_tilt)
+                               : *sel_path;
+      inside = MarkLevelSetSubdomain(background, LevelSet, offset, marker, sp,
+                                     select_gamma);
+   }
+   else
+   {
+      inside = MarkLevelSetSubdomain(background, LevelSet, offset, marker);
+   }
    MFEM_VERIFY(inside > 0, "the subdomain is empty; the mesh is too coarse");
    for (int i = 0; i < background.GetNE(); i++)
    {
@@ -461,14 +526,14 @@ Result Solve(int n, int order, real_t tau, real_t offset,
    // tiles the region beyond Gamma_h. The airfoil has no such map, so it is
    // left with the level-set family, which marches along the outward normal
    // and bisects.
-   Vector centre(dim);
-   centre(0) = cx; centre(1) = cy;
-   if (dim == 3) { centre(2) = cz; }
+   // A TiltedPath holds a reference to the family it wraps, so the wrapped
+   // one is declared first and destroyed last.
+   unique_ptr<TransferPath> base_path;
    unique_ptr<TransferPath> path;
    int widened = 0;
    if (path_family == PathFamily::LevelSet)
    {
-      path = make_unique<LevelSetPath>(LevelSet, 4.0 / n);
+      base_path = make_unique<LevelSetPath>(LevelSet, 4.0 / n);
    }
    else if (path_family == PathFamily::VertexCone)
    {
@@ -480,7 +545,7 @@ Result Solve(int n, int order, real_t tau, real_t offset,
            << " of " << vcp->NumVertices() << " vertices ("
            << vcp->NumTighter() << " strictly tighter than the half space), "
            << widened << " widened" << endl;
-      path = std::move(vcp);
+      base_path = std::move(vcp);
    }
    else
    {
@@ -489,14 +554,24 @@ Result Solve(int n, int order, real_t tau, real_t offset,
       // Problem 4 supplies the analytic Jacobian as well; the two-dimensional
       // problems are left on the map alone, which is what their recorded
       // numbers were taken with.
-      path = (problem == 4)
-             ? make_unique<ClosestPointPath>(
-                ClosestPointPath::Sphere(centre, R),
-                ClosestPointPath::SphereJacobian(centre, R))
-             : make_unique<ClosestPointPath>(
-                ClosestPointPath::Sphere(centre, R));
+      base_path = (problem == 4)
+                  ? make_unique<ClosestPointPath>(
+                     ClosestPointPath::Sphere(centre, R),
+                     ClosestPointPath::SphereJacobian(centre, R))
+                  : make_unique<ClosestPointPath>(
+                     ClosestPointPath::Sphere(centre, R));
    }
    res.widened = widened;
+   if (tilt_gamma > 0.)
+   {
+      path = make_unique<TiltedPath>(*base_path, LevelSet, tilt_gamma,
+                                     4.0 / n);
+   }
+   else
+   {
+      path = std::move(base_path);
+   }
+   res.min_cos = CheckPathAngles(*D_h, gamma_h, *path).min_cos;
 
    L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
    L2_FECollection p_coll(order, dim);
@@ -858,6 +933,14 @@ int main(int argc, char *argv[])
    args.AddOption(&control, "-ctl", "--control", "-no-ctl", "--no-control",
                   "Also solve with the datum read on Gamma_h and report the "
                   "ratio of the errors.");
+   args.AddOption(&tilt_gamma, "-tilt", "--tilt-gamma",
+                  "Tilt every path whose cosine to its face normal is below "
+                  "this towards the normal (TiltedPath); 0 is off. Costs the "
+                  "exact tiling of D_h^c.");
+   args.AddOption(&select_gamma, "-sel", "--select-gamma",
+                  "Remove from D_h every element that would give Gamma_h a face "
+                  "with a path whose cosine to the normal is below this; 0 is "
+                  "off. Keeps the tiling.");
    args.AddOption(&trace_gs, "-gs", "--gauss-seidel", "-ilu", "--block-ilu",
                   "Precondition the trace solve with a Gauss-Seidel smoother "
                   "rather than the default BlockILU over faces. The old "
@@ -897,7 +980,7 @@ int main(int argc, char *argv[])
    cout << "\n"
         << "The errors on D_h are plain L2 norms; those on its complement are\n"
         << "divided by the square root of its measure, which shrinks like h.\n\n"
-        << "   n    elem     dofs      dist       ||u-u_h||   rate"
+        << "   n    elem     dofs      dist   min_cos       ||u-u_h||   rate"
         << "     ||p-p_h||   rate      ext_u      rate      ext_p      rate";
    if (postprocess)
    {
@@ -924,7 +1007,8 @@ int main(int argc, char *argv[])
                              visualization && r == refinements);
 
       cout << setw(4) << nn << setw(8) << e.elements << setw(9) << e.dofs
-           << "  " << scientific << setprecision(2) << e.dist;
+           << "  " << scientific << setprecision(2) << e.dist
+           << "  " << fixed << setw(7) << setprecision(3) << e.min_cos;
       column(e.err_u, prev_u);
       column(e.err_p, prev_p);
       column(e.ext_u, prev_xu);
