@@ -548,13 +548,16 @@ public:
     dimension -- the arrangement `VectorMassIntegrator` also assumes, and the
     one the HDG configuration of `DarcyForm` uses.
 
-    @note **A @a C that grows without bound towards @f$\Gamma@f$ costs order,
-    and the line rule is not where it is lost.** Measured on the disc of the
-    unit tests (radius 0.45, tangent at its lowest point to the line
-    @f$y = y_0@f$) with @f$K = \mathrm{diag}(1, y - y_0 + \epsilon)@f$, a
-    tensor degenerating linearly on a line the boundary touches, as a
-    velocity-space collision operator's does on @f$\mu = 0@f$ where a loss
-    parabola meets it. Uniform doublings, n = 16 to 256:
+    @note **A @a C that grows without bound towards @f$\Gamma@f$ costs order.
+    Whether the line rule is where the order is lost depends on how
+    @f$\Gamma@f$ meets the place where @a C blows up.** There are two
+    measurements, and they disagree.
+
+    **Tangent contact: the rule is not where it is lost.** This was measured
+    on the disc of the unit tests (radius 0.45, centre (0.5, 0.5)). Its lowest
+    point touches the line @f$y = y_0@f$, and the line otherwise lies outside
+    @f$\Omega@f$. The tensor is @f$K = \mathrm{diag}(1, y - y_0 + \epsilon)@f$,
+    which degenerates linearly on the line. Uniform doublings, n = 16 to 256:
     - The lifted datum of the projected flux, integrated exactly (a graded
       rule that a finer one reproduces to three digits), converges at about
       k+1 at orders 1 and 2, against k+2 for @f$K = I@f$.
@@ -566,14 +569,30 @@ public:
       @f$D_h@f$ to n = 256. At order 2 the flux rate falls to 2.47 by n = 128.
     - The default Gauss rule, Gauss of order 20 and the converged graded rule
       give the same rates to n = 128, and at n = 256 the default's flux error
-      is the SMALLER, 7.55e-6 against 1.01e-5. A better rule moved the
-      results away from the boundary-fitted answer, never towards it.
-      @f$\epsilon@f$ from 1e-9 to 1e-6 changes nothing, consistent with no
-      path ending that close to the line at these resolutions, and 1e-3
+      is the SMALLER, 7.55e-6 against 1.01e-5. On this geometry a better
+      rule moved the results away from the boundary-fitted answer, never
+      towards it. @f$\epsilon@f$ from 1e-9 to 1e-6 changes nothing, and 1e-3
       changes little.
 
-    SetLineRule() resolves the line integral. It does not recover this order,
-    and the mechanism has not been established. */
+    **Transversal corner: the rule matters.** The case is a velocity-space
+    collision operator on @f$\mu \in [0, \infty)@f$. @f$K@f$ degenerates on
+    the boundary @f$\mu = 0@f$, which carries only a regularity condition.
+    @f$\Gamma@f$ is a loss parabola, and it meets @f$\mu = 0@f$ at a corner
+    at about 15 degrees, so paths near the corner end on the degenerate
+    boundary. It was reported from an application (order 2, two meshes of
+    5324 and 11994 triangles), and only the rule varied:
+    - On the finest mesh, the error falls monotonically with the rule:
+      8.78e-6 with the default Gauss rule, 6.50e-6 with Gauss 20, 4.90e-6
+      with Gauss 80, and 3.54e-6 with a graded rule. The graded rule is
+      converged: 20 and 28 levels agree to five figures.
+    - The rate over the one pair of meshes rises from 0.76 to 1.82.
+    - The distance to the boundary-fitted solve falls 4.1-fold.
+    - The boundary-fitted solve itself converges at 2.98, so the converged
+      rule still leaves a cap that is not the rule's.
+
+    In both cases SetLineRule() resolves the line integral. It recovers the
+    full order in neither, and the mechanism of the remaining loss has not
+    been established. */
 class HDGExtensionIntegrator : public BilinearFormIntegrator
 {
    const TransferPath &path;
