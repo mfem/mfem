@@ -739,8 +739,12 @@ inline real_t MaxDiff(const Vector &a, const Vector &b)
 
 /// The law, in ONE place, so the integrator below and the device callable in
 /// the case cannot drift apart: `F(u) = u + c u^3`, a genuine nonlinearity.
-inline real_t Law(real_t u, real_t c) { return u + c * u * u * u; }
-inline real_t DLaw(real_t u, real_t c) { return 1.0 + 3.0 * c * u * u; }
+// MFEM_HOST_DEVICE: called from device lambdas; see CallerLaw() in
+// darcy_plain_npc.hpp for what nvcc does with a plain host function there.
+MFEM_HOST_DEVICE inline real_t Law(real_t u, real_t c)
+{ return u + c * u * u * u; }
+MFEM_HOST_DEVICE inline real_t DLaw(real_t u, real_t c)
+{ return 1.0 + 3.0 * c * u * u; }
 
 /** @brief A genuinely nonlinear potential mass, of the shape a caller's own
     integrator has: pointwise in the potential, with an explicit rule.
@@ -892,7 +896,7 @@ std::unique_ptr<Fixture> Build(int order, real_t c, bool linear_slot = false)
 } // namespace darcy_caller_integrand
 
 TEST_CASE("A caller's integrand reproduces the element loop",
-          "[DarcyHybridization][NPC][Batched]")
+          "[DarcyHybridization][NPC][Batched][GPU]")
 {
    using namespace darcy_caller_integrand;
 
@@ -980,7 +984,7 @@ TEST_CASE("A caller's integrand reproduces the element loop",
 }
 
 TEST_CASE("A caller's derivative reproduces the element loop's Jacobian",
-          "[DarcyHybridization][NPC][Batched]")
+          "[DarcyHybridization][NPC][Batched][GPU]")
 {
    using namespace darcy_caller_integrand;
 

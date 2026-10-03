@@ -2439,7 +2439,7 @@ void DarcyHybridization::BuildElementDofMaps() const
    el_p_dofs.UseDevice(true);
 }
 
-void DarcyHybridization::SyncLocalBlocksToHost() const
+void DarcyHybridization::SyncLocalBlocksToHost(unsigned own) const
 {
    // The OFFSET arrays as well as the data, and they are the sharper half.
    // The batched element mass hands these straight to a kernel, so
@@ -2467,12 +2467,23 @@ void DarcyHybridization::SyncLocalBlocksToHost() const
    // so the next kernel found a valid, stale device copy and skipped its
    // upload. Taking ownership here is what makes the host loop's work the
    // thing a kernel sees.
+   //
+   // Only what @a own names, though: a sync followed by READERS alone leaves
+   // the device copies valid, so the next kernel need not upload what no one
+   // touched. See the declaration for the sites and the rule that makes it
+   // safe.
+   auto sync = [own](unsigned set, auto &a)
+   {
+      if (!a.Size()) { return; }
+      if (own & set) { a.HostReadWrite(); }
+      else { a.HostRead(); }
+   };
    if (Ct_data.Size()) { Ct_data.HostRead(); }
-   if (E_data.Size()) { E_data.HostReadWrite(); }
-   if (G_data.Size()) { G_data.HostReadWrite(); }
-   if (H_data.Size()) { H_data.HostReadWrite(); }
-   if (Af_data.Size()) { Af_data.HostReadWrite(); }
-   if (Af_ipiv.Size()) { Af_ipiv.HostReadWrite(); }
+   sync(LB_FACE, E_data);
+   sync(LB_FACE, G_data);
+   sync(LB_FACE, H_data);
+   sync(LB_FLUX, Af_data);
+   sync(LB_FACTORS, Af_ipiv);
    if (Bf_data.Size()) { Bf_data.HostRead(); }
 #ifdef MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
    // The ELIMINATED blocks, which the batched flux mass writes alongside Af
@@ -2482,12 +2493,16 @@ void DarcyHybridization::SyncLocalBlocksToHost() const
    if (Ae_data.Size()) { Ae_data.HostRead(); }
    if (Be_data.Size()) { Be_data.HostRead(); }
 #endif //MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
-   if (Bnl_data.Size()) { Bnl_data.HostReadWrite(); }
-   if (Df_data.Size()) { Df_data.HostReadWrite(); }
-   if (Df_lin_data.Size()) { Df_lin_data.HostReadWrite(); }
-   if (Df_ipiv.Size()) { Df_ipiv.HostReadWrite(); }
-   if (Sf_data.Size()) { Sf_data.HostReadWrite(); }
-   if (Sf_ipiv.Size()) { Sf_ipiv.HostReadWrite(); }
+   sync(LB_BNL, Bnl_data);
+   sync(LB_POT, Df_data);
+   // Read, whatever @a own says: nothing writes the linear backup through a
+   // raw pointer -- Finalize() fills it by Vector assignment, and its readers
+   // (ConstructGrad()'s `D += D_lin`, ComputeElementH() under FluxNL, the
+   // `Df_data += Df_lin_data` kernel) only read it.
+   if (Df_lin_data.Size()) { Df_lin_data.HostRead(); }
+   sync(LB_FACTORS, Df_ipiv);
+   sync(LB_FACTORS, Sf_data);
+   sync(LB_FACTORS, Sf_ipiv);
    // Ct_data, Ae_data, Bf_data and Be_data stay on HostRead() above, and it
    // is a declaration of scope rather than a judgement that they are safe:
    // they are not `mutable`, so a const method cannot take ownership of
@@ -5559,6 +5574,21 @@ void DarcyHybridization::NonlinearResidualFinish(BlockVector &r_local,
 
    r_local.GetBlock(0).UseDevice(true);
    r_local.GetBlock(1).UseDevice(true);
+   // Zeroed ON THE DEVICE, through the blocks, before the scatter. The zero
+   // NPCResidualStart() gave @a r_local is a whole-vector operation, so it
+   // reached the parent's flags and not the blocks', and SetSubVector()
+   // opens its destination with ReadWrite(): each block's host page went UP
+   // only for the kernel to overwrite it (meq: a flux and a potential block
+   // per residual, 18.6 MB per run). A block's own `= 0.` is a Write() on the
+   // alias plus a fill kernel, so nothing moves, and a dof the map did not
+   // name keeps the zero it had. The SyncAliasMemory() below still brings
+   // the blocks DOWN when the parent is host-valid, which it is whenever
+   // NPCResidualStart() zeroed it on the host (r.UseDevice() false): the
+   // residual lands where that zero put it. Moving it is NPCResidualStart()'s
+   // question and not this routine's, because the element-loop route
+   // accumulates into the same blocks on the host.
+   r_local.GetBlock(0) = 0.;
+   r_local.GetBlock(1) = 0.;
    r_local.GetBlock(0).SetSubVector(el_u_dofs, rc.ru_all);
    r_local.GetBlock(1).SetSubVector(el_p_dofs, rc.rp_all);
    r_local.GetBlock(0).SyncAliasMemory(r_local);
@@ -6128,6 +6158,16 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
    Vector &AiBt_all = cc ? cc->AiBt_all : AiBt_local;
    const bool prefactored = FactorElementsBatched(mode, AiBt_all, cc);
 
+   // **The host factorisation takes its own arrays.** ComputeElementH()
+   // factors A, D and the Schur complement in place through raw pointers, so
+   // it needs ownership of them, not just a readable copy. It used to inherit
+   // that from the sync at the top of MultNL(), which took everything; that
+   // sync now takes only what MultNL()'s own loop writes, and this is the
+   // other half of the same change -- the writer owns. See
+   // SyncLocalBlocksToHost(). Flag checks only, where MultNL() already left
+   // the host the owner.
+   if (!prefactored) { SyncLocalBlocksToHost(LB_ALL); }
+
    // And the FACE-PAIR loop batches with it, when the mesh gives one face
    // count per element and one trace size per face. That turns the whole of
    // ComputeElementH() after the factorisation into five BatchedLinAlg calls
@@ -6179,7 +6219,11 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
       // device-resident end here yet, and there will not be until the
       // matrix-free apply goes through MultInvBatched().
       AiBt_all.HostRead();
-      SyncLocalBlocksToHost();
+      // Readers only follow -- ComputeElementH() with the factors done writes
+      // nothing but its H buffer, and MultInv() only solves -- so nothing is
+      // taken over, and the factors keep a valid device copy for the next
+      // batched solve. See SyncLocalBlocksToHost() for why that is safe.
+      SyncLocalBlocksToHost(LB_NONE);
    }
 
    // The block buffer is a Vector and not an Array<real_t> because the
@@ -6314,7 +6358,12 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
       // the OTHER branch -- so on this path the call moved na*nd*NE doubles
       // down for nobody. 5.3 MB per gradient at order 2 on 64x64. The
       // !batched_asm branch keeps its own read and needs it.
-      SyncLocalBlocksToHost();
+      //
+      // **And it takes nothing over, for the reason of the other branch.**
+      // It used to, and on the fully batched NPC route the next batched
+      // solve then uploaded A's factors, the Schur block and both pivot
+      // arrays that no one had written (meq: about twice per Newton step).
+      SyncLocalBlocksToHost(LB_NONE);
    }
 
    // Everything past here finalizes the assembled matrix, and there is none
@@ -6759,7 +6808,60 @@ void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
    // through raw pointers, and LocalFactorMode::Batched may have left them on
    // the device. See SyncLocalBlocksToHost() -- and note that this is the
    // matrix-free gradient's whole route to them, which is where it was found.
-   SyncLocalBlocksToHost();
+   //
+   // In GradAtFields the loop is ConstructGrad() and nothing else, so the
+   // sync takes over only what that can WRITE; every other mode keeps
+   // everything. Read off ConstructGrad() and AssembleHDGGrad():
+   //  * A only outside PotNL. Under PotNL, A holds the factored LINEAR flux
+   //    mass, which nothing after Finalize() rewrites -- the mixed integrator
+   //    is skipped for the flux row and every other A write is guarded by
+   //    `lop_type != PotNL`; and PotNL admits no c_nlfi, which is the only
+   //    face term that adds into A.
+   //  * D when there is a mixed integrator (it writes D unconditionally), a
+   //    nonlinear face term (AssembleHDGGrad() adds into it), or the blocks
+   //    are not the caller's (`!ad_done`: the loop zeroes and assembles D).
+   //    Asked on @a ad_external alone because ad_done is decided below, after
+   //    this; CopyLinearGradBlocks() takes its own ownership through
+   //    HostWrite(), so the only cost of asking early is a sync it did not
+   //    need.
+   //  * E, G and H only for a nonlinear face term: SeedLinearEG() and
+   //    AssembleHDGGrad() are the loop's only writers, and E_lin_data exists
+   //    only beside c_nlfi_p.
+   //  * Bnl only for a mixed integrator.
+   //  * The factors never: the loop factors nothing. ComputeH() does, and
+   //    takes them itself.
+   // On meq's route -- PotNL, the caller's batched gradient, a linear face
+   // constraint -- that is nothing at all, and the factors and D stay on the
+   // device between NonlinearGradientBatched() and the batched factorisation.
+   unsigned own = LB_ALL;
+   if (mode == MultNlMode::GradAtFields)
+   {
+      const bool nl_faces = c_nlfi_p || c_nlfi
+                            || !boundary_constraint_pot_nonlin_integs.empty()
+                            || !boundary_constraint_nonlin_integs.empty();
+      own = LB_NONE;
+      if (lop_type != LocalOpType::PotNL) { own |= LB_FLUX; }
+      if (m_nlfi || nl_faces || !ad_external) { own |= LB_POT; }
+      if (nl_faces) { own |= LB_FACE; }
+      if (m_nlfi) { own |= LB_BNL; }
+
+      // **And when that is nothing, so is the loop.** Every write in
+      // ConstructGrad() and AssembleHDGGrad() is behind one of the four
+      // conditions above, and in GradAtFields the loop does nothing BUT call
+      // ConstructGrad() -- it `continue`s past the trace row -- so with none
+      // of them it gathers every element's fields, reads them, and writes
+      // nothing. On meq's route that was a download of the fields and of
+      // every local block per gradient (meq: 9.8 MB of gathers and 21.5 MB
+      // of blocks per run), for a pass that changed no bit. The batched face
+      // gradient after the loop needs a nonlinear face term, so it is off
+      // here too.
+      if (own == LB_NONE)
+      {
+         y = 0.0;
+         return;
+      }
+   }
+   SyncLocalBlocksToHost(own);
    const int NE = fes.GetNE();
    const int dim = fes.GetMesh()->Dimension();
 
@@ -10633,6 +10735,22 @@ void DarcyHybridization::NPCRecoverBatched(
       // Zeroed first because the free-dof maps need not name every dof: an
       // essential flux dof is outside el_u_dofs and its increment is zero.
       d = 0.;
+      // **And the zero has to reach the BLOCKS' flags, which `d = 0.` does
+      // not.** It is a whole-vector operation, so it marks the parent alone
+      // device-valid; each block is an alias with flags of its own, still
+      // claiming the host page. The scatter's ReadWrite() on a block then
+      // UPLOADED that page over the device zeros -- one flux block and one
+      // potential block per column per call (meq, measured: 112 MB per run
+      // on a 14-column case) -- and the host page is a fresh, uninitialised
+      // allocation in DarcyNPCSolver::ArrayMult(), so a dof the map did not
+      // name would have taken whatever was there rather than the zero above.
+      // None is unnamed today -- CanBatchNPCTraversal() admits only
+      // discontinuous spaces with whole uniform blocks -- which is why it
+      // cost bytes and not answers. Write() hands each block the device copy
+      // without moving anything: an alias's device memory is its base's, at
+      // the block's offset, so what it hands back IS the zero just written.
+      d.GetBlock(0).Write();
+      d.GetBlock(1).Write();
       HDGNPCScatterColumn(m.du_all, el_u_dofs, na, K, j, NE, d.GetBlock(0));
       HDGNPCScatterColumn(m.dp_all, el_p_dofs, nd, K, j, NE, d.GetBlock(1));
       // The blocks were written, not the parent; see ComputeSolution().

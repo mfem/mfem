@@ -176,7 +176,7 @@ TEST_CASE("The NPC operator and the NPC legs take the same Newton steps",
     the control for its [DebugDevice] twin, which is the case that faulted
     before ResidualRowsBatched() carried its view flags back. */
 TEST_CASE("The caller-integrand NPC gradient re-entered after a residual",
-          "[DarcyHybridization][NPC][Batched]")
+          "[DarcyHybridization][NPC][Batched][GPU]")
 {
    const int order = GENERATE(1, 2);
    const bool batched_factor = GENERATE(false, true);
@@ -189,4 +189,27 @@ TEST_CASE("The caller-integrand NPC gradient re-entered after a residual",
    REQUIRE(r.nonfinite == 0);
    REQUIRE(r.scale > 0.0);
    REQUIRE(r.worst < 1e-10 * r.scale);
+}
+
+/** meq's whole route, several Newton-shaped steps: with no Device, the control
+    for its [DebugDevice] twin -- on a host build the copies are one and this
+    can only fail on arithmetic, which makes it the arbiter when the twin fails
+    -- and, tagged [GPU], the same check on real device memory in
+    gpu_unit_tests, which is where the defect class it guards lives. */
+TEST_CASE("The caller-integrand NPC route solves what the element loop solves",
+          "[DarcyHybridization][NPC][Batched][GPU]")
+{
+   const int order = GENERATE(1, 2);
+   CAPTURE(order);
+   const darcy_plain_npc::CallerRouteOutcome r =
+      darcy_plain_npc::CallerRoute(order, 3, 4);
+   CAPTURE(r.worst_r, r.scale_r, r.worst_y, r.scale_y);
+   REQUIRE(r.took_residual);
+   REQUIRE(r.took_gradient);
+   REQUIRE(r.took_traversal);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale_r > 0.0);
+   REQUIRE(r.scale_y > 0.0);
+   REQUIRE(r.worst_r < 1e-10 * r.scale_r);
+   REQUIRE(r.worst_y < 1e-10 * r.scale_y);
 }

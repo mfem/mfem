@@ -635,8 +635,16 @@ inline NewtonAgreement NonlinearNewton(int order, int n, Element::Type geom)
    return res;
 }
 
-inline real_t CallerLaw(real_t u, real_t c) { return u + c * u * u * u; }
-inline real_t CallerDLaw(real_t u, real_t c) { return 1.0 + 3.0 * c * u * u; }
+// MFEM_HOST_DEVICE, and that is not decoration: the law is called from the
+// device lambdas below, and nvcc only WARNS (#20011-D) when a host function is
+// called from a __host__ __device__ one -- the device then runs whatever it
+// runs. Found when the route case was first tagged [GPU]: under CUDA the
+// batched arm's potential residual came back entirely non-finite, while
+// Device("debug"), which does its arithmetic on the host, saw nothing.
+MFEM_HOST_DEVICE inline real_t CallerLaw(real_t u, real_t c)
+{ return u + c * u * u * u; }
+MFEM_HOST_DEVICE inline real_t CallerDLaw(real_t u, real_t c)
+{ return 1.0 + 3.0 * c * u * u; }
 
 /// The caller-integrand fixture's potential mass, `F(u) = u + c u^3` on an
 /// explicit rule -- the shape NonlinearGradientBatched() accepts.
@@ -803,6 +811,171 @@ inline CallerGradientOutcome CallerGradient(int order,
          out.worst = std::max(out.worst, std::abs(y_ref(i) - y_bat(i)));
          out.scale = std::max(out.scale, std::abs(y_ref(i)));
       }
+   }
+   return out;
+}
+
+
+/// What meq's whole route gave against the element loop, step by step.
+struct CallerRouteOutcome
+{
+   bool took_residual{}, took_gradient{}, took_traversal{};
+   real_t worst_r{}, scale_r{}, worst_y{}, scale_y{};
+   int nonfinite{};
+};
+
+/** @brief meq's fully batched NPC route -- the caller's integrand for the
+    residual and the gradient, LocalFactorMode::Batched, the blocked
+    DarcyNPCSolver::ArrayMult() -- against the element loop on the same
+    discrete problem, over several Newton-shaped steps.
+
+    CallerGradient() compares the GRADIENT; this compares what is solved with
+    it, and does so at a moved state every step, on the same hybridization.
+    That is the shape in which a factor or a block left stale-but-valid on one
+    side shows -- the batched recover and reduce read the factors the
+    gradient left, and a sync that stopped taking them over would hand the
+    next step the previous one's. The route's outputs are made device-valid
+    on entry, as meq has them, so the copies the solver does NOT make are
+    the ones being trusted. */
+inline CallerRouteOutcome CallerRoute(int order, int steps, int ncols)
+{
+   const real_t c = 0.35;
+   struct Fx
+   {
+      std::unique_ptr<Mesh> mesh;
+      std::unique_ptr<L2_FECollection> u_coll, p_coll;
+      std::unique_ptr<DG_Interface_FECollection> t_coll;
+      std::unique_ptr<FiniteElementSpace> Vh, Wh, Mh;
+      std::unique_ptr<DarcyForm> darcy;
+      ConstantCoefficient one{1.0};
+      DarcyHybridization *dh{nullptr};
+      std::unique_ptr<BlockVector> x;
+      Vector x_tr;
+   };
+   auto build = [&](Fx &F, bool batched)
+   {
+      const int dim = 2, n = 4;
+      F.mesh.reset(new Mesh(Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL,
+                                                  false, 0.8, 1.2)));
+      F.u_coll.reset(new L2_FECollection(order, dim, BasisType::GaussLobatto));
+      F.p_coll.reset(new L2_FECollection(order, dim));
+      F.t_coll.reset(new DG_Interface_FECollection(order, dim));
+      F.Vh.reset(new FiniteElementSpace(F.mesh.get(), F.u_coll.get(), dim));
+      F.Wh.reset(new FiniteElementSpace(F.mesh.get(), F.p_coll.get()));
+      F.Mh.reset(new FiniteElementSpace(F.mesh.get(), F.t_coll.get()));
+      F.darcy.reset(new DarcyForm(F.Vh.get(), F.Wh.get()));
+      F.darcy->GetFluxDivForm()->AddDomainIntegrator(
+         new VectorDivergenceIntegrator());
+      F.darcy->GetFluxDivForm()->AddBdrFaceIntegrator(
+         new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+      F.darcy->GetFluxMassForm()->AddDomainIntegrator(
+         new VectorMassIntegrator(F.one));
+      const IntegrationRule &ir = IntRules.Get(Geometry::SQUARE, 2 * order + 3);
+      F.darcy->GetPotentialMassNonlinearForm()->AddDomainIntegrator(
+         new CallerCubicNLF(c, &ir));
+      BilinearForm *M_p = F.darcy->GetPotentialMassForm();
+      M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+      M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+      Array<int> ess_flux;
+      F.darcy->EnableHybridization(F.Mh.get(), new NormalTraceJumpIntegrator(),
+                                   ess_flux);
+      F.dh = F.darcy->GetHybridization();
+      F.dh->EnableNPC();
+      if (batched)
+      { F.dh->SetLocalFactorMode(DarcyHybridization::LocalFactorMode::Batched); }
+      Array<int> all(F.mesh->bdr_attributes.Max());
+      all = 1;
+      F.dh->SetEssentialBC(all);
+      F.darcy->Assemble();
+      F.darcy->Finalize();
+      F.x.reset(new BlockVector(F.darcy->GetOffsets()));
+      for (int i = 0; i < F.x->Size(); i++)
+      { (*F.x)(i) = std::sin(0.71 * i + 0.5) + 0.5 * std::cos(0.113 * i); }
+      F.x_tr.SetSize(F.Mh->GetVSize());
+      for (int i = 0; i < F.x_tr.Size(); i++)
+      { F.x_tr(i) = std::sin(0.71 * i + 2.1) + 0.5 * std::cos(0.113 * i); }
+   };
+   Fx ref, bat;
+   build(ref, false);
+   build(bat, true);
+
+   const Array<int> &doffs = ref.darcy->GetOffsets();
+   const int nu = doffs[1], np = doffs[2] - doffs[1], nt = ref.x_tr.Size();
+   Array<int> offs({0, nu, nu + np, nu + np + nt}), loc_offs({0, nu, nu + np});
+   const int N = offs.Last();
+
+   std::vector<Vector> X(ncols), Yr(ncols), Yb(ncols);
+   Array<const Vector *> XP(ncols);
+   Array<Vector *> YRP(ncols), YBP(ncols);
+   for (int j = 0; j < ncols; j++)
+   {
+      X[j].SetSize(N);
+      for (int i = 0; i < N; i++)
+      { X[j](i) = std::sin(0.37 * i + 1.7 * j) + 0.25 * (j + 1) * std::cos(0.11 * i); }
+      Yr[j].SetSize(N);
+      Yb[j].SetSize(N);
+      Yb[j].UseDevice(true);
+      XP[j] = &X[j];
+      YRP[j] = &Yr[j];
+      YBP[j] = &Yb[j];
+   }
+
+   UMFPackSolver trace_ref, trace_bat;
+   DarcyNPCSolver lin_ref(trace_ref), lin_bat(trace_bat);
+   BlockVector b(doffs), r_ref(doffs), r_bat(doffs);
+   b = 0.0;
+   Vector rt_ref, rt_bat;
+
+   CallerRouteOutcome out;
+   auto worst = [](const Vector &got, const Vector &want, real_t &w, real_t &s)
+   {
+      for (int i = 0; i < want.Size(); i++)
+      {
+         w = std::max(w, std::abs(got(i) - want(i)));
+         s = std::max(s, std::abs(want(i)));
+      }
+   };
+   for (int k = 0; k < steps; k++)
+   {
+      ref.dh->NPCResidual(b, *ref.x, ref.x_tr, r_ref, rt_ref);
+      bat.dh->NPCResidual(b, *bat.x, bat.x_tr, r_bat, rt_bat,
+                          [c] MFEM_HOST_DEVICE (int, int, real_t, real_t,
+                                                real_t u)
+      { return CallerLaw(u, c); });
+      out.took_residual = bat.dh->CanBatchNonlinearResidual();
+
+      Operator &S_ref = ref.dh->NPCGradient(*ref.x, ref.x_tr);
+      Operator &S_bat = bat.dh->NPCGradient(*bat.x, bat.x_tr,
+                                            [c] MFEM_HOST_DEVICE (int, int,
+                                                                  real_t, real_t,
+                                                                  real_t u)
+      { return CallerDLaw(u, c); });
+      out.took_gradient = bat.dh->CanBatchNonlinearGradient();
+
+      DarcyNPCOperator::Jacobian J_ref(*ref.dh, S_ref, offs, loc_offs);
+      DarcyNPCOperator::Jacobian J_bat(*bat.dh, S_bat, offs, loc_offs);
+      lin_ref.SetOperator(J_ref);
+      lin_bat.SetOperator(J_bat);
+      for (int j = 0; j < ncols; j++) { Yb[j].Write(); }
+      lin_ref.ArrayMult(XP, YRP);
+      lin_bat.ArrayMult(XP, YBP);
+      out.took_traversal = bat.dh->CanBatchNPCTraversal();
+
+      r_ref.HostRead(); r_bat.HostRead(); rt_ref.HostRead(); rt_bat.HostRead();
+      out.nonfinite += r_bat.CheckFinite() + rt_bat.CheckFinite();
+      worst(r_bat, r_ref, out.worst_r, out.scale_r);
+      worst(rt_bat, rt_ref, out.worst_r, out.scale_r);
+      for (int j = 0; j < ncols; j++)
+      {
+         Yr[j].HostRead();
+         Yb[j].HostRead();
+         out.nonfinite += Yb[j].CheckFinite();
+         worst(Yb[j], Yr[j], out.worst_y, out.scale_y);
+      }
+
+      // A moved state for the next step, on the same hybridizations.
+      *ref.x *= 1.1;
+      *bat.x *= 1.1;
    }
    return out;
 }
