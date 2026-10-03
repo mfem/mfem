@@ -2155,6 +2155,36 @@ TEST_CASE("The caller-integrand NPC gradient under a device", "[DebugDevice]")
    REQUIRE(r.worst < 1e-10 * r.scale);
 }
 
+/** meq's fully batched route -- caller integrand for the residual and the
+    gradient, LocalFactorMode::Batched, the blocked DarcyNPCSolver -- over
+    several steps on one hybridization, against the element loop.
+
+    **What it guards.** SyncLocalBlocksToHost() now takes over only what the
+    host code after it writes, MultNL() skips a GradAtFields pass that would
+    write nothing, and the residual's and the recover's destinations are
+    zeroed through their blocks on the device. Each of those leaves a device
+    copy VALID that used to be invalidated, so each would hand a later kernel
+    a stale block if the reasoning behind it were wrong -- and only from the
+    second step on, which no single-pass case sees. CallerGradient() compares
+    the gradient; this compares what is solved with it. */
+TEST_CASE("The caller-integrand NPC route solves what the element loop solves "
+          "under a device", "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   CAPTURE(order);
+   const darcy_plain_npc::CallerRouteOutcome r =
+      darcy_plain_npc::CallerRoute(order, 3, 4);
+   CAPTURE(r.worst_r, r.scale_r, r.worst_y, r.scale_y);
+   REQUIRE(r.took_residual);
+   REQUIRE(r.took_gradient);
+   REQUIRE(r.took_traversal);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale_r > 0.0);
+   REQUIRE(r.scale_y > 0.0);
+   REQUIRE(r.worst_r < 1e-10 * r.scale_r);
+   REQUIRE(r.worst_y < 1e-10 * r.scale_y);
+}
+
 int main(int argc, char *argv[])
 {
    Device device("debug");

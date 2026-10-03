@@ -2927,8 +2927,56 @@ public:
        The cost is one upload per kernel pass, which is the upload that was
        missing. Ct_data, Ae_data, Bf_data and Be_data are const members and
        stay on HostRead(); see the note at the end of the body for what that
-       does and does not claim. */
-   void SyncLocalBlocksToHost() const;
+       does and does not claim.
+
+       **@a own says which arrays the host code AFTER the call writes**, and
+       only those are taken over; the rest are made readable and their device
+       copies left valid. Ownership is what a raw-pointer WRITER needs, and
+       the default takes everything, which is always correct. It was also
+       always paid: a sync followed only by READERS still invalidated every
+       device copy, and the next kernel uploaded arrays nobody had touched.
+       meq measured it on the fully batched NPC route (LocalFactorMode::Batched
+       with a caller integrand): A's factors, the Schur block and both pivot
+       arrays went down and came back up about twice per Newton step,
+       ~170 MB up per run. The sites that now pass less than all:
+
+       | site | what follows it on the host | @a own |
+       |---|---|---|
+       | MultNL(), MultNlMode::GradAtFields | ConstructGrad() per element | what it can write; see there |
+       | ComputeH(), after the batched factorisation | readers only | #LB_NONE |
+       | ComputeH(), before the HOST factorisation | ComputeElementH() factors | #LB_ALL (new) |
+
+       The last row is new and is what makes the first two safe. Before, the
+       host factorisation found its arrays owned because MultNL() had just
+       taken everything; now it takes them itself. **The rule this leans on is
+       that every raw-pointer writer is preceded by an owning sync of what it
+       writes** -- the MultNL() loop by the first row, ComputeElementH() by
+       the third, the assembly routines by Reset()'s Vector zeroing and by
+       DarcyForm's sync at the end of each assembly group (which takes
+       everything, and invalidates a device copy the passes left stale before
+       any kernel reads it), InvertA()/InvertD() by running at Finalize().
+       A new raw writer has to join that list. Pinned by the debug-device
+       cases "Two gradients in a row are the same operator under a device"
+       (which fails with the first row's ownership dropped) and "The
+       caller-integrand NPC gradient under a device" (which aborts with the
+       third row's sync removed), and by "The caller-integrand NPC route
+       solves what the element loop solves", which runs the whole route over
+       several steps under Device("debug") and, tagged [GPU], on hardware.
+       Measured on an RTX 2070 at meq's size (4802 triangles, k = 2, 14
+       columns, 12 steps), the three changes of that commit together took
+       host-to-device traffic from 669 MB to 271 MB with every output bitwise
+       unchanged. */
+   enum LocalBlockSet : unsigned
+   {
+      LB_NONE    = 0,
+      LB_FLUX    = 1u << 0,  ///< Af_data
+      LB_POT     = 1u << 1,  ///< Df_data
+      LB_FACE    = 1u << 2,  ///< E_data, G_data, H_data
+      LB_BNL     = 1u << 3,  ///< Bnl_data
+      LB_FACTORS = 1u << 4,  ///< Af_ipiv, Df_ipiv, Sf_data, Sf_ipiv
+      LB_ALL     = 0x1fu
+   };
+   void SyncLocalBlocksToHost(unsigned own = LB_ALL) const;
 
    /** @brief Choose how the element-local blocks A and D are factored.
        LocalFactorMode::Serial by default, so nothing existing changes.
@@ -4512,7 +4560,16 @@ public:
        against Operator and is not tied to hybridized Darcy at all.
 
        @a X.Size() == 1 forwards to Mult() and allocates nothing, so the
-       single-right-hand-side path is exactly what it was. */
+       single-right-hand-side path is exactly what it was.
+
+       **Outputs that should stay on the device must be device-valid on
+       entry** -- `Y[j]->Write()` before the call. Each column is written
+       through its blocks and then reconciled with
+       BlockVector::SyncFromBlocks(), which moves every block to wherever the
+       PARENT's flags say the data lives; a host-valid @a Y therefore has
+       every block downloaded on the spot (meq: 504 copies and 140 MB per run
+       on a 14-column case), and a device-valid one has none. Mult() is the
+       same for its one output. */
    void ArrayMult(const Array<const Vector *> &X,
                   Array<Vector *> &Y) const override;
 
