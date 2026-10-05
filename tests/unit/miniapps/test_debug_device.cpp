@@ -1555,7 +1555,7 @@ static void TwoGradients(DarcyHybridization::AssemblyMode am,
                          DarcyHybridization::LocalFactorMode lfm,
                          DarcyHybridization::TraceAssemblyMode tam,
                          int order, Vector &first, Vector &second,
-                         bool linear_face = false)
+                         bool linear_face = false, Vector *applied = nullptr)
 {
    const int n = 3, dim = 2;
    Mesh mesh = Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL);
@@ -1666,6 +1666,30 @@ static void TwoGradients(DarcyHybridization::AssemblyMode am,
       Operator &S = dh->NPCGradient(x, x_tr);
       SparseMatrix *Sm = dynamic_cast<SparseMatrix*>(&S);
       REQUIRE(Sm != nullptr);
+
+      // The batched CSR's PATTERN is copied on the device from the map's
+      // device copy, so it never has a host copy to upload; see
+      // BuildTraceHPattern(). A host pattern was uploaded on every
+      // linearisation by the first kernel to read it -- HDGTraceDiagIdentity()
+      // takes I and HDGTraceEliminateRows() J -- and that upload leaves BOTH
+      // copies valid. So it is the HOST flag that tells the two apart: the
+      // device one is set either way by the time the gradient returns.
+      if (tam == DarcyHybridization::TraceAssemblyMode::Batched)
+      {
+         REQUIRE(Sm->GetMemoryI().DeviceIsValid());
+         REQUIRE(Sm->GetMemoryJ().DeviceIsValid());
+         REQUIRE_FALSE(Sm->GetMemoryI().HostIsValid());
+         REQUIRE_FALSE(Sm->GetMemoryJ().HostIsValid());
+      }
+      if (applied && pass == 0)
+      {
+         Vector v(Sm->Width());
+         for (int i = 0; i < v.Size(); i++) { v(i) = std::sin(0.37*i + 0.2); }
+         applied->SetSize(Sm->Height());
+         Sm->Mult(v, *applied);
+         applied->HostRead();
+      }
+
       Vector &out = pass ? second : first;
       out.SetSize(Sm->NumNonZeroElems());
       const real_t *d = Sm->HostReadData();
@@ -1709,10 +1733,40 @@ TEST_CASE("Two gradients in a row are the same operator under a device",
    // this one has not. What it does assert is the same question those ask of
    // their own kernels -- two assemblies in a row are one operator -- for a
    // kernel whose staleness a host build could not see either way.
+   //
+   // **And the pattern, which is device-resident**, copied from the map on
+   // the device rather than uploaded from a host copy every linearisation
+   // (meq's measurement: 12 x 1.3 MB of J under ReducedGradient()). The
+   // location is asserted in TwoGradients(); that the copy is the RIGHT
+   // pattern is asserted here, by applying the gradient to one vector and
+   // comparing with the Serial mode's matrix. The two list a row's columns
+   // in different orders, so Mult() reassociates and the comparison carries
+   // a floor.
    SECTION("TraceAssemblyMode::Batched -- the CSR fill")
    {
+      Vector applied, ref, ref_first, ref_second;
       TwoGradients(AM::Serial, LFM::Serial, TAM::Batched, order, first,
-                   second);
+                   second, false, &applied);
+      TwoGradients(AM::Serial, LFM::Serial, TAM::Serial, order, ref_first,
+                   ref_second, false, &ref);
+      REQUIRE(applied.Size() == ref.Size());
+      REQUIRE(ref.CheckFinite() == 0);
+      REQUIRE(applied.CheckFinite() == 0);
+      // Through HostRead() and on the host throughout: under
+      // Device("debug") a device read re-protects the host pages of a vector
+      // that has been on the device, so `ref(i)` after a device-side
+      // Normlinf() faults however valid the host copy is.
+      const real_t *a = applied.HostRead(), *r = ref.HostRead();
+      real_t ref_scale = 0.0;
+      for (int i = 0; i < ref.Size(); i++)
+      {
+         ref_scale = std::max(ref_scale, std::abs(r[i]));
+      }
+      REQUIRE(ref_scale > 1e-3);
+      for (int i = 0; i < ref.Size(); i++)
+      {
+         REQUIRE(std::abs(a[i] - r[i]) <= 1e-12 * ref_scale);
+      }
    }
 
    // **The condensation cache, which only this section can reach**, and the

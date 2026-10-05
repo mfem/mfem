@@ -157,15 +157,22 @@ struct DarcyHybridization::TraceHMap
        column indices: the whole pattern, built once and copied into each
        matrix the mode assembles.
 
-       **Both are built and kept on the HOST, deliberately, and only @a I ever
-       reaches a kernel.** The pattern is built once per mesh, so making it a
-       kernel would save nothing measurable -- and every consumer of the
-       assembled matrix wants it on the host anyway.
-       SparseMatrix::SetDiagIdentity() and EliminateRowCol(), both of which
-       run on the way out of ComputeH(), index `I[i]`, `J[k]` and `A[k]`
-       through Memory::operator[], which is a raw host access that neither
-       syncs nor invalidates. So the pattern staying host-valid is what makes
-       them correct; it is the VALUES that travel. */
+       Built on the host, once per mesh; building it as a kernel would save
+       nothing measurable. **Where each matrix's copy of it lives is
+       BuildTraceHPattern()'s question, not this one's.** Both arrays keep a
+       valid host copy for the whole life of the map, since nothing writes
+       them after this, and a device copy once something has read them
+       there: the scatter kernel reads @a I, and a gradient's pattern is
+       copied from the device copies of both.
+
+       This used to say that the pattern never left the host because "every
+       consumer of the assembled matrix wants it on the host anyway". That
+       stopped being true when SetDiagIdentity() and the essential-row
+       elimination became HDGTraceDiagIdentity() and HDGTraceEliminateRows(),
+       and it was never true of cuDSS. A host pattern in every gradient then
+       cost one upload of @a I and @a J per linearisation, which meq measured:
+       12 x 1,310,436 B of @a J under ReducedGradient() on a 4848-triangle
+       k = 2 mesh. */
    Array<int> I, J;
    /** @brief (NE*nf*nf) where element @a el's (f1 columns, f2 rows) block
        goes, as `2*slot + side`: @a slot is the position of f1 in f2's @a nb
@@ -5841,10 +5848,10 @@ const DarcyHybridization::TraceHMap *DarcyHybridization::BuildTraceHMap() const
       }
    }
 
-   // Only what the scatter kernel reads. I is on both lists: the kernel needs
-   // it to find a row, and BuildTraceHPattern() copies it into the matrix on
-   // the host -- which is safe for both because nothing ever writes it again,
-   // so the first sync in each direction is the only one.
+   // Only what the scatter kernel reads. I is also copied into each matrix,
+   // and J only that; BuildTraceHPattern() reads either one wherever its
+   // matrix is to live. That is safe on both sides because nothing ever
+   // writes them again, so the first sync in each direction is the only one.
    m.face_dofs.UseDevice(true);
    m.el_face.UseDevice(true);
    m.I.UseDevice(true);
@@ -5886,8 +5893,18 @@ bool DarcyHybridization::CanBatchTraceAssembly() const
    return NPCEnabled() || !H;
 }
 
+/** @brief @a n ints from @a src to @a dst as one kernel, wherever the Device
+    runs kernels. A free function and not a lambda in its caller because
+    nvcc refuses an extended __host__ __device__ lambda inside a private
+    member function, and BuildTraceHPattern() is one. */
+static void HDGCopyIndices(const int *src, int *dst, int n)
+{
+   mfem::forall(n, [=] MFEM_HOST_DEVICE (int i) { dst[i] = src[i]; });
+}
+
 void DarcyHybridization::BuildTraceHPattern(
-   const TraceHMap &m, std::unique_ptr<SparseMatrix> &H_, Vector &V) const
+   const TraceHMap &m, std::unique_ptr<SparseMatrix> &H_, Vector &V,
+   bool pattern_on_device) const
 {
    // Built finalized, which is the whole point: the host route allocates one
    // RowNode per nonzero every linearisation and walks the list twice to
@@ -5898,12 +5915,33 @@ void DarcyHybridization::BuildTraceHPattern(
    H_->GetMemoryJ().New(m.nnz, H_->GetMemoryJ().GetMemoryType());
    H_->GetMemoryData().New(m.nnz, H_->GetMemoryData().GetMemoryType());
 
-   // The pattern, as a host copy of the cached one. A copy and not an alias:
-   // a matrix aliasing the map's arrays would dangle the moment Reset()
-   // dropped the map, and it is nnz ints against the nnz doubles the fill
-   // writes anyway.
-   H_->GetMemoryI().CopyFromHost(m.I.HostRead(), m.ncdofs+1);
-   H_->GetMemoryJ().CopyFromHost(m.J.HostRead(), m.nnz);
+   // The pattern, as a copy of the cached one. A copy and not an alias: a
+   // matrix aliasing the map's arrays would dangle the moment Reset() dropped
+   // the map, and it is nnz ints against the nnz doubles the fill writes
+   // anyway.
+   //
+   // **On the device for a gradient, copied from the map's device copy.**
+   // Every reader of a gradient's pattern in this file is a kernel --
+   // HDGTraceDiagIdentity() and HDGTraceEliminateRows() -- and a solver that
+   // takes it on the device (cuDSS) needs no more. A host copy here was
+   // uploaded on every linearisation instead, by whichever kernel read it
+   // first. The map's own copies go up once per mesh. A host solver
+   // (UMFPackSolver, through HostReadI/J) brings the pattern down once per
+   // linearisation instead, which costs what the upload did.
+   //
+   // On the host otherwise: ComputeHMode::Linear's matrix meets
+   // EliminateTraceTrueDofs(), whose SparseMatrix::EliminateRowCol() indexes
+   // `I[i]` and `J[k]` raw, and it is assembled once rather than per step.
+   if (pattern_on_device)
+   {
+      HDGCopyIndices(m.I.Read(), H_->WriteI(), m.ncdofs+1);
+      HDGCopyIndices(m.J.Read(), H_->WriteJ(), m.nnz);
+   }
+   else
+   {
+      H_->GetMemoryI().CopyFromHost(m.I.HostRead(), m.ncdofs+1);
+      H_->GetMemoryJ().CopyFromHost(m.J.HostRead(), m.nnz);
+   }
 
    // The scatter ASSIGNS every entry it owns, so this zero is not what makes
    // the answer right -- it is what makes a structural entry no element
@@ -6046,7 +6084,10 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
    // The view of H_'s data the scatter writes through, created once for the
    // whole loop; see BuildTraceHPattern().
    Vector Hcsr;
-   if (thmap) { BuildTraceHPattern(*thmap, H_, Hcsr); }
+   if (thmap)
+   {
+      BuildTraceHPattern(*thmap, H_, Hcsr, mode == ComputeHMode::Gradient);
+   }
    else if (assemble && !H_) { H_.reset(new SparseMatrix(c_fes.GetVSize())); }
 
    // The loop runs in chunks: a chunk's element-local work may happen in any
