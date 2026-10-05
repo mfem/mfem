@@ -1555,7 +1555,7 @@ static void TwoGradients(DarcyHybridization::AssemblyMode am,
                          DarcyHybridization::LocalFactorMode lfm,
                          DarcyHybridization::TraceAssemblyMode tam,
                          int order, Vector &first, Vector &second,
-                         bool linear_face = false)
+                         bool linear_face = false, Vector *applied = nullptr)
 {
    const int n = 3, dim = 2;
    Mesh mesh = Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL);
@@ -1666,6 +1666,30 @@ static void TwoGradients(DarcyHybridization::AssemblyMode am,
       Operator &S = dh->NPCGradient(x, x_tr);
       SparseMatrix *Sm = dynamic_cast<SparseMatrix*>(&S);
       REQUIRE(Sm != nullptr);
+
+      // The batched CSR's PATTERN is copied on the device from the map's
+      // device copy, so it never has a host copy to upload; see
+      // BuildTraceHPattern(). A host pattern was uploaded on every
+      // linearisation by the first kernel to read it -- HDGTraceDiagIdentity()
+      // takes I and HDGTraceEliminateRows() J -- and that upload leaves BOTH
+      // copies valid. So it is the HOST flag that tells the two apart: the
+      // device one is set either way by the time the gradient returns.
+      if (tam == DarcyHybridization::TraceAssemblyMode::Batched)
+      {
+         REQUIRE(Sm->GetMemoryI().DeviceIsValid());
+         REQUIRE(Sm->GetMemoryJ().DeviceIsValid());
+         REQUIRE_FALSE(Sm->GetMemoryI().HostIsValid());
+         REQUIRE_FALSE(Sm->GetMemoryJ().HostIsValid());
+      }
+      if (applied && pass == 0)
+      {
+         Vector v(Sm->Width());
+         for (int i = 0; i < v.Size(); i++) { v(i) = std::sin(0.37*i + 0.2); }
+         applied->SetSize(Sm->Height());
+         Sm->Mult(v, *applied);
+         applied->HostRead();
+      }
+
       Vector &out = pass ? second : first;
       out.SetSize(Sm->NumNonZeroElems());
       const real_t *d = Sm->HostReadData();
@@ -1709,10 +1733,40 @@ TEST_CASE("Two gradients in a row are the same operator under a device",
    // this one has not. What it does assert is the same question those ask of
    // their own kernels -- two assemblies in a row are one operator -- for a
    // kernel whose staleness a host build could not see either way.
+   //
+   // **And the pattern, which is device-resident**, copied from the map on
+   // the device rather than uploaded from a host copy every linearisation
+   // (meq's measurement: 12 x 1.3 MB of J under ReducedGradient()). The
+   // location is asserted in TwoGradients(); that the copy is the RIGHT
+   // pattern is asserted here, by applying the gradient to one vector and
+   // comparing with the Serial mode's matrix. The two list a row's columns
+   // in different orders, so Mult() reassociates and the comparison carries
+   // a floor.
    SECTION("TraceAssemblyMode::Batched -- the CSR fill")
    {
+      Vector applied, ref, ref_first, ref_second;
       TwoGradients(AM::Serial, LFM::Serial, TAM::Batched, order, first,
-                   second);
+                   second, false, &applied);
+      TwoGradients(AM::Serial, LFM::Serial, TAM::Serial, order, ref_first,
+                   ref_second, false, &ref);
+      REQUIRE(applied.Size() == ref.Size());
+      REQUIRE(ref.CheckFinite() == 0);
+      REQUIRE(applied.CheckFinite() == 0);
+      // Through HostRead() and on the host throughout: under
+      // Device("debug") a device read re-protects the host pages of a vector
+      // that has been on the device, so `ref(i)` after a device-side
+      // Normlinf() faults however valid the host copy is.
+      const real_t *a = applied.HostRead(), *r = ref.HostRead();
+      real_t ref_scale = 0.0;
+      for (int i = 0; i < ref.Size(); i++)
+      {
+         ref_scale = std::max(ref_scale, std::abs(r[i]));
+      }
+      REQUIRE(ref_scale > 1e-3);
+      for (int i = 0; i < ref.Size(); i++)
+      {
+         REQUIRE(std::abs(a[i] - r[i]) <= 1e-12 * ref_scale);
+      }
    }
 
    // **The condensation cache, which only this section can reach**, and the
@@ -2304,6 +2358,88 @@ TEST_CASE("The caller-integrand NPC route solves what the element loop solves "
    REQUIRE(r.scale_y > 0.0);
    REQUIRE(r.worst_r < 1e-10 * r.scale_r);
    REQUIRE(r.worst_y < 1e-10 * r.scale_y);
+}
+
+/** @brief The LINEAR route's reduced matrix, assembled by @a tam, applied to
+    one vector: non-NPC, no potential face term (which is what leaves H empty
+    for TraceAssemblyMode::Batched to build), essential trace dofs on every
+    boundary. The potential mass is what makes the local blocks invertible:
+    without it H v is non-finite on both routes, with no device at all. @a took says whether the batched CSR was the route, asked
+    before Finalize() since afterwards H exists and the predicate refuses. */
+static void LinearTraceMatrixApplied(DarcyHybridization::TraceAssemblyMode tam,
+                                     int order, Vector &Hv, bool &took)
+{
+   const int n = 3, dim = 2;
+   Mesh mesh = Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL);
+   L2_FECollection u_coll(order, dim), p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim), Wh(&mesh, &p_coll),
+                      Mh(&mesh, &t_coll);
+   DarcyForm darcy(&Vh, &Wh);
+   ConstantCoefficient one(1.0);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   darcy.GetFluxDivForm()->AddDomainIntegrator(
+      new VectorDivergenceIntegrator());
+   darcy.GetFluxDivForm()->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   darcy.GetPotentialMassForm()->AddDomainIntegrator(new MassIntegrator(one));
+   Array<int> ess_flux;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+   DarcyHybridization *dh = darcy.GetHybridization();
+   dh->SetTraceAssemblyMode(tam);
+   Array<int> ess_bdr(mesh.bdr_attributes.Max());
+   ess_bdr = 1;
+   dh->SetEssentialBC(ess_bdr);
+   darcy.Assemble();
+   took = dh->CanBatchTraceAssembly();
+   darcy.Finalize();
+
+   SparseMatrix &H = dh->GetMatrix();
+   Vector v(H.Width());
+   for (int i = 0; i < v.Size(); i++) { v(i) = std::sin(0.37*i + 0.2); }
+   Hv.SetSize(H.Height());
+   H.Mult(v, Hv);
+   Hv.HostRead();
+}
+
+/** TraceAssemblyMode::Batched leaves the linear matrix's values on the device,
+    and EliminateTraceTrueDofs() then ran SparseMatrix::EliminateRowCol(),
+    which indexes I, J and A raw on the host. Under Device("debug") that
+    faulted in MmuError(); under CUDA it read a host page nothing had written,
+    so the essential rows were never eliminated and the writes it made were
+    lost behind a device copy still marked valid. Found while moving the
+    gradient's pattern to the device for meq, whose route never reaches it:
+    NPC returns from EliminateTraceTrueDofs() before the loop. */
+TEST_CASE("The linear route's batched trace matrix keeps its essential rows "
+          "under a device", "[DebugDevice]")
+{
+   using TAM = DarcyHybridization::TraceAssemblyMode;
+   const int order = GENERATE(0, 1, 2);
+   CAPTURE(order);
+   Vector batched, serial;
+   bool took_batched = false, took_serial = true;
+   LinearTraceMatrixApplied(TAM::Batched, order, batched, took_batched);
+   LinearTraceMatrixApplied(TAM::Serial, order, serial, took_serial);
+   REQUIRE(took_batched);
+   REQUIRE_FALSE(took_serial);
+   REQUIRE(batched.Size() == serial.Size());
+   REQUIRE(serial.CheckFinite() == 0);
+   REQUIRE(batched.CheckFinite() == 0);
+   // On the host through HostRead(); see the CSR-fill section of "Two
+   // gradients in a row are the same operator under a device" for why.
+   const real_t *b = batched.HostRead(), *s = serial.HostRead();
+   real_t scale = 0.0;
+   for (int i = 0; i < serial.Size(); i++)
+   {
+      scale = std::max(scale, std::abs(s[i]));
+   }
+   REQUIRE(scale > 1e-3);
+   // The two list a row's columns in different orders, so Mult()
+   // reassociates: a floor, not bitwise.
+   for (int i = 0; i < serial.Size(); i++)
+   {
+      REQUIRE(std::abs(b[i] - s[i]) <= 1e-12 * scale);
+   }
 }
 
 int main(int argc, char *argv[])

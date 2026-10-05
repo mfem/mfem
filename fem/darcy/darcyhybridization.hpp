@@ -1679,9 +1679,17 @@ private:
        chunk: a second Memory alias over the same range starts from the
        source's flags and needs syncing back, and a chain of them per chunk is
        exactly where this branch's device defects have lived. One view, one
-       Sync after the loop. */
+       Sync after the loop.
+
+       @a pattern_on_device puts @a H's @a I and @a J on the device, copied
+       from the map's device copies, and leaves them host-invalid. Only
+       ComputeHMode::Gradient asks for it: every reader of a gradient's
+       pattern in this class is a kernel, and with a host pattern each
+       linearisation uploaded it again. The linear matrix stays on the host,
+       for EliminateTraceTrueDofs(); see the definition. */
    void BuildTraceHPattern(const TraceHMap &map,
-                           std::unique_ptr<SparseMatrix> &H, Vector &V) const;
+                           std::unique_ptr<SparseMatrix> &H, Vector &V,
+                           bool pattern_on_device = false) const;
    /** @brief Add a chunk's blocks from @a Hel straight into @a H's CSR data,
        as two kernels: the elements that are the FIRST contributor to an entry
        assign, and those that are the second add.
@@ -3221,14 +3229,20 @@ public:
        rows list their columns in a different order, so it is not the same
        matrix object -- see TraceAssemblyMode::Batched.
 
-       **It does NOT come back device-resident, and an earlier draft of this
-       said it did.** The values are written by a kernel and then pulled down,
-       because every consumer on the way out -- SparseMatrix::SetDiagIdentity()
-       and EliminateRowCol(), and then UMFPack, GS and RAP -- indexes `I[i]`,
-       `J[k]` and `A[k]` through Memory::operator[], a raw host access that
-       neither syncs nor invalidates. Closing that end is a job on
-       SparseMatrix, not here. The pattern accordingly never leaves the host
-       at all; see the map.
+       **Where it comes back.** The values stay where the kernel wrote them,
+       which under a Device is the device. A gradient's pattern is there
+       too, copied from the map's device copy (see BuildTraceHPattern()), so
+       a solver that takes the matrix on the device (cuDSS) moves nothing
+       per linearisation. A consumer on the host syncs for itself, as
+       UMFPackSolver, GS and RAP do through HostRead*(). One that indexes
+       `I[i]`, `J[k]` or `A[k]` raw through Memory::operator[] reads a stale
+       page.
+
+       This note used to say the opposite: that the values were pulled down
+       and the pattern never left the host. That stopped being true when
+       HDGTraceDiagIdentity() and HDGTraceEliminateRows() replaced the raw
+       host passes. The one raw reader left, EliminateTraceTrueDofs() on the
+       linear route, faulted under Device("debug") until it synced first.
 
        CanBatchTraceAssembly() answers whether it is taken. */
    void SetTraceAssemblyMode(TraceAssemblyMode mode);
