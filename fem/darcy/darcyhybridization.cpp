@@ -6360,8 +6360,7 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
 
    if (thmap)
    {
-      // Hand H_'s own Memory the flags the scatter left on the view, then
-      // bring the values down.
+      // Hand H_'s own Memory the flags the scatter left on the view.
       H_->GetMemoryData().Sync(Hcsr.GetMemory());
 
       // **The values stay where the scatter left them.** The two operations
@@ -6374,7 +6373,8 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
       // goes through HostReadI/J/Data, and SparseMatrix::Gauss_Seidel_forw()'s
       // finalized branch is HostRead/HostReadWrite throughout. A consumer
       // that indexes I, J or A through Memory::operator[] instead would read
-      // a stale host copy, and Device("debug") is what names one.
+      // a stale host copy, and Device("debug") is what names one. One did:
+      // EliminateTraceTrueDofs() on the linear route, which now syncs first.
       //
       // Nothing to finalize: the matrix was built as a CSR. Nor is there a
       // diagonal to force -- a face is its own neighbour, so every row's
@@ -8337,6 +8337,17 @@ void DarcyHybridization::EliminateTraceTrueDofs(const Array<int> &tdofs,
 
       if (tdofs.Size() == 0) { return; }
 
+      // SparseMatrix::EliminateRowCol() indexes I, J and A raw, through
+      // Memory::operator[], and WRITES A, so the host copy is taken here and
+      // owned. TraceAssemblyMode::Batched leaves the values where its kernel
+      // wrote them (see ComputeH()), and before this sync the loop read a host
+      // page nothing had written: Device("debug") faulted in it, and under
+      // CUDA the essential rows were silently never eliminated. Pinned by
+      // "The linear route's batched trace matrix keeps its essential rows
+      // under a device".
+      H->HostReadI();
+      H->HostReadJ();
+      H->HostReadWriteData();
       for (int vdof : tdofs)
       {
          H->EliminateRowCol(vdof, *He, dpolicy);

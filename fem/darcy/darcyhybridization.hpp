@@ -3142,7 +3142,8 @@ public:
        This note used to say the opposite: that the values were pulled down
        and the pattern never left the host. That stopped being true when
        HDGTraceDiagIdentity() and HDGTraceEliminateRows() replaced the raw
-       host passes.
+       host passes. The one raw reader left, EliminateTraceTrueDofs() on the
+       linear route, faulted under Device("debug") until it synced first.
 
        CanBatchTraceAssembly() answers whether it is taken. */
    void SetTraceAssemblyMode(TraceAssemblyMode mode);

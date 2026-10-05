@@ -2239,6 +2239,88 @@ TEST_CASE("The caller-integrand NPC route solves what the element loop solves "
    REQUIRE(r.worst_y < 1e-10 * r.scale_y);
 }
 
+/** @brief The LINEAR route's reduced matrix, assembled by @a tam, applied to
+    one vector: non-NPC, no potential face term (which is what leaves H empty
+    for TraceAssemblyMode::Batched to build), essential trace dofs on every
+    boundary. The potential mass is what makes the local blocks invertible:
+    without it H v is non-finite on both routes, with no device at all. @a took says whether the batched CSR was the route, asked
+    before Finalize() since afterwards H exists and the predicate refuses. */
+static void LinearTraceMatrixApplied(DarcyHybridization::TraceAssemblyMode tam,
+                                     int order, Vector &Hv, bool &took)
+{
+   const int n = 3, dim = 2;
+   Mesh mesh = Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL);
+   L2_FECollection u_coll(order, dim), p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim), Wh(&mesh, &p_coll),
+                      Mh(&mesh, &t_coll);
+   DarcyForm darcy(&Vh, &Wh);
+   ConstantCoefficient one(1.0);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   darcy.GetFluxDivForm()->AddDomainIntegrator(
+      new VectorDivergenceIntegrator());
+   darcy.GetFluxDivForm()->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   darcy.GetPotentialMassForm()->AddDomainIntegrator(new MassIntegrator(one));
+   Array<int> ess_flux;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+   DarcyHybridization *dh = darcy.GetHybridization();
+   dh->SetTraceAssemblyMode(tam);
+   Array<int> ess_bdr(mesh.bdr_attributes.Max());
+   ess_bdr = 1;
+   dh->SetEssentialBC(ess_bdr);
+   darcy.Assemble();
+   took = dh->CanBatchTraceAssembly();
+   darcy.Finalize();
+
+   SparseMatrix &H = dh->GetMatrix();
+   Vector v(H.Width());
+   for (int i = 0; i < v.Size(); i++) { v(i) = std::sin(0.37*i + 0.2); }
+   Hv.SetSize(H.Height());
+   H.Mult(v, Hv);
+   Hv.HostRead();
+}
+
+/** TraceAssemblyMode::Batched leaves the linear matrix's values on the device,
+    and EliminateTraceTrueDofs() then ran SparseMatrix::EliminateRowCol(),
+    which indexes I, J and A raw on the host. Under Device("debug") that
+    faulted in MmuError(); under CUDA it read a host page nothing had written,
+    so the essential rows were never eliminated and the writes it made were
+    lost behind a device copy still marked valid. Found while moving the
+    gradient's pattern to the device for meq, whose route never reaches it:
+    NPC returns from EliminateTraceTrueDofs() before the loop. */
+TEST_CASE("The linear route's batched trace matrix keeps its essential rows "
+          "under a device", "[DebugDevice]")
+{
+   using TAM = DarcyHybridization::TraceAssemblyMode;
+   const int order = GENERATE(0, 1, 2);
+   CAPTURE(order);
+   Vector batched, serial;
+   bool took_batched = false, took_serial = true;
+   LinearTraceMatrixApplied(TAM::Batched, order, batched, took_batched);
+   LinearTraceMatrixApplied(TAM::Serial, order, serial, took_serial);
+   REQUIRE(took_batched);
+   REQUIRE_FALSE(took_serial);
+   REQUIRE(batched.Size() == serial.Size());
+   REQUIRE(serial.CheckFinite() == 0);
+   REQUIRE(batched.CheckFinite() == 0);
+   // On the host through HostRead(); see the CSR-fill section of "Two
+   // gradients in a row are the same operator under a device" for why.
+   const real_t *b = batched.HostRead(), *s = serial.HostRead();
+   real_t scale = 0.0;
+   for (int i = 0; i < serial.Size(); i++)
+   {
+      scale = std::max(scale, std::abs(s[i]));
+   }
+   REQUIRE(scale > 1e-3);
+   // The two list a row's columns in different orders, so Mult()
+   // reassociates: a floor, not bitwise.
+   for (int i = 0; i < serial.Size(); i++)
+   {
+      REQUIRE(std::abs(b[i] - s[i]) <= 1e-12 * scale);
+   }
+}
+
 int main(int argc, char *argv[])
 {
    Device device("debug");
