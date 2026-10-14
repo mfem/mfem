@@ -34,6 +34,17 @@ namespace mfem
     \end{align}$$
     where $\tau_\pm = |\alpha (u \cdot n)| \pm \alpha (u \cdot n)$
     and $\lambda$, $\mu$ are the trial and test trace functions, respectively.
+
+    On a boundary face, where only the $+$ side exists and $n$ is the outward
+    normal, the trace-trace term is halved to $\langle \{\tau\} \lambda, \mu
+    \rangle$. The element row is then the consistent one-sided flux,
+    $\alpha (u \cdot n) \lambda + |\alpha (u \cdot n)| (u - \lambda)$, but the
+    trace row is $|\alpha (u \cdot n)| (u - \lambda)$, with no convective flux
+    in it on either sign of $u \cdot n$. A flux datum imposed through the trace
+    row (a linear form on the trace space, as in miniapps/hdg/convdiff)
+    therefore converges to the DIFFUSIVE normal flux on every boundary face,
+    inflow and outflow alike. HDGConvectionUpwindedIntegrator differs here: what
+    a datum means there depends on the sign of $u \cdot n$.
     */
 class HDGConvectionCenteredIntegrator : public DGTraceIntegrator
 {
@@ -81,6 +92,36 @@ public:
     \end{align}$$
     where $\tau_\pm = (\beta |u \cdot n| \pm 1/2 \alpha (u \cdot n))$
     and $\lambda$, $\mu$ are the trial and test trace functions, respectively.
+
+    On a boundary face, where only the $+$ side exists and $n$ is the outward
+    normal, the element row is the consistent one-sided flux,
+    $\tau_+ u - \tau_- \lambda = \alpha (u \cdot n) \lambda + \tau_+ (u -
+    \lambda)$, but the trace row is $\tau_+ u - (\tau_+ + \tau_-) \lambda =
+    \tau_+ (u - \lambda) - \tau_- \lambda$, short of the consistent row by
+    $\tau_+ \lambda$. A flux datum imposed through the trace row (a linear form
+    on the trace space, as in miniapps/hdg/convdiff) therefore means different
+    things on the two kinds of face. With the default $\beta = \alpha/2$,
+    $\tau_+ = 0$ on inflow ($u \cdot n < 0$) and $\tau_- = 0$ on outflow, so as
+    $u - \lambda \to 0$ the datum converges to
+    - on an INFLOW face, the TOTAL (diffusive plus convective) normal flux,
+      since the trace row's convective part is $\alpha (u \cdot n) \lambda$;
+    - on an OUTFLOW face, the DIFFUSIVE normal flux alone (Danckwerts' outflow
+      condition), since the trace row's convective part vanishes.
+
+    With $\beta \neq \alpha/2$ the trace row's convective part is
+    $-\tau_- \lambda$ on both kinds of face, which is neither. A homogeneous
+    natural condition on an outflow face is thus a zero diffusive flux, which is
+    what convdiff's "Neumann BC must be applied only for the heat flux" refers
+    to. A total-flux datum on an outflow face is not imposed. On convdiff's
+    problem 2 with the solution shifted by a constant, it gives an $O(1)$ error
+    that does not decrease under refinement. Adding $\langle \tau_+ \lambda, \mu
+    \rangle$ to those faces' trace-trace block (a boundary face integrator
+    beside this one, with the same $\alpha$ and $\beta$) imposes it, and
+    recovers the diffusive-datum arm's errors to three digits at orders 1 and 2.
+    That condition is exponentially ill-conditioned in the Peclet number,
+    though: in 1-D, $-\kappa T'' + c T' = 0$, $T(0) = 0$, with total flux $g$
+    at the outflow end, gives $T = -(g/c)(e^{c x/\kappa} - 1)$. At
+    $\kappa = 0.01$ on that problem, no mesh up to 256 x 256 converged.
     */
 class HDGConvectionUpwindedIntegrator : public DGTraceIntegrator
 {
