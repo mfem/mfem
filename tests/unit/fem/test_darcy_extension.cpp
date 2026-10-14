@@ -866,7 +866,7 @@ real_t FoilPhi(const Vector &x, real_t lambda)
 
 /// The measure the paths sweep, against the truth, on any subdomain.
 real_t SweptMeasure(Mesh &D_h, int gamma_h_attr, const TransferPath &path,
-                    int ir_order = 20)
+                    int ir_order = 20, real_t fd_step = ExtensionFDStep())
 {
    const IntegrationRule &ir = IntRules.Get(Geometry::SEGMENT, ir_order);
    real_t area = 0.;
@@ -876,7 +876,7 @@ real_t SweptMeasure(Mesh &D_h, int gamma_h_attr, const TransferPath &path,
       FaceElementTransformations *FTr = D_h.GetBdrFaceTransformations(be);
       if (!FTr) { continue; }
       ExtensionRegionQuadrature(*FTr, path, ir, ir,
-      [&](const ExtensionPoint &pt) { area += pt.weight; });
+      [&](const ExtensionPoint &pt) { area += pt.weight; }, fd_step);
    }
    return area;
 }
@@ -1051,11 +1051,36 @@ public:
    }
 };
 
+/// The disc's closest-point family with no closed-form Jacobian, so the
+/// quadratures difference it, recording how far outside its face's reference
+/// interval [0, 1] it was ever asked to go.
+class OffFacePath : public TransferPath
+{
+   const ClosestPointPath inner;
+public:
+   mutable real_t worst_outside = 0.;
+   OffFacePath() : inner(SphereOnDisc()) { }
+   static VectorPositionFunction SphereOnDisc()
+   {
+      Vector c; DiscCentre(c);
+      return ClosestPointPath::Sphere(c, disc_R);
+   }
+   void Endpoint(const Vector &x, const Vector &n, Vector &xbar) const override
+   { inner.Endpoint(x, n, xbar); }
+   void Endpoint(FaceElementTransformations &FTr, const IntegrationPoint &ip,
+                 Vector &xbar) const override
+   {
+      worst_outside = std::max(worst_outside, std::max(-ip.x, ip.x - 1.));
+      inner.Endpoint(FTr, ip, xbar);
+   }
+};
+
 /// Sum the boundary quadrature over Gamma_h. @a absolute sums |weight| instead,
 /// which is the length the foot map TRAVERSES rather than the measure of
 /// Gamma -- a different and larger quantity wherever the map backtracks.
 real_t BoundarySum(Mesh &D_h, int gamma_h_attr, const TransferPath &path,
-                   bool absolute = false, int ir_order = 20)
+                   bool absolute = false, int ir_order = 20,
+                   real_t fd_step = ExtensionFDStep())
 {
    const IntegrationRule &ir = IntRules.Get(Geometry::SEGMENT, ir_order);
    real_t sum = 0.;
@@ -1066,7 +1091,7 @@ real_t BoundarySum(Mesh &D_h, int gamma_h_attr, const TransferPath &path,
       if (!FTr) { continue; }
       ExtensionBoundaryQuadrature(*FTr, path, ir,
                                   [&](const ExtensionBoundaryPoint &pt)
-      { sum += absolute ? std::abs(pt.weight) : pt.weight; });
+      { sum += absolute ? std::abs(pt.weight) : pt.weight; }, fd_step);
    }
    return sum;
 }
@@ -1281,6 +1306,69 @@ TEST_CASE("Extension from subdomains: quadrature over Gamma",
       REQUIRE(d_form < 1e-13 * truth);
       REQUIRE(nu_form < 1e-13);
       REQUIRE(nu_form < 1e-3 * nu_diff);
+   }
+}
+
+TEST_CASE("Extension from subdomains: the face difference stays on the face",
+          "[DarcyExtension]")
+{
+   // Without EndpointJacobian() both quadratures difference the endpoint along
+   // the face, and the stencil used to be ip +- fd_step whatever ip was. Within
+   // fd_step of a face's end that asks Endpoint() about a point extrapolated
+   // past the vertex -- off the face the family is defined on. Where the
+   // vertex lies on Gamma that point is outside Gamma, and VertexConePath
+   // aborts there ("never meets Gamma within the search length"). Reported by
+   // MEQ in single precision, where ExtensionFDStep() is 4.9e-3 and the first
+   // point of a 21-point rule is at 3.1e-3; in double the default step is
+   // 6e-6 and no rule in use comes that close, so the step is passed here.
+   using namespace darcy_extension;
+
+   const real_t step = 5e-3;                 // single precision's, near enough
+   const int ir_order = 40;                  // 21 points, the first at 3.1e-3
+   REQUIRE(IntRules.Get(Geometry::SEGMENT, ir_order).IntPoint(0).x < step);
+
+   SECTION("a vertex on Gamma no longer aborts the searched family")
+   {
+      // n = 20 puts four vertices of Gamma_h exactly on the circle; see "a
+      // vertex of Gamma_h lying on Gamma".
+      Subdomain s = BuildSubdomain(20);
+      VertexConePath vc(*s.D_h, s.gamma_h_attr, DiscPhi, 4.0 / 20);
+      const real_t truth = 2. * M_PI * disc_R;
+      const real_t got = BoundarySum(*s.D_h, s.gamma_h_attr, vc, false,
+                                     ir_order, step);
+      CAPTURE(got, truth);
+      REQUIRE(got == Approx(truth).epsilon(1e-6));
+   }
+
+   SECTION("neither quadrature asks about a point off the face")
+   {
+      // The contract itself, on a family that would answer anywhere: record
+      // every reference point Endpoint() is asked about. And the one-sided
+      // differences at the ends must still be second order, so the sums stay
+      // on the closed-form family's answer to O(fd_step^2).
+      const int n = GENERATE(10, 20);
+      CAPTURE(n);
+      Subdomain s = BuildSubdomain(n);
+      Vector c; DiscCentre(c);
+      ClosestPointPath cpj(ClosestPointPath::Sphere(c, disc_R),
+                           ClosestPointPath::SphereJacobian(c, disc_R));
+
+      OffFacePath bnd;
+      const real_t got_b = BoundarySum(*s.D_h, s.gamma_h_attr, bnd, false,
+                                       ir_order, step);
+      const real_t ref_b = BoundarySum(*s.D_h, s.gamma_h_attr, cpj, false,
+                                       ir_order);
+      CAPTURE(bnd.worst_outside, got_b, ref_b);
+      REQUIRE(bnd.worst_outside <= 0.);
+      REQUIRE(got_b == Approx(ref_b).epsilon(1e-6));
+
+      OffFacePath reg;
+      const real_t got_r = SweptMeasure(*s.D_h, s.gamma_h_attr, reg, ir_order,
+                                        step);
+      const real_t ref_r = SweptMeasure(*s.D_h, s.gamma_h_attr, cpj, ir_order);
+      CAPTURE(reg.worst_outside, got_r, ref_r);
+      REQUIRE(reg.worst_outside <= 0.);
+      REQUIRE(got_r == Approx(ref_r).epsilon(1e-6));
    }
 }
 

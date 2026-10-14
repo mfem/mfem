@@ -1107,6 +1107,68 @@ real_t PathLiftCoefficient::Eval(ElementTransformation &T,
    return integ.ComputeLift(*fes.GetFE(FTr->Elem1No), *FTr, ip, elfun);
 }
 
+// The derivative of the path's endpoint along reference coordinate @a i of
+// the face at @a ip, for a family without EndpointJacobian(), by a
+// second-order difference whose stencil STAYS ON THE FACE.
+//
+// The stencil used to be ip +- fd_step whatever ip was. Within fd_step of a
+// face's end that asked Endpoint() about a point extrapolated past the vertex,
+// off the face the family is defined on; where the vertex lies on or near
+// Gamma that point is outside Gamma, and VertexConePath aborts there. Double
+// at its default step (6e-6) never came that close to an end, but single's
+// (4.9e-3) does on an ordinary rule -- the first point of a 21-point Gauss
+// rule is at 3.1e-3. Reported by MEQ.
+//
+// So: the centred difference wherever both of its points are on the face --
+// unchanged, bit for bit, from what every such point got before -- and
+// otherwise the one-sided second-order difference (-3 a(xi) + 4 a(xi +- h)
+// - a(xi +- 2h)) / (+-2h) into the face. Near a corner of a triangular face
+// neither may fit; the step is then halved, which costs a factor of two in
+// round-off each time, and after a few halvings the old extrapolated stencil
+// is used rather than refusing a point the code used to accept.
+static void FaceEndpointDerivative(FaceElementTransformations &FTr,
+                                   const TransferPath &path,
+                                   const IntegrationPoint &ip,
+                                   const Vector &xbar, int i, real_t fd_step,
+                                   Vector &xbar_p, Vector &xbar_m, Vector &da)
+{
+   const Geometry::Type fgeom = FTr.GetGeometryType();
+   auto shifted = [&](real_t d)
+   {
+      IntegrationPoint q = ip;
+      real_t *c = (i == 0) ? &q.x : ((i == 1) ? &q.y : &q.z);
+      *c += d;
+      return q;
+   };
+   auto on_face = [&](real_t d)
+   { return Geometry::CheckPoint(fgeom, shifted(d)); };
+   auto centred = [&](real_t h)
+   {
+      path.Endpoint(FTr, shifted(h), xbar_p);
+      path.Endpoint(FTr, shifted(-h), xbar_m);
+      subtract(xbar_p, xbar_m, da);
+      da /= 2. * h;
+   };
+
+   real_t h = fd_step;
+   for (int halvings = 0; halvings <= 4; halvings++, h *= 0.5)
+   {
+      if (on_face(h) && on_face(-h)) { centred(h); return; }
+      for (const real_t sgn : {-1., 1.})
+      {
+         if (!on_face(sgn * h) || !on_face(2. * sgn * h)) { continue; }
+         path.Endpoint(FTr, shifted(sgn * h), xbar_p);
+         path.Endpoint(FTr, shifted(2. * sgn * h), xbar_m);
+         da.Set(-3., xbar);
+         da.Add(4., xbar_p);
+         da.Add(-1., xbar_m);
+         da /= 2. * sgn * h;
+         return;
+      }
+   }
+   centred(fd_step);
+}
+
 void ExtensionRegionQuadrature(
    FaceElementTransformations &FTr, const TransferPath &path,
    const IntegrationRule &face_ir, const IntegrationRule &line_ir,
@@ -1136,16 +1198,8 @@ void ExtensionRegionQuadrature(
 
       for (int i = 0; i < fdim; i++)
       {
-         IntegrationPoint ip_p = ip, ip_m = ip;
-         real_t *cp = (i == 0) ? &ip_p.x : ((i == 1) ? &ip_p.y : &ip_p.z);
-         real_t *cm = (i == 0) ? &ip_m.x : ((i == 1) ? &ip_m.y : &ip_m.z);
-         *cp += fd_step;
-         *cm -= fd_step;
-
-         path.Endpoint(FTr, ip_p, xbar_p);
-         path.Endpoint(FTr, ip_m, xbar_m);
-         subtract(xbar_p, xbar_m, da);
-         da /= 2. * fd_step;
+         FaceEndpointDerivative(FTr, path, ip, xbar, i, fd_step,
+                                xbar_p, xbar_m, da);
          for (int d = 0; d < sdim; d++) { dadxi(d, i) = da(d); }
       }
       // Endpoint() moved the transformations; put them back.
@@ -1235,16 +1289,8 @@ void ExtensionBoundaryQuadrature(
 
       for (int i = 0; i < fdim && !analytic; i++)
       {
-         IntegrationPoint ip_p = ip, ip_m = ip;
-         real_t *cp = (i == 0) ? &ip_p.x : ((i == 1) ? &ip_p.y : &ip_p.z);
-         real_t *cm = (i == 0) ? &ip_m.x : ((i == 1) ? &ip_m.y : &ip_m.z);
-         *cp += fd_step;
-         *cm -= fd_step;
-
-         path.Endpoint(FTr, ip_p, xbar_p);
-         path.Endpoint(FTr, ip_m, xbar_m);
-         subtract(xbar_p, xbar_m, da);
-         da /= 2. * fd_step;
+         FaceEndpointDerivative(FTr, path, ip, xbar, i, fd_step,
+                                xbar_p, xbar_m, da);
          for (int d = 0; d < sdim; d++) { dadxi(d, i) = da(d); }
       }
       // Endpoint() -- or EndpointJacobian() -- moved the transformations; put

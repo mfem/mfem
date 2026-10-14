@@ -1154,6 +1154,17 @@ struct ExtensionPoint
     face's own scale either way, so a step too small for the build's precision
     is now refused rather than silently emptying the rule.
 
+    **THE STENCIL STAYS ON THE FACE.** TransferPath::Endpoint() is only ever
+    asked about points of the face: where @f$\xi \pm h@f$ would leave it, the
+    sweeps take the one-sided second-order difference into the face instead
+    (and near a corner of a triangular face, a halved step). They used to step
+    off the end. A path from a point extrapolated past a vertex lying near
+    @f$\Gamma@f$ starts outside @f$\Gamma@f$, and VertexConePath aborts there
+    -- unreachable in double at this default, reached by MEQ in single, where
+    the step is 4.9e-03 and the first point of a 21-point Gauss rule is at
+    3.1e-03. Every point whose centred stencil already stayed on the face gets
+    the same difference, bit for bit, as before.
+
     THIS CHANGED THE DOUBLE DEFAULT TOO, from the literal `1e-6` to 6.06e-06,
     and a default is not observable from a call site -- so it is written here
     rather than only in the commit that did it. The move was measured before it
