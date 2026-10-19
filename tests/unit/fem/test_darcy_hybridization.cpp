@@ -723,6 +723,162 @@ TEST_CASE("A trace richer than both its elements is exactly redundant",
    REQUIRE(dp.Normlinf() < 1e-10 * std::max(base.p.Normlinf(), real_t(1.0)));
 }
 
+namespace darcy_reduce_rhs
+{
+
+real_t gLoad(const Vector &x) { return x(0) - 2.0 * x(1); }
+
+/// The DG problem of darcy_hybridization::Solve(), hybridized, with a load on
+/// both blocks so that the reduced right-hand side is nonzero.
+void SetUp(DarcyForm &darcy, FiniteElementSpace &fes_t, Coefficient &k,
+           Coefficient &natcoeff, Coefficient &gcoeff)
+{
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(k));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.)));
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(k, 0.5));
+   darcy.GetFluxRHS()->AddBdrFaceIntegrator(
+      new VectorBoundaryFluxLFIntegrator(natcoeff));
+   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(gcoeff));
+
+   Array<int> ess_flux_tdofs;
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(),
+                             ess_flux_tdofs);
+   darcy.Assemble();
+   darcy.GetFluxRHS()->Assemble();
+   darcy.GetPotentialRHS()->Assemble();
+}
+
+/// The in/out contract of @a B on the hybridized FormLinearSystem(). Norms
+/// are per rank, which is enough: each rank's true dofs obey it on their own.
+void CheckPreloadedB(DarcyForm &darcy)
+{
+   Array<int> ess_flux_tdofs;
+   BlockVector x(darcy.GetOffsets());
+   OperatorPtr A;
+   Vector X;
+   auto form = [&](Vector &B)
+   {
+      x = 0.0;
+      darcy.FormLinearSystem(ess_flux_tdofs, x, A, X, B);
+      REQUIRE(B.CheckFinite() == 0);
+   };
+   auto dist = [](const Vector &a, const Vector &b)
+   {
+      Vector d(a);
+      d -= b;
+      return d.Normlinf();
+   };
+
+   // An empty B is sized and zeroed, so what comes back is the reduction of
+   // the mixed right-hand side alone.
+   Vector B1;
+   form(B1);
+   const real_t scale = B1.Normlinf();
+   REQUIRE(scale > 0.0);
+
+   // A B that already has the reduced size is a load on the trace, and the
+   // reduction is ADDED to it. This is how DarcyOperator (miniapps/hdg)
+   // brings in a trace LinearForm -- convdiff's Neumann data -- so a
+   // ReduceRHS() that overwrote B would drop every such load, silently.
+   Vector h(B1.Size());
+   for (int i = 0; i < h.Size(); i++) { h(i) = 1.0 + 0.01 * i; }
+   Vector B2(h);
+   form(B2);
+   Vector h_B1(h);
+   h_B1 += B1;
+   REQUIRE(dist(B2, h_B1) <= 1e-12 * (scale + h.Normlinf()));
+
+   // Hence a second call on the same B returns a running sum (reported as a
+   // defect by a consumer reusing one form for several loads), and a fresh
+   // right-hand side needs B emptied or zeroed first.
+   Vector B3(B1);
+   form(B3);
+   Vector twice(B1);
+   twice *= 2.0;
+   REQUIRE(dist(B3, twice) <= 1e-12 * scale);
+
+   B3 = 0.0;
+   form(B3);
+   REQUIRE(dist(B3, B1) <= 1e-12 * scale);
+
+   B3.Destroy();
+   form(B3);
+   REQUIRE(dist(B3, B1) <= 1e-12 * scale);
+}
+
+} // namespace darcy_reduce_rhs
+
+TEST_CASE("Hybridized FormLinearSystem adds the reduction to a preloaded B",
+          "[DarcyForm][DarcyHybridization]")
+{
+   using namespace darcy_reduce_rhs;
+
+   // ReduceRHS() writes the reduction straight into B when the trace space
+   // has no prolongation, and through AddMultTranspose() when it has one.
+   // The hanging node is what gives it one.
+   const bool nc = GENERATE(false, true);
+   CAPTURE(nc);
+
+   const int order = 1, dim = 2;
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   if (nc)
+   {
+      mesh.EnsureNCMesh();
+      Array<int> refs({0});
+      mesh.GeneralRefinement(refs);
+   }
+
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   FiniteElementSpace fes_u(&mesh, &u_coll, dim), fes_p(&mesh, &p_coll),
+                      fes_t(&mesh, &t_coll);
+   REQUIRE((fes_t.GetConformingProlongation() != nullptr) == nc);
+
+   ConstantCoefficient k(1.0);
+   FunctionCoefficient natcoeff(darcy_hybridization::pNatural);
+   FunctionCoefficient gcoeff(gLoad);
+   DarcyForm darcy(&fes_u, &fes_p);
+   SetUp(darcy, fes_t, k, natcoeff, gcoeff);
+
+   CheckPreloadedB(darcy);
+}
+
+#ifdef MFEM_USE_MPI
+TEST_CASE("Hybridized FormLinearSystem adds the reduction to a preloaded B "
+          "on more than one rank",
+          "[DarcyForm][DarcyHybridization][Parallel]")
+{
+   using namespace darcy_reduce_rhs;
+
+   // In parallel B is in trace TRUE dofs and ReduceRHS() always goes through
+   // the prolongation, so this is its third branch.
+   CAPTURE(Mpi::WorldSize());
+
+   const int order = 1, dim = 2;
+   Mesh serial_mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   ParMesh mesh(MPI_COMM_WORLD, serial_mesh);
+
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   ParFiniteElementSpace fes_u(&mesh, &u_coll, dim), fes_p(&mesh, &p_coll),
+                         fes_t(&mesh, &t_coll);
+
+   ConstantCoefficient k(1.0);
+   FunctionCoefficient natcoeff(darcy_hybridization::pNatural);
+   FunctionCoefficient gcoeff(gLoad);
+   ParDarcyForm darcy(&fes_u, &fes_p);
+   SetUp(darcy, fes_t, k, natcoeff, gcoeff);
+
+   CheckPreloadedB(darcy);
+}
+#endif // MFEM_USE_MPI
+
 namespace darcy_bdr_periodic
 {
 
