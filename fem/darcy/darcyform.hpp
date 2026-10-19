@@ -466,7 +466,21 @@ public:
 
        This method can be called multiple times (with the same @a ess_tdof_list
        array) to initialize different right-hand sides and boundary condition
-       values.
+       values -- but with hybridization, only if @a B is emptied or zeroed
+       between the calls; see the next paragraph.
+
+       **With hybridization, @a B is an input as well as an output.** If it
+       already has the size of the reduced system, its contents are taken as a
+       load on the trace (in trace true dofs) and the reduction of @a b is
+       ADDED to them; otherwise it is resized and zeroed first. That is how a
+       trace-space LinearForm, such as a Neumann condition, enters the system:
+       miniapps/hdg/darcyop.cpp assembles one into @a B before calling. The
+       consequence is that a second call on the same @a B returns the sum of
+       both reductions, so a caller re-forming the system for a new load
+       passes @a B empty or zeroed. On the nonlinear route the reduction adds
+       nothing and @a B is left as passed. See
+       DarcyHybridization::ReduceRHS(). With reduction, or with no
+       transformation, @a B is overwritten.
 
        After solving the linear system, the finite element solution @a x can be
        recovered by calling RecoverFEMSolution() (with the same vectors @a X,
