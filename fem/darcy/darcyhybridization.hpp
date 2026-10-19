@@ -873,7 +873,19 @@ public:
 
    /// Hybridize r.h.s. of the mixed system.
    /** @param b      r.h.s. of the mixed system (VDOFs)
-       @param b_r    r.h.s of the hybridized system (TDOFs)
+       @param b_r    r.h.s of the hybridized system (TDOFs), IN and out
+
+       If @a b_r already has the size of the hybridized system, the reduction
+       of @a b is ADDED to what it holds; otherwise it is resized and zeroed
+       first. Every branch does this: the direct scatter when the trace has
+       no prolongation, AddMultTranspose() when it has one or in parallel.
+       It is deliberate. A caller brings a load assembled on the trace (a
+       Neumann condition, say) in by preloading @a b_r, which is what
+       miniapps/hdg/darcyop.cpp does. So a fresh right-hand side needs @a b_r
+       empty or zeroed, and calling twice on the same vector returns the sum.
+       Hybridization::ReduceRHS(), behind BilinearForm, and the Darcy
+       reductions overwrite; this one does not. On the nonlinear route nothing
+       is added: @a b_r is only sized, and what it holds is left in place.
     */
    void ReduceRHS(const BlockVector &b, Vector &b_r) const;
 

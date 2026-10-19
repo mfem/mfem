@@ -246,7 +246,9 @@ public:
 
        This method can be called multiple times (with the same @a ess_tdof_list
        array) to initialize different right-hand sides and boundary condition
-       values.
+       values -- but with hybridization, only if @a B is emptied or zeroed
+       between the calls: a @a B of the reduced size is a trace load that the
+       reduction is ADDED to. See DarcyForm::FormLinearSystem().
 
        After solving the linear system, the finite element solution @a x can be
        recovered by calling RecoverFEMSolution() (with the same vectors @a X,
