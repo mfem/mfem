@@ -3907,6 +3907,31 @@ TEST_CASE("The NPC traversal time splits into its reduce and recover halves",
       REQUIRE(DarcyNPCSolver::GetStagingTime() > t_array);
       DarcyNPCSolver::ResetStagingTime();
       REQUIRE(DarcyNPCSolver::GetStagingTime() == 0.0);
+
+      // ArrayMult() views the columns rather than copying them, so an
+      // in-place column (the same vector as input and output) is the case a
+      // view could get wrong: the recovery would overwrite the residual it
+      // reads. It must give exactly the out-of-place answer.
+      lin.ArrayMult(BB, YY);
+      std::vector<Vector> Z(3);
+      Array<const Vector *> ZZc(3);
+      Array<Vector *> ZZ(3);
+      for (int j = 0; j < 3; j++)
+      {
+         Z[j] = B[j];
+         ZZc[j] = &Z[j];
+         ZZ[j] = &Z[j];
+      }
+      lin.ArrayMult(ZZc, ZZ);
+      for (int j = 0; j < 3; j++)
+      {
+         CAPTURE(j);
+         REQUIRE(Y[j].CheckFinite() == 0);
+         REQUIRE(Y[j].Normlinf() > 0.0);
+         Vector d(Z[j]);
+         d -= Y[j];
+         REQUIRE(d.Normlinf() == 0.0);
+      }
    }
 
 #if defined(MFEM_USE_OPENMP) && defined(MFEM_THREAD_SAFE)

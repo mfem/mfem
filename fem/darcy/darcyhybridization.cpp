@@ -13479,14 +13479,31 @@ void DarcyNPCSolver::ArrayMult(const Array<const Vector *> &X,
       return;
    }
 
-   // Scratch is local and deliberately NOT a member. Mult()'s scratch is a
-   // member because there is one of each; here there are ncols, and a member
-   // array would be a change to this class's layout -- which every caller
-   // that holds a DarcyNPCSolver by value would have to be rebuilt for. The
-   // allocations are a handful per call against a factored trace solve, and
-   // this routine runs once per Newton step, not once per element.
-   std::vector<BlockVector> r_locs(ncols), dx_locs(ncols);
-   std::vector<Vector> r_trs(ncols), b_trs(ncols), dtrs(ncols);
+   // **The columns are VIEWED in place, not copied.** The local layout is
+   // the operator's first two blocks (DarcyNPCOperator builds loc_offsets
+   // that way), so r and dx are BlockVector aliases of the caller's X[j] and
+   // Y[j], and r_tr and dtr are aliases of their trace blocks. All of these
+   // go through MakeRef() and so carry each column's Memory and flags, which
+   // a raw-pointer view would not on a Device.
+   //
+   // This replaced a staging copy: per column, two BlockVectors allocated
+   // and filled, three block copies in, three out. The note that stood here
+   // said those allocations were "a handful per call against a factored
+   // trace solve". **That was wrong, and is withdrawn.** Measured through
+   // GetStagingTime(): 55-61 ms a call at order 2 and 79-132 ms at order 3
+   // on 5184 quads and 20 columns, serial whatever the thread count. A
+   // bordered Newton found the same remainder flat at 32 ms a call, 38% of
+   // its leg at eight threads. What is left is the zero fill of each trace
+   // increment and the sign flip.
+   //
+   // An in-place column (X[j] and Y[j] the same vector) is copied once on
+   // the way in, so that the recovery cannot overwrite the residual it
+   // reads. The copies made that safe before, and this keeps it so.
+   const Array<int> &offs = jac->offsets;
+   const int ntr = offs[3] - offs[2];
+
+   std::vector<BlockVector> r_views(ncols), dx_views(ncols);
+   std::vector<Vector> r_trs(ncols), b_trs(ncols), dtrs(ncols), in_copy(ncols);
 
    Array<const BlockVector *> r_ptr(ncols);
    Array<BlockVector *> dx_ptr(ncols);
@@ -13498,20 +13515,25 @@ void DarcyNPCSolver::ArrayMult(const Array<const Vector *> &X,
       for (int j = 0; j < ncols; j++)
       {
          MFEM_ASSERT(X[j] && Y[j], "Missing Vector in DarcyNPCSolver::Mult!");
-         const BlockVector bb(const_cast<Vector&>(*X[j]), jac->offsets);
+         MFEM_ASSERT(X[j]->Size() == offs.Last() && Y[j]->Size() == offs.Last(),
+                     "DarcyNPCSolver::ArrayMult(): column of the wrong size");
+         Vector *in = const_cast<Vector*>(X[j]);
+         if (in->GetData() == Y[j]->GetData())
+         {
+            in_copy[j] = *X[j];
+            in = &in_copy[j];
+         }
+         r_views[j].Update(*in, jac->loc_offsets);
+         r_trs[j].MakeRef(*in, offs[2], ntr);
+         dx_views[j].Update(*Y[j], jac->loc_offsets);
+         dtrs[j].MakeRef(*Y[j], offs[2], ntr);
 
-         r_locs[j].Update(jac->loc_offsets);
-         r_locs[j].GetBlock(0) = bb.GetBlock(0);
-         r_locs[j].GetBlock(1) = bb.GetBlock(1);
-         r_trs[j] = bb.GetBlock(2);
-         dx_locs[j].Update(jac->loc_offsets);
-
-         r_ptr[j] = &r_locs[j];
+         r_ptr[j] = &r_views[j];
          r_tr_ptr[j] = &r_trs[j];
          b_tr_ptr[j] = &b_trs[j];
          dtr_ptr[j] = &dtrs[j];
          dtr_cptr[j] = &dtrs[j];
-         dx_ptr[j] = &dx_locs[j];
+         dx_ptr[j] = &dx_views[j];
       }
    }
 
@@ -13523,7 +13545,7 @@ void DarcyNPCSolver::ArrayMult(const Array<const Vector *> &X,
       const NPCStagingTimer staging;
       for (int j = 0; j < ncols; j++)
       {
-         dtrs[j].SetSize(b_trs[j].Size());
+         MFEM_ASSERT(b_trs[j].Size() == ntr, "trace block size mismatch");
          dtrs[j] = 0.;
       }
    }
@@ -13537,15 +13559,14 @@ void DarcyNPCSolver::ArrayMult(const Array<const Vector *> &X,
    const NPCStagingTimer staging;
    for (int j = 0; j < ncols; j++)
    {
-      BlockVector xb(*Y[j], jac->offsets);
-      xb.GetBlock(0) = dx_locs[j].GetBlock(0);
-      xb.GetBlock(1) = dx_locs[j].GetBlock(1);
-      xb.GetBlock(2) = dtrs[j];
-      // The sign and the two hops, exactly as in Mult(); see the note there
-      // on why the order of these three is a constraint and not a habit.
-      xb.SyncFromBlocks();
-      xb.Neg();
-      xb.SyncAliasMemory(*Y[j]);
+      // The increments were written through the views, the field blocks
+      // through dx's own blocks. Carry each up to Y[j] -- blocks to the dx
+      // view, then both views to Y[j] -- before the sign flip acts on Y[j]'s
+      // own Memory; see Mult() for why the order is a constraint.
+      dx_views[j].SyncFromBlocks();
+      dx_views[j].SyncAliasMemory(*Y[j]);
+      dtrs[j].SyncAliasMemory(*Y[j]);
+      Y[j]->Neg();
    }
 }
 
