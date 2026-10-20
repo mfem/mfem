@@ -535,7 +535,9 @@ int main(int argc, char *argv[])
    real_t err_q = 0., err_t = 0.;
    int newton_its = 0;
    real_t t_assembly = 0., t_computeH = 0., t_npctrav = 0., t_bordered = 0.;
+   real_t t_bord_reduce = 0., t_bord_recover = 0.;
    long computeH_calls = 0, npctrav_calls = 0;
+   int ncolours = 0;
 
    for (int rep = 0; rep < reps; rep++)
    {
@@ -866,6 +868,12 @@ int main(int argc, char *argv[])
          }
          dh->NPCRecover(r_ptr, dt_ptr, dx_ptr);
          t_bordered = DarcyHybridization::GetNPCTraversalTime();
+         // The two halves are threaded differently -- the reduce runs one
+         // region per colour, the recover one static loop -- so the split and
+         // the colour count are what say which half a flat total comes from.
+         t_bord_reduce = DarcyHybridization::GetNPCReduceTime();
+         t_bord_recover = DarcyHybridization::GetNPCRecoverTime();
+         ncolours = dh->GetNumElementColours();
       }
 
       // ---- the ledger, asked of the library rather than of the request ----
@@ -944,6 +952,9 @@ int main(int argc, char *argv[])
         << " npctrav_calls=" << npctrav_calls
         << " cols=" << ncols
         << " bordered=" << t_bordered
+        << " bord_reduce=" << t_bord_reduce
+        << " bord_recover=" << t_bord_recover
+        << " colours=" << ncolours
         << " err_q=" << scientific << setprecision(6) << err_q
         << " err_t=" << err_t
         << "\n";

@@ -3820,6 +3820,73 @@ TEST_CASE("One factored NPC Jacobian applies to several right-hand sides at "
    }
 }
 
+TEST_CASE("The NPC traversal time splits into its reduce and recover halves",
+          "[DarcyForm][NonlinearDarcy][HDG][NPC]")
+{
+   using namespace darcy_npc;
+   using DH = DarcyHybridization;
+
+   // The two halves are threaded differently -- NPCReduce() by colour passes,
+   // NPCRecover() as one loop -- so a caller locating a flat leg needs each
+   // half's own time, and the total must still read the whole leg. What is
+   // pinned: each half accumulates only its own routines (both overloads),
+   // and they sum to the total.
+   PedestalHDG P(8, 1, 0.05, 0.0);
+   DH &dh = *P.darcy.GetHybridization();
+
+   BlockVector b = P.load(), x = P.state();
+   BlockVector r0(P.darcy.GetOffsets());
+   Vector r_tr0;
+   dh.NPCResidual(b, x, P.X, r0, r_tr0);
+   dh.NPCGradient(x, P.X);
+
+   NPCColumns C(P, r0, r_tr0, 3);
+   Vector b_tr;
+   BlockVector dx(P.darcy.GetOffsets());
+
+   DH::ResetNPCTraversalTime();
+   REQUIRE(DH::GetNPCTraversalTime() == 0.0);
+   REQUIRE(DH::GetNPCReduceTime() == 0.0);
+   REQUIRE(DH::GetNPCRecoverTime() == 0.0);
+   REQUIRE(DH::GetNPCTraversalCalls() == 0);
+
+   dh.NPCReduce(C.r[0], C.r_tr[0], b_tr);
+   dh.NPCReduce(C.r_ptr, C.r_tr_ptr, C.b_tr_ptr);
+   const real_t t_reduce = DH::GetNPCReduceTime();
+   REQUIRE(t_reduce > 0.0);
+   REQUIRE(DH::GetNPCRecoverTime() == 0.0);
+
+   C.MakeIncrements();
+   dh.NPCRecover(C.r[0], C.dtr[0], dx);
+   dh.NPCRecover(C.r_ptr, C.dtr_ptr, C.dx_ptr);
+   REQUIRE(DH::GetNPCReduceTime() == t_reduce);
+   REQUIRE(DH::GetNPCRecoverTime() > 0.0);
+   REQUIRE(DH::GetNPCTraversalCalls() == 4);
+
+   // Four additions into the total against two and two into the halves.
+   REQUIRE(DH::GetNPCTraversalTime() ==
+           Approx(DH::GetNPCReduceTime() + DH::GetNPCRecoverTime())
+           .epsilon(1e-12));
+
+   // The colour count is a read of what a threaded run used, and a serial
+   // run never builds the colouring.
+   REQUIRE(dh.GetNumElementColours() == 0);
+
+#if defined(MFEM_USE_OPENMP) && defined(MFEM_THREAD_SAFE)
+   dh.SetAssemblyMode(DH::AssemblyMode::Threaded);
+   dh.NPCReduce(C.r_ptr, C.r_tr_ptr, C.b_tr_ptr);
+   // A triangle's neighbours share a face with it, so they cannot share its
+   // colour; and there cannot be more colours than elements.
+   CAPTURE(dh.GetNumElementColours(), P.mesh.GetNE());
+   REQUIRE(dh.GetNumElementColours() >= 2);
+   REQUIRE(dh.GetNumElementColours() <= P.mesh.GetNE());
+#endif
+
+   DH::ResetNPCTraversalTime();
+   REQUIRE(DH::GetNPCReduceTime() == 0.0);
+   REQUIRE(DH::GetNPCRecoverTime() == 0.0);
+}
+
 namespace darcy_live_face_constraint
 {
 
