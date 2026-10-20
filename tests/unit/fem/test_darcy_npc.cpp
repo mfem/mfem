@@ -2904,6 +2904,77 @@ TEST_CASE("The blocked NPC legs agree with the single-vector legs in parallel",
    }
 }
 
+TEST_CASE("DarcyNPCSolver::ArrayMult() agrees with Mult() in parallel",
+          "[DarcyForm][NonlinearDarcy][HDG][NPC][Parallel]")
+{
+   using namespace darcy_npc;
+
+   // ArrayMult() views each column in place: the fields as the operator's
+   // first two blocks and the trace as its third, which in parallel is in
+   // TRUE dofs while the reduction runs through the prolongation. This is
+   // the layout a view could get wrong and a serial case cannot reach.
+   // Mult() still stages through copies, so it is the reference. The trace
+   // solve is iterative and per column in both, from a zero guess, so the
+   // two differ only by the solver's tolerance.
+   CAPTURE(Mpi::WorldSize());
+
+   ParPedestalHDG P(8, 1, 0.05, 0.0);
+   DarcyHybridization &dh = *P.darcy.GetHybridization();
+   BlockVector load = P.load();
+   DarcyNPCOperator npc(dh, P.offs, load);
+   Vector xs(P.sol.GetData(), npc.Height());
+
+   HypreBoomerAMG amg;
+   amg.SetPrintLevel(0);
+   GMRESSolver gmres(MPI_COMM_WORLD);
+   gmres.SetPreconditioner(amg);
+   gmres.SetKDim(200);
+   gmres.SetMaxIter(2000);
+   gmres.SetRelTol(1e-14);
+   gmres.SetAbsTol(0.0);
+   gmres.SetPrintLevel(-1);
+   DarcyNPCSolver lin(gmres);
+   lin.SetOperator(npc.GetGradient(xs));
+
+   const int n = npc.Height(), ncols = 3;
+   std::vector<Vector> B(ncols), Yref(ncols), Yblk(ncols), Z(ncols);
+   Array<const Vector *> BB(ncols), ZZc(ncols);
+   Array<Vector *> YY(ncols), ZZ(ncols);
+   for (int j = 0; j < ncols; j++)
+   {
+      B[j].SetSize(n);
+      for (int i = 0; i < n; i++)
+      {
+         B[j](i) = std::sin(0.37*i + 1.7*j) + 0.25*(j + 1)*std::cos(0.11*i);
+      }
+      Yref[j].SetSize(n);
+      Yblk[j].SetSize(n);
+      Z[j] = B[j];
+      BB[j] = &B[j];
+      YY[j] = &Yblk[j];
+      ZZc[j] = &Z[j];
+      ZZ[j] = &Z[j];
+   }
+
+   for (int j = 0; j < ncols; j++) { lin.Mult(B[j], Yref[j]); }
+   lin.ArrayMult(BB, YY);
+   lin.ArrayMult(ZZc, ZZ);   // in place
+
+   // Per rank: the fields are rank-local and the trace is in true dofs.
+   for (int j = 0; j < ncols; j++)
+   {
+      CAPTURE(j);
+      REQUIRE(Yblk[j].CheckFinite() == 0);
+      REQUIRE(Yref[j].CheckFinite() == 0);
+      Vector d(Yblk[j]);
+      d -= Yref[j];
+      REQUIRE(d.Normlinf() <= 1e-9 * std::max(Yref[j].Normlinf(), 1e-12));
+      Vector e(Z[j]);
+      e -= Yblk[j];
+      REQUIRE(e.Normlinf() == 0.0);
+   }
+}
+
 #endif // MFEM_USE_MPI
 
 namespace darcy_npc
