@@ -6034,6 +6034,22 @@ struct NPCTraversalTimer
    }
 };
 
+/// DarcyNPCSolver's staging accumulator; see DarcyNPCSolver::GetStagingTime().
+real_t &NPCStagingSeconds() { static real_t s = 0.0; return s; }
+
+/// Accumulate into NPCStagingSeconds() for the scope; see ComputeHTimer.
+struct NPCStagingTimer
+{
+   std::chrono::steady_clock::time_point t0;
+   NPCStagingTimer() : t0(std::chrono::steady_clock::now()) { }
+   ~NPCStagingTimer()
+   {
+      const std::chrono::duration<real_t> dt =
+         std::chrono::steady_clock::now() - t0;
+      NPCStagingSeconds() += dt.count();
+   }
+};
+
 } // namespace
 
 real_t DarcyHybridization::GetComputeHTime() { return ComputeHSeconds(); }
@@ -13404,20 +13420,31 @@ void DarcyNPCSolver::Mult(const Vector &b, Vector &x) const
    const BlockVector bb(const_cast<Vector&>(b), jac->offsets);
    BlockVector xb(x, jac->offsets);
 
-   r_loc.Update(jac->loc_offsets);
-   r_loc.GetBlock(0) = bb.GetBlock(0);
-   r_loc.GetBlock(1) = bb.GetBlock(1);
-   r_tr = bb.GetBlock(2);
+   {
+      const NPCStagingTimer staging;   // see GetStagingTime()
+      r_loc.Update(jac->loc_offsets);
+      r_loc.GetBlock(0) = bb.GetBlock(0);
+      r_loc.GetBlock(1) = bb.GetBlock(1);
+      r_tr = bb.GetBlock(2);
+   }
 
    // eq (18): reduce to the trace, solve there, recover the local increments.
    jac->dh.NPCReduce(r_loc, r_tr, b_tr);
 
-   dtr.SetSize(b_tr.Size());
-   dtr = 0.;
+   {
+      const NPCStagingTimer staging;
+      dtr.SetSize(b_tr.Size());
+      dtr = 0.;
+   }
    trace_solver.Mult(b_tr, dtr);
 
-   dx_loc.Update(jac->loc_offsets);
+   {
+      const NPCStagingTimer staging;
+      dx_loc.Update(jac->loc_offsets);
+   }
    jac->dh.NPCRecover(r_loc, dtr, dx_loc);
+
+   const NPCStagingTimer staging;
 
    // NPCRecover() and NPCReduce() give the increment to ADD; NewtonSolver and
    // KINSolver both apply x_new = x - correction, so the sign flips here. The
@@ -13466,33 +13493,39 @@ void DarcyNPCSolver::ArrayMult(const Array<const Vector *> &X,
    Array<const Vector *> r_tr_ptr(ncols), dtr_cptr(ncols);
    Array<Vector *> b_tr_ptr(ncols), dtr_ptr(ncols);
 
-   for (int j = 0; j < ncols; j++)
    {
-      MFEM_ASSERT(X[j] && Y[j], "Missing Vector in DarcyNPCSolver::Mult!");
-      const BlockVector bb(const_cast<Vector&>(*X[j]), jac->offsets);
+      const NPCStagingTimer staging;   // see GetStagingTime()
+      for (int j = 0; j < ncols; j++)
+      {
+         MFEM_ASSERT(X[j] && Y[j], "Missing Vector in DarcyNPCSolver::Mult!");
+         const BlockVector bb(const_cast<Vector&>(*X[j]), jac->offsets);
 
-      r_locs[j].Update(jac->loc_offsets);
-      r_locs[j].GetBlock(0) = bb.GetBlock(0);
-      r_locs[j].GetBlock(1) = bb.GetBlock(1);
-      r_trs[j] = bb.GetBlock(2);
-      dx_locs[j].Update(jac->loc_offsets);
+         r_locs[j].Update(jac->loc_offsets);
+         r_locs[j].GetBlock(0) = bb.GetBlock(0);
+         r_locs[j].GetBlock(1) = bb.GetBlock(1);
+         r_trs[j] = bb.GetBlock(2);
+         dx_locs[j].Update(jac->loc_offsets);
 
-      r_ptr[j] = &r_locs[j];
-      r_tr_ptr[j] = &r_trs[j];
-      b_tr_ptr[j] = &b_trs[j];
-      dtr_ptr[j] = &dtrs[j];
-      dtr_cptr[j] = &dtrs[j];
-      dx_ptr[j] = &dx_locs[j];
+         r_ptr[j] = &r_locs[j];
+         r_tr_ptr[j] = &r_trs[j];
+         b_tr_ptr[j] = &b_trs[j];
+         dtr_ptr[j] = &dtrs[j];
+         dtr_cptr[j] = &dtrs[j];
+         dx_ptr[j] = &dx_locs[j];
+      }
    }
 
    // eq (18), all the columns at once: one pass over the mesh to reduce, one
    // call to the trace solver, one pass back to recover.
    jac->dh.NPCReduce(r_ptr, r_tr_ptr, b_tr_ptr);
 
-   for (int j = 0; j < ncols; j++)
    {
-      dtrs[j].SetSize(b_trs[j].Size());
-      dtrs[j] = 0.;
+      const NPCStagingTimer staging;
+      for (int j = 0; j < ncols; j++)
+      {
+         dtrs[j].SetSize(b_trs[j].Size());
+         dtrs[j] = 0.;
+      }
    }
    // Solver::ArrayMult() and not a loop over Mult(): a trace solver that
    // overrides it walks its factors once, and Operator::ArrayMult()'s base
@@ -13501,6 +13534,7 @@ void DarcyNPCSolver::ArrayMult(const Array<const Vector *> &X,
 
    jac->dh.NPCRecover(r_ptr, dtr_cptr, dx_ptr);
 
+   const NPCStagingTimer staging;
    for (int j = 0; j < ncols; j++)
    {
       BlockVector xb(*Y[j], jac->offsets);
@@ -13514,5 +13548,9 @@ void DarcyNPCSolver::ArrayMult(const Array<const Vector *> &X,
       xb.SyncAliasMemory(*Y[j]);
    }
 }
+
+real_t DarcyNPCSolver::GetStagingTime() { return NPCStagingSeconds(); }
+
+void DarcyNPCSolver::ResetStagingTime() { NPCStagingSeconds() = 0.0; }
 
 }
