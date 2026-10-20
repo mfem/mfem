@@ -2443,6 +2443,19 @@ public:
 #endif
    }
 
+   /** @brief How many colours the threaded element loops run as separate
+       passes, or 0 if no threaded loop has built the colouring yet.
+
+       Every loop that scatters into the trace -- ReduceRHS(), NPCReduce(),
+       MultNL()'s trace row, the gradient's H_f -- runs one OpenMP region and
+       barrier per colour, so the count against GetNE() says how much work each
+       barrier separates. The loops that write only their own element's dofs
+       (NPCRecover(), ComputeSolution()) run as one pass and are untouched by
+       it. Asking does not build the colouring: it is a read of what a
+       threaded run has already used. */
+   int GetNumElementColours() const
+   { return colour_offsets.Size() > 0 ? colour_offsets.Size() - 1 : 0; }
+
    /** @brief Can MultNL()'s element loop evaluate a nonlinear integrator at
        all, for any mode? Equivalently: does AssemblyMode::Threaded need
        SetIntegratorsThreadSafe() on this problem?
@@ -3192,9 +3205,15 @@ public:
        and does not separate them -- the same argument GetComputeHTime() makes
        for ComputeH() inside the gradient leg.
 
-       One accumulator for both routines rather than two: they are one leg,
-       every caller that runs one runs the other, and splitting them would
-       invite a comparison between a reduce and a recover that nothing needs.
+       This is the sum of GetNPCReduceTime() and GetNPCRecoverTime(). It was
+       once argued here that one accumulator was enough, because nothing would
+       need to compare a reduce with a recover. **That was wrong, and it is
+       withdrawn.** The two are threaded differently. NPCReduce() scatters
+       into the trace, so it runs the colouring's passes, one region and
+       barrier per colour (see GetNumElementColours()). NPCRecover() writes
+       only its element's own dofs and runs as one static loop. A bordered
+       Newton measuring the leg at 3.3 to 4.2 cores of 8 could not tell which
+       half was flat without the split.
 
        Always on rather than behind a build flag, for GetComputeHTime()'s
        reason -- a flag that has to be turned on is a flag that can be off
@@ -3205,7 +3224,11 @@ public:
        NOT thread safe, and wall clock rather than CPU. A caller timing one
        solve resets it first. */
    static real_t GetNPCTraversalTime();
-   /// Zero the traversal accumulator; see GetNPCTraversalTime().
+   /// The NPCReduce() half of GetNPCTraversalTime(), both overloads.
+   static real_t GetNPCReduceTime();
+   /// The NPCRecover() half of GetNPCTraversalTime(), both overloads.
+   static real_t GetNPCRecoverTime();
+   /// Zero the traversal accumulators, both halves; see GetNPCTraversalTime().
    static void ResetNPCTraversalTime();
    /// How many NPCReduce()/NPCRecover() calls since ResetNPCTraversalTime().
    static long GetNPCTraversalCalls();

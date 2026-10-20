@@ -5998,28 +5998,39 @@ struct ComputeHTimer
    }
 };
 
-/** @brief The NPCReduce()/NPCRecover() accumulator behind
-    GetNPCTraversalTime().
+/** @brief The NPCReduce()/NPCRecover() accumulators behind
+    GetNPCTraversalTime(), one per half.
 
     File static for the reason ComputeHSeconds() is: a data member on
     DarcyHybridization is a class-layout change every translation unit that
-    includes mfem.hpp would see. One accumulator for both routines rather than
-    two, because they are one leg -- the elimination traversal -- and every
-    caller that runs one runs the other. */
+    includes mfem.hpp would see. The total is the sum of the halves, kept as
+    its own accumulator so that it reads exactly what it read before the
+    split. */
 real_t &NPCTraversalSeconds() { static real_t s = 0.0; return s; }
+real_t &NPCReduceSeconds() { static real_t s = 0.0; return s; }
+real_t &NPCRecoverSeconds() { static real_t s = 0.0; return s; }
 long &NPCTraversalCalls() { static long n = 0; return n; }
 
-/// Accumulate into NPCTraversalSeconds(); see ComputeHTimer.
+/// Which half of the traversal an NPCTraversalTimer is timing.
+enum class NPCHalf { Reduce, Recover };
+
+/// Accumulate into NPCTraversalSeconds() and into @a half's own accumulator;
+/// see ComputeHTimer.
 struct NPCTraversalTimer
 {
    std::chrono::steady_clock::time_point t0;
-   NPCTraversalTimer()
-      : t0(std::chrono::steady_clock::now()) { NPCTraversalCalls()++; }
+   real_t &half_seconds;
+   explicit NPCTraversalTimer(NPCHalf half)
+      : t0(std::chrono::steady_clock::now()),
+        half_seconds(half == NPCHalf::Reduce ? NPCReduceSeconds()
+                     : NPCRecoverSeconds())
+   { NPCTraversalCalls()++; }
    ~NPCTraversalTimer()
    {
       const std::chrono::duration<real_t> dt =
          std::chrono::steady_clock::now() - t0;
       NPCTraversalSeconds() += dt.count();
+      half_seconds += dt.count();
    }
 };
 
@@ -6040,9 +6051,18 @@ real_t DarcyHybridization::GetNPCTraversalTime()
    return NPCTraversalSeconds();
 }
 
+real_t DarcyHybridization::GetNPCReduceTime() { return NPCReduceSeconds(); }
+
+real_t DarcyHybridization::GetNPCRecoverTime()
+{
+   return NPCRecoverSeconds();
+}
+
 void DarcyHybridization::ResetNPCTraversalTime()
 {
    NPCTraversalSeconds() = 0.0;
+   NPCReduceSeconds() = 0.0;
+   NPCRecoverSeconds() = 0.0;
    NPCTraversalCalls() = 0;
 }
 
@@ -10641,7 +10661,7 @@ void DarcyHybridization::NPCReduce(const BlockVector &r, const Vector &r_tr,
                                    Vector &b_tr) const
 {
    // Timed as half the elimination traversal; see GetNPCTraversalTime().
-   const NPCTraversalTimer npc_traversal_timer;
+   const NPCTraversalTimer npc_traversal_timer(NPCHalf::Reduce);
 
    // b_tr = -( F_lambda - C' M^-1 F_local ), which is eq (18)'s right-hand
    // side. The trace row of the Jacobian is [C' G | H], so the potential
@@ -10839,7 +10859,7 @@ void DarcyHybridization::NPCRecover(const BlockVector &r, const Vector &dtr,
                                     BlockVector &dx) const
 {
    // Timed as half the elimination traversal; see GetNPCTraversalTime().
-   const NPCTraversalTimer npc_traversal_timer;
+   const NPCTraversalTimer npc_traversal_timer(NPCHalf::Recover);
 
    // dx_local = -M^-1 ( F_local + [C; E] dtr ). The flux row takes C^T dtr and
    // the potential row E dtr, which is the transpose pair of the blocks
@@ -11018,7 +11038,7 @@ void DarcyHybridization::NPCReduce(const Array<const BlockVector *> &r,
    // that one for what the arithmetic is; what this adds is that the mesh,
    // the face lookups and the gathers are walked once for all the columns.
    // Timed as half the elimination traversal; see GetNPCTraversalTime().
-   const NPCTraversalTimer npc_traversal_timer;
+   const NPCTraversalTimer npc_traversal_timer(NPCHalf::Reduce);
 
    const int ncols = r.Size();
    MFEM_VERIFY(r_tr.Size() == ncols && b_tr.Size() == ncols,
@@ -11183,7 +11203,7 @@ void DarcyHybridization::NPCRecover(const Array<const BlockVector *> &r,
                                     Array<BlockVector *> &dx) const
 {
    // Timed as half the elimination traversal; see GetNPCTraversalTime().
-   const NPCTraversalTimer npc_traversal_timer;
+   const NPCTraversalTimer npc_traversal_timer(NPCHalf::Recover);
 
    const int ncols = r.Size();
    MFEM_VERIFY(dtr.Size() == ncols && dx.Size() == ncols,
