@@ -4721,6 +4721,24 @@ public:
    void ArrayMult(const Array<const Vector *> &X,
                   Array<Vector *> &Y) const override;
 
+   /** @brief Seconds Mult() and ArrayMult() have spent OUTSIDE the two
+       traversal halves and the trace solve, since ResetStagingTime().
+
+       That is, moving each column between the caller's layout and the
+       local one, and the sign flip into the Newton convention. With the
+       halves (DarcyHybridization::GetNPCReduceTime() and
+       GetNPCRecoverTime()) and a caller's own timing of the trace solver,
+       it closes the leg. A bordered Newton that subtracted the other three
+       from the whole call found a remainder flat in the thread count, a
+       third of the leg at eight threads, and this is the timer that
+       measures it rather than infers it.
+
+       Static, process-wide, NOT thread safe and wall clock, for
+       DarcyHybridization::GetNPCTraversalTime()'s reasons. */
+   static real_t GetStagingTime();
+   /// Zero the staging accumulator; see GetStagingTime().
+   static void ResetStagingTime();
+
 private:
    Solver &trace_solver;
    const DarcyNPCOperator::Jacobian *jac{nullptr};

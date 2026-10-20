@@ -3872,6 +3872,68 @@ TEST_CASE("The NPC traversal time splits into its reduce and recover halves",
    // run never builds the colouring.
    REQUIRE(dh.GetNumElementColours() == 0);
 
+   // The third part of the leg: DarcyNPCSolver's staging around the halves.
+   // Both entry points accumulate into it, and the halves still see exactly
+   // their own two calls.
+   {
+      BlockVector load = P.load();
+      DarcyNPCOperator npc(dh, P.offs, load);
+      Vector xs(P.sol.GetData(), npc.Height());
+      UMFPackSolver trace;
+      DarcyNPCSolver lin(trace);
+      lin.SetOperator(npc.GetGradient(xs));
+
+      const int n = npc.Height();
+      std::vector<Vector> B(3), Y(3);
+      Array<const Vector *> BB(3);
+      Array<Vector *> YY(3);
+      for (int j = 0; j < 3; j++)
+      {
+         B[j].SetSize(n);
+         Y[j].SetSize(n);
+         for (int i = 0; i < n; i++) { B[j](i) = std::sin(0.37*i + 1.7*j); }
+         BB[j] = &B[j];
+         YY[j] = &Y[j];
+      }
+
+      DarcyNPCSolver::ResetStagingTime();
+      DH::ResetNPCTraversalTime();
+      REQUIRE(DarcyNPCSolver::GetStagingTime() == 0.0);
+      lin.ArrayMult(BB, YY);
+      const real_t t_array = DarcyNPCSolver::GetStagingTime();
+      REQUIRE(t_array > 0.0);
+      REQUIRE(DH::GetNPCTraversalCalls() == 2);
+      lin.Mult(B[0], Y[0]);
+      REQUIRE(DarcyNPCSolver::GetStagingTime() > t_array);
+      DarcyNPCSolver::ResetStagingTime();
+      REQUIRE(DarcyNPCSolver::GetStagingTime() == 0.0);
+
+      // ArrayMult() views the columns rather than copying them, so an
+      // in-place column (the same vector as input and output) is the case a
+      // view could get wrong: the recovery would overwrite the residual it
+      // reads. It must give exactly the out-of-place answer.
+      lin.ArrayMult(BB, YY);
+      std::vector<Vector> Z(3);
+      Array<const Vector *> ZZc(3);
+      Array<Vector *> ZZ(3);
+      for (int j = 0; j < 3; j++)
+      {
+         Z[j] = B[j];
+         ZZc[j] = &Z[j];
+         ZZ[j] = &Z[j];
+      }
+      lin.ArrayMult(ZZc, ZZ);
+      for (int j = 0; j < 3; j++)
+      {
+         CAPTURE(j);
+         REQUIRE(Y[j].CheckFinite() == 0);
+         REQUIRE(Y[j].Normlinf() > 0.0);
+         Vector d(Z[j]);
+         d -= Y[j];
+         REQUIRE(d.Normlinf() == 0.0);
+      }
+   }
+
 #if defined(MFEM_USE_OPENMP) && defined(MFEM_THREAD_SAFE)
    dh.SetAssemblyMode(DH::AssemblyMode::Threaded);
    dh.NPCReduce(C.r_ptr, C.r_tr_ptr, C.b_tr_ptr);

@@ -536,6 +536,7 @@ int main(int argc, char *argv[])
    int newton_its = 0;
    real_t t_assembly = 0., t_computeH = 0., t_npctrav = 0., t_bordered = 0.;
    real_t t_bord_reduce = 0., t_bord_recover = 0.;
+   real_t t_arr_total = 0., t_arr_halves = 0., t_arr_staging = 0.;
    long computeH_calls = 0, npctrav_calls = 0;
    int ncolours = 0;
 
@@ -874,6 +875,42 @@ int main(int argc, char *argv[])
          t_bord_reduce = DarcyHybridization::GetNPCReduceTime();
          t_bord_recover = DarcyHybridization::GetNPCRecoverTime();
          ncolours = dh->GetNumElementColours();
+
+#ifdef MFEM_USE_SUITESPARSE
+         // The same column count through DarcyNPCSolver::ArrayMult(), the
+         // entry point a bordered Newton actually calls. It adds the
+         // per-column staging (into the local layout, out of it, the sign)
+         // and the trace solve around the two halves above. arr_total less
+         // arr_halves less arr_staging is the trace solve.
+         DarcyNPCOperator npc(*dh, block_offsets, bb);
+         Operator &J = npc.GetGradient(x);
+         UMFPackSolver umf;
+         DarcyNPCSolver lin(umf);
+         lin.SetOperator(J);
+         std::vector<Vector> Bc(ncols), Xc(ncols);
+         Array<const Vector *> B_ptr(ncols);
+         Array<Vector *> X_ptr(ncols);
+         for (int j = 0; j < ncols; j++)
+         {
+            Bc[j].SetSize(block_offsets.Last());
+            for (int i = 0; i < Bc[j].Size(); i++)
+            {
+               Bc[j](i) = sin(0.37 * i + 0.7 * j);
+            }
+            Xc[j].SetSize(block_offsets.Last());
+            B_ptr[j] = &Bc[j];
+            X_ptr[j] = &Xc[j];
+         }
+         DarcyHybridization::ResetNPCTraversalTime();
+         DarcyNPCSolver::ResetStagingTime();
+         StopWatch arr_sw;
+         arr_sw.Start();
+         lin.ArrayMult(B_ptr, X_ptr);
+         arr_sw.Stop();
+         t_arr_total = arr_sw.RealTime();
+         t_arr_halves = DarcyHybridization::GetNPCTraversalTime();
+         t_arr_staging = DarcyNPCSolver::GetStagingTime();
+#endif
       }
 
       // ---- the ledger, asked of the library rather than of the request ----
@@ -955,6 +992,10 @@ int main(int argc, char *argv[])
         << " bord_reduce=" << t_bord_reduce
         << " bord_recover=" << t_bord_recover
         << " colours=" << ncolours
+        << setprecision(4)   // the staging is a few milliseconds
+        << " arr_total=" << t_arr_total
+        << " arr_halves=" << t_arr_halves
+        << " arr_staging=" << t_arr_staging
         << " err_q=" << scientific << setprecision(6) << err_q
         << " err_t=" << err_t
         << "\n";
