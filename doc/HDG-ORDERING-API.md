@@ -298,6 +298,25 @@ Three things to know before reaching for it.
 `X.Size() == 1` forwards to `Mult()` and allocates nothing, so nothing about
 the single-right-hand-side path changes.
 
+### 3.2b A correction to one element's local Jacobian
+
+```cpp
+void DarcyHybridization::AddNextGradientCorrection(int el, const DenseMatrix &dD);
+```
+
+This adds `dD` to element `el`'s potential-potential block, after the block
+is assembled and before it is factored, for the **next `NPCGradient()`
+only**. It works on the element loop and on the caller-integrand batched
+route alike, and through `DarcyNPCOperator::GetGradient()`. `NPCReduce()` and
+`NPCRecover()` then use the corrected factors. `dD` means what the same
+matrix added to the potential mass integrator's `AssembleElementGrad()`
+elmat would mean.
+
+The queue empties on every `NPCGradient()`, so queue again each step. With
+nothing queued the gradient is unchanged to the bit. It is refused under
+`LocalOpType::FluxNL`, where the potential block is not reassembled.
+Element numbers are rank-local.
+
 ### 3.3 The gradient, and not assembling it
 
 `NPCGradient()` honours `SetGradientMode()`:

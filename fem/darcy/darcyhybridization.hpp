@@ -524,6 +524,12 @@ private:
    Array<int> Df_offsets, Df_f_offsets;
    mutable Vector Df_data, Df_lin_data;
    mutable Array<int> Df_ipiv;
+   /** @brief The corrections AddNextGradientCorrection() has queued for the
+       next NPCGradient(): element numbers, and each element's block as a
+       column-major copy. Mutable because ReducedGradient() is const and is
+       where they are consumed. */
+   mutable Array<int> grad_corr_el;
+   mutable std::vector<Vector> grad_corr_val;
    /** @brief The factored Schur complement, for LocalOpType::FluxNL only.
 
        Everywhere else the Schur complement is built into @a Df_data, over the
@@ -1441,6 +1447,10 @@ private:
        as Newton state). */
    Operator &ReducedGradient(MultNlMode mode, const Vector &x_tr,
                              bool ad_external = false) const;
+   /** @brief Add the queued AddNextGradientCorrection() blocks into D and
+       empty the queue. Called by both reduced gradients between the
+       element loop and ComputeH(), and only for MultNlMode::GradAtFields. */
+   void ApplyNextGradientCorrections(MultNlMode mode) const;
 #ifdef MFEM_USE_MPI
    /// The same, assembling a HypreParMatrix. @a x_tr is in TRUE dofs.
    Operator &ParReducedGradient(MultNlMode mode, const Vector &x_tr,
@@ -3958,6 +3968,50 @@ public:
       const bool done = NonlinearGradientBatched(g);
       return ReducedGradient(MultNlMode::GradAtFields, x_tr, done);
    }
+
+   /** @brief Add @a dD to element @a el's potential-potential block of the
+       local Jacobian, for the NEXT NPCGradient() only.
+
+       The block is assembled and then factored inside one NPCGradient()
+       call, and on the batched route (NonlinearGradientBatched()) nothing
+       outside the library runs between the two. This is the seam between
+       them. The correction is added after the block is assembled, on either
+       route, and before the element is factored, so the Schur complement,
+       the reduced operator, NPCReduce() and NPCRecover() all see the
+       corrected block.
+
+       @a dD means what the same matrix added to the elmat of the potential
+       mass integrator's AssembleElementGrad() means: a square matrix of the
+       element's potential dofs, in the integrator's element dof order, with
+       no sign change. Asked for by meq, whose bordered Newton adds one row
+       `kappa e_j b_p^T` to the one element that carries the border row's
+       potential half. That removes a cancellation in the bordered step
+       without changing the step. On the element loop meq used to add it
+       inside their integrator, keyed on `ElementTransformation::ElementNo`.
+       Under a Device they could not add it at all.
+
+       **The queue is consumed by the next NPCGradient() and emptied there**,
+       whether or not that call is the batched one. A caller who decides
+       per step queues per step. Several corrections may be queued, and two
+       on one element add. With nothing queued, NPCGradient() is unchanged to
+       the bit.
+
+       The correction is added wherever the assembled block already is: a
+       one-block kernel on the device after the batched route, and on the
+       host after the element loop. Neither moves D between memory spaces.
+
+       Refused under LocalOpType::FluxNL. The potential block there is the
+       linear mass, factored once and not reassembled, so there is no
+       assembled block for the correction to join. Element numbers are
+       local: on a ParMesh they are this rank's. */
+   void AddNextGradientCorrection(int el, const DenseMatrix &dD);
+
+   /// Empty the queue AddNextGradientCorrection() fills, without a gradient.
+   void ClearNextGradientCorrections() const
+   { grad_corr_el.SetSize(0); grad_corr_val.clear(); }
+
+   /// How many corrections are queued for the next NPCGradient().
+   int NumNextGradientCorrections() const { return grad_corr_el.Size(); }
    /// @brief The right-hand side of eq (18) for the trace increment.
    void NPCReduce(const BlockVector &r, const Vector &r_tr,
                   Vector &b_tr) const;

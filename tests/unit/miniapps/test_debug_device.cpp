@@ -2360,6 +2360,33 @@ TEST_CASE("The caller-integrand NPC route solves what the element loop solves "
    REQUIRE(r.worst_y < 1e-10 * r.scale_y);
 }
 
+/** AddNextGradientCorrection() under a device. After the batched gradient D
+    is valid on the device only, so the correction is a kernel there. A host
+    write would read a stale page; a whole-array move would be a transfer per
+    step. The host twin is in test_darcy_plain_npc.cpp. */
+TEST_CASE("A queued gradient correction solves what the integrator's own fold "
+          "solves under a device", "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   const bool batched_factor = GENERATE(false, true);
+   CAPTURE(order, batched_factor);
+   const darcy_plain_npc::CorrectedGradientOutcome r =
+      darcy_plain_npc::CorrectedGradient(order, batched_factor, 3, 3);
+   CAPTURE(r.worst_loop, r.worst_bat, r.scale, r.moved, r.last_loop,
+           r.last_bat, r.last_scale);
+   REQUIRE(r.took_gradient);
+   if (batched_factor) { REQUIRE(r.took_traversal); }
+   REQUIRE(r.left_queued == 0);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale > 0.0);
+   REQUIRE(r.worst_loop < 1e-10 * r.scale);
+   REQUIRE(r.worst_bat < 1e-10 * r.scale);
+   REQUIRE(r.moved > 1e-4 * r.scale);
+   REQUIRE(r.last_scale > 0.0);
+   REQUIRE(r.last_loop == 0.0);
+   REQUIRE(r.last_bat < 1e-10 * r.last_scale);
+}
+
 /** @brief The LINEAR route's reduced matrix, assembled by @a tam, applied to
     one vector: non-NPC, no potential face term (which is what leaves H empty
     for TraceAssemblyMode::Batched to build), essential trace dofs on every

@@ -2625,6 +2625,30 @@ TEST_CASE("The threaded NPC traversal agrees with the serial one",
 namespace darcy_npc
 {
 
+/** @brief @a inner with a block added to ONE element's gradient inside
+    AssembleElementGrad(), keyed on ElementTransformation::ElementNo: how meq
+    added its border fold before DarcyHybridization::AddNextGradientCorrection()
+    existed. Owns @a inner and borrows the fold, so a case can move it. */
+class FoldedNLF : public NonlinearFormIntegrator
+{
+   std::unique_ptr<NonlinearFormIntegrator> inner;
+   const int *fold_el;
+   const DenseMatrix *fold;
+public:
+   FoldedNLF(NonlinearFormIntegrator *inner_, const int *el,
+             const DenseMatrix *dD)
+      : inner(inner_), fold_el(el), fold(dD) { }
+   void AssembleElementVector(const FiniteElement &el, ElementTransformation &Tr,
+                              const Vector &elfun, Vector &elvect) override
+   { inner->AssembleElementVector(el, Tr, elfun, elvect); }
+   void AssembleElementGrad(const FiniteElement &el, ElementTransformation &Tr,
+                            const Vector &elfun, DenseMatrix &elmat) override
+   {
+      inner->AssembleElementGrad(el, Tr, elfun, elmat);
+      if (Tr.ElementNo == *fold_el) { elmat += *fold; }
+   }
+};
+
 /** @brief The pedestal problem on a ParMesh, for NPC on more than one rank.
 
     The flux and the potential are L2, so they are rank-local and their L-dofs
@@ -2645,7 +2669,10 @@ struct ParPedestalHDG
    BlockVector sol, rhs;
    Vector X;
 
-   ParPedestalHDG(int n, int order, real_t sigma, real_t amp)
+   /// A non-null @a fold_el wraps the source in a FoldedNLF over @a fold.
+   ParPedestalHDG(int n, int order, real_t sigma, real_t amp,
+                  const int *fold_el = nullptr,
+                  const DenseMatrix *fold = nullptr)
       : serial(Mesh::MakeCartesian2D(n, n, Element::TRIANGLE, false, 0.8, 1.2)),
         mesh(MPI_COMM_WORLD, serial),
         u_coll(order, 2, BasisType::GaussLobatto),
@@ -2666,7 +2693,9 @@ struct ParPedestalHDG
       all = 1;
 
       NonlinearForm *Mnl_p = darcy.GetPotentialMassNonlinearForm();
-      Mnl_p->AddDomainIntegrator(new PedestalSource(amp, sigma));
+      NonlinearFormIntegrator *src = new PedestalSource(amp, sigma);
+      if (fold_el) { src = new FoldedNLF(src, fold_el, fold); }
+      Mnl_p->AddDomainIntegrator(src);
       Mnl_p->AddInteriorFaceIntegrator(interior);
       Mnl_p->AddBdrFaceIntegrator(boundary, all);
 
@@ -2973,6 +3002,122 @@ TEST_CASE("DarcyNPCSolver::ArrayMult() agrees with Mult() in parallel",
       e -= Yblk[j];
       REQUIRE(e.Normlinf() == 0.0);
    }
+}
+
+TEST_CASE("A queued gradient correction is the integrator's own fold, in "
+          "parallel", "[DarcyForm][NonlinearDarcy][HDG][NPC][Parallel]")
+{
+   using namespace darcy_npc;
+
+   // ParReducedGradient() applies the queue too, and only a ParMesh reaches
+   // it. The fixture's face constraint is nonlinear, so this is
+   // LocalOpType::FullNL on the element loop, where the serial
+   // CorrectedGradient() case is PotNL on both routes. Element numbers are
+   // rank-local on both sides: the fold in the integrator is keyed on
+   // ElementTransformation::ElementNo, and the queue takes this rank's.
+   CAPTURE(Mpi::WorldSize());
+
+   int fold_el = -1;
+   DenseMatrix fold;
+   ParPedestalHDG R(8, 1, 0.05, 0.3, &fold_el, &fold);   // fold in integrator
+   ParPedestalHDG Q(8, 1, 0.05, 0.3);                    // fold queued
+   ParPedestalHDG U(8, 1, 0.05, 0.3);                    // never corrected
+   ParPedestalHDG *arms[3] = {&R, &Q, &U};
+
+   const int NE = R.mesh.GetNE();
+   REQUIRE(NE > 0);
+   const int nd = R.Wh.GetFE(0)->GetDof();
+
+   auto global_max = [](real_t v)
+   {
+      MPI_Allreduce(MPI_IN_PLACE, &v, 1, MPITypeMap<real_t>::mpi_type, MPI_MAX,
+                    MPI_COMM_WORLD);
+      return v;
+   };
+   auto diff = [](const Vector &a, const Vector &b, real_t &w, real_t *s)
+   {
+      REQUIRE(a.Size() == b.Size());
+      for (int i = 0; i < a.Size(); i++)
+      {
+         w = std::max(w, std::abs(a(i) - b(i)));
+         if (s) { *s = std::max(*s, std::abs(b(i))); }
+      }
+   };
+
+   real_t worst = 0., scale = 0., moved = 0., last = 0., last_scale = 0.;
+   int left_queued = 0;
+   const int steps = 2;
+   for (int k = 0; k <= steps; k++)
+   {
+      const bool corrected = (k < steps);
+      fold_el = corrected ? (3 + 5 * k) % NE : -1;
+      fold.SetSize(nd);
+      fold = 0.0;
+      if (corrected)
+      {
+         const int row = (1 + k) % nd;
+         for (int i = 0; i < nd; i++)
+         { fold(row, i) = 0.02 * (1 + k) * std::sin(0.9 * i + 0.4 * k + 0.3); }
+      }
+
+      Vector Sv[3], b_tr[3];
+      std::unique_ptr<BlockVector> dx[3];
+      for (int a = 0; a < 3; a++)
+      {
+         ParPedestalHDG &A = *arms[a];
+         DarcyHybridization &dh = *A.darcy.GetHybridization();
+         BlockVector b = A.load(), x = A.state();
+         BlockVector r(A.darcy.GetOffsets());
+         Vector r_tr;
+         dh.NPCResidual(b, x, A.X, r, r_tr);
+
+         if (corrected && a == 1) { dh.AddNextGradientCorrection(fold_el, fold); }
+         Operator &S = dh.NPCGradient(x, A.X);
+         left_queued += dh.NumNextGradientCorrections();
+
+         Vector v(S.Width());
+         for (int i = 0; i < v.Size(); i++) { v(i) = std::sin(0.37 * i + 0.2); }
+         Sv[a].SetSize(S.Height());
+         S.Mult(v, Sv[a]);
+
+         dh.NPCReduce(r, r_tr, b_tr[a]);
+         Vector dtr(b_tr[a].Size());
+         for (int i = 0; i < dtr.Size(); i++) { dtr(i) = std::cos(0.29 * i + 0.7); }
+         dx[a].reset(new BlockVector(A.darcy.GetOffsets()));
+         dh.NPCRecover(r, dtr, *dx[a]);
+      }
+
+      if (corrected)
+      {
+         diff(Sv[1], Sv[0], worst, &scale);
+         diff(b_tr[1], b_tr[0], worst, &scale);
+         diff(*dx[1], *dx[0], worst, &scale);
+         diff(Sv[2], Sv[0], moved, nullptr);
+         diff(b_tr[2], b_tr[0], moved, nullptr);
+         diff(*dx[2], *dx[0], moved, nullptr);
+      }
+      else
+      {
+         diff(Sv[1], Sv[2], last, &last_scale);
+         diff(b_tr[1], b_tr[2], last, &last_scale);
+         diff(*dx[1], *dx[2], last, &last_scale);
+      }
+
+      for (int a = 0; a < 3; a++) { arms[a]->sol *= 1.1; }
+   }
+
+   worst = global_max(worst);
+   scale = global_max(scale);
+   moved = global_max(moved);
+   last = global_max(last);
+   last_scale = global_max(last_scale);
+   CAPTURE(worst, scale, moved, last, last_scale, left_queued);
+   REQUIRE(left_queued == 0);
+   REQUIRE(scale > 0.0);
+   REQUIRE(worst < 1e-10 * scale);
+   REQUIRE(moved > 1e-4 * scale);
+   REQUIRE(last_scale > 0.0);
+   REQUIRE(last == 0.0);
 }
 
 #endif // MFEM_USE_MPI
