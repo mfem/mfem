@@ -848,6 +848,11 @@ int main(int argc, char *argv[])
             rc[j].SyncFromBlocks();
             rtc[j] = r_tr0;
             dxc[j].Update(darcy.GetOffsets());
+            // Touched before the timer, as a Newton's reused columns are.
+            // Fresh, the recover paid every page's first-touch fault, which
+            // serialises in the kernel: 7-12% of the recover at one thread
+            // and 30-35% at eight, enough to make it look the flatter half.
+            dxc[j] = 0.0;
             r_ptr[j] = &rc[j];
             rt_ptr[j] = &rtc[j];
             bt_ptr[j] = &btc[j];
@@ -898,6 +903,7 @@ int main(int argc, char *argv[])
                Bc[j](i) = sin(0.37 * i + 0.7 * j);
             }
             Xc[j].SetSize(block_offsets.Last());
+            Xc[j] = 0.0; // touched, as dxc above
             B_ptr[j] = &Bc[j];
             X_ptr[j] = &Xc[j];
          }
