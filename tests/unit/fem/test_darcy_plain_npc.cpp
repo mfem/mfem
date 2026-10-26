@@ -213,3 +213,36 @@ TEST_CASE("The caller-integrand NPC route solves what the element loop solves",
    REQUIRE(r.worst_r < 1e-10 * r.scale_r);
    REQUIRE(r.worst_y < 1e-10 * r.scale_y);
 }
+
+/** AddNextGradientCorrection(), asked for by meq for the border fold of their
+    bordered Newton. Their fold was a row added inside their integrator's
+    AssembleElementGrad(), so the arbiter is exactly that integrator. The
+    queued correction must solve what it solves on the element loop and on
+    the caller-integrand batched route, through the whole of
+    DarcyNPCSolver::ArrayMult(). Then the step with nothing queued must
+    solve what a hybridization that never queued anything solves: to the
+    bit on the element loop, because nothing in that step differs. */
+TEST_CASE("A queued gradient correction solves what the integrator's own fold "
+          "solves", "[DarcyHybridization][NPC][Batched][GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const bool batched_factor = GENERATE(false, true);
+   CAPTURE(order, batched_factor);
+   const darcy_plain_npc::CorrectedGradientOutcome r =
+      darcy_plain_npc::CorrectedGradient(order, batched_factor, 3, 3);
+   CAPTURE(r.worst_loop, r.worst_bat, r.scale, r.moved, r.last_loop,
+           r.last_bat, r.last_scale);
+   REQUIRE(r.took_gradient);
+   if (batched_factor) { REQUIRE(r.took_traversal); }
+   REQUIRE(r.left_queued == 0);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale > 0.0);
+   REQUIRE(r.worst_loop < 1e-10 * r.scale);
+   REQUIRE(r.worst_bat < 1e-10 * r.scale);
+   // The discriminator: without the correction the answer is far away, so
+   // a correction that never reached the factors cannot pass the two above.
+   REQUIRE(r.moved > 1e-4 * r.scale);
+   REQUIRE(r.last_scale > 0.0);
+   REQUIRE(r.last_loop == 0.0);
+   REQUIRE(r.last_bat < 1e-10 * r.last_scale);
+}

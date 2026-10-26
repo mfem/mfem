@@ -6687,6 +6687,77 @@ Operator &DarcyHybridization::GetGradient(const Vector &x) const
    return ReducedGradient(MultNlMode::Grad, x);
 }
 
+/** @brief `D[offset + k] += c[k]` for the @a c.Size() entries of one
+    element's block, run where @a use_dev says. A free function and not a
+    member, because nvcc refuses an extended lambda inside a private member
+    function. */
+static void HDGAddElementBlock(Vector &D, int offset, const Vector &c,
+                               bool use_dev)
+{
+   const int n = c.Size();
+   const auto d_c = c.Read(use_dev);
+   auto d_D = D.ReadWrite(use_dev) + offset;
+   mfem::forall_switch(use_dev, n, [=] MFEM_HOST_DEVICE (int k)
+   {
+      d_D[k] += d_c[k];
+   });
+}
+
+void DarcyHybridization::AddNextGradientCorrection(int el,
+                                                   const DenseMatrix &dD)
+{
+   MFEM_VERIFY(el >= 0 && el < fes_p.GetNE(),
+               "AddNextGradientCorrection(): element " << el
+               << " is not one of this mesh's " << fes_p.GetNE());
+   MFEM_VERIFY(dD.Height() == dD.Width(),
+               "AddNextGradientCorrection(): the block is " << dD.Height()
+               << "x" << dD.Width() << ", not square");
+   grad_corr_el.Append(el);
+   grad_corr_val.emplace_back(dD.Height() * dD.Width());
+   Vector &c = grad_corr_val.back();
+   c.UseDevice(true);
+   std::copy(dD.HostRead(), dD.HostRead() + c.Size(), c.HostWrite());
+}
+
+void DarcyHybridization::ApplyNextGradientCorrections(MultNlMode mode) const
+{
+   if (grad_corr_el.Size() == 0) { return; }
+
+   // Each check empties the queue before it fires, so that a caller who
+   // catches the error does not carry the corrections into the next step.
+   if (mode != MultNlMode::GradAtFields)
+   {
+      ClearNextGradientCorrections();
+      MFEM_ABORT("a gradient correction is consumed by NPCGradient() only");
+   }
+   if (lop_type == LocalOpType::FluxNL || Df_data.Size() == 0)
+   {
+      ClearNextGradientCorrections();
+      MFEM_ABORT("no assembled potential block for a gradient correction to "
+                 "join (LocalOpType::FluxNL, or no potential mass)");
+   }
+
+   // Run where D already is: on the device after NonlinearGradientBatched(),
+   // on the host after the element loop. HDGTraceEliminateRows() asks the same
+   // question for the same reason. Moving D for one block would be a
+   // whole-array transfer.
+   const bool use_dev = Df_data.GetMemory().DeviceIsValid();
+   for (int i = 0; i < grad_corr_el.Size(); i++)
+   {
+      const int el = grad_corr_el[i];
+      const int nd = Df_f_offsets[el+1] - Df_f_offsets[el];
+      if (grad_corr_val[i].Size() != nd*nd)
+      {
+         const int got = grad_corr_val[i].Size();
+         ClearNextGradientCorrections();
+         MFEM_ABORT("gradient correction on element " << el << " has " << got
+                    << " entries against the potential block's " << nd*nd);
+      }
+      HDGAddElementBlock(Df_data, Df_offsets[el], grad_corr_val[i], use_dev);
+   }
+   ClearNextGradientCorrections();
+}
+
 Operator &DarcyHybridization::ReducedGradient(MultNlMode mode,
                                               const Vector &x_tr,
                                               bool ad_external) const
@@ -6711,6 +6782,10 @@ Operator &DarcyHybridization::ReducedGradient(MultNlMode mode,
    // unknowns and the element loop reads VDOFs. This is the fourth site, and
    // the one the trunk does not have -- NPC reaches the gradient here.
    ParMultNL(mode, b, x_tr, y, ad_external);
+   // D is assembled on either route and not yet factored: the one point
+   // where a caller's correction can join it. See
+   // AddNextGradientCorrection().
+   ApplyNextGradientCorrections(mode);
 
    if (grad_mode == GradientMode::Assembled)
    {
@@ -10289,6 +10364,10 @@ Operator &DarcyHybridization::ParReducedGradient(MultNlMode mode,
    const BlockVector &b = (mode == MultNlMode::GradAtFields)
                           ? (ZeroLoad(zero_b, true), zero_b) : darcy_rhs;
    ParMultNL(mode, b, x_tr, y, ad_external);
+   // D is assembled on either route and not yet factored: the one point
+   // where a caller's correction can join it. See
+   // AddNextGradientCorrection().
+   ApplyNextGradientCorrections(mode);
 
    if (grad_mode == GradientMode::Assembled)
    {

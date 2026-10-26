@@ -980,6 +980,240 @@ inline CallerRouteOutcome CallerRoute(int order, int steps, int ncols)
    return out;
 }
 
+/** @brief CallerCubicNLF with a block added to ONE element's gradient, the
+    way meq added its border fold before AddNextGradientCorrection() existed:
+    inside AssembleElementGrad(), keyed on ElementTransformation::ElementNo.
+    Both pointers are BORROWED, so the case can move the fold between steps;
+    an element of -1 is no fold. */
+class CallerFoldedNLF : public CallerCubicNLF
+{
+   const int *fold_el;
+   const DenseMatrix *fold;
+public:
+   CallerFoldedNLF(real_t c_, const IntegrationRule *ir, const int *el,
+                   const DenseMatrix *dD)
+      : CallerCubicNLF(c_, ir), fold_el(el), fold(dD) { }
+   void AssembleElementGrad(const FiniteElement &el, ElementTransformation &Tr,
+                            const Vector &elfun, DenseMatrix &elmat) override
+   {
+      CallerCubicNLF::AssembleElementGrad(el, Tr, elfun, elmat);
+      if (Tr.ElementNo == *fold_el) { elmat += *fold; }
+   }
+};
+
+/// What a queued gradient correction gave against the integrator's own fold.
+struct CorrectedGradientOutcome
+{
+   bool took_gradient{}, took_traversal{};
+   /// Corrections still queued after an NPCGradient(), summed over calls.
+   int left_queued{};
+   int nonfinite{};
+   /// The corrected steps: each queued arm against the folded integrator.
+   real_t worst_loop{}, worst_bat{}, scale{};
+   /// The corrected steps: the uncorrected operator against the folded one.
+   real_t moved{};
+   /// The final step, nothing queued: each queued arm against an arm that
+   /// never queued anything.
+   real_t last_loop{}, last_bat{}, last_scale{};
+};
+
+/** @brief AddNextGradientCorrection() against the fold meq used to put in
+    its integrator, compared through what is SOLVED with the gradient:
+    DarcyNPCSolver::ArrayMult(), so NPCReduce(), the trace solve and
+    NPCRecover() all read the corrected factors.
+
+    Four hybridizations of one problem. `ref` carries the fold in its
+    integrator, on the element loop. `loop` and `bat` queue it: `loop` on the
+    element loop, `bat` on the caller-integrand batched gradient with
+    @a batched_factor choosing the local factorisation. `plain` never
+    corrects. Over @a steps steps the fold moves to another element, row and
+    weight each step, as meq's does. Then one more step queues nothing. That
+    step catches a correction that outlived its call. */
+inline CorrectedGradientOutcome CorrectedGradient(int order,
+                                                  bool batched_factor,
+                                                  int steps, int ncols)
+{
+   const real_t c = 0.35;
+   int fold_el = -1;
+   DenseMatrix fold;
+   struct Fx
+   {
+      std::unique_ptr<Mesh> mesh;
+      std::unique_ptr<L2_FECollection> u_coll, p_coll;
+      std::unique_ptr<DG_Interface_FECollection> t_coll;
+      std::unique_ptr<FiniteElementSpace> Vh, Wh, Mh;
+      std::unique_ptr<DarcyForm> darcy;
+      ConstantCoefficient one{1.0};
+      DarcyHybridization *dh{nullptr};
+      std::unique_ptr<BlockVector> x;
+      Vector x_tr;
+   };
+   auto build = [&](Fx &F, bool folded, bool batched)
+   {
+      const int dim = 2, n = 4;
+      F.mesh.reset(new Mesh(Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL,
+                                                  false, 0.8, 1.2)));
+      F.u_coll.reset(new L2_FECollection(order, dim, BasisType::GaussLobatto));
+      F.p_coll.reset(new L2_FECollection(order, dim));
+      F.t_coll.reset(new DG_Interface_FECollection(order, dim));
+      F.Vh.reset(new FiniteElementSpace(F.mesh.get(), F.u_coll.get(), dim));
+      F.Wh.reset(new FiniteElementSpace(F.mesh.get(), F.p_coll.get()));
+      F.Mh.reset(new FiniteElementSpace(F.mesh.get(), F.t_coll.get()));
+      F.darcy.reset(new DarcyForm(F.Vh.get(), F.Wh.get()));
+      F.darcy->GetFluxDivForm()->AddDomainIntegrator(
+         new VectorDivergenceIntegrator());
+      F.darcy->GetFluxDivForm()->AddBdrFaceIntegrator(
+         new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+      F.darcy->GetFluxMassForm()->AddDomainIntegrator(
+         new VectorMassIntegrator(F.one));
+      const IntegrationRule &ir = IntRules.Get(Geometry::SQUARE, 2 * order + 3);
+      F.darcy->GetPotentialMassNonlinearForm()->AddDomainIntegrator(
+         folded ? new CallerFoldedNLF(c, &ir, &fold_el, &fold)
+         : new CallerCubicNLF(c, &ir));
+      BilinearForm *M_p = F.darcy->GetPotentialMassForm();
+      M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+      M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+      Array<int> ess_flux;
+      F.darcy->EnableHybridization(F.Mh.get(), new NormalTraceJumpIntegrator(),
+                                   ess_flux);
+      F.dh = F.darcy->GetHybridization();
+      F.dh->EnableNPC();
+      if (batched)
+      { F.dh->SetLocalFactorMode(DarcyHybridization::LocalFactorMode::Batched); }
+      Array<int> all(F.mesh->bdr_attributes.Max());
+      all = 1;
+      F.dh->SetEssentialBC(all);
+      F.darcy->Assemble();
+      F.darcy->Finalize();
+      F.x.reset(new BlockVector(F.darcy->GetOffsets()));
+      for (int i = 0; i < F.x->Size(); i++)
+      { (*F.x)(i) = std::sin(0.71 * i + 0.5) + 0.5 * std::cos(0.113 * i); }
+      F.x_tr.SetSize(F.Mh->GetVSize());
+      for (int i = 0; i < F.x_tr.Size(); i++)
+      { F.x_tr(i) = std::sin(0.71 * i + 2.1) + 0.5 * std::cos(0.113 * i); }
+   };
+   Fx ref, loop, bat, plain;
+   build(ref, true, false);
+   build(loop, false, false);
+   build(bat, false, batched_factor);
+   build(plain, false, false);
+
+   const Array<int> &doffs = ref.darcy->GetOffsets();
+   const int nu = doffs[1], np = doffs[2] - doffs[1], nt = ref.x_tr.Size();
+   Array<int> offs({0, nu, nu + np, nu + np + nt}), loc_offs({0, nu, nu + np});
+   const int N = offs.Last();
+   const int NE = ref.mesh->GetNE();
+   const int nd = ref.Wh->GetFE(0)->GetDof();
+
+   std::vector<Vector> X(ncols), Y[4];
+   Array<const Vector *> XP(ncols);
+   Array<Vector *> YP[4];
+   for (int a = 0; a < 4; a++) { Y[a].resize(ncols); YP[a].SetSize(ncols); }
+   for (int j = 0; j < ncols; j++)
+   {
+      X[j].SetSize(N);
+      for (int i = 0; i < N; i++)
+      { X[j](i) = std::sin(0.37 * i + 1.7 * j) + 0.25 * (j + 1) * std::cos(0.11 * i); }
+      XP[j] = &X[j];
+      for (int a = 0; a < 4; a++)
+      {
+         Y[a][j].SetSize(N);
+         Y[a][j].UseDevice(a == 2);
+         YP[a][j] = &Y[a][j];
+      }
+   }
+
+   Fx *arms[4] = {&ref, &loop, &bat, &plain};
+   UMFPackSolver trace[4];
+   std::unique_ptr<DarcyNPCSolver> lin[4];
+   for (int a = 0; a < 4; a++) { lin[a].reset(new DarcyNPCSolver(trace[a])); }
+   BlockVector b(doffs), r(doffs);
+   b = 0.0;
+   Vector r_tr;
+
+   CorrectedGradientOutcome out;
+   auto worst = [](const Vector &got, const Vector &want, real_t &w, real_t *s)
+   {
+      for (int i = 0; i < want.Size(); i++)
+      {
+         w = std::max(w, std::abs(got(i) - want(i)));
+         if (s) { *s = std::max(*s, std::abs(want(i))); }
+      }
+   };
+   for (int k = 0; k <= steps; k++)
+   {
+      const bool corrected = (k < steps);
+      // meq's shape, kappa e_j b^T: one row of one element, re-decided every
+      // step. A transposed or misplaced block lands in another row.
+      fold_el = corrected ? (5 + 7 * k) % NE : -1;
+      fold.SetSize(nd);
+      fold = 0.0;
+      if (corrected)
+      {
+         const int row = (1 + 2 * k) % nd;
+         for (int i = 0; i < nd; i++)
+         { fold(row, i) = 0.02 * (1 + k) * std::sin(0.9 * i + 0.4 * k + 0.3); }
+      }
+
+      std::unique_ptr<DarcyNPCOperator::Jacobian> J[4];
+      for (int a = 0; a < 4; a++)
+      {
+         Fx &F = *arms[a];
+         if (a == 2)
+         {
+            F.dh->NPCResidual(b, *F.x, F.x_tr, r, r_tr,
+                              [c] MFEM_HOST_DEVICE (int, int, real_t, real_t,
+                                                    real_t u)
+            { return CallerLaw(u, c); });
+         }
+         else { F.dh->NPCResidual(b, *F.x, F.x_tr, r, r_tr); }
+
+         if (corrected && (a == 1 || a == 2))
+         { F.dh->AddNextGradientCorrection(fold_el, fold); }
+         Operator *S = nullptr;
+         if (a == 2)
+         {
+            S = &F.dh->NPCGradient(*F.x, F.x_tr,
+                                   [c] MFEM_HOST_DEVICE (int, int, real_t, real_t,
+                                                         real_t u)
+            { return CallerDLaw(u, c); });
+            out.took_gradient = F.dh->CanBatchNonlinearGradient();
+         }
+         else { S = &F.dh->NPCGradient(*F.x, F.x_tr); }
+         out.left_queued += F.dh->NumNextGradientCorrections();
+
+         J[a].reset(new DarcyNPCOperator::Jacobian(*F.dh, *S, offs, loc_offs));
+         lin[a]->SetOperator(*J[a]);
+         for (int j = 0; j < ncols; j++) { Y[a][j].Write(); }
+         lin[a]->ArrayMult(XP, YP[a]);
+         if (a == 2) { out.took_traversal = F.dh->CanBatchNPCTraversal(); }
+         for (int j = 0; j < ncols; j++)
+         {
+            Y[a][j].HostRead();
+            out.nonfinite += Y[a][j].CheckFinite();
+         }
+      }
+
+      for (int j = 0; j < ncols; j++)
+      {
+         if (corrected)
+         {
+            worst(Y[1][j], Y[0][j], out.worst_loop, &out.scale);
+            worst(Y[2][j], Y[0][j], out.worst_bat, nullptr);
+            worst(Y[3][j], Y[0][j], out.moved, nullptr);
+         }
+         else
+         {
+            worst(Y[1][j], Y[3][j], out.last_loop, &out.last_scale);
+            worst(Y[2][j], Y[3][j], out.last_bat, nullptr);
+         }
+      }
+
+      for (int a = 0; a < 4; a++) { *arms[a]->x *= 1.1; }
+   }
+   return out;
+}
+
 
 } // namespace darcy_plain_npc
 
