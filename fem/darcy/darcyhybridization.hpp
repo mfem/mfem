@@ -2996,7 +2996,26 @@ public:
        Measured on an RTX 2070 at meq's size (4802 triangles, k = 2, 14
        columns, 12 steps), the three changes of that commit together took
        host-to-device traffic from 669 MB to 271 MB with every output bitwise
-       unchanged. */
+       unchanged.
+
+       **@a leave names arrays the call does not touch at all**: neither made
+       readable nor taken over, so a device-only copy stays device-only. It
+       is for a site where no host code reads them before the next kernel,
+       and it moves the duty to sync onto whichever host reader does come.
+       One site uses it: ComputeH() after the fully batched gradient leaves
+       #LB_FLUX, #LB_POT and #LB_FACTORS, i.e. A's and D's factors and their
+       pivots. Their only host readers are the per-element MultInv() and
+       MultInvBlocked(), and every loop that calls one now syncs first
+       (MultNL() already did; ReduceRHS(), ComputeSolution(), NPCReduce() and
+       NPCRecover(), both overloads each, on their per-element branches). On
+       the batched branches nothing on the host reads them: the next readers
+       are MultInvBatched() and the next factorisation. meq measured the
+       readback this removes at 24 MB of 38 MB down over a run (4848
+       triangles, k = 2, 12 gradients): D's factors at every gradient and A's
+       once. The face blocks, Ct and Bf are still read, because
+       ReduceRHS()'s and ReconstructTotalFlux()'s face loops index them raw
+       on every route; dropping the whole call faults there under
+       Device("debug"). */
    enum LocalBlockSet : unsigned
    {
       LB_NONE    = 0,
@@ -3007,7 +3026,8 @@ public:
       LB_FACTORS = 1u << 4,  ///< Af_ipiv, Df_ipiv, Sf_data, Sf_ipiv
       LB_ALL     = 0x1fu
    };
-   void SyncLocalBlocksToHost(unsigned own = LB_ALL) const;
+   void SyncLocalBlocksToHost(unsigned own = LB_ALL,
+                              unsigned leave = LB_NONE) const;
 
    /** @brief Choose how the element-local blocks A and D are factored.
        LocalFactorMode::Serial by default, so nothing existing changes.
