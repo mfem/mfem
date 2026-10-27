@@ -3743,6 +3743,16 @@ struct DarcyHybridization::CondensationCache
    Vector bt_Hconst;     ///< (T, T) per element, -C A^-1 C^T only
    Array<char> bt_filled;///< per element; a chunk fills its own slice
 
+   /** @brief ComputeH()'s batched face map, BuildElementHFaceMap() with H.
+
+       Kept because nothing it is built from moves between gradients: na, nd
+       and the Ct, E and H offsets are fixed until Reset(), which drops this
+       cache. It is built on the host and read by kernels, so building it per
+       gradient was an upload per gradient as well (meq: 174,528 B a gradient
+       at 4848 triangles, k = 2). @a fm_na is 0 until it has been built. */
+   Array<int> face_map;
+   int fm_na = 0, fm_nd = 0, fm_nf = 0, fm_nc = 0;
+
    /// Size the batched slices for this mesh, once; @a T is nf*nc.
    void SizeBatched(int NE, int nd, int T)
    {
@@ -6201,7 +6211,10 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
    // ComputeElementH() after the factorisation into five BatchedLinAlg calls
    // and four gather/pack kernels per chunk -- see ComputeElementsHBatched().
    int na = 0, nd = 0, nf = 0, nc = 0;
-   Array<int> face_map;
+   // The cache's when there is one, which is every Gradient pass that
+   // assembles -- the only mode that runs more than once per Finalize().
+   Array<int> face_map_local;
+   Array<int> &face_map = cc ? cc->face_map : face_map_local;
    bool batched_asm = false;
    if (prefactored && assemble)
    {
@@ -6219,10 +6232,25 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
       // and the batched pass gathers C for every face into one tensor and
       // contracts it -- there is no per-row omission in it. Refused rather
       // than taught; the per-element loop below does the work.
-      batched_asm = (na > 0 && nd > 0) && !HasTraceBCFaces() &&
-                    BuildElementHFaceMap(na, nd,
-                                         mode == ComputeHMode::Gradient,
-                                         nf, nc, face_map);
+      batched_asm = (na > 0 && nd > 0) && !HasTraceBCFaces();
+      if (batched_asm && cc && cc->fm_na == na && cc->fm_nd == nd)
+      {
+         nf = cc->fm_nf;
+         nc = cc->fm_nc;
+      }
+      else if (batched_asm)
+      {
+         batched_asm = BuildElementHFaceMap(na, nd,
+                                            mode == ComputeHMode::Gradient,
+                                            nf, nc, face_map);
+         if (batched_asm && cc)
+         {
+            cc->fm_na = na;
+            cc->fm_nd = nd;
+            cc->fm_nf = nf;
+            cc->fm_nc = nc;
+         }
+      }
    }
 
    if (prefactored && !batched_asm)
