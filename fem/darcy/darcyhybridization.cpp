@@ -2446,8 +2446,11 @@ void DarcyHybridization::BuildElementDofMaps() const
    el_p_dofs.UseDevice(true);
 }
 
-void DarcyHybridization::SyncLocalBlocksToHost(unsigned own) const
+void DarcyHybridization::SyncLocalBlocksToHost(unsigned own,
+                                               unsigned leave) const
 {
+   MFEM_ASSERT(!(own & leave), "an array cannot be both owned and left");
+
    // The OFFSET arrays as well as the data, and they are the sharper half.
    // The batched element mass hands these straight to a kernel, so
    // Array<int>::Read() -- whose default is on_dev = true -- marks them valid
@@ -2478,10 +2481,12 @@ void DarcyHybridization::SyncLocalBlocksToHost(unsigned own) const
    // Only what @a own names, though: a sync followed by READERS alone leaves
    // the device copies valid, so the next kernel need not upload what no one
    // touched. See the declaration for the sites and the rule that makes it
-   // safe.
-   auto sync = [own](unsigned set, auto &a)
+   // safe. And not at all what @a leave names, whose host readers sync for
+   // themselves. The offsets above are synced whatever it says: the batched
+   // branches' host face loops index them too.
+   auto sync = [own, leave](unsigned set, auto &a)
    {
-      if (!a.Size()) { return; }
+      if (!a.Size() || (leave & set)) { return; }
       if (own & set) { a.HostReadWrite(); }
       else { a.HostRead(); }
    };
@@ -3758,6 +3763,16 @@ struct DarcyHybridization::CondensationCache
    Vector bt_CAiBt;      ///< (T, nd) per element
    Vector bt_Hconst;     ///< (T, T) per element, -C A^-1 C^T only
    Array<char> bt_filled;///< per element; a chunk fills its own slice
+
+   /** @brief ComputeH()'s batched face map, BuildElementHFaceMap() with H.
+
+       Kept because nothing it is built from moves between gradients: na, nd
+       and the Ct, E and H offsets are fixed until Reset(), which drops this
+       cache. It is built on the host and read by kernels, so building it per
+       gradient was an upload per gradient as well (meq: 174,528 B a gradient
+       at 4848 triangles, k = 2). @a fm_na is 0 until it has been built. */
+   Array<int> face_map;
+   int fm_na = 0, fm_nd = 0, fm_nf = 0, fm_nc = 0;
 
    /// Size the batched slices for this mesh, once; @a T is nf*nc.
    void SizeBatched(int NE, int nd, int T)
@@ -6250,7 +6265,10 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
    // ComputeElementH() after the factorisation into five BatchedLinAlg calls
    // and four gather/pack kernels per chunk -- see ComputeElementsHBatched().
    int na = 0, nd = 0, nf = 0, nc = 0;
-   Array<int> face_map;
+   // The cache's when there is one, which is every Gradient pass that
+   // assembles -- the only mode that runs more than once per Finalize().
+   Array<int> face_map_local;
+   Array<int> &face_map = cc ? cc->face_map : face_map_local;
    bool batched_asm = false;
    if (prefactored && assemble)
    {
@@ -6268,10 +6286,25 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
       // and the batched pass gathers C for every face into one tensor and
       // contracts it -- there is no per-row omission in it. Refused rather
       // than taught; the per-element loop below does the work.
-      batched_asm = (na > 0 && nd > 0) && !HasTraceBCFaces() &&
-                    BuildElementHFaceMap(na, nd,
-                                         mode == ComputeHMode::Gradient,
-                                         nf, nc, face_map);
+      batched_asm = (na > 0 && nd > 0) && !HasTraceBCFaces();
+      if (batched_asm && cc && cc->fm_na == na && cc->fm_nd == nd)
+      {
+         nf = cc->fm_nf;
+         nc = cc->fm_nc;
+      }
+      else if (batched_asm)
+      {
+         batched_asm = BuildElementHFaceMap(na, nd,
+                                            mode == ComputeHMode::Gradient,
+                                            nf, nc, face_map);
+         if (batched_asm && cc)
+         {
+            cc->fm_na = na;
+            cc->fm_nd = nd;
+            cc->fm_nf = nf;
+            cc->fm_nc = nc;
+         }
+      }
    }
 
    if (prefactored && !batched_asm)
@@ -6440,7 +6473,14 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
       // It used to, and on the fully batched NPC route the next batched
       // solve then uploaded A's factors, the Schur block and both pivot
       // arrays that no one had written (meq: about twice per Newton step).
-      SyncLocalBlocksToHost(LB_NONE);
+      //
+      // **Nor does it read the factors back.** Their only host readers are
+      // the per-element MultInv() and MultInvBlocked(), whose loops sync for
+      // themselves; on the batched branches the next reader is a kernel.
+      // meq: 24 MB of a run's 38 MB down, D's factors at every gradient and
+      // A's once. The face blocks are still read: ReduceRHS() and
+      // ReconstructTotalFlux() index them raw on every route.
+      SyncLocalBlocksToHost(LB_NONE, LB_FLUX | LB_POT | LB_FACTORS);
    }
 
    // Everything past here finalizes the assembled matrix, and there is none
@@ -10178,6 +10218,9 @@ void DarcyHybridization::ReduceRHS(const BlockVector &b_t, Vector &b_tr) const
    // the same face loop in the same order over the same colouring.
    Vector u_all, p_all;
    const bool batched_solve = CanBatchLocalSolve();
+   // MultInv() reads the factors raw, and ComputeH()'s batched branch
+   // leaves them where they are. See SyncLocalBlocksToHost().
+   if (!batched_solve) { SyncLocalBlocksToHost(LB_NONE); }
    if (batched_solve)
    {
       const int na = Af_f_offsets.Last(), nd = Df_f_offsets.Last();
@@ -10992,6 +11035,9 @@ void DarcyHybridization::NPCReduce(const BlockVector &r, const Vector &r_tr,
    // answers out of the blocked vectors instead of calling MultInv().
    Vector du_all, dp_all;
    const bool batched_solve = CanBatchLocalSolve();
+   // MultInv() reads the factors raw, and ComputeH()'s batched branch
+   // leaves them where they are. See SyncLocalBlocksToHost().
+   if (!batched_solve) { SyncLocalBlocksToHost(LB_NONE); }
    if (batched_solve)
    {
       Vector ru_all(Af_f_offsets.Last()), rp_all(Df_f_offsets.Last());
@@ -11178,6 +11224,9 @@ void DarcyHybridization::NPCRecover(const BlockVector &r, const Vector &dtr,
    // reason: here the face terms build the local right-hand side BEFORE the
    // solve, so every element's has to be in before any of them can be solved.
    const bool batched_solve = CanBatchLocalSolve();
+   // MultInv() reads the factors raw, and ComputeH()'s batched branch
+   // leaves them where they are. See SyncLocalBlocksToHost().
+   if (!batched_solve) { SyncLocalBlocksToHost(LB_NONE); }
    Vector ru_all, rp_all, du_all, dp_all;
    if (batched_solve)
    {
@@ -11384,6 +11433,9 @@ void DarcyHybridization::NPCReduce(const Array<const BlockVector *> &r,
    // dofs. **This overload is the one a bordered Newton spends its time in**:
    // the traversal is O(elements x columns) where the integrator-bound legs
    // are O(elements), so the columns multiply this loop and nothing else.
+   // MultInvBlocked() reads the factors raw, and ComputeH()'s batched
+   // branch leaves them where they are. See SyncLocalBlocksToHost().
+   SyncLocalBlocksToHost(LB_NONE);
    const bool threaded = ThreadHostLoops();
    if (threaded) { BuildElementColouring(); }
    const int npasses = threaded ? colour_offsets.Size() - 1 : 1;
@@ -11529,6 +11581,9 @@ void DarcyHybridization::NPCRecover(const Array<const BlockVector *> &r,
    // there is nothing to colour. **This overload is where a bordered Newton's
    // recovery cost lives** -- it is O(elements x columns) against the
    // integrator-bound legs' O(elements).
+   // MultInvBlocked() reads the factors raw, and ComputeH()'s batched
+   // branch leaves them where they are. See SyncLocalBlocksToHost().
+   SyncLocalBlocksToHost(LB_NONE);
    const bool threaded = CanThreadFieldLoop();
    ThreadedExceptionTrap trap;
 #ifdef MFEM_USE_OPENMP
@@ -11681,6 +11736,9 @@ void DarcyHybridization::ComputeSolution(const BlockVector &b_t,
    // the blocked vectors, solve them all at once, then scatter. The face
    // arithmetic itself is the same in both routes.
    const bool batched_solve = CanBatchLocalSolve();
+   // MultInv() reads the factors raw, and ComputeH()'s batched branch
+   // leaves them where they are. See SyncLocalBlocksToHost().
+   if (!batched_solve) { SyncLocalBlocksToHost(LB_NONE); }
    Vector bu_all, bp_all, u_all, p_all;
    if (batched_solve)
    {
