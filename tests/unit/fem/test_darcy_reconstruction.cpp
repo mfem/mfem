@@ -1273,11 +1273,18 @@ void SolveAndReconstruct(Mesh &mesh, int order, Shape shape, Both &out)
    FiniteElementSpace fes_t(&mesh, &trace_coll);
    darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
    DarcyHybridization *dh = darcy.GetHybridization();
-   // As meq does. Without it, B's boundary face integrator registers a
-   // boundary flux constraint with no trace datum behind it, and the
-   // per-element reconstruction's local problems come out singular -- p* of
-   // order 1e14 on the boundary elements, from either route -- so the
-   // comparison would be between two answers to nothing.
+   // As meq does. Without it, B's boundary face integrator puts a ZERO-FLUX
+   // constraint on every boundary face, and with no trace datum anywhere the
+   // GLOBAL problem is a pure Neumann one whose source does not integrate to
+   // zero: singular, and with no solution. Measured at k = 0, 3x3 triangles:
+   // UMFPack's rcond is 2e-15 and it returns |p_h| = 2.4e15 with a residual
+   // of 2.6, without failing. Both reconstructions then post-process that
+   // faithfully -- each element's local matrix is the same, condition about
+   // 4e2, either way, and the 1e15 arrives through the closure's element
+   // average -- so the comparison would be between two answers to nothing.
+   //
+   // An earlier version of this note blamed the reconstruction's local
+   // problems for being singular. They are not; the solve was.
    dh->SetEssentialBC(bdr);
    darcy.Assemble();
 
