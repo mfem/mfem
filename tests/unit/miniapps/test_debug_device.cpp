@@ -2598,6 +2598,101 @@ TEST_CASE("The linear route's batched trace matrix keeps its essential rows "
    }
 }
 
+/**
+ * @brief The batched reconstruction and the batched flux constraint under a
+ * device, against the per-element routes, with every output read back only
+ * through HostRead().
+ *
+ * Under Device("debug") a raw host access to device-valid memory faults, so
+ * this is what checks the flags the new routes leave: C built by a kernel in
+ * ConstructC() (DarcyHybridization::SetDefaultAssemblyMode(Batched) makes
+ * Init() take it) and then read raw by the host loops that follow, and the
+ * total flux and the three enriched fields the reconstruction kernels write.
+ * The per-element reconstruction runs AFTER the batched one from the same
+ * object, so it also reads a C that a kernel wrote.
+ */
+TEST_CASE("The batched reconstruction under a device", "[DebugDevice]")
+{
+   using AM = DarcyHybridization::AssemblyMode;
+   const int order = GENERATE(1, 2);
+   CAPTURE(order);
+
+   const AM saved = DarcyHybridization::GetDefaultAssemblyMode();
+   DarcyHybridization::SetDefaultAssemblyMode(AM::Batched);
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 3, Element::TRIANGLE, true, 1.0, 1.0);
+   mesh.Transform([](const Vector &x, Vector &y)
+   {
+      y = x;
+      y(0) += 0.1 * x(1) * x(1);
+   });
+   const int dim = mesh.Dimension();
+   L2_FECollection u_coll(order, dim), p_coll(order, dim);
+   FiniteElementSpace fes_u(&mesh, &u_coll, dim), fes_p(&mesh, &p_coll);
+   FunctionCoefficient R([](const Vector &x) { return 1.0 + x(0); });
+
+   DarcyForm darcy(&fes_u, &fes_p);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(R));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   Array<int> bdr(mesh.bdr_attributes.Max());
+   bdr = 1;
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)), bdr);
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(R, 2.0));
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(R, 2.0), bdr);
+
+   Array<int> ess;
+   DG_Interface_FECollection trace_coll(order, dim);
+   FiniteElementSpace fes_t(&mesh, &trace_coll);
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   DarcyHybridization *h = darcy.GetHybridization();
+   REQUIRE(h->CanBatchConstraintAssembly());
+   h->SetEssentialBC(bdr);
+   darcy.Assemble();
+
+   BlockVector x(darcy.GetOffsets());
+   x.Randomize(1);
+   Vector X(fes_t.GetVSize());
+   X.Randomize(2);
+
+   GridFunction ut[2], u[2], p[2], tr[2];
+   for (int arm = 0; arm < 2; arm++)
+   {
+      h->SetAssemblyMode(arm ? AM::Serial : AM::Batched);
+      REQUIRE_NOTHROW(darcy.Reconstruct(x, X, ut[arm], u[arm], p[arm],
+                                        tr[arm]));
+      if (arm == 0)
+      {
+         REQUIRE(h->CanBatchReconstructTotalFlux(*ut[0].FESpace()));
+         REQUIRE(darcy.CanBatchReconstruction(ut[0], u[0], p[0], tr[0]));
+      }
+   }
+   DarcyHybridization::SetDefaultAssemblyMode(saved);
+
+   auto same = [](const GridFunction &a, const GridFunction &b)
+   {
+      REQUIRE(a.Size() == b.Size());
+      const real_t *pa = a.HostRead(), *pb = b.HostRead();
+      real_t scale = 0.0, diff = 0.0;
+      for (int i = 0; i < a.Size(); i++)
+      {
+         REQUIRE(std::isfinite(pa[i]));
+         scale = std::max(scale, std::abs(pb[i]));
+         diff = std::max(diff, std::abs(pa[i] - pb[i]));
+      }
+      CAPTURE(diff, scale);
+      REQUIRE(scale > 0.0);
+      REQUIRE(diff <= 1e-11 * scale);
+   };
+   same(ut[0], ut[1]);
+   same(u[0], u[1]);
+   same(p[0], p[1]);
+   same(tr[0], tr[1]);
+}
+
 int main(int argc, char *argv[])
 {
    Device device("debug");
