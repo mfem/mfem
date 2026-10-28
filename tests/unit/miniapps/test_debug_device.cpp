@@ -2615,34 +2615,61 @@ TEST_CASE("The batched reconstruction under a device", "[DebugDevice]")
 {
    using AM = DarcyHybridization::AssemblyMode;
    const int order = GENERATE(1, 2);
-   CAPTURE(order);
+   // meq's configuration as well: R the first component of the mesh's own
+   // nodes, read by a GridFunctionCoefficient ON THE DEVICE, and a tau rule,
+   // so that the one-sided face matrices, the element mass and the
+   // constraint's normals all take their device weights and geometry -- and
+   // the host code after them still finds what it reads.
+   const bool meq = GENERATE(false, true);
+   CAPTURE(order, meq);
 
    const AM saved = DarcyHybridization::GetDefaultAssemblyMode();
    DarcyHybridization::SetDefaultAssemblyMode(AM::Batched);
 
    Mesh mesh = Mesh::MakeCartesian2D(4, 3, Element::TRIANGLE, true, 1.0, 1.0);
+   if (meq) { mesh.EnsureNodes(); }
    mesh.Transform([](const Vector &x, Vector &y)
    {
       y = x;
       y(0) += 0.1 * x(1) * x(1);
    });
+   if (meq)
+   {
+      // R = 1 + x as a coordinate, so that both arms carry the same R.
+      mesh.Transform([](const Vector &x, Vector &y) { y = x; y(0) += 1.0; });
+   }
    const int dim = mesh.Dimension();
    L2_FECollection u_coll(order, dim), p_coll(order, dim);
    FiniteElementSpace fes_u(&mesh, &u_coll, dim), fes_p(&mesh, &p_coll);
-   FunctionCoefficient R([](const Vector &x) { return 1.0 + x(0); });
+   FunctionCoefficient R_fn([](const Vector &x) { return 1.0 + x(0); });
+   GridFunctionCoefficient R_gf(mesh.GetNodes(), 1);
+   Coefficient &R = meq ? (Coefficient&)R_gf : (Coefficient&)R_fn;
+   HDGStabilizationRule rule;
+   rule.c0 = 2.0;
+   rule.coord = 0;
+   rule.floor = 1.3;
+   HDGRuleStabilization tau(rule);
 
    DarcyForm darcy(&fes_u, &fes_p);
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(R));
+   auto *mass = new VectorMassIntegrator(R);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(mass);
    MixedBilinearForm *B = darcy.GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    Array<int> bdr(mesh.bdr_attributes.Max());
    bdr = 1;
    B->AddBdrFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)), bdr);
-   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
-      new HDGDiffusionIntegrator(R, 2.0));
-   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
-      new HDGDiffusionIntegrator(R, 2.0), bdr);
+   auto *face_i = new HDGDiffusionIntegrator(R, 2.0);
+   auto *face_b = new HDGDiffusionIntegrator(R, 2.0);
+   if (meq)
+   {
+      face_i->SetStabilization(tau);
+      face_b->SetStabilization(tau);
+   }
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(face_i);
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(face_b, bdr);
+   REQUIRE(HDGFaceWeightsOnDevice(*face_i, fes_p) == meq);
+   REQUIRE(HDGElementMassOnDevice(*mass, fes_u) == meq);
 
    Array<int> ess;
    DG_Interface_FECollection trace_coll(order, dim);
