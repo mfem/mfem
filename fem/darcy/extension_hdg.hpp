@@ -354,8 +354,12 @@ class VertexConePath : public TransferPath
    /// supplied one, the cone @f$C(x)@f$ as a centre angle and half width.
    /// Returns false if no ray reached @f$\Gamma@f$ even after the admissible
    /// fan was widened.
+   /// @a counts accumulates the widened, cone-restricted and tighter tallies
+   /// for this vertex, in that order, so that several vertices can be searched
+   /// at once without sharing the members they end up in.
    bool VertexDirection(const Vector &x, const Array<real_t> &normals,
-                        real_t cone_centre, real_t cone_half, Vector &t);
+                        real_t cone_centre, real_t cone_half, Vector &t,
+                        int counts[3]) const;
 
 public:
    /** @param mesh_           the mesh of @f$D_h@f$.
@@ -374,11 +378,21 @@ public:
                               measured rather than stylistic** -- see the note
                               above the class. It needs the mesh to be a
                               SubMesh with a live parent; given anything else
-                              there is no cone whatever this says. */
+                              there is no cone whatever this says.
+       @param phi_thread_safe_ the caller's PROMISE that @a phi_ may be
+                              called from several threads at once. With it,
+                              and with OpenMP and no Device configured, the
+                              per-vertex search -- the ray fans and their
+                              root finds, which is where the constructor's
+                              time goes -- runs threaded. The answer is the
+                              same either way: each vertex is searched alone
+                              and the tallies are summed after. Off by
+                              default, because nothing here can check it. */
    VertexConePath(const Mesh &mesh_, int gamma_h_attr, PositionFunction phi_,
                   real_t search_length_, int n_rays_ = 16, int n_keep_ = 3,
                   int search_steps_ = 32, real_t tol_ = 1e-13,
-                  int max_iter_ = 100, bool use_cone_ = false);
+                  int max_iter_ = 100, bool use_cone_ = false,
+                  bool phi_thread_safe_ = false);
 
    using TransferPath::Endpoint;
 
@@ -1368,10 +1382,19 @@ void ExtensionBoundaryQuadrature(
     @param extra_refine how many times to refine the sampling lattice; 0 tests
                         the vertices only, which is exact for a convex
                         @f$\Omega@f$.
+    @param phi_thread_safe the caller's PROMISE that @a phi may be called from
+                        several threads at once. With it, and with OpenMP and
+                        no Device configured, the element loop runs threaded:
+                        every element is decided alone, so the marker and the
+                        count are those of the serial loop. On a mesh with
+                        nodes the lattice is mapped through
+                        Mesh::GetElementTransformation(), which writes the
+                        nodal space's shared DofTransformation, so there the
+                        loop stays serial whenever @a extra_refine >= 1.
     @returns the number of elements selected. */
 int MarkLevelSetSubdomain(const Mesh &mesh, const PositionFunction &phi,
                           real_t offset, Array<int> &marker,
-                          int extra_refine = 0);
+                          int extra_refine = 0, bool phi_thread_safe = false);
 
 /** @brief The selection above, followed by the removal of every element that
     would give @f$\Gamma_h@f$ a face whose paths run too close to its plane.
@@ -1397,13 +1420,16 @@ int MarkLevelSetSubdomain(const Mesh &mesh, const PositionFunction &phi,
     LevelSetPath and TiltedPath wrapping either of them can be used.
     VertexConePath cannot, being defined face by face on @f$D_h@f$ itself.
     In one dimension there is no such face, and this is the other overload.
+    @a phi_thread_safe reaches the first selection only; the sweeps evaluate
+    the paths through the mesh's shared face transformation and stay serial.
 
     @returns the number of elements selected. Check the outcome with
     CheckPathAngles(): if @a max_sweeps ran out, some faces may remain. */
 int MarkLevelSetSubdomain(const Mesh &mesh, const PositionFunction &phi,
                           real_t offset, Array<int> &marker,
                           const TransferPath &path, real_t min_cos,
-                          int extra_refine = 0, int max_sweeps = 20);
+                          int extra_refine = 0, int max_sweeps = 20,
+                          bool phi_thread_safe = false);
 
 /// What CheckPathAngles() found.
 struct PathAngleReport

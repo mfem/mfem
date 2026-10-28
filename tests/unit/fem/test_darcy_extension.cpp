@@ -14,6 +14,9 @@
 
 #include <memory>
 #include <complex>
+#ifdef MFEM_USE_OPENMP
+#include <omp.h>
+#endif
 
 using namespace mfem;
 
@@ -3413,6 +3416,105 @@ TEST_CASE("Extension from subdomains: the projected lifting does not see a "
       CAPTURE(plain, proj);
       REQUIRE(proj == MFEM_Approx(plain, 1e-10));
    }
+}
+
+/// A level set that is NOT convex -- a disc with a five-fold ripple -- so that
+/// the refined lattice decides elements the vertices alone would have taken.
+real_t RipplePhi(const Vector &x)
+{
+   const real_t dx = x(0) - 0.5, dy = x(1) - 0.5;
+   const real_t r = std::sqrt(dx * dx + dy * dy), th = std::atan2(dy, dx);
+   return r - (0.38 + 0.05 * std::sin(5. * th));
+}
+
+/**
+ * @brief The level-set setup, threaded on the caller's promise, gives the
+ * serial answer exactly.
+ *
+ * MarkLevelSetSubdomain() and VertexConePath's constructor run their element
+ * and vertex loops threaded when the caller passes `phi_thread_safe` and the
+ * build has OpenMP and no Device. Every iteration is decided alone, so the
+ * answer must be IDENTICAL, not close: the same marker and count, the same
+ * tallies, and every face's endpoint bit for bit.
+ *
+ * In a build without OpenMP the flag changes nothing and this compares the
+ * serial loops with themselves; it is a test only where OpenMP is on, which
+ * neither HDG tree is. It was run in one that is (see the commit).
+ */
+TEST_CASE("The level-set setup threads to the serial answer",
+          "[DarcyExtension]")
+{
+#ifdef MFEM_USE_OPENMP
+   const int saved_threads = omp_get_max_threads();
+   omp_set_num_threads(4);
+#endif
+   const int n = 60;
+   Mesh bg = Mesh::MakeCartesian2D(n, n, Element::TRIANGLE);
+
+   Array<int> m_serial;
+   for (int refine : {0, 2})
+   {
+      CAPTURE(refine);
+      Array<int> m0, m1;
+      const int c0 = MarkLevelSetSubdomain(bg, RipplePhi, 0., m0, refine);
+      const int c1 = MarkLevelSetSubdomain(bg, RipplePhi, 0., m1, refine,
+                                           true);
+      REQUIRE(c0 > 0);
+      REQUIRE(c1 == c0);
+      REQUIRE(m1.Size() == m0.Size());
+      int differ = 0;
+      for (int i = 0; i < m0.Size(); i++) { differ += (m0[i] != m1[i]); }
+      REQUIRE(differ == 0);
+      m_serial = m0;
+   }
+
+   for (int i = 0; i < bg.GetNE(); i++)
+   {
+      bg.SetAttribute(i, m_serial[i] ? 1 : 2);
+   }
+   bg.SetAttributes();
+   Array<int> domain_attr(1);
+   domain_attr[0] = 1;
+   SubMesh D_h = SubMesh::CreateFromDomain(bg, domain_attr);
+   REQUIRE(D_h.bdr_attributes.Size() == 1);
+   const int ga = D_h.bdr_attributes.Max();
+
+   for (bool cone : {false, true})
+   {
+      CAPTURE(cone);
+      VertexConePath p0(D_h, ga, RipplePhi, 4.0 / n, 16, 3, 32, 1e-13, 100,
+                        cone);
+      VertexConePath p1(D_h, ga, RipplePhi, 4.0 / n, 16, 3, 32, 1e-13, 100,
+                        cone, true);
+      REQUIRE(p0.NumVertices() > 0);
+      REQUIRE(p1.NumVertices() == p0.NumVertices());
+      REQUIRE(p1.NumWidened() == p0.NumWidened());
+      REQUIRE(p1.NumConeRestricted() == p0.NumConeRestricted());
+      REQUIRE(p1.NumTighter() == p0.NumTighter());
+      if (cone) { REQUIRE(p0.NumConeRestricted() > 0); }
+
+      const IntegrationRule &ir = IntRules.Get(Geometry::SEGMENT, 3);
+      Vector x0, x1;
+      int faces = 0, differ = 0;
+      for (int be = 0; be < D_h.GetNBE(); be++)
+      {
+         if (D_h.GetBdrAttribute(be) != ga) { continue; }
+         FaceElementTransformations *FTr = D_h.GetBdrFaceTransformations(be);
+         if (!FTr) { continue; }
+         faces++;
+         for (int q = 0; q < ir.GetNPoints(); q++)
+         {
+            p0.Endpoint(*FTr, ir.IntPoint(q), x0);
+            p1.Endpoint(*FTr, ir.IntPoint(q), x1);
+            for (int d = 0; d < 2; d++) { differ += (x0(d) != x1(d)); }
+         }
+      }
+      REQUIRE(faces > 0);
+      REQUIRE(differ == 0);
+   }
+#ifdef MFEM_USE_OPENMP
+   omp_set_num_threads(saved_threads);
+#endif
 }
 
 } // namespace darcy_extension

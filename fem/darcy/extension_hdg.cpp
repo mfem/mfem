@@ -17,11 +17,61 @@
 
 #include <algorithm>
 #include <array>
+#include <exception>
 #include <map>
 #include <vector>
 
 namespace mfem
 {
+
+namespace
+{
+
+/** @brief Whether the level-set setup loops below may run threaded.
+
+    The caller's promise about @a phi first, since nothing here can audit a
+    std::function. Then OpenMP, without which a pragma is a serial loop. Then
+    no Device: MFEM's memory bookkeeping is live only when one is configured,
+    and it is not thread-safe -- a Vector allocated inside the region would
+    reach it. A threaded element loop under Device("debug") was measured to
+    abort in MmuHostMemorySpace::Dealloc for exactly that reason, on the NPC
+    branch. And, where the loop maps reference points through
+    Mesh::GetElementTransformation(), no nodes: with nodes that call reads
+    them through the nodal space's one-argument GetElementVDofs(), which
+    writes the space's shared DofTransformation. */
+bool LevelSetLoopsThread(const Mesh &mesh, bool phi_thread_safe,
+                         bool maps_points)
+{
+#ifdef MFEM_USE_OPENMP
+   if (!phi_thread_safe) { return false; }
+   if (Device::Allows(Backend::DEVICE_MASK)) { return false; }
+   if (maps_points && mesh.GetNodes()) { return false; }
+   return true;
+#else
+   (void)mesh; (void)phi_thread_safe; (void)maps_points;
+   return false;
+#endif
+}
+
+/** @brief The first exception thrown inside an OpenMP region, carried out of
+    it. A throw may not leave the region -- it is std::terminate, even with
+    the region's `if` false -- so each iteration catches, the first is kept,
+    and it is rethrown after the region closes. */
+struct LevelSetLoopTrap
+{
+   std::exception_ptr first;
+   void Capture()
+   {
+#ifdef MFEM_USE_OPENMP
+      #pragma omp critical (LevelSetLoopTrap)
+#endif
+      { if (!first) { first = std::current_exception(); } }
+   }
+   void Rethrow() { if (first) { std::rethrow_exception(first); } }
+};
+
+} // namespace
+
 
 void TransferPath::Endpoint(FaceElementTransformations &FTr,
                             const IntegrationPoint &ip, Vector &xbar) const
@@ -226,7 +276,8 @@ void LevelSetPath::Endpoint(const Vector &x, const Vector &n,
 VertexConePath::VertexConePath(const Mesh &mesh_, int gamma_h_attr,
                                PositionFunction phi_, real_t search_length_,
                                int n_rays_, int n_keep_, int search_steps_,
-                               real_t tol_, int max_iter_, bool use_cone_)
+                               real_t tol_, int max_iter_, bool use_cone_,
+                               bool phi_thread_safe_)
    : mesh(&mesh_), phi(std::move(phi_)), search_length(search_length_),
      n_rays(n_rays_), n_keep(n_keep_), search_steps(search_steps_),
      max_iter(max_iter_), tol(tol_)
@@ -289,22 +340,39 @@ VertexConePath::VertexConePath(const Mesh &mesh_, int gamma_h_attr,
       const Mesh &bg = *sub->GetParent();
       const Array<int> &pv = sub->GetParentVertexIDMap();
 
-      // Background edges incident on each parent vertex, once.
-      std::map<int, std::vector<int>> edges_at;
+      // Background edges incident on each parent vertex, once, as a flat
+      // vertex-to-edge table: two passes over the edges in edge order, so each
+      // vertex lists its edges in the order the std::map this replaces did.
+      // That map cost a node allocation per vertex of the WHOLE background --
+      // 244k elements in meq's case -- to serve the few Gamma_h touches.
+      const int nbv = bg.GetNV();
+      Array<int> eoff(nbv + 1), eat;
+      eoff = 0;
       Array<int> ev;
       for (int e = 0; e < bg.GetNEdges(); e++)
       {
          const_cast<Mesh &>(bg).GetEdgeVertices(e, ev);
-         edges_at[ev[0]].push_back(e);
-         edges_at[ev[1]].push_back(e);
+         eoff[ev[0] + 1]++;
+         eoff[ev[1] + 1]++;
+      }
+      eoff.PartialSum();
+      eat.SetSize(eoff[nbv]);
+      {
+         Array<int> fill(eoff);
+         for (int e = 0; e < bg.GetNEdges(); e++)
+         {
+            const_cast<Mesh &>(bg).GetEdgeVertices(e, ev);
+            eat[fill[ev[0]]++] = e;
+            eat[fill[ev[1]]++] = e;
+         }
       }
 
       for (auto &kv : vertex_normals)
       {
          const int sv = kv.first;
          if (sv >= pv.Size()) { continue; }
-         auto it = edges_at.find(pv[sv]);
-         if (it == edges_at.end()) { continue; }
+         const int bv = pv[sv];
+         if (eoff[bv + 1] == eoff[bv]) { continue; }
 
          const real_t *c = bg.GetVertex(pv[sv]);
          const Array<real_t> &ns = kv.second;
@@ -315,8 +383,9 @@ VertexConePath::VertexConePath(const Mesh &mesh_, int gamma_h_attr,
          // uses, applied to the background's own edges rather than to a
          // continuum of angles.
          std::vector<real_t> ang;
-         for (int e : it->second)
+         for (int ei = eoff[bv]; ei < eoff[bv + 1]; ei++)
          {
+            const int e = eat[ei];
             const_cast<Mesh &>(bg).GetEdgeVertices(e, ev);
             const int other = (ev[0] == pv[sv]) ? ev[1] : ev[0];
             const real_t *o = bg.GetVertex(other);
@@ -363,21 +432,74 @@ VertexConePath::VertexConePath(const Mesh &mesh_, int gamma_h_attr,
 
    n_gamma_h_vertices = (int)vertex_normals.size();
 
-   // A direction at each of those vertices.
-   std::map<int, std::array<real_t, 2>> vertex_tangent;
-   Vector x(2), t(2);
+   // A direction at each of those vertices. This is where the constructor's
+   // time goes -- a fan of rays per vertex, each a march and a root find
+   // through the level set -- and each vertex is searched alone, so with the
+   // caller's promise about phi it runs threaded. The vertices are taken out
+   // of the map first because an OpenMP loop wants an index; the maps are
+   // only READ inside the region. The tallies VertexDirection() keeps are
+   // per thread and summed after, and a vertex that finds no ray is reported
+   // after the region, since nothing may be thrown out of one.
+   std::vector<int> vlist;
+   std::vector<const Array<real_t>*> nlist;
+   vlist.reserve(vertex_normals.size());
+   nlist.reserve(vertex_normals.size());
    for (auto &kv : vertex_normals)
    {
-      const real_t *c = m.GetVertex(kv.first);
-      x(0) = c[0]; x(1) = c[1];
-      real_t cc = 0., ch = -1.;
-      auto ic = vertex_cone.find(kv.first);
-      if (ic != vertex_cone.end()) { cc = ic->second[0]; ch = ic->second[1]; }
-      MFEM_VERIFY(VertexDirection(x, kv.second, cc, ch, t),
-                  "no ray from the vertex (" << x(0) << ", " << x(1)
+      vlist.push_back(kv.first);
+      nlist.push_back(&kv.second);
+   }
+   const int nvx = (int)vlist.size();
+   std::vector<std::array<real_t, 2>> tv(nvx);
+   std::vector<char> found(nvx, 0);
+   int widened = 0, coned = 0, tighter = 0;
+   const bool threaded = LevelSetLoopsThread(m, phi_thread_safe_, false);
+   (void)threaded;   // read only by the pragma
+   LevelSetLoopTrap trap;
+#ifdef MFEM_USE_OPENMP
+   #pragma omp parallel if (threaded) reduction(+:widened, coned, tighter)
+#endif
+   {
+      Vector xv(2), tt(2);
+      int counts[3] = {0, 0, 0};
+#ifdef MFEM_USE_OPENMP
+      // Dynamic: a vertex whose fan has to be widened costs several times
+      // one that does not, and they cluster where Gamma_h is rough.
+      #pragma omp for schedule(dynamic, 16)
+#endif
+      for (int k = 0; k < nvx; k++)
+      {
+         try
+         {
+            const real_t *c = m.GetVertex(vlist[k]);
+            xv(0) = c[0]; xv(1) = c[1];
+            real_t cc = 0., ch = -1.;
+            auto ic = vertex_cone.find(vlist[k]);
+            if (ic != vertex_cone.end()) { cc = ic->second[0]; ch = ic->second[1]; }
+            found[k] = VertexDirection(xv, *nlist[k], cc, ch, tt, counts) ? 1 : 0;
+            if (found[k]) { tv[k] = {{tt(0), tt(1)}}; }
+         }
+         catch (...) { trap.Capture(); }
+      }
+      widened += counts[0];
+      coned += counts[1];
+      tighter += counts[2];
+   }
+   trap.Rethrow();
+   n_widened += widened;
+   n_coned += coned;
+   n_tighter += tighter;
+
+   std::map<int, std::array<real_t, 2>> vertex_tangent;
+   Vector x(2);
+   for (int k = 0; k < nvx; k++)
+   {
+      const real_t *c = m.GetVertex(vlist[k]);
+      MFEM_VERIFY(found[k],
+                  "no ray from the vertex (" << c[0] << ", " << c[1]
                   << ") of Gamma_h reaches Gamma within the search length "
                   << search_length);
-      vertex_tangent[kv.first] = {{t(0), t(1)}};
+      vertex_tangent[vlist[k]] = tv[k];
    }
 
    // Per face, those two tangents in the order its reference coordinate visits
@@ -421,7 +543,8 @@ VertexConePath::VertexConePath(const Mesh &mesh_, int gamma_h_attr,
 bool VertexConePath::VertexDirection(const Vector &x,
                                      const Array<real_t> &normals,
                                      real_t cone_centre, real_t cone_half,
-                                     Vector &t)
+                                     Vector &t,
+                                     int counts[3]) const
 {
    const int m = normals.Size() / 2;
    MFEM_VERIFY(m >= 1, "a vertex of Gamma_h with no face");
@@ -471,10 +594,10 @@ bool VertexConePath::VertexDirection(const Vector &x,
    // below deliberately leave both behind.
    if (cone_half > 0.)
    {
-      if (half_width <= 0. || cone_half < half_width) { n_tighter++; }
+      if (half_width <= 0. || cone_half < half_width) { counts[2]++; }
       centre_angle = cone_centre;
       half_width = cone_half;
-      n_coned++;
+      counts[1]++;
    }
 
    // A vertex ON Gamma -- where Gamma meets the background's boundary, or
@@ -545,7 +668,7 @@ bool VertexConePath::VertexDirection(const Vector &x,
          const real_t len = t.Norml2();
          if (len <= 0.) { continue; }
          t /= len;
-         if (pass > 0) { n_widened++; }
+         if (pass > 0) { counts[0]++; }
          return true;
       }
 
@@ -561,7 +684,7 @@ bool VertexConePath::VertexDirection(const Vector &x,
       }
       if (hits.empty()) { continue; }
 
-      if (pass > 0) { n_widened++; }
+      if (pass > 0) { counts[0]++; }
 
       std::sort(hits.begin(), hits.end(),
                 [](const std::pair<real_t, std::array<real_t, 2>> &a,
@@ -1428,7 +1551,8 @@ void ExtensionBoundaryQuadrature(
 }
 
 int MarkLevelSetSubdomain(const Mesh &mesh, const PositionFunction &phi,
-                          real_t offset, Array<int> &marker, int extra_refine)
+                          real_t offset, Array<int> &marker, int extra_refine,
+                          bool phi_thread_safe)
 {
    const int NE = mesh.GetNE();
    const int sdim = mesh.SpaceDimension();
@@ -1436,37 +1560,73 @@ int MarkLevelSetSubdomain(const Mesh &mesh, const PositionFunction &phi,
    marker.SetSize(NE);
    marker = 0;
 
-   Array<int> vert;
-   Vector x(sdim);
-   IsoparametricTransformation Tr;
-   int count = 0;
-
-   for (int i = 0; i < NE; i++)
+   // The sampling lattices, one per element geometry, refined BEFORE the loop.
+   // GeometryRefiner::Refine() is a critical section in a thread-safe build
+   // and a race in any other, and its answer depends on the geometry alone,
+   // so there is nothing to refine per element.
+   std::array<RefinedGeometry*, Geometry::NUM_GEOMETRIES> lattice{};
+   if (extra_refine >= 1)
    {
-      bool inside = true;
-
-      mesh.GetElementVertices(i, vert);
-      for (int v = 0; v < vert.Size() && inside; v++)
+      for (int g = 0; g < Geometry::NUM_GEOMETRIES; g++)
       {
-         const real_t *c = mesh.GetVertex(vert[v]);
-         for (int d = 0; d < sdim; d++) { x(d) = c[d]; }
-         if (phi(x) > -offset) { inside = false; }
-      }
-
-      if (inside && extra_refine >= 1)
-      {
-         RefinedGeometry *RefG =
-            GlobGeometryRefiner.Refine(mesh.GetElementGeometry(i), extra_refine);
-         mesh.GetElementTransformation(i, &Tr);
-         for (int q = 0; q < RefG->RefPts.GetNPoints() && inside; q++)
+         const Geometry::Type gt = Geometry::Type(g);
+         if (Geometry::Dimension[g] == mesh.Dimension() && mesh.HasGeometry(gt))
          {
-            Tr.Transform(RefG->RefPts.IntPoint(q), x);
-            if (phi(x) > -offset) { inside = false; }
+            lattice[g] = GlobGeometryRefiner.Refine(gt, extra_refine);
          }
       }
-
-      if (inside) { marker[i] = 1; count++; }
    }
+
+   const bool threaded =
+      LevelSetLoopsThread(mesh, phi_thread_safe, extra_refine >= 1);
+   (void)threaded;   // read only by the pragma
+   int count = 0;
+   LevelSetLoopTrap trap;
+
+   // Every element is decided alone and writes only its own marker, so the
+   // threaded loop is the serial one with its iterations reordered.
+#ifdef MFEM_USE_OPENMP
+   #pragma omp parallel if (threaded) reduction(+:count)
+#endif
+   {
+      Array<int> vert;
+      Vector x(sdim);
+      IsoparametricTransformation Tr;
+
+#ifdef MFEM_USE_OPENMP
+      #pragma omp for schedule(static)
+#endif
+      for (int i = 0; i < NE; i++)
+      {
+         try
+         {
+            bool inside = true;
+
+            mesh.GetElementVertices(i, vert);
+            for (int v = 0; v < vert.Size() && inside; v++)
+            {
+               const real_t *c = mesh.GetVertex(vert[v]);
+               for (int d = 0; d < sdim; d++) { x(d) = c[d]; }
+               if (phi(x) > -offset) { inside = false; }
+            }
+
+            if (inside && extra_refine >= 1)
+            {
+               RefinedGeometry *RefG = lattice[mesh.GetElementGeometry(i)];
+               mesh.GetElementTransformation(i, &Tr);
+               for (int q = 0; q < RefG->RefPts.GetNPoints() && inside; q++)
+               {
+                  Tr.Transform(RefG->RefPts.IntPoint(q), x);
+                  if (phi(x) > -offset) { inside = false; }
+               }
+            }
+
+            if (inside) { marker[i] = 1; count++; }
+         }
+         catch (...) { trap.Capture(); }
+      }
+   }
+   trap.Rethrow();
 
    return count;
 }
@@ -1475,9 +1635,11 @@ int MarkLevelSetSubdomain(const Mesh &mesh, const PositionFunction &phi,
 int MarkLevelSetSubdomain(const Mesh &mesh, const PositionFunction &phi,
                           real_t offset, Array<int> &marker,
                           const TransferPath &path, real_t min_cos,
-                          int extra_refine, int max_sweeps)
+                          int extra_refine, int max_sweeps,
+                          bool phi_thread_safe)
 {
-   int count = MarkLevelSetSubdomain(mesh, phi, offset, marker, extra_refine);
+   int count = MarkLevelSetSubdomain(mesh, phi, offset, marker, extra_refine,
+                                     phi_thread_safe);
    const int sdim = mesh.SpaceDimension();
    if (sdim == 1 || mesh.Dimension() != sdim) { return count; }
 
