@@ -1412,10 +1412,14 @@ TEST_CASE("The batched reconstruction reproduces the per-element one",
       y(1) += 0.05 * x(0) * x(0);
    });
 
+   REQUIRE(mesh.GetNodes() == nullptr);
    Both b;
    SolveAndReconstruct(mesh, order, shape, b);
    REQUIRE(b.ut_taken);
    REQUIRE(b.fp_taken);
+   // The batched routes left the mesh without nodes, as the per-element ones
+   // do; see HDGElementGeometry.
+   REQUIRE(mesh.GetNodes() == nullptr);
 
    const real_t tol = 1e-11;
    CHECK(RelDiff(b.ut[0], b.ut[1]) < tol);

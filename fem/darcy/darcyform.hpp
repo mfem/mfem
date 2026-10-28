@@ -346,7 +346,7 @@ protected:
        and HDGElementDivBatched() on the enriched spaces, the constraint from
        HDGNormalTraceJumpBatched() and the potential constraint from
        HDGFaceSideBatched() for every (element, face) pair, the right-hand
-       side and the closure from reference tables and GeometricFactors, and
+       side and the closure from reference tables and HDGElementGeometry, and
        BatchedLinAlg's LU. In chunks bounded in reals, because every local
        matrix at once is 1.4 GB on meq's largest mesh.
 

@@ -13100,10 +13100,12 @@ bool DarcyHybridization::ReconstructTotalFluxBatched(const BlockVector &sol,
             for (int a = 0; a < NDUT; a++) { pvm[q + NQM * (a + NDUT * d)] = v(a, d); }
       }
    }
-   const GeometricFactors *gb = mesh.GetGeometricFactors(
-                                   irb, GeometricFactors::JACOBIANS | GeometricFactors::DETERMINANTS);
-   const GeometricFactors *gm = mesh.GetGeometricFactors(
-                                   irm, GeometricFactors::JACOBIANS | GeometricFactors::DETERMINANTS);
+   // Not Mesh::GetGeometricFactors(), which would add nodes to a mesh
+   // without them; see HDGElementGeometry.
+   const int gflags = GeometricFactors::JACOBIANS
+                      | GeometricFactors::DETERMINANTS;
+   const HDGElementGeometry gb(mesh, irb, gflags);
+   const HDGElementGeometry gm(mesh, irm, gflags);
 
    Array<int> ut_evd(NE * NDUT);
    for (int z = 0; z < NE; z++)
@@ -13114,7 +13116,7 @@ bool DarcyHybridization::ReconstructTotalFluxBatched(const BlockVector &sol,
    Vector scratch(NE * (NDUT * NDUT + NDUT));
    scratch.UseDevice(true);
    HDGTotalFluxElements(NE, ND, dim, NDUT, nid, NQB, NQM, wb, wm, su, vb, vm,
-                        gb->J, gb->detJ, gm->J, gm->detJ, u_vd, ut_evd, sol_u,
+                        gb.J(), gb.DetJ(), gm.J(), gm.DetJ(), u_vd, ut_evd, sol_u,
                         scratch, ut);
    return true;
 }

@@ -619,8 +619,15 @@ TEST_CASE("The batched HDG element mass assembles the per-element blocks",
    mesh_b.Transform(warp);
 
    Outcome ref, got;
+   REQUIRE(mesh_b.GetNodes() == nullptr);
    AssembleGradient(mesh_a, order, FaceTerm::Diffusion, AM::Serial, ref, mass);
    AssembleGradient(mesh_b, order, FaceTerm::Diffusion, AM::Batched, got, mass);
+   // The batched route left the caller's mesh as the per-element route does.
+   // It used to take its geometry from Mesh::GetGeometricFactors(), which
+   // adds nodes to a mesh without them; see HDGElementGeometry for what that
+   // moved in meq's mirror solve.
+   REQUIRE(mesh_a.GetNodes() == nullptr);
+   REQUIRE(mesh_b.GetNodes() == nullptr);
 
    // The flux kernel was taken, and the potential one exactly when there is a
    // potential mass domain integrator to take. Without this the comparison
@@ -651,6 +658,73 @@ TEST_CASE("The batched HDG element mass assembles the per-element blocks",
    const real_t scale = ref.data.Normlinf();
    CAPTURE(d.Normlinf(), scale);
    REQUIRE(d.Normlinf() <= 1e-14 * scale);
+}
+
+/**
+ * @brief HDGElementGeometry gives the element transformation's own Jacobians
+ * and determinants, with nodes or without, and adds no nodes.
+ *
+ * Without nodes it maps vertices itself, so a wrong index into the vertex
+ * table or the derivative table would show here on a warped mesh, where no two
+ * elements share a Jacobian. With nodes it hands back GeometricFactors.
+ */
+TEST_CASE("The batched element geometry is the element transformation's",
+          "[DarcyHybridization][BatchedLinAlg][GPU]")
+{
+   const int kind = GENERATE(0, 1, 2, 3);
+   const bool nodes = GENERATE(false, true);
+   const char *names[4] = {"triangles", "quadrilaterals", "tetrahedra",
+                           "hexahedra"
+                          };
+   CAPTURE(names[kind], nodes);
+
+   Mesh mesh = (kind == 0) ? Mesh::MakeCartesian2D(4, 3, Element::TRIANGLE)
+               : (kind == 1) ? Mesh::MakeCartesian2D(4, 3, Element::QUADRILATERAL)
+               : (kind == 2) ? Mesh::MakeCartesian3D(2, 3, 2, Element::TETRAHEDRON)
+               : Mesh::MakeCartesian3D(2, 3, 2, Element::HEXAHEDRON);
+   const int dim = mesh.Dimension();
+   mesh.Transform([](const Vector &x, Vector &y)
+   {
+      y = x;
+      y(0) += 0.15 * x(0) * x(1);
+      y(1) += 0.1 * x(0) * x(0);
+   });
+   if (nodes) { mesh.EnsureNodes(); }
+   REQUIRE((mesh.GetNodes() != nullptr) == nodes);
+
+   const IntegrationRule &ir =
+      IntRules.Get(mesh.GetElementBaseGeometry(0), 4);
+   const int NQ = ir.GetNPoints(), NE = mesh.GetNE();
+   const HDGElementGeometry geom(mesh, ir, GeometricFactors::JACOBIANS |
+                                 GeometricFactors::DETERMINANTS);
+   REQUIRE((mesh.GetNodes() != nullptr) == nodes);
+
+   REQUIRE(geom.J().Size() == NQ * dim * dim * NE);
+   REQUIRE(geom.DetJ().Size() == NQ * NE);
+   const auto J = Reshape(geom.J().HostRead(), NQ, dim, dim, NE);
+   const auto W = Reshape(geom.DetJ().HostRead(), NQ, NE);
+   real_t dJ = 0.0, dW = 0.0, sJ = 0.0, sW = 0.0;
+   for (int e = 0; e < NE; e++)
+   {
+      ElementTransformation *T = mesh.GetElementTransformation(e);
+      for (int q = 0; q < NQ; q++)
+      {
+         T->SetIntPoint(&ir.IntPoint(q));
+         const DenseMatrix &Jt = T->Jacobian();
+         for (int i = 0; i < dim; i++)
+            for (int j = 0; j < dim; j++)
+            {
+               dJ = std::max(dJ, std::abs(Jt(i, j) - J(q, i, j, e)));
+               sJ = std::max(sJ, std::abs(Jt(i, j)));
+            }
+         dW = std::max(dW, std::abs(T->Weight() - W(q, e)));
+         sW = std::max(sW, std::abs(T->Weight()));
+      }
+   }
+   CAPTURE(dJ, sJ, dW, sW);
+   REQUIRE(sJ > 0.0);
+   REQUIRE(dJ <= 4 * std::numeric_limits<real_t>::epsilon() * sJ);
+   REQUIRE(dW <= 4 * std::numeric_limits<real_t>::epsilon() * sW);
 }
 
 /** Reduce a LINEAR problem with essential flux values, and hand back the
