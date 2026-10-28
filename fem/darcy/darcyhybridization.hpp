@@ -4708,9 +4708,10 @@ public:
        the VALUE-mapped trace one has the transformation weight cancel between
        the map and the measure, so every face of one geometry has that matrix.
 
-       The element pass takes its geometry from Mesh::GetGeometricFactors()
-       and its shapes from reference tables, so nothing in it is a host loop
-       over elements but the index maps.
+       The element pass takes its geometry from HDGElementGeometry and its
+       shapes from reference tables, so nothing in it is a host loop over
+       elements but the index maps and, on a mesh without nodes, the packing
+       of each element's vertices.
 
        Leaves @a ut wherever the kernels ran -- on the device under one -- and
        returns false, having done nothing, unless

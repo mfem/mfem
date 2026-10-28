@@ -2201,6 +2201,129 @@ bool HDGAffine(const Mesh &mesh, Geometry::Type g)
 
 } // namespace
 
+namespace
+{
+
+/// HDGElementGeometry's kernel, a free function because nvcc refuses an
+/// extended lambda inside a constructor.
+void HDGVertexGeometryKernel(int NQ, int NV, int sdim, int dim, int NE,
+                             const Vector &dsh, const Vector &X, Vector &J,
+                             Vector &detJ, bool want_J, bool want_det)
+{
+   const auto d_ds = Reshape(dsh.Read(), NQ, NV, dim);
+   const auto d_X = Reshape(X.Read(), sdim, NV, NE);
+   real_t *d_J = want_J ? J.Write() : nullptr;
+   real_t *d_det = want_det ? detJ.Write() : nullptr;
+   const int nq = NQ, nv = NV, sd = sdim, d = dim;
+   mfem::forall(NQ * NE, [=] MFEM_HOST_DEVICE (int qe)
+   {
+      const int q = qe % nq, e = qe / nq;
+      // Column-major sd x d, as DenseMatrix holds dFdx. Each entry summed
+      // over the vertices from zero in order, as kernels::AddMult() does.
+      real_t Jq[9];
+      for (int j = 0; j < d; j++)
+         for (int i = 0; i < sd; i++)
+         {
+            real_t s = 0.0;
+            for (int k = 0; k < nv; k++) { s += d_ds(q, k, j) * d_X(i, k, e); }
+            Jq[i + sd * j] = s;
+         }
+      if (d_J)
+      {
+         for (int j = 0; j < d; j++)
+            for (int i = 0; i < sd; i++)
+            {
+               d_J[q + nq * (i + sd * (j + d * e))] = Jq[i + sd * j];
+            }
+      }
+      if (d_det)
+      {
+         // DenseMatrix::Weight()'s expressions, case by case.
+         const real_t *m = Jq;
+         real_t w;
+         if (sd == d && d == 1) { w = m[0]; }
+         else if (sd == d && d == 2) { w = m[0] * m[3] - m[1] * m[2]; }
+         else if (sd == d && d == 3)
+         {
+            w = m[0] * (m[4] * m[8] - m[5] * m[7]) +
+                m[3] * (m[2] * m[7] - m[1] * m[8]) +
+                m[6] * (m[1] * m[5] - m[2] * m[4]);
+         }
+         else if (d == 1 && sd == 2) { w = sqrt(m[0] * m[0] + m[1] * m[1]); }
+         else if (d == 1)
+         {
+            w = sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+         }
+         else
+         {
+            const real_t E = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
+            const real_t G = m[3] * m[3] + m[4] * m[4] + m[5] * m[5];
+            const real_t F = m[0] * m[3] + m[1] * m[4] + m[2] * m[5];
+            w = sqrt(E * G - F * F);
+         }
+         d_det[qe] = w;
+      }
+   });
+}
+
+} // namespace
+
+HDGElementGeometry::HDGElementGeometry(Mesh &mesh, const IntegrationRule &ir,
+                                       int flags)
+{
+   if (mesh.GetNodes())
+   {
+      gf = mesh.GetGeometricFactors(ir, flags);
+      return;
+   }
+
+   const int NE = mesh.GetNE(), NQ = ir.GetNPoints();
+   const int sdim = mesh.SpaceDimension(), dim = mesh.Dimension();
+   const bool want_J = (flags & GeometricFactors::JACOBIANS);
+   const bool want_det = (flags & GeometricFactors::DETERMINANTS);
+   J_.UseDevice(true);
+   detJ_.UseDevice(true);
+   if (want_J) { J_.SetSize(NQ * sdim * dim * NE); }
+   if (want_det) { detJ_.SetSize(NQ * NE); }
+   if (NE == 0 || !(want_J || want_det)) { return; }
+   MFEM_VERIFY(mesh.GetNumGeometries(dim) == 1,
+               "one element geometry, as the batched kernels require");
+   MFEM_VERIFY(sdim == dim || (sdim == 2 && dim == 1) ||
+               (sdim == 3 && dim <= 2), "unsupported dimensions");
+
+   // The reference derivatives of the transformation element, one table, and
+   // every element's vertices, which is all Mesh::GetPointMatrix() reads.
+   const FiniteElement &tfe =
+      *mesh.GetTransformationFEforElementType(mesh.GetElementType(0));
+   const int NV = tfe.GetDof();
+   Vector dsh(NQ * NV * dim), X(sdim * NV * NE);
+   dsh.UseDevice(true);
+   X.UseDevice(true);
+   {
+      DenseMatrix ds(NV, dim);
+      real_t *pd = dsh.HostWrite();
+      for (int q = 0; q < NQ; q++)
+      {
+         tfe.CalcDShape(ir.IntPoint(q), ds);
+         for (int j = 0; j < dim; j++)
+            for (int k = 0; k < NV; k++) { pd[q + NQ * (k + NV * j)] = ds(k, j); }
+      }
+      real_t *px = X.HostWrite();
+      for (int e = 0; e < NE; e++)
+      {
+         const int *v = mesh.GetElement(e)->GetVertices();
+         for (int k = 0; k < NV; k++)
+         {
+            const real_t *x = mesh.GetVertex(v[k]);
+            for (int i = 0; i < sdim; i++) { px[i + sdim * (k + NV * e)] = x[i]; }
+         }
+      }
+   }
+
+   HDGVertexGeometryKernel(NQ, NV, sdim, dim, NE, dsh, X, J_, detJ_,
+                           want_J, want_det);
+}
+
 bool HDGFaceSpacesCanBatch(const FiniteElementSpace &tr_fes,
                            const FiniteElementSpace &el_fes)
 {
@@ -3298,7 +3421,8 @@ void HDGElementMassBatched(const FiniteElementSpace &fes,
       const int WK = MQ ? VD * VD : (VQ ? VD : 1);
       // And whether the host need be involved at all: without a coefficient,
       // or with a constant one, a weight is ip.weight * det J, and det J
-      // comes from GeometricFactors -- computed wherever the mesh's nodes are.
+      // comes from HDGElementGeometry, computed wherever the mesh's nodes or
+      // vertices are.
       auto *cq = dynamic_cast<ConstantCoefficient*>(Q);
       const bool geom_only = !MQ && !VQ && (!Q || cq);
 
@@ -3320,8 +3444,10 @@ void HDGElementMassBatched(const FiniteElementSpace &fes,
          }
          if (geom_only)
          {
-            const GeometricFactors *geom =
-               mesh->GetGeometricFactors(ir, GeometricFactors::DETERMINANTS);
+            // Not Mesh::GetGeometricFactors(), which would add nodes to a
+            // mesh without them; see HDGElementGeometry.
+            const HDGElementGeometry geom(*mesh, ir,
+                                          GeometricFactors::DETERMINANTS);
             Vector wq(NQ);
             wq.UseDevice(true);
             {
@@ -3329,7 +3455,7 @@ void HDGElementMassBatched(const FiniteElementSpace &fes,
                for (int q = 0; q < NQ; q++) { pq[q] = ir.IntPoint(q).weight; }
             }
             const real_t c = cq ? cq->constant : 1.0;
-            const auto d_det = Reshape(geom->detJ.Read(), NQ, NE);
+            const auto d_det = Reshape(geom.DetJ().Read(), NQ, NE);
             const real_t *d_wq = wq.Read();
             real_t *d_wt = wt.Write();
             const int nq = NQ;
@@ -3685,9 +3811,9 @@ void HDGElementDivBatched(const FiniteElementSpace &trial_fes,
       // WITHOUT a coefficient, on a VALUE-mapped test space of full dimension
       // -- every Darcy divergence form in the tree -- nothing per element is
       // needed from the host: the trial gradients are a reference table
-      // times adj(J), and J comes from GeometricFactors, computed wherever
-      // the mesh's nodes are. The host-packed route below it uploaded
-      // NE*NQ*NDU*SDIM gradients, 264 MB on meq's enriched flux.
+      // times adj(J), and J comes from HDGElementGeometry, computed wherever
+      // the mesh's nodes or vertices are. The host-packed route below it
+      // uploaded NE*NQ*NDU*SDIM gradients, 264 MB on meq's enriched flux.
       if (!Q && DIM == SDIM && (DIM == 2 || DIM == 3)
           && fp0.GetMapType() == FiniteElement::VALUE)
       {
@@ -3712,9 +3838,8 @@ void HDGElementDivBatched(const FiniteElementSpace &trial_fes,
                for (int i = 0; i < NDP; i++) { pp[q + NQ * i] = shape(i); }
             }
          }
-         const GeometricFactors *geom =
-            mesh->GetGeometricFactors(ir, GeometricFactors::JACOBIANS);
-         const auto d_J = Reshape(geom->J.Read(), NQ, DIM, DIM, NE);
+         const HDGElementGeometry geom(*mesh, ir, GeometricFactors::JACOBIANS);
+         const auto d_J = Reshape(geom.J().Read(), NQ, DIM, DIM, NE);
          const auto d_ds = Reshape(dsh.Read(), NQ, NDU, DIM);
          const auto d_ps = Reshape(psh.Read(), NQ, NDP);
          const real_t *d_wq = wq.Read();

@@ -3074,10 +3074,10 @@ bool DarcyForm::ReconstructFluxAndPotBatched(
          for (int i = 0; i < NPC; i++) { ppcc[q + NQC * i] = s(i); }
       }
    }
-   const GeometricFactors *ge =
-      mesh.GetGeometricFactors(ire, GeometricFactors::DETERMINANTS);
-   const GeometricFactors *gc =
-      mesh.GetGeometricFactors(irc, GeometricFactors::DETERMINANTS);
+   // Not Mesh::GetGeometricFactors(), which would add nodes to a mesh
+   // without them; see HDGElementGeometry.
+   const HDGElementGeometry ge(mesh, ire, GeometricFactors::DETERMINANTS);
+   const HDGElementGeometry gc(mesh, irc, GeometricFactors::DETERMINANTS);
 
    // ---- Assemble, factor, solve and store, a chunk of elements at a time.
    // The local matrices are N^2 each -- 1764 reals at k = 2 in 2-D -- so all
@@ -3096,8 +3096,8 @@ bool DarcyForm::ReconstructFluxAndPotBatched(
       rhs.SetSize(N * nc);
       HDGReconAssemble(z0, nc, NU, NP, NFE, TRD, TRUT, NDUT, NPC, have_pot,
                        Mu, Bd,
-                       Ct, Pf, side, NQE, we, phe, dve, ge->detJ, NQF, wf, trf,
-                       utf, NQC, wc, phc, pcc, gc->detJ, ut_evd, ut_fvd, pc_vd,
+                       Ct, Pf, side, NQE, we, phe, dve, ge.DetJ(), NQF, wf, trf,
+                       utf, NQC, wc, phc, pcc, gc.DetJ(), ut_evd, ut_fvd, pc_vd,
                        ut, pc, A, rhs);
       BatchedLinAlg::LUFactor(A, piv);
       BatchedLinAlg::LUSolve(A, piv, rhs);

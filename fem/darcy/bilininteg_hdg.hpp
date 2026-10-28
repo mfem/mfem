@@ -508,6 +508,47 @@ void HDGFaceScatterBatched(const FiniteElementSpace &tr_fes,
     including the vdim > 1 resolution into one scalar integrator per equation.
     The face lists are per integrator because a boundary integrator carries an
     attribute marker and two of them need not apply to the same faces. */
+/** @brief Every element's Jacobians and determinants at the points of one
+    rule, laid out as GeometricFactors lays them out, WITHOUT adding nodes to
+    the mesh.
+
+    Mesh::GetGeometricFactors() calls Mesh::EnsureNodes() on a mesh that has
+    none. A batched kernel that took its geometry from it therefore changed
+    the CALLER'S mesh partway through an assembly that the per-element route
+    performs without touching it, and changed every later computation that
+    asks whether the mesh has nodes. That later computation is where it shows,
+    not in the geometry. Measured on meq's mirror mesh (1,175 triangles), every
+    element's Jacobian, weight and mapped point, and every face's normal,
+    weight and element points, are bit-identical with and without the nodes.
+    Mesh::FindPoints() is not identical: its reference coordinates move by up
+    to 1.8e-15. In meq's free-boundary mirror solve, adding the nodes and
+    nothing else, ahead of the per-element divergence route, moved psi_h by
+    9.06e-10 of its largest value. That run's batched-against-serial
+    comparison had read 6.8e-13. Its fixed-boundary tokamak, with no
+    extension, did not move.
+
+    On a mesh with nodes this is Mesh::GetGeometricFactors(), cache and all.
+    On a mesh without them, each element's vertices are mapped through its
+    geometry's linear transformation element, which is what
+    Mesh::GetElementTransformation() does there. The arithmetic is in the same
+    order: J = PointMat * DShape summed over the vertices in order, and the
+    determinant as DenseMatrix::Weight() takes it. One element geometry only. */
+class HDGElementGeometry
+{
+public:
+   /// @a flags as GeometricFactors takes them: JACOBIANS, DETERMINANTS or both.
+   HDGElementGeometry(Mesh &mesh, const IntegrationRule &ir, int flags);
+
+   /// NQ x SDIM x DIM x NE, as GeometricFactors::J.
+   const Vector &J() const { return gf ? gf->J : J_; }
+   /// NQ x NE, as GeometricFactors::detJ.
+   const Vector &DetJ() const { return gf ? gf->detJ : detJ_; }
+
+private:
+   const GeometricFactors *gf = nullptr;
+   Vector J_, detJ_;
+};
+
 /** @brief Whether HDGElementMassBatched() can take @a integs on @a fes.
 
     Every integrator has to be a MassIntegrator or a VectorMassIntegrator --
