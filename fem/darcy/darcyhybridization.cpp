@@ -5673,8 +5673,6 @@ void DarcyHybridization::EnsureElementQuadratureTables(int &nq_out,
       rc.q_dim = dim;
 
       real_t *d_sh = rc.q_shape.HostWrite();
-      real_t *d_x = rc.q_coord.HostWrite();
-      real_t *d_w = rc.q_weight.HostWrite();
 
       // The REFERENCE shape, once: CalcShape() and not CalcPhysShape(),
       // because an L2 potential is map_type VALUE and the two then agree,
@@ -5692,18 +5690,31 @@ void DarcyHybridization::EnsureElementQuadratureTables(int &nq_out,
          }
       }
 
-      Vector xq(dim);
-      for (int e = 0; e < NE; e++)
+      // The points and weights in a kernel where the mesh admits it, from the
+      // elements' point matrices: on the host the same bits as the loop
+      // below, which was all of it until meq's profile found the loop (0.3 s
+      // of one core on a DIII-D level-3 mesh, most of it EvalWeight()).
+      if (HDGElementPointsOnDevice(*mesh))
       {
-         ElementTransformation *Tr = mesh->GetElementTransformation(e);
-         for (int q = 0; q < nq; q++)
+         HDGElementPointsAndWeights(*mesh, ir, rc.q_coord, rc.q_weight);
+      }
+      else
+      {
+         real_t *d_x = rc.q_coord.HostWrite();
+         real_t *d_w = rc.q_weight.HostWrite();
+         Vector xq(dim);
+         for (int e = 0; e < NE; e++)
          {
-            const IntegrationPoint &ip = ir.IntPoint(q);
-            Tr->SetIntPoint(&ip);
-            Tr->Transform(ip, xq);
-            for (int d = 0; d < dim; d++)
-            { d_x[d + dim*(q + nq*e)] = xq(d); }
-            d_w[q + nq*e] = ip.weight * Tr->Weight();
+            ElementTransformation *Tr = mesh->GetElementTransformation(e);
+            for (int q = 0; q < nq; q++)
+            {
+               const IntegrationPoint &ip = ir.IntPoint(q);
+               Tr->SetIntPoint(&ip);
+               Tr->Transform(ip, xq);
+               for (int d = 0; d < dim; d++)
+               { d_x[d + dim*(q + nq*e)] = xq(d); }
+               d_w[q + nq*e] = ip.weight * Tr->Weight();
+            }
          }
       }
    }
