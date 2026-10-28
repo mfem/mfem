@@ -55,6 +55,7 @@ int NumIntegs(FaceTerm t)
 enum class MassTerm
 {
    Plain,        ///< VectorMassIntegrator(), no coefficient
+   Constant,     ///< ... with a ConstantCoefficient, weighed on the device
    Scalar,       ///< ... with a Coefficient
    Diagonal,     ///< ... with a VectorCoefficient
    Matrix,       ///< ... with a MatrixCoefficient, the coupled block
@@ -66,6 +67,7 @@ const char *Name(MassTerm t)
    switch (t)
    {
       case MassTerm::Plain:     return "flux mass, no coefficient";
+      case MassTerm::Constant:  return "flux mass, constant";
       case MassTerm::Scalar:    return "flux mass, scalar";
       case MassTerm::Diagonal:  return "flux mass, diagonal";
       case MassTerm::Matrix:    return "flux mass, matrix";
@@ -135,6 +137,7 @@ void AssembleGradient(Mesh &mesh, int order, FaceTerm term,
       return 1.0 + 0.5 * X(0) * X(1);
    });
 
+   ConstantCoefficient cconst(2.5);
    VectorFunctionCoefficient dcoeff(dim, [](const Vector &X, Vector &v)
    {
       v(0) = 1.5 + 0.4 * X(0);
@@ -228,6 +231,10 @@ void AssembleGradient(Mesh &mesh, int order, FaceTerm term,
       case MassTerm::Plain:
          darcy.GetFluxMassForm()->AddDomainIntegrator(
             wrap(new VectorMassIntegrator()));
+         break;
+      case MassTerm::Constant:
+         darcy.GetFluxMassForm()->AddDomainIntegrator(
+            wrap(new VectorMassIntegrator(cconst)));
          break;
       case MassTerm::Diagonal:
          darcy.GetFluxMassForm()->AddDomainIntegrator(
@@ -583,9 +590,9 @@ TEST_CASE("The batched HDG element mass assembles the per-element blocks",
    using namespace darcy_batched_face;
    using AM = DarcyHybridization::AssemblyMode;
 
-   const MassTerm mass = GENERATE(MassTerm::Plain, MassTerm::Scalar,
-                                  MassTerm::Diagonal, MassTerm::Matrix,
-                                  MassTerm::PotScalar);
+   const MassTerm mass = GENERATE(MassTerm::Plain, MassTerm::Constant,
+                                  MassTerm::Scalar, MassTerm::Diagonal,
+                                  MassTerm::Matrix, MassTerm::PotScalar);
    const int order = GENERATE(0, 1, 2);
    const int n = GENERATE(2, 4);
    // TRIANGLES as well as quads, and that is the point rather than extra
@@ -599,6 +606,17 @@ TEST_CASE("The batched HDG element mass assembles the per-element blocks",
 
    Mesh mesh_a = Mesh::MakeCartesian2D(n, n, geom);
    Mesh mesh_b = Mesh::MakeCartesian2D(n, n, geom);
+   // NOT a uniform grid: with every element alike, det J is one number and a
+   // kernel reading the wrong element's would pass. Measured: indexing the
+   // device determinants by element 0 passed on the uniform grid.
+   auto warp = [](const Vector &x, Vector &y)
+   {
+      y = x;
+      y(0) += 0.15 * x(0) * x(1);
+      y(1) += 0.1 * x(0) * x(0);
+   };
+   mesh_a.Transform(warp);
+   mesh_b.Transform(warp);
 
    Outcome ref, got;
    AssembleGradient(mesh_a, order, FaceTerm::Diffusion, AM::Serial, ref, mass);

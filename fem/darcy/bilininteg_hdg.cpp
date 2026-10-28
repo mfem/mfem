@@ -2153,6 +2153,51 @@ real_t HDGDiffusionIntegrator::ComputeHDGFaceEnergy(
    return energy;
 }
 
+namespace
+{
+
+/** @brief Whether one integration rule, asked of the FIRST element (or face),
+    is every element's (or face's) rule -- so that a batched predicate need
+    build no transformation beyond that one.
+
+    An integrator's rule is a function of its element's order and geometry and
+    of the transformation's ElementTransformation::OrderW(), which is a
+    function of the transformation's own finite element: the mesh's linear one
+    per geometry without nodes, the nodal space's with them. One element
+    geometry, one order of @a fes and nodes of one order make all three the
+    same everywhere. This replaces loops that built a transformation per
+    element or per face to ask each the same question -- the predicates' share
+    of the host time meq measured under a Device, paid twice per assembly
+    because every batched routine re-asks its predicate. */
+bool HDGOneRule(const FiniteElementSpace &fes)
+{
+   const Mesh &mesh = *fes.GetMesh();
+   if (mesh.GetNE() == 0) { return false; }
+   if (mesh.GetNumGeometries(mesh.Dimension()) != 1) { return false; }
+   if (fes.IsVariableOrder()) { return false; }
+   const GridFunction *nodes = mesh.GetNodes();
+   if (nodes && nodes->FESpace()->IsVariableOrder()) { return false; }
+   return true;
+}
+
+/** @brief Whether every transformation of geometry @a g on @a mesh is
+    AFFINE, so that its Jacobian -- and with it a face's normal and an
+    element's weight -- is one value per entity rather than one per point.
+
+    A mesh without nodes maps each entity by the linear element of its
+    geometry, and on a simplex (a segment, a triangle, a tetrahedron) that
+    element's derivatives are constants: the Jacobian is the same NUMBER at
+    every point, bit for bit, so computing it once per entity changes nothing
+    but the cost. Not a quadrilateral or a hexahedron, which are bilinear. */
+bool HDGAffine(const Mesh &mesh, Geometry::Type g)
+{
+   if (mesh.GetNodes()) { return false; }
+   return g == Geometry::SEGMENT || g == Geometry::TRIANGLE
+          || g == Geometry::TETRAHEDRON;
+}
+
+} // namespace
+
 bool HDGFaceSpacesCanBatch(const FiniteElementSpace &tr_fes,
                            const FiniteElementSpace &el_fes)
 {
@@ -2173,15 +2218,8 @@ bool HDGFaceSpacesCanBatch(const FiniteElementSpace &tr_fes,
    { return false; }
 
    // One element geometry and one order, so every face matrix is the same
-   // size and the reference trace shapes are one table.
-   const Geometry::Type g = mesh->GetElementBaseGeometry(0);
-   const int nd = el_fes.GetFE(0)->GetDof();
-   for (int e = 1; e < mesh->GetNE(); e++)
-   {
-      if (mesh->GetElementBaseGeometry(e) != g) { return false; }
-      if (el_fes.GetFE(e)->GetDof() != nd) { return false; }
-   }
-   return true;
+   // size and the reference trace shapes are one table -- and one rule.
+   return HDGOneRule(el_fes);
 }
 
 bool HDGDiffusionFaceMatricesCanBatch(const FiniteElementSpace &tr_fes,
@@ -2712,21 +2750,22 @@ bool HDGFaceScatterCanBatch(const FiniteElementSpace &tr_fes,
          // Asked of the faces because that is where the answer is;
          // HDGFaceSpacesCanBatch() checks the geometry and the dof counts and
          // could not see this.
-         const IntegrationRule *ir0 = NULL;
-         for (int fi = 0; fi < face_list.Size(); fi++)
-         {
-            FaceElementTransformations *ftr =
-               mesh->GetInteriorFaceTransformations(face_list[fi]);
-            if (!ftr) { return false; }
-            const IntegrationRule *ir =
-               HDGBatchRule(blk.bfi, *tr_fes.GetFaceElement(face_list[fi]),
-                            *el_fes.GetFE(ftr->Elem1No),
-                            *el_fes.GetFE(ftr->Elem2No), *ftr);
-            if (!ir) { return false; }
-            if (!ir0) { ir0 = ir; }
-            else if (ir != ir0) { return false; }
-         }
+         //
+         // Asked of the FIRST face: HDGFaceSpacesCanBatch() has established
+         // what makes it every face's rule (see HDGOneRule()). The faces are
+         // checked to be interior without building their transformations.
+         FaceElementTransformations *ftr =
+            mesh->GetInteriorFaceTransformations(face_list[0]);
+         if (!ftr) { return false; }
+         if (!HDGBatchRule(blk.bfi, *tr_fes.GetFaceElement(face_list[0]),
+                           *el_fes.GetFE(ftr->Elem1No),
+                           *el_fes.GetFE(ftr->Elem2No), *ftr))
+         { return false; }
       }
+   }
+   for (int fi = 0; fi < face_list.Size(); fi++)
+   {
+      if (!mesh->FaceIsInterior(face_list[fi])) { return false; }
    }
    return true;
 }
@@ -3171,14 +3210,8 @@ bool HDGElementMassCanBatch(const FiniteElementSpace &fes,
    if (!mesh || NE == 0) { return false; }
 
    // One element geometry and one dof count, so every block is the same size
-   // and one shape table serves the mesh.
-   const Geometry::Type g = mesh->GetElementBaseGeometry(0);
-   const int nd = fes.GetFE(0)->GetDof();
-   for (int e = 1; e < NE; e++)
-   {
-      if (mesh->GetElementBaseGeometry(e) != g) { return false; }
-      if (fes.GetFE(e)->GetDof() != nd) { return false; }
-   }
+   // and one shape table serves the mesh -- and one rule; see HDGOneRule().
+   if (!HDGOneRule(fes)) { return false; }
 
    const int vd = fes.GetVDim();
    for (BilinearFormIntegrator *bfi : integs)
@@ -3204,15 +3237,8 @@ bool HDGElementMassCanBatch(const FiniteElementSpace &fes,
          if (ivd != vd) { return false; }
       }
 
-      const IntegrationRule *ir0 = NULL;
-      for (int e = 0; e < NE; e++)
-      {
-         ElementTransformation *Tr = mesh->GetElementTransformation(e);
-         const IntegrationRule *ir = HDGMassRule(bfi, *fes.GetFE(e), *Tr);
-         if (!ir) { return false; }
-         if (!ir0) { ir0 = ir; }
-         else if (ir != ir0) { return false; }
-      }
+      ElementTransformation *Tr = mesh->GetElementTransformation(0);
+      if (!HDGMassRule(bfi, *fes.GetFE(0), *Tr)) { return false; }
    }
    return true;
 }
@@ -3235,114 +3261,166 @@ void HDGElementMassBatched(const FiniteElementSpace &fes,
    emat = 0.;
    if (NE == 0) { return; }
 
+   // VALUE-mapped elements -- every L2 space the Darcy forms carry -- have
+   // CalcPhysShape() equal to CalcShape(), so ONE reference table serves the
+   // mesh. The per-element table this replaces was NE*NQ*ND reals built on the
+   // host and uploaded, 59 MB at meq's 103k triangles at k = 2.
+   const FiniteElement &fe0 = *fes.GetFE(0);
+   const bool tabled = (fe0.GetMapType() == FiniteElement::VALUE);
+
    for (BilinearFormIntegrator *bfi : integs)
    {
       auto *vm = dynamic_cast<const VectorMassIntegrator*>(bfi);
       auto *sm = dynamic_cast<const MassIntegrator*>(bfi);
 
       ElementTransformation *Tr0 = mesh->GetElementTransformation(0);
-      const IntegrationRule &ir = *HDGMassRule(bfi, *fes.GetFE(0), *Tr0);
+      const IntegrationRule &ir = *HDGMassRule(bfi, fe0, *Tr0);
       const int NQ = ir.GetNPoints();
 
-      // One weight per (point, element, field pair). The coupled block is
-      // what a MatrixCoefficient needs and it is the only thing that costs
-      // here: VD*VD weights against VD for a diagonal one, on a vector of
-      // NQ*NE. The kernel skips a zero block rather than the caller having to
-      // say which shape it is.
-      Vector wt(NQ * NE * VD * VD), sh(NQ * ND * NE);
-      wt = 0.;
+      // MassIntegrator::GetCoefficient() is const-qualified on its return and
+      // VectorMassIntegrator's is not, so the two cannot meet in a ternary;
+      // and Coefficient::Eval() is non-const, so the const one has to be cast.
+      // Upstream's asymmetry, not ours.
+      const int ivd = vm ? ((vm->GetVDim() == -1) ? mesh->SpaceDimension()
+                            : vm->GetVDim()) : 1;
+      MFEM_VERIFY(ivd == VD, "vdim mismatch");
+      Coefficient *Q = vm ? vm->GetCoefficient()
+                       : const_cast<Coefficient*>(sm->GetCoefficient());
+      VectorCoefficient *VQ = vm ? vm->GetVectorCoefficient() : NULL;
+      MatrixCoefficient *MQ = vm ? vm->GetMatrixCoefficient() : NULL;
+
+      // The weights' SHAPE: one per (point, element) for a scalar or no
+      // coefficient, VD for a diagonal one, VD*VD for a coupled one -- the
+      // last is what a MatrixCoefficient needs and the only one that costs.
+      const int WK = MQ ? VD * VD : (VQ ? VD : 1);
+      // And whether the host need be involved at all: without a coefficient,
+      // or with a constant one, a weight is ip.weight * det J, and det J
+      // comes from GeometricFactors -- computed wherever the mesh's nodes are.
+      auto *cq = dynamic_cast<ConstantCoefficient*>(Q);
+      const bool geom_only = !MQ && !VQ && (!Q || cq);
+
+      Vector wt(WK * NQ * NE), sh(NQ * ND * (tabled ? 1 : NE));
       wt.UseDevice(true);
       sh.UseDevice(true);
 
       {
          Vector shape(ND), vec(VD);
          DenseMatrix mc(VD);
-         real_t *pw = wt.HostWrite(), *ps = sh.HostWrite();
-         // MassIntegrator::GetCoefficient() is const-qualified on its
-         // return and VectorMassIntegrator's is not, so the two cannot meet
-         // in a ternary; and Coefficient::Eval() is non-const, so the const
-         // one has to be cast. Upstream's asymmetry, not ours.
-         const int ivd = vm ? ((vm->GetVDim() == -1) ? mesh->SpaceDimension()
-                               : vm->GetVDim()) : 1;
-         MFEM_VERIFY(ivd == VD, "vdim mismatch");
-         Coefficient *Q = vm ? vm->GetCoefficient()
-                          : const_cast<Coefficient*>(sm->GetCoefficient());
-         VectorCoefficient *VQ = vm ? vm->GetVectorCoefficient() : NULL;
-         MatrixCoefficient *MQ = vm ? vm->GetMatrixCoefficient() : NULL;
-
-         for (int e = 0; e < NE; e++)
+         real_t *ps = sh.HostWrite();
+         if (tabled)
          {
-            const FiniteElement &el = *fes.GetFE(e);
-            ElementTransformation *Tr = mesh->GetElementTransformation(e);
             for (int q = 0; q < NQ; q++)
             {
-               const IntegrationPoint &ip = ir.IntPoint(q);
-               Tr->SetIntPoint(&ip);
-               el.CalcPhysShape(*Tr, shape);
-               for (int i = 0; i < ND; i++)
+               fe0.CalcShape(ir.IntPoint(q), shape);
+               for (int i = 0; i < ND; i++) { ps[q + NQ * i] = shape(i); }
+            }
+         }
+         if (geom_only)
+         {
+            const GeometricFactors *geom =
+               mesh->GetGeometricFactors(ir, GeometricFactors::DETERMINANTS);
+            Vector wq(NQ);
+            wq.UseDevice(true);
+            {
+               real_t *pq = wq.HostWrite();
+               for (int q = 0; q < NQ; q++) { pq[q] = ir.IntPoint(q).weight; }
+            }
+            const real_t c = cq ? cq->constant : 1.0;
+            const auto d_det = Reshape(geom->detJ.Read(), NQ, NE);
+            const real_t *d_wq = wq.Read();
+            real_t *d_wt = wt.Write();
+            const int nq = NQ;
+            mfem::forall(NQ * NE, [=] MFEM_HOST_DEVICE (int qe)
+            {
+               const int q = qe % nq, e = qe / nq;
+               d_wt[qe] = (d_wq[q] * d_det(q, e)) * c;
+            });
+         }
+         if (!tabled || !geom_only)
+         {
+            real_t *pw = geom_only ? NULL : wt.HostWrite();
+            // One weight per element where it is affine; see HDGAffine().
+            const bool affine = HDGAffine(*mesh, fe0.GetGeomType());
+            real_t el_w = 0.0;
+            for (int e = 0; e < NE; e++)
+            {
+               const FiniteElement &el = *fes.GetFE(e);
+               ElementTransformation *Tr = mesh->GetElementTransformation(e);
+               for (int q = 0; q < NQ; q++)
                {
-                  ps[q + NQ * (i + ND * e)] = shape(i);
-               }
-
-               const real_t norm = ip.weight * Tr->Weight();
-               const int o = (q + NQ * e) * VD * VD;
-               if (MQ)
-               {
-                  MQ->Eval(mc, *Tr, ip);
-                  for (int k = 0; k < VD; k++)
-                     for (int l = 0; l < VD; l++)
-                     {
-                        pw[o + k + VD * l] += norm * mc(k, l);
-                     }
-               }
-               else if (VQ)
-               {
-                  VQ->Eval(vec, *Tr, ip);
-                  for (int k = 0; k < VD; k++)
+                  const IntegrationPoint &ip = ir.IntPoint(q);
+                  Tr->SetIntPoint(&ip);
+                  if (!geom_only && (q == 0 || !affine)) { el_w = Tr->Weight(); }
+                  if (!tabled)
                   {
-                     pw[o + k + VD * k] += norm * vec(k);
+                     el.CalcPhysShape(*Tr, shape);
+                     for (int i = 0; i < ND; i++)
+                     {
+                        ps[q + NQ * (i + ND * e)] = shape(i);
+                     }
                   }
-               }
-               else
-               {
-                  const real_t w = Q ? (norm * Q->Eval(*Tr, ip)) : norm;
-                  for (int k = 0; k < VD; k++) { pw[o + k + VD * k] += w; }
+                  if (geom_only) { continue; }
+
+                  const real_t norm = ip.weight * el_w;
+                  real_t *w = pw + WK * (q + NQ * e);
+                  if (MQ)
+                  {
+                     MQ->Eval(mc, *Tr, ip);
+                     for (int k = 0; k < VD; k++)
+                        for (int l = 0; l < VD; l++)
+                        {
+                           w[k + VD * l] = norm * mc(k, l);
+                        }
+                  }
+                  else if (VQ)
+                  {
+                     VQ->Eval(vec, *Tr, ip);
+                     for (int k = 0; k < VD; k++) { w[k] = norm * vec(k); }
+                  }
+                  else
+                  {
+                     w[0] = Q ? (norm * Q->Eval(*Tr, ip)) : norm;
+                  }
                }
             }
          }
       }
 
-      const auto d_w = Reshape(wt.Read(), VD, VD, NQ, NE);
-      const auto d_s = Reshape(sh.Read(), NQ, ND, NE);
+      const real_t *d_w = wt.Read();
+      const real_t *d_s = sh.Read();
       real_t *d_M = emat.ReadWrite();
 
-      const int nd = ND, vd = VD, nq = NQ, n = N;
+      const int nd = ND, vd = VD, nq = NQ, n = N, wk = WK;
+      const int sstride = tabled ? 0 : NQ * ND;
+      const bool coupled = (MQ != NULL), diagonal = (VQ != NULL);
 
-      mfem::forall(NE, [=] MFEM_HOST_DEVICE (int e)
+      // ONE THREAD PER ENTRY, its sum over the points held in a register and
+      // written once. The one-thread-per-element version this replaces read
+      // and wrote its element's whole block from global memory at every
+      // point, which a GPU does slowly: 180 ms a call on meq's enriched flux
+      // (103k triangles, 20 dofs) on an RTX 2070, nsys. The sum runs over the
+      // points in the same order, so each entry is the same number.
+      mfem::forall(NE * n * n, [=] MFEM_HOST_DEVICE (int idx)
       {
-         real_t *M = d_M + n * n * e;
+         const int r = idx % n, c = (idx / n) % n, e = idx / (n * n);
+         const int k = r / nd, a = r % nd, l = c / nd, b = c % nd;
+         // The block (k, l): a coupled weight, or the diagonal one -- per
+         // component, or one shared -- and nothing off it.
+         if (!coupled && k != l) { return; }
+         const real_t *S = d_s + sstride * e;
+         real_t sum = 0.0;
          for (int q = 0; q < nq; q++)
          {
-            for (int k = 0; k < vd; k++)
-               for (int l = 0; l < vd; l++)
-               {
-                  const real_t w = d_w(k, l, q, e);
-                  if (w == 0.0) { continue; }
-                  for (int b = 0; b < nd; b++)
-                  {
-                     const real_t wsb = w * d_s(q, b, e);
-                     for (int a = 0; a < nd; a++)
-                     {
-                        // Field-outermost, native dof order: block (k,l) at
-                        // rows nd*k and columns nd*l, which is what
-                        // VectorMassIntegrator::AssembleElementMatrix() writes
-                        // and what Ordering::byNODES indexes.
-                        M[(nd * k + a) + n * (nd * l + b)] +=
-                           wsb * d_s(q, a, e);
-                     }
-                  }
-               }
+            const real_t *W = d_w + wk * (q + nq * e);
+            const real_t w = coupled ? W[k + vd * l] : (diagonal ? W[k] : W[0]);
+            if (w == 0.0) { continue; }
+            // Field-outermost, native dof order: block (k,l) at rows nd*k
+            // and columns nd*l, which is what
+            // VectorMassIntegrator::AssembleElementMatrix() writes and what
+            // Ordering::byNODES indexes.
+            sum += (w * S[q + nq * b]) * S[q + nq * a];
          }
+         d_M[(nd * k + a) + n * (nd * l + b) + n * n * e] += sum;
       });
    }
 }
@@ -3385,21 +3463,11 @@ bool HDGMixedConductionResidualCanBatch(const FiniteElementSpace &fes,
    // kernel rather than a restriction on the caller.
    if (sdim > 3) { return false; }
 
-   const Geometry::Type g = mesh->GetElementBaseGeometry(0);
-   const int nd = fes.GetFE(0)->GetDof();
-   const IntegrationRule *ir0 = NULL;
-   for (int e = 0; e < NE; e++)
-   {
-      const FiniteElement *fe = fes.GetFE(e);
-      if (mesh->GetElementBaseGeometry(e) != g) { return false; }
-      if (fe->GetDof() != nd) { return false; }
-      if (fe->GetRangeType() != FiniteElement::SCALAR) { return false; }
-      ElementTransformation *Tr = mesh->GetElementTransformation(e);
-      const IntegrationRule *ir = &mc->GetElementIntRule(*fe, *Tr);
-      if (!ir0) { ir0 = ir; }
-      else if (ir != ir0) { return false; }
-   }
-   return true;
+   // One geometry and one order, so one rule and one range type; see
+   // HDGOneRule(). GetElementIntRule() always answers, so the rule needs no
+   // asking here.
+   if (!HDGOneRule(fes)) { return false; }
+   return fes.GetFE(0)->GetRangeType() == FiniteElement::SCALAR;
 }
 
 void HDGMixedConductionResidualBatched(const FiniteElementSpace &fes,
@@ -3562,30 +3630,15 @@ bool HDGElementDivCanBatch(const FiniteElementSpace &trial_fes,
    if (trial_fes.GetVDim() != mesh->SpaceDimension()) { return false; }
    if (test_fes.GetVDim() != 1) { return false; }
 
-   const Geometry::Type g = mesh->GetElementBaseGeometry(0);
-   const int ndu = trial_fes.GetFE(0)->GetDof();
-   const int ndp = test_fes.GetFE(0)->GetDof();
-   for (int e = 1; e < NE; e++)
-   {
-      if (mesh->GetElementBaseGeometry(e) != g) { return false; }
-      if (trial_fes.GetFE(e)->GetDof() != ndu) { return false; }
-      if (test_fes.GetFE(e)->GetDof() != ndp) { return false; }
-   }
+   // One geometry and one order of each space, so one rule; see
+   // HDGOneRule(). The rule itself is asked of nothing: GetElementIntRule()
+   // always answers, so there is nothing per integrator to refuse on but the
+   // kind.
+   if (!HDGOneRule(trial_fes) || test_fes.IsVariableOrder()) { return false; }
 
    for (BilinearFormIntegrator *bfi : integs)
    {
-      auto *d = dynamic_cast<const VectorDivergenceIntegrator*>(bfi);
-      if (!d) { return false; }
-
-      const IntegrationRule *ir0 = NULL;
-      for (int e = 0; e < NE; e++)
-      {
-         ElementTransformation *Tr = mesh->GetElementTransformation(e);
-         const IntegrationRule *ir =
-            &d->GetElementIntRule(*trial_fes.GetFE(e), *test_fes.GetFE(e), *Tr);
-         if (!ir0) { ir0 = ir; }
-         else if (ir != ir0) { return false; }
-      }
+      if (!dynamic_cast<const VectorDivergenceIntegrator*>(bfi)) { return false; }
    }
    return true;
 }
@@ -3612,14 +3665,94 @@ void HDGElementDivBatched(const FiniteElementSpace &trial_fes,
    emat = 0.;
    if (NE == 0) { return; }
 
+   const FiniteElement &fu0 = *trial_fes.GetFE(0);
+   const FiniteElement &fp0 = *test_fes.GetFE(0);
+
    for (BilinearFormIntegrator *bfi : integs)
    {
       auto *dv = dynamic_cast<const VectorDivergenceIntegrator*>(bfi);
 
       ElementTransformation *Tr0 = mesh->GetElementTransformation(0);
-      const IntegrationRule &ir =
-         dv->GetElementIntRule(*trial_fes.GetFE(0), *test_fes.GetFE(0), *Tr0);
+      const IntegrationRule &ir = dv->GetElementIntRule(fu0, fp0, *Tr0);
       const int NQ = ir.GetNPoints();
+      Coefficient *Q = dv->GetCoefficient();
+      real_t *d_B = NULL;
+      const int ndu = NDU, ndp = NDP, sdim = SDIM, dim = DIM, nq = NQ, w = W;
+
+      // WITHOUT a coefficient, on a VALUE-mapped test space of full dimension
+      // -- every Darcy divergence form in the tree -- nothing per element is
+      // needed from the host: the trial gradients are a reference table
+      // times adj(J), and J comes from GeometricFactors, computed wherever
+      // the mesh's nodes are. The host-packed route below it uploaded
+      // NE*NQ*NDU*SDIM gradients, 264 MB on meq's enriched flux.
+      if (!Q && DIM == SDIM && (DIM == 2 || DIM == 3)
+          && fp0.GetMapType() == FiniteElement::VALUE)
+      {
+         Vector dsh(NQ * NDU * DIM), psh(NQ * NDP), wq(NQ);
+         for (Vector *v : {&dsh, &psh, &wq}) { v->UseDevice(true); }
+         {
+            DenseMatrix dshape(NDU, DIM);
+            Vector shape(NDP);
+            real_t *pd = dsh.HostWrite(), *pp = psh.HostWrite();
+            real_t *pw = wq.HostWrite();
+            for (int q = 0; q < NQ; q++)
+            {
+               const IntegrationPoint &ip = ir.IntPoint(q);
+               fu0.CalcDShape(ip, dshape);
+               fp0.CalcShape(ip, shape);
+               pw[q] = ip.weight;
+               for (int d = 0; d < DIM; d++)
+                  for (int a = 0; a < NDU; a++)
+                  {
+                     pd[q + NQ * (a + NDU * d)] = dshape(a, d);
+                  }
+               for (int i = 0; i < NDP; i++) { pp[q + NQ * i] = shape(i); }
+            }
+         }
+         const GeometricFactors *geom =
+            mesh->GetGeometricFactors(ir, GeometricFactors::JACOBIANS);
+         const auto d_J = Reshape(geom->J.Read(), NQ, DIM, DIM, NE);
+         const auto d_ds = Reshape(dsh.Read(), NQ, NDU, DIM);
+         const auto d_ps = Reshape(psh.Read(), NQ, NDP);
+         const real_t *d_wq = wq.Read();
+         d_B = emat.ReadWrite();
+
+         mfem::forall(NE * ndp * w, [=] MFEM_HOST_DEVICE (int idx)
+         {
+            const int i = idx % ndp, col = (idx / ndp) % w;
+            const int e = idx / (ndp * w);
+            const int k = col / ndu, a = col % ndu;
+            real_t sum = 0.0;
+            for (int q = 0; q < nq; q++)
+            {
+               // Column k of adj(J), CalcAdjugate()'s expressions.
+               real_t g = 0.0;
+               if (dim == 2)
+               {
+                  const real_t J00 = d_J(q, 0, 0, e), J01 = d_J(q, 0, 1, e);
+                  const real_t J10 = d_J(q, 1, 0, e), J11 = d_J(q, 1, 1, e);
+                  const real_t a0 = (k == 0) ? J11 : -J01;
+                  const real_t a1 = (k == 0) ? -J10 : J00;
+                  g = d_ds(q, a, 0) * a0 + d_ds(q, a, 1) * a1;
+               }
+               else
+               {
+                  // adj(J)(d, k) is the (k, d) cofactor of J.
+                  for (int d = 0; d < 3; d++)
+                  {
+                     const int k1 = (k + 1) % 3, k2 = (k + 2) % 3;
+                     const int d1 = (d + 1) % 3, d2 = (d + 2) % 3;
+                     const real_t cof = d_J(q, k1, d1, e) * d_J(q, k2, d2, e)
+                                        - d_J(q, k1, d2, e) * d_J(q, k2, d1, e);
+                     g += d_ds(q, a, d) * cof;
+                  }
+               }
+               sum += (d_wq[q] * g) * d_ps(q, i);
+            }
+            d_B[i + ndp * col + ndp * w * e] += sum;
+         });
+         continue;
+      }
 
       // The physical gradient of every trial basis function, and the test
       // shape, at every point of every element -- plus one scalar weight.
@@ -3637,7 +3770,6 @@ void HDGElementDivBatched(const FiniteElementSpace &trial_fes,
          Vector shape(NDP);
          real_t *pg = gsh.HostWrite(), *pp = psh.HostWrite();
          real_t *pw = wt.HostWrite();
-         Coefficient *Q = dv->GetCoefficient();
 
          for (int e = 0; e < NE; e++)
          {
@@ -3676,30 +3808,22 @@ void HDGElementDivBatched(const FiniteElementSpace &trial_fes,
       const auto d_g = Reshape(gsh.Read(), NQ, NDU, SDIM, NE);
       const auto d_p = Reshape(psh.Read(), NQ, NDP, NE);
       const auto d_w = Reshape(wt.Read(), NQ, NE);
-      real_t *d_B = emat.ReadWrite();
+      d_B = emat.ReadWrite();
 
-      const int ndu = NDU, ndp = NDP, sdim = SDIM, nq = NQ, w = W;
-
-      mfem::forall(NE, [=] MFEM_HOST_DEVICE (int e)
+      // One thread per entry; see HDGElementMassBatched().
+      mfem::forall(NE * ndp * w, [=] MFEM_HOST_DEVICE (int idx)
       {
-         real_t *B = d_B + ndp * w * e;
+         const int i = idx % ndp, col = (idx / ndp) % w;
+         const int e = idx / (ndp * w);
+         const int k = col / ndu, a = col % ndu;
+         real_t sum = 0.0;
          for (int q = 0; q < nq; q++)
          {
-            const real_t c = d_w(q, e);
-            if (c == 0.0) { continue; }
-            for (int k = 0; k < sdim; k++)
-               for (int a = 0; a < ndu; a++)
-               {
-                  const real_t cg = c * d_g(q, a, k, e);
-                  if (cg == 0.0) { continue; }
-                  const int col = k * ndu + a;
-                  for (int i = 0; i < ndp; i++)
-                  {
-                     B[i + ndp * col] += cg * d_p(q, i, e);
-                  }
-               }
+            sum += (d_w(q, e) * d_g(q, a, k, e)) * d_p(q, i, e);
          }
+         d_B[i + ndp * col + ndp * w * e] += sum;
       });
+      (void)sdim;
    }
 }
 
@@ -3729,20 +3853,20 @@ bool HDGBdrFaceScatterCanBatch(const FiniteElementSpace &tr_fes,
          // One rule across this integrator's own face list; see
          // HDGFaceScatterCanBatch(). Elem2 is absent, so the rule takes only
          // Elem1's OrderW() -- but that can still vary element to element.
-         const IntegrationRule *ir0 = NULL;
-         for (int fi = 0; fi < face_lists[k].Size(); fi++)
-         {
-            const int face = face_lists[k][fi];
-            FaceElementTransformations *ftr =
-               mesh->GetFaceElementTransformations(face);
-            if (!ftr || ftr->Elem2No >= 0) { return false; }
-            const FiniteElement &fe = *el_fes.GetFE(ftr->Elem1No);
-            const IntegrationRule *ir =
-               HDGBatchRule(blk.bfi, *tr_fes.GetFaceElement(face), fe, fe, *ftr);
-            if (!ir) { return false; }
-            if (!ir0) { ir0 = ir; }
-            else if (ir != ir0) { return false; }
-         }
+         // Asked of the first face, for the reason HDGOneRule() gives; the
+         // faces are checked to be boundary ones without a transformation.
+         if (face_lists[k].Size() == 0) { continue; }
+         const int face = face_lists[k][0];
+         FaceElementTransformations *ftr =
+            mesh->GetFaceElementTransformations(face);
+         if (!ftr || ftr->Elem2No >= 0) { return false; }
+         const FiniteElement &fe = *el_fes.GetFE(ftr->Elem1No);
+         if (!HDGBatchRule(blk.bfi, *tr_fes.GetFaceElement(face), fe, fe, *ftr))
+         { return false; }
+      }
+      for (int fi = 0; fi < face_lists[k].Size(); fi++)
+      {
+         if (mesh->FaceIsInterior(face_lists[k][fi])) { return false; }
       }
    }
    return true;
