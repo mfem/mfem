@@ -612,6 +612,24 @@ private:
    Vector J_, detJ_;
 };
 
+/** @brief Whether HDGElementPointsAndWeights() can take @a mesh: one element
+    geometry, not NURBS, and no nodes or nodes of one order. */
+bool HDGElementPointsOnDevice(const Mesh &mesh);
+
+/** @brief Every element's physical points and quadrature weights at the
+    points of @a ir, computed on the device from the elements' point matrices:
+    @a X is (SDIM, NQ, NE) and @a W is (NQ, NE), ip.weight times the
+    Jacobian's weight.
+
+    This is what a host loop over Mesh::GetElementTransformation() gets from
+    Transform() and Weight(), summed in IsoparametricTransformation's order,
+    so on the host the two agree bit for bit. No ElementTransformation is
+    built, and no nodes are added to the mesh. The point matrices are
+    gathered on the host, one copy per entry. Requires
+    HDGElementPointsOnDevice(). */
+void HDGElementPointsAndWeights(const Mesh &mesh, const IntegrationRule &ir,
+                                Vector &X, Vector &W);
+
 class HDGDiffusionIntegrator;
 
 /** @brief Whether a coefficient can be evaluated on the device at any points
@@ -628,7 +646,11 @@ class HDGDiffusionIntegrator;
     That last condition is what makes an axisymmetric radius cheap: on an
     affine mesh $R$ is linear on every element, so a GridFunctionCoefficient
     of the degree-1 coordinate field, component 1, is $R$ exactly at any
-    point.
+    point. Exactly in exact arithmetic, that is, and not bit for bit: a
+    degree-1 H1_FECollection triangle is H1_TriangleElement, which goes
+    through an inverse Vandermonde matrix where the mesh's own transformation
+    uses Linear2DFiniteElement's 1 - x - y. meq saw the two differ at the ulp
+    in single precision.
 
     This is not CoefficientVector, which would evaluate a
     GridFunctionCoefficient through QuadratureInterpolator on the device for

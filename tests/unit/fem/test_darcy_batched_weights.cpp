@@ -583,3 +583,94 @@ TEST_CASE("HDGRuleStabilization and the device predicates",
    REQUIRE_FALSE(HDGCoefficientOnDevice(&go, mesh));
    REQUIRE(mesh.GetNodes() == nullptr);
 }
+
+/**
+ * @brief HDGElementPointsAndWeights() is Transform() and ip.weight * Weight(),
+ * bit for bit on the host.
+ *
+ * The caller-integrand residual and gradient routes evaluate at these points
+ * and weigh with these weights (DarcyHybridization's element quadrature
+ * tables). Warped meshes of the four shapes with and without nodes, quadratic
+ * nodes, and a surface mesh in 3-D, against a loop over
+ * Mesh::GetElementTransformation().
+ */
+TEST_CASE("Element points and weights on the device are the transformations'",
+          "[DarcyHybridization][BatchedLinAlg][GPU]")
+{
+   using namespace darcy_batched_weights;
+
+   const int geom = GENERATE(0, 1, 2, 3, 4);
+   const int nodes = GENERATE(0, 1, 2);
+   CAPTURE(geom, nodes);
+
+   Mesh mesh;
+   if (geom < 4) { mesh = MakeMesh(geom, nodes > 0); }
+   else
+   {
+      // A surface in 3-D: the weight is sqrt(det(J^T J)).
+      mesh = Mesh::MakeCartesian2D(3, 2, Element::QUADRILATERAL, true, 1.0, 0.7,
+                                   false);
+      mesh.SetCurvature(1, false, 3, Ordering::byVDIM);
+      mesh.Transform([](const Vector &x, Vector &y)
+      {
+         y(0) = x(0) + 0.1 * x(1);
+         y(1) = x(1);
+         y(2) = 0.3 * x(0) * x(1) + 0.2 * x(0);
+      });
+      if (nodes == 0) { return; }
+   }
+   if (nodes == 2) { mesh.SetCurvature(2); }
+   REQUIRE(HDGElementPointsOnDevice(mesh));
+
+   const int dim = mesh.Dimension(), sdim = mesh.SpaceDimension();
+   const int NE = mesh.GetNE();
+   const IntegrationRule &ir = IntRules.Get(mesh.GetElementBaseGeometry(0), 5);
+   const int NQ = ir.GetNPoints();
+   Vector X, W;
+   HDGElementPointsAndWeights(mesh, ir, X, W);
+   REQUIRE(X.Size() == sdim * NQ * NE);
+   REQUIRE(W.Size() == NQ * NE);
+   const real_t *px = X.HostRead(), *pw = W.HostRead();
+
+   const bool gpu = Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK);
+   Vector xq;
+   real_t err_x = 0.0, err_w = 0.0, scale = 0.0;
+   for (int e = 0; e < NE; e++)
+   {
+      ElementTransformation *T = mesh.GetElementTransformation(e);
+      for (int q = 0; q < NQ; q++)
+      {
+         const IntegrationPoint &ip = ir.IntPoint(q);
+         T->SetIntPoint(&ip);
+         T->Transform(ip, xq);
+         for (int i = 0; i < sdim; i++)
+         {
+            err_x = std::max(err_x, std::abs(px[i + sdim * (q + NQ * e)] - xq(i)));
+            scale = std::max(scale, std::abs(xq(i)));
+         }
+         err_w = std::max(err_w, std::abs(pw[q + NQ * e] - ip.weight * T->Weight()));
+      }
+   }
+   CAPTURE(err_x, err_w, scale);
+   REQUIRE(scale > 0.5);
+   if (gpu)
+   {
+      REQUIRE(err_x <= 1e-14 * scale);
+      REQUIRE(err_w <= 1e-14);
+   }
+   else
+   {
+      REQUIRE(err_x == 0.0);
+      REQUIRE(err_w == 0.0);
+   }
+   REQUIRE((mesh.GetNodes() != nullptr) == (nodes > 0));
+
+   // What it refuses: NURBS, and more than one element geometry.
+   if (geom == 0 && nodes == 0)
+   {
+      Mesh nurbs("../../data/disc-nurbs.mesh");
+      REQUIRE_FALSE(HDGElementPointsOnDevice(nurbs));
+      Mesh mixed("../../data/star-mixed.mesh");
+      REQUIRE_FALSE(HDGElementPointsOnDevice(mixed));
+   }
+}

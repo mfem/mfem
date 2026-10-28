@@ -2374,6 +2374,86 @@ HDGElementGeometry::HDGElementGeometry(Mesh &mesh, const IntegrationRule &ir,
                            want_J, want_det);
 }
 
+bool HDGElementPointsOnDevice(const Mesh &mesh)
+{
+   // A NURBS element's shapes depend on the element through its knots, so one
+   // table cannot serve the mesh.
+   if (mesh.GetNE() == 0 || mesh.NURBSext) { return false; }
+   const int dim = mesh.Dimension(), sdim = mesh.SpaceDimension();
+   if (mesh.GetNumGeometries(dim) != 1) { return false; }
+   if (!(sdim == dim || (sdim == 2 && dim == 1) || (sdim == 3 && dim <= 2)))
+   {
+      return false;
+   }
+   const GridFunction *nodes = mesh.GetNodes();
+   return !nodes || !nodes->FESpace()->IsVariableOrder();
+}
+
+void HDGElementPointsAndWeights(const Mesh &mesh, const IntegrationRule &ir,
+                                Vector &X, Vector &W)
+{
+   MFEM_VERIFY(HDGElementPointsOnDevice(mesh),
+               "element points and weights on the host for this mesh");
+   const int NE = mesh.GetNE(), NQ = ir.GetNPoints();
+   const int sdim = mesh.SpaceDimension(), dim = mesh.Dimension();
+   Vector PM;
+   const FiniteElement &tfe = HDGElementPointMatrices(mesh, PM);
+   const int NV = tfe.GetDof();
+
+   Vector sh(NQ * NV), ds(NQ * NV * dim), qw(NQ);
+   sh.UseDevice(true);
+   ds.UseDevice(true);
+   qw.UseDevice(true);
+   {
+      Vector s(NV);
+      DenseMatrix dsk(NV, dim);
+      real_t *ps = sh.HostWrite(), *pd = ds.HostWrite(), *pw = qw.HostWrite();
+      for (int q = 0; q < NQ; q++)
+      {
+         const IntegrationPoint &ip = ir.IntPoint(q);
+         tfe.CalcShape(ip, s);
+         tfe.CalcDShape(ip, dsk);
+         for (int k = 0; k < NV; k++) { ps[q + NQ * k] = s(k); }
+         for (int j = 0; j < dim; j++)
+            for (int k = 0; k < NV; k++) { pd[q + NQ * (k + NV * j)] = dsk(k, j); }
+         pw[q] = ip.weight;
+      }
+   }
+
+   X.UseDevice(true);
+   W.UseDevice(true);
+   X.SetSize(sdim * NQ * NE);
+   W.SetSize(NQ * NE);
+   const auto d_sh = Reshape(sh.Read(), NQ, NV);
+   const auto d_ds = Reshape(ds.Read(), NQ, NV, dim);
+   const auto d_P = Reshape(PM.Read(), NV, sdim, NE);
+   const real_t *d_qw = qw.Read();
+   real_t *d_x = X.Write(), *d_w = W.Write();
+   const int nq = NQ, nv = NV, sd = sdim, d = dim;
+   mfem::forall(NQ * NE, [=] MFEM_HOST_DEVICE (int qe)
+   {
+      const int q = qe % nq, e = qe / nq;
+      // Transform(): PointMat * shape, each coordinate summed over the
+      // vertices in order. Weight(): J = PointMat * DShape the same way, and
+      // its weight as DenseMatrix::Weight() takes it.
+      for (int i = 0; i < sd; i++)
+      {
+         real_t s = 0.0;
+         for (int k = 0; k < nv; k++) { s += d_P(k, i, e) * d_sh(q, k); }
+         d_x[i + sd * qe] = s;
+      }
+      real_t Jq[9];
+      for (int j = 0; j < d; j++)
+         for (int i = 0; i < sd; i++)
+         {
+            real_t s = 0.0;
+            for (int k = 0; k < nv; k++) { s += d_ds(q, k, j) * d_P(k, i, e); }
+            Jq[i + sd * j] = s;
+         }
+      d_w[qe] = d_qw[q] * HDGJacobianWeight(Jq, sd, d);
+   });
+}
+
 bool HDGCoefficientOnDevice(Coefficient *Q, const Mesh &mesh)
 {
    if (!Q) { return false; }
@@ -2461,10 +2541,12 @@ void HDGEvalCoefficient(Coefficient &Q, int NQ,
     or CONTINUOUS nodes of one order -- the cases in which
     Mesh::GetFaceTransformation() reads a face's own vertices or node dofs.
     Discontinuous nodes, a periodic mesh's, go through an element there, and
-    stay on the host here. */
+    stay on the host here. A NURBS mesh is refused, as its shapes vary by
+    element; the per-face route does not run there either (ConstructC()
+    faults in NURBS1DFiniteElement::CalcDShape(), probed 2026-10-28). */
 bool HDGFaceGeometryOnDevice(const Mesh &mesh)
 {
-   if (mesh.GetNE() == 0) { return false; }
+   if (mesh.GetNE() == 0 || mesh.NURBSext) { return false; }
    const int dim = mesh.Dimension();
    if ((dim != 2 && dim != 3) || mesh.SpaceDimension() != dim) { return false; }
    if (mesh.GetNumGeometries(dim) != 1) { return false; }
