@@ -787,6 +787,89 @@ bool HDGFaceSpacesCanBatch(const FiniteElementSpace &tr_fes,
 bool HDGDiffusionFaceMatricesCanBatch(const FiniteElementSpace &tr_fes,
                                       const FiniteElementSpace &el_fes);
 
+/** @brief Whether HDGNormalTraceJumpBatched() can take @a bfi on these spaces.
+
+    @a bfi has to be a NormalTraceJumpIntegrator itself (not a wrapper of one)
+    on a discontinuous SCALAR-range flux space of vdim == dim, VALUE-mapped,
+    against a scalar DG_Interface trace. The mesh has to be conforming, of one
+    element geometry and one order, with nodes (if any) of one order -- which
+    is what makes one integration rule and one shape table per (local face,
+    orientation) slot serve every face. All of it is asked of the spaces and
+    the mesh, not face by face, so it costs no transformation. */
+bool HDGNormalTraceJumpCanBatch(const FiniteElementSpace &tr_fes,
+                                const FiniteElementSpace &el_fes,
+                                const BilinearFormIntegrator *bfi);
+
+/** @brief NormalTraceJumpIntegrator's face block, ONE SIDE AT A TIME, for
+    every (face, side) pair in (@a faces, @a sides), in one mfem::forall.
+
+    Item k's block is the rows AssembleFaceMatrix() gives side @a sides[k] of
+    face @a faces[k]: (ND*dim x TRD), column-major, row `i + d*ND` for
+    component d of element dof i, side 2's rows already carrying the
+    integrator's minus sign. So an interior face's two items, stacked, are the
+    integrator's whole element matrix, and a boundary face (side 0 only) is
+    what it returns with Elem2No < 0.
+
+    The arithmetic is the integrator's own, in its order -- the trace shape
+    scaled by `ip.weight * sign` first, then `shape * face_shape * normal` --
+    so on the host the blocks agree with it to the last bit wherever the
+    compiler does not contract to an FMA.
+
+    The element shapes at the face points come from one table per (local
+    face, orientation) slot, which needs VALUE-mapped elements; the normals
+    are taken on the HOST, one face transformation per face, because
+    Mesh::GetFaceGeometricFactors() cannot serve a simplex mesh (see
+    HDGFaceTables). That host loop is what is left of this assembly off the
+    device.
+
+    One-sided rather than two-sided because both callers want sides
+    separately: DarcyHybridization::ConstructC() stores the two sides of a
+    face in separate compacted blocks, and the rich reconstruction's local
+    problem takes one element's side of each of its faces. */
+void HDGNormalTraceJumpBatched(const FiniteElementSpace &tr_fes,
+                               const FiniteElementSpace &el_fes,
+                               const BilinearFormIntegrator &bfi,
+                               const Array<int> &faces,
+                               const Array<int> &sides,
+                               Vector &blocks);
+
+/** @brief Whether HDGFaceSideBatched() can take @a integs.
+
+    Every integrator has to be an HDGDiffusionIntegrator with a constant (or
+    no) HDGStabilization, on scalar spaces (vdim == 1), and the spaces have to
+    pass the same uniformity tests as HDGNormalTraceJumpCanBatch(). The
+    convection forms are refused: their one-sided matrix is the base class's
+    halving of the two-sided one, which is not what this kernel computes. */
+bool HDGFaceSideCanBatch(const FiniteElementSpace &tr_fes,
+                         const FiniteElementSpace &el_fes,
+                         const Array<BilinearFormIntegrator*> &integs);
+
+/** @brief The ONE-SIDED HDG face matrix of every integrator in @a integs,
+    summed, for every (face, side) item, in one mfem::forall.
+
+    Item k's block is what `AssembleHDGFaceMatrix(sides[k], tr_fe, el_fe,
+    Trans, elmat)` returns for face @a faces[k] -- (ND + TRD) square,
+    column-major, the element block first:
+
+        [ D  E ]     D =  w s s^T,  E = -w s t^T,
+        [ G  H ]     G =  w t s^T,  H = -w t t^T,
+
+    with one weight w per quadrature point, which is the integrator's
+    StabValue() at that side's own coefficient and that side's outward
+    normal. D and H are accumulated over their lower triangle and mirrored,
+    as the integrator does, so the products are associated the same way.
+
+    The weights are evaluated on the HOST, as every face kernel in this file
+    does: they go through Coefficient::Eval() and the HDGStabilization hook,
+    both host virtuals taking an ElementTransformation. The outer products,
+    which are the O(NQ (ND+TRD)^2) part, are the kernel's. */
+void HDGFaceSideBatched(const FiniteElementSpace &tr_fes,
+                        const FiniteElementSpace &el_fes,
+                        const Array<BilinearFormIntegrator*> &integs,
+                        const Array<int> &faces,
+                        const Array<int> &sides,
+                        Vector &blocks);
+
 /** Integrator for the H/LDG diffusion stabilization term
     The LDG stabilization takes the form
     $$

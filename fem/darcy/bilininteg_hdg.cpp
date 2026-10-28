@@ -19,6 +19,9 @@
 #include "../../mesh/pmesh.hpp"
 #endif
 
+#include <map>
+#include <typeinfo>
+
 using std::min;
 using std::max;
 
@@ -5682,6 +5685,497 @@ void CheckRestrictedFluxLoad(LinearForm *b_u, int vdim, int sdim)
                   "notice. Use RestrictedVectorBoundaryFluxLFIntegrator with "
                   "the same component list the divergence and the constraint "
                   "carry.");
+   }
+}
+
+// ---------------------------------------------------------------------------
+// The ONE-SIDED face kernels: NormalTraceJumpIntegrator's constraint block
+// and HDGDiffusionIntegrator's one-sided HDG matrix, per (face, side) item.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+/** @brief One element geometry, one order, and nodes (if any) of one order:
+    what lets one integration rule and one shape table per (local face,
+    orientation) slot serve every face of the mesh.
+
+    Asked of the spaces and the mesh rather than face by face, so it builds no
+    transformation. The face rules these kernels use take their OrderW() from
+    the face's transformation, and with nodes of one order that is one number
+    for every face of one geometry. */
+bool HDGUniformMesh(const Mesh &mesh, const FiniteElementSpace &el_fes)
+{
+   if (mesh.GetNE() == 0 || mesh.Nonconforming()) { return false; }
+   const int dim = mesh.Dimension();
+   if (dim < 2 || mesh.SpaceDimension() != dim) { return false; }
+   if (mesh.GetNumGeometries(dim) != 1) { return false; }
+   if (el_fes.IsVariableOrder()) { return false; }
+   const GridFunction *nodes = mesh.GetNodes();
+   if (nodes && nodes->FESpace()->IsVariableOrder()) { return false; }
+   return true;
+}
+
+/** @brief The element side of a set of one-sided face items, tabulated.
+
+    Each item (face, side) is reduced to a SLOT, the (local face id,
+    orientation) of that side's element, and the element's shapes at the face
+    quadrature points depend on the slot alone -- the fact HDGFaceTables rests
+    on, which it measured. Unlike HDGFaceTables this takes boundary faces
+    (side 0) as well as either side of an interior one. */
+struct HDGSideTables
+{
+   int NQ = 0, ND = 0, nslot = 0;
+   Array<int> slot;                   ///< (NI) each item's slot
+   Vector sref;                       ///< (NQ, ND, nslot) element shapes
+   std::vector<IntegrationRule> eip;  ///< (nslot) element reference points
+};
+
+void HDGBuildSideTables(Mesh &mesh, const FiniteElementSpace &el_fes,
+                        const Array<int> &faces, const Array<int> &sides,
+                        const IntegrationRule &ir, HDGSideTables &t)
+{
+   const int NI = faces.Size();
+   t.NQ = ir.GetNPoints();
+   t.ND = el_fes.GetFE(0)->GetDof();
+   t.slot.SetSize(NI);
+
+   std::map<int, int> slot_of;
+   std::vector<int> rep;            // the first item showing each slot
+   for (int k = 0; k < NI; k++)
+   {
+      const Mesh::FaceInformation fin = mesh.GetFaceInformation(faces[k]);
+      const auto &e = fin.element[sides[k]];
+      const int key = e.local_face_id * 64 + e.orientation;
+      auto it = slot_of.find(key);
+      if (it == slot_of.end())
+      {
+         it = slot_of.emplace(key, (int)rep.size()).first;
+         rep.push_back(k);
+      }
+      t.slot[k] = it->second;
+   }
+
+   t.nslot = (int)rep.size();
+   t.eip.assign(t.nslot, IntegrationRule(t.NQ));
+   t.sref.SetSize(t.NQ * t.ND * t.nslot);
+   t.sref.UseDevice(true);
+   real_t *ps = t.sref.HostWrite();
+   Vector sh(t.ND);
+   for (int s = 0; s < t.nslot; s++)
+   {
+      const int k = rep[s];
+      FaceElementTransformations *ftr =
+         mesh.GetFaceElementTransformations(faces[k]);
+      const int side = sides[k];
+      MFEM_VERIFY(side == 0 || ftr->Elem2No >= 0,
+                  "side 2 of face " << faces[k] << ", which has none");
+      const FiniteElement &fe =
+         *el_fes.GetFE(side ? ftr->Elem2No : ftr->Elem1No);
+      for (int q = 0; q < t.NQ; q++)
+      {
+         ftr->SetAllIntPoints(&ir.IntPoint(q));
+         const IntegrationPoint &e =
+            side ? ftr->GetElement2IntPoint() : ftr->GetElement1IntPoint();
+         t.eip[s].IntPoint(q) = e;
+         // VALUE-mapped, so CalcPhysShape() is CalcShape() at the point.
+         fe.CalcShape(e, sh);
+         for (int i = 0; i < t.ND; i++) { ps[q + t.NQ * (i + t.ND * s)] = sh(i); }
+      }
+   }
+}
+
+/// The rule NormalTraceJumpIntegrator::AssembleFaceMatrix() takes on @a f.
+const IntegrationRule &HDGNormalTraceJumpRule(const BilinearFormIntegrator &bfi,
+                                              const FiniteElementSpace &tr_fes,
+                                              const FiniteElementSpace &el_fes,
+                                              Mesh &mesh, int f)
+{
+   if (const IntegrationRule *ir = bfi.GetIntRule()) { return *ir; }
+   FaceElementTransformations *ftr = mesh.GetFaceElementTransformations(f);
+   // max(o1, o2) on an interior face and o1 on a boundary one, which is the
+   // same number at one order.
+   const int order = el_fes.GetFE(ftr->Elem1No)->GetOrder()
+                     + tr_fes.GetFaceElement(f)->GetOrder() + ftr->OrderW();
+   return IntRules.Get(ftr->GetGeometryType(), order);
+}
+
+} // namespace
+
+bool HDGNormalTraceJumpCanBatch(const FiniteElementSpace &tr_fes,
+                                const FiniteElementSpace &el_fes,
+                                const BilinearFormIntegrator *bfi)
+{
+   // The integrator itself, not anything deriving from it: a subclass may
+   // assemble something else under the same AssembleFaceMatrix().
+   if (!bfi || typeid(*bfi) != typeid(NormalTraceJumpIntegrator))
+   { return false; }
+
+   const Mesh *mesh = el_fes.GetMesh();
+   if (!mesh || !HDGUniformMesh(*mesh, el_fes)) { return false; }
+   const int dim = mesh->Dimension();
+   if (el_fes.GetVDim() != dim || tr_fes.GetVDim() != 1) { return false; }
+   if (!dynamic_cast<const DG_Interface_FECollection*>(tr_fes.FEColl()))
+   { return false; }
+   const FiniteElement *fe = el_fes.GetFE(0);
+   return fe->GetRangeType() == FiniteElement::SCALAR
+          && fe->GetMapType() == FiniteElement::VALUE;
+}
+
+void HDGNormalTraceJumpBatched(const FiniteElementSpace &tr_fes,
+                               const FiniteElementSpace &el_fes,
+                               const BilinearFormIntegrator &bfi,
+                               const Array<int> &faces,
+                               const Array<int> &sides,
+                               Vector &blocks)
+{
+   MFEM_ASSERT(HDGNormalTraceJumpCanBatch(tr_fes, el_fes, &bfi),
+               "this integrator does not admit the batched constraint");
+   MFEM_VERIFY(faces.Size() == sides.Size(), "one side per face item");
+
+   Mesh &mesh = *el_fes.GetMesh();
+   const int NI = faces.Size();
+   const int dim = mesh.Dimension();
+   const int ND = el_fes.GetFE(0)->GetDof();
+   const int NR = ND * dim;
+   blocks.UseDevice(true);
+   if (NI == 0) { blocks.SetSize(0); return; }
+
+   const FiniteElement &tr_fe = *tr_fes.GetFaceElement(faces[0]);
+   const int TRD = tr_fe.GetDof();
+   blocks.SetSize(NR * TRD * NI);
+
+   const IntegrationRule &ir =
+      HDGNormalTraceJumpRule(bfi, tr_fes, el_fes, mesh, faces[0]);
+   const int NQ = ir.GetNPoints();
+
+   HDGSideTables tab;
+   HDGBuildSideTables(mesh, el_fes, faces, sides, ir, tab);
+
+   // The trace shape scaled by `ip.weight * sign` -- the integrator's own
+   // `face_shape *= ip.weight * sign`, done once rather than per face.
+   const real_t sign =
+      static_cast<const NormalTraceJumpIntegrator&>(bfi).GetSign();
+   Vector ftw(NQ * TRD);
+   ftw.UseDevice(true);
+   {
+      Vector fs(TRD);
+      real_t *p = ftw.HostWrite();
+      for (int q = 0; q < NQ; q++)
+      {
+         const IntegrationPoint &ip = ir.IntPoint(q);
+         tr_fe.CalcShape(ip, fs);
+         fs *= ip.weight * sign;
+         for (int j = 0; j < TRD; j++) { p[q + NQ * j] = fs(j); }
+      }
+   }
+
+   // The normals, which are the host's part: CalcOrtho() of the face
+   // transformation's Jacobian, as the integrator takes it, side 2's
+   // negated so that both sides are written with a plus. -(a*b*c) and
+   // a*b*(-c) are the same number in IEEE arithmetic, so the subtraction the
+   // integrator does for side 2 is reproduced exactly.
+   Vector nor(dim * NQ * NI);
+   nor.UseDevice(true);
+   Array<int> slot(tab.slot);
+   {
+      real_t *pn = nor.HostWrite();
+      IsoparametricTransformation ftr;
+      Vector n(dim);
+      int f_last = -1;
+      // An affine face has one normal; see HDGAffine().
+      const bool affine = HDGAffine(mesh, tr_fe.GetGeomType());
+      for (int k = 0; k < NI; k++)
+      {
+         if (faces[k] != f_last)
+         {
+            mesh.GetFaceTransformation(faces[k], &ftr);
+            f_last = faces[k];
+         }
+         for (int q = 0; q < NQ; q++)
+         {
+            if (q == 0 || !affine)
+            {
+               ftr.SetIntPoint(&ir.IntPoint(q));
+               CalcOrtho(ftr.Jacobian(), n);
+               if (sides[k]) { n.Neg(); }
+            }
+            for (int d = 0; d < dim; d++) { pn[d + dim * (q + NQ * k)] = n(d); }
+         }
+      }
+   }
+
+   const auto d_s = Reshape(tab.sref.Read(), NQ, ND, tab.nslot);
+   const auto d_t = Reshape(ftw.Read(), NQ, TRD);
+   const auto d_n = Reshape(nor.Read(), dim, NQ, NI);
+   const int *d_slot = slot.Read();
+   real_t *d_B = blocks.Write();
+   const int nq = NQ, nd = ND, trd = TRD, nr = NR, sdim = dim;
+
+   // One thread per entry, summed over the points in a register in the
+   // integrator's order -- `+= shape * face_shape * normal` per point -- so
+   // each entry is the integrator's number.
+   mfem::forall(NI * nr * trd, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int r = idx % nr, j = (idx / nr) % trd, k = idx / (nr * trd);
+      const int d = r / nd, i = r % nd;
+      const int c = d_slot[k];
+      real_t sum = 0.0;
+      for (int q = 0; q < nq; q++)
+      {
+         sum += d_s(q, i, c) * d_t(q, j) * d_n(d, q, k);
+      }
+      d_B[r + nr * j + nr * trd * k] = sum;
+   });
+   (void)sdim;
+}
+
+bool HDGFaceSideCanBatch(const FiniteElementSpace &tr_fes,
+                         const FiniteElementSpace &el_fes,
+                         const Array<BilinearFormIntegrator*> &integs)
+{
+   if (integs.Size() == 0) { return false; }
+   const Mesh *mesh = el_fes.GetMesh();
+   if (!mesh || !HDGUniformMesh(*mesh, el_fes)) { return false; }
+   if (el_fes.GetVDim() != 1 || tr_fes.GetVDim() != 1) { return false; }
+   if (!dynamic_cast<const DG_Interface_FECollection*>(tr_fes.FEColl()))
+   { return false; }
+   const FiniteElement *fe = el_fes.GetFE(0);
+   if (fe->GetRangeType() != FiniteElement::SCALAR
+       || fe->GetMapType() != FiniteElement::VALUE) { return false; }
+   for (const BilinearFormIntegrator *bfi : integs)
+   {
+      auto *d = dynamic_cast<const HDGDiffusionIntegrator*>(bfi);
+      if (!d) { return false; }
+      const HDGStabilization *st = d->GetStabilization();
+      if (st && !st->IsConstant()) { return false; }
+   }
+   return true;
+}
+
+void HDGFaceSideBatched(const FiniteElementSpace &tr_fes,
+                        const FiniteElementSpace &el_fes,
+                        const Array<BilinearFormIntegrator*> &integs,
+                        const Array<int> &faces,
+                        const Array<int> &sides,
+                        Vector &blocks)
+{
+   MFEM_ASSERT(HDGFaceSideCanBatch(tr_fes, el_fes, integs),
+               "these integrators do not admit the batched one-sided matrix");
+   MFEM_VERIFY(faces.Size() == sides.Size(), "one side per face item");
+
+   Mesh &mesh = *el_fes.GetMesh();
+   const int NI = faces.Size();
+   const int dim = mesh.Dimension();
+   const int ND = el_fes.GetFE(0)->GetDof();
+   blocks.UseDevice(true);
+   if (NI == 0) { blocks.SetSize(0); return; }
+
+   const FiniteElement &tr_fe = *tr_fes.GetFaceElement(faces[0]);
+   const int TRD = tr_fe.GetDof();
+   const int N = ND + TRD;
+   blocks.SetSize(N * N * NI);
+
+   Vector pass;
+   pass.UseDevice(true);
+   for (int ii = 0; ii < integs.Size(); ii++)
+   {
+      auto *dif = static_cast<const HDGDiffusionIntegrator*>(integs[ii]);
+
+      // The one-sided rule, asked of the integrator on the first item; one
+      // order and one geometry make it every item's.
+      const IntegrationRule *ir = dif->GetIntRule();
+      if (!ir)
+      {
+         FaceElementTransformations *ftr0 =
+            mesh.GetFaceElementTransformations(faces[0]);
+         const FiniteElement &el0 =
+            *el_fes.GetFE(sides[0] ? ftr0->Elem2No : ftr0->Elem1No);
+         ir = &dif->GetHDGFaceIntRule(tr_fe, el0, *ftr0);
+      }
+      const int NQ = ir->GetNPoints();
+
+      HDGSideTables tab;
+      HDGBuildSideTables(mesh, el_fes, faces, sides, *ir, tab);
+
+      Vector trs(NQ * TRD);
+      trs.UseDevice(true);
+      {
+         Vector t(TRD);
+         real_t *p = trs.HostWrite();
+         for (int q = 0; q < NQ; q++)
+         {
+            tr_fe.CalcShape(ir->IntPoint(q), t);
+            for (int j = 0; j < TRD; j++) { p[q + NQ * j] = t(j); }
+         }
+      }
+
+      // The weights, on the host: HDGDiffusionIntegrator's one-sided
+      // AssembleHDGFaceMatrix() line for line, up to the point where it has
+      // its w. Everything after that is the kernel's.
+      Vector wt(NQ * NI);
+      wt.UseDevice(true);
+      {
+         real_t *pw = wt.HostWrite();
+         Coefficient *Q = dif->GetCoefficient();
+         MatrixCoefficient *MQ = dif->GetMatrixCoefficient();
+         VectorCoefficient *V = dif->GetVelocity();
+         IsoparametricTransformation ftr, etr, etr1;
+         Vector nor(dim), vu(dim), nh(dim), ni(dim);
+         DenseMatrix mq(dim);
+         const bool face_affine = HDGAffine(mesh, tr_fe.GetGeomType());
+         const bool el_affine =
+            HDGAffine(mesh, el_fes.GetFE(0)->GetGeomType());
+         for (int k = 0; k < NI; k++)
+         {
+            const int f = faces[k], side = sides[k];
+            const Mesh::FaceInformation fin = mesh.GetFaceInformation(f);
+            const int el = fin.element[side].index;
+            mesh.GetFaceTransformation(f, &ftr);
+            mesh.GetElementTransformation(el, &etr);
+            const IntegrationRule &eips = tab.eip[tab.slot[k]];
+            // The velocity is evaluated on side 1's element whatever the
+            // side, as the integrator does.
+            if (V && side != 0)
+            {
+               mesh.GetElementTransformation(fin.element[0].index, &etr1);
+            }
+            real_t el_w = 0.0;
+            for (int q = 0; q < NQ; q++)
+            {
+               const IntegrationPoint &ip = ir->IntPoint(q);
+               // The normal and the element weight are constants on an affine
+               // face and element; see HDGAffine(). The element point is still
+               // set for the coefficient.
+               if (q == 0 || !face_affine)
+               {
+                  ftr.SetIntPoint(&ip);
+                  CalcOrtho(ftr.Jacobian(), nor);
+                  if (side != 0) { nor.Neg(); }
+               }
+
+               const IntegrationPoint &eip = eips.IntPoint(q);
+               etr.SetIntPoint(&eip);
+               if (q == 0 || !el_affine) { el_w = etr.Weight(); }
+
+               real_t un = 0.;
+               if (V)
+               {
+                  if (side != 0)
+                  {
+                     // Side 1's reference point at this face point, which
+                     // the side-2 table does not hold.
+                     FaceElementTransformations *fet =
+                        mesh.GetFaceElementTransformations(f);
+                     fet->SetAllIntPoints(&ip);
+                     const IntegrationPoint &e1 = fet->GetElement1IntPoint();
+                     etr1.SetIntPoint(&e1);
+                     V->Eval(vu, etr1, e1);
+                  }
+                  else { V->Eval(vu, etr, eip); }
+                  un = vu * nor;
+               }
+
+               real_t wn = ip.weight / el_w;
+               if (!MQ)
+               {
+                  if (Q) { wn *= Q->Eval(etr, eip); }
+                  ni.Set(wn, nor);
+               }
+               else
+               {
+                  nh.Set(wn, nor);
+                  MQ->Eval(mq, etr, eip);
+                  mq.MultTranspose(nh, ni);
+               }
+               const real_t wq = ni * nor;
+
+               const real_t un_raw = un;
+               real_t a, b;
+               if (un != 0.)
+               {
+                  un /= std::fabs(un);
+                  a = 0.5 * dif->GetAlpha() * un;
+                  b = dif->GetBeta() * std::fabs(un);
+               }
+               else { a = 0.0; b = dif->GetBeta(); }
+
+               const real_t face_w = ip.weight * nor.Norml2();
+               pw[q + NQ * k] = dif->EvalStabilization(wq, b + a, un_raw,
+                                                       face_w, 0., 0., etr);
+            }
+         }
+      }
+
+      Vector &out = (ii == 0) ? blocks : pass;
+      out.SetSize(N * N * NI);
+      Array<int> slot(tab.slot);
+      const auto d_s = Reshape(tab.sref.Read(), NQ, ND, tab.nslot);
+      const auto d_t = Reshape(trs.Read(), NQ, TRD);
+      const auto d_w = Reshape(wt.Read(), NQ, NI);
+      const int *d_slot = slot.Read();
+      real_t *d_B = out.Write();
+      const int nq = NQ, nd = ND, trd = TRD, n = N;
+
+      // One thread per entry, each summed over the points in a register in
+      // the association the integrator uses -- `(w * s_i) * s_j` over the
+      // lower triangle, mirrored -- so each entry is the integrator's number.
+      mfem::forall(NI * n * n, [=] MFEM_HOST_DEVICE (int idx)
+      {
+         const int r = idx % n, cl = (idx / n) % n, k = idx / (n * n);
+         const int c = d_slot[k];
+         real_t sum = 0.0;
+         if (r < nd && cl < nd)
+         {
+            // D, lower triangle accumulated, upper mirrored.
+            const int i = (r >= cl) ? r : cl, j = (r >= cl) ? cl : r;
+            for (int q = 0; q < nq; q++)
+            {
+               const real_t w = d_w(q, k);
+               if (w == 0.0) { continue; }
+               sum += (w * d_s(q, i, c)) * d_s(q, j, c);
+            }
+         }
+         else if (r < nd)
+         {
+            // E = -w s t^T.
+            const int i = r, j = cl - nd;
+            for (int q = 0; q < nq; q++)
+            {
+               const real_t w = d_w(q, k);
+               if (w == 0.0) { continue; }
+               sum -= (w * d_s(q, i, c)) * d_t(q, j);
+            }
+         }
+         else if (cl < nd)
+         {
+            // G = -E^T, which is how the integrator completes it.
+            const int i = cl, j = r - nd;
+            real_t e = 0.0;
+            for (int q = 0; q < nq; q++)
+            {
+               const real_t w = d_w(q, k);
+               if (w == 0.0) { continue; }
+               e -= (w * d_s(q, i, c)) * d_t(q, j);
+            }
+            sum = -e;
+         }
+         else
+         {
+            // H = -w t t^T, lower triangle accumulated, upper mirrored.
+            const int ri = r - nd, ci = cl - nd;
+            const int i = (ri >= ci) ? ri : ci, j = (ri >= ci) ? ci : ri;
+            for (int q = 0; q < nq; q++)
+            {
+               const real_t w = d_w(q, k);
+               if (w == 0.0) { continue; }
+               sum -= (w * d_t(q, i)) * d_t(q, j);
+            }
+         }
+         d_B[r + n * cl + n * n * k] = sum;
+      });
+
+      if (ii > 0) { blocks += pass; }
    }
 }
 
