@@ -223,6 +223,35 @@ public:
                               Vector &elvect) override;
 };
 
+/** @brief A stabilization written as data, so that a kernel can evaluate it:
+    $s(x) = c_0$, or $s(x) = c_0 / \max(x_k, x_f)$ at the physical point $x$.
+
+    The second form is the diffusion-scaled $\tau = \tau_0 / \ell$ of Nguyen,
+    Peraire and Cockburn with $\kappa = 1/x_k$, floored: in an axisymmetric
+    problem posed in $(R, z)$ the flux equation carries $R$ and the
+    stabilization that matches it is $\tau_0/R$, kept finite at the axis by the
+    floor. These are the two stabilizations meq runs, and the reason this
+    exists: an HDGStabilization is a host virtual taking an
+    ElementTransformation, so a batched route that has to call it evaluates
+    every face weight on the host. One that describes itself through
+    HDGStabilization::GetRule() is evaluated on the device instead, at the
+    physical point the element's map gives (see HDGFaceWeightsOnDevice()). */
+struct HDGStabilizationRule
+{
+   real_t c0 = 0.0;     ///< the constant, or the numerator
+   int coord = -1;      ///< k, the coordinate; negative for the constant c0
+   real_t floor = 0.0;  ///< x_f, the floor on x_k
+
+   /// $s$ at the physical point @a x, which has at least coord + 1 entries.
+   MFEM_HOST_DEVICE real_t Eval(const real_t *x) const
+   {
+      if (coord < 0) { return c0; }
+      // std::max(x_k, x_f) exactly, NaN included.
+      const real_t r = (x[coord] < floor) ? floor : x[coord];
+      return c0 / r;
+   }
+};
+
 /** @brief Stabilization function of the HDG numerical flux,
     $$
        \hat q_h + \hat F_h = q_h + F(\hat u_h)
@@ -254,8 +283,25 @@ public:
    virtual ~HDGStabilization() { }
 
    /** @brief True when $s$ depends on neither the potential nor its trace.
-       The default is the constant case. */
+       The default is the constant case.
+
+       A statement about the STATE, not about position: an $s$ that varies
+       from point to point and not with the solution is constant here. */
    virtual bool IsConstant() const { return true; }
+
+   /** @brief Describe Eval() as an HDGStabilizationRule, or decline.
+
+       Return true only when Eval() IS @a rule: for every argument it returns
+       `rule.Eval(x)` at the physical point `x` of the transformation it is
+       handed, and reads neither `s_diff`, `un`, `u` nor `uhat`. The batched
+       face routes then weigh their points on the device and never call
+       Eval(). Nothing checks the claim, so a class that makes it should
+       evaluate Eval() through HDGStabilizationRule::Eval() as
+       HDGRuleStabilization does. The default declines, and the batched routes
+       call Eval() on the host as before. Consulted only when IsConstant() is
+       true. */
+   virtual bool GetRule(HDGStabilizationRule &rule) const
+   { MFEM_CONTRACT_VAR(rule); return false; }
 
    /** @brief The stabilization at one quadrature point.
        @param s_diff the value the integrator forms on its own, that is the
@@ -281,6 +327,23 @@ public:
                          ElementTransformation &Tr,
                          real_t &d1s, real_t &d2s) const
    { d1s = 0.; d2s = 0.; }
+};
+
+/** @brief The HDGStabilization an HDGStabilizationRule describes: Eval() is
+    the rule at the transformation's physical point, and GetRule() says so.
+
+    Thread safe: the point is held on the stack. */
+class HDGRuleStabilization : public HDGStabilization
+{
+   HDGStabilizationRule rule;
+
+public:
+   explicit HDGRuleStabilization(const HDGStabilizationRule &r) : rule(r) { }
+
+   real_t Eval(real_t s_diff, real_t un, real_t u, real_t uhat,
+               ElementTransformation &Tr) const override;
+
+   bool GetRule(HDGStabilizationRule &r) const override { r = rule; return true; }
 };
 
 /** @brief Batched, device-capable assembly of HDGDiffusionIntegrator's
@@ -342,6 +405,12 @@ void HDGDiffusionFaceMatricesBatched(const FiniteElementSpace &tr_fes,
           DarcyHybridization::SetAssemblyMode().
     @note @a Df_data is added to and must be zeroed by the caller;
           @a E_data, @a G_data and @a H_data are overwritten.
+    @note The per-point weights of an HDGDiffusionIntegrator are computed on
+          the device wherever HDGFaceWeightsOnDevice() admits it, and the
+          element shapes are read from one table per (local face,
+          orientation) slot, so on that route nothing runs per face on the
+          host but a gather of the face and element point matrices. The
+          convection forms read a velocity coefficient and stay on the host.
 
     @note MEASURED, and the atomics are why this is a DEVICE path and not a
           host one. Correct either way -- E, G and H come out bit-exact
@@ -502,12 +571,6 @@ void HDGFaceScatterBatched(const FiniteElementSpace &tr_fes,
                            Vector &E_data, Vector &G_data,
                            Vector &H_data, Vector &Df_data);
 
-/** @brief Whether HDGBdrFaceScatterBatched() can take @a integs.
-
-    The same question HDGFaceScatterCanBatch() asks, on boundary faces --
-    including the vdim > 1 resolution into one scalar integrator per equation.
-    The face lists are per integrator because a boundary integrator carries an
-    attribute marker and two of them need not apply to the same faces. */
 /** @brief Every element's Jacobians and determinants at the points of one
     rule, laid out as GeometricFactors lays them out, WITHOUT adding nodes to
     the mesh.
@@ -548,6 +611,70 @@ private:
    const GeometricFactors *gf = nullptr;
    Vector J_, detJ_;
 };
+
+class HDGDiffusionIntegrator;
+
+/** @brief Whether a coefficient can be evaluated on the device at any points
+    of the elements of @a mesh, with no host loop and no ElementTransformation.
+
+    True for a ConstantCoefficient, and for a GridFunctionCoefficient whose
+    GridFunction lives on @a mesh itself, in a space of one order on a mesh of
+    one element geometry, with VALUE-mapped scalar elements -- H1 and L2 at
+    any vector dimension, its component taken as the coefficient asks. The
+    function is gathered by the space's ElementRestriction, so it is READ ON
+    THE DEVICE, and evaluated against one shape table per set of reference
+    points.
+
+    That last condition is what makes an axisymmetric radius cheap: on an
+    affine mesh $R$ is linear on every element, so a GridFunctionCoefficient
+    of the degree-1 coordinate field, component 1, is $R$ exactly at any
+    point.
+
+    This is not CoefficientVector, which would evaluate a
+    GridFunctionCoefficient through QuadratureInterpolator on the device for
+    elements, and it is worth saying why: GridFunctionCoefficient::Project()
+    projects EVERY component of its GridFunction and ignores the one it was
+    built for, so a coordinate component came back as the whole interleaved
+    coordinate field. Faces would also have needed a FaceQuadratureSpace in
+    its own face order. One shape table per (local face, orientation) slot
+    serves faces here in the order the face kernels already hold. */
+bool HDGCoefficientOnDevice(Coefficient *Q, const Mesh &mesh);
+
+/** @brief Whether the batched face routes -- HDGFaceScatterBatched(),
+    HDGBdrFaceScatterBatched() and HDGFaceSideBatched() -- weigh @a dif's face
+    term on the DEVICE.
+
+    The weight of a point is the integrator's StabValue(), and it needs the
+    face normal, the element's Jacobian determinant at the point, and either
+    the coefficient there (the built-in stabilization) or the HDGStabilization
+    (a user's). All of it is taken on the device from point matrices: the
+    normal from the face's own vertices (or node dofs), the determinant and
+    the physical point from the element's at the face's reference points in
+    that element, each summed in the order IsoparametricTransformation sums
+    it. So nothing builds a transformation per face, and on the host the
+    weights are the per-face loop's own bits. That needs:
+
+    - no velocity and no matrix coefficient on @a dif;
+    - either no HDGStabilization, and a coefficient HDGCoefficientOnDevice()
+      takes (or none), or a state-independent one that describes itself
+      through HDGStabilization::GetRule(). With a rule the coefficient is not
+      read at all, since the rule does not read `s_diff`;
+    - a mesh of dimension 2 or 3 equal to its space dimension, of one element
+      geometry other than a prism or a pyramid (one face geometry), without
+      nodes or with continuous nodes of one order -- the meshes on which
+      Mesh::GetFaceTransformation() reads a face's own points.
+
+    Otherwise the weights are taken on the host as before, one
+    ElementTransformation per face. */
+bool HDGFaceWeightsOnDevice(const HDGDiffusionIntegrator &dif,
+                            const FiniteElementSpace &el_fes);
+
+/** @brief Whether HDGElementMassBatched() weighs @a bfi's points on the
+    device: no coefficient, or a scalar one HDGCoefficientOnDevice() takes,
+    with the determinants from HDGElementGeometry. A vector or matrix
+    coefficient, or any other scalar one, is evaluated on the host. */
+bool HDGElementMassOnDevice(const BilinearFormIntegrator &bfi,
+                            const FiniteElementSpace &fes);
 
 /** @brief Whether HDGElementMassBatched() can take @a integs on @a fes.
 
@@ -679,6 +806,12 @@ void HDGMixedConductionResidualBatched(const FiniteElementSpace &fes,
                                        BlockNonlinearFormIntegrator *integ,
                                        const Vector &u_all, Vector &ru_all);
 
+/** @brief Whether HDGBdrFaceScatterBatched() can take @a integs.
+
+    The same question HDGFaceScatterCanBatch() asks, on boundary faces --
+    including the vdim > 1 resolution into one scalar integrator per equation.
+    The face lists are per integrator because a boundary integrator carries an
+    attribute marker and two of them need not apply to the same faces. */
 bool HDGBdrFaceScatterCanBatch(const FiniteElementSpace &tr_fes,
                                const FiniteElementSpace &el_fes,
                                const Array<BilinearFormIntegrator*> &integs,
@@ -699,7 +832,11 @@ bool HDGBdrFaceScatterCanBatch(const FiniteElementSpace &tr_fes,
     @a face_lists gives, per integrator, the faces its attribute marker
     admits; @a all_faces is their union and is what gets zeroed first. E, G
     and H are assigned by the per-face route (CopyMN), so zero-then-accumulate
-    reproduces it; D accumulates there and here. */
+    reproduces it; D accumulates there and here.
+
+    The weights are on the device as HDGFaceScatterBatched()'s are, under
+    HDGFaceWeightsOnDevice(), with the shapes from one table per slot when
+    the elements are VALUE-mapped. */
 void HDGBdrFaceScatterBatched(const FiniteElementSpace &tr_fes,
                               const FiniteElementSpace &el_fes,
                               const Array<BilinearFormIntegrator*> &integs,
@@ -857,11 +994,14 @@ bool HDGNormalTraceJumpCanBatch(const FiniteElementSpace &tr_fes,
     compiler does not contract to an FMA.
 
     The element shapes at the face points come from one table per (local
-    face, orientation) slot, which needs VALUE-mapped elements; the normals
-    are taken on the HOST, one face transformation per face, because
-    Mesh::GetFaceGeometricFactors() cannot serve a simplex mesh (see
-    HDGFaceTables). That host loop is what is left of this assembly off the
-    device.
+    face, orientation) slot, which needs VALUE-mapped elements. The normals
+    are taken on the DEVICE from each face's own point matrix, in
+    EvalJacobian()'s order, wherever the mesh's faces are its vertices or its
+    continuous nodes (see HDGFaceWeightsOnDevice() for the conditions), so
+    the bits are the face transformation's. Otherwise -- discontinuous nodes,
+    a prism or pyramid mesh -- they are taken on the host, one face
+    transformation per face. Not Mesh::GetFaceGeometricFactors(), which
+    segfaults on a simplex mesh.
 
     One-sided rather than two-sided because both callers want sides
     separately: DarcyHybridization::ConstructC() stores the two sides of a
@@ -900,10 +1040,11 @@ bool HDGFaceSideCanBatch(const FiniteElementSpace &tr_fes,
     normal. D and H are accumulated over their lower triangle and mirrored,
     as the integrator does, so the products are associated the same way.
 
-    The weights are evaluated on the HOST, as every face kernel in this file
-    does: they go through Coefficient::Eval() and the HDGStabilization hook,
-    both host virtuals taking an ElementTransformation. The outer products,
-    which are the O(NQ (ND+TRD)^2) part, are the kernel's. */
+    The weights are evaluated on the DEVICE wherever HDGFaceWeightsOnDevice()
+    admits the integrator, and otherwise on the host, through
+    Coefficient::Eval() and the HDGStabilization hook, which are host virtuals
+    taking an ElementTransformation. The outer products, which are the
+    O(NQ (ND+TRD)^2) part, are the kernel's either way. */
 void HDGFaceSideBatched(const FiniteElementSpace &tr_fes,
                         const FiniteElementSpace &el_fes,
                         const Array<BilinearFormIntegrator*> &integs,

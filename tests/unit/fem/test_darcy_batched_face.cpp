@@ -1013,10 +1013,13 @@ TEST_CASE("The batched flux constraint assembles ConstructC()'s blocks",
    const int geom = GENERATE(0, 1, 2, 3);
    const int order = GENERATE(0, 1, 2, 3);
    const bool ess = GENERATE(false, true);
+   // With nodes as well: the normals are taken on the device from each face's
+   // own point matrix, which is its node dofs on a mesh with nodes.
+   const bool nodes = GENERATE(false, true);
    const char *names[4] = {"triangles", "quadrilaterals", "tetrahedra",
                            "hexahedra"
                           };
-   CAPTURE(names[geom], order, ess);
+   CAPTURE(names[geom], order, ess, nodes);
    if (geom >= 2 && order == 3) { return; }
 
    auto make = [geom]()
@@ -1034,6 +1037,11 @@ TEST_CASE("The batched flux constraint assembles ConstructC()'s blocks",
       }
    };
    Mesh mesh_a = make(), mesh_b = make();
+   if (nodes)
+   {
+      mesh_a.EnsureNodes();
+      mesh_b.EnsureNodes();
+   }
    // Off the axes, so that no normal is axis-aligned and the threshold has
    // round-off to remove rather than exact zeros.
    auto skew = [](const Vector &x, Vector &y)
