@@ -21,6 +21,8 @@
 namespace mfem
 {
 
+class FrozenDualFluxCoefficient;
+
 /// Block bilinear form for Darcy-like mixed systems
 /** Class DarcyForm represents mixed systems with (anti)symmetric weak form
     common for parabolic and elliptic problems. They can be written as:
@@ -332,10 +334,14 @@ protected:
 
    void NonblockMult(const Vector &x, Vector &y) const;
 
+   /** The local problems, on this, the enriched form. @a frozen is the law the
+       flux mass was frozen from, if it was: its value at zero flux is the
+       flux right-hand side (see FrozenDualFluxOffsetCoefficient). */
    void ReconstructFluxAndPot(const DarcyHybridization &h, const GridFunction &pc,
                               const GridFunction &ut, GridFunction &u, GridFunction &p,
                               GridFunction &tr,
-                              const Array<NonlinearFormIntegrator*> *Mp_nl = NULL) const;
+                              const Array<NonlinearFormIntegrator*> *Mp_nl = NULL,
+                              const FrozenDualFluxCoefficient *frozen = NULL) const;
 
    /** @brief The local problems of ReconstructFluxAndPot() assembled, factored
        and solved in batches, one element per kernel thread, on whatever
@@ -355,12 +361,18 @@ protected:
        order to list it, so that is the face's owner, and the owner alone
        writes it: no race, and the same choice the per-element route makes.
 
+       @a frozen is the per-element route's: a frozen law's value at zero
+       flux, taken per element on the host by that route's own integrator and
+       rule, is the flux rows' right-hand side, so the two routes agree to the
+       bit (see FrozenDualFluxOffsetCoefficient).
+
        Returns false, having done nothing, unless ReconstructionCanBatch(). */
    bool ReconstructFluxAndPotBatched(const DarcyHybridization &h,
                                      const GridFunction &pc,
                                      const GridFunction &ut, GridFunction &u,
                                      GridFunction &p, GridFunction &tr,
-                                     const Array<NonlinearFormIntegrator*> *Mp_nl)
+                                     const Array<NonlinearFormIntegrator*> *Mp_nl,
+                                     const FrozenDualFluxCoefficient *frozen)
    const;
 
    /** @brief Whether ReconstructFluxAndPotBatched() can take this
