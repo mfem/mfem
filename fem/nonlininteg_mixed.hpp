@@ -278,22 +278,81 @@ public:
     VectorFEMassIntegrator wants for Raviart-Thomas.
 
     The potential is held by value, so the coefficient outlives whatever
-    produced it. */
+    produced it.
+
+    **Eval() is reentrant under MFEM_THREAD_SAFE**, as the integrators are:
+    its scratch is then local, and it reads the potential through a
+    DofTransformation of its own rather than through GridFunction::GetValue(),
+    whose two-argument FiniteElementSpace::GetElementDofs() writes the space's
+    shared one. So one instance can serve every thread of a threaded element
+    loop, and what a caller promises with
+    DarcyHybridization::SetIntegratorsThreadSafe() about it is only that
+    @a fun's own callbacks are reentrant. The value is GetValue()'s (one
+    field) or GetVectorValue()'s (several) to the bit.
+
+    The law's value at ZERO flux is not in this Jacobian; see
+    FrozenDualFluxOffsetCoefficient. */
 class FrozenDualFluxCoefficient : public MatrixCoefficient
 {
    const MixedFluxFunction &fun;
    GridFunction pot;
-   mutable Vector state;
-   mutable DenseMatrix flux, J_u;
+#ifndef MFEM_THREAD_SAFE
+   Vector state;
+   DenseMatrix flux, J_u;
+#endif
 
 public:
    /// Freeze @a fun at the potential @a p, of which a copy is taken.
    FrozenDualFluxCoefficient(const MixedFluxFunction &fun,
-                             const GridFunction &p)
-      : MatrixCoefficient(fun.num_equations * fun.dim), fun(fun), pot(p) { }
+                             const GridFunction &p);
 
    void Eval(DenseMatrix &K, ElementTransformation &T,
              const IntegrationPoint &ip) override;
+
+   /// The law this coefficient freezes.
+   const MixedFluxFunction &GetFluxFunction() const { return fun; }
+
+   /// The potential it is frozen at, this coefficient's own copy.
+   const GridFunction &GetPotential() const { return pot; }
+};
+
+/** @brief The dual flux of a MixedFluxFunction at ZERO flux, frozen at a given
+    potential, as a vector coefficient: the part of the law that the Jacobian
+    FrozenDualFluxCoefficient freezes does not carry.
+
+    For a law affine in the flux, dual flux = D(x, p) u + g(x, p), the frozen
+    Jacobian is D(x, p_h) and this is g(x, p_h); the two together are the law
+    linearised about zero flux at the computed potential. For every law that
+    vanishes with the flux -- LinearDiffusionFlux, FunctionDiffusionFlux -- it
+    is identically zero.
+
+    DarcyForm::Reconstruct() takes it as the local problem's flux right-hand
+    side, negated, beside the frozen mass: the flux row of the residual is
+    `(dual flux, v)` added like a mass, so moving g across gives `-(g, v)`.
+
+    The size is num_equations * dim, component `e * dim + d` holding equation
+    e's dual flux in direction d, which is VectorDomainLFIntegrator's layout
+    for an L2 flux space of vdim num_equations * dim and
+    VectorFEDomainLFIntegrator's for Raviart-Thomas at one equation.
+
+    It reads the potential and the law of @a frozen, which must outlive it.
+    Eval() is reentrant under MFEM_THREAD_SAFE, as FrozenDualFluxCoefficient's
+    is. */
+class FrozenDualFluxOffsetCoefficient : public VectorCoefficient
+{
+   const FrozenDualFluxCoefficient &frozen;
+#ifndef MFEM_THREAD_SAFE
+   Vector state;
+   DenseMatrix flux, dual;
+#endif
+
+public:
+   FrozenDualFluxOffsetCoefficient(const FrozenDualFluxCoefficient &frozen)
+      : VectorCoefficient(frozen.GetHeight()), frozen(frozen) { }
+
+   void Eval(Vector &V, ElementTransformation &T,
+             const IntegrationPoint &ip) override;
+   using VectorCoefficient::Eval;
 };
 
 }

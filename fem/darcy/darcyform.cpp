@@ -1731,7 +1731,32 @@ void DarcyForm::ReconstructFluxAndPot(const BlockVector &sol,
    // enriched space, so one is built by freezing the law at the computed
    // potential. That has to be redone every call, hence the form cannot be
    // cached in that case.
-   const bool frozen_flux = !M_u && !(Mnl_u && Mnl_u->GetDNFI()->Size());
+   //
+   // Decided on the flux mass's DOMAIN integrators, not on the form's
+   // existence: only those are lifted (see below), so a flux mass form holding
+   // nothing but boundary-face terms -- an extension's HDGExtensionIntegrator
+   // is one -- is, for the local problem, no flux mass at all. Tested on
+   // M_u's existence, such a form took the lift branch, lifted nothing, and
+   // the law on the block form was silently never consulted.
+   const bool Mu_domain = M_u && M_u->GetDBFI()->Size();
+   const bool Mnlu_domain = Mnl_u && Mnl_u->GetDNFI()->Size();
+   const bool frozen_flux = !Mu_domain && !Mnlu_domain;
+
+   // A law beside a linear flux mass would be dropped the same way, since only
+   // one of the two is lifted. Nothing builds that today, so it is refused
+   // rather than supported.
+   if (!frozen_flux && Mnl)
+   {
+      for (BlockNonlinearFormIntegrator *bnlfi : Mnl->GetDomainIntegrators())
+      {
+         MFEM_VERIFY(!dynamic_cast<MixedConductionNLFIntegrator*>(bnlfi),
+                     "Reconstruction lifts either a flux mass form's domain "
+                     "integrators or a MixedConductionNLFIntegrator's law, "
+                     "not both: the law beside the "
+                     << (Mu_domain ? "bilinear" : "nonlinear")
+                     << " flux mass would be dropped.");
+      }
+   }
 
    // define reconstructed DarcyForm
    if (frozen_flux || !reconstruction ||
@@ -1751,7 +1776,7 @@ void DarcyForm::ReconstructFluxAndPot(const BlockVector &sol,
       // postprocessed potential its order -- k+2 falls to about 1.25 on the
       // extension miniapp, with the error 5e4 times larger at k = 2.
       BilinearForm *Mu_s = reconstruction->GetFluxMassForm();
-      if (M_u)
+      if (Mu_domain)
       {
          auto Mu_dbfi = *M_u->GetDBFI();
          for (BilinearFormIntegrator *bfi : Mu_dbfi)
@@ -1901,8 +1926,13 @@ void DarcyForm::ReconstructFluxAndPot(const BlockVector &sol,
       }
    }
 
+   // The frozen law's value at zero flux goes to the local problem's flux
+   // right-hand side; see FrozenDualFluxOffsetCoefficient.
+   const auto *frozen = frozen_flux
+                        ? dynamic_cast<const FrozenDualFluxCoefficient*>(Mu_nl_coeff.get())
+                        : nullptr;
    reconstruction->ReconstructFluxAndPot(*hybridization, pc, ut, u, p, tr,
-                                         &Mp_nl_lift);
+                                         &Mp_nl_lift, frozen);
 }
 
 namespace
@@ -1943,6 +1973,10 @@ struct ReconstructWorkspace
 
    /// The element driver, one instance per thread; see its construction.
    VectorDomainLFIntegrator *bp = nullptr;
+   /// A frozen law's load, one instance per thread like #bp; null unless the
+   /// flux mass is a frozen law.
+   LinearFormIntegrator *g = nullptr;
+   Vector g_e;
 
    /** @brief In place of FiniteElementSpace's own `mutable DofTransformation
        DoFTrans`, which the one-argument GetElementVDofs() writes into.
@@ -1970,7 +2004,8 @@ void DarcyForm::ReconstructFluxAndPot(const DarcyHybridization &h,
                                       const GridFunction &pc,
                                       const GridFunction &ut, GridFunction &u,
                                       GridFunction &p, GridFunction &tr,
-                                      const Array<NonlinearFormIntegrator*> *Mp_nl)
+                                      const Array<NonlinearFormIntegrator*> *Mp_nl,
+                                      const FrozenDualFluxCoefficient *frozen)
 const
 {
    BilinearFormIntegrator *c_bfi = h.GetFluxConstraintIntegrator();
@@ -2016,10 +2051,31 @@ const
    // caller's, so it should not be in that promise.
    VectorDivergenceGridFunctionCoefficient bp_coeff(&ut, neq);
 
+   // A frozen law's value at zero flux, which the flux rows carry as -(g, v);
+   // see FrozenDualFluxOffsetCoefficient. Integrated on the frozen mass's
+   // own rule, 2k + OrderW, since the two are halves of one dual flux. The
+   // coefficient is shared as bp_coeff is, and like it is reentrant under
+   // MFEM_THREAD_SAFE; the integrator is per thread as bp is, and has to be:
+   // VectorFEDomainLFIntegrator's scratch is not behind that switch at all.
+   std::unique_ptr<FrozenDualFluxOffsetCoefficient> g_coeff;
+   if (frozen) { g_coeff.reset(new FrozenDualFluxOffsetCoefficient(*frozen)); }
+   auto make_g = [&]() -> LinearFormIntegrator*
+   {
+      if (!g_coeff) { return nullptr; }
+      if (fes_u->GetFE(0)->GetRangeType() == FiniteElement::VECTOR)
+      {
+         return new VectorFEDomainLFIntegrator(*g_coeff);
+      }
+      return new VectorDomainLFIntegrator(*g_coeff);
+   };
+
    // The batched route, wherever everything the local problem is built from
    // has a kernel; see ReconstructFluxAndPotBatched(). What follows is the
    // per-element route, and under AssemblyMode::Serial the exact one.
-   if (ReconstructFluxAndPotBatched(h, pc, ut, u, p, tr, Mp_nl)) { return; }
+   if (ReconstructFluxAndPotBatched(h, pc, ut, u, p, tr, Mp_nl, frozen))
+   {
+      return;
+   }
 
    u = 0.;
    p = 0.;
@@ -2146,6 +2202,17 @@ const
 
       // element term
       w.bp->AssembleRHSElementVect(*fe_p, *Tr, w.rhs_p);
+
+      // the frozen law at zero flux, moved across
+      if (w.g)
+      {
+         const FiniteElement *fe_u = fes_u->GetFE(z);
+         w.g->SetIntRule(&IntRules.Get(fe_u->GetGeomType(),
+                                       2 * fe_u->GetOrder() + Tr->OrderW()));
+         w.g->AssembleRHSElementVect(*fe_u, *Tr, w.g_e);
+         MFEM_ASSERT(w.g_e.Size() == ndof_u, "flux load size");
+         for (int i = 0; i < ndof_u; i++) { w.rhs(i) -= w.g_e(i); }
+      }
 
       // face terms
 
@@ -2464,9 +2531,15 @@ const
       earlier audits behind that flag did NOT cover: `c_bfi`'s
       AssembleFaceMatrix() and `c_bfi_p`'s AssembleHDGFaceMatrix(), which are
       LINEAR face integrators and so outside MultNL()'s promise, and the
-      frozen flux-law coefficient a solution-dependent law is lifted through.
-      That widening is written on SetIntegratorsThreadSafe() itself, which
-      used to name this routine as the un-audited gap. The stock integrators
+      flux law a solution-dependent flux mass is frozen from. That widening is
+      written on SetIntegratorsThreadSafe() itself, which used to name this
+      routine as the un-audited gap. What it covers there is the law's OWN
+      callbacks: the two coefficients the law reaches this loop through,
+      FrozenDualFluxCoefficient and FrozenDualFluxOffsetCoefficient, are ours,
+      one instance each shared by every thread, and reentrant under
+      MFEM_THREAD_SAFE. They were not, once -- the first wrote mutable scratch
+      and read the potential through the space's shared DofTransformation --
+      and a caller could not have made them so; meq found it by reading. The stock integrators
       this path installs -- NormalTraceJumpIntegrator, HDGDiffusionIntegrator,
       VectorMassIntegrator, VectorFEMassIntegrator, VectorDivergenceIntegrator
       and the two convection integrators -- are all behind
@@ -2479,6 +2552,8 @@ const
       ReconstructWorkspace w;
       VectorDomainLFIntegrator bp(bp_coeff);
       w.bp = &bp;
+      std::unique_ptr<LinearFormIntegrator> g(make_g());
+      w.g = g.get();
       Array<int> faces, oris;
       Vector sol;
 
@@ -2563,6 +2638,8 @@ const
          ReconstructWorkspace w;
          VectorDomainLFIntegrator bp(bp_coeff);
          w.bp = &bp;
+         std::unique_ptr<LinearFormIntegrator> g(make_g());
+         w.g = g.get();
          Array<int> faces;
          Vector sol;
 
@@ -2631,7 +2708,8 @@ void HDGReconAssemble(int z0, int nc, int NU, int NP, int NFE, int TRD,
                       const Vector &pcc, const Vector &detc,
                       const Array<int> &ut_evd, const Array<int> &ut_fvd,
                       const Array<int> &pc_vd, const Vector &ut,
-                      const Vector &pc, DenseTensor &A, Vector &rhs)
+                      const Vector &pc, const Vector &Gu, DenseTensor &A,
+                      Vector &rhs)
 {
    const int nu = NU, np = NP, nfe = NFE, trd = TRD, ndut = NDUT, npc = NPC;
    const int trut = TRUT;
@@ -2653,6 +2731,8 @@ void HDGReconAssemble(int z0, int nc, int NU, int NP, int NFE, int TRD,
    const int *d_pcvd = pc_vd.Read();
    const real_t *d_ut = ut.Read(), *d_pc = pc.Read();
    real_t *d_A = A.Write();
+   // A frozen law's load per element, NU each, or nothing.
+   const real_t *d_g = Gu.Size() ? Gu.Read() : nullptr;
    real_t *d_r = rhs.Write();
 
    // The MATRIX, one thread per entry. Each entry belongs to exactly one block
@@ -2782,6 +2862,11 @@ void HDGReconAssemble(int z0, int nc, int NU, int NP, int NFE, int TRD,
             const real_t w = d_wf[q] * s;
             v += sgn * (w * d_trf(q, l));
          }
+      }
+      else if (r < nu && d_g)
+      {
+         // A frozen law's value at zero flux, moved across: -(g, v).
+         v = -d_g[r + nu * z];
       }
       d_r[r + N * c] = v;
    });
@@ -2938,7 +3023,8 @@ bool DarcyForm::CanBatchReconstruction(const GridFunction &ut,
 bool DarcyForm::ReconstructFluxAndPotBatched(
    const DarcyHybridization &h, const GridFunction &pc, const GridFunction &ut,
    GridFunction &u, GridFunction &p, GridFunction &tr,
-   const Array<NonlinearFormIntegrator*> *Mp_nl) const
+   const Array<NonlinearFormIntegrator*> *Mp_nl,
+   const FrozenDualFluxCoefficient *frozen) const
 {
    const FiniteElementSpace &fes_tr = *tr.FESpace();
    const FiniteElementSpace &fes_pc = *pc.FESpace();
@@ -3018,6 +3104,35 @@ bool DarcyForm::ReconstructFluxAndPotBatched(
    // ---- The blocks, in kernels. ----------------------------------------
    Vector Mu, Bd, Ct, Pf;
    HDGElementMassBatched(*fes_u, *M_u->GetDBFI(), Mu);
+   // A frozen law's load: on the host, by the per-element route's own
+   // integrator and rule, so that the two routes agree to the bit. A host
+   // loop beside the frozen mass's, which evaluates its coefficient on the
+   // host too; see FrozenDualFluxOffsetCoefficient.
+   Vector Gu;
+   if (frozen)
+   {
+      FrozenDualFluxOffsetCoefficient g_coeff(*frozen);
+      std::unique_ptr<LinearFormIntegrator> g;
+      if (fe_u.GetRangeType() == FiniteElement::VECTOR)
+      {
+         g.reset(new VectorFEDomainLFIntegrator(g_coeff));
+      }
+      else { g.reset(new VectorDomainLFIntegrator(g_coeff)); }
+      Gu.SetSize(NU * NE);
+      real_t *pg = Gu.HostWrite();
+      IsoparametricTransformation T;
+      Vector g_e;
+      for (int z = 0; z < NE; z++)
+      {
+         mesh.GetElementTransformation(z, &T);
+         const FiniteElement *fe_z = fes_u->GetFE(z);
+         g->SetIntRule(&IntRules.Get(fe_z->GetGeomType(),
+                                     2 * fe_z->GetOrder() + T.OrderW()));
+         g->AssembleRHSElementVect(*fe_z, T, g_e);
+         MFEM_ASSERT(g_e.Size() == NU, "flux load size");
+         for (int i = 0; i < NU; i++) { pg[i + NU * z] = g_e(i); }
+      }
+   }
    HDGElementDivBatched(*fes_u, *fes_p, *B->GetDBFI(), Bd);
    HDGNormalTraceJumpBatched(fes_tr, *fes_u, *h.GetFluxConstraintIntegrator(),
                              el_face, side, Ct);
@@ -3107,7 +3222,7 @@ bool DarcyForm::ReconstructFluxAndPotBatched(
                        Mu, Bd,
                        Ct, Pf, side, NQE, we, phe, dve, ge.DetJ(), NQF, wf, trf,
                        utf, NQC, wc, phc, pcc, gc.DetJ(), ut_evd, ut_fvd, pc_vd,
-                       ut, pc, A, rhs);
+                       ut, pc, Gu, A, rhs);
       BatchedLinAlg::LUFactor(A, piv);
       BatchedLinAlg::LUSolve(A, piv, rhs);
       HDGReconScatter(z0, nc, NU, NP, NFE, TRD, u_vd, p_vd, el_face, owner,
