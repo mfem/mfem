@@ -422,16 +422,70 @@ private:
    {
       const DenseMatrix *mat;
       DenseMatrixInverse inv;
+      /// @a op written out, when it is not a DenseMatrix itself.
+      DenseMatrix assembled;
+
+      /// Add @a c times @a blk into #assembled at (@a r0, @a c0).
+      void AddBlock(const Operator &blk, real_t c, int r0, int c0)
+      {
+         if (auto *dm = dynamic_cast<const DenseMatrix*>(&blk))
+         {
+            assembled.AddMatrix(c, *dm, r0, c0);
+            return;
+         }
+         // A column at a time, on host vectors: the blocks here are element
+         // sized, so the products cost what the factorisation does.
+         Vector e(blk.Width()), col(blk.Height());
+         e = 0.;
+         for (int j = 0; j < blk.Width(); j++)
+         {
+            e(j) = 1.;
+            blk.Mult(e, col);
+            e(j) = 0.;
+            const real_t *cv = col.HostRead();
+            for (int i = 0; i < blk.Height(); i++)
+            {
+               assembled(r0 + i, c0 + j) += c * cv[i];
+            }
+         }
+      }
+
    public:
       DenseMatrixLUSolver() { }
 
+      /** Any square operator. The local gradient of LocalOpType::FluxNL and
+          PotNL is a DenseMatrix and is factored as it stands. FullNL's is a
+          BlockOperator over the flux and potential blocks, and is written out
+          block by block first -- not through BlockOperator::Mult(), which
+          accumulates on the device under one and would launch kernels per
+          column per element. Refusing it made the LU local preconditioner
+          abort on every flux law the block nonlinear form carries, since
+          that always makes the local operator FullNL. */
       void SetOperator(const Operator &op) override
       {
+         height = op.Height();
+         width = op.Width();
+         MFEM_VERIFY(height == width, "Not a square operator!");
          mat = dynamic_cast<const DenseMatrix*>(&op);
-         MFEM_VERIFY(mat, "Not a DenseMatrix operator!");
-         height = mat->Height();
-         width = mat->Width();
-         MFEM_ASSERT(height == width, "Not a square matrix!");
+         if (!mat)
+         {
+            assembled.SetSize(height, width);
+            assembled = 0.;
+            if (auto *bop = dynamic_cast<const BlockOperator*>(&op))
+            {
+               const Array<int> &ro = bop->RowOffsets();
+               const Array<int> &co = bop->ColOffsets();
+               for (int i = 0; i < bop->NumRowBlocks(); i++)
+                  for (int j = 0; j < bop->NumColBlocks(); j++)
+                  {
+                     if (bop->IsZeroBlock(i, j)) { continue; }
+                     AddBlock(bop->GetBlock(i, j), bop->GetBlockCoef(i, j),
+                              ro[i], co[j]);
+                  }
+            }
+            else { AddBlock(op, 1., 0, 0); }
+            mat = &assembled;
+         }
          inv.Factor(*mat);
       }
 
