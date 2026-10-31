@@ -154,16 +154,67 @@ void FunctionDiffusionFlux::ComputeDualFluxJacobian(
    }
 }
 
+/** The potential @a pot at @a ip of the element @a T, into @a state (one entry
+    per field): GridFunction::GetValue()'s arithmetic for one field and
+    GetVectorValue()'s for several, so the frozen coefficients read exactly
+    what they read before they were made reentrant. The difference matters to
+    the bit, because GetValue() takes a Vector dot product and GetVectorValue()
+    a pointer one, and the two sum in different orders. What is not
+    GetValue()'s is the DofTransformation, which is local here; GetValue() asks
+    the space for its shared one. */
+static void FrozenPotentialAt(const GridFunction &pot, ElementTransformation &T,
+                              const IntegrationPoint &ip, Vector &state)
+{
+   MFEM_ASSERT(T.ElementType == ElementTransformation::ELEMENT,
+               "a frozen flux law is evaluated on elements only");
+   const FiniteElementSpace &fes = *pot.FESpace();
+   const FiniteElement *fe = fes.GetFE(T.ElementNo);
+   MFEM_ASSERT(fe->GetRangeType() == FiniteElement::SCALAR,
+               "the potential space must be scalar valued");
+
+   Array<int> vdofs;
+   DofTransformation doftrans;
+   fes.GetElementVDofs(T.ElementNo, vdofs, doftrans);
+   Vector loc;
+   pot.GetSubVector(vdofs, loc);
+   doftrans.InvTransformPrimal(loc);
+
+   const int dof = fe->GetDof();
+   const int vdim = fes.GetVDim();
+   Vector shape(dof);
+   if (fe->GetMapType() == FiniteElement::VALUE) { fe->CalcShape(ip, shape); }
+   else { fe->CalcPhysShape(T, shape); }
+
+   state.SetSize(vdim);
+   if (vdim == 1) { state(0) = shape * loc; }
+   else
+   {
+      for (int k = 0; k < vdim; k++) { state(k) = shape * (&loc[dof * k]); }
+   }
+}
+
+FrozenDualFluxCoefficient::FrozenDualFluxCoefficient(
+   const MixedFluxFunction &fun, const GridFunction &p)
+   : MatrixCoefficient(fun.num_equations * fun.dim), fun(fun), pot(p)
+{
+   // Valid on the host before any thread reads it: the copy follows the
+   // source's memory, and a first HostRead() from inside a threaded loop
+   // would be every thread updating the memory manager's flags at once.
+   pot.HostRead();
+}
+
 void FrozenDualFluxCoefficient::Eval(DenseMatrix &K,
                                      ElementTransformation &T,
                                      const IntegrationPoint &ip)
 {
+#ifdef MFEM_THREAD_SAFE
+   Vector state;
+   DenseMatrix flux, J_u;
+#endif
    T.SetIntPoint(&ip);
 
    const int neq = fun.num_equations;
-   state.SetSize(neq);
-   if (neq == 1) { state(0) = pot.GetValue(T, ip); }
-   else { pot.GetVectorValue(T, ip, state); }
+   FrozenPotentialAt(pot, T, ip, state);
 
    // The Jacobian of q = D(p) u with respect to u, which for a law linear in
    // the flux is D(p) itself and needs no flux value; a law that is not gets
@@ -171,6 +222,35 @@ void FrozenDualFluxCoefficient::Eval(DenseMatrix &K,
    flux.SetSize(neq, fun.dim);
    flux = 0.;
    fun.ComputeDualFluxJacobian(state, flux, T, J_u, K);
+}
+
+void FrozenDualFluxOffsetCoefficient::Eval(Vector &V,
+                                           ElementTransformation &T,
+                                           const IntegrationPoint &ip)
+{
+#ifdef MFEM_THREAD_SAFE
+   Vector state;
+   DenseMatrix flux, dual;
+#endif
+   T.SetIntPoint(&ip);
+
+   const MixedFluxFunction &fun = frozen.GetFluxFunction();
+   const int neq = fun.num_equations, dim = fun.dim;
+   FrozenPotentialAt(frozen.GetPotential(), T, ip, state);
+
+   // The law at zero flux, at the same point as the Jacobian beside it.
+   flux.SetSize(neq, dim);
+   flux = 0.;
+   dual.SetSize(neq, dim);
+   fun.ComputeDualFlux(state, flux, T, dual);
+
+   // (neq x dim) column-major into equation-outermost components.
+   V.SetSize(neq * dim);
+   for (int e = 0; e < neq; e++)
+      for (int d = 0; d < dim; d++)
+      {
+         V(e * dim + d) = dual(e, d);
+      }
 }
 
 const IntegrationRule &MixedConductionNLFIntegrator::GetElementIntRule(

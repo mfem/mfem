@@ -21,6 +21,8 @@
 namespace mfem
 {
 
+class FrozenDualFluxCoefficient;
+
 /// Block bilinear form for Darcy-like mixed systems
 /** Class DarcyForm represents mixed systems with (anti)symmetric weak form
     common for parabolic and elliptic problems. They can be written as:
@@ -184,10 +186,14 @@ protected:
 
    void NonblockMult(const Vector &x, Vector &y) const;
 
+   /** The local problems, on this, the enriched form. @a frozen is the law the
+       flux mass was frozen from, if it was: its value at zero flux is the
+       flux right-hand side (see FrozenDualFluxOffsetCoefficient). */
    void ReconstructFluxAndPot(const DarcyHybridization &h, const GridFunction &pc,
                               const GridFunction &ut, GridFunction &u, GridFunction &p,
                               GridFunction &tr,
-                              const Array<NonlinearFormIntegrator*> *Mp_nl = NULL) const;
+                              const Array<NonlinearFormIntegrator*> *Mp_nl = NULL,
+                              const FrozenDualFluxCoefficient *frozen = NULL) const;
 
 public:
    friend class Gradient;
