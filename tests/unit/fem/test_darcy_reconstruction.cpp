@@ -1501,6 +1501,9 @@ struct LawPost
    /// asked for, and whether the batched reconstruction took it.
    Post post_batched;
    bool fp_taken = false;
+   /// The same solve reconstructed again under AssemblyMode::Threaded with
+   /// the integrators promised thread-safe, when asked for.
+   Post post_threaded;
    int newton_its;
 };
 
@@ -1524,7 +1527,8 @@ Post CopyPost(const GridFunction &ut, const GridFunction &u_s,
     that form -- and reconstructs again into LawPost::post_bdr. */
 LawPost SolveLaw(Mesh &mesh, int order, bool rt, const Vector &c,
                  DarcyHybridization::LPrecType lprec,
-                 bool bdr_mass_after = false, bool batched_after = false)
+                 bool bdr_mass_after = false, bool batched_after = false,
+                 bool threaded_after = false)
 {
    const int dim = mesh.Dimension();
 
@@ -1620,6 +1624,17 @@ LawPost SolveLaw(Mesh &mesh, int order, bool rt, const Vector &c,
    GridFunction ut, u_s, p_s, tr_s;
    darcy.Reconstruct(x, X, ut, u_s, p_s, tr_s);
    res.post = CopyPost(ut, u_s, p_s, tr_s);
+
+   if (threaded_after)
+   {
+      DarcyHybridization *dh = darcy.GetHybridization();
+      dh->SetIntegratorsThreadSafe();
+      dh->SetAssemblyMode(DarcyHybridization::AssemblyMode::Threaded);
+      GridFunction ut1, u1, p1, tr1;
+      darcy.Reconstruct(x, X, ut1, u1, p1, tr1);
+      res.post_threaded = CopyPost(ut1, u1, p1, tr1);
+      dh->SetAssemblyMode(DarcyHybridization::AssemblyMode::Serial);
+   }
 
    if (batched_after)
    {
@@ -1899,4 +1914,40 @@ TEST_CASE("The batched reconstruction carries a frozen law's value at zero flux"
    CHECK(RelDiff(r.post.u_s, r.post_batched.u_s) < tol);
    CHECK(RelDiff(r.post.p_s, r.post_batched.p_s) < tol);
    CHECK(RelDiff(r.post.tr_s, r.post_batched.tr_s) < tol);
+}
+
+TEST_CASE("The threaded reconstruction of a frozen law is the serial one",
+          "[DarcyForm][Reconstruction][AssemblyMode]")
+{
+   // The threaded per-element route reaches a frozen law through two shared
+   // coefficients, FrozenDualFluxCoefficient and
+   // FrozenDualFluxOffsetCoefficient, and a per-thread load integrator. The
+   // coefficients are evaluated from every thread at once, so they must be
+   // reentrant; see "A frozen flux law evaluates the same from every thread"
+   // for the coefficients alone. This is the loop around them: the threaded
+   // answer is the serial one to the bit, as for every threaded loop here.
+#if !defined(MFEM_USE_OPENMP) || !defined(MFEM_THREAD_SAFE)
+   WARN("needs MFEM_USE_OPENMP and MFEM_THREAD_SAFE; skipped");
+#else
+   using namespace darcy_reconstruction;
+
+   const bool rt = GENERATE(false, true);
+   const int order = GENERATE(1, 2);
+   CAPTURE(rt, order, omp_get_max_threads());
+   REQUIRE(omp_get_max_threads() > 1);
+
+   Mesh mesh = Mesh::MakeCartesian2D(8, 8, Element::QUADRILATERAL);
+   Vector c(2);
+   c(0) = 0.3;
+   c(1) = -0.2;
+
+   const LawPost r = SolveLaw(mesh, order, rt, c,
+                              DarcyHybridization::LPrecType::GMRES, false,
+                              false, true);
+   REQUIRE(r.post.p_s.Normlinf() > 0.0);
+   REQUIRE(MaxDiff(r.post.ut, r.post_threaded.ut) == 0.0);
+   REQUIRE(MaxDiff(r.post.u_s, r.post_threaded.u_s) == 0.0);
+   REQUIRE(MaxDiff(r.post.p_s, r.post_threaded.p_s) == 0.0);
+   REQUIRE(MaxDiff(r.post.tr_s, r.post_threaded.tr_s) == 0.0);
+#endif
 }
