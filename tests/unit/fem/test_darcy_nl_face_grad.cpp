@@ -11,6 +11,7 @@
 
 #include "mfem.hpp"
 #include "unit_tests.hpp"
+#include "fem/darcy_plain_npc.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -719,56 +720,6 @@ TEST_CASE("What the batched face gradient refuses, and why",
    using namespace darcy_nl_face_grad;
    using AM = DarcyHybridization::AssemblyMode;
 
-   SECTION("a state dependent stabilization is refused, not silently dropped")
-   {
-      // HDGDiffusionIntegrator with a non-constant HDGStabilization takes a
-      // different pair of weights -- s + d1s*jump against -s + d2s*jump --
-      // and nothing in this tree installs one, so the kernel refuses rather
-      // than guessing. The refusal is the assertion: the per-pair loop still
-      // runs and the answer is the same.
-      class VaryingStab : public HDGStabilization
-      {
-      public:
-         bool IsConstant() const override { return false; }
-         real_t Eval(real_t s, real_t, real_t u, real_t uhat,
-                     ElementTransformation &) const override
-         { return s * (1.0 + 0.1*(u + uhat)); }
-         void EvalGrad(real_t s, real_t, real_t, real_t,
-                       ElementTransformation &,
-                       real_t &d1s, real_t &d2s) const override
-         { d1s = 0.1*s; d2s = 0.1*s; }
-      };
-
-      const int order = 1, n = 3;
-      VaryingStab stab_a, stab_b;
-      BurgersHDG a(n, order, Element::QUADRILATERAL);
-      BurgersHDG b(n, order, Element::QUADRILATERAL);
-      Array<NonlinearFormIntegrator*> ia, ib;
-      Array<BlockNonlinearFormIntegrator*> ba, bb;
-      a.darcy.GetHybridization()->NLFaceConstraintIntegrators(ia, ba);
-      b.darcy.GetHybridization()->NLFaceConstraintIntegrators(ib, bb);
-      REQUIRE(ia.Size() == 2);
-      int n_diff = 0;
-      for (int k = 0; k < ia.Size(); k++)
-      {
-         if (auto *d = dynamic_cast<HDGDiffusionIntegrator*>(ia[k]))
-         { d->SetStabilization(stab_a); n_diff++; }
-         if (auto *d = dynamic_cast<HDGDiffusionIntegrator*>(ib[k]))
-         { d->SetStabilization(stab_b); }
-      }
-      // The guard is reached: there IS an HDGDiffusionIntegrator to hang the
-      // hook on. An unreachable guard is worse than none.
-      REQUIRE(n_diff == 1);
-
-      GradOutcome ref, got;
-      OneGradient(a, AM::Serial, ref);
-      OneGradient(b, AM::Batched, got);
-
-      REQUIRE_FALSE(ref.can_batch);
-      REQUIRE_FALSE(got.can_batch);
-      RequireClose(ref.Sv, got.Sv, "S applied to a fixed vector");
-   }
-
    SECTION("the reduced route does not take it, whatever the mode says")
    {
       // The kernel writes H into H_data, which is where the per-pair route
@@ -823,6 +774,103 @@ TEST_CASE("What the batched face gradient refuses, and why",
       REQUIRE_FALSE(dh->CanBatchNLFaceGrad());
       // And the linear kernel is the one that does cover it.
       REQUIRE(dh->NumPotFaceConstraintIntegrators() == 1);
+   }
+}
+
+/** @brief A state-dependent HDG stabilization on the batched face routes.
+
+    Refused until meq installed one (their tau that follows the reaction,
+    `max(tau_b, theta |K|/((k+1)|dK|) c+(x, u))`). The residual pass already
+    evaluated the stabilization at the point's own state; the gradient pass
+    handed it a zero state and weighed +w and -w, which is a constant
+    stabilization's pair. It now takes AssembleHDGFaceGrad()'s pair,
+    `face_w (s + d1s (u - uhat))` and `face_w (-s + d2s (u - uhat))`, through
+    HDGDiffusionIntegrator::EvalStabilizationGrad().
+
+    Two stabilizations, because each misses something the other sees:
+    FollowingStab is meq's max() and binds on a counted share of the points,
+    but its d2s is zero; TraceStab is smooth and depends on the trace, so a
+    dropped d2s shows there. And two comparisons: one gradient at a fixed
+    state, block by block, and a whole Newton solve, step by step, which is
+    meq's acceptance (equal printed digits and equal Newton counts). */
+TEST_CASE("A state-dependent stabilization takes the batched face routes",
+          "[DarcyHybridization][NPC][Batched][GPU]")
+{
+   using namespace darcy_nl_face_grad;
+   using AM = DarcyHybridization::AssemblyMode;
+   namespace plain = darcy_plain_npc;
+
+   const int order = GENERATE(1, 2);
+   const Element::Type etype = GENERATE(Element::QUADRILATERAL,
+                                        Element::TRIANGLE);
+   CAPTURE(order, etype);
+
+   SECTION("one gradient: every face block and every output")
+   {
+      const int kind = GENERATE(0, 1);
+      CAPTURE(kind);
+      plain::FollowingStab fa(2.5), fb(2.5);
+      plain::TraceStab ta, tb;
+      const HDGStabilization &sa = kind ? (const HDGStabilization &)ta : fa;
+      const HDGStabilization &sb = kind ? (const HDGStabilization &)tb : fb;
+      plain::TauHDG a(3, order, etype, sa), b(3, order, etype, sb);
+      GradOutcome ref, got;
+      OneGradient(a, AM::Serial, ref);
+      OneGradient(b, AM::Batched, got);
+
+      REQUIRE_FALSE(ref.can_batch);
+      REQUIRE_FALSE(ref.can_batch_res);
+      REQUIRE(got.can_batch);
+      REQUIRE(got.can_batch_res);
+      if (kind == 0)
+      {
+         // The following branch binds on some points and not on all of them,
+         // in both arms -- otherwise the comparison is of a constant tau.
+         CAPTURE(fa.evals, fa.binds, fb.evals, fb.binds);
+         REQUIRE(fa.binds > 0);
+         REQUIRE(fa.binds < fa.evals);
+         REQUIRE(fb.binds > 0);
+         REQUIRE(fb.binds < fb.evals);
+      }
+      REQUIRE(ref.Sv.Normlinf() > 1e-3);
+      REQUIRE(ref.r_tr.Normlinf() > 1e-3);
+
+      RequireBlocksSame(ref.blocks, got.blocks);
+      RequireClose(ref.Sv, got.Sv, "S applied to a fixed vector");
+      RequireClose(ref.r_tr, got.r_tr, "r_tr");
+      RequireClose(ref.dtr, got.dtr, "dtr");
+      RequireClose(ref.dr.GetBlock(0), got.dr.GetBlock(0), "dr flux");
+      RequireClose(ref.dr.GetBlock(1), got.dr.GetBlock(1), "dr pot");
+   }
+
+   SECTION("Newton: the same steps, the same count, the same answer")
+   {
+      plain::FollowingStab fa(3.0), fb(3.0);
+      plain::TauHDG a(4, order, etype, fa), b(4, order, etype, fb);
+      const plain::TauNewtonOutcome ref = plain::TauNewton(a, AM::Serial);
+      const plain::TauNewtonOutcome got = plain::TauNewton(b, AM::Batched);
+
+      CAPTURE(ref.its, got.its, fa.evals, fa.binds);
+      REQUIRE(ref.nonfinite == 0);
+      REQUIRE(got.nonfinite == 0);
+      REQUIRE(ref.converged);
+      REQUIRE(got.converged);
+      REQUIRE_FALSE(ref.took_face_grad);
+      REQUIRE_FALSE(ref.took_face_res);
+      REQUIRE(got.took_face_grad);
+      REQUIRE(got.took_face_res);
+      REQUIRE(fa.binds > 0);
+      REQUIRE(fa.binds < fa.evals);
+
+      REQUIRE(got.its == ref.its);
+      REQUIRE(got.steps.size() == ref.steps.size());
+      for (size_t k = 0; k < ref.steps.size(); k++)
+      {
+         CAPTURE(k, ref.steps[k], got.steps[k]);
+         REQUIRE(std::abs(got.steps[k] - ref.steps[k])
+                 <= 1e-10 * std::max(ref.steps[k], real_t(1.0)));
+      }
+      RequireClose(ref.X, got.X, "the solution", 1e-11);
    }
 }
 

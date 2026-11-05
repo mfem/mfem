@@ -1214,6 +1214,201 @@ inline CorrectedGradientOutcome CorrectedGradient(int order,
    return out;
 }
 
+/** @brief meq's shape of state-dependent stabilization: the integrator's own
+    value, or `theta u^2` where that is larger.
+
+    A max() and not a smooth law, because that is what meq installs (tau
+    follows the reaction where the reaction would fold the element problem and
+    keeps its floor elsewhere), and because a kink is what makes "binds on a
+    counted share of the points" a statement a test can make. @a evals and
+    @a binds count Eval() calls and how many took the following branch, so a
+    case can assert that the branch was reached and that it was not reached
+    everywhere -- a stabilization that binds on every point or on none is a
+    constant one in disguise. The counters are not thread-safe and nothing here
+    threads. */
+class FollowingStab : public HDGStabilization
+{
+public:
+   explicit FollowingStab(real_t theta_) : theta(theta_) { }
+   bool IsConstant() const override { return false; }
+   real_t Eval(real_t s, real_t, real_t u, real_t,
+               ElementTransformation &) const override
+   {
+      evals++;
+      const real_t f = theta * u * u;
+      if (f > s) { binds++; return f; }
+      return s;
+   }
+   void EvalGrad(real_t s, real_t, real_t u, real_t,
+                 ElementTransformation &, real_t &d1s,
+                 real_t &d2s) const override
+   {
+      d1s = (theta * u * u > s) ? 2.0 * theta * u : 0.0;
+      d2s = 0.0;
+   }
+   real_t theta;
+   mutable long evals{0}, binds{0};
+};
+
+/** @brief A smooth stabilization that depends on the TRACE as well, so that
+    d2s is not zero: FollowingStab's is, and a kernel that dropped the trace
+    derivative would pass every case built on that one alone. */
+class TraceStab : public HDGStabilization
+{
+public:
+   bool IsConstant() const override { return false; }
+   real_t Eval(real_t s, real_t, real_t u, real_t uhat,
+               ElementTransformation &) const override
+   { return s * (1.0 + 0.1 * u * u + 0.2 * uhat * uhat); }
+   void EvalGrad(real_t s, real_t, real_t u, real_t uhat,
+                 ElementTransformation &, real_t &d1s,
+                 real_t &d2s) const override
+   {
+      d1s = 0.2 * s * u;
+      d2s = 0.4 * s * uhat;
+   }
+};
+
+/** @brief A semi-linear problem with a state-dependent face stabilization:
+    the HDG diffusion face term on the potential NONLINEAR form under
+    DarcyForm::FaceConstraintMode::Live (the bilinear route refuses a
+    non-constant stabilization), beside CallerCubicNLF's `u + c u^3` on an
+    explicit rule. meq's configuration in miniature: their reaction-following
+    tau on their Grad-Shafranov source.
+
+    The same @a stab object serves the interior and the boundary faces. The
+    datum is p = x + 2y on the boundary and the source a unit load, so the
+    solution is O(1) and varies across the mesh, which is what lets a
+    `theta u^2` branch bind on part of it. */
+struct TauHDG
+{
+   Mesh mesh;
+   L2_FECollection u_coll, p_coll;
+   DG_Interface_FECollection t_coll;
+   FiniteElementSpace Vh, Wh, Mh;
+   DarcyForm darcy;
+   ConstantCoefficient one;
+   const IntegrationRule &ir;
+   Array<int> ess_flux;
+
+   TauHDG(int n, int order, Element::Type etype,
+          const HDGStabilization &stab, real_t c = 0.35)
+      : mesh(Mesh::MakeCartesian2D(n, n, etype)),
+        u_coll(order, 2, BasisType::GaussLobatto), p_coll(order, 2),
+        t_coll(order, 2),
+        Vh(&mesh, &u_coll, 2), Wh(&mesh, &p_coll), Mh(&mesh, &t_coll),
+        darcy(&Vh, &Wh), one(1.0),
+        ir(IntRules.Get(mesh.GetElementBaseGeometry(0), 2 * order + 3))
+   {
+      Array<int> all(mesh.bdr_attributes.Max());
+      all = 1;
+      darcy.GetFluxMassForm()->AddDomainIntegrator(
+         new VectorMassIntegrator(one));
+      MixedBilinearForm *B = darcy.GetFluxDivForm();
+      B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+      B->AddBdrFaceIntegrator(
+         new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)), all);
+      NonlinearForm *Mnl_p = darcy.GetPotentialMassNonlinearForm();
+      Mnl_p->AddDomainIntegrator(new CallerCubicNLF(c, &ir));
+      auto *fi = new HDGDiffusionIntegrator(one, 1.0);
+      auto *fb = new HDGDiffusionIntegrator(one, 1.0);
+      fi->SetStabilization(stab);
+      fb->SetStabilization(stab);
+      Mnl_p->AddInteriorFaceIntegrator(fi);
+      Mnl_p->AddBdrFaceIntegrator(fb);
+      darcy.SetFaceConstraintMode(DarcyForm::FaceConstraintMode::Live);
+      darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(),
+                                ess_flux);
+   }
+};
+
+/// What one Newton solve on TauHDG gave.
+struct TauNewtonOutcome
+{
+   int its{-1};
+   bool converged{};
+   std::vector<real_t> steps;   ///< |dx| of every Newton step, in order
+   Vector X;                    ///< (u, p, trace) at the end
+   bool took_face_grad{}, took_face_res{};
+   int nonfinite{};
+};
+
+/** @brief Newton on TauHDG through the NPC legs (NPCResidual, NPCGradient,
+    NPCReduce, a direct trace solve, NPCRecover), in @a mode.
+
+    The legs and not DarcyNPCOperator because the legs are where a route is
+    chosen and where the state is visible, and because the step norms are the
+    comparison: a gradient that is the derivative of something else shows as
+    a different step sequence and a different count long before it shows in
+    the answer. */
+inline TauNewtonOutcome TauNewton(TauHDG &F,
+                                  DarcyHybridization::AssemblyMode mode,
+                                  real_t rtol = 1e-11, int max_it = 25)
+{
+   DarcyHybridization *dh = F.darcy.GetHybridization();
+   dh->SetAssemblyMode(mode);
+   dh->EnableNPC();
+   Array<int> all(F.mesh.bdr_attributes.Max());
+   all = 1;
+   dh->SetEssentialBC(all);
+   F.darcy.Assemble();
+   F.darcy.Finalize();
+
+   GridFunction tr(&F.Mh);
+   tr = 0.0;
+   FunctionCoefficient pcoeff(PExact);
+   tr.ProjectBdrCoefficient(pcoeff, all);
+   Vector x_tr(F.Mh.GetVSize());
+   x_tr = 0.0;
+   Array<int> bdr_dofs;
+   F.Mh.GetEssentialTrueDofs(all, bdr_dofs);
+   for (int i = 0; i < bdr_dofs.Size(); i++)
+   { x_tr(bdr_dofs[i]) = tr(bdr_dofs[i]); }
+
+   BlockVector b(F.darcy.GetOffsets());
+   b = 0.0;
+   b.GetBlock(1) = -1.0;
+   b.GetBlock(1).SyncAliasMemory(b);
+
+   TauNewtonOutcome out;
+   BlockVector x(F.darcy.GetOffsets()), r(F.darcy.GetOffsets()),
+               dx(F.darcy.GetOffsets());
+   x = 1.0;
+   Vector r_tr, b_tr, dtr;
+   real_t r0 = -1.0;
+   UMFPackSolver umf;
+   for (int it = 0; it <= max_it; it++)
+   {
+      dh->NPCResidual(b, x, x_tr, r, r_tr);
+      out.took_face_res = out.took_face_res || dh->CanBatchNLFaceResidual();
+      r.HostRead(); r_tr.HostRead();
+      out.nonfinite += r.CheckFinite() + r_tr.CheckFinite();
+      const real_t nr = std::sqrt(r*r + r_tr*r_tr);
+      if (it == 0) { r0 = nr; }
+      if (nr <= rtol * r0) { out.its = it; out.converged = true; break; }
+      if (it == max_it) { out.its = it; break; }
+      Operator &S = dh->NPCGradient(x, x_tr);
+      out.took_face_grad = out.took_face_grad || dh->CanBatchNLFaceGrad();
+      dh->NPCReduce(r, r_tr, b_tr);
+      umf.SetOperator(S);
+      dtr.SetSize(b_tr.Size());
+      dtr = 0.0;
+      umf.Mult(b_tr, dtr);
+      dh->NPCRecover(r, dtr, dx);
+      dx.HostRead(); dtr.HostRead();
+      out.steps.push_back(std::sqrt(dx*dx + dtr*dtr));
+      x.HostReadWrite();
+      x += dx;
+      x_tr.HostReadWrite();
+      x_tr += dtr;
+   }
+   x.HostRead(); x_tr.HostRead();
+   out.X.SetSize(x.Size() + x_tr.Size());
+   for (int i = 0; i < x.Size(); i++) { out.X(i) = x(i); }
+   for (int i = 0; i < x_tr.Size(); i++) { out.X(x.Size() + i) = x_tr(i); }
+   out.nonfinite += out.X.CheckFinite();
+   return out;
+}
 
 } // namespace darcy_plain_npc
 

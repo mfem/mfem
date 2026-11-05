@@ -5585,13 +5585,13 @@ enum class HDGNLGradKind { Unsupported, Diffusion, MixedConduction, Hyperbolic }
 
 HDGNLGradKind HDGNLGradKindOf(const NonlinearFormIntegrator *nlfi)
 {
-   if (auto *d = dynamic_cast<const HDGDiffusionIntegrator*>(nlfi))
+   if (dynamic_cast<const HDGDiffusionIntegrator*>(nlfi))
    {
-      // A state dependent stabilization takes a different pair of weights --
-      // s + d1s*jump and -s + d2s*jump rather than +w and -w -- and nothing
-      // in this tree installs one, so it is refused rather than guessed at.
-      const HDGStabilization *st = d->GetStabilization();
-      if (st && !st->IsConstant()) { return HDGNLGradKind::Unsupported; }
+      // A state-dependent stabilization included: both passes weigh it at
+      // the point's own state, the gradient through
+      // HDGDiffusionIntegrator::EvalStabilizationGrad() -- s + d1s*jump and
+      // -s + d2s*jump rather than +w and -w. It was refused while nothing in
+      // the tree installed one; meq's reaction-following tau does.
       return HDGNLGradKind::Diffusion;
    }
    if (dynamic_cast<const HyperbolicFormIntegrator*>(nlfi))
@@ -6281,10 +6281,23 @@ void HDGNLFaceGradScatterBatched(
                      }
                      else { a = 0.; b = dif->GetBeta(); }
                      const real_t face_w = ip.weight * nor.Norml2();
-                     const real_t w = dif->EvalStabilization(
-                                         wq, b + a, un_raw, face_w, 0., 0., *ElTr);
-                     wel[0] += w;
-                     wtr[0] -= w;
+                     // The state at the point, which a state-dependent
+                     // stabilization is a function of; a constant one
+                     // ignores it. Explicit dots, as the residual pass's.
+                     real_t v_q = 0., t_q = 0.;
+                     const HDGStabilization *st = dif->GetStabilization();
+                     if (st && !st->IsConstant())
+                     {
+                        for (int i = 0; i < ND; i++)
+                        { v_q += s(i) * el_mat.GetData()[i]; }
+                        for (int i = 0; i < TRD; i++)
+                        { t_q += tq(i) * tr_mat.GetData()[i]; }
+                     }
+                     real_t w_el, w_tr;
+                     dif->EvalStabilizationGrad(wq, b + a, un_raw, face_w,
+                                                v_q, t_q, *ElTr, w_el, w_tr);
+                     wel[0] += w_el;
+                     wtr[0] += w_tr;
                   }
                   else // MixedConduction
                   {
