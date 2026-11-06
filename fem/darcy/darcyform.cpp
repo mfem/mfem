@@ -644,9 +644,19 @@ void DarcyForm::EnableHybridization(FiniteElementSpace *constr_space,
    }
    else if (Mnl_p)
    {
-      // Matches the interior choice above -- FaceIntegratorsAreLinear() is
-      // all-or-nothing across both lists, so the two never disagree.
-      const bool linear = FaceIntegratorsAreLinear(Mnl_p, nl_elsewhere);
+      // Matches the interior choice above: FaceIntegratorsAreLinear() is
+      // all-or-nothing across both lists, AND FaceConstraintMode::Live sends
+      // the interior to the live slot whatever the integrators are, so it
+      // must send these to the live list too. It did not: under Live with no
+      // M_p, a bilinear boundary integrator (an HDGDiffusionIntegrator) went
+      // to the BILINEAR boundary list, which nothing beside a live interior
+      // constraint assembles, and was dropped -- the residual with and
+      // without it differed by exactly zero (meq's reaction-following tau,
+      // whose fitted-boundary stabilization is this). Pinned by "Live and
+      // frozen face constraints are one problem with no linear potential
+      // form".
+      const bool linear = (fc_mode == FaceConstraintMode::Frozen)
+                          && FaceIntegratorsAreLinear(Mnl_p, nl_elsewhere);
       auto bfnlfi = Mnl_p->GetBdrFaceIntegrators();
       auto bfnlfi_marker = Mnl_p->GetBdrFaceIntegratorsMarkers();
       hybridization->UseExternalBdrPotConstraintIntegrators();

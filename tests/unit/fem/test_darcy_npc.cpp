@@ -4761,3 +4761,134 @@ TEST_CASE("A non-essential boundary trace with no datum imposes zero flux",
       }
    }
 }
+
+namespace darcy_live_no_linear_form
+{
+
+struct Out
+{
+   Vector r;      ///< the whole NPC residual, flux, potential and trace
+   Vector Sv;     ///< the NPC gradient applied to a fixed vector
+   int n_bdr_lin{}, n_bdr_nl{};
+};
+
+/** One NPC residual and gradient at a fixed state on meq's shape of form: no
+    potential mass BilinearForm, everything on the NONLINEAR one -- a domain
+    mass, the HDG stabilization on interior faces, and the same on the
+    boundary faces of attributes 1 and 2 only. @a with_bdr drops the boundary
+    integrator. The stabilization is a constant one and the diffusion
+    coefficient varies, so Live and Frozen are the same discrete problem and
+    the boundary term is not uniform. */
+Out Run(DarcyForm::FaceConstraintMode mode, bool with_bdr)
+{
+   const int dim = 2, order = 1;
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   L2_FECollection u_coll(order, dim), p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim), Wh(&mesh, &p_coll),
+                      Mh(&mesh, &t_coll);
+   ConstantCoefficient one(1.0);
+   FunctionCoefficient Q([](const Vector &x) { return 1.0 + 0.5 * x(0) + x(1) * x(1); });
+   Array<int> all(mesh.bdr_attributes.Max()), some(mesh.bdr_attributes.Max());
+   all = 1;
+   some = 0;
+   some[0] = 1;
+   some[1] = 1;
+
+   DarcyForm darcy(&Vh, &Wh);
+   darcy.SetFaceConstraintMode(mode);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   darcy.GetFluxDivForm()->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   darcy.GetFluxDivForm()->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)), all);
+   NonlinearForm *Mnl_p = darcy.GetPotentialMassNonlinearForm();
+   Mnl_p->AddDomainIntegrator(new MassIntegrator(one));
+   Mnl_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(Q, 1.0));
+   if (with_bdr)
+   { Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(Q, 1.0), some); }
+   Array<int> ess_flux;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+   DarcyHybridization *dh = darcy.GetHybridization();
+   dh->EnableNPC();
+   darcy.Assemble();
+   darcy.Finalize();
+
+   Out out;
+   out.n_bdr_lin = dh->NumBdrPotConstraintIntegrators();
+   out.n_bdr_nl = dh->NumBdrPotConstraintNLIntegrators();
+
+   BlockVector b(darcy.GetOffsets()), x(darcy.GetOffsets()),
+               r(darcy.GetOffsets());
+   b = 0.0;
+   for (int i = 0; i < x.Size(); i++) { x(i) = 0.4 + 0.5 * std::sin(0.7 * i + 0.3); }
+   Vector x_tr(Mh.GetVSize()), r_tr;
+   for (int i = 0; i < x_tr.Size(); i++) { x_tr(i) = 0.6 * std::cos(0.37 * i); }
+   dh->NPCResidual(b, x, x_tr, r, r_tr);
+   r.HostRead();
+   r_tr.HostRead();
+   out.r.SetSize(r.Size() + r_tr.Size());
+   for (int i = 0; i < r.Size(); i++) { out.r(i) = r(i); }
+   for (int i = 0; i < r_tr.Size(); i++) { out.r(r.Size() + i) = r_tr(i); }
+
+   Operator &S = dh->NPCGradient(x, x_tr);
+   Vector v(S.Width());
+   for (int i = 0; i < v.Size(); i++) { v(i) = std::sin(0.53 * i + 0.2); }
+   out.Sv.SetSize(S.Height());
+   S.Mult(v, out.Sv);
+   out.Sv.HostRead();
+   return out;
+}
+
+real_t RelDiff(const Vector &a, const Vector &b)
+{
+   Vector d(a);
+   d -= b;
+   return d.Normlinf() / std::max(b.Normlinf(), real_t(1e-300));
+}
+
+} // namespace darcy_live_no_linear_form
+
+/** @brief FaceConstraintMode::Live on a form with no potential mass
+    BilinearForm -- meq's shape -- keeps its BOUNDARY face integrators too.
+
+    DarcyForm::EnableHybridization() has two branches for Mnl_p's boundary
+    face integrators, and the one taken when there is no M_p chose the list by
+    FaceIntegratorsAreLinear() alone. Under Live the interior went to the live
+    slot and a bilinear boundary integrator to the BILINEAR boundary list,
+    which nothing beside a live interior constraint assembles: the boundary
+    term was dropped, and the residual with and without it differed by
+    exactly 0. The existing Live cases all carry an M_p, which takes the other
+    branch, so none of them could see it.
+
+    With a constant stabilization the two modes are one discrete problem, so
+    the whole residual and the gradient's action must agree between them; and
+    the boundary integrator must move both. */
+TEST_CASE("Live and frozen face constraints are one problem with no linear "
+          "potential form",
+          "[DarcyForm][DarcyHybridization][NonlinearDarcy][HDG][NPC]")
+{
+   using namespace darcy_live_no_linear_form;
+   using Mode = DarcyForm::FaceConstraintMode;
+
+   const Out frozen = Run(Mode::Frozen, true);
+   const Out live = Run(Mode::Live, true);
+   const Out live_nob = Run(Mode::Live, false);
+   CAPTURE(frozen.n_bdr_lin, frozen.n_bdr_nl, live.n_bdr_lin, live.n_bdr_nl);
+
+   // Where each mode puts the boundary integrator.
+   REQUIRE(frozen.n_bdr_lin == 1);
+   REQUIRE(frozen.n_bdr_nl == 0);
+   REQUIRE(live.n_bdr_lin == 0);
+   REQUIRE(live.n_bdr_nl == 1);
+
+   REQUIRE(frozen.r.CheckFinite() == 0);
+   REQUIRE(live.r.CheckFinite() == 0);
+   const real_t dr = RelDiff(live.r, frozen.r);
+   const real_t dS = RelDiff(live.Sv, frozen.Sv);
+   const real_t moved = RelDiff(live_nob.r, live.r);
+   CAPTURE(dr, dS, moved);
+   REQUIRE(dr < 1e-12);
+   REQUIRE(dS < 1e-11);
+   // And the boundary term is not inert, so the agreement is not vacuous.
+   REQUIRE(moved > 1e-3);
+}
