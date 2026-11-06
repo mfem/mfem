@@ -1434,17 +1434,27 @@ private:
        and it is how NonlinearGradientBatched() hands its work to the loop.
 
        It reaches exactly the five `ad_done` sites in ConstructGrad(), all of
-       them in the A/D section; the face branches do not read it. */
+       them in the A/D section; the face branches do not read it.
+
+       @a faces_external says the same of the LIVE potential face constraint:
+       the caller's stabilization seam has written its D, E, G and H share
+       (FaceStabGradFinish()), so the loop must not evaluate it again. Only
+       MultNlMode::GradAtFields reads it, and only where that leaves the loop
+       nothing at all to do, which is asserted. */
    void MultNL(MultNlMode mode, const Vector &bu, const Vector &bp,
                const Vector &x, Vector &y,
                BlockVector *r_local = nullptr,
-               bool ad_external = false) const;
+               bool ad_external = false, bool faces_external = false) const;
    void MultNL(MultNlMode mode, const BlockVector &b, const Vector &x,
                Vector &y, BlockVector *r_local = nullptr,
-               bool ad_external = false) const
-   { MultNL(mode, b.GetBlock(0), b.GetBlock(1), x, y, r_local, ad_external); }
+               bool ad_external = false, bool faces_external = false) const
+   {
+      MultNL(mode, b.GetBlock(0), b.GetBlock(1), x, y, r_local, ad_external,
+             faces_external);
+   }
    void ParMultNL(MultNlMode mode, const BlockVector &b, const Vector &x,
-                  Vector &y, bool ad_external = false) const;
+                  Vector &y, bool ad_external = false,
+                  bool faces_external = false) const;
    /** @brief The half of a gradient that follows the fields existing: factor
        the local blocks, form the Schur complement, and hand back the reduced
        trace operator -- assembled or matrix-free according to
@@ -1455,7 +1465,8 @@ private:
        the trace) and NPCGradient() (MultNlMode::GradAtFields, fields supplied
        as Newton state). */
    Operator &ReducedGradient(MultNlMode mode, const Vector &x_tr,
-                             bool ad_external = false) const;
+                             bool ad_external = false,
+                             bool faces_external = false) const;
    /** @brief Add the queued AddNextGradientCorrection() blocks into D and
        empty the queue. Called by both reduced gradients between the
        element loop and ComputeH(), and only for MultNlMode::GradAtFields. */
@@ -1953,7 +1964,8 @@ private:
        then nothing has been written. */
    bool NonlinearResidualPrepare(const Vector &x, const Vector &bu,
                                  const Vector &bp,
-                                 HDGNLResidualWork &w) const;
+                                 HDGNLResidualWork &w,
+                                 bool face_stabilization = false) const;
 
    /// The scatter, after the kernel; see NonlinearResidualBatched().
    void NonlinearResidualFinish(BlockVector &r_local, Vector &y) const;
@@ -1973,10 +1985,38 @@ private:
 
    /** @brief Gather the linearisation point and point @a w at D, for the
        caller's derivative. Reads @a darcy_p, GradAtFields' own state. */
-   bool NonlinearGradientPrepare(HDGNLResidualWork &w) const;
+   bool NonlinearGradientPrepare(HDGNLResidualWork &w,
+                                 bool face_stabilization = false) const;
 
    /// @brief Add the linear part of D, which the kernel does not write.
    void NonlinearGradientFinish() const;
+
+   /** @name The caller's face stabilization seam
+       What the templated NPCResidual(), NPCGradient() and
+       NPCFaceStabilizationColumn() call either side of
+       HDGFaceStabilizationEval(); see CanBatchFaceStabilization(). Each
+       Prepare returns false, having written nothing, when there is no live
+       face term to add. */
+   ///@{
+   /// Build the per-pair geometry once; false when the mesh refuses it.
+   bool BuildFaceStabTables() const;
+   /// The state at every point, from the cache's gathered p and trace.
+   void FaceStabState(HDGFaceStabWork &w, bool grad) const;
+   /// After ResidualRowsBatched(): the state is the one it gathered.
+   bool FaceStabResidualPrepare(HDGFaceStabWork &w) const;
+   /// The contraction into the residual's potential and trace rows.
+   void FaceStabResidualFinish() const;
+   /// After NonlinearGradientPrepare(): gathers the trace from @a x_tr.
+   bool FaceStabGradPrepare(const Vector &x_tr, HDGFaceStabWork &w) const;
+   /// D, E, G and H from the tables; ReducedGradient() calls it.
+   void FaceStabGradFinish() const;
+   /// The state is @a darcy_p and @a x_tr_l (L-dofs).
+   bool FaceStabColumnPrepare(const Vector &x_tr_l, HDGFaceStabWork &w) const;
+   /// The contraction with the caller's weights, scattered to @a r, @a r_tr_l.
+   void FaceStabColumnFinish(BlockVector &r, Vector &r_tr_l) const;
+   /// NPCResidualFinish() without the load: restrict, zero essential rows.
+   void FaceStabColumnTail(Vector &r_tr_l, Vector &r_tr) const;
+   ///@}
 
    /** @brief The state-carrying interior-face constraint GRADIENT for every
        (element, face) pair in one batched kernel, instead of one
@@ -2694,16 +2734,71 @@ public:
        AssembleElementVector() does or the two routes differ by an amount no
        test states, and an integrator that leaves Integrator::GetIntRule()
        null is choosing its rule per element from the element itself. Refused
-       rather than guessed. */
-   bool CanBatchNonlinearResidual() const;
+       rather than guessed.
+
+       @a face_stabilization asks the question for the overloads that take a
+       caller's stabilization as well, NPCResidual() and NPCGradient() with a
+       @a tau: those also take a LIVE potential face constraint
+       (DarcyForm::FaceConstraintMode::Live, c_nlfi_p) wherever
+       CanBatchFaceStabilization() does, with or without a linear one. False,
+       the default, is the question as it always was. */
+   bool CanBatchNonlinearResidual(bool face_stabilization = false) const;
 
    /** @brief Whether NonlinearGradientBatched() applies.
 
        Public for the same reason its sibling is: it is the only way a caller
        can find out whether the route it asked for was TAKEN, and a route that
        falls back silently is one nobody measures. Ask it AFTER the call --
-       D is allocated on first use, so asking before reports the question. */
-   bool CanBatchNonlinearGradient() const;
+       D is allocated on first use, so asking before reports the question.
+       @a face_stabilization as for CanBatchNonlinearResidual(). */
+   bool CanBatchNonlinearGradient(bool face_stabilization = false) const;
+
+   /** @brief Whether the LIVE potential face constraint can be evaluated
+       through the caller's stabilization seam: meq's request, a
+       state-dependent HDG stabilization on the device.
+
+       The face term of an HDGDiffusionIntegrator is `s (u - uhat)` against
+       both test spaces, and for a state-dependent `s` it is the one part of
+       the local residual MFEM cannot evaluate on the device: s is an
+       HDGStabilization, a host virtual. The seam splits it the way
+       NonlinearResidualBatched() splits the element integrand. The library
+       tabulates every face point once (the physical point, the weight, the
+       integrator's own `s_diff` and `un`, the shapes) and at each call the
+       state `u` and `uhat`. The caller's callable fills `s` (and on a gradient
+       `ds/du`, `ds/duhat`) on the device; see HDGFaceStabilizationEval(). The
+       library then contracts, on the device, into the residual's two rows or
+       into D, E, G and H.
+
+       It needs:
+       * an NPC problem on a serial constraint space with no trace boundary
+         condition;
+       * a live constraint (c_nlfi_p) holding ONE HDGDiffusionIntegrator, and
+         nothing on the block nonlinear slot;
+       * boundary faces carried, if at all, by HDGDiffusionIntegrators on the
+         boundary list, at most one per face;
+       * every one of those stabilizations to say EvaluatedByCaller();
+       * no frozen half beside the live one (a linear c_bfi_p), which the seam
+         does not seed -- refused rather than taught, as the classic batched
+         face kernels refuse it;
+       * one face geometry, one rule, one trace size and the potential space
+         scalar, so that the tables have one stride.
+
+       The coefficient of the integrator, its velocity and the geometry are
+       tabulated ONCE, as the face blocks beside them are; a caller whose
+       coefficients move calls InvalidateCoefficientCache(). */
+   bool CanBatchFaceStabilization() const;
+
+   /** @brief The seam's pairs and points, for a caller that keys a table of
+       its own on them (meq caches a field at every face point).
+
+       @a element and @a face are (NP), @a active (NP) 1 where the term
+       applies, @a coord (dim, nq, NP) the physical points, all on the host;
+       @a nq comes back as the points per pair. The pair numbering is
+       HDGFacePoint::pair's. False, with nothing written, when
+       CanBatchFaceStabilization() declines. */
+   bool FaceStabilizationPoints(Array<int> &element, Array<int> &face,
+                                Array<int> &active, Vector &coord,
+                                int &nq) const;
 
    /** @brief The whole local residual with the element-local nonlinearity
        supplied by the CALLER as a device callable.
@@ -2737,6 +2832,28 @@ public:
       HDGNLResidualWork w;
       if (!NonlinearResidualPrepare(x, bu, bp, w)) { return false; }
       HDGNLResidualQuadrature(w, f);
+      NonlinearResidualFinish(r_local, y);
+      return true;
+   }
+
+   /** @brief NonlinearResidualBatched() with the live face stabilization
+       supplied by the caller as well, @a tau as HDGFaceStabilizationEval()
+       takes it; see CanBatchFaceStabilization(). With no live face constraint
+       @a tau is not called and this is the overload above. */
+   template <typename Integrand, typename Stab>
+   bool NonlinearResidualBatched(const Vector &x, const Vector &bu,
+                                 const Vector &bp, BlockVector &r_local,
+                                 Vector &y, Integrand f, Stab tau) const
+   {
+      HDGNLResidualWork w;
+      if (!NonlinearResidualPrepare(x, bu, bp, w, true)) { return false; }
+      HDGNLResidualQuadrature(w, f);
+      HDGFaceStabWork fw;
+      if (FaceStabResidualPrepare(fw))
+      {
+         HDGFaceStabilizationEval(fw, tau);
+         FaceStabResidualFinish();
+      }
       NonlinearResidualFinish(r_local, y);
       return true;
    }
@@ -3997,6 +4114,58 @@ public:
       }
       NPCResidualFinish(r_tr_l, r_tr);
    }
+
+   /** @brief The same residual with a LIVE face stabilization supplied by the
+       caller too: @a tau is called as HDGFaceStabilizationEval() describes,
+       on the device, wherever CanBatchFaceStabilization() holds. Elsewhere this
+       is the overload above -- the element loop then evaluates the
+       stabilization's own Eval() on the host, so the two must agree. */
+   template <typename Integrand, typename Stab>
+   void NPCResidual(const BlockVector &b, const BlockVector &x,
+                    const Vector &x_tr, BlockVector &r, Vector &r_tr,
+                    Integrand f, Stab tau)
+   {
+      Vector x_tr_l, r_tr_l;
+      NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
+      if (!NonlinearResidualBatched(x_tr_l, b.GetBlock(0), b.GetBlock(1), r,
+                                    r_tr_l, f, tau))
+      {
+         MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
+      }
+      NPCResidualFinish(r_tr_l, r_tr);
+   }
+
+   /** @brief The face stabilization's share of NPCResidual()'s @a r and
+       @a r_tr, with the stabilization REPLACED by the caller's @a sigma:
+       `sigma (u - uhat)` against both test spaces, at the state @a x,
+       @a x_tr. meq's request (5).
+
+       What it is for: a parameter P that moves the stabilization and nothing
+       else in the face term moves the residual by `dtau/dP (u - uhat)`, so
+       with `sigma = dtau/dP` this is that column of the bordered Jacobian --
+       the face sum MFEM already has, rather than a copy of it outside. It is
+       in NPCResidual()'s layout, so it adds to that residual's derivative:
+       the flux block zero, the potential block in its convention, and the
+       trace row in true dofs with its essential rows zero. There is no load.
+
+       @a sigma is called as HDGFaceStabilizationEval() calls a stabilization,
+       with @a d1s and @a d2s NULL, on the device. It sets the hybridization's
+       state to @a x, as NPCResidual() does.
+       @returns false, having written nothing past that, when
+       CanBatchFaceStabilization() declines. */
+   template <typename Weight>
+   bool NPCFaceStabilizationColumn(const BlockVector &x, const Vector &x_tr,
+                                   BlockVector &r, Vector &r_tr, Weight sigma)
+   {
+      Vector x_tr_l, r_tr_l;
+      NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
+      HDGFaceStabWork fw;
+      if (!FaceStabColumnPrepare(x_tr_l, fw)) { return false; }
+      HDGFaceStabilizationEval(fw, sigma);
+      FaceStabColumnFinish(r, r_tr_l);
+      FaceStabColumnTail(r_tr_l, r_tr);
+      return true;
+   }
    /** @brief Assemble and factor the Jacobian at the same state, and return
        the reduced trace operator S = H - C' M^-1 [C; E].
 
@@ -4053,6 +4222,45 @@ public:
 #endif
       const bool done = NonlinearGradientBatched(g);
       return ReducedGradient(MultNlMode::GradAtFields, x_tr, done);
+   }
+
+   /** @brief NPCGradient() with the LIVE face stabilization's value and
+       derivatives supplied by the caller too, @a tau as for NPCResidual().
+
+       Where CanBatchNonlinearGradient(true) holds, the element mass Jacobian
+       comes from @a g and the face term's share of D, E, G and H from @a tau,
+       both on the device, and the element loop is not entered. Elsewhere it
+       is the overload above. **@a tau must report the derivatives of what it
+       returns**: as with @a g, a wrong one is a Newton that converges
+       linearly with every norm looking healthy. */
+   template <typename Integrand, typename Stab>
+   Operator &NPCGradient(const BlockVector &x, const Vector &x_tr, Integrand g,
+                         Stab tau)
+   {
+      NPCCheck();
+      darcy_u = x.GetBlock(0);
+      darcy_p = x.GetBlock(1);
+#ifdef MFEM_USE_MPI
+      if (ParallelC())
+      {
+         return ParReducedGradient(MultNlMode::GradAtFields, x_tr);
+      }
+#endif
+      bool done = false, faces = false;
+      HDGNLResidualWork w;
+      if (NonlinearGradientPrepare(w, true))
+      {
+         HDGNLGradientQuadrature(w, g);
+         NonlinearGradientFinish();
+         done = true;
+         HDGFaceStabWork fw;
+         if (FaceStabGradPrepare(x_tr, fw))
+         {
+            HDGFaceStabilizationEval(fw, tau);
+            faces = true;
+         }
+      }
+      return ReducedGradient(MultNlMode::GradAtFields, x_tr, done, faces);
    }
 
    /** @brief Add @a dD to element @a el's potential-potential block of the

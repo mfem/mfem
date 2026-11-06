@@ -1229,8 +1229,10 @@ inline CorrectedGradientOutcome CorrectedGradient(int order,
 class FollowingStab : public HDGStabilization
 {
 public:
-   explicit FollowingStab(real_t theta_) : theta(theta_) { }
+   explicit FollowingStab(real_t theta_, bool caller_ = false)
+      : theta(theta_), caller(caller_) { }
    bool IsConstant() const override { return false; }
+   bool EvaluatedByCaller() const override { return caller; }
    real_t Eval(real_t s, real_t, real_t u, real_t,
                ElementTransformation &) const override
    {
@@ -1247,6 +1249,7 @@ public:
       d2s = 0.0;
    }
    real_t theta;
+   bool caller;
    mutable long evals{0}, binds{0};
 };
 
@@ -1256,16 +1259,48 @@ public:
 class TraceStab : public HDGStabilization
 {
 public:
+   explicit TraceStab(bool caller_ = false, real_t k_ = 1.0)
+      : caller(caller_), k(k_) { }
    bool IsConstant() const override { return false; }
+   bool EvaluatedByCaller() const override { return caller; }
    real_t Eval(real_t s, real_t, real_t u, real_t uhat,
                ElementTransformation &) const override
-   { return s * (1.0 + 0.1 * u * u + 0.2 * uhat * uhat); }
+   { return k * s * (1.0 + 0.1 * u * u + 0.2 * uhat * uhat); }
    void EvalGrad(real_t s, real_t, real_t u, real_t uhat,
                  ElementTransformation &, real_t &d1s,
                  real_t &d2s) const override
    {
-      d1s = 0.2 * s * u;
-      d2s = 0.4 * s * uhat;
+      d1s = k * 0.2 * s * u;
+      d2s = k * 0.4 * s * uhat;
+   }
+   bool caller;
+   real_t k;   ///< a scale, so the column case has a parameter that moves tau
+};
+
+/** @brief FollowingStab and TraceStab as the caller's DEVICE callables, for
+    the seam (HDGFaceStabilizationEval()): the same expressions, a POD
+    captured by value. @a kind 0 is FollowingStab's, 1 TraceStab's. */
+struct TauCallable
+{
+   int kind;
+   real_t theta, k;
+   MFEM_HOST_DEVICE real_t operator()(const HDGFacePoint &pt, real_t *d1s,
+                                      real_t *d2s) const
+   {
+      const real_t s = pt.s_diff, u = pt.u, uh = pt.uhat;
+      if (kind == 0)
+      {
+         const real_t f = theta * u * u;
+         const bool bind = f > s;
+         if (d1s) { *d1s = bind ? 2.0 * theta * u : 0.0; *d2s = 0.0; }
+         return bind ? f : s;
+      }
+      if (d1s)
+      {
+         *d1s = k * 0.2 * s * u;
+         *d2s = k * 0.4 * s * uh;
+      }
+      return k * s * (1.0 + 0.1 * u * u + 0.2 * uh * uh);
    }
 };
 
@@ -1407,6 +1442,292 @@ inline TauNewtonOutcome TauNewton(TauHDG &F,
    for (int i = 0; i < x.Size(); i++) { out.X(i) = x(i); }
    for (int i = 0; i < x_tr.Size(); i++) { out.X(x.Size() + i) = x_tr(i); }
    out.nonfinite += out.X.CheckFinite();
+   return out;
+}
+
+/// Assemble TauHDG for NPC and give it the boundary datum and the load.
+inline void TauSetup(TauHDG &F, Vector &x_tr0, BlockVector &b,
+                     bool batched_factor)
+{
+   DarcyHybridization *dh = F.darcy.GetHybridization();
+   dh->EnableNPC();
+   if (batched_factor)
+   { dh->SetLocalFactorMode(DarcyHybridization::LocalFactorMode::Batched); }
+   Array<int> all(F.mesh.bdr_attributes.Max());
+   all = 1;
+   dh->SetEssentialBC(all);
+   F.darcy.Assemble();
+   F.darcy.Finalize();
+
+   GridFunction tr(&F.Mh);
+   tr = 0.0;
+   FunctionCoefficient pcoeff(PExact);
+   tr.ProjectBdrCoefficient(pcoeff, all);
+   x_tr0.SetSize(F.Mh.GetVSize());
+   x_tr0 = 0.0;
+   Array<int> bdr_dofs;
+   F.Mh.GetEssentialTrueDofs(all, bdr_dofs);
+   for (int i = 0; i < bdr_dofs.Size(); i++)
+   { x_tr0(bdr_dofs[i]) = tr(bdr_dofs[i]); }
+
+   b.Update(F.darcy.GetOffsets());
+   b = 0.0;
+   b.GetBlock(1) = -1.0;
+   b.GetBlock(1).SyncAliasMemory(b);
+}
+
+/// What the caller's face stabilization seam gave against the element loop.
+struct TauSeamOutcome
+{
+   bool took_res{}, took_grad{}, took_face{};
+   int np{}, n_active{}, nq{};
+   long evals{}, binds{};
+   real_t worst_r{}, scale_r{};          ///< residual, both rows
+   real_t worst_S{}, scale_S{};          ///< reduced operator on a vector
+   real_t worst_blk{}, scale_blk{};      ///< every face's E, G and H
+   real_t worst_red{}, scale_red{};      ///< NPCReduce and NPCRecover
+   int its_ref{-1}, its_seam{-1};
+   bool conv_ref{}, conv_seam{};
+   real_t worst_step{};                  ///< relative, per Newton step
+   real_t worst_X{}, scale_X{};
+   int nonfinite{};
+};
+
+/** @brief The caller's face stabilization seam against the element loop, on
+    TauHDG built twice: the reference through NPCResidual()/NPCGradient()
+    with no callables -- the element loop, evaluating the stabilization's
+    Eval() and EvalGrad() on the host -- and the seam through the overloads
+    that take the integrand, its derivative and @a kind's TauCallable.
+
+    One state first, where everything the face term feeds is compared: the
+    residual's two rows, every face's E, G and H (interior faces both sides,
+    boundary faces their one), the reduced operator applied to a vector, and
+    NPCReduce()/NPCRecover() from it. Then a whole Newton solve each way,
+    step by step and count for count -- meq's acceptance. @a batched_factor
+    puts the seam arm on LocalFactorMode::Batched, which is meq's route.
+    Under Device("debug") (the debug_device_tests binary) the seam arm's
+    kernels run on the debug device and every host read is checked. */
+inline TauSeamOutcome TauSeam(int order, Element::Type etype, int kind,
+                              bool batched_factor, bool caller = true)
+{
+   const real_t c = 0.35, theta = 3.0;
+   FollowingStab fr(theta, caller), fs(theta, caller);
+   TraceStab tr_(caller), ts(caller);
+   const HDGStabilization &sr = kind ? (const HDGStabilization &)tr_ : fr;
+   const HDGStabilization &ss = kind ? (const HDGStabilization &)ts : fs;
+   TauHDG R(4, order, etype, sr, c), S(4, order, etype, ss, c);
+   Vector x_tr0, x_tr0s;
+   BlockVector b, bs;
+   TauSetup(R, x_tr0, b, false);
+   TauSetup(S, x_tr0s, bs, batched_factor);
+   DarcyHybridization *dr = R.darcy.GetHybridization();
+   DarcyHybridization *ds = S.darcy.GetHybridization();
+
+   const TauCallable tau{kind, theta, 1.0};
+   auto f = [c] MFEM_HOST_DEVICE (int, int, real_t, real_t, real_t u)
+   { return CallerLaw(u, c); };
+   auto g = [c] MFEM_HOST_DEVICE (int, int, real_t, real_t, real_t u)
+   { return CallerDLaw(u, c); };
+
+   TauSeamOutcome out;
+   auto worst = [](const Vector &got, const Vector &want, real_t &w, real_t &sc)
+   {
+      got.HostRead();
+      want.HostRead();
+      for (int i = 0; i < want.Size(); i++)
+      {
+         w = std::max(w, std::abs(got(i) - want(i)));
+         sc = std::max(sc, std::abs(want(i)));
+      }
+   };
+
+   // ---- one state, everything the face term feeds.
+   {
+      BlockVector x(R.darcy.GetOffsets());
+      for (int i = 0; i < x.Size(); i++)
+      { x(i) = 1.0 + 0.5 * std::sin(0.71 * i + 0.5) + 0.3 * std::cos(0.113 * i); }
+      Vector x_tr(x_tr0);
+      for (int i = 0; i < x_tr.Size(); i++)
+      { x_tr(i) += 1.0 + 0.4 * std::sin(0.37 * i + 2.1); }
+
+      BlockVector rr(R.darcy.GetOffsets()), rs(R.darcy.GetOffsets());
+      Vector rtr, rts;
+      dr->NPCResidual(b, x, x_tr, rr, rtr);
+      ds->NPCResidual(bs, x, x_tr, rs, rts, f, tau);
+      out.took_res = ds->CanBatchNonlinearResidual(true);
+      out.took_face = ds->CanBatchFaceStabilization();
+      worst(rs, rr, out.worst_r, out.scale_r);
+      worst(rts, rtr, out.worst_r, out.scale_r);
+      out.nonfinite += rs.CheckFinite() + rts.CheckFinite();
+
+      Operator &Sr = dr->NPCGradient(x, x_tr);
+      Operator &Ss = ds->NPCGradient(x, x_tr, g, tau);
+      out.took_grad = ds->CanBatchNonlinearGradient(true);
+      Vector v(Sr.Width()), Svr(Sr.Height()), Svs(Ss.Height());
+      for (int i = 0; i < v.Size(); i++) { v(i) = std::cos(0.53 * i + 0.2); }
+      Sr.Mult(v, Svr);
+      Ss.Mult(v, Svs);
+      worst(Svs, Svr, out.worst_S, out.scale_S);
+      out.nonfinite += Svs.CheckFinite();
+
+      Mesh &mesh = R.mesh;
+      DenseMatrix Mr, Ms;
+      Vector vr, vs;
+      auto blk = [&](const DenseMatrix &A, const DenseMatrix &B)
+      {
+         vr.SetDataAndSize(const_cast<real_t*>(A.GetData()), A.Height()*A.Width());
+         vs.SetDataAndSize(const_cast<real_t*>(B.GetData()), B.Height()*B.Width());
+         if (vr.Size() != vs.Size()) { out.nonfinite++; return; }
+         worst(vs, vr, out.worst_blk, out.scale_blk);
+      };
+      for (int fc = 0; fc < mesh.GetNumFaces(); fc++)
+      {
+         const int nsides = mesh.FaceIsInterior(fc) ? 2 : 1;
+         for (int side = 0; side < nsides; side++)
+         {
+            dr->GetFaceE(fc, side, Mr); ds->GetFaceE(fc, side, Ms); blk(Mr, Ms);
+            dr->GetFaceG(fc, side, Mr); ds->GetFaceG(fc, side, Ms); blk(Mr, Ms);
+         }
+         dr->GetFaceH(fc, Mr); ds->GetFaceH(fc, Ms); blk(Mr, Ms);
+      }
+
+      Vector btr_r, btr_s;
+      dr->NPCReduce(rr, rtr, btr_r);
+      ds->NPCReduce(rs, rts, btr_s);
+      worst(btr_s, btr_r, out.worst_red, out.scale_red);
+      Vector step(btr_r.Size());
+      for (int i = 0; i < step.Size(); i++) { step(i) = std::sin(0.29 * i); }
+      BlockVector dxr(R.darcy.GetOffsets()), dxs(R.darcy.GetOffsets());
+      dr->NPCRecover(rr, step, dxr);
+      ds->NPCRecover(rs, step, dxs);
+      worst(dxs, dxr, out.worst_red, out.scale_red);
+      out.nonfinite += dxs.CheckFinite() + btr_s.CheckFinite();
+
+      Array<int> pel, pface, pact;
+      Vector pcoord;
+      if (ds->FaceStabilizationPoints(pel, pface, pact, pcoord, out.nq))
+      {
+         out.np = pel.Size();
+         for (int p = 0; p < pact.Size(); p++) { out.n_active += pact[p]; }
+      }
+   }
+
+   // ---- Newton, each way, from the same start.
+   auto newton = [&](TauHDG &F, const Vector &xt0, const BlockVector &bb,
+                     bool seam, int &its, bool &conv,
+                     std::vector<real_t> &steps, Vector &X)
+   {
+      DarcyHybridization *dh = F.darcy.GetHybridization();
+      BlockVector x(F.darcy.GetOffsets()), r(F.darcy.GetOffsets()),
+                  dx(F.darcy.GetOffsets());
+      x = 1.0;
+      Vector x_tr(xt0), r_tr, b_tr, dtr;
+      real_t r0 = -1.0;
+      UMFPackSolver umf;
+      const int max_it = 25;
+      for (int it = 0; it <= max_it; it++)
+      {
+         if (seam) { dh->NPCResidual(bb, x, x_tr, r, r_tr, f, tau); }
+         else { dh->NPCResidual(bb, x, x_tr, r, r_tr); }
+         r.HostRead(); r_tr.HostRead();
+         const real_t nr = std::sqrt(r*r + r_tr*r_tr);
+         if (it == 0) { r0 = nr; }
+         if (nr <= 1e-11 * r0) { its = it; conv = true; break; }
+         if (it == max_it) { its = it; break; }
+         Operator &Sg = seam ? dh->NPCGradient(x, x_tr, g, tau)
+                        : dh->NPCGradient(x, x_tr);
+         dh->NPCReduce(r, r_tr, b_tr);
+         umf.SetOperator(Sg);
+         dtr.SetSize(b_tr.Size());
+         dtr = 0.0;
+         umf.Mult(b_tr, dtr);
+         dh->NPCRecover(r, dtr, dx);
+         dx.HostRead(); dtr.HostRead();
+         steps.push_back(std::sqrt(dx*dx + dtr*dtr));
+         x.HostReadWrite();
+         x += dx;
+         x_tr.HostReadWrite();
+         x_tr += dtr;
+      }
+      x.HostRead(); x_tr.HostRead();
+      X.SetSize(x.Size() + x_tr.Size());
+      for (int i = 0; i < x.Size(); i++) { X(i) = x(i); }
+      for (int i = 0; i < x_tr.Size(); i++) { X(x.Size() + i) = x_tr(i); }
+   };
+   std::vector<real_t> st_r, st_s;
+   Vector Xr, Xs;
+   newton(R, x_tr0, b, false, out.its_ref, out.conv_ref, st_r, Xr);
+   newton(S, x_tr0s, bs, true, out.its_seam, out.conv_seam, st_s, Xs);
+   out.nonfinite += Xs.CheckFinite();
+   if (st_r.size() != st_s.size()) { out.worst_step = 1e300; }
+   else
+   {
+      for (size_t k = 0; k < st_r.size(); k++)
+      {
+         out.worst_step = std::max(out.worst_step, std::abs(st_s[k] - st_r[k])
+                                   / std::max(st_r[k], real_t(1.0)));
+      }
+   }
+   worst(Xs, Xr, out.worst_X, out.scale_X);
+   out.evals = fr.evals;
+   out.binds = fr.binds;
+   return out;
+}
+
+/// What the face stabilization column gave against the residual it differentiates.
+struct TauColumnOutcome
+{
+   bool took{};
+   real_t worst{}, scale{};
+   int nonfinite{};
+};
+
+/** @brief NPCFaceStabilizationColumn() against the residual it is the
+    derivative of, with no finite difference: TraceStab is LINEAR in its
+    scale k, so NPCResidual(k1) - NPCResidual(k0) is exactly (k1 - k0) times
+    the column taken with sigma = TraceStab at k = 1, to round-off. The
+    residuals are the element loop's, so the column is checked against the
+    route that does not share its code. */
+inline TauColumnOutcome TauColumn(int order, Element::Type etype)
+{
+   const real_t c = 0.35, k0 = 0.7, k1 = 1.3;
+   TraceStab st(true, k0);
+   TauHDG F(4, order, etype, st, c);
+   Vector x_tr0;
+   BlockVector b;
+   TauSetup(F, x_tr0, b, false);
+   DarcyHybridization *dh = F.darcy.GetHybridization();
+
+   BlockVector x(F.darcy.GetOffsets());
+   for (int i = 0; i < x.Size(); i++)
+   { x(i) = 1.0 + 0.5 * std::sin(0.71 * i + 0.5) + 0.3 * std::cos(0.113 * i); }
+   Vector x_tr(x_tr0);
+   for (int i = 0; i < x_tr.Size(); i++) { x_tr(i) += 0.8 * std::sin(0.37 * i); }
+
+   BlockVector r0(F.darcy.GetOffsets()), r1(F.darcy.GetOffsets()),
+               col(F.darcy.GetOffsets());
+   Vector rt0, rt1, colt;
+   st.k = k0;
+   dh->NPCResidual(b, x, x_tr, r0, rt0);
+   st.k = k1;
+   dh->NPCResidual(b, x, x_tr, r1, rt1);
+   const TauCallable sigma{1, 0.0, 1.0};
+   TauColumnOutcome out;
+   out.took = dh->NPCFaceStabilizationColumn(x, x_tr, col, colt, sigma);
+   r0.HostRead(); r1.HostRead(); col.HostRead();
+   rt0.HostRead(); rt1.HostRead(); colt.HostRead();
+   out.nonfinite = col.CheckFinite() + colt.CheckFinite();
+   auto cmp = [&](const Vector &a1, const Vector &a0, const Vector &cl)
+   {
+      for (int i = 0; i < cl.Size(); i++)
+      {
+         const real_t want = (a1(i) - a0(i)) / (k1 - k0);
+         out.worst = std::max(out.worst, std::abs(cl(i) - want));
+         out.scale = std::max(out.scale, std::abs(want));
+      }
+   };
+   cmp(r1, r0, col);
+   cmp(rt1, rt0, colt);
    return out;
 }
 

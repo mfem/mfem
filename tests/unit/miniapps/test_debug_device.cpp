@@ -2622,6 +2622,69 @@ TEST_CASE("A queued gradient correction solves what the integrator's own fold "
    REQUIRE(r.last_bat < 1e-10 * r.last_scale);
 }
 
+/** @brief The caller's face stabilization seam under Device("debug"): its
+    tables, its state gather and its three contractions run as kernels on the
+    debug device, so a host read of a device-written block faults here. The
+    host twin, and what is compared, are in test_darcy_plain_npc.cpp. */
+TEST_CASE("The caller's face stabilization reproduces the element loop under "
+          "a device", "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   const Element::Type etype = GENERATE(Element::QUADRILATERAL,
+                                        Element::TRIANGLE);
+   const int kind = GENERATE(0, 1);
+   const bool batched_factor = GENERATE(false, true);
+   CAPTURE(order, etype, kind, batched_factor);
+   const darcy_plain_npc::TauSeamOutcome r =
+      darcy_plain_npc::TauSeam(order, etype, kind, batched_factor);
+   CAPTURE(r.took_res, r.took_grad, r.took_face, r.np, r.n_active, r.nq,
+           r.evals, r.binds, r.worst_r, r.scale_r, r.worst_S, r.scale_S,
+           r.worst_blk, r.scale_blk, r.worst_red, r.scale_red, r.its_ref,
+           r.its_seam, r.worst_step, r.worst_X, r.scale_X);
+   // The seam was the route, every point of every pair is on it (the
+   // boundary integrator carries no marker), and nothing came back NaN.
+   REQUIRE(r.took_face);
+   REQUIRE(r.took_res);
+   REQUIRE(r.took_grad);
+   REQUIRE(r.np > 0);
+   REQUIRE(r.n_active == r.np);
+   REQUIRE(r.nq > 0);
+   REQUIRE(r.nonfinite == 0);
+   if (kind == 0)
+   {
+      // meq's max() binds on some points and not all, so the comparison is
+      // not of a constant tau in disguise.
+      REQUIRE(r.binds > 0);
+      REQUIRE(r.binds < r.evals);
+   }
+   REQUIRE(r.scale_r > 1e-3);
+   REQUIRE(r.scale_blk > 1e-3);
+   REQUIRE(r.worst_r <= 1e-11 * r.scale_r);
+   REQUIRE(r.worst_blk <= 1e-12 * r.scale_blk);
+   REQUIRE(r.worst_S <= 1e-10 * std::max(r.scale_S, real_t(1.0)));
+   REQUIRE(r.worst_red <= 1e-10 * std::max(r.scale_red, real_t(1.0)));
+   // meq's acceptance: equal Newton counts and equal printed digits.
+   REQUIRE(r.conv_ref);
+   REQUIRE(r.conv_seam);
+   REQUIRE(r.its_seam == r.its_ref);
+   REQUIRE(r.worst_step <= 1e-9);
+   REQUIRE(r.worst_X <= 1e-11 * std::max(r.scale_X, real_t(1.0)));
+}
+
+/// The column of meq's request (5) under Device("debug").
+TEST_CASE("The face stabilization column is the residual's derivative under "
+          "a device", "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   const darcy_plain_npc::TauColumnOutcome r =
+      darcy_plain_npc::TauColumn(order, Element::TRIANGLE);
+   CAPTURE(r.worst, r.scale);
+   REQUIRE(r.took);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale > 1e-3);
+   REQUIRE(r.worst <= 1e-11 * r.scale);
+}
+
 /** @brief The LINEAR route's reduced matrix, assembled by @a tam, applied to
     one vector: non-NPC, no potential face term (which is what leaves H empty
     for TraceAssemblyMode::Batched to build), essential trace dofs on every

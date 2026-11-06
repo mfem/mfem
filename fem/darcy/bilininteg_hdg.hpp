@@ -327,6 +327,21 @@ public:
                          ElementTransformation &Tr,
                          real_t &d1s, real_t &d2s) const
    { d1s = 0.; d2s = 0.; }
+
+   /** @brief Whether the CALLER evaluates this stabilization on the device,
+       through the seam the caller-integrand NPC routes take
+       (DarcyHybridization::NPCResidual() and NPCGradient() with a
+       stabilization callable; see HDGFaceStabilizationEval()).
+
+       What GetRule() is for a constant stabilization, this is for a
+       state-dependent one: a promise that the callable a caller hands those
+       routes returns exactly Eval() and EvalGrad() at every point. Nothing
+       checks it -- the callable is opaque -- and the routes take a live face
+       constraint only when every stabilization on it makes it. The default
+       declines, so nothing that exists moves. Eval() and EvalGrad() still
+       serve every host route, the per-element loop and the per-pair batched
+       face kernels, so they must stay correct. */
+   virtual bool EvaluatedByCaller() const { return false; }
 };
 
 /** @brief The HDGStabilization an HDGStabilizationRule describes: Eval() is
