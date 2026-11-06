@@ -1510,14 +1510,18 @@ private:
    void MultNL(MultNlMode mode, const Vector &bu, const Vector &bp,
                const Vector &x, Vector &y,
                BlockVector *r_local = nullptr,
-               bool ad_external = false, bool faces_external = false) const;
+               bool ad_external = false) const;
+   /** The same with @a faces_external, as an OVERLOAD and not a defaulted
+       argument: the caller-integrand templates are instantiated in a
+       caller's objects and link against the signature above, so changing it
+       would make every such object fail to link until rebuilt. */
+   void MultNL(MultNlMode mode, const Vector &bu, const Vector &bp,
+               const Vector &x, Vector &y, BlockVector *r_local,
+               bool ad_external, bool faces_external) const;
    void MultNL(MultNlMode mode, const BlockVector &b, const Vector &x,
                Vector &y, BlockVector *r_local = nullptr,
-               bool ad_external = false, bool faces_external = false) const
-   {
-      MultNL(mode, b.GetBlock(0), b.GetBlock(1), x, y, r_local, ad_external,
-             faces_external);
-   }
+               bool ad_external = false) const
+   { MultNL(mode, b.GetBlock(0), b.GetBlock(1), x, y, r_local, ad_external); }
    void ParMultNL(MultNlMode mode, const BlockVector &b, const Vector &x,
                   Vector &y, bool ad_external = false,
                   bool faces_external = false) const;
@@ -1531,8 +1535,10 @@ private:
        the trace) and NPCGradient() (MultNlMode::GradAtFields, fields supplied
        as Newton state). */
    Operator &ReducedGradient(MultNlMode mode, const Vector &x_tr,
-                             bool ad_external = false,
-                             bool faces_external = false) const;
+                             bool ad_external = false) const;
+   /// With @a faces_external; an overload for MultNL()'s reason.
+   Operator &ReducedGradient(MultNlMode mode, const Vector &x_tr,
+                             bool ad_external, bool faces_external) const;
    /** @brief Add the queued AddNextGradientCorrection() blocks into D and
        empty the queue. Called by both reduced gradients between the
        element loop and ComputeH(), and only for MultNlMode::GradAtFields. */
@@ -2030,8 +2036,11 @@ private:
        then nothing has been written. */
    bool NonlinearResidualPrepare(const Vector &x, const Vector &bu,
                                  const Vector &bp,
-                                 HDGNLResidualWork &w,
-                                 bool face_stabilization = false) const;
+                                 HDGNLResidualWork &w) const;
+   /// With the face seam's question; an overload for MultNL()'s reason.
+   bool NonlinearResidualPrepare(const Vector &x, const Vector &bu,
+                                 const Vector &bp, HDGNLResidualWork &w,
+                                 bool face_stabilization) const;
 
    /// The scatter, after the kernel; see NonlinearResidualBatched().
    void NonlinearResidualFinish(BlockVector &r_local, Vector &y) const;
@@ -2051,8 +2060,10 @@ private:
 
    /** @brief Gather the linearisation point and point @a w at D, for the
        caller's derivative. Reads @a darcy_p, GradAtFields' own state. */
+   bool NonlinearGradientPrepare(HDGNLResidualWork &w) const;
+   /// With the face seam's question; an overload for MultNL()'s reason.
    bool NonlinearGradientPrepare(HDGNLResidualWork &w,
-                                 bool face_stabilization = false) const;
+                                 bool face_stabilization) const;
 
    /// @brief Add the linear part of D, which the kernel does not write.
    void NonlinearGradientFinish() const;

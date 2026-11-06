@@ -5944,6 +5944,13 @@ void DarcyHybridization::EnsureElementQuadratureTables(int &nq_out,
 
 bool DarcyHybridization::NonlinearResidualPrepare(
    const Vector &x, const Vector &bu, const Vector &bp,
+   HDGNLResidualWork &w) const
+{
+   return NonlinearResidualPrepare(x, bu, bp, w, false);
+}
+
+bool DarcyHybridization::NonlinearResidualPrepare(
+   const Vector &x, const Vector &bu, const Vector &bp,
    HDGNLResidualWork &w, bool face_stabilization) const
 {
    if (!CanBatchNonlinearResidual(face_stabilization)) { return false; }
@@ -6049,6 +6056,12 @@ bool DarcyHybridization::CanBatchNonlinearGradient(
    if (!Df_data.Size()) { AllocD(); }
    if (Df_data.Size() != Df_offsets.Last()) { return false; }
    return true;
+}
+
+bool DarcyHybridization::NonlinearGradientPrepare(
+   HDGNLResidualWork &w) const
+{
+   return NonlinearGradientPrepare(w, false);
 }
 
 bool DarcyHybridization::NonlinearGradientPrepare(
@@ -8015,6 +8028,13 @@ void DarcyHybridization::ApplyNextGradientCorrections(MultNlMode mode) const
 
 Operator &DarcyHybridization::ReducedGradient(MultNlMode mode,
                                               const Vector &x_tr,
+                                              bool ad_external) const
+{
+   return ReducedGradient(mode, x_tr, ad_external, false);
+}
+
+Operator &DarcyHybridization::ReducedGradient(MultNlMode mode,
+                                              const Vector &x_tr,
                                               bool ad_external,
                                               bool faces_external) const
 {
@@ -8140,6 +8160,13 @@ bool DarcyHybridization::ThreadedLoopEvaluatesIntegrators(
    // Newton iteration, which is where this is most expensive and most likely
    // to be running.
    return elem_nl || face_nl;
+}
+
+void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
+                                const Vector &bp, const Vector &x, Vector &y,
+                                BlockVector *r_local, bool ad_external) const
+{
+   MultNL(mode, bu, bp, x, y, r_local, ad_external, false);
 }
 
 void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
