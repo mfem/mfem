@@ -2685,6 +2685,26 @@ TEST_CASE("The face stabilization column is the residual's derivative under "
    REQUIRE(r.worst <= 1e-11 * r.scale);
 }
 
+/// meq's request (4) under Device("debug"); see test_darcy_plain_npc.cpp.
+TEST_CASE("The batched reconstruction takes a stabilization frozen as data "
+          "under a device", "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   const darcy_plain_npc::TauReconOutcome r =
+      darcy_plain_npc::TauRecon(order, Element::TRIANGLE);
+   CAPTURE(r.froze, r.took, r.ref_took, r.binds, r.evals, r.worst, r.scale);
+   REQUIRE(r.froze);
+   REQUIRE(r.took);
+   REQUIRE_FALSE(r.ref_took);
+   REQUIRE(r.nonfinite == 0);
+   // The frozen tau binds on some points and not all, so the table is not
+   // a constant in disguise.
+   REQUIRE(r.binds > 0);
+   REQUIRE(r.binds < r.evals);
+   REQUIRE(r.scale > 1e-3);
+   REQUIRE(r.worst <= 1e-10 * r.scale);
+}
+
 /** @brief The LINEAR route's reduced matrix, assembled by @a tam, applied to
     one vector: non-NPC, no potential face term (which is what leaves H empty
     for TraceAssemblyMode::Batched to build), essential trace dofs on every

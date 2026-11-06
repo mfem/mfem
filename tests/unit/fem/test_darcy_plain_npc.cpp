@@ -340,3 +340,31 @@ TEST_CASE("The face stabilization column is the residual's derivative",
    REQUIRE(r.scale > 1e-3);
    REQUIRE(r.worst <= 1e-11 * r.scale);
 }
+
+/** @brief meq's request (4): the batched reconstruction with the
+    state-dependent stabilization frozen AS DATA by
+    DarcyHybridization::FreezeFaceStabilization(), against the per-element
+    reconstruction with the stabilization frozen the way meq does it today --
+    on the host, through IsConstant() and a GridFunction. See
+    darcy_plain_npc::TauRecon(). */
+TEST_CASE("The batched reconstruction takes a stabilization frozen as data",
+          "[DarcyForm][DarcyHybridization][Batched][GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const Element::Type etype = GENERATE(Element::QUADRILATERAL,
+                                        Element::TRIANGLE);
+   CAPTURE(order, etype);
+   const darcy_plain_npc::TauReconOutcome r =
+      darcy_plain_npc::TauRecon(order, etype);
+   CAPTURE(r.froze, r.took, r.ref_took, r.binds, r.evals, r.worst, r.scale);
+   REQUIRE(r.froze);
+   REQUIRE(r.took);
+   REQUIRE_FALSE(r.ref_took);
+   REQUIRE(r.nonfinite == 0);
+   // The frozen tau binds on some points and not all, so the table is not
+   // a constant in disguise.
+   REQUIRE(r.binds > 0);
+   REQUIRE(r.binds < r.evals);
+   REQUIRE(r.scale > 1e-3);
+   REQUIRE(r.worst <= 1e-10 * r.scale);
+}

@@ -1089,6 +1089,18 @@ void HDGFaceSideBatched(const FiniteElementSpace &tr_fes,
                         const Array<int> &sides,
                         Vector &blocks);
 
+/** @brief The same one-sided blocks from weights the caller holds: @a wt is
+    (NQ, items), `face_w s` at each of @a ir's points of each item, in the
+    place of the integrator's StabValue(). The contraction is the overload
+    above's, unchanged. What the batched reconstruction takes under a
+    stabilization frozen as data; see
+    DarcyHybridization::FreezeFaceStabilization(). */
+void HDGFaceSideBatched(const FiniteElementSpace &tr_fes,
+                        const FiniteElementSpace &el_fes,
+                        const IntegrationRule &ir,
+                        const Array<int> &faces, const Array<int> &sides,
+                        const Vector &wt, Vector &blocks);
+
 /** Integrator for the H/LDG diffusion stabilization term
     The LDG stabilization takes the form
     $$

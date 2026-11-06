@@ -1998,10 +1998,19 @@ private:
        Prepare returns false, having written nothing, when there is no live
        face term to add. */
    ///@{
-   /// Build the per-pair geometry once; false when the mesh refuses it.
-   bool BuildFaceStabTables() const;
+   /** Build the per-pair geometry once; false when the mesh refuses it.
+       @a recon builds the reconstruction's table instead: every face of
+       every element, with the interior integrator, as
+       DarcyForm::ReconstructFluxAndPot() applies it. */
+   bool BuildFaceStabTables(bool recon = false) const;
    /// The state at every point, from the cache's gathered p and trace.
-   void FaceStabState(HDGFaceStabWork &w, bool grad) const;
+   void FaceStabState(HDGFaceStabWork &w, bool grad,
+                      bool recon = false) const;
+   /// FreezeFaceStabilization()'s gathers, into the reconstruction's table.
+   bool FreezeFaceStabilizationPrepare(const Vector &p, const Vector &tr,
+                                       HDGFaceStabWork &w) const;
+   /// Mark the reconstruction's table frozen.
+   void FreezeFaceStabilizationFinish() const;
    /// After ResidualRowsBatched(): the state is the one it gathered.
    bool FaceStabResidualPrepare(HDGFaceStabWork &w) const;
    /// The contraction into the residual's potential and trace rows.
@@ -2799,6 +2808,59 @@ public:
    bool FaceStabilizationPoints(Array<int> &element, Array<int> &face,
                                 Array<int> &active, Vector &coord,
                                 int &nq) const;
+
+   /** @brief Freeze the live face stabilization AS DATA for the batched
+       reconstruction: @a tau, the callable NPCResidual() takes, evaluated
+       once on the device at the state @a p (the potential, VDOFs) and @a tr
+       (the trace, VDOFs), at every face point of every element. meq's
+       request (4).
+
+       DarcyForm::Reconstruct() refuses a state-dependent stabilization,
+       because the local problem is linearised about a state it is not
+       given. Frozen at the solved state, the stabilization is a function of
+       position, and the batched reconstruction
+       (DarcyForm::CanBatchReconstruction()) then takes `face_w s` at each
+       point from this table where it would otherwise ask the integrator for
+       a rule -- the table's points are the reconstruction's own, ONE-SIDED
+       rule, on every face of every element, the boundary ones included, with
+       the INTERIOR integrator's `s_diff`, which is how the per-element
+       reconstruction applies the live constraint. The table stays frozen
+       until ThawFaceStabilization() or the next call; the residual and
+       gradient routes never read it.
+
+       **The per-element reconstruction does not read it**: there the
+       stabilization must still say IsConstant(), as meq's own freeze does,
+       and a reconstruction that declines the batched route aborts as it did.
+
+       @returns false, having frozen nothing, when CanBatchFaceStabilization()
+       declines. */
+   template <typename Stab>
+   bool FreezeFaceStabilization(const Vector &p, const Vector &tr, Stab tau)
+   {
+      HDGFaceStabWork w;
+      if (!FreezeFaceStabilizationPrepare(p, tr, w)) { return false; }
+      HDGFaceStabilizationEval(w, tau);
+      FreezeFaceStabilizationFinish();
+      return true;
+   }
+
+   /// Drop what FreezeFaceStabilization() froze.
+   void ThawFaceStabilization();
+
+   /// Whether a FreezeFaceStabilization() table is in force.
+   bool HasFrozenFaceStabilization() const;
+
+   /** @brief The batched reconstruction's one-sided potential face blocks
+       from the frozen table, on the reconstruction's enriched spaces
+       @a tr_fes and @a el_fes, for its items @a faces and @a sides -- which
+       must be every element's faces in element order, as the table's pairs
+       are. HDGFaceSideBatched()'s layout. False, with nothing written, when
+       nothing is frozen, the items are not the table's, or those spaces give
+       the integrator a rule other than the one the table was frozen at. */
+   bool FrozenFaceSideBlocks(const FiniteElementSpace &tr_fes,
+                             const FiniteElementSpace &el_fes,
+                             const Array<int> &faces, const Array<int> &sides,
+                             Vector &blocks) const;
 
    /** @brief The whole local residual with the element-local nonlinearity
        supplied by the CALLER as a device callable.

@@ -1731,6 +1731,105 @@ inline TauColumnOutcome TauColumn(int order, Element::Type etype)
    return out;
 }
 
+/** @brief FollowingStab with meq's FREEZE: while @a frozen is set the
+    stabilization reads the potential from it at the transformation's point
+    instead of from its argument, and says IsConstant(), which is what lets
+    the per-element reconstruction take it today (meq's
+    ReactionFollowingStabilization::freeze()). */
+class FreezableFollowingStab : public FollowingStab
+{
+public:
+   using FollowingStab::FollowingStab;
+   bool IsConstant() const override { return frozen != nullptr; }
+   real_t Eval(real_t s, real_t un, real_t u, real_t uhat,
+               ElementTransformation &T) const override
+   {
+      const real_t uu = frozen ? frozen->GetValue(T, T.GetIntPoint()) : u;
+      return FollowingStab::Eval(s, un, uu, uhat, T);
+   }
+   void EvalGrad(real_t s, real_t un, real_t u, real_t uhat,
+                 ElementTransformation &T, real_t &d1s,
+                 real_t &d2s) const override
+   {
+      if (frozen) { d1s = 0.; d2s = 0.; return; }
+      FollowingStab::EvalGrad(s, un, u, uhat, T, d1s, d2s);
+   }
+   const GridFunction *frozen{nullptr};
+};
+
+/// What the batched reconstruction from a frozen table gave.
+struct TauReconOutcome
+{
+   bool froze{}, took{}, ref_took{};
+   long binds{}, evals{};
+   real_t worst{}, scale{};
+   int nonfinite{};
+};
+
+/** @brief meq's request (4): the batched reconstruction with a
+    state-dependent stabilization FROZEN AS DATA -- the caller's callable
+    evaluated once at the solved state through
+    DarcyHybridization::FreezeFaceStabilization() -- against the per-element
+    reconstruction with the stabilization frozen the way meq does it today,
+    on the host, through IsConstant() and a GridFunction. Both reconstruct
+    the same solution, which is TauHDG solved once by Newton. */
+inline TauReconOutcome TauRecon(int order, Element::Type etype)
+{
+   using AM = DarcyHybridization::AssemblyMode;
+   const real_t c = 0.35, theta = 3.0;
+   FreezableFollowingStab sa(theta, true), sb(theta, true);
+   TauHDG A(4, order, etype, sa, c), B(4, order, etype, sb, c);
+   const TauNewtonOutcome sol = TauNewton(A, AM::Serial);
+   TauReconOutcome out;
+   if (!sol.converged) { out.nonfinite = 1; return out; }
+   Vector x_trB;
+   BlockVector bB;
+   TauSetup(B, x_trB, bB, false);
+
+   const Array<int> &offs = A.darcy.GetOffsets();
+   BlockVector x(offs);
+   for (int i = 0; i < x.Size(); i++) { x(i) = sol.X(i); }
+   Vector x_tr(sol.X.Size() - x.Size());
+   for (int i = 0; i < x_tr.Size(); i++) { x_tr(i) = sol.X(x.Size() + i); }
+
+   // A: meq's way. The stabilization frozen at p_h on the host, per element.
+   GridFunction ph(&A.Wh);
+   ph = x.GetBlock(1);
+   sa.frozen = &ph;
+   sa.evals = sa.binds = 0;
+   A.darcy.GetHybridization()->SetAssemblyMode(AM::Serial);
+   GridFunction utA, uA, pA, trA;
+   A.darcy.Reconstruct(x, x_tr, utA, uA, pA, trA);
+   out.ref_took = A.darcy.CanBatchReconstruction(utA, uA, pA, trA);
+   out.binds = sa.binds;
+   out.evals = sa.evals;
+
+   // B: the callable, frozen as data, and the batched route.
+   DarcyHybridization *dh = B.darcy.GetHybridization();
+   const TauCallable tau{0, theta, 1.0};
+   out.froze = dh->FreezeFaceStabilization(x.GetBlock(1), x_tr, tau);
+   dh->SetAssemblyMode(AM::Batched);
+   GridFunction utB, uB, pB, trB;
+   B.darcy.Reconstruct(x, x_tr, utB, uB, pB, trB);
+   out.took = B.darcy.CanBatchReconstruction(utB, uB, pB, trB);
+
+   for (GridFunction *g : {&uA, &pA, &trA, &uB, &pB, &trB}) { g->HostRead(); }
+   out.nonfinite = uB.CheckFinite() + pB.CheckFinite() + trB.CheckFinite();
+   auto cmp = [&](const Vector &b, const Vector &a)
+   {
+      if (a.Size() != b.Size()) { out.nonfinite++; return; }
+      for (int i = 0; i < a.Size(); i++)
+      {
+         out.worst = std::max(out.worst, std::abs(b(i) - a(i)));
+         out.scale = std::max(out.scale, std::abs(a(i)));
+      }
+   };
+   cmp(uB, uA);
+   cmp(pB, pA);
+   cmp(trB, trA);
+   return out;
+}
+
 } // namespace darcy_plain_npc
 
 #endif // MFEM_UNIT_FEM_DARCY_PLAIN_NPC_HPP

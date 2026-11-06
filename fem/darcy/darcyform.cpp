@@ -1916,12 +1916,18 @@ void DarcyForm::ReconstructFluxAndPot(const BlockVector &sol,
          MFEM_VERIFY(bfi, "Reconstruction needs a potential constraint whose "
                      "gradient does not depend on the trace; this one is "
                      "genuinely non-linear on the face.");
+         // A state-dependent one is taken FROZEN AS DATA by the batched
+         // route (DarcyHybridization::FreezeFaceStabilization()); the
+         // per-element route refuses it again where it would read it.
          auto *hdi = dynamic_cast<HDGDiffusionIntegrator*>(nlfi);
          MFEM_VERIFY(!hdi || !hdi->GetStabilization()
-                     || hdi->GetStabilization()->IsConstant(),
+                     || hdi->GetStabilization()->IsConstant()
+                     || hybridization->HasFrozenFaceStabilization(),
                      "Reconstruction needs a potential constraint whose "
                      "gradient does not depend on the trace; this "
-                     "stabilization is state dependent.");
+                     "stabilization is state dependent. Freeze it at the "
+                     "solved state (FreezeFaceStabilization(), batched route "
+                     "only) or make it IsConstant().");
       }
    }
 
@@ -2074,6 +2080,30 @@ const
    if (ReconstructFluxAndPotBatched(h, pc, ut, u, p, tr, Mp_nl, frozen))
    {
       return;
+   }
+
+   // A stabilization frozen AS DATA is the batched route's alone. Here the
+   // live constraint's gradient would be taken at a zero trace and the
+   // table ignored, so a state-dependent one is refused as it always was.
+   if (c_nlfi_p)
+   {
+      Array<NonlinearFormIntegrator*> live;
+      if (auto *sum = dynamic_cast<SumNLFIntegrator*>(c_nlfi_p))
+      {
+         for (int i = 0; i < sum->NumIntegrators(); i++)
+         { live.Append(sum->GetIntegrator(i)); }
+      }
+      else { live.Append(c_nlfi_p); }
+      for (NonlinearFormIntegrator *nlfi : live)
+      {
+         auto *hdi = dynamic_cast<HDGDiffusionIntegrator*>(nlfi);
+         MFEM_VERIFY(!hdi || !hdi->GetStabilization()
+                     || hdi->GetStabilization()->IsConstant(),
+                     "the per-element reconstruction needs a constant "
+                     "stabilization; one frozen as data "
+                     "(FreezeFaceStabilization()) is read only by the "
+                     "batched route, which declined here");
+      }
    }
 
    u = 0.;
@@ -2980,7 +3010,10 @@ bool DarcyForm::ReconstructionCanBatch(
    if (!HDGNormalTraceJumpCanBatch(fes_tr, *fes_u,
                                    h.GetFluxConstraintIntegrator()))
    { return false; }
-   if (h.GetPotConstraintNonlinearIntegrator()) { return false; }
+   // A live constraint only with its stabilization frozen as data; see
+   // DarcyHybridization::FreezeFaceStabilization().
+   if (h.GetPotConstraintNonlinearIntegrator()
+       && !h.HasFrozenFaceStabilization()) { return false; }
    Array<BilinearFormIntegrator*> integs;
    ReconPotIntegrators(h.GetPotConstraintIntegrator(), integs);
    if (integs.Size() && !HDGFaceSideCanBatch(fes_tr, *fes_p, integs))
@@ -3137,8 +3170,16 @@ bool DarcyForm::ReconstructFluxAndPotBatched(
                              el_face, side, Ct);
    Array<BilinearFormIntegrator*> integs;
    ReconPotIntegrators(h.GetPotConstraintIntegrator(), integs);
-   const bool have_pot = integs.Size() > 0;
+   bool have_pot = integs.Size() > 0;
    if (have_pot) { HDGFaceSideBatched(fes_tr, *fes_p, integs, el_face, side, Pf); }
+   else if (h.HasFrozenFaceStabilization())
+   {
+      // The live constraint, its stabilization frozen as data: the same
+      // one-sided blocks, with `face_w s` from the table.
+      MFEM_VERIFY(h.FrozenFaceSideBlocks(fes_tr, *fes_p, el_face, side, Pf),
+                  "the frozen stabilization's table is not this mesh's faces");
+      have_pot = true;
+   }
 
    // ---- The right-hand side's tables. ----------------------------------
    // The element term at VectorDomainLFIntegrator's default rule, the face

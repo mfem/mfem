@@ -6804,6 +6804,104 @@ bool HDGFaceSideCanBatch(const FiniteElementSpace &tr_fes,
    return true;
 }
 
+namespace
+{
+/** @brief HDGFaceSideBatched()'s contraction, once the weights @a wt (NQ, NI)
+    are known: the one-sided matrix of every item into @a out. Moved out of
+    that routine unchanged so that a caller holding its own weights -- the
+    batched reconstruction under a frozen state-dependent stabilization, see
+    DarcyHybridization::FreezeFaceStabilization() -- reaches the same
+    arithmetic. */
+void HDGFaceSideContract(int NI, int NQ, int ND, int TRD,
+                         const HDGSideTables &tab, const Vector &trs,
+                         const Vector &wt, Vector &out)
+{
+   const int N = ND + TRD;
+   out.SetSize(N * N * NI);
+   Array<int> slot(tab.slot);
+   const auto d_s = Reshape(tab.sref.Read(), NQ, ND, tab.nslot);
+   const auto d_t = Reshape(trs.Read(), NQ, TRD);
+   const auto d_w = Reshape(wt.Read(), NQ, NI);
+   const int *d_slot = slot.Read();
+   real_t *d_B = out.Write();
+   const int nq = NQ, nd = ND, trd = TRD, n = N;
+
+   // One thread per entry, each summed over the points in a register in
+   // the association the integrator uses -- `(w * s_i) * s_j` over the
+   // lower triangle, mirrored -- so each entry is the integrator's number.
+   mfem::forall(NI * n * n, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int r = idx % n, cl = (idx / n) % n, k = idx / (n * n);
+      const int c = d_slot[k];
+      real_t sum = 0.0;
+      if (r < nd && cl < nd)
+      {
+         // D, lower triangle accumulated, upper mirrored.
+         const int i = (r >= cl) ? r : cl, j = (r >= cl) ? cl : r;
+         for (int q = 0; q < nq; q++)
+         {
+            const real_t w = d_w(q, k);
+            if (w == 0.0) { continue; }
+            sum += (w * d_s(q, i, c)) * d_s(q, j, c);
+         }
+      }
+      else if (r < nd)
+      {
+         // E = -w s t^T.
+         const int i = r, j = cl - nd;
+         for (int q = 0; q < nq; q++)
+         {
+            const real_t w = d_w(q, k);
+            if (w == 0.0) { continue; }
+            sum -= (w * d_s(q, i, c)) * d_t(q, j);
+         }
+      }
+      else if (cl < nd)
+      {
+         // G = -E^T, which is how the integrator completes it.
+         const int i = cl, j = r - nd;
+         real_t e = 0.0;
+         for (int q = 0; q < nq; q++)
+         {
+            const real_t w = d_w(q, k);
+            if (w == 0.0) { continue; }
+            e -= (w * d_s(q, i, c)) * d_t(q, j);
+         }
+         sum = -e;
+      }
+      else
+      {
+         // H = -w t t^T, lower triangle accumulated, upper mirrored.
+         const int ri = r - nd, ci = cl - nd;
+         const int i = (ri >= ci) ? ri : ci, j = (ri >= ci) ? ci : ri;
+         for (int q = 0; q < nq; q++)
+         {
+            const real_t w = d_w(q, k);
+            if (w == 0.0) { continue; }
+            sum -= (w * d_t(q, i)) * d_t(q, j);
+         }
+      }
+      d_B[r + n * cl + n * n * k] = sum;
+   });
+}
+
+/// The trace shapes at @a ir's points, (NQ, TRD).
+void HDGFaceSideTraceTable(const FiniteElement &tr_fe,
+                           const IntegrationRule &ir, Vector &trs)
+{
+   const int NQ = ir.GetNPoints(), TRD = tr_fe.GetDof();
+   trs.SetSize(NQ * TRD);
+   trs.UseDevice(true);
+   Vector t(TRD);
+   real_t *p = trs.HostWrite();
+   for (int q = 0; q < NQ; q++)
+   {
+      tr_fe.CalcShape(ir.IntPoint(q), t);
+      for (int j = 0; j < TRD; j++) { p[q + NQ * j] = t(j); }
+   }
+}
+} // namespace
+
 void HDGFaceSideBatched(const FiniteElementSpace &tr_fes,
                         const FiniteElementSpace &el_fes,
                         const Array<BilinearFormIntegrator*> &integs,
@@ -6970,75 +7068,34 @@ void HDGFaceSideBatched(const FiniteElementSpace &tr_fes,
       }
 
       Vector &out = (ii == 0) ? blocks : pass;
-      out.SetSize(N * N * NI);
-      Array<int> slot(tab.slot);
-      const auto d_s = Reshape(tab.sref.Read(), NQ, ND, tab.nslot);
-      const auto d_t = Reshape(trs.Read(), NQ, TRD);
-      const auto d_w = Reshape(wt.Read(), NQ, NI);
-      const int *d_slot = slot.Read();
-      real_t *d_B = out.Write();
-      const int nq = NQ, nd = ND, trd = TRD, n = N;
-
-      // One thread per entry, each summed over the points in a register in
-      // the association the integrator uses -- `(w * s_i) * s_j` over the
-      // lower triangle, mirrored -- so each entry is the integrator's number.
-      mfem::forall(NI * n * n, [=] MFEM_HOST_DEVICE (int idx)
-      {
-         const int r = idx % n, cl = (idx / n) % n, k = idx / (n * n);
-         const int c = d_slot[k];
-         real_t sum = 0.0;
-         if (r < nd && cl < nd)
-         {
-            // D, lower triangle accumulated, upper mirrored.
-            const int i = (r >= cl) ? r : cl, j = (r >= cl) ? cl : r;
-            for (int q = 0; q < nq; q++)
-            {
-               const real_t w = d_w(q, k);
-               if (w == 0.0) { continue; }
-               sum += (w * d_s(q, i, c)) * d_s(q, j, c);
-            }
-         }
-         else if (r < nd)
-         {
-            // E = -w s t^T.
-            const int i = r, j = cl - nd;
-            for (int q = 0; q < nq; q++)
-            {
-               const real_t w = d_w(q, k);
-               if (w == 0.0) { continue; }
-               sum -= (w * d_s(q, i, c)) * d_t(q, j);
-            }
-         }
-         else if (cl < nd)
-         {
-            // G = -E^T, which is how the integrator completes it.
-            const int i = cl, j = r - nd;
-            real_t e = 0.0;
-            for (int q = 0; q < nq; q++)
-            {
-               const real_t w = d_w(q, k);
-               if (w == 0.0) { continue; }
-               e -= (w * d_s(q, i, c)) * d_t(q, j);
-            }
-            sum = -e;
-         }
-         else
-         {
-            // H = -w t t^T, lower triangle accumulated, upper mirrored.
-            const int ri = r - nd, ci = cl - nd;
-            const int i = (ri >= ci) ? ri : ci, j = (ri >= ci) ? ci : ri;
-            for (int q = 0; q < nq; q++)
-            {
-               const real_t w = d_w(q, k);
-               if (w == 0.0) { continue; }
-               sum -= (w * d_t(q, i)) * d_t(q, j);
-            }
-         }
-         d_B[r + n * cl + n * n * k] = sum;
-      });
+      HDGFaceSideContract(NI, NQ, ND, TRD, tab, trs, wt, out);
 
       if (ii > 0) { blocks += pass; }
    }
+}
+
+void HDGFaceSideBatched(const FiniteElementSpace &tr_fes,
+                        const FiniteElementSpace &el_fes,
+                        const IntegrationRule &ir,
+                        const Array<int> &faces, const Array<int> &sides,
+                        const Vector &wt, Vector &blocks)
+{
+   MFEM_VERIFY(faces.Size() == sides.Size(), "one side per face item");
+   Mesh &mesh = *el_fes.GetMesh();
+   const int NI = faces.Size();
+   const int ND = el_fes.GetFE(0)->GetDof();
+   blocks.UseDevice(true);
+   if (NI == 0) { blocks.SetSize(0); return; }
+   const FiniteElement &tr_fe = *tr_fes.GetFaceElement(faces[0]);
+   const int TRD = tr_fe.GetDof();
+   const int NQ = ir.GetNPoints();
+   MFEM_VERIFY(wt.Size() == NQ * NI, "the weights are (NQ, items): "
+               << wt.Size() << " against " << NQ << " x " << NI);
+   HDGSideTables tab;
+   HDGBuildSideTables(mesh, el_fes, faces, sides, ir, tab);
+   Vector trs;
+   HDGFaceSideTraceTable(tr_fe, ir, trs);
+   HDGFaceSideContract(NI, NQ, ND, TRD, tab, trs, wt, blocks);
 }
 
 }
