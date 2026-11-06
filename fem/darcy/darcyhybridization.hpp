@@ -2829,8 +2829,12 @@ public:
        @a tau: those also take a LIVE potential face constraint
        (DarcyForm::FaceConstraintMode::Live, c_nlfi_p) wherever
        CanBatchFaceStabilization() does, with or without a linear one. False,
-       the default, is the question as it always was. */
-   bool CanBatchNonlinearResidual(bool face_stabilization = false) const;
+       the default, is the question as it always was.
+
+       Two overloads and not a defaulted argument, so that the no-argument
+       symbol a caller's existing objects link against is still there. */
+   bool CanBatchNonlinearResidual(bool face_stabilization) const;
+   bool CanBatchNonlinearResidual() const;
 
    /** @brief Whether NonlinearGradientBatched() applies.
 
@@ -2839,7 +2843,8 @@ public:
        falls back silently is one nobody measures. Ask it AFTER the call --
        D is allocated on first use, so asking before reports the question.
        @a face_stabilization as for CanBatchNonlinearResidual(). */
-   bool CanBatchNonlinearGradient(bool face_stabilization = false) const;
+   bool CanBatchNonlinearGradient(bool face_stabilization) const;
+   bool CanBatchNonlinearGradient() const;
 
    /** @brief Whether the LIVE potential face constraint can be evaluated
        through the caller's stabilization seam: meq's request, a
