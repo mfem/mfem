@@ -205,6 +205,114 @@ void HDGNLGradientQuadrature(const HDGNLResidualWork &w, Integrand g)
    HDGNLElementQuadrature<HDGNLAccum::Gradient>(w, g);
 }
 
+
+/** @brief One point of a LIVE HDG face stabilization, as the caller's
+    stabilization seam sees it: the arguments HDGStabilization::Eval() takes,
+    with the transformation replaced by what a device callable can use.
+
+    A point belongs to a PAIR, one element's side of one face. Pairs are
+    numbered element-major, `pair = element * nf + local_face` over every
+    element's faces, so a caller can key a per-point table of its own on
+    (#pair, #point) -- DarcyHybridization::FaceStabilizationPoints() lists
+    them once, with the physical points. */
+struct HDGFacePoint
+{
+   int pair;       ///< element * nf + local face
+   int element;    ///< the element whose side this is
+   int face;       ///< the mesh face
+   int point;      ///< the face quadrature point
+   real_t x[3];    ///< the physical point; x[2] is zero in 2-D
+   real_t u;       ///< the element's potential at the point
+   real_t uhat;    ///< the trace at the point
+   real_t s_diff;  ///< HDGStabilization::Eval()'s @a s_diff
+   real_t un;      ///< HDGStabilization::Eval()'s @a un
+};
+
+/** @brief The tables a caller's face stabilization is evaluated against, and
+    the three it writes: the face counterpart of HDGNLResidualWork.
+
+    Every pointer is device-side, (nq, NP) point-major unless stated, valid
+    between DarcyHybridization's Prepare and the Finish that follows. #d1s and
+    #d2s are NULL on a residual, which needs the value alone. */
+struct HDGFaceStabWork
+{
+   int NP {0};     ///< pairs, NE * nf
+   int nq {0};     ///< points per pair
+   int dim {0};    ///< space dimension
+   const int *element {nullptr};  ///< (NP)
+   const int *face {nullptr};     ///< (NP)
+   /// (NP) 1 where the face term applies to the pair: an interior face, or a
+   /// boundary face a boundary integrator's marker selects. 0 elsewhere.
+   const int *active {nullptr};
+   const real_t *coord {nullptr};   ///< (dim, nq, NP)
+   const real_t *u {nullptr};
+   const real_t *uhat {nullptr};
+   const real_t *s_diff {nullptr};
+   const real_t *un {nullptr};
+   real_t *s {nullptr};     ///< WRITTEN: the stabilization
+   real_t *d1s {nullptr};   ///< WRITTEN on a gradient: ds/du
+   real_t *d2s {nullptr};   ///< WRITTEN on a gradient: ds/duhat
+};
+
+/** @brief Fill HDGFaceStabWork::s (and, on a gradient, d1s and d2s) from the
+    caller's @a tau, on the device, at every point of every active pair.
+
+    @a tau is invoked as
+
+        real_t tau( const HDGFacePoint &pt, real_t *d1s, real_t *d2s )
+
+    and returns what HDGStabilization::Eval() would return at that point --
+    the stabilization itself, with no quadrature weight. On a gradient it also
+    writes what HDGStabilization::EvalGrad() would through @a d1s and @a d2s;
+    on a residual both are NULL, so a law whose derivative costs extra work
+    can skip it there. An inactive pair is not visited and reads as zero.
+
+    Taken by value and captured by value, for the reason HDGNLResidualQuadrature()
+    gives: a host pointer in a device kernel is the fault class both projects
+    have paid for. **It must be the stabilization the face integrators hold**:
+    the host routes evaluate HDGStabilization::Eval() and this route does not,
+    so a callable that differs from it gives a residual of another problem.
+    HDGStabilization::EvaluatedByCaller() is where a stabilization says the
+    caller will supply it. */
+template <typename Stab>
+void HDGFaceStabilizationEval(const HDGFaceStabWork &w, Stab tau)
+{
+   const int nq = w.nq, dim = w.dim;
+   const int *d_el = w.element, *d_fc = w.face, *d_act = w.active;
+   const real_t *d_x = w.coord, *d_u = w.u, *d_uh = w.uhat;
+   const real_t *d_sd = w.s_diff, *d_un = w.un;
+   real_t *d_s = w.s;
+   real_t *d_d1 = w.d1s;
+   real_t *d_d2 = w.d2s;
+   const bool grad = (d_d1 != nullptr);
+   mfem::forall(w.NP * nq, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int p = idx / nq;
+      real_t d1 = 0., d2 = 0., sv = 0.;
+      if (d_act[p])
+      {
+         HDGFacePoint pt;
+         pt.pair = p;
+         pt.element = d_el[p];
+         pt.face = d_fc[p];
+         pt.point = idx - nq * p;
+         for (int d = 0; d < 3; d++)
+         { pt.x[d] = (d < dim) ? d_x[d + dim * idx] : real_t(0.); }
+         pt.u = d_u[idx];
+         pt.uhat = d_uh[idx];
+         pt.s_diff = d_sd[idx];
+         pt.un = d_un[idx];
+         sv = tau(pt, grad ? &d1 : nullptr, grad ? &d2 : nullptr);
+      }
+      d_s[idx] = sv;
+      if (grad)
+      {
+         d_d1[idx] = d1;
+         d_d2[idx] = d2;
+      }
+   });
+}
+
 } // namespace mfem
 
 #endif

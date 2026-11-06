@@ -327,6 +327,21 @@ public:
                          ElementTransformation &Tr,
                          real_t &d1s, real_t &d2s) const
    { d1s = 0.; d2s = 0.; }
+
+   /** @brief Whether the CALLER evaluates this stabilization on the device,
+       through the seam the caller-integrand NPC routes take
+       (DarcyHybridization::NPCResidual() and NPCGradient() with a
+       stabilization callable; see HDGFaceStabilizationEval()).
+
+       What GetRule() is for a constant stabilization, this is for a
+       state-dependent one: a promise that the callable a caller hands those
+       routes returns exactly Eval() and EvalGrad() at every point. Nothing
+       checks it -- the callable is opaque -- and the routes take a live face
+       constraint only when every stabilization on it makes it. The default
+       declines, so nothing that exists moves. Eval() and EvalGrad() still
+       serve every host route, the per-element loop and the per-pair batched
+       face kernels, so they must stay correct. */
+   virtual bool EvaluatedByCaller() const { return false; }
 };
 
 /** @brief The HDGStabilization an HDGStabilizationRule describes: Eval() is
@@ -1074,6 +1089,18 @@ void HDGFaceSideBatched(const FiniteElementSpace &tr_fes,
                         const Array<int> &sides,
                         Vector &blocks);
 
+/** @brief The same one-sided blocks from weights the caller holds: @a wt is
+    (NQ, items), `face_w s` at each of @a ir's points of each item, in the
+    place of the integrator's StabValue(). The contraction is the overload
+    above's, unchanged. What the batched reconstruction takes under a
+    stabilization frozen as data; see
+    DarcyHybridization::FreezeFaceStabilization(). */
+void HDGFaceSideBatched(const FiniteElementSpace &tr_fes,
+                        const FiniteElementSpace &el_fes,
+                        const IntegrationRule &ir,
+                        const Array<int> &faces, const Array<int> &sides,
+                        const Vector &wt, Vector &blocks);
+
 /** Integrator for the H/LDG diffusion stabilization term
     The LDG stabilization takes the form
     $$
@@ -1135,6 +1162,41 @@ public:
                             real_t u, real_t uhat,
                             ElementTransformation &Tr) const
    { return StabValue(wq, ba, un, face_w, u, uhat, Tr); }
+
+   /** @brief The face term's two Jacobian weights at one point: @a w_el, the
+       derivative of the one-sided residual with respect to the element
+       potential, and @a w_tr, with respect to the trace, both times the shape
+       products the caller applies.
+
+       For a constant stabilization these are `+w` and `-w`, with
+       w = EvalStabilization() at a zero state, which is what the bilinear
+       face matrix holds. For a state-dependent one they are AssembleHDGFaceGrad()'s
+       `face_w (s + d1s (u - uhat))` and `face_w (-s + d2s (u - uhat))`, with
+       s, d1s and d2s from HDGStabilization::Eval() and EvalGrad() at the
+       point's own @a u and @a uhat -- the same expressions in the same order,
+       so the batched gradient (HDGNLFaceGradScatterBatched()) weighs a point
+       as the per-pair loop does. A point with `face_w == 0` gives zero, which
+       is that loop's `continue`. */
+   void EvalStabilizationGrad(real_t wq, real_t ba, real_t un, real_t face_w,
+                              real_t u, real_t uhat, ElementTransformation &Tr,
+                              real_t &w_el, real_t &w_tr) const
+   {
+      if (!stab || stab->IsConstant())
+      {
+         const real_t w = StabValue(wq, ba, un, face_w, 0., 0., Tr);
+         w_el = w;
+         w_tr = -w;
+         return;
+      }
+      if (face_w == 0.) { w_el = 0.; w_tr = 0.; return; }
+      const real_t s_diff = wq * ba / face_w;
+      const real_t s = stab->Eval(s_diff, un, u, uhat, Tr);
+      real_t d1s, d2s;
+      stab->EvalGrad(s_diff, un, u, uhat, Tr, d1s, d2s);
+      const real_t jump = u - uhat;
+      w_el = face_w * ( s + d1s * jump);
+      w_tr = face_w * (-s + d2s * jump);
+   }
 
    /** @brief The rule AssembleHDGFaceMatrix() uses on this interior face.
 
@@ -1531,8 +1593,9 @@ void CheckRestrictedFluxLoad(LinearForm *b_u, int vdim, int sdim);
     is wrong. What it asks:
 
     * every integrator is one the kernel weighs -- an HDGDiffusionIntegrator
-      with a CONSTANT stabilization, a MixedConductionNLFIntegrator, or a
-      HyperbolicFormIntegrator;
+      (its stabilization constant or state-dependent; see
+      HDGDiffusionIntegrator::EvalStabilizationGrad()), a
+      MixedConductionNLFIntegrator, or a HyperbolicFormIntegrator;
     * one element geometry, one element dof count and one trace dof count, so
       the reference shape tables and the block strides are single numbers;
     * a conforming serial mesh and a DG_Interface trace space;
@@ -1578,7 +1641,10 @@ bool HDGNLFaceGradCanBatch(const FiniteElementSpace &tr_fes,
     two spaces, and so do E and H. Checked against all three:
     HDGDiffusionIntegrator's one-sided matrix gives W_el = +w and W_tr = -w
     (its G comes from `elmat(el+j,i) = -elmat(i,el+j)`, so +w and not -w -- the
-    sign that a reading of the lower-triangular fill gets wrong);
+    sign that a reading of the lower-triangular fill gets wrong), and a
+    state-dependent stabilization W_el = face_w (s + d1s (u - uhat)) and
+    W_tr = face_w (-s + d2s (u - uhat)) at the point's own state, which is
+    AssembleHDGFaceGrad()'s pair;
     MixedConductionNLFIntegrator the same with its own w; and
     HyperbolicFormIntegrator W_el = -weight*sign*J(2).n and
     W_tr = -weight*sign*J(1).n, which is where the neq x neq matrices come

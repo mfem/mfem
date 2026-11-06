@@ -246,3 +246,125 @@ TEST_CASE("A queued gradient correction solves what the integrator's own fold "
    REQUIRE(r.last_loop == 0.0);
    REQUIRE(r.last_bat < 1e-10 * r.last_scale);
 }
+
+/** @brief meq's request (2)+(3): a STATE-DEPENDENT HDG stabilization on the
+    caller-integrand NPC route, supplied by the caller as a device callable
+    through the face seam (HDGFaceStabilizationEval()), against the element
+    loop evaluating the same stabilization's Eval() and EvalGrad() on the
+    host. See darcy_plain_npc::TauSeam() for what is compared; both meq's
+    max() and a smooth law whose trace derivative is not zero, and the seam
+    arm on the batched factorisation as well, which is meq's route. The
+    debug-device twin is in test_debug_device.cpp. */
+TEST_CASE("The caller's face stabilization reproduces the element loop",
+          "[DarcyHybridization][NPC][Batched][GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const Element::Type etype = GENERATE(Element::QUADRILATERAL,
+                                        Element::TRIANGLE);
+   const int kind = GENERATE(0, 1);
+   const bool batched_factor = GENERATE(false, true);
+   CAPTURE(order, etype, kind, batched_factor);
+   const darcy_plain_npc::TauSeamOutcome r =
+      darcy_plain_npc::TauSeam(order, etype, kind, batched_factor);
+   CAPTURE(r.took_res, r.took_grad, r.took_face, r.np, r.n_active, r.nq,
+           r.evals, r.binds, r.worst_r, r.scale_r, r.worst_S, r.scale_S,
+           r.worst_blk, r.scale_blk, r.worst_red, r.scale_red, r.its_ref,
+           r.its_seam, r.worst_step, r.worst_X, r.scale_X);
+   // The seam was the route, every point of every pair is on it (the
+   // boundary integrator carries no marker), and nothing came back NaN.
+   REQUIRE(r.took_face);
+   REQUIRE(r.took_res);
+   REQUIRE(r.took_grad);
+   REQUIRE(r.np > 0);
+   REQUIRE(r.n_active == r.np);
+   REQUIRE(r.nq > 0);
+   REQUIRE(r.nonfinite == 0);
+   if (kind == 0)
+   {
+      // meq's max() binds on some points and not all, so the comparison is
+      // not of a constant tau in disguise.
+      REQUIRE(r.binds > 0);
+      REQUIRE(r.binds < r.evals);
+   }
+   REQUIRE(r.scale_r > 1e-3);
+   REQUIRE(r.scale_blk > 1e-3);
+   REQUIRE(r.worst_r <= 1e-11 * r.scale_r);
+   REQUIRE(r.worst_blk <= 1e-12 * r.scale_blk);
+   REQUIRE(r.worst_S <= 1e-10 * std::max(r.scale_S, real_t(1.0)));
+   REQUIRE(r.worst_red <= 1e-10 * std::max(r.scale_red, real_t(1.0)));
+   // meq's acceptance: equal Newton counts and equal printed digits.
+   REQUIRE(r.conv_ref);
+   REQUIRE(r.conv_seam);
+   REQUIRE(r.its_seam == r.its_ref);
+   REQUIRE(r.worst_step <= 1e-9);
+   REQUIRE(r.worst_X <= 1e-11 * std::max(r.scale_X, real_t(1.0)));
+}
+
+/** @brief A stabilization that does not say EvaluatedByCaller() keeps the
+    element loop even when a callable is passed: the seam is the caller's
+    promise and the library takes it only when the stabilization makes it.
+    The answer is the same either way, which is the point of the fallback. */
+TEST_CASE("The face stabilization seam is refused without the promise",
+          "[DarcyHybridization][NPC][Batched]")
+{
+   const darcy_plain_npc::TauSeamOutcome r =
+      darcy_plain_npc::TauSeam(1, Element::QUADRILATERAL, 0, false, false);
+   CAPTURE(r.worst_r, r.scale_r, r.its_ref, r.its_seam);
+   REQUIRE_FALSE(r.took_face);
+   REQUIRE_FALSE(r.took_res);
+   REQUIRE_FALSE(r.took_grad);
+   REQUIRE(r.np == 0);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.conv_seam);
+   REQUIRE(r.its_seam == r.its_ref);
+   REQUIRE(r.worst_r == 0.0);
+   REQUIRE(r.worst_X == 0.0);
+}
+
+/** @brief meq's request (5): the face stabilization's column with the
+    caller's weights in the stabilization's place, against the residual it
+    differentiates -- exactly, since the stabilization here is linear in the
+    parameter. See darcy_plain_npc::TauColumn(). */
+TEST_CASE("The face stabilization column is the residual's derivative",
+          "[DarcyHybridization][NPC][Batched][GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const Element::Type etype = GENERATE(Element::QUADRILATERAL,
+                                        Element::TRIANGLE);
+   CAPTURE(order, etype);
+   const darcy_plain_npc::TauColumnOutcome r =
+      darcy_plain_npc::TauColumn(order, etype);
+   CAPTURE(r.worst, r.scale);
+   REQUIRE(r.took);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale > 1e-3);
+   REQUIRE(r.worst <= 1e-11 * r.scale);
+}
+
+/** @brief meq's request (4): the batched reconstruction with the
+    state-dependent stabilization frozen AS DATA by
+    DarcyHybridization::FreezeFaceStabilization(), against the per-element
+    reconstruction with the stabilization frozen the way meq does it today --
+    on the host, through IsConstant() and a GridFunction. See
+    darcy_plain_npc::TauRecon(). */
+TEST_CASE("The batched reconstruction takes a stabilization frozen as data",
+          "[DarcyForm][DarcyHybridization][Batched][GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const Element::Type etype = GENERATE(Element::QUADRILATERAL,
+                                        Element::TRIANGLE);
+   CAPTURE(order, etype);
+   const darcy_plain_npc::TauReconOutcome r =
+      darcy_plain_npc::TauRecon(order, etype);
+   CAPTURE(r.froze, r.took, r.ref_took, r.binds, r.evals, r.worst, r.scale);
+   REQUIRE(r.froze);
+   REQUIRE(r.took);
+   REQUIRE_FALSE(r.ref_took);
+   REQUIRE(r.nonfinite == 0);
+   // The frozen tau binds on some points and not all, so the table is not
+   // a constant in disguise.
+   REQUIRE(r.binds > 0);
+   REQUIRE(r.binds < r.evals);
+   REQUIRE(r.scale > 1e-3);
+   REQUIRE(r.worst <= 1e-10 * r.scale);
+}
