@@ -5499,9 +5499,12 @@ bool DarcyHybridization::EnsureResidualCache(int na, int nd) const
       // (GetCtFaceMatrix() in ReconstructTotalFlux(); the face loops of
       // ReduceRHS()), which under Device("debug") faults on the pages the
       // read protected. Every route reaching here used to pass through a
-      // SyncLocalBlocksToHost() before any such reader; the face
-      // stabilization's freeze can go straight to Reconstruct(). A flag
-      // check wherever the host copy is still valid, which it is.
+      // SyncLocalBlocksToHost() before any such reader, and that routine
+      // HostRead()s Ct unconditionally; the face stabilization's freeze can
+      // go straight to Reconstruct(). So this moves that read earlier and
+      // adds none: a flag check where the host copy is valid, and where a
+      // batched constraint assembly left Ct on the device, the one download
+      // the first gradient's SyncLocalBlocksToHost() would make anyway.
       Ct_data.HostRead();
       if (c_bfi_p)
       {
@@ -5708,6 +5711,16 @@ bool DarcyHybridization::ResidualRowsBatched(
    SyncResidualViews(A, B, D);
 
    return true;
+}
+
+bool DarcyHybridization::CanBatchNonlinearResidual() const
+{
+   return CanBatchNonlinearResidual(false);
+}
+
+bool DarcyHybridization::CanBatchNonlinearGradient() const
+{
+   return CanBatchNonlinearGradient(false);
 }
 
 bool DarcyHybridization::CanBatchNonlinearResidual(
