@@ -4167,6 +4167,26 @@ bool DarcyHybridization::FactorElementsBatched(ComputeHMode mode,
    // the reason spelled out in InvertA().
    DenseTensor A;
    A.NewMemoryAndSize(Af_data.GetMemory(), na, na, NE, false);
+
+   // SetLocalRefinement()'s copies, taken before the factorisation and the
+   // Schur update below overwrite A and D in place, on whichever side the
+   // blocks are. The views are copies of the Memory objects, so their reads
+   // are carried back to the owners' flags.
+   if (!gradient && local_refinement)
+   {
+      Vector A_v, D_v;
+      A_v.NewMemoryAndSize(Af_data.GetMemory(), Af_data.Size(), false);
+      D_v.NewMemoryAndSize(Df_data.GetMemory(), Df_data.Size(), false);
+      A_v.UseDevice(true);
+      D_v.UseDevice(true);
+      Af_unf_data.UseDevice(true);
+      Df_unf_data.UseDevice(true);
+      Af_unf_data = A_v;
+      Df_unf_data = D_v;
+      Af_data.GetMemory().Sync(A_v.GetMemory());
+      Df_data.GetMemory().Sync(D_v.GetMemory());
+   }
+
    if (!gradient || lop_type != LocalOpType::PotNL)
    {
       BatchedLinAlg::LUFactor(A, Af_ipiv);
@@ -4611,6 +4631,23 @@ void DarcyHybridization::ComputeElementH(int el, ComputeHMode mode,
    // Once built, each element writes only its own slice and its own flag
    // byte, which are distinct memory locations, so the FILL is safe threaded.
    const bool cc_read = (cc && cc->filled[el] != 0);
+
+   // SetLocalRefinement()'s copies of the blocks as assembled, before the
+   // factorisation and the Schur update below overwrite them. Sized by
+   // ComputeH(), above the loop. Each element writes only its own slice.
+   if (!prefactored && !gradient && local_refinement)
+   {
+      real_t *Au = Af_unf_data.GetData() + Af_offsets[el];
+      real_t *Du = Df_unf_data.GetData() + Df_offsets[el];
+      for (int i = 0; i < a_dofs_size * a_dofs_size; i++)
+      {
+         Au[i] = Af_data[Af_offsets[el] + i];
+      }
+      for (int i = 0; i < d_dofs_size * d_dofs_size; i++)
+      {
+         Du[i] = Df_data(Df_offsets[el] + i);
+      }
+   }
 
    // Decompose A
    LUFactors LU_A(&Af_data[Af_offsets[el]], &Af_ipiv[Af_f_offsets[el]]);
@@ -7286,6 +7323,15 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
    // Still needed by the Finalize() below; ScatterElementH() carries its own.
    const int skip_zeros = 1;
    const int NE = fes.GetNE();
+
+   // SetLocalRefinement()'s copies of A and D, sized here, above both the
+   // batched factorisation and the threaded element loop that fill them: a
+   // resize inside the loop would race.
+   if (mode == ComputeHMode::Linear && local_refinement)
+   {
+      Af_unf_data.SetSize(Af_data.Size());
+      Df_unf_data.SetSize(Df_data.Size());
+   }
 
    // The factorisation below is what GradientMode::MatrixFree needs and all it
    // needs; the face loops after it are the assembly, which is what costs one
@@ -10245,6 +10291,54 @@ void DarcyHybridization::MultInv(int el, const Vector &bu, const Vector &bp,
    else { u -= AiBtSiBAibu; }
 }
 
+void DarcyHybridization::RefineLocalSolve(int el, const Vector &bu,
+                                          const Vector &bp, Vector &u,
+                                          Vector &p) const
+{
+   MFEM_VERIFY(Af_unf_data.Size() == Af_offsets.Last()
+               && Df_unf_data.Size() == Df_offsets.Last(),
+               "SetLocalRefinement() was turned on after the hybridized "
+               "system was formed, so A and D were factored without a copy; "
+               "set it before FormLinearSystem().");
+
+   const int a_dofs_size = Af_f_offsets[el+1] - Af_f_offsets[el];
+   const int d_dofs_size = Df_f_offsets[el+1] - Df_f_offsets[el];
+
+   const DenseMatrix A(Af_unf_data.GetData() + Af_offsets[el],
+                       a_dofs_size, a_dofs_size);
+   const DenseMatrix D(Df_unf_data.GetData() + Df_offsets[el],
+                       d_dofs_size, d_dofs_size);
+   const DenseMatrix B(const_cast<real_t*>(&Bf_data[Bf_offsets[el]]),
+                       d_dofs_size, a_dofs_size);
+
+   // The system MultInv() solves: A u + s B^T p = bu, B u + D p = bp, with
+   // s = -1 when bsym and +1 otherwise. The residual is ACCUMULATED IN DOUBLE
+   // whatever real_t is: in single precision that is what takes the
+   // potential to the trace's own noise rather than about twice it, and in
+   // double it is the same arithmetic.
+   const double s = bsym ? -1. : 1.;
+   Vector ru(a_dofs_size), rp(d_dofs_size);
+   for (int i = 0; i < a_dofs_size; i++)
+   {
+      double r = bu(i);
+      for (int j = 0; j < a_dofs_size; j++) { r -= double(A(i,j)) * u(j); }
+      for (int j = 0; j < d_dofs_size; j++) { r -= s * double(B(j,i)) * p(j); }
+      ru(i) = real_t(r);
+   }
+   for (int i = 0; i < d_dofs_size; i++)
+   {
+      double r = bp(i);
+      for (int j = 0; j < a_dofs_size; j++) { r -= double(B(i,j)) * u(j); }
+      for (int j = 0; j < d_dofs_size; j++) { r -= double(D(i,j)) * p(j); }
+      rp(i) = real_t(r);
+   }
+
+   Vector du, dp;
+   MultInv(el, ru, rp, du, dp);
+   u += du;
+   p += dp;
+}
+
 void DarcyHybridization::MultInvBlocked(int el, const DenseMatrix &bu,
                                         const DenseMatrix &bp, DenseMatrix &u,
                                         DenseMatrix &p, bool with_bnl,
@@ -12680,6 +12774,51 @@ void DarcyHybridization::NPCRecover(const Array<const BlockVector *> &r,
    for (int j = 0; j < ncols; j++) { dx[j]->SyncFromBlocks(); }
 }
 
+/** @brief The local residual SetLocalRefinement() solves, for every element
+    at once: ru = bu - A u - s B^T p, rp = bp - B u - D p, with A, B, D the
+    blocks as assembled ((na, na), (nd, na), (nd, nd) per element, column
+    major, element after element) and u, p, bu, bp (n, NE). One thread a row,
+    each ACCUMULATED IN DOUBLE whatever real_t is, as
+    DarcyHybridization::RefineLocalSolve() does per element.
+
+    A free function and not a member: nvcc refuses an extended lambda inside a
+    private member function. */
+static void HDGLocalResidualBatched(int NE, int na, int nd, double s,
+                                    const Vector &A, const Vector &B,
+                                    const Vector &D, const Vector &bu,
+                                    const Vector &bp, const Vector &u,
+                                    const Vector &p, Vector &ru, Vector &rp)
+{
+   const real_t *Ad = A.Read(), *Bd = B.Read(), *Dd = D.Read();
+   const real_t *bud = bu.Read(), *bpd = bp.Read();
+   const real_t *ud = u.Read(), *pd = p.Read();
+   real_t *rud = ru.Write(), *rpd = rp.Write();
+   const int n = na + nd;
+   mfem::forall(NE * n, [=] MFEM_HOST_DEVICE (int t)
+   {
+      const int e = t / n, i = t % n;
+      const real_t *Ae = Ad + e * na * na;
+      const real_t *Be = Bd + e * nd * na;
+      const real_t *De = Dd + e * nd * nd;
+      const real_t *ue = ud + e * na, *pe = pd + e * nd;
+      if (i < na)
+      {
+         double r = bud[e * na + i];
+         for (int j = 0; j < na; j++) { r -= double(Ae[i + j * na]) * ue[j]; }
+         for (int j = 0; j < nd; j++) { r -= s * double(Be[j + i * nd]) * pe[j]; }
+         rud[e * na + i] = real_t(r);
+      }
+      else
+      {
+         const int k = i - na;
+         double r = bpd[e * nd + k];
+         for (int j = 0; j < na; j++) { r -= double(Be[k + j * nd]) * ue[j]; }
+         for (int j = 0; j < nd; j++) { r -= double(De[k + j * nd]) * pe[j]; }
+         rpd[e * nd + k] = real_t(r);
+      }
+   });
+}
+
 void DarcyHybridization::ComputeSolution(const BlockVector &b_t,
                                          const Vector &sol_tr, BlockVector &sol_t) const
 {
@@ -12764,6 +12903,14 @@ void DarcyHybridization::ComputeSolution(const BlockVector &b_t,
    // MultInv() reads the factors raw, and ComputeH()'s batched branch
    // leaves them where they are. See SyncLocalBlocksToHost().
    if (!batched_solve) { SyncLocalBlocksToHost(LB_NONE); }
+   // RefineLocalSolve() reads the copies raw, and the batched factorisation
+   // may have left them on the device. Once here, not per element inside a
+   // threaded loop.
+   if (!batched_solve && local_refinement)
+   {
+      Af_unf_data.HostRead();
+      Df_unf_data.HostRead();
+   }
    Vector bu_all, bp_all, u_all, p_all;
    if (batched_solve)
    {
@@ -12847,6 +12994,10 @@ void DarcyHybridization::ComputeSolution(const BlockVector &b_t,
             }
 
             MultInv(el, bu_l, bp_l, u_l, p_l, false, &mi_wk);
+            if (local_refinement)
+            {
+               RefineLocalSolve(el, bu_l, bp_l, u_l, p_l);
+            }
 
             u.SetSubVector(u_vdofs, u_l);
             p.SetSubVector(p_dofs, p_l);
@@ -12860,6 +13011,28 @@ void DarcyHybridization::ComputeSolution(const BlockVector &b_t,
    if (batched_solve)
    {
       MultInvBatched(bu_all, bp_all, u_all, p_all);
+      if (local_refinement)
+      {
+         // RefineLocalSolve() for every element at once: the residual from
+         // the blocks as assembled, accumulated in double, solved on the
+         // factors already held, and added.
+         MFEM_VERIFY(Af_unf_data.Size() == Af_data.Size()
+                     && Df_unf_data.Size() == Df_data.Size(),
+                     "SetLocalRefinement() was turned on after the hybridized "
+                     "system was formed, so A and D were factored without a "
+                     "copy; set it before FormLinearSystem().");
+         const int na = UniformBlockSize(Af_f_offsets, NE);
+         const int nd = UniformBlockSize(Df_f_offsets, NE);
+         Vector ru_all(bu_all.Size()), rp_all(bp_all.Size()), du_all, dp_all;
+         ru_all.UseDevice(true);
+         rp_all.UseDevice(true);
+         HDGLocalResidualBatched(NE, na, nd, bsym ? -1. : 1., Af_unf_data,
+                                 Bf_data, Df_unf_data, bu_all, bp_all, u_all,
+                                 p_all, ru_all, rp_all);
+         MultInvBatched(ru_all, rp_all, du_all, dp_all);
+         u_all += du_all;
+         p_all += dp_all;
+      }
       if (FieldDofsAreElementLocal())
       {
          // The scatter is one kernel and NOTHING comes back. This is the end

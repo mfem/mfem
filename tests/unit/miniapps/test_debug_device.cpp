@@ -2909,6 +2909,114 @@ TEST_CASE("The batched reconstruction under a device", "[DebugDevice]")
    same(tr[0], tr[1]);
 }
 
+namespace darcy_refine_device
+{
+
+real_t PExact(const Vector &x) { return 1.0 + 0.5 * x(0) - 0.25 * x(1); }
+
+/// The potential recovered from the exact trace of a linear potential at
+/// tau h ~ 1e-4, read back to the host; see "A refined local solve recovers
+/// the potential to round-off at a small tau" in test_darcy_hybridization.cpp.
+void Recover(int order, bool refine, DarcyHybridization::LocalFactorMode lfm,
+             Vector &p_h, Vector &p_ex)
+{
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::TRIANGLE, true);
+   L2_FECollection u_coll(order, 2, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, 2, BasisType::GaussLobatto);
+   DG_Interface_FECollection t_coll(order, 2);
+   FiniteElementSpace fes_u(&mesh, &u_coll, 2), fes_p(&mesh, &p_coll),
+                      fes_t(&mesh, &t_coll);
+
+   ConstantCoefficient one(1.0);
+   DarcyForm darcy(&fes_u, &fes_p, true);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)));
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 1e-4));
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 1e-4));
+
+   Array<int> ess;
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   darcy.GetHybridization()->SetLocalRefinement(refine);
+   darcy.GetHybridization()->SetLocalFactorMode(lfm);
+   darcy.Assemble();
+
+   BlockVector x(darcy.GetOffsets());
+   x = 0.0;
+   OperatorPtr A;
+   Vector X, RHS;
+   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+   REQUIRE(darcy.GetHybridization()->CanBatchLocalSolve()
+           == (lfm == DarcyHybridization::LocalFactorMode::Batched));
+
+   BlockVector ex(darcy.GetOffsets());
+   ex = 0.0;
+   ex.HostReadWrite();
+   FunctionCoefficient pcoeff(PExact);
+   GridFunction pg(&fes_p, ex.GetBlock(1), 0);
+   pg.ProjectCoefficient(pcoeff);
+   X.HostReadWrite();
+   darcy.GetHybridization()->ProjectSolution(ex, X);
+
+   BlockVector b(darcy.GetOffsets()), sol(darcy.GetOffsets());
+   b = 0.0;
+   sol = 0.0;
+   darcy.RecoverFEMSolution(X, b, sol);
+   p_h = sol.GetBlock(1);
+   p_h.HostRead();
+   p_ex = ex.GetBlock(1);
+   p_ex.HostRead();
+}
+
+real_t RelDiff(const Vector &a, const Vector &b)
+{
+   REQUIRE(a.Size() == b.Size());
+   const real_t *ad = a.HostRead(), *bd = b.HostRead();
+   real_t d = 0.0, s = 0.0;
+   for (int i = 0; i < a.Size(); i++)
+   {
+      d = std::max(d, std::abs(ad[i] - bd[i]));
+      s = std::max(s, std::abs(bd[i]));
+   }
+   return d / s;
+}
+
+} // namespace darcy_refine_device
+
+/**
+ * @brief SetLocalRefinement() on the batched route under a device.
+ *
+ * The copies of A and D are taken from the batched factorisation's own
+ * Memory, through views, and the residual is a kernel reading them beside B
+ * and the fields MultInvBatched() left on the device. Under Device("debug") a
+ * stale host page on any of them faults; the answer must still be the
+ * element loop's, with the refinement's gain.
+ */
+TEST_CASE("The batched local refinement under a device", "[DebugDevice]")
+{
+   using namespace darcy_refine_device;
+   using LFM = DarcyHybridization::LocalFactorMode;
+   const int order = GENERATE(1, 2, 3);
+   CAPTURE(order);
+
+   Vector plain, refined, serial_refined, p_ex;
+   Recover(order, false, LFM::Batched, plain, p_ex);
+   Recover(order, true, LFM::Batched, refined, p_ex);
+   Recover(order, true, LFM::Serial, serial_refined, p_ex);
+
+   const real_t e_plain = RelDiff(plain, p_ex);
+   const real_t e_refined = RelDiff(refined, p_ex);
+   CHECK(e_plain > 5e-12);
+   CHECK(e_refined < e_plain / 50);
+   CHECK(RelDiff(refined, serial_refined) < 1e-13);
+}
+
 int main(int argc, char *argv[])
 {
    Device device("debug");

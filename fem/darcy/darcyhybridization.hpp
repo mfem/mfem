@@ -512,6 +512,13 @@ private:
    mutable Array<int> Sf_ipiv;
    bool D_empty{true};
 
+   /** @brief Each element's A and D as assembled, copied before ComputeH()
+       factors them in place. Kept only under SetLocalRefinement(), which
+       forms the local residual from them; empty otherwise. Indexed by
+       @a Af_offsets and @a Df_offsets. */
+   mutable Vector Af_unf_data, Df_unf_data;
+   bool local_refinement{false};   ///< see SetLocalRefinement()
+
    Array<int> Ct_offsets;
    Vector Ct_data;
 
@@ -1821,6 +1828,12 @@ private:
                   is not a fresh allocation per element. See the definition. */
    void MultInv(int el, const Vector &bu, const Vector &bp, Vector &u,
                 Vector &p, bool with_bnl = false, Vector *wk = NULL) const;
+   /** @brief One refinement pass on element @a el's linear local solve:
+       the residual of (@a u, @a p) against (@a bu, @a bp), formed from the
+       unfactored blocks, is solved on the existing factors and added. See
+       SetLocalRefinement(). */
+   void RefineLocalSolve(int el, const Vector &bu, const Vector &bp,
+                         Vector &u, Vector &p) const;
    /** @brief MultInv() for several right-hand sides at once, on one element.
 
        @a bu and @a bp carry one column per right-hand side and @a u and @a p
@@ -4439,6 +4452,51 @@ public:
        which is the acceptance signal that NPC really is running a single
        local linear solve per outer step rather than a condensation. */
    long GetNumLocalNLIterations() const { return num_local_nl_iters; }
+   /** @brief Refine each element-local solve of the linear recovery once.
+
+       The recovery solves, element by element,
+       [A  sB^T; B  D] [u; p] = [b_u; b_p] (s = -1 when #bsym, +1 otherwise)
+       by block elimination on the Schur complement S = D - s B A^-1 B^T.
+       With L2 flux and potential of one degree, B cannot see the
+       potential's top-degree modes, so on those S is held up only by the
+       stabilization in D, of size tau h. Rounding in the O(1) part of S then
+       lands on modes whose true size is tau h, and the recovered potential
+       carries about eps / (tau h) of its own magnitude -- independent of how
+       well the trace was solved, and of the map from trace to potential,
+       which does not amplify. It is the block route's own loss, not the
+       local problem's conditioning: one pivoted LU of the whole local system
+       loses about 2 eps where this route loses 150 to 400. The default
+       tau = beta q / h of HDGDiffusionIntegrator keeps tau h fixed and the
+       loss small; a stabilization that sets a constant tau does not. In
+       single precision with tau = 1 on a box of 12 to 32 triangles a side
+       at k = 2 it is 1e-5 to 3e-5 of the potential, growing as 1/h
+       (measured on a Grad-Shafranov box problem).
+
+       When on, the residual of the solved (u, p) is formed from the blocks
+       as ASSEMBLED -- copies of A and D taken before they are factored --
+       accumulated in double whatever real_t is, solved once more on the
+       factors already held, and the correction added. One pass gains a fixed
+       factor, measured at about 250 to 2000; in the single-precision case
+       above that is the whole loss, taking the potential to about one eps
+       (a real_t residual leaves about twice that). A second pass gains
+       nothing more: where tau h is so small that one pass does not reach
+       eps, the remainder is not the solve's. In the same measurement the
+       flux at k = 3 and DarcyForm::Reconstruct()'s own local problems were
+       not helped: their loss is in forming the local blocks, not in solving
+       them.
+
+       Cost: the two copies (the local A and D storage again), and one local
+       matrix-vector product and back-substitution per element per
+       recovery. Off by default, and then nothing is copied and the result is
+       bit for bit what it was.
+
+       Applies to the LINEAR recovery, ComputeSolution() on a problem with no
+       nonlinear integrator. Must be set before the hybridized system is
+       formed (FormLinearSystem()), since that is when A and D are factored. */
+   void SetLocalRefinement(bool on) { local_refinement = on; }
+
+   /// Whether SetLocalRefinement() is on.
+   bool GetLocalRefinement() const { return local_refinement; }
 
    /// N/A, use SetConstraintIntegrators()
    void SetConstraintIntegrator(BilinearFormIntegrator *c_integ) = delete;
