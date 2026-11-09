@@ -4480,19 +4480,27 @@ public:
        above that is the whole loss, taking the potential to about one eps
        (a real_t residual leaves about twice that). A second pass gains
        nothing more: where tau h is so small that one pass does not reach
-       eps, the remainder is not the solve's. In the same measurement the
-       flux at k = 3 and DarcyForm::Reconstruct()'s own local problems were
-       not helped: their loss is in forming the local blocks, not in solving
-       them.
+       eps, the remainder is not the solve's.
+
+       It also reaches DarcyForm::Reconstruct(), whose local solve is
+       backward stable but whose local LOAD -- the divergence of the total
+       flux above all, a cancelling sum of its dofs -- loses precision in
+       forming. When on, that load is formed and held in double (on an RT
+       total flux, the divergence included), the solve takes it rounded, and
+       one pass against the double load refines the result. Refining the
+       solve against a load rounded to real_t gains nothing; holding the
+       load in double is the part that counts.
 
        Cost: the two copies (the local A and D storage again), and one local
-       matrix-vector product and back-substitution per element per
-       recovery. Off by default, and then nothing is copied and the result is
-       bit for bit what it was.
+       matrix-vector product and back-substitution per element per recovery
+       and per reconstruction. Off by default, and then nothing is copied and
+       the result is bit for bit what it was.
 
        Applies to the LINEAR recovery, ComputeSolution() on a problem with no
-       nonlinear integrator. Must be set before the hybridized system is
-       formed (FormLinearSystem()), since that is when A and D are factored. */
+       nonlinear integrator, and to every per-element reconstruction. For
+       the recovery it must be set before the hybridized system is formed
+       (FormLinearSystem()), since that is when A and D are factored; the
+       reconstruction reads it when it runs. */
    void SetLocalRefinement(bool on) { local_refinement = on; }
 
    /// Whether SetLocalRefinement() is on.

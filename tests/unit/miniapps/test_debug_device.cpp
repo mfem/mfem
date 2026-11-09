@@ -2909,6 +2909,105 @@ TEST_CASE("The batched reconstruction under a device", "[DebugDevice]")
    same(tr[0], tr[1]);
 }
 
+/**
+ * @brief SetLocalRefinement() on the batched reconstruction under a device.
+ *
+ * The refined batched route forms its load again in double on the device
+ * (two real_t parts), copies the local matrices out of the batched
+ * factorisation's Memory through a view, and refines once with a residual
+ * kernel. Under Device("debug") a stale page on any of them faults; the
+ * answer must be the refined per-element route's.
+ */
+TEST_CASE("The refined batched reconstruction under a device", "[DebugDevice]")
+{
+   using AM = DarcyHybridization::AssemblyMode;
+   const int order = GENERATE(1, 2);
+   CAPTURE(order);
+
+   const AM saved = DarcyHybridization::GetDefaultAssemblyMode();
+   DarcyHybridization::SetDefaultAssemblyMode(AM::Batched);
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 3, Element::TRIANGLE, true, 1.0, 1.0);
+   mesh.Transform([](const Vector &x, Vector &y)
+   {
+      y = x;
+      y(0) += 0.1 * x(1) * x(1);
+   });
+   const int dim = mesh.Dimension();
+   L2_FECollection u_coll(order, dim), p_coll(order, dim);
+   FiniteElementSpace fes_u(&mesh, &u_coll, dim), fes_p(&mesh, &p_coll);
+   FunctionCoefficient R([](const Vector &x) { return 1.0 + x(0); });
+
+   DarcyForm darcy(&fes_u, &fes_p);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(R));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   Array<int> bdr(mesh.bdr_attributes.Max());
+   bdr = 1;
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)), bdr);
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(R, 2.0));
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(R, 2.0), bdr);
+
+   Array<int> ess;
+   DG_Interface_FECollection trace_coll(order, dim);
+   FiniteElementSpace fes_t(&mesh, &trace_coll);
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   DarcyHybridization *h = darcy.GetHybridization();
+   h->SetEssentialBC(bdr);
+   darcy.Assemble();
+
+   BlockVector x(darcy.GetOffsets());
+   x.Randomize(1);
+   Vector X(fes_t.GetVSize());
+   X.Randomize(2);
+
+   GridFunction ut[3], u[3], p[3], tr[3];
+   // 0: batched, refined; 1: per element, refined; 2: batched, not.
+   for (int arm = 0; arm < 3; arm++)
+   {
+      h->SetAssemblyMode(arm == 1 ? AM::Serial : AM::Batched);
+      h->SetLocalRefinement(arm != 2);
+      REQUIRE_NOTHROW(darcy.Reconstruct(x, X, ut[arm], u[arm], p[arm],
+                                        tr[arm]));
+      if (arm == 0)
+      {
+         REQUIRE(darcy.CanBatchReconstruction(ut[0], u[0], p[0], tr[0]));
+      }
+   }
+   DarcyHybridization::SetDefaultAssemblyMode(saved);
+
+   auto diff = [](const GridFunction &a, const GridFunction &b, real_t &scale)
+   {
+      REQUIRE(a.Size() == b.Size());
+      const real_t *pa = a.HostRead(), *pb = b.HostRead();
+      real_t d = 0.0;
+      scale = 0.0;
+      for (int i = 0; i < a.Size(); i++)
+      {
+         REQUIRE(std::isfinite(pa[i]));
+         scale = std::max(scale, std::abs(pb[i]));
+         d = std::max(d, std::abs(pa[i] - pb[i]));
+      }
+      REQUIRE(scale > 0.0);
+      return d;
+   };
+   // The difference first and the scale after: the two operands of one
+   // comparison are evaluated in no fixed order.
+   real_t s = 0.0, d = 0.0;
+   d = diff(u[0], u[1], s);
+   CHECK(d <= 1e-11 * s);
+   d = diff(p[0], p[1], s);
+   CHECK(d <= 1e-11 * s);
+   d = diff(tr[0], tr[1], s);
+   CHECK(d <= 1e-11 * s);
+   d = diff(p[0], p[2], s);
+   CHECK(d <= 1e-11 * s);
+   CHECK(d > 0.0);
+}
+
 namespace darcy_refine_device
 {
 
