@@ -67,6 +67,11 @@ real_t gExact(const Vector &x)
 
 /// Everything the reconstruction produces, so that two paths can be compared
 /// dof by dof rather than through an error norm that could agree by accident.
+/// SetLocalRefinement() for the RECONSTRUCTION of every Solve() below, set
+/// after the recovery so that it is the only thing that changes; see the case
+/// that sets it.
+bool refine_local = false;
+
 struct Post
 {
    Vector ut, u_s, p_s, tr_s;
@@ -214,6 +219,7 @@ Post Solve(Mesh &mesh, int order, PotForm pot, real_t td,
    }
 
    darcy.RecoverFEMSolution(X, x);
+   darcy.GetHybridization()->SetLocalRefinement(refine_local);
 
    Post res;
    GridFunction ut, u_s, p_s, tr_s;
@@ -1085,4 +1091,53 @@ TEST_CASE("A frozen flux law evaluates the same from every thread",
    REQUIRE(omp_get_max_threads() > 1);
    REQUIRE(bad == 0);
 #endif
+}
+
+/**
+ * @brief SetLocalRefinement() changes the reconstruction by round-off only.
+ *
+ * With it on, the reconstruction forms its local load in double -- by its own
+ * quadrature of the total flux's divergence, its face loads and the mean
+ * constraint, not by the integrators the default path calls -- and refines
+ * its solve once against that load. In double precision that is round-off
+ * against the default path, which is what this pins: a load formed with the
+ * wrong rule, sign or orientation comes back O(1) different. What it buys is
+ * a single-precision quantity (the reconstructed potential's floor, ~5e-7 of
+ * itself in single at a meq box problem), which this suite cannot run.
+ */
+TEST_CASE("A refined reconstruction agrees with the default to round-off",
+          "[DarcyForm][Reconstruction]")
+{
+   using namespace darcy_reconstruction;
+   const int dim = GENERATE(2, 3);
+   const bool simplex = GENERATE(false, true);
+   const int order = GENERATE(0, 1, 2);
+   CAPTURE(dim, simplex, order);
+
+   Mesh mesh = (dim == 2)
+               ? Mesh::MakeCartesian2D(4, 4, simplex ? Element::TRIANGLE
+                                       : Element::QUADRILATERAL, false, 1., 1.)
+               : Mesh::MakeCartesian3D(2, 2, 2, simplex ? Element::TETRAHEDRON
+                                       : Element::HEXAHEDRON, 1., 1., 1.);
+
+   const real_t td = 0.5;
+   refine_local = false;
+   const Post plain = Solve(mesh, order, PotForm::Linear, td);
+   refine_local = true;
+   const Post refined = Solve(mesh, order, PotForm::Linear, td);
+   refine_local = false;
+
+   REQUIRE(std::isfinite(refined.p_s.Normlinf()));
+   // The refined path ran. The switch is turned on after the recovery, so
+   // both runs reconstruct from the same fields and only the reconstruction's
+   // own arithmetic can move the result; it moves the last bits. Without this
+   // the comparisons below pass whether or not the switch reaches it.
+   CHECK(MaxDiff(refined.p_s, plain.p_s) > 0.0);
+   const auto scale = [](const Vector &v)
+   { return std::max(v.Normlinf(), real_t(1.0)); };
+   CHECK(MaxDiff(refined.ut, plain.ut) < 1e-11 * scale(plain.ut));
+   CHECK(MaxDiff(refined.u_s, plain.u_s) < 1e-11 * scale(plain.u_s));
+   CHECK(MaxDiff(refined.p_s, plain.p_s) < 1e-11 * scale(plain.p_s));
+   CHECK(MaxDiff(refined.tr_s, plain.tr_s) < 1e-11 * scale(plain.tr_s));
+   CHECK(refined.err_ps == MFEM_Approx(plain.err_ps, 1e-10, 1e-14));
 }
