@@ -227,7 +227,7 @@ void HDGConvectionCenteredIntegrator::AssembleHDGFaceMatrix(
          CalcOrtho(Trans.Jacobian(), nor);
       }
 
-      const real_t un = vu * nor;
+      const real_t un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       const real_t a = alpha * un;
       const real_t b = fabs(alpha * un);
       // note: if |alpha/2|==|beta| then |a|==|b|, i.e. (a==b) or (a==-b)
@@ -363,7 +363,7 @@ void HDGConvectionCenteredIntegrator::AssembleHDGFaceMatrix(
 
       if (side != 0) { nor.Neg(); }
 
-      const real_t un = vu * nor;
+      const real_t un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       const real_t a = alpha * un;
       const real_t b = fabs(alpha * un);
       // note: if |alpha/2|==|beta| then |a|==|b|, i.e. (a==b) or (a==-b)
@@ -499,7 +499,7 @@ void HDGConvectionCenteredIntegrator::AssembleHDGFaceVector(
 
       if (type & 1) { nor.Neg(); }
 
-      const real_t un = vu * nor;
+      const real_t un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       const real_t a = alpha * un;
       const real_t b = fabs(alpha * un);
       // note: if |alpha/2|==|beta| then |a|==|b|, i.e. (a==b) or (a==-b)
@@ -628,7 +628,7 @@ void HDGConvectionUpwindedIntegrator::AssembleHDGFaceMatrix(
          CalcOrtho(Trans.Jacobian(), nor);
       }
 
-      const real_t un = vu * nor;
+      const real_t un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       const real_t a = 0.5 * alpha * un;
       const real_t b = beta * fabs(un);
       // note: if |alpha/2|==|beta| then |a|==|b|, i.e. (a==b) or (a==-b)
@@ -759,7 +759,7 @@ void HDGConvectionUpwindedIntegrator::AssembleHDGFaceMatrix(
 
       if (side != 0) { nor.Neg(); }
 
-      const real_t un = vu * nor;
+      const real_t un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       const real_t a = 0.5 * alpha * un;
       const real_t b = beta * fabs(un);
       // note: if |alpha/2|==|beta| then |a|==|b|, i.e. (a==b) or (a==-b)
@@ -895,7 +895,7 @@ void HDGConvectionUpwindedIntegrator::AssembleHDGFaceVector(
 
       if (type & 1) { nor.Neg(); }
 
-      const real_t un = vu * nor;
+      const real_t un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       const real_t a = 0.5 * alpha * un;
       const real_t b = beta * fabs(un);
       // note: if |alpha/2|==|beta| then |a|==|b|, i.e. (a==b) or (a==-b)
@@ -1205,7 +1205,7 @@ void HDGDiffusionIntegrator::AssembleHDGFaceMatrix(
       if (v)
       {
          v->Eval(vu, *Trans.Elem1, eip1);
-         un = vu * nor;
+         un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       }
       else
       {
@@ -1456,7 +1456,7 @@ void HDGDiffusionIntegrator::AssembleHDGFaceMatrix(
       if (v)
       {
          v->Eval(vu, *Trans.Elem1, eip1);
-         un = vu * nor;
+         un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       }
       else
       {
@@ -1648,7 +1648,7 @@ void HDGDiffusionIntegrator::AssembleHDGFaceVector(
       if (v)
       {
          v->Eval(vu, *Trans.Elem1, eip1);
-         un = vu * nor;
+         un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       }
       else
       {
@@ -1843,7 +1843,7 @@ void HDGDiffusionIntegrator::AssembleHDGFaceGrad(
       if (v)
       {
          v->Eval(vu, *Trans.Elem1, eip1);
-         un = vu * nor;
+         un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       }
       else
       {
@@ -2050,7 +2050,7 @@ real_t HDGDiffusionIntegrator::ComputeHDGFaceEnergy(
       if (v)
       {
          v->Eval(vu, *Trans.Elem1, eip1);
-         un = vu * nor;
+         un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       }
       else
       {
