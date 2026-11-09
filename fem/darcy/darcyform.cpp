@@ -1980,6 +1980,13 @@ struct ReconstructWorkspace
    Vector sol_pc, mass_p, sum_pc;
    Array<int> vdofs_u, dofs_p, dofs_pc, vdofs_ut;
 
+   /// DarcyHybridization::SetLocalRefinement()'s local load, held in double,
+   /// and what the one refinement pass needs; untouched when it is off.
+   std::vector<double> rhs_d, sum_d;
+   Vector divshape, ut_el, res, cor;
+   Array<int> vdofs_ut_el;
+   DofTransformation doftrans_ut;
+
    /// In place of the Mesh's shared element transformation, which is one
    /// object per Mesh and so a race the moment two elements are live.
    IsoparametricTransformation eltrans;
@@ -2143,6 +2150,14 @@ const
    // It reads the computed solution and the mesh and writes nothing outside
    // @a w and @a sol, which is what makes the loop over it parallelisable.
    // ------------------------------------------------------------------
+   // DarcyHybridization::SetLocalRefinement() reaches the reconstruction:
+   // the local load is formed and HELD in double, the solve takes it
+   // rounded, and one pass against the double load refines the result. The
+   // load's rounding is what sets this route's floor in single precision --
+   // the divergence rows above all, a cancelling sum of flux dofs -- while
+   // the local solve itself is backward stable.
+   const bool refine = h.GetLocalRefinement();
+
    auto solve_element = [&](int z, const Array<int> &faces,
                             ReconstructWorkspace &w, Vector &sol)
    {
@@ -2167,6 +2182,7 @@ const
 
       w.rhs.SetSize(elmat_h);
       w.rhs = 0.;
+      if (refine) { w.rhs_d.assign(elmat_h, 0.0); }
 
       const FiniteElement *fe_p = fes_p->GetFE(z);
       // The caller's own transformation rather than the Mesh's shared one.
@@ -2241,7 +2257,63 @@ const
       w.rhs_p.MakeRef(w.rhs, ndof_u, ndof_p);
 
       // element term
-      w.bp->AssembleRHSElementVect(*fe_p, *Tr, w.rhs_p);
+      if (!refine)
+      {
+         w.bp->AssembleRHSElementVect(*fe_p, *Tr, w.rhs_p);
+      }
+      else
+      {
+         // bp's own quadrature (VectorDomainLFIntegrator's default rule, 2k)
+         // with the divergence and the sums in double, per field. On an RT
+         // total flux the divergence is the reference one, the Piola weight
+         // cancelling, with the dof transformation applied as
+         // GridFunction::GetDivergence() applies it; any other space falls
+         // back to the coefficient's real_t value.
+         const FiniteElement *fe_ut_el = fes_ut->GetFE(z);
+         const bool rt = (fe_ut_el->GetRangeType() == FiniteElement::VECTOR);
+         const int ndof_ute = fe_ut_el->GetDof();
+         if (rt)
+         {
+            fes_ut->GetElementVDofs(z, w.vdofs_ut_el, w.doftrans_ut);
+            ut.GetSubVector(w.vdofs_ut_el, w.ut_el);
+            w.doftrans_ut.InvTransformPrimal(w.ut_el);
+            w.divshape.SetSize(ndof_ute);
+         }
+         Vector qvec(neq);
+         w.shape_p.SetSize(ndof_p_s);
+         const IntegrationRule &ir = IntRules.Get(fe_p->GetGeomType(),
+                                                  2 * fe_p->GetOrder());
+         for (int q = 0; q < ir.GetNPoints(); q++)
+         {
+            const IntegrationPoint &ip = ir.IntPoint(q);
+            Tr->SetIntPoint(&ip);
+            if (rt) { fe_ut_el->CalcDivShape(ip, w.divshape); }
+            else { bp_coeff.Eval(qvec, *Tr, ip); }
+            fe_p->CalcPhysShape(*Tr, w.shape_p);
+            for (int e = 0; e < neq; e++)
+            {
+               double val = 0.0;
+               if (rt)
+               {
+                  for (int j = 0; j < ndof_ute; j++)
+                  {
+                     val += double(w.ut_el(e * ndof_ute + j))
+                            * double(w.divshape(j));
+                  }
+               }
+               else { val = double(Tr->Weight()) * double(qvec(e)); }
+               for (int i = 0; i < ndof_p_s; i++)
+               {
+                  w.rhs_d[ndof_u + e * ndof_p_s + i] +=
+                     double(ip.weight) * val * double(w.shape_p(i));
+               }
+            }
+         }
+         for (int i = 0; i < ndof_p; i++)
+         {
+            w.rhs_p(i) = real_t(w.rhs_d[ndof_u + i]);
+         }
+      }
 
       // the frozen law at zero flux, moved across
       if (w.g)
@@ -2252,6 +2324,10 @@ const
          w.g->AssembleRHSElementVect(*fe_u, *Tr, w.g_e);
          MFEM_ASSERT(w.g_e.Size() == ndof_u, "flux load size");
          for (int i = 0; i < ndof_u; i++) { w.rhs(i) -= w.g_e(i); }
+         if (refine)
+         {
+            for (int i = 0; i < ndof_u; i++) { w.rhs_d[i] -= double(w.g_e(i)); }
+         }
       }
 
       // face terms
@@ -2355,6 +2431,27 @@ const
 
             for (int e = 0; e < neq; e++)
             {
+               if (refine)
+               {
+                  double ut_q = 0.0;
+                  for (int j = 0; j < ndof_ut_f; j++)
+                  {
+                     ut_q += double(w.shape_ut(j))
+                             * double(w.ut_f(e * ndof_ut_f + j));
+                  }
+                  double w_q = double(ip.weight) * ut_q;
+                  if (fe_tr->GetMapType() == FiniteElement::INTEGRAL)
+                  {
+                     FTr->SetIntPoint(&ip);
+                     w_q /= double(FTr->Weight());
+                  }
+                  for (int i = 0; i < ndof_tr_fs; i++)
+                  {
+                     w.rhs_d[off_tr + e * ndof_tr_fs + i] +=
+                        w_q * double(w.shape_tr(i));
+                  }
+                  continue;
+               }
                const Vector ut_fe(w.ut_f.GetData() + e * ndof_ut_f, ndof_ut_f);
                const real_t ut_q = w.shape_ut * ut_fe;
 
@@ -2374,7 +2471,16 @@ const
             }
          }
 
-         if (FTr->Elem1No != z) { w.rhs_f.Neg(); }
+         if (refine)
+         {
+            const double sgn = (FTr->Elem1No != z) ? -1.0 : 1.0;
+            for (int i = 0; i < ndof_tr_f; i++)
+            {
+               w.rhs_d[off_tr + i] *= sgn;
+               w.rhs_f(i) = real_t(w.rhs_d[off_tr + i]);
+            }
+         }
+         else if (FTr->Elem1No != z) { w.rhs_f.Neg(); }
 
          off_tr += ndof_tr_f;
       }
@@ -2463,6 +2569,7 @@ const
          // scalar shape -- so only the datum is per field.
          w.sum_pc.SetSize(neq);
          w.sum_pc = 0.;
+         if (refine) { w.sum_d.assign(neq, 0.0); }
          w.mass_p.SetSize(ndof_p_s);
          w.mass_p = 0.;
          for (int q = 0; q < ir.GetNPoints(); q++)
@@ -2476,6 +2583,15 @@ const
                const Vector pc_e(w.sol_pc.GetData() + e * ndof_pc_s, ndof_pc_s);
                const real_t val = w.shape_pc * pc_e;
                w.sum_pc(e) += val * w_q;
+               if (refine)
+               {
+                  double val_d = 0.0;
+                  for (int j = 0; j < ndof_pc_s; j++)
+                  {
+                     val_d += double(w.shape_pc(j)) * double(pc_e(j));
+                  }
+                  w.sum_d[e] += val_d * double(w_q);
+               }
             }
 
             fe_p->CalcShape(ip, w.shape_p);
@@ -2492,6 +2608,11 @@ const
                w.elmat(ndof_u + i_p, ndof_u + i_p + i) = w.mass_p(i);
             }
             w.rhs(ndof_u + i_p) = w.sum_pc(e);
+            if (refine)
+            {
+               w.rhs_d[ndof_u + i_p] = w.sum_d[e];
+               w.rhs(ndof_u + i_p) = real_t(w.sum_d[e]);
+            }
          }
       }
 
@@ -2499,6 +2620,25 @@ const
       w.inv.Factor(w.elmat);
       sol.SetSize(w.rhs.Size());
       w.inv.Mult(w.rhs, sol);
+
+      if (refine)
+      {
+         // One pass against the load held in double: the residual
+         // accumulated in double, solved on the same factors.
+         w.res.SetSize(sol.Size());
+         for (int i = 0; i < elmat_h; i++)
+         {
+            double r = w.rhs_d[i];
+            for (int j = 0; j < elmat_w; j++)
+            {
+               r -= double(w.elmat(i, j)) * double(sol(j));
+            }
+            w.res(i) = real_t(r);
+         }
+         w.cor.SetSize(sol.Size());
+         w.inv.Mult(w.res, w.cor);
+         sol += w.cor;
+      }
    };
 
    // ------------------------------------------------------------------
@@ -2912,6 +3052,125 @@ void HDGReconAssemble(int z0, int nc, int NU, int NP, int NFE, int TRD,
    });
 }
 
+/** @brief HDGReconAssemble()'s LOAD, formed in double, for
+    DarcyHybridization::SetLocalRefinement(): row for row the same quadrature
+    and the same reads, every sum accumulated in double, and the double held
+    as two real_t parts, @a hi (what the solve takes) and @a lo (the rest),
+    since a Vector cannot hold a double in a single-precision build. In a
+    double build @a lo is zero. The matrix is not touched. */
+void HDGReconLoadDouble(int z0, int nc, int NU, int NP, int NFE, int TRD,
+                        int TRUT, int NDUT, int NPC, const Array<int> &side,
+                        int NQE, const Vector &we, const Vector &phe,
+                        const Vector &dve, const Vector &dete,
+                        int NQF, const Vector &wf, const Vector &trf,
+                        const Vector &utf,
+                        int NQC, const Vector &wc, const Vector &pcc,
+                        const Vector &detc,
+                        const Array<int> &ut_evd, const Array<int> &ut_fvd,
+                        const Array<int> &pc_vd, const Vector &ut,
+                        const Vector &pc, const Vector &Gu,
+                        Vector &hi, Vector &lo)
+{
+   const int nu = NU, np = NP, nfe = NFE, trd = TRD, ndut = NDUT, npc = NPC;
+   const int trut = TRUT;
+   const int N = NU + NP + NFE * TRD;
+   const int nqe = NQE, nqf = NQF, nqc = NQC, zb = z0;
+   const int *d_side = side.Read();
+   const real_t *d_we = we.Read(), *d_wf = wf.Read(), *d_wc = wc.Read();
+   const auto d_phe = Reshape(phe.Read(), NQE, NP);
+   const auto d_dve = Reshape(dve.Read(), NQE, NDUT);
+   const auto d_trf = Reshape(trf.Read(), NQF, TRD);
+   const auto d_utf = Reshape(utf.Read(), NQF, TRUT);
+   const auto d_pcc = Reshape(pcc.Read(), NQC, NPC);
+   const real_t *d_dete = dete.Read(), *d_detc = detc.Read();
+   const int *d_utevd = ut_evd.Read(), *d_utfvd = ut_fvd.Read();
+   const int *d_pcvd = pc_vd.Read();
+   const real_t *d_ut = ut.Read(), *d_pc = pc.Read();
+   const real_t *d_g = Gu.Size() ? Gu.Read() : nullptr;
+   real_t *d_hi = hi.Write(), *d_lo = lo.Write();
+
+   mfem::forall(nc * N, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int r = idx % N, c = idx / N;
+      const int z = zb + c;
+      double v = 0.0;
+      if (r == nu)
+      {
+         const int *pv = d_pcvd + npc * z;
+         for (int q = 0; q < nqc; q++)
+         {
+            const double w = double(d_wc[q] * d_detc[q + nqc * z]);
+            double val = 0.0;
+            for (int i = 0; i < npc; i++)
+            {
+               val += double(d_pcc(q, i)) * double(HDGReconSignedAt(d_pc, pv[i]));
+            }
+            v += val * w;
+         }
+      }
+      else if (r > nu && r < nu + np)
+      {
+         const int i = r - nu;
+         const int *tv = d_utevd + ndut * z;
+         for (int q = 0; q < nqe; q++)
+         {
+            // The Piola weight cancels: det * (s / det) is s.
+            double s = 0.0;
+            for (int a = 0; a < ndut; a++)
+            {
+               s += double(d_dve(q, a)) * double(HDGReconSignedAt(d_ut, tv[a]));
+            }
+            v += double(d_we[q]) * s * double(d_phe(q, i));
+         }
+      }
+      else if (r >= nu + np)
+      {
+         const int j = (r - nu - np) / trd, l = (r - nu - np) % trd;
+         const int k = nfe * z + j;
+         const int *fv = d_utfvd + trut * k;
+         const double sgn = d_side[k] ? -1.0 : 1.0;
+         for (int q = 0; q < nqf; q++)
+         {
+            double s = 0.0;
+            for (int a = 0; a < trut; a++)
+            {
+               s += double(d_utf(q, a)) * double(HDGReconSignedAt(d_ut, fv[a]));
+            }
+            v += sgn * (double(d_wf[q]) * s * double(d_trf(q, l)));
+         }
+      }
+      else if (r < nu && d_g)
+      {
+         v = -double(d_g[r + nu * z]);
+      }
+      const real_t h = real_t(v);
+      d_hi[r + N * c] = h;
+      d_lo[r + N * c] = real_t(v - double(h));
+   });
+}
+
+/** @brief The residual of SetLocalRefinement()'s one pass over the batched
+    reconstruction: @a res = (@a hi + @a lo) - @a A0 @a x per element, with
+    @a A0 the local matrices as assembled (N x N each, column major), every
+    sum accumulated in double. */
+void HDGReconResidual(int nc, int N, const Vector &A0, const Vector &x,
+                      const Vector &hi, const Vector &lo, Vector &res)
+{
+   const int n = N;
+   const real_t *d_A = A0.Read(), *d_x = x.Read();
+   const real_t *d_hi = hi.Read(), *d_lo = lo.Read();
+   real_t *d_r = res.Write();
+   mfem::forall(nc * N, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int r = idx % n, c = idx / n;
+      const real_t *Ac = d_A + n * n * c;
+      const real_t *xc = d_x + n * c;
+      double v = double(d_hi[idx]) + double(d_lo[idx]);
+      for (int j = 0; j < n; j++) { v -= double(Ac[r + n * j]) * double(xc[j]); }
+      d_r[idx] = real_t(v);
+   });
+}
+
 /** @brief Store the local solutions of elements [@a z0, @a z0 + @a nc) into
     the enriched flux, potential and trace. The trace of a face is written by
     its OWNER alone -- the highest-numbered element listing it, which is the
@@ -3264,6 +3523,12 @@ bool DarcyForm::ReconstructFluxAndPotBatched(
    Vector rhs;
    rhs.UseDevice(true);
    Array<int> piv;
+   const bool refine = h.GetLocalRefinement();
+   Vector rhs_hi, rhs_lo, A0, res;
+   rhs_hi.UseDevice(true);
+   rhs_lo.UseDevice(true);
+   A0.UseDevice(true);
+   res.UseDevice(true);
    for (int z0 = 0; z0 < NE; z0 += chunk)
    {
       const int nc = std::min(chunk, NE - z0);
@@ -3274,8 +3539,32 @@ bool DarcyForm::ReconstructFluxAndPotBatched(
                        Ct, Pf, side, NQE, we, phe, dve, ge.DetJ(), NQF, wf, trf,
                        utf, NQC, wc, phc, pcc, gc.DetJ(), ut_evd, ut_fvd, pc_vd,
                        ut, pc, Gu, A, rhs);
+      if (refine)
+      {
+         // SetLocalRefinement(): the load again, in double (hi + lo), and the
+         // matrices as assembled, before the factorisation overwrites them.
+         // The view is a copy of A's Memory, so its read is carried back.
+         rhs_lo.SetSize(N * nc);
+         HDGReconLoadDouble(z0, nc, NU, NP, NFE, TRD, TRUT, NDUT, NPC, side,
+                            NQE, we, phe, dve, ge.DetJ(), NQF, wf, trf, utf,
+                            NQC, wc, pcc, gc.DetJ(), ut_evd, ut_fvd, pc_vd,
+                            ut, pc, Gu, rhs, rhs_lo);
+         rhs_hi = rhs;
+         Vector A_v;
+         A_v.NewMemoryAndSize(A.GetMemory(), N * N * nc, false);
+         A_v.UseDevice(true);
+         A0 = A_v;
+         A.GetMemory().Sync(A_v.GetMemory());
+      }
       BatchedLinAlg::LUFactor(A, piv);
       BatchedLinAlg::LUSolve(A, piv, rhs);
+      if (refine)
+      {
+         res.SetSize(N * nc);
+         HDGReconResidual(nc, N, A0, rhs, rhs_hi, rhs_lo, res);
+         BatchedLinAlg::LUSolve(A, piv, res);
+         rhs += res;
+      }
       HDGReconScatter(z0, nc, NU, NP, NFE, TRD, u_vd, p_vd, el_face, owner,
                       tr_vd, rhs, u, p, tr);
    }

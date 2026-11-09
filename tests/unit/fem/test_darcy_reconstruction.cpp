@@ -67,6 +67,11 @@ real_t gExact(const Vector &x)
 
 /// Everything the reconstruction produces, so that two paths can be compared
 /// dof by dof rather than through an error norm that could agree by accident.
+/// SetLocalRefinement() for the RECONSTRUCTION of every Solve() below, set
+/// after the recovery so that it is the only thing that changes; see the case
+/// that sets it.
+bool refine_local = false;
+
 struct Post
 {
    Vector ut, u_s, p_s, tr_s;
@@ -214,6 +219,7 @@ Post Solve(Mesh &mesh, int order, PotForm pot, real_t td,
    }
 
    darcy.RecoverFEMSolution(X, x);
+   darcy.GetHybridization()->SetLocalRefinement(refine_local);
 
    Post res;
    GridFunction ut, u_s, p_s, tr_s;
@@ -1228,7 +1234,8 @@ struct Both
 /// Solve ONCE, then reconstruct twice from the same solution -- per element
 /// (AssemblyMode::Serial) and batched -- so that the two differ in the
 /// reconstruction and in nothing else.
-void SolveAndReconstruct(Mesh &mesh, int order, Shape shape, Both &out)
+void SolveAndReconstruct(Mesh &mesh, int order, Shape shape, Both &out,
+                         bool refine = false)
 {
    const int dim = mesh.Dimension();
    L2_FECollection u_coll(order, dim);
@@ -1322,6 +1329,8 @@ void SolveAndReconstruct(Mesh &mesh, int order, Shape shape, Both &out)
       REQUIRE(newton.GetConverged());
    }
    darcy.RecoverFEMSolution(X, x);
+   // After the recovery, so that only the reconstruction sees it.
+   dh->SetLocalRefinement(refine);
 
    for (int arm = 0; arm < 2; arm++)
    {
@@ -1950,4 +1959,108 @@ TEST_CASE("The threaded reconstruction of a frozen law is the serial one",
    REQUIRE(MaxDiff(r.post.p_s, r.post_threaded.p_s) == 0.0);
    REQUIRE(MaxDiff(r.post.tr_s, r.post_threaded.tr_s) == 0.0);
 #endif
+}
+
+/**
+ * @brief SetLocalRefinement() changes the reconstruction by round-off only.
+ *
+ * With it on, the reconstruction forms its local load in double -- by its own
+ * quadrature of the total flux's divergence, its face loads and the mean
+ * constraint, not by the integrators the default path calls -- and refines
+ * its solve once against that load. In double precision that is round-off
+ * against the default path, which is what this pins: a load formed with the
+ * wrong rule, sign or orientation comes back O(1) different. What it buys is
+ * a single-precision quantity (the reconstructed potential's floor, ~5e-7 of
+ * itself in single at a meq box problem), which this suite cannot run.
+ */
+TEST_CASE("A refined reconstruction agrees with the default to round-off",
+          "[DarcyForm][Reconstruction]")
+{
+   using namespace darcy_reconstruction;
+   const int dim = GENERATE(2, 3);
+   const bool simplex = GENERATE(false, true);
+   const int order = GENERATE(0, 1, 2);
+   CAPTURE(dim, simplex, order);
+
+   Mesh mesh = (dim == 2)
+               ? Mesh::MakeCartesian2D(4, 4, simplex ? Element::TRIANGLE
+                                       : Element::QUADRILATERAL, false, 1., 1.)
+               : Mesh::MakeCartesian3D(2, 2, 2, simplex ? Element::TETRAHEDRON
+                                       : Element::HEXAHEDRON, 1., 1., 1.);
+
+   const real_t td = 0.5;
+   refine_local = false;
+   const Post plain = Solve(mesh, order, PotForm::Linear, td);
+   refine_local = true;
+   const Post refined = Solve(mesh, order, PotForm::Linear, td);
+   refine_local = false;
+
+   REQUIRE(std::isfinite(refined.p_s.Normlinf()));
+   // The refined path ran. The switch is turned on after the recovery, so
+   // both runs reconstruct from the same fields and only the reconstruction's
+   // own arithmetic can move the result; it moves the last bits. Without this
+   // the comparisons below pass whether or not the switch reaches it.
+   CHECK(MaxDiff(refined.p_s, plain.p_s) > 0.0);
+   const auto scale = [](const Vector &v)
+   { return std::max(v.Normlinf(), real_t(1.0)); };
+   CHECK(MaxDiff(refined.ut, plain.ut) < 1e-11 * scale(plain.ut));
+   CHECK(MaxDiff(refined.u_s, plain.u_s) < 1e-11 * scale(plain.u_s));
+   CHECK(MaxDiff(refined.p_s, plain.p_s) < 1e-11 * scale(plain.p_s));
+   CHECK(MaxDiff(refined.tr_s, plain.tr_s) < 1e-11 * scale(plain.tr_s));
+   CHECK(refined.err_ps == MFEM_Approx(plain.err_ps, 1e-10, 1e-14));
+}
+
+/**
+ * @brief SetLocalRefinement() on the batched reconstruction: the load in
+ * double and the one pass, as the per-element route does them.
+ *
+ * The batched route forms its load again in double (HDGReconLoadDouble(),
+ * held as two real_t parts), keeps the matrices before the batched
+ * factorisation overwrites them, and refines once (HDGReconResidual()).
+ * Neither is the per-element code, so each is pinned here: one solution,
+ * reconstructed by both routes with the switch on, must agree as the routes
+ * do without it, and the refined batched answer must agree with the default
+ * batched one to round-off and differ from it (the refined path ran).
+ */
+TEST_CASE("The batched reconstruction refines as the per-element one does",
+          "[DarcyForm][Reconstruction][BatchedLinAlg][GPU]")
+{
+   using namespace darcy_reconstruction_batched;
+
+   const int geom = GENERATE(0, 1, 2);
+   const int order = GENERATE(0, 1, 2);
+   const Shape shape = GENERATE(Shape::Linear, Shape::NonlinearWithSource);
+   const char *names[3] = {"triangles", "quadrilaterals", "hexahedra"};
+   CAPTURE(names[geom], order, (int)shape);
+
+   Mesh mesh = (geom == 0)
+               ? Mesh::MakeCartesian2D(5, 4, Element::TRIANGLE, true, 1.0, 1.0)
+               : (geom == 1)
+               ? Mesh::MakeCartesian2D(5, 4, Element::QUADRILATERAL, true, 1.0, 1.0)
+               : Mesh::MakeCartesian3D(2, 3, 2, Element::HEXAHEDRON);
+   mesh.Transform([](const Vector &x, Vector &y)
+   {
+      y = x;
+      y(0) += 0.11 * x(1);
+      y(1) += 0.05 * x(0) * x(0);
+   });
+
+   Both plain, refined;
+   SolveAndReconstruct(mesh, order, shape, plain, false);
+   SolveAndReconstruct(mesh, order, shape, refined, true);
+   REQUIRE(refined.ut_taken);
+   REQUIRE(refined.fp_taken);
+
+   const real_t tol = 1e-11;
+   // Both routes, refined, agree.
+   CHECK(RelDiff(refined.u_s[0], refined.u_s[1]) < tol);
+   CHECK(RelDiff(refined.p_s[0], refined.p_s[1]) < tol);
+   CHECK(RelDiff(refined.tr_s[0], refined.tr_s[1]) < tol);
+   // The batched route, refined against not.
+   CHECK(RelDiff(plain.u_s[1], refined.u_s[1]) < tol);
+   CHECK(RelDiff(plain.p_s[1], refined.p_s[1]) < tol);
+   CHECK(RelDiff(plain.tr_s[1], refined.tr_s[1]) < tol);
+   Vector d(refined.p_s[1]);
+   d -= plain.p_s[1];
+   CHECK(d.Normlinf() > 0.0);
 }
