@@ -1484,6 +1484,18 @@ const
    Vector sol, sol_u, sol_p, sol_pc, sol_tr_f, elmat_e, rhs_e, mass_p;
    Array<int> vdofs_u, dofs_p, dofs_pc, vdofs_tr;
 
+   // DarcyHybridization::SetLocalRefinement() reaches the reconstruction too:
+   // the local load is formed and HELD in double (rhs_d), the solve takes it
+   // rounded, and one pass against the double load refines the result. The
+   // load's rounding is what sets this route's floor in single precision --
+   // the divergence rows above all, a cancelling sum of flux dofs -- while
+   // the local solve itself is backward stable.
+   const bool refine = h.GetLocalRefinement();
+   std::vector<double> rhs_d;
+   Vector divshape, ut_el, res, cor;
+   Array<int> dofs_ut;
+   DofTransformation doftrans_ut;
+
    u = 0.;
    p = 0.;
    tr = 0.;
@@ -1521,6 +1533,7 @@ const
 
       rhs.SetSize(elmat_h);
       rhs = 0.;
+      if (refine) { rhs_d.assign(elmat_h, 0.0); }
 
       const FiniteElement *fe_p = fes_p->GetFE(z);
       ElementTransformation *Tr = mesh->GetElementTransformation(z);
@@ -1581,7 +1594,54 @@ const
       rhs_p.MakeRef(rhs, ndof_u, ndof_p);
 
       // element term
-      bp.AssembleRHSElementVect(*fe_p, *Tr, rhs_p);
+      if (!refine)
+      {
+         bp.AssembleRHSElementVect(*fe_p, *Tr, rhs_p);
+      }
+      else
+      {
+         // bp's own quadrature (DomainLFIntegrator's default rule, 2k) with
+         // the divergence and the sums in double. On an RT total flux the
+         // divergence is the reference one, the Piola weight cancelling, as
+         // in GridFunction::GetDivergence(); any other space falls back to
+         // the coefficient's real_t value.
+         const FiniteElement *fe_ut_el = fes_ut->GetFE(z);
+         const bool rt = (fe_ut_el->GetRangeType() == FiniteElement::VECTOR);
+         if (rt)
+         {
+            fes_ut->GetElementDofs(z, dofs_ut, doftrans_ut);
+            ut.GetSubVector(dofs_ut, ut_el);
+            doftrans_ut.InvTransformPrimal(ut_el);
+            divshape.SetSize(fe_ut_el->GetDof());
+         }
+         shape_p.SetSize(ndof_p);
+         const IntegrationRule &ir = IntRules.Get(fe_p->GetGeomType(),
+                                                  2 * fe_p->GetOrder());
+         for (int q = 0; q < ir.GetNPoints(); q++)
+         {
+            const IntegrationPoint &ip = ir.IntPoint(q);
+            Tr->SetIntPoint(&ip);
+            double val = 0.0;
+            if (rt)
+            {
+               fe_ut_el->CalcDivShape(ip, divshape);
+               for (int j = 0; j < divshape.Size(); j++)
+               {
+                  val += double(ut_el(j)) * double(divshape(j));
+               }
+            }
+            else
+            {
+               val = double(Tr->Weight()) * double(bp_coeff.Eval(*Tr, ip));
+            }
+            fe_p->CalcPhysShape(*Tr, shape_p);
+            for (int i = 0; i < ndof_p; i++)
+            {
+               rhs_d[ndof_u + i] += double(ip.weight) * val * double(shape_p(i));
+            }
+         }
+         for (int i = 0; i < ndof_p; i++) { rhs_p(i) = real_t(rhs_d[ndof_u + i]); }
+      }
 
       // the frozen law at zero flux, moved across
       if (g_lfi)
@@ -1592,6 +1652,10 @@ const
          g_lfi->AssembleRHSElementVect(*fe_u, *Tr, g_e);
          MFEM_ASSERT(g_e.Size() == ndof_u, "flux load size");
          for (int i = 0; i < ndof_u; i++) { rhs(i) -= g_e(i); }
+         if (refine)
+         {
+            for (int i = 0; i < ndof_u; i++) { rhs_d[i] -= double(g_e(i)); }
+         }
       }
 
       // face terms
@@ -1678,9 +1742,28 @@ const
          {
             const IntegrationPoint &ip = ir.IntPoint(q);
             fe_ut->CalcShape(ip, shape_ut);
+            fe_tr->CalcShape(ip, shape_tr);
+            if (refine)
+            {
+               double ut_q = 0.0;
+               for (int j = 0; j < ndof_ut_f; j++)
+               {
+                  ut_q += double(shape_ut(j)) * double(ut_f(j));
+               }
+               double w = double(ip.weight) * ut_q;
+               if (fe_tr->GetMapType() == FiniteElement::INTEGRAL)
+               {
+                  FTr->SetIntPoint(&ip);
+                  w /= double(FTr->Weight());
+               }
+               for (int i = 0; i < ndof_tr_f; i++)
+               {
+                  rhs_d[off_tr + i] += w * double(shape_tr(i));
+               }
+               continue;
+            }
             const real_t ut_q = shape_ut * ut_f;
 
-            fe_tr->CalcShape(ip, shape_tr);
             real_t w = ip.weight * ut_q;
             if (fe_tr->GetMapType() == FiniteElement::INTEGRAL)
             {
@@ -1691,7 +1774,16 @@ const
             rhs_f.Add(w, shape_tr);
          }
 
-         if (FTr->Elem1No != z) { rhs_f.Neg(); }
+         if (refine)
+         {
+            const double sgn = (FTr->Elem1No != z) ? -1.0 : 1.0;
+            for (int i = 0; i < ndof_tr_f; i++)
+            {
+               rhs_d[off_tr + i] *= sgn;
+               rhs_f(i) = real_t(rhs_d[off_tr + i]);
+            }
+         }
+         else if (FTr->Elem1No != z) { rhs_f.Neg(); }
 
          off_tr += ndof_tr_f;
       }
@@ -1712,6 +1804,7 @@ const
          shape_pc.SetSize(fe_pc->GetDof());
 
          real_t sum = 0.;
+         double sum_d = 0.0;
          mass_p.SetSize(ndof_p);
          mass_p = 0.;
          for (int q = 0; q < ir.GetNPoints(); q++)
@@ -1722,6 +1815,15 @@ const
             const real_t val = shape_pc * sol_pc;
             const real_t w = ip.weight * Tr->Weight();
             sum += val * w;
+            if (refine)
+            {
+               double val_d = 0.0;
+               for (int j = 0; j < shape_pc.Size(); j++)
+               {
+                  val_d += double(shape_pc(j)) * double(sol_pc(j));
+               }
+               sum_d += val_d * double(w);
+            }
 
             fe_p->CalcShape(ip, shape_p);
             mass_p.Add(w, shape_p);
@@ -1735,12 +1837,36 @@ const
             elmat(ndof_u + i_p, ndof_u + i) = mass_p(i);
          }
          rhs(ndof_u + i_p) = sum;
+         if (refine)
+         {
+            rhs_d[ndof_u + i_p] = sum_d;
+            rhs(ndof_u + i_p) = real_t(sum_d);
+         }
       }
 
       // LU decompose
       inv.Factor(elmat);
       sol.SetSize(rhs.Size());
       inv.Mult(rhs, sol);
+
+      if (refine)
+      {
+         // One pass against the load held in double: the residual
+         // accumulated in double, solved on the same factors.
+         res.SetSize(sol.Size());
+         for (int i = 0; i < elmat_h; i++)
+         {
+            double r = rhs_d[i];
+            for (int j = 0; j < elmat_w; j++)
+            {
+               r -= double(elmat(i, j)) * double(sol(j));
+            }
+            res(i) = real_t(r);
+         }
+         cor.SetSize(sol.Size());
+         inv.Mult(res, cor);
+         sol += cor;
+      }
 
       // save the reconstructed flux and potential
       sol_u.MakeRef(sol, 0, ndof_u);
