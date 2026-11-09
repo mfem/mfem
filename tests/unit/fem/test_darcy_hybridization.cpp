@@ -1309,3 +1309,315 @@ TEST_CASE("A trace row that is a boundary condition drops the flux constraint",
       REQUIRE(d > 1e-3 * std::max(a.r_q.Normlinf(), real_t(1.)));
    }
 }
+
+namespace darcy_tangential_wall
+{
+
+/** @brief A rectangle rotated by @a theta, with a velocity along its long
+    side: tangential to the walls (boundary attributes 1 and 3) in exact
+    arithmetic, and a few ulp off tangential in the computed face normals. */
+struct TangentialWallHDG
+{
+   Mesh mesh;
+   L2_FECollection u_coll, p_coll;
+   DG_Interface_FECollection t_coll;
+   FiniteElementSpace Vh, Wh, Mh;
+   ConstantCoefficient one, src;
+   Vector vdir;
+   VectorConstantCoefficient vel;
+   DarcyForm darcy;
+   Array<int> ends, ess_flux, offs;
+   BlockVector sol, rhs;
+   Vector X, RHS;
+   OperatorPtr R;
+
+   static Mesh RotatedRectangle(real_t theta)
+   {
+      Mesh m = Mesh::MakeCartesian2D(8, 4, Element::QUADRILATERAL, false,
+                                     1.0, 0.5);
+      for (int v = 0; v < m.GetNV(); v++)
+      {
+         real_t *x = m.GetVertex(v);
+         const real_t a = x[0], b = x[1];
+         x[0] = std::cos(theta) * a - std::sin(theta) * b;
+         x[1] = std::sin(theta) * a + std::cos(theta) * b;
+      }
+      m.NodesUpdated();
+      return m;
+   }
+
+   /// @a on_walls puts the boundary convection on the walls as well as on
+   /// the two ends. On the walls it is zero in exact arithmetic.
+   TangentialWallHDG(real_t theta, int order, bool on_walls)
+      : mesh(RotatedRectangle(theta)),
+        u_coll(order, 2, BasisType::GaussLobatto),
+        p_coll(order, 2, BasisType::GaussLobatto),
+        t_coll(order, 2),
+        Vh(&mesh, &u_coll, 2), Wh(&mesh, &p_coll), Mh(&mesh, &t_coll),
+        one(1.0), src(1.0), vdir(2),
+        vel((vdir(0) = std::cos(theta), vdir(1) = std::sin(theta), vdir)),
+        darcy(&Vh, &Wh), offs(4)
+   {
+      darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+
+      BilinearForm *M_p = darcy.GetPotentialMassForm();
+      M_p->AddDomainIntegrator(new ConservativeConvectionIntegrator(vel));
+      M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 4.0));
+      M_p->AddInteriorFaceIntegrator(new HDGConvectionUpwindedIntegrator(vel));
+      ends.SetSize(mesh.bdr_attributes.Max());
+      ends = 1;
+      if (!on_walls) { ends[0] = 0; ends[2] = 0; }
+      M_p->AddBdrFaceIntegrator(new HDGConvectionUpwindedIntegrator(vel), ends);
+
+      // No boundary flux constraint anywhere: a wall's trace rows hold only
+      // what the convection puts there, as on gffp's characteristic walls.
+      MixedBilinearForm *B = darcy.GetFluxDivForm();
+      B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+      B->AddInteriorFaceIntegrator(
+         new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+
+      darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(src));
+
+      darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+      darcy.Assemble();
+
+      offs[0] = 0;
+      offs[1] = Vh.GetVSize();
+      offs[2] = Wh.GetVSize();
+      offs[3] = Mh.GetVSize();
+      offs.PartialSum();
+      sol.Update(offs);
+      rhs.Update(offs);
+      sol = 0.0;
+      rhs = 0.0;
+      darcy.GetPotentialRHS()->Assemble();
+      rhs.GetBlock(1) += *darcy.GetPotentialRHS();
+
+      X.MakeRef(sol, offs[2], Mh.GetVSize());
+      RHS.MakeRef(rhs, offs[2], Mh.GetVSize());
+      BlockVector dsol(sol, darcy.GetOffsets()), drhs(rhs, darcy.GetOffsets());
+      darcy.FormLinearSystem(ess_flux, dsol, drhs, R, X, RHS, true);
+   }
+
+   SparseMatrix &Trace()
+   {
+      SparseMatrix *Hm = dynamic_cast<SparseMatrix*>(R.Ptr());
+      REQUIRE(Hm != nullptr);
+      return *Hm;
+   }
+
+   /// Rows that are not a unit row and whose every entry is below 1e-16:
+   /// rows of round-off, which no test for an empty row recognises.
+   int RoundOffRows()
+   {
+      SparseMatrix &H = Trace();
+      const int *I = H.GetI();
+      const real_t *A = H.GetData();
+      int count = 0;
+      for (int i = 0; i < H.Height(); i++)
+      {
+         real_t m = 0.0;
+         for (int k = I[i]; k < I[i+1]; k++) { m = std::max(m, std::fabs(A[k])); }
+         const bool unit = (I[i+1] == I[i] + 1 && A[I[i]] == 1.0);
+         if (!unit && m < 1e-16) { count++; }
+      }
+      return count;
+   }
+
+#ifdef MFEM_USE_SUITESPARSE
+   void Solve(BlockVector &out)
+   {
+      UMFPackSolver lin(Trace());
+      lin.Mult(RHS, X);
+      REQUIRE(lin.Info[UMFPACK_STATUS] == UMFPACK_OK);
+      out.Update(sol, darcy.GetOffsets());
+      darcy.RecoverFEMSolution(X, out);
+   }
+#endif
+};
+
+} // namespace darcy_tangential_wall
+
+/**
+ * @brief A convection integrator on a wall the velocity is tangential to
+ * leaves that wall's trace rows EMPTY, as exact arithmetic does.
+ *
+ * With no flux constraint on a boundary face, its trace rows hold only what
+ * the potential's boundary integrators put there; for
+ * HDGConvectionUpwindedIntegrator that is proportional to v.n, which is zero
+ * on a characteristic wall. The trace matrix gives an empty row a unit
+ * diagonal, and that test is exact. The computed normal is a few ulp off, so
+ * v.n came out as 1e-17 -- or exactly 0, depending on the arithmetic path --
+ * and the wall rows filled with 1e-18 entries: a singular trace matrix that
+ * UMFPack factors with a warning only. gffp met it as NaN on its periodic
+ * prism mesh under `MKL_CBWR=COMPATIBLE`, where the same binary is clean on
+ * MKL's default path; here a rotation makes the round-off deterministic.
+ * HDGSnapNormalVelocity() is the fix.
+ *
+ * Two forms that are one problem in exact arithmetic: the boundary
+ * convection on every boundary face, or on the two ends only. Their trace
+ * matrices must be the same matrix, and their solutions the same solution.
+ * Before the fix the first has round-off rows (18 of 32 wall rows at
+ * theta = 0.3, order 1) and its wall trace dofs are whatever UMFPack makes of
+ * them.
+ */
+TEST_CASE("A convection integrator on a tangential wall leaves its trace rows empty",
+          "[DarcyForm][DarcyHybridization]")
+{
+   using namespace darcy_tangential_wall;
+
+   const real_t theta = GENERATE(0.3, 0.7, 1.1);
+   const int order = GENERATE(0, 1, 2);
+   CAPTURE(theta, order);
+
+   TangentialWallHDG walls(theta, order, true);
+   TangentialWallHDG ends(theta, order, false);
+
+   REQUIRE(walls.RoundOffRows() == 0);
+   REQUIRE(ends.RoundOffRows() == 0);
+
+   SparseMatrix &Hw = walls.Trace(), &He = ends.Trace();
+   REQUIRE(Hw.Height() == He.Height());
+   REQUIRE(Hw.NumNonZeroElems() == He.NumNonZeroElems());
+   SparseMatrix *D = Add(1.0, Hw, -1.0, He);
+   const real_t dmax = D->MaxNorm();
+   delete D;
+   CAPTURE(dmax, He.MaxNorm());
+   REQUIRE(dmax <= 1e-14 * He.MaxNorm());
+
+#ifdef MFEM_USE_SUITESPARSE
+   BlockVector a, b;
+   walls.Solve(a);
+   ends.Solve(b);
+   REQUIRE(a.CheckFinite() == 0);
+   REQUIRE(b.CheckFinite() == 0);
+   REQUIRE(b.GetBlock(1).Norml2() > 1e-3);
+
+   Vector dp(a.GetBlock(1)), dt(walls.X);
+   dp -= b.GetBlock(1);
+   dt -= ends.X;
+   CAPTURE(dp.Normlinf(), dt.Normlinf(), ends.X.Normlinf());
+   REQUIRE(dp.Normlinf() <= 1e-12 * b.GetBlock(1).Normlinf());
+   REQUIRE(dt.Normlinf() <= 1e-12 * ends.X.Normlinf());
+#endif
+}
+
+namespace darcy_tangential_wall_npc
+{
+
+/// What one assembly mode makes of TangentialWallHDG's forms under NPC.
+struct NPCOut
+{
+   bool taken = false, bdr_taken = false;
+   std::unique_ptr<SparseMatrix> S;
+};
+
+/** @brief TangentialWallHDG's problem (boundary convection on all four
+    sides) on the NPC route, which is where the batched face kernels run:
+    they need NPCEnabled(). Returns the reduced gradient at zero. */
+void BuildNPC(real_t theta, int order, DarcyHybridization::AssemblyMode am,
+              NPCOut &out)
+{
+   Mesh mesh = darcy_tangential_wall::TangentialWallHDG::RotatedRectangle(theta);
+   L2_FECollection u_coll(order, 2, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, 2, BasisType::GaussLobatto);
+   DG_Interface_FECollection t_coll(order, 2);
+   FiniteElementSpace Vh(&mesh, &u_coll, 2), Wh(&mesh, &p_coll),
+                      Mh(&mesh, &t_coll);
+   ConstantCoefficient one(1.0);
+   Vector vdir(2);
+   vdir(0) = std::cos(theta);
+   vdir(1) = std::sin(theta);
+   VectorConstantCoefficient vel(vdir);
+
+   DarcyForm darcy(&Vh, &Wh);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   BilinearForm *M_p = darcy.GetPotentialMassForm();
+   M_p->AddDomainIntegrator(new ConservativeConvectionIntegrator(vel));
+   M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 4.0));
+   M_p->AddInteriorFaceIntegrator(new HDGConvectionUpwindedIntegrator(vel));
+   M_p->AddBdrFaceIntegrator(new HDGConvectionUpwindedIntegrator(vel));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+
+   Array<int> ess_flux;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+   DarcyHybridization *dh = darcy.GetHybridization();
+   dh->SetAssemblyMode(am);
+   dh->EnableNPC();
+   darcy.Assemble();
+   darcy.Finalize();
+
+   out.taken = dh->CanBatchPotFaceAssembly();
+   out.bdr_taken = dh->CanBatchPotBdrFaceAssembly();
+
+   BlockVector x(darcy.GetOffsets());
+   x = 0.0;
+   Vector x_tr(Mh.GetVSize());
+   x_tr = 0.0;
+   SparseMatrix *Sm = dynamic_cast<SparseMatrix*>(&dh->NPCGradient(x, x_tr));
+   REQUIRE(Sm != nullptr);
+   Sm->HostReadData();
+   out.S.reset(new SparseMatrix(*Sm));
+}
+
+/// TangentialWallHDG::RoundOffRows() on any matrix.
+int RoundOffRows(const SparseMatrix &H)
+{
+   const int *I = H.HostReadI();
+   const real_t *A = H.HostReadData();
+   int count = 0;
+   for (int i = 0; i < H.Height(); i++)
+   {
+      real_t m = 0.0;
+      for (int k = I[i]; k < I[i+1]; k++) { m = std::max(m, std::fabs(A[k])); }
+      const bool unit = (I[i+1] == I[i] + 1 && A[I[i]] == 1.0);
+      if (!unit && m < 1e-16) { count++; }
+   }
+   return count;
+}
+
+} // namespace darcy_tangential_wall_npc
+
+/**
+ * @brief The NPC route and its batched face kernels leave a tangential
+ * wall's trace rows empty too.
+ *
+ * gffp's NaN was on the NPC route. Its batched face kernels form u.n on the
+ * host in their own preparation loops (HDGFaceScatterBatched(),
+ * HDGBdrFaceScatterBatched() and the rest), not through the integrators, so
+ * each needs HDGSnapNormalVelocity() of its own. The kernels run only under
+ * NPC, so the trunk's case above cannot reach them; this requires them TAKEN,
+ * no round-off rows in either mode's reduced gradient, and the two gradients
+ * the same matrix.
+ */
+TEST_CASE("The NPC route leaves a tangential wall's trace rows empty on either assembly",
+          "[DarcyForm][DarcyHybridization]")
+{
+   using namespace darcy_tangential_wall_npc;
+   using Mode = DarcyHybridization::AssemblyMode;
+
+   const real_t theta = GENERATE(0.3, 0.7, 1.1);
+   const int order = GENERATE(0, 1, 2);
+   CAPTURE(theta, order);
+
+   NPCOut serial, batched;
+   BuildNPC(theta, order, Mode::Serial, serial);
+   BuildNPC(theta, order, Mode::Batched, batched);
+
+   REQUIRE_FALSE(serial.bdr_taken);
+   REQUIRE(batched.taken);
+   REQUIRE(batched.bdr_taken);
+
+   CHECK(RoundOffRows(*serial.S) == 0);
+   CHECK(RoundOffRows(*batched.S) == 0);
+
+   REQUIRE(serial.S->Height() == batched.S->Height());
+   SparseMatrix *D = Add(1.0, *batched.S, -1.0, *serial.S);
+   const real_t dmax = D->MaxNorm();
+   delete D;
+   CAPTURE(dmax, serial.S->MaxNorm());
+   REQUIRE(dmax <= 1e-13 * serial.S->MaxNorm());
+}
