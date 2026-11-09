@@ -1243,3 +1243,144 @@ TEST_CASE("A convection integrator on a tangential wall leaves its trace rows em
    REQUIRE(dt.Normlinf() <= 1e-12 * ends.X.Normlinf());
 #endif
 }
+
+namespace darcy_local_refinement
+{
+
+real_t PExact(const Vector &x) { return 1.0 + 0.5 * x(0) - 0.25 * x(1); }
+
+/** @brief The potential the linear recovery returns from the EXACT trace of
+    a linear potential (@a p_ex, its projection, is returned beside it), with
+    the stabilization at @a a times HDGDiffusionIntegrator's default, so tau h
+    ~ @a a, and SetLocalRefinement(@a refine).
+
+    With #bsym the local problem reproduces a linear potential exactly, so
+    every bit of the difference is the local solve's own arithmetic. Without
+    it the same forms pose a different problem (nothing in the tree uses that
+    convention with a hybridization), and only the comparison of the two
+    recoveries means anything. */
+void Recover(Element::Type et, int order, bool bsym, real_t a, bool refine,
+             Vector &p_h, Vector &p_ex)
+{
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, et, true);
+   L2_FECollection u_coll(order, 2, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, 2, BasisType::GaussLobatto);
+   DG_Interface_FECollection t_coll(order, 2);
+   FiniteElementSpace fes_u(&mesh, &u_coll, 2), fes_p(&mesh, &p_coll),
+                      fes_t(&mesh, &t_coll);
+
+   ConstantCoefficient one(1.0);
+   // Without bsym the potential block enters unflipped; the stabilization
+   // takes the other sign there, which keeps every local problem regular.
+   ConstantCoefficient tau_q(bsym ? 1.0 : -1.0);
+   DarcyForm darcy(&fes_u, &fes_p, bsym);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   // A boundary integrator on B puts the trace into every boundary element's
+   // local problem, so each one sees its whole boundary datum.
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)));
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(tau_q, a));
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(tau_q, a));
+
+   Array<int> ess;
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   darcy.GetHybridization()->SetLocalRefinement(refine);
+   REQUIRE(darcy.GetHybridization()->GetLocalRefinement() == refine);
+   darcy.Assemble();
+
+   // Only to form (and factor) the local systems: the trace is not solved
+   // for but set to the exact one below.
+   BlockVector x(darcy.GetOffsets());
+   x = 0.0;
+   OperatorPtr A;
+   Vector X, RHS;
+   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+
+   BlockVector ex(darcy.GetOffsets());
+   ex = 0.0;
+   FunctionCoefficient pcoeff(PExact);
+   GridFunction pg(&fes_p, ex.GetBlock(1), 0);
+   pg.ProjectCoefficient(pcoeff);
+   darcy.GetHybridization()->ProjectSolution(ex, X);
+
+   BlockVector b(darcy.GetOffsets()), sol(darcy.GetOffsets());
+   b = 0.0;
+   sol = 0.0;
+   darcy.RecoverFEMSolution(X, b, sol);
+   p_h = sol.GetBlock(1);
+   p_ex = ex.GetBlock(1);
+}
+
+real_t RelDiff(const Vector &a, const Vector &b)
+{
+   REQUIRE(a.Size() == b.Size());
+   real_t d = 0.0, s = 0.0;
+   for (int i = 0; i < a.Size(); i++)
+   {
+      d = std::max(d, std::abs(a(i) - b(i)));
+      s = std::max(s, std::abs(b(i)));
+   }
+   return d / s;
+}
+
+} // namespace darcy_local_refinement
+
+/**
+ * @brief SetLocalRefinement() takes back what the local solve's own
+ * arithmetic loses at a small tau h.
+ *
+ * With L2 flux and potential of one degree the Schur complement is held up
+ * on the potential's top-degree modes by the stabilization alone, so the
+ * recovered potential carries about eps / (tau h) of itself. Here tau h is
+ * pushed to 1e-4 and 1e-8 so that double shows it (3e-11 and 1e-6 of the
+ * potential); in single precision it shows at meq's tau = 1. One pass gains
+ * a fixed factor (about 250 to 2000 here; a second pass gains nothing), which
+ * takes the 1e-4 arm to a few 1e-13.
+ *
+ * The bsym arm has an exact answer, the linear potential. The other
+ * convention checks the residual's sign: at tau h = 1 the plain solve is
+ * accurate, so a refinement with the right residual moves it by round-off
+ * and one with the wrong sign moves it by O(1).
+ */
+TEST_CASE("A refined local solve recovers the potential to round-off at a small tau",
+          "[DarcyForm]")
+{
+   using namespace darcy_local_refinement;
+   const auto et = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+   const int order = GENERATE(1, 2, 3);
+   CAPTURE(et, order);
+
+   Vector plain, refined, p_ex;
+
+   SECTION("bsym: the exact potential")
+   {
+      for (real_t a : {1e-4, 1e-8})
+      {
+         CAPTURE(a);
+         Recover(et, order, true, a, false, plain, p_ex);
+         Recover(et, order, true, a, true, refined, p_ex);
+         const real_t e_plain = RelDiff(plain, p_ex);
+         const real_t e_refined = RelDiff(refined, p_ex);
+         // The control: the configuration does reach the loss, ~ eps / a.
+         CHECK(e_plain > 5e-16 / a);
+         CHECK(e_refined < e_plain / 50);
+         if (a == 1e-4) { CHECK(e_refined < 1e-12); }
+      }
+      // At the default tau h it costs nothing.
+      Recover(et, order, true, 1.0, true, refined, p_ex);
+      CHECK(RelDiff(refined, p_ex) < 1e-14);
+   }
+
+   SECTION("not bsym: the residual's sign")
+   {
+      Recover(et, order, false, 1.0, false, plain, p_ex);
+      Recover(et, order, false, 1.0, true, refined, p_ex);
+      CHECK(RelDiff(refined, plain) < 1e-12);
+   }
+}

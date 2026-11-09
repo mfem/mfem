@@ -1281,6 +1281,27 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
       int a_dofs_size = Af_f_offsets[el+1] - Af_f_offsets[el];
       int d_dofs_size = Df_f_offsets[el+1] - Df_f_offsets[el];
 
+      // The blocks as assembled, for SetLocalRefinement()'s residual, before
+      // the factorisation and the Schur update below overwrite them.
+      const bool keep_unfactored = (mode == ComputeHMode::Linear
+                                    && local_refinement);
+      if (keep_unfactored)
+      {
+         if (el == 0)
+         {
+            Af_unf_data.SetSize(Af_offsets.Last());
+            Df_unf_data.SetSize(Df_offsets.Last());
+         }
+         for (int i = 0; i < a_dofs_size * a_dofs_size; i++)
+         {
+            Af_unf_data(Af_offsets[el] + i) = Af_data[Af_offsets[el] + i];
+         }
+         for (int i = 0; i < d_dofs_size * d_dofs_size; i++)
+         {
+            Df_unf_data(Df_offsets[el] + i) = Df_data(Df_offsets[el] + i);
+         }
+      }
+
       // Decompose A
       LUFactors LU_A(&Af_data[Af_offsets[el]], &Af_ipiv[Af_f_offsets[el]]);
       if (mode == ComputeHMode::Linear || lop_type != LocalOpType::PotNL)
@@ -2815,6 +2836,54 @@ void DarcyHybridization::MultInv(int el, const Vector &bu, const Vector &bp,
    else { u -= AiBtSiBAibu; }
 }
 
+void DarcyHybridization::RefineLocalSolve(int el, const Vector &bu,
+                                          const Vector &bp, Vector &u,
+                                          Vector &p) const
+{
+   MFEM_VERIFY(Af_unf_data.Size() == Af_offsets.Last()
+               && Df_unf_data.Size() == Df_offsets.Last(),
+               "SetLocalRefinement() was turned on after the hybridized "
+               "system was formed, so A and D were factored without a copy; "
+               "set it before FormLinearSystem().");
+
+   const int a_dofs_size = Af_f_offsets[el+1] - Af_f_offsets[el];
+   const int d_dofs_size = Df_f_offsets[el+1] - Df_f_offsets[el];
+
+   const DenseMatrix A(Af_unf_data.GetData() + Af_offsets[el],
+                       a_dofs_size, a_dofs_size);
+   const DenseMatrix D(Df_unf_data.GetData() + Df_offsets[el],
+                       d_dofs_size, d_dofs_size);
+   const DenseMatrix B(const_cast<real_t*>(&Bf_data[Bf_offsets[el]]),
+                       d_dofs_size, a_dofs_size);
+
+   // The system MultInv() solves: A u + s B^T p = bu, B u + D p = bp, with
+   // s = -1 when bsym and +1 otherwise. The residual is ACCUMULATED IN DOUBLE
+   // whatever real_t is: in single precision that is what takes the
+   // potential to the trace's own noise rather than about twice it, and in
+   // double it is the same arithmetic.
+   const double s = bsym ? -1. : 1.;
+   Vector ru(a_dofs_size), rp(d_dofs_size);
+   for (int i = 0; i < a_dofs_size; i++)
+   {
+      double r = bu(i);
+      for (int j = 0; j < a_dofs_size; j++) { r -= double(A(i,j)) * u(j); }
+      for (int j = 0; j < d_dofs_size; j++) { r -= s * double(B(j,i)) * p(j); }
+      ru(i) = real_t(r);
+   }
+   for (int i = 0; i < d_dofs_size; i++)
+   {
+      double r = bp(i);
+      for (int j = 0; j < a_dofs_size; j++) { r -= double(B(i,j)) * u(j); }
+      for (int j = 0; j < d_dofs_size; j++) { r -= double(D(i,j)) * p(j); }
+      rp(i) = real_t(r);
+   }
+
+   Vector du, dp;
+   MultInv(el, ru, rp, du, dp);
+   u += du;
+   p += dp;
+}
+
 void DarcyHybridization::ConstructGrad(int el, const Array<int> &faces,
                                        const BlockVector &x_l,
                                        const Vector &u_l, const Vector &p_l) const
@@ -3462,6 +3531,7 @@ void DarcyHybridization::ComputeSolution(const BlockVector &b_t,
 
       //(A^-1 - A^-1 B^T S^-1 B A^-1) (bu - C^T sol)
       MultInv(el, bu_l, bp_l, u_l, p_l);
+      if (local_refinement) { RefineLocalSolve(el, bu_l, bp_l, u_l, p_l); }
 
       u.SetSubVector(u_vdofs, u_l);
       p.SetSubVector(p_dofs, p_l);
