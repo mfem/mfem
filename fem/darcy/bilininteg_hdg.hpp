@@ -13,9 +13,61 @@
 #define MFEM_BILININTEG_HDG
 
 #include "../bilininteg.hpp"
+#include <cmath>
+#include <limits>
 
 namespace mfem
 {
+
+/** @brief The normal velocity $u \cdot n$ at a face point, as every HDG
+    integrator in this file forms it, with a value that is zero in exact
+    arithmetic returned as exactly zero.
+
+    @a un is `vu * nor`, computed by the caller as before, so every value that
+    is not snapped is bit-for-bit what it was. It is replaced by 0 when
+    $|u \cdot n| \le 64\,\epsilon\,|u|\,|n|$: a velocity within about 1e-14
+    radians of the face's tangent plane, which no discretisation can tell from
+    a tangential one.
+
+    **Why it matters.** A face whose only potential integrator is a convection
+    term and which carries no flux constraint -- a characteristic wall, where
+    the velocity is tangential -- has trace rows that are empty in exact
+    arithmetic. The trace matrix then gives them a unit diagonal
+    (HDGTraceDiagIdentity(), SparseMatrix::SetDiagIdentity()), and that test
+    is EXACT: one stored entry, below 1e-16. In floating point the normal comes
+    from the face Jacobian, so `vu * nor` is a few ulp of $|u||n|$ rather than 0
+    (measured: up to 4.8 epsilon on a rotated rectangle), every
+    `if (w != 0.0)` admits it, the rows fill with entries of 1e-18, and the
+    trace matrix is singular. Whether a given face computes exactly 0 depends
+    on the arithmetic path -- gffp's prism mesh gave exact zeros under MKL's
+    default code path and 1e-17 under `MKL_CBWR=COMPATIBLE`, through `dgemm`
+    in the Jacobian when MFEM_USE_LAPACK is set -- and UMFPack factors the
+    singular matrix with a warning only, returning NaN in those dofs, which
+    the recovery then spreads into the potential.
+
+    The norms are scaled by their largest component, so velocities and faces
+    far below 1 (gffp runs diffusivities to 1e-200) neither underflow into a
+    false zero nor change the test. */
+inline real_t HDGSnapNormalVelocity(real_t un, const Vector &vu,
+                                    const Vector &nor)
+{
+   if (un == 0.0) { return un; }
+   const auto scaled_norm = [](const Vector &x)
+   {
+      real_t m = 0.0;
+      for (int i = 0; i < x.Size(); i++) { m = std::max(m, std::fabs(x(i))); }
+      if (m == 0.0) { return m; }
+      real_t s = 0.0;
+      for (int i = 0; i < x.Size(); i++) { s += (x(i) / m) * (x(i) / m); }
+      return m * std::sqrt(s);
+   };
+   const real_t tol = 64 * std::numeric_limits<real_t>::epsilon();
+   // Compare |un| / |vu| against tol |nor|, so that neither product of two
+   // small norms is formed.
+   const real_t nv = scaled_norm(vu);
+   if (nv == 0.0) { return 0.0; }
+   return (std::fabs(un) / nv <= tol * scaled_norm(nor)) ? real_t(0.0) : un;
+}
 
 /** Integrator for the DG form:
     $$
