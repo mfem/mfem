@@ -6512,7 +6512,7 @@ bool DarcyHybridization::BuildFaceStabTables(bool recon) const
             if (side) { nor.Neg(); }
 
             real_t un = 0.;
-            if (V) { V->Eval(vu, *FTr->Elem1, eip1); un = vu * nor; }
+            if (V) { V->Eval(vu, *FTr->Elem1, eip1); un = HDGSnapNormalVelocity(vu * nor, vu, nor); }
 
             el_fe.CalcPhysShape(*ElTr, shape);
             real_t wn = ip.weight / ElTr->Weight();

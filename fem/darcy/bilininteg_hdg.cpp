@@ -3839,7 +3839,7 @@ void HDGFaceScatterBatched(const FiniteElementSpace &tr_fes,
                      if (VectorCoefficient *v = dif->GetVelocity())
                      {
                         v->Eval(vu, *t1, eip1);
-                        un = vu * nor;
+                        un = HDGSnapNormalVelocity(vu * nor, vu, nor);
                      }
                      const real_t un_raw = un;
                      real_t a, b;
@@ -3885,7 +3885,7 @@ void HDGFaceScatterBatched(const FiniteElementSpace &tr_fes,
                   else
                   {
                      tr_bfi->GetVelocity()->Eval(vu, *t1, eip1);
-                     const real_t un = vu * nor;
+                     const real_t un = HDGSnapNormalVelocity(vu * nor, vu, nor);
                      const real_t alpha = tr_bfi->GetAlpha();
                      real_t wp, wm, wd;
                      if (kind == HDGBatchKind::ConvCentered)
@@ -4917,7 +4917,7 @@ void HDGBdrFaceScatterBatched(const FiniteElementSpace &tr_fes,
                      if (VectorCoefficient *v = dif->GetVelocity())
                      {
                         v->Eval(vu, *ftr->Elem1, eip1);
-                        un = vu * nor;
+                        un = HDGSnapNormalVelocity(vu * nor, vu, nor);
                      }
                      const real_t un_raw = un;
                      real_t a, b;
@@ -4953,7 +4953,7 @@ void HDGBdrFaceScatterBatched(const FiniteElementSpace &tr_fes,
                   else
                   {
                      tr_bfi->GetVelocity()->Eval(vu, *ftr->Elem1, eip1);
-                     const real_t un = vu * nor;
+                     const real_t un = HDGSnapNormalVelocity(vu * nor, vu, nor);
                      const real_t alpha = tr_bfi->GetAlpha();
                      if (kind == HDGBatchKind::ConvCentered)
                      {
@@ -5252,7 +5252,7 @@ void HDGSharedFaceScatterBatched(const FiniteElementSpace &tr_fes,
                      if (VectorCoefficient *v = dif->GetVelocity())
                      {
                         v->Eval(vu, *ftr->Elem1, eip1);
-                        un = vu * nor;
+                        un = HDGSnapNormalVelocity(vu * nor, vu, nor);
                      }
                      const real_t un_raw = un;
                      real_t a, b;
@@ -5292,7 +5292,7 @@ void HDGSharedFaceScatterBatched(const FiniteElementSpace &tr_fes,
                   else
                   {
                      tr_bfi->GetVelocity()->Eval(vu, *ftr->Elem1, eip1);
-                     const real_t un = vu * nor;
+                     const real_t un = HDGSnapNormalVelocity(vu * nor, vu, nor);
                      const real_t alpha = tr_bfi->GetAlpha();
                      if (kind == HDGBatchKind::ConvCentered)
                      {
@@ -5965,7 +5965,7 @@ void HDGNLFaceResidualBatched(
                      if (side) { nor.Neg(); }
                      real_t un = 0.;
                      if (VectorCoefficient *v = dif->GetVelocity())
-                     { v->Eval(vu, *ftr->Elem1, eip1); un = vu * nor; }
+                     { v->Eval(vu, *ftr->Elem1, eip1); un = HDGSnapNormalVelocity(vu * nor, vu, nor); }
                      el_fe.CalcPhysShape(*ElTr, s);
                      real_t wn = ip.weight / ElTr->Weight();
                      Coefficient *Q = dif->GetCoefficient();
@@ -6254,7 +6254,7 @@ void HDGNLFaceGradScatterBatched(
                      if (side) { nor.Neg(); }
                      real_t un = 0.;
                      if (VectorCoefficient *v = dif->GetVelocity())
-                     { v->Eval(vu, *ftr->Elem1, eip1); un = vu * nor; }
+                     { v->Eval(vu, *ftr->Elem1, eip1); un = HDGSnapNormalVelocity(vu * nor, vu, nor); }
                      el_fe.CalcPhysShape(*ElTr, s);
                      real_t wn = ip.weight / ElTr->Weight();
                      Coefficient *Q = dif->GetCoefficient();
@@ -6303,7 +6303,7 @@ void HDGNLFaceGradScatterBatched(
                   {
                      real_t un = 0.;
                      if (VectorCoefficient *v = mix->GetVelocity())
-                     { v->Eval(vu, *ftr->Elem1, eip1); un = vu * nor; }
+                     { v->Eval(vu, *ftr->Elem1, eip1); un = HDGSnapNormalVelocity(vu * nor, vu, nor); }
                      if (side) { un *= -1.; }
                      el_fe.CalcPhysShape(*ElTr, s);
                      const real_t wn = ip.weight / ElTr->Weight();
@@ -7033,7 +7033,7 @@ void HDGFaceSideBatched(const FiniteElementSpace &tr_fes,
                      V->Eval(vu, etr1, e1);
                   }
                   else { V->Eval(vu, etr, eip); }
-                  un = vu * nor;
+                  un = HDGSnapNormalVelocity(vu * nor, vu, nor);
                }
 
                real_t wn = ip.weight / el_w;
