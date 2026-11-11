@@ -283,8 +283,8 @@ public:
           host call per face.
 
           A DEVICE mode: it needs the storage to be device-resident to be
-          worth anything, and its D accumulation goes through AtomicAdd, which
-          costs on a host where the per-face loop's plain += does not.
+          worth anything. Its D accumulation is coloured over the faces and
+          summed in a fixed order, so it repeats to the bit run to run.
 
           **It falls back silently, and for most problems it does.** The
           kernel covers HDGDiffusionIntegrator with any of its coefficients,
@@ -2177,8 +2177,9 @@ private:
        1-4% SLOWER at order 2 and 2-5% FASTER at order 3, and the crossover is
        the ablation's order trend arriving end to end: the batchable share of
        a pair goes 58% -> 64% -> 78% while what the kernel adds -- AtomicAdd
-       on D where the per-pair loop does a plain +=, and one weight-array
-       allocation per integrator pass -- does not. It is a small number either
+       on D where the per-pair loop does a plain += (the accumulation has
+       been coloured since, not re-timed), and one weight-array allocation per
+       integrator pass -- does not. It is a small number either
        way and this is a host; the reason to have it is that the accumulation
        is now EXPRESSIBLE on a device, which it was not.
 
@@ -2482,21 +2483,19 @@ public:
        its scratch in a function-local static. Falling back quietly would
        report a speedup nobody got.
 
-       **AssemblyMode::Batched is the one batched setting that is not
-       bit-reproducible run to run on a device, and it is the only one.** Its
-       face kernels accumulate D through AtomicAdd from every face of an
-       element -- three or four contributions, so the order they arrive in is
-       visible in the last bit. Measured on an RTX 2070 SUPER, 4802
-       triangles, k = 2, the reduced gradient and both NPC legs compared
-       bitwise across four runs in one process: the local factorisation
-       batched, the trace assembly batched, and both together all reproduce
-       EXACTLY -- including the NPC traversal's own AtomicAdd, which has at
-       most two contributions per entry and so is order-free
-       (CanBatchNPCTraversal()) -- while this mode differs by 3.5e-16 to
-       4.7e-16 relative, with the face constraint linear or not. meq reported
-       the variation and suspected the batched LU; the LU is innocent. A
-       caller who wants run-to-run bits on a device keeps this mode Serial
-       and loses none of the others. */
+       **AssemblyMode::Batched repeats to the bit run to run on a device, as
+       every other batched setting does.** Its face kernels used to
+       accumulate D through AtomicAdd from every face of an element -- three
+       or four contributions, so the order they arrived in was visible in the
+       last bit: 3.5e-16 to 4.7e-16 relative between runs on an RTX 2070
+       SUPER (4802 triangles, k = 2, the reduced gradient and both NPC legs
+       compared bitwise across four runs), and 3e-11 in single precision,
+       which moved meq's outer Gauss-Newton to another attractor about one run
+       in three. The faces are now coloured so that no two of one launch share
+       an element, and D is summed with a plain += in a fixed order. The NPC
+       traversal's own AtomicAdd stays: it has at most two contributions per
+       entry onto a zeroed output and so is order-free
+       (CanBatchNPCTraversal()). */
    void SetAssemblyMode(AssemblyMode mode);
 
    /// The mode set by SetAssemblyMode().

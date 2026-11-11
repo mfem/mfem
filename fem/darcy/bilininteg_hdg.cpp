@@ -3532,6 +3532,81 @@ bool HDGFaceScatterCanBatch(const FiniteElementSpace &tr_fes,
    return true;
 }
 
+/** @brief Colour the faces of one batched D scatter so that no two faces of
+    a colour add into the same element block, and order the faces by colour.
+
+    The batched face kernels add each face's contribution into the D block of
+    every element beside it. An element has several faces, so two face threads
+    can add into one block at once; with AtomicAdd that sum is correct but its
+    ORDER follows the thread schedule, and a floating-point sum in a different
+    order is a different number. Under CUDA the same input then gave a
+    different D, and a different residual, from run to run (3e-11 in single on
+    meq's card, enough to move an outer Gauss-Newton from one attractor to
+    another).
+
+    Greedy in face order: each face takes the lowest colour none of its
+    element blocks has used yet. Launching the colours one after another with
+    a plain += then adds every element's faces in the same order on any device
+    and any schedule. The colours are bounded by the faces an element has (3 to
+    6 on the meshes here), so the extra launches are few.
+
+    @a keys holds @a nsides element-block offsets per face (negative for none);
+    @a order receives the faces colour by colour, face order within a colour,
+    and @a offsets the start of each colour (one more entry than colours). */
+static void HDGFaceColours(int NF, int nsides, const Array<int> &keys,
+                           Array<int> &order, Array<int> &offsets)
+{
+   MFEM_ASSERT(keys.Size() >= NF * nsides, "one key per face side");
+   const int *k = keys.HostRead();
+   std::map<int, unsigned long long> used;
+   Array<int> colour(NF);
+   int ncol = 0;
+   for (int f = 0; f < NF; f++)
+   {
+      unsigned long long busy = 0;
+      for (int s = 0; s < nsides; s++)
+      {
+         const int key = k[nsides * f + s];
+         if (key < 0) { continue; }
+         auto it = used.find(key);
+         if (it != used.end()) { busy |= it->second; }
+      }
+      int c = 0;
+      while (c < 64 && (busy >> c) & 1ULL) { c++; }
+      MFEM_VERIFY(c < 64, "more than 64 faces on one element block");
+      colour[f] = c;
+      ncol = std::max(ncol, c + 1);
+      for (int s = 0; s < nsides; s++)
+      {
+         const int key = k[nsides * f + s];
+         if (key >= 0) { used[key] |= (1ULL << c); }
+      }
+   }
+   offsets.SetSize(ncol + 1);
+   offsets = 0;
+   for (int f = 0; f < NF; f++) { offsets[colour[f] + 1]++; }
+   offsets.PartialSum();
+   order.SetSize(NF);
+   Array<int> fill(offsets);
+   for (int f = 0; f < NF; f++) { order[fill[colour[f]]++] = f; }
+}
+
+/** @brief mfem::forall over the faces of HDGFaceColours(), one launch per
+    colour in colour order, handing @a body the face index. */
+template <typename Body>
+static void HDGForallColoured(const Array<int> &order,
+                              const Array<int> &offsets,
+                              Body &&body)
+{
+   const int *d_ord = order.Read();
+   for (int c = 0; c + 1 < offsets.Size(); c++)
+   {
+      const int c0 = offsets[c], n = offsets[c + 1] - c0;
+      if (n == 0) { continue; }
+      mfem::forall(n, [=] MFEM_HOST_DEVICE (int t) { body(d_ord[c0 + t]); });
+   }
+}
+
 void HDGFaceScatterBatched(const FiniteElementSpace &tr_fes,
                            const FiniteElementSpace &el_fes,
                            const Array<BilinearFormIntegrator*> &integs,
@@ -3918,6 +3993,16 @@ void HDGFaceScatterBatched(const FiniteElementSpace &tr_fes,
             }
          }
 
+         // Coloured, so that each element's faces add into its D in a fixed
+         // order; see HDGFaceColours(). Before any device read of the keys:
+         // a host read after one faults under Device("debug").
+         Array<int> keys(2 * NF), c_order, c_offs;
+         {
+            const int *h1 = d1o.HostRead(), *h2 = d2o.HostRead();
+            for (int f = 0; f < NF; f++) { keys[2*f] = h1[f]; keys[2*f+1] = h2[f]; }
+         }
+         HDGFaceColours(NF, 2, keys, c_order, c_offs);
+
          const auto d_d1 = Reshape(w.d1.Read(), NQ, NF);
          const auto d_d2 = Reshape(w.d2.Read(), NQ, NF);
          const auto d_e1 = Reshape(w.e1.Read(), NQ, NF);
@@ -3946,7 +4031,7 @@ void HDGFaceScatterBatched(const FiniteElementSpace &tr_fes,
          const int ndt = NDT, trdt = TRDT;
          const int roff = EQ * ND, toff = EQ * TRD;
 
-         mfem::forall(NF, [=] MFEM_HOST_DEVICE (int f)
+         HDGForallColoured(c_order, c_offs, [=] MFEM_HOST_DEVICE (int f)
          {
             const int e0 = d_eo[f], h0 = d_ho[f];
             const int o1 = d_o1[f], o2 = d_o2[f];
@@ -3965,12 +4050,13 @@ void HDGFaceScatterBatched(const FiniteElementSpace &tr_fes,
                   const int ri = roff + i;
 
                   // D accumulates per ELEMENT, and two faces of one element
-                  // collide, so it is the one block that needs atomics.
+                  // would collide; the colouring keeps them in different
+                  // launches, so this is a plain, ordered sum.
                   for (int j = 0; j < nd; j++)
                   {
                      const int rj = roff + j;
-                     AtomicAdd(d_D[o1 + ri + ndt * rj], ad1 * s1i * d_S(q, j, k1));
-                     AtomicAdd(d_D[o2 + ri + ndt * rj], ad2 * s2i * d_S(q, j, k2));
+                     d_D[o1 + ri + ndt * rj] += ad1 * s1i * d_S(q, j, k1);
+                     d_D[o2 + ri + ndt * rj] += ad2 * s2i * d_S(q, j, k2);
                   }
                   for (int j = 0; j < trd; j++)
                   {
@@ -4982,6 +5068,12 @@ void HDGBdrFaceScatterBatched(const FiniteElementSpace &tr_fes,
             }
          }
 
+         // Coloured, so that each element's faces add into its D in a fixed
+         // order; see HDGFaceColours(). Before any device read of the keys:
+         // a host read after one faults under Device("debug").
+         Array<int> c_order, c_offs;
+         HDGFaceColours(NF, 1, dof, c_order, c_offs);
+
          const auto d_wd = Reshape(wd.Read(), NQ, NF);
          const auto d_we = Reshape(we.Read(), NQ, NF);
          const auto d_wg = Reshape(wg.Read(), NQ, NF);
@@ -5000,7 +5092,7 @@ void HDGBdrFaceScatterBatched(const FiniteElementSpace &tr_fes,
          const int ndt = NDT, trdt = TRDT;
          const int roff = EQ * ND, toff = EQ * TRD;
 
-         mfem::forall(NF, [=] MFEM_HOST_DEVICE (int f)
+         HDGForallColoured(c_order, c_offs, [=] MFEM_HOST_DEVICE (int f)
          {
             const int e0 = d_eo[f], h0 = d_ho[f], o1 = d_do[f];
             const int c = d_sl[f];
@@ -5015,12 +5107,11 @@ void HDGBdrFaceScatterBatched(const FiniteElementSpace &tr_fes,
                   const real_t si = d_s(q, i, c);
                   const int ri = roff + i;
                   // Two boundary faces of one element collide in D -- any
-                  // corner element has them -- so the atomics are needed here
-                  // for the same reason as on the interior.
+                  // corner element has them -- so they are coloured apart, as
+                  // on the interior, and this is a plain, ordered sum.
                   for (int j = 0; j < nd; j++)
                   {
-                     AtomicAdd(d_D[o1 + ri + ndt * (roff + j)],
-                               ad * si * d_s(q, j, c));
+                     d_D[o1 + ri + ndt * (roff + j)] += ad * si * d_s(q, j, c);
                   }
                   for (int j = 0; j < trd; j++)
                   {
@@ -5327,6 +5418,12 @@ void HDGSharedFaceScatterBatched(const FiniteElementSpace &tr_fes,
             }
          }
 
+         // Coloured, so that each element's faces add into its D in a fixed
+         // order; see HDGFaceColours(). Before any device read of the keys:
+         // a host read after one faults under Device("debug").
+         Array<int> c_order, c_offs;
+         HDGFaceColours(NF, 1, dof, c_order, c_offs);
+
          const auto d_wd = Reshape(wd.Read(), NQ, NF);
          const auto d_we = Reshape(we.Read(), NQ, NF);
          const auto d_wg = Reshape(wg.Read(), NQ, NF);
@@ -5344,7 +5441,7 @@ void HDGSharedFaceScatterBatched(const FiniteElementSpace &tr_fes,
          const int ndt = NDT, trdt = TRDT;
          const int roff = EQ * ND, toff = EQ * TRD;
 
-         mfem::forall(NF, [=] MFEM_HOST_DEVICE (int f)
+         HDGForallColoured(c_order, c_offs, [=] MFEM_HOST_DEVICE (int f)
          {
             const int e0 = d_eo[f], h0 = d_ho[f], o1 = d_do[f];
 
@@ -5358,14 +5455,12 @@ void HDGSharedFaceScatterBatched(const FiniteElementSpace &tr_fes,
                   const real_t si = d_s(q, i, f);
                   const int ri = roff + i;
                   // Two shared faces of one element collide in D -- a corner
-                  // element of a partition has them -- so the atomics are
-                  // needed here for the same reason as on the interior, and
-                  // D is accumulated into by the interior and boundary passes
-                  // as well.
+                  // element of a partition has them -- so they are coloured
+                  // apart, as on the interior; D is accumulated into by the
+                  // interior and boundary passes as well, in that fixed order.
                   for (int j = 0; j < nd; j++)
                   {
-                     AtomicAdd(d_D[o1 + ri + ndt * (roff + j)],
-                               ad * si * d_s(q, j, f));
+                     d_D[o1 + ri + ndt * (roff + j)] += ad * si * d_s(q, j, f);
                   }
                   for (int j = 0; j < trd; j++)
                   {
@@ -5500,6 +5595,16 @@ void HDGDiffusionFaceScatterBatched(const FiniteElementSpace &tr_fes,
       }
    }
 
+   // Coloured, so that each element's faces add into its D in a fixed order;
+   // see HDGFaceColours(). Before any device read of the keys: a host read
+   // after one faults under Device("debug").
+   Array<int> keys(2 * NF), c_order, c_offs;
+   {
+      const int *h1 = d1.HostRead(), *h2 = d2.HostRead();
+      for (int f = 0; f < NF; f++) { keys[2*f] = h1[f]; keys[2*f+1] = h2[f]; }
+   }
+   HDGFaceColours(NF, 2, keys, c_order, c_offs);
+
    const auto d_w1 = Reshape(w1.Read(), NQ, NF);
    const auto d_w2 = Reshape(w2.Read(), NQ, NF);
    const auto d_s1 = Reshape(sh1.Read(), NQ, ND, NF);
@@ -5515,7 +5620,7 @@ void HDGDiffusionFaceScatterBatched(const FiniteElementSpace &tr_fes,
 
    const int nd = ND, trd = TRD, nq = NQ;
 
-   mfem::forall(NF, [=] MFEM_HOST_DEVICE (int f)
+   HDGForallColoured(c_order, c_offs, [=] MFEM_HOST_DEVICE (int f)
    {
       const int e0 = d_eo[f], h0 = d_ho[f];
       const int o1 = d_d1[f], o2 = d_d2[f];
@@ -5545,12 +5650,13 @@ void HDGDiffusionFaceScatterBatched(const FiniteElementSpace &tr_fes,
             const real_t b1 = a1 * d_s1(q, i, f);
             const real_t b2 = a2 * d_s2(q, i, f);
 
-            // D accumulates per ELEMENT, and two faces of one element
-            // collide, so it is the one block that needs atomics.
+            // D accumulates per ELEMENT, and two faces of one element would
+            // collide; the colouring keeps them in different launches, so
+            // this is a plain, ordered sum.
             for (int j = 0; j < nd; j++)
             {
-               AtomicAdd(d_D[o1 + i + nd * j], b1 * d_s1(q, j, f));
-               AtomicAdd(d_D[o2 + i + nd * j], b2 * d_s2(q, j, f));
+               d_D[o1 + i + nd * j] += b1 * d_s1(q, j, f);
+               d_D[o2 + i + nd * j] += b2 * d_s2(q, j, f);
             }
             for (int j = 0; j < trd; j++)
             {
@@ -6106,6 +6212,11 @@ void HDGNLFaceGradScatterBatched(
                D_off.Size() == NP && E_off.Size() == NP &&
                G_off.Size() == NP && H_off.Size() == NP, "");
 
+   // Coloured, so that each element's faces add into its D in a fixed order;
+   // see HDGFaceColours(). Before the device read of D_off: a host read
+   // after one faults under Device("debug").
+   Array<int> c_order, c_offs;
+   HDGFaceColours(NF, ns, D_off, c_order, c_offs);
    const int *d_Do = D_off.Read(), *d_Eo = E_off.Read();
    const int *d_Go = G_off.Read(), *d_Ho = H_off.Read();
 
@@ -6362,7 +6473,7 @@ void HDGNLFaceGradScatterBatched(
       // FACE rather than per PAIR makes H exclusive, since only the two sides
       // of one face write it.
       const int nsides = ns;
-      mfem::forall(NF, [=] MFEM_HOST_DEVICE (int f)
+      HDGForallColoured(c_order, c_offs, [=] MFEM_HOST_DEVICE (int f)
       {
          for (int side = 0; side < nsides; side++)
          {
@@ -6382,11 +6493,12 @@ void HDGNLFaceGradScatterBatched(
                      {
                         const real_t si = d_sel(q, i, p);
                         // D is the one block two faces of an element collide
-                        // on, so it is the one that needs an atomic.
+                        // on; the colouring keeps them in different launches,
+                        // so this is a plain, ordered sum.
                         for (int j = 0; j < nd; j++)
                         {
-                           AtomicAdd(d_D[dO + (di * nd + i) + ldd * (dj * nd + j)],
-                                     wel * si * d_sel(q, j, p));
+                           d_D[dO + (di * nd + i) + ldd * (dj * nd + j)] +=
+                              wel * si * d_sel(q, j, p);
                         }
                         for (int j = 0; j < trd; j++)
                         {

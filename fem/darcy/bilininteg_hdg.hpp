@@ -464,12 +464,15 @@ void HDGDiffusionFaceMatricesBatched(const FiniteElementSpace &tr_fes,
     @param Df_offsets  per-ELEMENT offsets into @a Df_data, (ND x ND).
 
     @note E, G and H are written per face and race with nothing. D ACCUMULATES
-          per element, and two faces of the same element collide, so it goes
-          through AtomicAdd -- which is why this needs no colouring where the
-          host loop does. **And why D is not bit-reproducible run to run on a
-          device**: measured 3.5e-16 to 4.7e-16 relative between runs on an
-          RTX 2070 SUPER, the only batched route that varies at all; see
-          DarcyHybridization::SetAssemblyMode().
+          per element, and two faces of the same element collide on it. The
+          faces are therefore COLOURED (HDGFaceColours() in the .cpp: greedy in
+          face order, no two faces of a colour on one element) and launched a
+          colour at a time with a plain +=, so every element's faces add in
+          the same order on any device and any schedule: **D is
+          bit-reproducible run to run.** It used to go through AtomicAdd, and
+          then was not -- 3.5e-16 to 4.7e-16 relative between runs on an RTX
+          2070 SUPER, 3e-11 in single precision, enough to move meq's outer
+          Gauss-Newton to another attractor about one run in three.
     @note @a Df_data is added to and must be zeroed by the caller;
           @a E_data, @a G_data and @a H_data are overwritten.
     @note The per-point weights of an HDGDiffusionIntegrator are computed on
@@ -479,15 +482,14 @@ void HDGDiffusionFaceMatricesBatched(const FiniteElementSpace &tr_fes,
           host but a gather of the face and element point matrices. The
           convection forms read a velocity coefficient and stay on the host.
 
-    @note MEASURED, and the atomics are why this is a DEVICE path and not a
-          host one. Correct either way -- E, G and H come out bit-exact
-          against the per-face integrator and D to 8.7e-17, which is the
-          accumulation order. But on the host AtomicAdd is a real atomic where
-          the per-face loop does a plain +=, and it costs: 2-D quads, n=64
+    @note MEASURED WITH THE ATOMICS, before the colouring replaced them, and
+          not re-measured since. Correct either way -- E, G and H come out
+          bit-exact against the per-face integrator and D to 8.7e-17, which is
+          the accumulation order. On the host the atomic cost: 2-D quads, n=64
           order 3, per-face 38.0 ms against 60.5 ms scattered. On the device
-          the same call is 43.5 ms and, unlike the dense form, NOTHING COMES
-          BACK. A host build wanting this shape should take the colouring
-          DarcyHybridization already builds rather than the atomics. */
+          the same call was 43.5 ms and, unlike the dense form, NOTHING COMES
+          BACK. The colouring adds a few launches (one per colour) and a host
+          pass over the face list, and removes the atomics. */
 /** @brief Whether HDGFaceScatterBatched() can take @a integs on @a face_list.
 
     Every integrator has to resolve into one SCALAR integrator per equation,
@@ -611,9 +613,10 @@ bool HDGFaceScatterCanBatch(const FiniteElementSpace &tr_fes,
           makes the two indexings the same integer. An order-0 case cannot
           discriminate this kernel.
 
-    @note AND IT IS SLOWER ON THE HOST, as the scalar version is and for the
-          same reason: D goes through AtomicAdd where the per-face loop does a
-          plain +=. DarcyForm::Assemble() at vdim = 3, interleaved A/B, three
+    @note AND IT WAS SLOWER ON THE HOST, as the scalar version was and for
+          the same reason: D went through AtomicAdd where the per-face loop
+          does a plain += (it is coloured now; see HDGFaceScatterBatched(),
+          and these figures predate that). DarcyForm::Assemble() at vdim = 3, interleaved A/B, three
           alternating pairs per size in one process, one thread -- (n = 32,
           order 2): 0.0570/0.0584, 0.0548/0.0584, 0.0582/0.0582 s serial
           against batched; (48, 2): 0.1251/0.1298, 0.1309/0.1325,
@@ -1744,10 +1747,10 @@ bool HDGNLFaceGradCanBatch(const FiniteElementSpace &tr_fes,
     the flag. D and H are NOT zeroed: D carries the element mass Jacobian and
     H may carry boundary faces, and both zeroings belong to the caller.
 
-    @note D needs AtomicAdd -- the faces of one element collide on it. E, G
-          and H do not: one thread per FACE handles both sides, which makes H
-          exclusive as well. That is one atomic block per pair against the
-          three the obvious pair-per-thread decomposition would need. */
+    @note D is the one block the faces of an element collide on, so the faces
+          are coloured and D summed in a fixed order, as in
+          HDGFaceScatterBatched(); E, G and H do not collide: one thread per
+          FACE handles both sides, which makes H exclusive as well. */
 void HDGNLFaceGradScatterBatched(
    const FiniteElementSpace &tr_fes, const FiniteElementSpace &el_fes,
    const FiniteElementSpace *fl_fes,
