@@ -3008,6 +3008,139 @@ TEST_CASE("The refined batched reconstruction under a device", "[DebugDevice]")
    CHECK(d > 0.0);
 }
 
+/**
+ * @brief DarcyReconstructionOperator's two kernels under a device.
+ *
+ * Mult() gathers the state through three pointers and writes only the listed
+ * elements' entries; MultTranspose() zeroes its outputs on the device and
+ * scatters a colour at a time. Under Device("debug") a stale page on any of
+ * them faults. Mult() must reproduce ReconstructElements() on the list, and
+ * MultTranspose() must be its adjoint.
+ */
+TEST_CASE("The reconstruction operator under a device", "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   CAPTURE(order);
+   Mesh mesh = Mesh::MakeCartesian2D(4, 3, Element::TRIANGLE, true, 1.0, 1.0);
+   mesh.Transform([](const Vector &x, Vector &y)
+   {
+      y = x;
+      y(0) += 0.1 * x(1) * x(1);
+   });
+   const int dim = mesh.Dimension();
+   L2_FECollection u_coll(order, dim), p_coll(order, dim);
+   FiniteElementSpace fes_u(&mesh, &u_coll, dim), fes_p(&mesh, &p_coll);
+   FunctionCoefficient R([](const Vector &x) { return 1.0 + x(0); });
+
+   DarcyForm darcy(&fes_u, &fes_p);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(R));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   Array<int> bdr(mesh.bdr_attributes.Max());
+   bdr = 1;
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)), bdr);
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(R, 2.0));
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(R, 2.0), bdr);
+
+   Array<int> ess;
+   DG_Interface_FECollection trace_coll(order, dim);
+   FiniteElementSpace fes_t(&mesh, &trace_coll);
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   darcy.GetHybridization()->SetEssentialBC(bdr);
+   darcy.Assemble();
+
+   BlockVector x(darcy.GetOffsets());
+   x.Randomize(1);
+   Vector X(fes_t.GetVSize());
+   X.Randomize(2);
+
+   Array<int> list;
+   for (int z : {0, 1, 7, mesh.GetNE() - 1}) { list.Append(z); }
+
+   GridFunction ut, us, ps, trs, ut2, us2, ps2, trs2;
+   darcy.ReconstructElements(x, X, list, ut, us, ps, trs);
+   DarcyReconstructionOperator op;
+   darcy.BuildReconstructionOperator(x, X, list, ut2, us2, ps2, trs2, op);
+
+   Vector y_u(us.Size()), y_p(ps.Size());
+   y_u = 0.0;
+   y_p = 0.0;
+   op.Mult(x, X, y_u, y_p);
+
+   const real_t *a_u = y_u.HostRead(), *a_p = y_p.HostRead();
+   const real_t *b_u = us.HostRead(), *b_p = ps.HostRead();
+   real_t d = 0.0, scale = 0.0;
+   Array<int> vd;
+   for (int z : list)
+   {
+      us.FESpace()->GetElementVDofs(z, vd);
+      for (int v : vd)
+      {
+         d = std::max(d, std::abs(a_u[v] - b_u[v]));
+         scale = std::max(scale, std::abs(b_u[v]));
+      }
+      ps.FESpace()->GetElementVDofs(z, vd);
+      for (int v : vd)
+      {
+         d = std::max(d, std::abs(a_p[v] - b_p[v]));
+         scale = std::max(scale, std::abs(b_p[v]));
+      }
+   }
+   REQUIRE(scale > 0.0);
+   CHECK(d <= 1e-11 * scale);
+
+   // The adjoint, through both kernels: <w, R a> = <R^T w, a>, R a taken as
+   // Mult(a) - Mult(0).
+   BlockVector a(darcy.GetOffsets()), zero(darcy.GetOffsets());
+   Vector ar(X.Size()), zr(X.Size());
+   a.Randomize(3);
+   ar.Randomize(4);
+   zero = 0.0;
+   zr = 0.0;
+   Vector ra_u(us.Size()), ra_p(ps.Size()), c_u(us.Size()), c_p(ps.Size());
+   ra_u = 0.0;
+   ra_p = 0.0;
+   c_u = 0.0;
+   c_p = 0.0;
+   op.Mult(a, ar, ra_u, ra_p);
+   op.Mult(zero, zr, c_u, c_p);
+   Vector w_u(us.Size()), w_p(ps.Size());
+   w_u.Randomize(5);
+   w_p.Randomize(6);
+   const real_t *pw_u = w_u.HostRead(), *pw_p = w_p.HostRead();
+   const real_t *pr_u = ra_u.HostRead(), *pr_p = ra_p.HostRead();
+   const real_t *pc_u = c_u.HostRead(), *pc_p = c_p.HostRead();
+   real_t lhs = 0.0, lscale = 0.0;
+   for (int z : list)
+   {
+      us.FESpace()->GetElementVDofs(z, vd);
+      for (int v : vd)
+      {
+         lhs += pw_u[v] * (pr_u[v] - pc_u[v]);
+         lscale += std::abs(pw_u[v] * (pr_u[v] - pc_u[v]));
+      }
+      ps.FESpace()->GetElementVDofs(z, vd);
+      for (int v : vd)
+      {
+         lhs += pw_p[v] * (pr_p[v] - pc_p[v]);
+         lscale += std::abs(pw_p[v] * (pr_p[v] - pc_p[v]));
+      }
+   }
+   BlockVector g(darcy.GetOffsets());
+   Vector gr(X.Size());
+   op.MultTranspose(w_u, w_p, g, gr);
+   const real_t *pg = g.HostRead(), *pa = a.HostRead();
+   const real_t *pgr = gr.HostRead(), *par = ar.HostRead();
+   real_t rhs = 0.0;
+   for (int i = 0; i < g.Size(); i++) { rhs += pg[i] * pa[i]; }
+   for (int i = 0; i < gr.Size(); i++) { rhs += pgr[i] * par[i]; }
+   REQUIRE(lscale > 0.0);
+   CHECK(std::abs(lhs - rhs) <= 1e-12 * lscale);
+}
+
 namespace darcy_refine_device
 {
 
