@@ -13296,6 +13296,14 @@ void DarcyHybridization::ReconstructTotalFlux(
    const BlockVector &sol, const Vector &x, total_flux_sys_fun ut_fx,
    GridFunction &ut) const
 {
+   ReconstructTotalFluxOn(sol, x, ut_fx, ut, nullptr, nullptr);
+}
+
+void DarcyHybridization::ReconstructTotalFluxOn(
+   const BlockVector &sol, const Vector &x, total_flux_sys_fun ut_fx,
+   GridFunction &ut, const Array<int> *face_list,
+   const Array<int> *elem_list) const
+{
    const Vector &sol_u = sol.GetBlock(0);
    const Vector &sol_p = sol.GetBlock(1);
 
@@ -13331,6 +13339,10 @@ void DarcyHybridization::ReconstructTotalFlux(
    //element faces
 
    const int nfaces = mesh->GetNumFaces();
+   // The faces this call visits: every face, or @a face_list. Everything per
+   // face below is indexed by the POSITION in that list.
+   const int NFL = face_list ? face_list->Size() : nfaces;
+   const int *fl = face_list ? face_list->HostRead() : nullptr;
    Array<int> f_2_b = mesh->GetFaceToBdrElMap();
 
    // The number of fields. Every block below -- the constraint's rows, the
@@ -13409,14 +13421,15 @@ void DarcyHybridization::ReconstructTotalFlux(
       collections' face elements. A table built for the first time from
       inside an OpenMP region is a race no amount of per-thread scratch can
       fix, and this is the same pre-pass ReconstructFluxAndPot() takes. */
-   Array<int> f_offs(nfaces + 1);
+   Array<int> f_offs(NFL + 1);
    {
       Array<int> warm;
       f_offs[0] = 0;
-      for (int f = 0; f < nfaces; f++)
+      for (int fi = 0; fi < NFL; fi++)
       {
+         const int f = fl ? fl[fi] : fi;
          fes_ut.GetFaceVDofs(f, warm);
-         f_offs[f+1] = f_offs[f] + warm.Size();
+         f_offs[fi+1] = f_offs[fi] + warm.Size();
          c_fes.GetFaceVDofs(f, warm);
          c_fes.GetFaceElement(f);
          fes_ut.GetFaceElement(f);
@@ -13430,7 +13443,7 @@ void DarcyHybridization::ReconstructTotalFlux(
    sol_p.HostRead();
    x.HostRead();
 
-   Vector ut_f_buf(f_offs[nfaces]);
+   Vector ut_f_buf(f_offs[NFL]);
    real_t *ut_f_data = ut_f_buf.HostWrite();
 
    ThreadedExceptionTrap trap;
@@ -13471,8 +13484,9 @@ void DarcyHybridization::ReconstructTotalFlux(
       #pragma omp for schedule(static)
 #endif
 
-      for (int f = 0; f < nfaces; f++)
+      for (int fi = 0; fi < NFL; fi++)
       {
+         const int f = fl ? fl[fi] : fi;
          if (trap.Raised()) { continue; }
          try
          {
@@ -13693,7 +13707,7 @@ void DarcyHybridization::ReconstructTotalFlux(
             // Write() on the whole GridFunction and that is not disjoint. The
             // scatter below is serial and identical to what this line used to be.
             {
-               real_t *d = ut_f_data + f_offs[f];
+               real_t *d = ut_f_data + f_offs[fi];
                for (int i = 0; i < ut_f.Size(); i++) { d[i] = ut_f(i); }
             }
          }
@@ -13707,10 +13721,11 @@ void DarcyHybridization::ReconstructTotalFlux(
    {
       Array<int> vdofs_ut;
       Vector ut_f;
-      for (int f = 0; f < nfaces; f++)
+      for (int fi = 0; fi < NFL; fi++)
       {
+         const int f = fl ? fl[fi] : fi;
          fes_ut.GetFaceVDofs(f, vdofs_ut);
-         ut_f.MakeRef(ut_f_buf, f_offs[f], f_offs[f+1] - f_offs[f]);
+         ut_f.MakeRef(ut_f_buf, f_offs[fi], f_offs[fi+1] - f_offs[fi]);
          ut.SetSubVector(vdofs_ut, ut_f);
       }
    }
@@ -13721,31 +13736,36 @@ void DarcyHybridization::ReconstructTotalFlux(
 
    const int dim = mesh->Dimension();
    const int nelem = fes.GetNE();
+   // The elements whose interiors this call fills: every element, or
+   // @a elem_list, indexed below by POSITION in that list.
+   const int NEL = elem_list ? elem_list->Size() : nelem;
+   const int *el_l = elem_list ? elem_list->HostRead() : nullptr;
 
    /* The same two jobs as the face pass's pre-pass: the per-element offsets
       into the interior buffer, and warming the element-to-dof tables. The
       interior count is a SCALAR one, so an element contributes neq blocks of
       it -- the same per-field split the solve below makes. */
-   Array<int> e_offs(nelem + 1);
+   Array<int> e_offs(NEL + 1);
    {
       Array<int> warm;
       e_offs[0] = 0;
-      for (int z = 0; z < nelem; z++)
+      for (int zi = 0; zi < NEL; zi++)
       {
+         const int z = el_l ? el_l[zi] : zi;
          fes.GetElementVDofs(z, warm);
          fes_p.GetElementVDofs(z, warm);
          fes_ut.GetElementVDofs(z, warm);
          fes.GetFE(z);
          fes_p.GetFE(z);
          fes_ut.GetFE(z);
-         e_offs[z+1] = e_offs[z] + neq * fes_ut.GetNumElementInteriorDofs(z);
+         e_offs[zi+1] = e_offs[zi] + neq * fes_ut.GetNumElementInteriorDofs(z);
       }
    }
    // Written by the face pass and read here from every thread, so the one
    // flag-mutating call is made serially, as for the three sources above.
    ut.HostRead();
 
-   Vector ut_i_buf(e_offs[nelem]);
+   Vector ut_i_buf(e_offs[NEL]);
    real_t *ut_i_data = ut_i_buf.HostWrite();
 
    // The face pass's trap, empty again: its Rethrow() threw or found nothing.
@@ -13772,8 +13792,9 @@ void DarcyHybridization::ReconstructTotalFlux(
 #ifdef MFEM_USE_OPENMP
       #pragma omp for schedule(static)
 #endif
-      for (int z = 0; z < nelem; z++)
+      for (int zi = 0; zi < NEL; zi++)
       {
+         const int z = el_l ? el_l[zi] : zi;
          if (trap.Raised()) { continue; }
          try
          {
@@ -13925,7 +13946,7 @@ void DarcyHybridization::ReconstructTotalFlux(
                // at e * nidofs within the element's slice, which is the order the
                // scatter below reads them back in.
                {
-                  real_t *d = ut_i_data + e_offs[z] + e * nidofs;
+                  real_t *d = ut_i_data + e_offs[zi] + e * nidofs;
                   for (int i = 0; i < nidofs; i++) { d[i] = ut_zi(i); }
                }
             }
@@ -13939,8 +13960,9 @@ void DarcyHybridization::ReconstructTotalFlux(
    {
       Array<int> vdofs_ut, vdofs_ut_i;
       Vector ut_zi;
-      for (int z = 0; z < nelem; z++)
+      for (int zi = 0; zi < NEL; zi++)
       {
+         const int z = el_l ? el_l[zi] : zi;
          const int nidofs = fes_ut.GetNumElementInteriorDofs(z);
          if (nidofs == 0) { continue; }
          const int nd_ut = fes_ut.GetFE(z)->GetDof();
@@ -13949,7 +13971,7 @@ void DarcyHybridization::ReconstructTotalFlux(
          for (int e = 0; e < neq; e++)
          {
             vdofs_ut_i.MakeRef(vdofs_ut.GetMemory(), e * nd_ut + nbdofs, nidofs);
-            ut_zi.MakeRef(ut_i_buf, e_offs[z] + e * nidofs, nidofs);
+            ut_zi.MakeRef(ut_i_buf, e_offs[zi] + e * nidofs, nidofs);
             ut.SetSubVector(vdofs_ut_i, ut_zi);
          }
       }

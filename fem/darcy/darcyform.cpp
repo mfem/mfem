@@ -13,6 +13,11 @@
 #include "bilininteg_hdg.hpp"
 #include "../hyperbolic.hpp"
 #include "../nonlininteg_mixed.hpp"
+
+#include <algorithm>
+#include <limits>
+#include <map>
+#include <vector>
 #include "../../general/forall.hpp"
 #include "../../linalg/batched/batched.hpp"
 
@@ -1515,6 +1520,14 @@ static bool IsOrWraps(NonlinearFormIntegrator *integ)
 void DarcyForm::ReconstructTotalFlux(const BlockVector &sol,
                                      const Vector &sol_r, GridFunction &ut) const
 {
+   ReconstructTotalFluxOn(sol, sol_r, ut, nullptr, nullptr);
+}
+
+void DarcyForm::ReconstructTotalFluxOn(const BlockVector &sol,
+                                       const Vector &sol_r, GridFunction &ut,
+                                       const Array<int> *face_list,
+                                       const Array<int> *elem_list) const
+{
    if (!hybridization) { return; }
 
    // One field or many. The total flux carries one block per equation and the
@@ -1554,6 +1567,8 @@ void DarcyForm::ReconstructTotalFlux(const BlockVector &sol,
 
       ut.SetSpace(ut_space);
       ut.MakeOwner(ut_coll);
+      // Defined everywhere: a restricted call writes only its own elements.
+      ut = 0.0;
    }
 
    VectorCoefficient *vel = NULL;
@@ -1611,7 +1626,8 @@ void DarcyForm::ReconstructTotalFlux(const BlockVector &sol,
             qt_e.Add(p(e), cp);
          }
       };
-      hybridization->ReconstructTotalFlux(sol, sol_r, fx, ut);
+      hybridization->ReconstructTotalFluxOn(sol, sol_r, fx, ut, face_list,
+                                            elem_list);
    }
    else if (flux_fun)
    {
@@ -1628,25 +1644,38 @@ void DarcyForm::ReconstructTotalFlux(const BlockVector &sol,
          flux_fun->ComputeFlux(p, Tr, flux);
          qt += qc;
       };
-      hybridization->ReconstructTotalFlux(sol, sol_r, fx, ut);
+      hybridization->ReconstructTotalFluxOn(sol, sol_r, fx, ut, face_list,
+                                            elem_list);
    }
    else
    {
       // The identity law is the one a kernel can take without a callback.
-      if (hybridization->ReconstructTotalFluxBatched(sol, sol_r, ut)) { return; }
+      // The batched route is a whole-mesh pass; a list takes the loop.
+      if (!face_list && !elem_list &&
+          hybridization->ReconstructTotalFluxBatched(sol, sol_r, ut)) { return; }
 
       auto fx = [](ElementTransformation &Tr, const Vector &q, const Vector &p,
                    Vector &qt)
       {
          qt = q;
       };
-      hybridization->ReconstructTotalFlux(sol, sol_r, fx, ut);
+      hybridization->ReconstructTotalFluxOn(sol, sol_r, fx, ut, face_list,
+                                            elem_list);
    }
 }
 
 void DarcyForm::ReconstructFluxAndPot(const BlockVector &sol,
                                       const GridFunction &ut, GridFunction &u,
                                       GridFunction &p, GridFunction &tr) const
+{
+   ReconstructFluxAndPotOn(sol, ut, u, p, tr, nullptr, nullptr);
+}
+
+void DarcyForm::ReconstructFluxAndPotOn(const BlockVector &sol,
+                                        const GridFunction &ut, GridFunction &u,
+                                        GridFunction &p, GridFunction &tr,
+                                        const Array<int> *elem_list,
+                                        ReconFreeze *freeze) const
 {
    if (!hybridization) { return; }
 
@@ -1683,6 +1712,8 @@ void DarcyForm::ReconstructFluxAndPot(const BlockVector &sol,
 
       u.SetSpace(us_space);
       u.MakeOwner(us_coll);
+      // Defined everywhere: a restricted call writes only its own elements.
+      u = 0.0;
    }
 
    // potential space
@@ -1706,6 +1737,8 @@ void DarcyForm::ReconstructFluxAndPot(const BlockVector &sol,
       }
       p.SetSpace(ps_space);
       p.MakeOwner(ps_coll);
+      // Defined everywhere: a restricted call writes only its own elements.
+      p = 0.0;
    }
 
    // trace space
@@ -1732,6 +1765,8 @@ void DarcyForm::ReconstructFluxAndPot(const BlockVector &sol,
 
       tr.SetSpace(trs_space);
       tr.MakeOwner(trs_coll);
+      // Defined everywhere: a restricted call writes only its own elements.
+      tr = 0.0;
    }
 
    GridFunction pc(const_cast<FiniteElementSpace*>(fes_p),
@@ -1948,7 +1983,7 @@ void DarcyForm::ReconstructFluxAndPot(const BlockVector &sol,
                         ? dynamic_cast<const FrozenDualFluxCoefficient*>(Mu_nl_coeff.get())
                         : nullptr;
    reconstruction->ReconstructFluxAndPot(*hybridization, pc, ut, u, p, tr,
-                                         &Mp_nl_lift, frozen);
+                                         &Mp_nl_lift, frozen, elem_list, freeze);
 }
 
 namespace
@@ -2023,14 +2058,28 @@ struct ReconstructWorkspace
 
 } // anonymous namespace
 
+/** What BuildReconstructionOperator() holds fixed while it probes an element:
+    the element's local matrix and, under a frozen flux law, the law's value
+    at zero flux (the flux rows' load). Captured at the state on the first,
+    capturing, pass and replayed on every probe after it. */
+struct DarcyForm::ReconFreeze
+{
+   bool capture = true;
+   struct Rec { DenseMatrix elmat; Vector g_e; };
+   std::map<int, Rec> rec;
+};
+
 void DarcyForm::ReconstructFluxAndPot(const DarcyHybridization &h,
                                       const GridFunction &pc,
                                       const GridFunction &ut, GridFunction &u,
                                       GridFunction &p, GridFunction &tr,
                                       const Array<NonlinearFormIntegrator*> *Mp_nl,
-                                      const FrozenDualFluxCoefficient *frozen)
+                                      const FrozenDualFluxCoefficient *frozen,
+                                      const Array<int> *elem_list,
+                                      ReconFreeze *freeze)
 const
 {
+   MFEM_VERIFY(!freeze || elem_list, "a frozen reconstruction needs a list");
    BilinearFormIntegrator *c_bfi = h.GetFluxConstraintIntegrator();
    BilinearFormIntegrator *c_bfi_p = h.GetPotConstraintIntegrator();
    NonlinearFormIntegrator *c_nlfi_p = h.GetPotConstraintNonlinearIntegrator();
@@ -2095,7 +2144,10 @@ const
    // The batched route, wherever everything the local problem is built from
    // has a kernel; see ReconstructFluxAndPotBatched(). What follows is the
    // per-element route, and under AssemblyMode::Serial the exact one.
-   if (ReconstructFluxAndPotBatched(h, pc, ut, u, p, tr, Mp_nl, frozen))
+   // A list, or a frozen pass, takes the per-element route: the batched one
+   // is a whole-mesh pass and holds nothing per element.
+   if (!elem_list &&
+       ReconstructFluxAndPotBatched(h, pc, ut, u, p, tr, Mp_nl, frozen))
    {
       return;
    }
@@ -2124,9 +2176,14 @@ const
       }
    }
 
-   u = 0.;
-   p = 0.;
-   tr = 0.;
+   // A list writes its own elements' dofs and leaves every other one as it
+   // was, so only a whole-mesh pass clears.
+   if (!elem_list)
+   {
+      u = 0.;
+      p = 0.;
+      tr = 0.;
+   }
 
    // The element's faces, by whatever they are called in this dimension.
    auto element_faces = [&](int z, Array<int> &faces, Array<int> &oris)
@@ -2321,7 +2378,16 @@ const
          const FiniteElement *fe_u = fes_u->GetFE(z);
          w.g->SetIntRule(&IntRules.Get(fe_u->GetGeomType(),
                                        2 * fe_u->GetOrder() + Tr->OrderW()));
-         w.g->AssembleRHSElementVect(*fe_u, *Tr, w.g_e);
+         if (freeze && !freeze->capture)
+         {
+            // The law's offset as it was at the state, not at the probe.
+            w.g_e = freeze->rec.at(z).g_e;
+         }
+         else
+         {
+            w.g->AssembleRHSElementVect(*fe_u, *Tr, w.g_e);
+            if (freeze) { freeze->rec.at(z).g_e = w.g_e; }
+         }
          MFEM_ASSERT(w.g_e.Size() == ndof_u, "flux load size");
          for (int i = 0; i < ndof_u; i++) { w.rhs(i) -= w.g_e(i); }
          if (refine)
@@ -2617,6 +2683,15 @@ const
       }
 
       // LU decompose
+      if (freeze)
+      {
+         // The local matrix as it was at the state; a probe changes only the
+         // load. Replaced before the factorisation, so the refinement pass
+         // below takes it too.
+         auto &rec = freeze->rec.at(z);
+         if (freeze->capture) { rec.elmat = w.elmat; }
+         else { w.elmat = rec.elmat; }
+      }
       w.inv.Factor(w.elmat);
       sol.SetSize(w.rhs.Size());
       w.inv.Mult(w.rhs, sol);
@@ -2727,7 +2802,7 @@ const
       AssemblyMode::Threaded already refuses a build without it. */
    const bool threaded = h.ThreadHostLoops() && h.GetIntegratorsThreadSafe();
 
-   if (!threaded)
+   if (!threaded || elem_list)
    {
       ReconstructWorkspace w;
       VectorDomainLFIntegrator bp(bp_coeff);
@@ -2737,8 +2812,11 @@ const
       Array<int> faces, oris;
       Vector sol;
 
-      for (int z = 0; z < NE; z++)
+      const int nl = elem_list ? elem_list->Size() : NE;
+      for (int zi = 0; zi < nl; zi++)
       {
+         const int z = elem_list ? (*elem_list)[zi] : zi;
+         if (freeze && freeze->capture) { freeze->rec[z]; }
          element_faces(z, faces, oris);
          solve_element(z, faces, w, sol);
          scatter_element(z, faces, sol, w);
@@ -4361,6 +4439,452 @@ const Operator* DarcyForm::ConstructBT(const OperatorHandle &B_) const
       opBt.Reset(new TransposeOperator(B_.Ptr()));
    }
    return opBt.Ptr();
+}
+
+namespace
+{
+/// The element's faces, by whatever they are called in this dimension.
+void HDGReconElementFaces(Mesh &mesh, int z, Array<int> &faces)
+{
+   Array<int> oris;
+   switch (mesh.Dimension())
+   {
+      case 1: mesh.GetElementVertices(z, faces); break;
+      case 2: mesh.GetElementEdges(z, faces, oris); break;
+      default: mesh.GetElementFaces(z, faces, oris); break;
+   }
+}
+
+/// Storage index of a possibly signed vdof.
+inline int HDGRawIndex(int v) { return (v >= 0) ? v : -1 - v; }
+}
+
+void DarcyForm::ReconstructElements(const BlockVector &sol,
+                                    const Vector &sol_r,
+                                    const Array<int> &elems, GridFunction &ut,
+                                    GridFunction &u, GridFunction &p,
+                                    GridFunction &tr) const
+{
+   MFEM_VERIFY(hybridization, "ReconstructElements() needs a hybridization");
+   Mesh &mesh = *fes_u->GetMesh();
+   Array<int> faces, all_faces;
+   for (int z : elems)
+   {
+      HDGReconElementFaces(mesh, z, faces);
+      all_faces.Append(faces);
+   }
+   all_faces.Sort();
+   all_faces.Unique();
+   ReconstructTotalFluxOn(sol, sol_r, ut, &all_faces, &elems);
+   ReconstructFluxAndPotOn(sol, ut, u, p, tr, &elems, nullptr);
+}
+
+void DarcyForm::BuildReconstructionOperator(const BlockVector &sol,
+                                            const Vector &sol_r,
+                                            const Array<int> &elems,
+                                            GridFunction &ut, GridFunction &u,
+                                            GridFunction &p, GridFunction &tr,
+                                            DarcyReconstructionOperator &op) const
+{
+   MFEM_VERIFY(hybridization,
+               "BuildReconstructionOperator() needs a hybridization");
+   Mesh &mesh = *fes_u->GetMesh();
+   const FiniteElementSpace &c_fes = *hybridization->ConstraintFESpace();
+   const int NE = mesh.GetNE();
+   const int NL = elems.Size();
+
+   // The state, captured: every listed element's local matrix (and a frozen
+   // law's offset) at (sol, sol_r), held for the probes below.
+   ReconFreeze freeze;
+   {
+      Array<int> faces, all_faces;
+      for (int z : elems)
+      {
+         HDGReconElementFaces(mesh, z, faces);
+         all_faces.Append(faces);
+      }
+      all_faces.Sort();
+      all_faces.Unique();
+      freeze.capture = true;
+      ReconstructTotalFluxOn(sol, sol_r, ut, &all_faces, &elems);
+      ReconstructFluxAndPotOn(sol, ut, u, p, tr, &elems, &freeze);
+      freeze.capture = false;
+   }
+
+   op.n_u = sol.GetBlock(0).Size();
+   op.n_p = sol.GetBlock(1).Size();
+   op.n_r = sol_r.Size();
+   op.n_us = u.Size();
+   op.n_ps = p.Size();
+   const int n_u = op.n_u, n_p = op.n_p, n_us = op.n_us;
+
+   // Working copies, perturbed one entry at a time and restored exactly.
+   // BlockVector keeps a POINTER to its offsets, so they are named.
+   Array<int> xs_offs(3);
+   xs_offs[0] = 0;
+   xs_offs[1] = n_u;
+   xs_offs[2] = n_u + n_p;
+   BlockVector xs(xs_offs);
+   xs.GetBlock(0) = sol.GetBlock(0);
+   xs.GetBlock(1) = sol.GetBlock(1);
+   xs.SyncFromBlocks();
+   Vector xr(sol_r);
+   GridFunction ut_w(ut.FESpace()), us_w(u.FESpace()), ps_w(p.FESpace()),
+                tr_w(tr.FESpace());
+   ut_w = ut;
+   us_w = 0.0;
+   ps_w = 0.0;
+   tr_w = 0.0;
+   real_t *xu = xs.GetBlock(0).HostReadWrite();
+   real_t *xp = xs.GetBlock(1).HostReadWrite();
+   real_t *xt = xr.HostReadWrite();
+   auto entry = [&](int k) -> real_t&
+   {
+      return (k < n_u) ? xu[k] : (k < n_u + n_p) ? xp[k - n_u]
+      : xt[k - n_u - n_p];
+   };
+
+   op.elems = elems;
+   op.in_offsets.SetSize(NL + 1);
+   op.out_offsets.SetSize(NL + 1);
+   op.R_offsets.SetSize(NL + 1);
+   op.in_offsets[0] = op.out_offsets[0] = op.R_offsets[0] = 0;
+   op.in_idx.DeleteAll();
+   op.out_idx.DeleteAll();
+   std::vector<real_t> R_all, c_all;
+
+   Array<int> faces, vd, in, out, one(1);
+   Vector y0, y, yd;
+   for (int i = 0; i < NL; i++)
+   {
+      const int z = elems[i];
+      one[0] = z;
+      HDGReconElementFaces(mesh, z, faces);
+
+      // What z's reconstruction reads: the flux and potential of z and of
+      // every face neighbour (the total flux on a face is formed from both
+      // sides), and the trace on z's faces.
+      Array<int> patch;
+      patch.Append(z);
+      for (int f : faces)
+      {
+         int e1, e2;
+         mesh.GetFaceElements(f, &e1, &e2);
+         if (e1 >= 0 && e1 < NE && e1 != z) { patch.Append(e1); }
+         if (e2 >= 0 && e2 < NE && e2 != z) { patch.Append(e2); }
+      }
+      in.SetSize(0);
+      for (int e : patch)
+      {
+         fes_u->GetElementVDofs(e, vd);
+         for (int v : vd) { in.Append(HDGRawIndex(v)); }
+         fes_p->GetElementVDofs(e, vd);
+         for (int v : vd) { in.Append(n_u + HDGRawIndex(v)); }
+      }
+      for (int f : faces)
+      {
+         c_fes.GetFaceVDofs(f, vd);
+         for (int v : vd) { in.Append(n_u + n_p + HDGRawIndex(v)); }
+      }
+      in.Sort();
+      in.Unique();
+      out.SetSize(0);
+      u.FESpace()->GetElementVDofs(z, vd);
+      for (int v : vd) { out.Append(HDGRawIndex(v)); }
+      p.FESpace()->GetElementVDofs(z, vd);
+      for (int v : vd) { out.Append(n_us + HDGRawIndex(v)); }
+      const int ni = in.Size(), no = out.Size();
+
+      auto eval = [&](Vector &yv)
+      {
+         ReconstructTotalFluxOn(xs, xr, ut_w, &faces, &one);
+         ReconstructFluxAndPotOn(xs, ut_w, us_w, ps_w, tr_w, &one, &freeze);
+         const real_t *du = us_w.HostRead(), *dp = ps_w.HostRead();
+         yv.SetSize(no);
+         for (int r = 0; r < no; r++)
+         {
+            const int o = out[r];
+            yv(r) = (o < n_us) ? du[o] : dp[o - n_us];
+         }
+         // The probes write through raw host pointers taken above; the
+         // reconstruction reads the copies on the host, and nothing here
+         // moved them.
+      };
+
+      eval(y0);
+      DenseMatrix Ri(no, ni);
+      for (int j = 0; j < ni; j++)
+      {
+         real_t &v = entry(in[j]);
+         const real_t save = v;
+         v = save + real_t(1.0);
+         const real_t delta = v - save;
+         eval(y);
+         v = save;
+         for (int r = 0; r < no; r++) { Ri(r, j) = (y(r) - y0(r)) / delta; }
+      }
+
+      // The map has to be affine for R_i to be it: one probe along a fixed
+      // pseudo-random direction, against the prediction.
+      {
+         Vector dd(ni), save(ni);
+         for (int j = 0; j < ni; j++)
+         {
+            real_t &v = entry(in[j]);
+            save(j) = v;
+            v = save(j) + real_t(std::sin(1.7 * j + 0.3));
+            dd(j) = v - save(j);
+         }
+         eval(yd);
+         for (int j = 0; j < ni; j++) { entry(in[j]) = save(j); }
+         Vector pred(y0);
+         Ri.AddMult(dd, pred);
+         real_t err = 0.0, scale = 0.0;
+         for (int r = 0; r < no; r++)
+         {
+            err = std::max(err, std::abs(yd(r) - pred(r)));
+            scale = std::max(scale, std::abs(y0(r)) + std::abs(pred(r) - y0(r)));
+         }
+         const real_t tol = 1e4 * std::numeric_limits<real_t>::epsilon();
+         MFEM_VERIFY(err <= tol * std::max(scale, real_t(1.0)),
+                     "BuildReconstructionOperator(): element " << z
+                     << "'s reconstruction is not affine in the state (a "
+                     "probe along a random direction misses R x by " << err
+                     << " of " << scale << "): the total flux or the local "
+                     "load is nonlinear in it -- a HyperbolicFormIntegrator's "
+                     "flux function, say. Only an affine reconstruction has "
+                     "an operator to build.");
+      }
+
+      // The offset: y0 = R x0 + c.
+      Vector x0(ni), ci(y0);
+      for (int j = 0; j < ni; j++) { x0(j) = entry(in[j]); }
+      Ri.AddMult_a(-1.0, x0, ci);
+
+      op.in_idx.Append(in);
+      op.out_idx.Append(out);
+      op.in_offsets[i + 1] = op.in_offsets[i] + ni;
+      op.out_offsets[i + 1] = op.out_offsets[i] + no;
+      op.R_offsets[i + 1] = op.R_offsets[i] + no * ni;
+      R_all.insert(R_all.end(), Ri.Data(), Ri.Data() + no * ni);
+      c_all.insert(c_all.end(), ci.GetData(), ci.GetData() + no);
+   }
+   op.R.SetSize((int)R_all.size());
+   std::copy(R_all.begin(), R_all.end(), op.R.HostWrite());
+   op.c.SetSize((int)c_all.size());
+   std::copy(c_all.begin(), c_all.end(), op.c.HostWrite());
+
+   // MultTranspose()'s colouring: greedy in list order, no two elements of a
+   // colour reading one input, so a colour's scatter has no collisions and
+   // the colours, launched in turn, sum in a fixed order.
+   {
+      std::map<int, unsigned long long> used;
+      Array<int> colour(NL);
+      int ncol = 0;
+      for (int i = 0; i < NL; i++)
+      {
+         unsigned long long busy = 0;
+         for (int t = op.in_offsets[i]; t < op.in_offsets[i + 1]; t++)
+         {
+            auto it = used.find(op.in_idx[t]);
+            if (it != used.end()) { busy |= it->second; }
+         }
+         int col = 0;
+         while (col < 64 && ((busy >> col) & 1ULL)) { col++; }
+         MFEM_VERIFY(col < 64, "more than 64 colours in the element list");
+         colour[i] = col;
+         ncol = std::max(ncol, col + 1);
+         for (int t = op.in_offsets[i]; t < op.in_offsets[i + 1]; t++)
+         {
+            used[op.in_idx[t]] |= (1ULL << col);
+         }
+      }
+      op.colour_offsets.SetSize(ncol + 1);
+      op.colour_offsets = 0;
+      for (int i = 0; i < NL; i++) { op.colour_offsets[colour[i] + 1]++; }
+      op.colour_offsets.PartialSum();
+      op.colour_order.SetSize(NL);
+      Array<int> fill(op.colour_offsets);
+      for (int i = 0; i < NL; i++) { op.colour_order[fill[colour[i]]++] = i; }
+   }
+}
+
+void DarcyReconstructionOperator::GetElementMatrix(int i, DenseMatrix &Ri,
+                                                   Vector &ci, Array<int> &in,
+                                                   Array<int> &out) const
+{
+   // HostRead() pointers throughout: the kernels may have read these on the
+   // device, and a raw [] after that faults under Device("debug").
+   const int *io = in_offsets.HostRead(), *oo = out_offsets.HostRead();
+   const int *ro = R_offsets.HostRead();
+   const int *ii = in_idx.HostRead(), *oi = out_idx.HostRead();
+   const int ni = io[i + 1] - io[i];
+   const int no = oo[i + 1] - oo[i];
+   const real_t *Rd = R.HostRead();
+   Ri.SetSize(no, ni);
+   std::copy(Rd + ro[i], Rd + ro[i] + no * ni, Ri.Data());
+   ci.SetSize(no);
+   const real_t *cd = c.HostRead();
+   std::copy(cd + oo[i], cd + oo[i] + no, ci.GetData());
+   in.SetSize(ni);
+   out.SetSize(no);
+   for (int t = 0; t < ni; t++) { in[t] = ii[io[i] + t]; }
+   for (int t = 0; t < no; t++) { out[t] = oi[oo[i] + t]; }
+}
+
+/** y = R x + c over the listed elements, one thread per output entry; a free
+    function, for the nvcc reason on TransposeBlocksScaled(). */
+static void HDGReconOpMult(int NL, int n_u, int n_p, int n_us,
+                           const Array<int> &in_off, const Array<int> &out_off,
+                           const Array<int> &R_off, const Array<int> &in_idx,
+                           const Array<int> &out_idx, const Vector &R,
+                           const Vector &c, const Vector &xu, const Vector &xp,
+                           const Vector &xr, Vector &us, Vector &ps)
+{
+   const int nout = out_off.HostRead()[NL];
+   // The element of each output entry, for the flat thread index.
+   Array<int> out_el(nout);
+   {
+      const int *oo = out_off.HostRead();
+      for (int i = 0; i < NL; i++)
+      {
+         for (int t = oo[i]; t < oo[i + 1]; t++) { out_el[t] = i; }
+      }
+   }
+   const int *d_io = in_off.Read(), *d_oo = out_off.Read();
+   const int *d_ro = R_off.Read(), *d_in = in_idx.Read();
+   const int *d_out = out_idx.Read(), *d_oe = out_el.Read();
+   const real_t *d_R = R.Read(), *d_c = c.Read();
+   const real_t *d_xu = xu.Read(), *d_xp = xp.Read(), *d_xr = xr.Read();
+   real_t *d_us = us.ReadWrite(), *d_ps = ps.ReadWrite();
+   const int nu = n_u, np = n_p, nus = n_us;
+   mfem::forall(nout, [=] MFEM_HOST_DEVICE (int t)
+   {
+      const int i = d_oe[t];
+      const int r = t - d_oo[i];
+      const int no = d_oo[i + 1] - d_oo[i];
+      const int i0 = d_io[i], ni = d_io[i + 1] - i0;
+      const real_t *Ri = d_R + d_ro[i];
+      real_t y = d_c[t];
+      for (int j = 0; j < ni; j++)
+      {
+         const int k = d_in[i0 + j];
+         const real_t xk = (k < nu) ? d_xu[k] : (k < nu + np) ? d_xp[k - nu]
+                           : d_xr[k - nu - np];
+         y += Ri[r + no * j] * xk;
+      }
+      const int o = d_out[t];
+      if (o < nus) { d_us[o] = y; }
+      else { d_ps[o - nus] = y; }
+   });
+}
+
+/** g += R^T w over the elements of one colour, one thread per input entry;
+    within a colour no two elements share an input, so the += is exclusive. */
+static void HDGReconOpMultTransposeColour(int nt, const Array<int> &tlist,
+                                          int t0, int n_u, int n_p, int n_us,
+                                          const Array<int> &in_el,
+                                          const Array<int> &in_off,
+                                          const Array<int> &out_off,
+                                          const Array<int> &R_off,
+                                          const Array<int> &in_idx,
+                                          const Array<int> &out_idx,
+                                          const Vector &R, const Vector &wu,
+                                          const Vector &wp, Vector &gu,
+                                          Vector &gp, Vector &gr)
+{
+   const int *d_tl = tlist.Read(), *d_ie = in_el.Read();
+   const int *d_io = in_off.Read(), *d_oo = out_off.Read();
+   const int *d_ro = R_off.Read(), *d_in = in_idx.Read(), *d_out = out_idx.Read();
+   const real_t *d_R = R.Read(), *d_wu = wu.Read(), *d_wp = wp.Read();
+   real_t *d_gu = gu.ReadWrite(), *d_gp = gp.ReadWrite(), *d_gr = gr.ReadWrite();
+   const int nu = n_u, np = n_p, nus = n_us, base = t0;
+   mfem::forall(nt, [=] MFEM_HOST_DEVICE (int s)
+   {
+      const int t = d_tl[base + s];
+      const int i = d_ie[t];
+      const int j = t - d_io[i];
+      const int o0 = d_oo[i], no = d_oo[i + 1] - o0;
+      const real_t *Ri = d_R + d_ro[i];
+      real_t g = 0.0;
+      for (int r = 0; r < no; r++)
+      {
+         const int o = d_out[o0 + r];
+         const real_t w = (o < nus) ? d_wu[o] : d_wp[o - nus];
+         g += Ri[r + no * j] * w;
+      }
+      const int k = d_in[t];
+      if (k < nu) { d_gu[k] += g; }
+      else if (k < nu + np) { d_gp[k - nu] += g; }
+      else { d_gr[k - nu - np] += g; }
+   });
+}
+
+void DarcyReconstructionOperator::Mult(const BlockVector &sol,
+                                       const Vector &sol_r, Vector &us,
+                                       Vector &ps) const
+{
+   MFEM_VERIFY(sol.GetBlock(0).Size() == n_u && sol.GetBlock(1).Size() == n_p
+               && sol_r.Size() == n_r && us.Size() == n_us && ps.Size() == n_ps,
+               "DarcyReconstructionOperator::Mult(): sizes differ from the "
+               "state it was built at");
+   sol.SyncToBlocks();
+   HDGReconOpMult(elems.Size(), n_u, n_p, n_us, in_offsets, out_offsets,
+                  R_offsets, in_idx, out_idx, R, c, sol.GetBlock(0),
+                  sol.GetBlock(1), sol_r, us, ps);
+}
+
+void DarcyReconstructionOperator::MultTranspose(const Vector &w_us,
+                                                const Vector &w_ps,
+                                                BlockVector &g_sol,
+                                                Vector &g_r) const
+{
+   MFEM_VERIFY(w_us.Size() == n_us && w_ps.Size() == n_ps
+               && g_sol.GetBlock(0).Size() == n_u
+               && g_sol.GetBlock(1).Size() == n_p && g_r.Size() == n_r,
+               "DarcyReconstructionOperator::MultTranspose(): sizes differ "
+               "from the state it was built at");
+   const int NL = elems.Size();
+   Vector &gu = g_sol.GetBlock(0), &gp = g_sol.GetBlock(1);
+   gu.UseDevice(true);
+   gp.UseDevice(true);
+   g_r.UseDevice(true);
+   gu = 0.0;
+   gp = 0.0;
+   g_r = 0.0;
+   // The input entries colour by colour, and the element of each. Through
+   // HostRead() pointers: Mult()'s kernel may have read these on the device,
+   // and a raw [] after that faults under Device("debug").
+   const int *io = in_offsets.HostRead();
+   const int *co = colour_offsets.HostRead(), *cord = colour_order.HostRead();
+   Array<int> tlist(io[NL]), in_el(io[NL]), toffs(1);
+   toffs[0] = 0;
+   {
+      int n = 0;
+      for (int col = 0; col + 1 < colour_offsets.Size(); col++)
+      {
+         for (int q = co[col]; q < co[col + 1]; q++)
+         {
+            const int i = cord[q];
+            for (int t = io[i]; t < io[i + 1]; t++)
+            {
+               tlist[n++] = t;
+               in_el[t] = i;
+            }
+         }
+         toffs.Append(n);
+      }
+   }
+   for (int col = 0; col + 1 < toffs.Size(); col++)
+   {
+      const int nt = toffs[col + 1] - toffs[col];
+      if (nt == 0) { continue; }
+      HDGReconOpMultTransposeColour(nt, tlist, toffs[col], n_u, n_p, n_us,
+                                    in_el, in_offsets, out_offsets, R_offsets,
+                                    in_idx, out_idx, R, w_us, w_ps, gu, gp,
+                                    g_r);
+   }
+   g_sol.SyncFromBlocks();
 }
 
 }

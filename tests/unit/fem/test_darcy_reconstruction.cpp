@@ -2064,3 +2064,225 @@ TEST_CASE("The batched reconstruction refines as the per-element one does",
    d -= plain.p_s[1];
    CHECK(d.Normlinf() > 0.0);
 }
+
+namespace darcy_recon_operator
+{
+
+/// A solved problem on a skewed mesh, kept alive for its forms and fields.
+struct Solved
+{
+   Mesh mesh;
+   L2_FECollection u_coll, p_coll;
+   DG_Interface_FECollection t_coll;
+   FiniteElementSpace fes_u, fes_p, fes_t;
+   FunctionCoefficient R;
+   Vector vdir;
+   VectorConstantCoefficient vel;
+   FunctionCoefficient g;
+   DarcyForm darcy;
+   Array<int> bdr, ess;
+   BlockVector x;
+   Vector X;
+
+   Solved(Element::Type et, int order, bool convection)
+      : mesh(Mesh::MakeCartesian2D(5, 4, et, true, 1.0, 1.0)),
+        u_coll(order, 2), p_coll(order, 2), t_coll(order, 2),
+        fes_u((Skew(mesh), &mesh), &u_coll, 2), fes_p(&mesh, &p_coll),
+        fes_t(&mesh, &t_coll),
+        R([](const Vector &xx) { return 1.0 + 0.5 * xx(0); }),
+   vdir(2), vel((vdir(0) = 0.7, vdir(1) = -0.4, vdir)),
+   g([](const Vector &xx) { return std::sin(2.0 * xx(0)) + xx(1); }),
+   darcy(&fes_u, &fes_p)
+   {
+      darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(R));
+      MixedBilinearForm *B = darcy.GetFluxDivForm();
+      B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+      B->AddInteriorFaceIntegrator(
+         new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+      bdr.SetSize(mesh.bdr_attributes.Max());
+      bdr = 1;
+      B->AddBdrFaceIntegrator(
+         new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)), bdr);
+      BilinearForm *M_p = darcy.GetPotentialMassForm();
+      if (convection)
+      {
+         M_p->AddDomainIntegrator(new ConservativeConvectionIntegrator(vel));
+      }
+      M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(R, 2.0));
+      M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(R, 2.0), bdr);
+      darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(g));
+
+      darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+      darcy.GetHybridization()->SetEssentialBC(bdr);
+      darcy.Assemble();
+
+      x.Update(darcy.GetOffsets());
+      x = 0.0;
+      OperatorPtr A;
+      Vector RHS;
+      darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+      GSSmoother prec;
+      GMRESSolver lin;
+      lin.SetKDim(500);
+      lin.SetMaxIter(5000);
+      lin.SetRelTol(1e-14);
+      lin.SetAbsTol(1e-16);
+      lin.SetPreconditioner(prec);
+      lin.SetOperator(*A);
+      lin.Mult(RHS, X);
+      REQUIRE(lin.GetConverged());
+      darcy.RecoverFEMSolution(X, x);
+   }
+
+   static Mesh &Skew(Mesh &m)
+   {
+      m.Transform([](const Vector &a, Vector &b)
+      {
+         b = a;
+         b(0) += 0.11 * a(1);
+         b(1) += 0.05 * a(0) * a(0);
+      });
+      return m;
+   }
+
+   /// Five elements, two pairs of them neighbours.
+   Array<int> List() const
+   {
+      Array<int> l;
+      const int NE = mesh.GetNE();
+      for (int z : {0, 1, NE / 2, NE / 2 + 1, NE - 1}) { l.Append(z); }
+      return l;
+   }
+};
+
+/// max |a - b| over @a idx (stacked [first | second] storage indices), and
+/// the largest |b| there.
+void Diff(const Vector &a1, const Vector &a2, const Vector &b1,
+          const Vector &b2, const Array<int> &idx, real_t &d, real_t &s)
+{
+   d = 0.0;
+   s = 0.0;
+   const int n1 = a1.Size();
+   for (int k : idx)
+   {
+      const real_t a = (k < n1) ? a1(k) : a2(k - n1);
+      const real_t b = (k < n1) ? b1(k) : b2(k - n1);
+      d = std::max(d, std::abs(a - b));
+      s = std::max(s, std::abs(b));
+   }
+}
+
+} // namespace darcy_recon_operator
+
+/**
+ * @brief The reconstruction restricted to a list of elements, and as an
+ * explicit element-local operator with its transpose.
+ *
+ * ReconstructElements() must give, on the listed elements, what
+ * Reconstruct() gives there. BuildReconstructionOperator()'s R x + c must
+ * reproduce it at the state and, the map being affine, at another state; and
+ * MultTranspose() must be the adjoint of R's linear part: <w, R a> =
+ * <R^T w, a> for random a and w. The list holds two pairs of neighbours, so
+ * the transpose's colouring has collisions to keep apart. With convection the
+ * total flux is q + v p, affine in the state.
+ */
+TEST_CASE("The reconstruction restricted to elements and its transpose",
+          "[DarcyForm][Reconstruction]")
+{
+   using namespace darcy_recon_operator;
+   const auto et = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+   const int order = GENERATE(0, 1, 2);
+   const bool convection = GENERATE(false, true);
+   CAPTURE(et, order, convection);
+
+   Solved S(et, order, convection);
+   const Array<int> list = S.List();
+
+   GridFunction ut, us, ps, trs;
+   S.darcy.Reconstruct(S.x, S.X, ut, us, ps, trs);
+
+   // The output indices of the list, stacked [u* | p*].
+   Array<int> out, vd;
+   for (int z : list)
+   {
+      us.FESpace()->GetElementVDofs(z, vd);
+      for (int v : vd) { out.Append(v >= 0 ? v : -1 - v); }
+      ps.FESpace()->GetElementVDofs(z, vd);
+      for (int v : vd) { out.Append(us.Size() + (v >= 0 ? v : -1 - v)); }
+   }
+
+   SECTION("restricted reconstruction")
+   {
+      GridFunction ut2, us2, ps2, trs2;
+      S.darcy.ReconstructElements(S.x, S.X, list, ut2, us2, ps2, trs2);
+      real_t d, s;
+      Diff(us2, ps2, us, ps, out, d, s);
+      REQUIRE(s > 0.0);
+      CHECK(d <= 1e-14 * s);
+   }
+
+   SECTION("operator, forward and transposed")
+   {
+      GridFunction ut3, us3, ps3, trs3;
+      DarcyReconstructionOperator op;
+      S.darcy.BuildReconstructionOperator(S.x, S.X, list, ut3, us3, ps3, trs3,
+                                          op);
+      REQUIRE(op.GetElements().Size() == list.Size());
+
+      // At the state.
+      Vector y_u(us.Size()), y_p(ps.Size());
+      y_u = 0.0;
+      y_p = 0.0;
+      op.Mult(S.x, S.X, y_u, y_p);
+      real_t d, s;
+      Diff(y_u, y_p, us, ps, out, d, s);
+      REQUIRE(s > 0.0);
+      CHECK(d <= 1e-11 * s);
+
+      // At another state: the map is affine, so R x + c is exact there too.
+      BlockVector x2(S.darcy.GetOffsets());
+      Vector X2(S.X.Size());
+      for (int i = 0; i < x2.Size(); i++) { x2(i) = S.x(i) + std::sin(0.31 * i); }
+      for (int i = 0; i < X2.Size(); i++) { X2(i) = S.X(i) + std::cos(0.17 * i); }
+      GridFunction ut4, us4, ps4, trs4;
+      S.darcy.Reconstruct(x2, X2, ut4, us4, ps4, trs4);
+      op.Mult(x2, X2, y_u, y_p);
+      Diff(y_u, y_p, us4, ps4, out, d, s);
+      REQUIRE(s > 0.0);
+      CHECK(d <= 1e-10 * s);
+
+      // The transpose of the linear part: <w, R a> = <R^T w, a>.
+      BlockVector a(S.darcy.GetOffsets()), zero(S.darcy.GetOffsets());
+      Vector ar(S.X.Size()), zr(S.X.Size());
+      for (int i = 0; i < a.Size(); i++) { a(i) = std::cos(0.7 * i + 0.2); }
+      for (int i = 0; i < ar.Size(); i++) { ar(i) = std::sin(0.43 * i); }
+      zero = 0.0;
+      zr = 0.0;
+      Vector ra_u(us.Size()), ra_p(ps.Size()), c_u(us.Size()), c_p(ps.Size());
+      ra_u = 0.0;
+      ra_p = 0.0;
+      c_u = 0.0;
+      c_p = 0.0;
+      op.Mult(a, ar, ra_u, ra_p);
+      op.Mult(zero, zr, c_u, c_p);
+      ra_u -= c_u;
+      ra_p -= c_p;
+      Vector w_u(us.Size()), w_p(ps.Size());
+      for (int i = 0; i < w_u.Size(); i++) { w_u(i) = std::sin(1.3 * i + 0.4); }
+      for (int i = 0; i < w_p.Size(); i++) { w_p(i) = std::cos(0.9 * i); }
+      real_t lhs = 0.0, lscale = 0.0;
+      for (int k : out)
+      {
+         const real_t w = (k < us.Size()) ? w_u(k) : w_p(k - us.Size());
+         const real_t r = (k < us.Size()) ? ra_u(k) : ra_p(k - us.Size());
+         lhs += w * r;
+         lscale += std::abs(w * r);
+      }
+      BlockVector g(S.darcy.GetOffsets());
+      Vector gr(S.X.Size());
+      op.MultTranspose(w_u, w_p, g, gr);
+      const real_t rhs = (g * a) + (gr * ar);
+      REQUIRE(lscale > 0.0);
+      CHECK(std::abs(lhs - rhs) <= 1e-12 * lscale);
+   }
+}

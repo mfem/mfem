@@ -5165,6 +5165,20 @@ public:
    void ReconstructTotalFlux(const BlockVector &sol, const Vector &sol_r,
                              total_flux_sys_fun ut_fx, GridFunction &ut) const;
 
+   /** @brief ReconstructTotalFlux() on the faces in @a face_list and the
+       interiors of the elements in @a elem_list only; every other dof of
+       @a ut is left as it was. A null list means all of them, which is
+       ReconstructTotalFlux() itself.
+
+       An element's interior dofs are computed from its face dofs, so a call
+       that fills an element's interior must also list (or have already
+       filled) that element's faces. This is what
+       DarcyForm::BuildReconstructionOperator() probes element by element. */
+   void ReconstructTotalFluxOn(const BlockVector &sol, const Vector &sol_r,
+                               total_flux_sys_fun ut_fx, GridFunction &ut,
+                               const Array<int> *face_list,
+                               const Array<int> *elem_list) const;
+
    /** @brief Whether ReconstructTotalFluxBatched() can serve @a fes_ut.
 
        AssemblyMode::Batched; serial; a flux constraint
