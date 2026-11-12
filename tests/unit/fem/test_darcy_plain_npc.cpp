@@ -214,6 +214,35 @@ TEST_CASE("The caller-integrand NPC route solves what the element loop solves",
    REQUIRE(r.worst_y < 1e-10 * r.scale_y);
 }
 
+/** meq's cut elements: the caller's integrand returns zero on a mixed list of
+    elements, and their contributions -- integrated by the caller on rules of
+    its own -- come in as NPCResidual()'s @a rows and NPCGradient()'s
+    @a blocks. Against the element loop over the whole law: the batched
+    route (arm 0), the element loop with the integrator leaving the listed
+    elements out (arm 1), and the batched route through the overloads that
+    also take a stabilization callable (arm 2). The list holds neighbours,
+    so a term misplaced by one element cannot hide. Without the term the
+    answers must move, or the comparison would pass on a term never added. */
+TEST_CASE("The caller's element-local term reproduces the element loop",
+          "[DarcyHybridization][NPC][Batched][GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const int arm = GENERATE(0, 1, 2);
+   CAPTURE(order, arm);
+   const darcy_plain_npc::CallerTermOutcome t =
+      darcy_plain_npc::CallerElementTerm(order, arm);
+   CAPTURE(t.worst_r, t.scale_r, t.worst_g, t.scale_g, t.without_r,
+           t.without_g);
+   REQUIRE(t.batched == (arm != 1));
+   REQUIRE(t.nonfinite == 0);
+   REQUIRE(t.scale_r > 0.0);
+   REQUIRE(t.scale_g > 0.0);
+   CHECK(t.worst_r < 1e-10 * t.scale_r);
+   CHECK(t.worst_g < 1e-10 * t.scale_g);
+   CHECK(t.without_r > 1e-4 * t.scale_r);
+   CHECK(t.without_g > 1e-4 * t.scale_g);
+}
+
 /** AddNextGradientCorrection(), asked for by meq for the border fold of their
     bordered Newton. Their fold was a row added inside their integrator's
     AssembleElementGrad(), so the arbiter is exactly that integrator. The

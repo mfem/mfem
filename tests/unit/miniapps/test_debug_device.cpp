@@ -3370,6 +3370,26 @@ TEST_CASE("The batched local refinement under a device", "[DebugDevice]")
    CHECK(RelDiff(refined, serial_refined) < 1e-13);
 }
 
+/** The caller's element-local term (meq's cut elements) under
+    Device("debug"): the two device adds -- into the batched residual's rows
+    and into D -- and their reads of the caller's arrays. See the unit case
+    "The caller's element-local term reproduces the element loop". */
+TEST_CASE("The caller's element-local term under a device", "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   const int arm = GENERATE(0, 2);
+   CAPTURE(order, arm);
+   const darcy_plain_npc::CallerTermOutcome t =
+      darcy_plain_npc::CallerElementTerm(order, arm);
+   CAPTURE(t.worst_r, t.scale_r, t.worst_g, t.scale_g);
+   REQUIRE(t.batched);
+   REQUIRE(t.nonfinite == 0);
+   CHECK(t.worst_r < 1e-10 * t.scale_r);
+   CHECK(t.worst_g < 1e-10 * t.scale_g);
+   CHECK(t.without_r > 1e-4 * t.scale_r);
+   CHECK(t.without_g > 1e-4 * t.scale_g);
+}
+
 int main(int argc, char *argv[])
 {
    Device device("debug");

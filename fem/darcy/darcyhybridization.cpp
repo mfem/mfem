@@ -6175,6 +6175,127 @@ void DarcyHybridization::NonlinearGradientFinish() const
 }
 
 // ---------------------------------------------------------------------------
+// The caller's element-local term (meq's cut elements). See NPCResidual() and
+// NPCGradient() with @a elements.
+
+namespace
+{
+
+/** @brief Check a term's element list on the host: every entry in range,
+    none twice (the batched add gives each listed element's block to one
+    thread, and a repeat would race), and each with @a nd potential dofs. */
+void HDGCheckElementTerm(const FiniteElementSpace &fes_p,
+                         const Array<int> &elements, int nd)
+{
+   const int NE = fes_p.GetNE();
+   const int *el = elements.HostRead();
+   Array<bool> seen(NE);
+   seen = false;
+   for (int k = 0; k < elements.Size(); k++)
+   {
+      const int e = el[k];
+      MFEM_VERIFY(e >= 0 && e < NE, "element term: element " << e
+                  << " is not one of the " << NE << " local elements");
+      MFEM_VERIFY(!seen[e], "element term: element " << e
+                  << " is listed twice");
+      seen[e] = true;
+      const int nde = fes_p.GetFE(e)->GetDof() * fes_p.GetVDim();
+      MFEM_VERIFY(nde == nd, "element term: element " << e << " has " << nde
+                  << " potential dofs against the term's " << nd);
+   }
+}
+
+/** @brief `dst[el[k]*stride + j] += src[k*stride + j]` for every listed
+    element: one element's block per k. The elements are distinct, so no
+    two threads write one entry. A free function and not a member: nvcc
+    refuses an extended lambda inside a private member function. */
+void HDGAddElementBlocks(int n, int stride, const Array<int> &el,
+                         const Vector &src, Vector &dst)
+{
+   const int *d_el = el.Read();
+   const real_t *d_src = src.Read();
+   real_t *d_dst = dst.ReadWrite();
+   mfem::forall(n * stride, [=] MFEM_HOST_DEVICE (int i)
+   {
+      const int k = i / stride, j = i - k * stride;
+      d_dst[d_el[k] * stride + j] += d_src[i];
+   });
+}
+
+} // anonymous namespace
+
+void DarcyHybridization::AddElementTermRows(const Array<int> &elements,
+                                            const Vector &rows, bool batched,
+                                            BlockVector &r) const
+{
+   const int n = elements.Size();
+   if (n == 0) { return; }
+   const int nd = rows.Size() / n;
+   MFEM_VERIFY(nd > 0 && rows.Size() == nd * n, "element term: "
+               << rows.Size() << " row values for " << n << " elements");
+   HDGCheckElementTerm(fes_p, elements, nd);
+
+   if (batched)
+   {
+      // Into the per-element rows the kernel has just written and
+      // NonlinearResidualFinish() is about to scatter: on the device, where
+      // they are.
+      ResidualCache &rc = const_cast<ResidualCache&>(*res_cache);
+      MFEM_VERIFY(rc.nd == nd, "element term: " << nd << " rows per element"
+                  << " against the batched route's " << rc.nd);
+      HDGAddElementBlocks(n, nd, elements, rows, rc.rp_all);
+      return;
+   }
+
+   // After the element loop, which has added each element's rows through
+   // AddElementVector() on the host: the same, through the same block.
+   Vector &rp = r.GetBlock(1);
+   const real_t *h = rows.HostRead();
+   Array<int> vdofs;
+   for (int k = 0; k < n; k++)
+   {
+      fes_p.GetElementVDofs(elements[k], vdofs);
+      const Vector v(const_cast<real_t*>(h) + k * nd, nd);
+      rp.AddElementVector(vdofs, v);
+   }
+}
+
+void DarcyHybridization::AddElementTermBlocks(const Array<int> &elements,
+                                              const Vector &blocks,
+                                              bool batched)
+{
+   const int n = elements.Size();
+   if (n == 0) { return; }
+   const int nd2 = blocks.Size() / n;
+   const int nd = int(std::lround(std::sqrt(real_t(nd2))));
+   MFEM_VERIFY(nd > 0 && nd * nd == nd2 && blocks.Size() == nd2 * n,
+               "element term: " << blocks.Size() << " block values for "
+               << n << " elements are not n square blocks");
+   HDGCheckElementTerm(fes_p, elements, nd);
+
+   if (batched)
+   {
+      // D as NonlinearGradientBatched() left it, the linear part added and
+      // nothing factored yet; ReducedGradient() factors it next. Laid out
+      // `nd*nd*e` there (NonlinearGradientPrepare()'s assertion).
+      MFEM_VERIFY(Df_data.Size() == nd2 * fes_p.GetNE(), "element term: D"
+                  << " is " << Df_data.Size() << " long against "
+                  << nd2 * fes_p.GetNE());
+      HDGAddElementBlocks(n, nd2, elements, blocks, Df_data);
+      return;
+   }
+
+   // The element loop assembles D inside ReducedGradient(), so the blocks
+   // join the queue that is applied there, between assembly and factoring.
+   const real_t *h = blocks.HostRead();
+   for (int k = 0; k < n; k++)
+   {
+      const DenseMatrix dD(const_cast<real_t*>(h) + k * nd2, nd, nd);
+      AddNextGradientCorrection(elements[k], dD);
+   }
+}
+
+// ---------------------------------------------------------------------------
 // The caller's face stabilization seam. See CanBatchFaceStabilization().
 //
 // The kernels are free functions and not members: nvcc refuses an extended
