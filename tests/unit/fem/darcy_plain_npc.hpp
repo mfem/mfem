@@ -13,6 +13,7 @@
 #define MFEM_UNIT_FEM_DARCY_PLAIN_NPC_HPP
 
 #include "mfem.hpp"
+#include <vector>
 
 /** @file The PLAIN NPC path -- every batched mode left at its default -- with
     an answer that is arithmetic rather than a second run of the same code.
@@ -815,6 +816,273 @@ inline CallerGradientOutcome CallerGradient(int order,
    return out;
 }
 
+
+/// What the caller's element-local term gave against the element loop.
+struct CallerTermOutcome
+{
+   bool batched{};          ///< both batched routes taken
+   real_t worst_r{}, scale_r{}, worst_g{}, scale_g{};
+   real_t without_r{}, without_g{};   ///< the same route, the list emptied
+   int nonfinite{};
+};
+
+/** @brief CallerCubicNLF leaving out the listed elements, on a rule it keeps
+    to itself: Integrator::GetIntRule() is null, so the batched route
+    declines and the element loop runs. The element loop's side of a term:
+    the integrator leaves out what the caller's integrand leaves out. */
+class CallerCubicSkipNLF : public NonlinearFormIntegrator
+{
+   const real_t c;
+   const IntegrationRule &rule;
+   const std::vector<char> &skip;
+public:
+   CallerCubicSkipNLF(real_t c_, const IntegrationRule &ir,
+                      const std::vector<char> &skip_)
+      : c(c_), rule(ir), skip(skip_) { }
+   void AssembleElementVector(const FiniteElement &el, ElementTransformation &Tr,
+                              const Vector &elfun, Vector &elvect) override
+   {
+      const int nd = el.GetDof();
+      Vector shape(nd);
+      elvect.SetSize(nd);
+      elvect = 0.0;
+      if (skip[Tr.ElementNo]) { return; }
+      for (int q = 0; q < rule.GetNPoints(); q++)
+      {
+         const IntegrationPoint &ip = rule.IntPoint(q);
+         Tr.SetIntPoint(&ip);
+         el.CalcShape(ip, shape);
+         elvect.Add(ip.weight * Tr.Weight() * CallerLaw(shape * elfun, c), shape);
+      }
+   }
+   void AssembleElementGrad(const FiniteElement &el, ElementTransformation &Tr,
+                            const Vector &elfun, DenseMatrix &elmat) override
+   {
+      const int nd = el.GetDof();
+      Vector shape(nd);
+      elmat.SetSize(nd);
+      elmat = 0.0;
+      if (skip[Tr.ElementNo]) { return; }
+      for (int q = 0; q < rule.GetNPoints(); q++)
+      {
+         const IntegrationPoint &ip = rule.IntPoint(q);
+         Tr.SetIntPoint(&ip);
+         el.CalcShape(ip, shape);
+         AddMult_a_VVt(ip.weight * Tr.Weight() * CallerDLaw(shape * elfun, c),
+                       shape, elmat);
+      }
+   }
+};
+
+/** @brief meq's cut-element shape: the caller's integrand returning ZERO on
+    a mixed list of elements, and those elements' contributions handed in as
+    NPCResidual()'s @a rows and NPCGradient()'s @a blocks -- against the
+    element loop over the whole law on the same discrete problem.
+
+    @a arm 0 is the batched route; 1 the element loop (the integrator leaving
+    the listed elements out, so the batched route declines); 2 the batched
+    route through the overloads that take a stabilization callable (the
+    fixture has no live face constraint, so it is never called). The term is
+    computed on the host, per listed element, by the full law's integrator at
+    the state -- what a caller's own rule on that element would give. */
+inline CallerTermOutcome CallerElementTerm(int order, int arm)
+{
+   const real_t c = 0.35;
+   const int n = 4, dim = 2;
+   const Array<int> list({0, 5, 6, 10, 15});
+   std::vector<char> skip(n * n, 0);
+   for (int e : list) { skip[e] = 1; }
+   const IntegrationRule &ir = IntRules.Get(Geometry::SQUARE, 2 * order + 3);
+
+   struct Fx
+   {
+      std::unique_ptr<Mesh> mesh;
+      std::unique_ptr<L2_FECollection> u_coll, p_coll;
+      std::unique_ptr<DG_Interface_FECollection> t_coll;
+      std::unique_ptr<FiniteElementSpace> Vh, Wh, Mh;
+      std::unique_ptr<DarcyForm> darcy;
+      ConstantCoefficient one{1.0}, src{1.0};
+      DarcyHybridization *dh{nullptr};
+      std::unique_ptr<BlockVector> b, x;
+      Vector x_tr;
+   };
+   // kind 0: the whole law on the rule (the reference, and the batched
+   // arms); kind 1: the law leaving the listed elements out, no rule.
+   auto build = [&](Fx &F, int kind)
+   {
+      F.mesh.reset(new Mesh(Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL,
+                                                  false, 0.8, 1.2)));
+      F.u_coll.reset(new L2_FECollection(order, dim, BasisType::GaussLobatto));
+      F.p_coll.reset(new L2_FECollection(order, dim));
+      F.t_coll.reset(new DG_Interface_FECollection(order, dim));
+      F.Vh.reset(new FiniteElementSpace(F.mesh.get(), F.u_coll.get(), dim));
+      F.Wh.reset(new FiniteElementSpace(F.mesh.get(), F.p_coll.get()));
+      F.Mh.reset(new FiniteElementSpace(F.mesh.get(), F.t_coll.get()));
+      F.darcy.reset(new DarcyForm(F.Vh.get(), F.Wh.get()));
+      F.darcy->GetPotentialRHS()->AddDomainIntegrator(
+         new DomainLFIntegrator(F.src));
+      F.darcy->GetFluxDivForm()->AddDomainIntegrator(
+         new VectorDivergenceIntegrator());
+      F.darcy->GetFluxDivForm()->AddBdrFaceIntegrator(
+         new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+      F.darcy->GetFluxMassForm()->AddDomainIntegrator(
+         new VectorMassIntegrator(F.one));
+      if (kind == 0)
+      {
+         F.darcy->GetPotentialMassNonlinearForm()->AddDomainIntegrator(
+            new CallerCubicNLF(c, &ir));
+      }
+      else
+      {
+         F.darcy->GetPotentialMassNonlinearForm()->AddDomainIntegrator(
+            new CallerCubicSkipNLF(c, ir, skip));
+      }
+      BilinearForm *M_p = F.darcy->GetPotentialMassForm();
+      M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+      M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+      Array<int> ess_flux;
+      F.darcy->EnableHybridization(F.Mh.get(), new NormalTraceJumpIntegrator(),
+                                   ess_flux);
+      F.dh = F.darcy->GetHybridization();
+      F.dh->EnableNPC();
+      Array<int> all(F.mesh->bdr_attributes.Max());
+      all = 1;
+      F.dh->SetEssentialBC(all);
+      F.darcy->Assemble();
+      F.darcy->Finalize();
+      F.b.reset(new BlockVector(F.darcy->GetOffsets()));
+      *F.b = 0.0;
+      F.darcy->GetPotentialRHS()->Assemble();
+      F.b->GetBlock(1) += *F.darcy->GetPotentialRHS();
+      F.b->GetBlock(1).SyncAliasMemory(*F.b);
+      F.x.reset(new BlockVector(F.darcy->GetOffsets()));
+      for (int i = 0; i < F.x->Size(); i++)
+      { (*F.x)(i) = std::sin(0.71 * i + 0.5) + 0.5 * std::cos(0.113 * i); }
+      F.x_tr.SetSize(F.Mh->GetVSize());
+      for (int i = 0; i < F.x_tr.Size(); i++)
+      { F.x_tr(i) = std::sin(0.71 * i + 2.1) + 0.5 * std::cos(0.113 * i); }
+   };
+   const int kind = (arm == 1) ? 1 : 0;
+   Fx ref, tst, emp;
+   build(ref, 0);
+   build(tst, kind);
+   build(emp, kind);
+
+   // The term, on the host, before any route has touched the state: the
+   // whole law's integrator on each listed element, at the state.
+   const int nd = ref.Wh->GetFE(0)->GetDof();
+   Vector rows(nd * list.Size()), blocks(nd * nd * list.Size());
+   {
+      CallerCubicNLF law(c, &ir);
+      Array<int> vd;
+      Vector pe, re;
+      DenseMatrix ge;
+      for (int k = 0; k < list.Size(); k++)
+      {
+         const int e = list[k];
+         ref.Wh->GetElementVDofs(e, vd);
+         ref.x->GetBlock(1).GetSubVector(vd, pe);
+         ElementTransformation &T = *ref.mesh->GetElementTransformation(e);
+         law.AssembleElementVector(*ref.Wh->GetFE(e), T, pe, re);
+         law.AssembleElementGrad(*ref.Wh->GetFE(e), T, pe, ge);
+         for (int i = 0; i < nd; i++) { rows(k * nd + i) = re(i); }
+         for (int i = 0; i < nd * nd; i++)
+         { blocks(k * nd * nd + i) = ge.GetData()[i]; }
+      }
+   }
+
+   Array<int> mark(n * n);
+   for (int e = 0; e < n * n; e++) { mark[e] = skip[e]; }
+   const int *mk = mark.Read();
+   auto f = [c, mk] MFEM_HOST_DEVICE (int e, int, real_t, real_t, real_t u)
+   { return mk[e] ? real_t(0) : CallerLaw(u, c); };
+   auto g = [c, mk] MFEM_HOST_DEVICE (int e, int, real_t, real_t, real_t u)
+   { return mk[e] ? real_t(0) : CallerDLaw(u, c); };
+   auto tau = [] MFEM_HOST_DEVICE (const HDGFacePoint &, real_t *, real_t *)
+   { return real_t(0); };
+   const Array<int> none;
+   const Vector no_rows, no_blocks;
+
+   CallerTermOutcome out;
+   BlockVector r_ref(ref.darcy->GetOffsets()), r_tst(tst.darcy->GetOffsets()),
+               r_emp(emp.darcy->GetOffsets());
+   Vector rt_ref, rt_tst, rt_emp;
+   ref.dh->NPCResidual(*ref.b, *ref.x, ref.x_tr, r_ref, rt_ref);
+   if (arm == 2)
+   {
+      tst.dh->NPCResidual(*tst.b, *tst.x, tst.x_tr, r_tst, rt_tst, f, tau,
+                          list, rows);
+      emp.dh->NPCResidual(*emp.b, *emp.x, emp.x_tr, r_emp, rt_emp, f, tau,
+                          none, no_rows);
+   }
+   else
+   {
+      tst.dh->NPCResidual(*tst.b, *tst.x, tst.x_tr, r_tst, rt_tst, f, list,
+                          rows);
+      emp.dh->NPCResidual(*emp.b, *emp.x, emp.x_tr, r_emp, rt_emp, f, none,
+                          no_rows);
+   }
+   auto rdiff = [](const BlockVector &a, const Vector &at, const BlockVector &b,
+                   const Vector &bt, real_t &scale)
+   {
+      const real_t *pa = a.HostRead(), *pb = b.HostRead();
+      const real_t *qa = at.HostRead(), *qb = bt.HostRead();
+      real_t w = 0.;
+      for (int i = 0; i < a.Size(); i++)
+      {
+         w = std::max(w, std::abs(pa[i] - pb[i]));
+         scale = std::max(scale, std::abs(pa[i]));
+      }
+      for (int i = 0; i < at.Size(); i++)
+      {
+         w = std::max(w, std::abs(qa[i] - qb[i]));
+         scale = std::max(scale, std::abs(qa[i]));
+      }
+      return w;
+   };
+   out.nonfinite += r_tst.CheckFinite() + rt_tst.CheckFinite();
+   out.worst_r = rdiff(r_ref, rt_ref, r_tst, rt_tst, out.scale_r);
+   real_t dummy = 0.;
+   out.without_r = rdiff(r_ref, rt_ref, r_emp, rt_emp, dummy);
+   out.batched = tst.dh->CanBatchNonlinearResidual();
+
+   Operator &G_ref = ref.dh->NPCGradient(*ref.x, ref.x_tr);
+   Operator *pG = nullptr;
+   if (arm == 2)
+   { pG = &tst.dh->NPCGradient(*tst.x, tst.x_tr, g, tau, list, blocks); }
+   else { pG = &tst.dh->NPCGradient(*tst.x, tst.x_tr, g, list, blocks); }
+   out.batched = out.batched && tst.dh->CanBatchNonlinearGradient();
+   std::vector<Vector> y_tst(2);
+   for (int k = 0; k < 2; k++)
+   {
+      Vector v(G_ref.Width()), y_ref(G_ref.Height());
+      y_tst[k].SetSize(G_ref.Height());
+      for (int i = 0; i < v.Size(); i++) { v(i) = std::sin(0.3 * i + 1.7 * k); }
+      G_ref.Mult(v, y_ref);
+      pG->Mult(v, y_tst[k]);
+      const real_t *a = y_ref.HostRead(), *b = y_tst[k].HostRead();
+      out.nonfinite += y_tst[k].CheckFinite();
+      for (int i = 0; i < y_ref.Size(); i++)
+      {
+         out.worst_g = std::max(out.worst_g, std::abs(a[i] - b[i]));
+         out.scale_g = std::max(out.scale_g, std::abs(a[i]));
+      }
+   }
+   Operator *pE = nullptr;
+   if (arm == 2)
+   { pE = &emp.dh->NPCGradient(*emp.x, emp.x_tr, g, tau, none, no_blocks); }
+   else { pE = &emp.dh->NPCGradient(*emp.x, emp.x_tr, g, none, no_blocks); }
+   for (int k = 0; k < 2; k++)
+   {
+      Vector v(G_ref.Width()), y_emp(G_ref.Height());
+      for (int i = 0; i < v.Size(); i++) { v(i) = std::sin(0.3 * i + 1.7 * k); }
+      pE->Mult(v, y_emp);
+      const real_t *a = y_tst[k].HostRead(), *b = y_emp.HostRead();
+      for (int i = 0; i < y_emp.Size(); i++)
+      { out.without_g = std::max(out.without_g, std::abs(a[i] - b[i])); }
+   }
+   return out;
+}
 
 /// What meq's whole route gave against the element loop, step by step.
 struct CallerRouteOutcome

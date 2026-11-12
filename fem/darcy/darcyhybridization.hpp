@@ -1991,6 +1991,19 @@ private:
 
    /// The scatter, after the kernel; see NonlinearResidualBatched().
    void NonlinearResidualFinish(BlockVector &r_local, Vector &y) const;
+   /** @brief The caller's element-local term on the residual's potential
+       rows; see NPCResidual() with @a elements. @a batched: added on the
+       device to the batched route's per-element rows, before
+       NonlinearResidualFinish() scatters them; otherwise added to @a r's
+       potential block on the host, after the element loop. */
+   void AddElementTermRows(const Array<int> &elements, const Vector &rows,
+                           bool batched, BlockVector &r) const;
+   /** @brief The same for D, before it is factored; see NPCGradient() with
+       @a elements. @a batched: added on the device to the blocks
+       NonlinearGradientBatched() wrote; otherwise queued as
+       AddNextGradientCorrection() blocks for the element loop. */
+   void AddElementTermBlocks(const Array<int> &elements,
+                             const Vector &blocks, bool batched);
    /// Carry ResidualRowsBatched()'s view flags back to their arrays.
    void SyncResidualViews(const DenseTensor &A, const DenseTensor &B,
                           const DenseTensor &D) const;
@@ -4225,6 +4238,86 @@ public:
       NPCResidualFinish(r_tr_l, r_tr);
    }
 
+   /** @brief NPCResidual() with the caller's integrand AND an element-local
+       term the caller has integrated itself: meq's cut elements.
+
+       @a rows holds, for each of the @a elements (local numbers, distinct),
+       a vector over that element's potential dofs, `rows[k*nd + i]` for the
+       k-th listed element: it is ADDED to the local residual's potential
+       rows exactly as the potential mass integrator's
+       AssembleElementVector() is -- the integrator's element dof order and
+       its sign. The intended use is an integrand @a f that returns zero at
+       a listed element's points and a term that carries that element's
+       contribution on a rule of the caller's own (a cut element's ragged
+       rule), so the uniform kernel keeps every other element.
+
+       **On the batched route the term is added on the device** to the
+       per-element rows before they are scattered: @a rows and @a elements
+       are read with Read(), so device-resident arrays move nothing. On the
+       element loop (where CanBatchNonlinearResidual() declines) it is added
+       on the host after the loop, to the rows the INTEGRATOR produced --
+       so there the integrator must leave out what @a f leaves out, as it
+       must agree with @a f everywhere else. @a elements is read on the
+       host as well, to check it: in range, distinct, and every listed
+       element with `nd = rows.Size() / elements.Size()` potential dofs.
+
+       With @a elements empty this is the overload without them, to the
+       bit. The same term for NPCGradient() is its overload with
+       @a elements, which takes the blocks of the term's derivative. */
+   template <typename Integrand>
+   void NPCResidual(const BlockVector &b, const BlockVector &x,
+                    const Vector &x_tr, BlockVector &r, Vector &r_tr,
+                    Integrand f, const Array<int> &elements,
+                    const Vector &rows)
+   {
+      Vector x_tr_l, r_tr_l;
+      NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
+      HDGNLResidualWork w;
+      if (NonlinearResidualPrepare(x_tr_l, b.GetBlock(0), b.GetBlock(1), w))
+      {
+         HDGNLResidualQuadrature(w, f);
+         AddElementTermRows(elements, rows, true, r);
+         NonlinearResidualFinish(r, r_tr_l);
+      }
+      else
+      {
+         MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
+         AddElementTermRows(elements, rows, false, r);
+      }
+      NPCResidualFinish(r_tr_l, r_tr);
+   }
+
+   /// The overload above with the caller's live face stabilization @a tau.
+   template <typename Integrand, typename Stab>
+   void NPCResidual(const BlockVector &b, const BlockVector &x,
+                    const Vector &x_tr, BlockVector &r, Vector &r_tr,
+                    Integrand f, Stab tau, const Array<int> &elements,
+                    const Vector &rows)
+   {
+      Vector x_tr_l, r_tr_l;
+      NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
+      HDGNLResidualWork w;
+      if (NonlinearResidualPrepare(x_tr_l, b.GetBlock(0), b.GetBlock(1), w,
+                                   true))
+      {
+         HDGNLResidualQuadrature(w, f);
+         HDGFaceStabWork fw;
+         if (FaceStabResidualPrepare(fw))
+         {
+            HDGFaceStabilizationEval(fw, tau);
+            FaceStabResidualFinish();
+         }
+         AddElementTermRows(elements, rows, true, r);
+         NonlinearResidualFinish(r, r_tr_l);
+      }
+      else
+      {
+         MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
+         AddElementTermRows(elements, rows, false, r);
+      }
+      NPCResidualFinish(r_tr_l, r_tr);
+   }
+
    /** @brief The face stabilization's share of NPCResidual()'s @a r and
        @a r_tr, with the stabilization REPLACED by the caller's @a sigma:
        `sigma (u - uhat)` against both test spaces, at the state @a x,
@@ -4350,6 +4443,77 @@ public:
             faces = true;
          }
       }
+      return ReducedGradient(MultNlMode::GradAtFields, x_tr, done, faces);
+   }
+
+   /** @brief NPCGradient() with the caller's derivative AND the derivative
+       of NPCResidual()'s element-local term: meq's cut elements.
+
+       @a blocks holds, for each of the @a elements, a column-major
+       `nd x nd` block, `blocks[k*nd*nd + i + nd*j]` for the k-th listed
+       element: it is ADDED to that element's potential-potential block of
+       the local Jacobian exactly as the potential mass integrator's
+       AssembleElementGrad() is, after the block is assembled and before it
+       is factored -- so the Schur complement, the reduced operator,
+       NPCReduce() and NPCRecover() all see it. Give it the derivative of
+       the @a rows NPCResidual() was given, at the same state.
+
+       **On the batched route the blocks are added on the device**, read
+       with Read(), in one kernel over the list. On the element loop they
+       are queued as AddNextGradientCorrection() blocks (a host copy) and
+       added where those are; the refusals there apply. @a elements is
+       checked on the host as for NPCResidual(). With @a elements empty this
+       is the overload without them, to the bit. */
+   template <typename Integrand>
+   Operator &NPCGradient(const BlockVector &x, const Vector &x_tr, Integrand g,
+                         const Array<int> &elements, const Vector &blocks)
+   {
+      NPCCheck();
+      darcy_u = x.GetBlock(0);
+      darcy_p = x.GetBlock(1);
+#ifdef MFEM_USE_MPI
+      if (ParallelC())
+      {
+         AddElementTermBlocks(elements, blocks, false);
+         return ParReducedGradient(MultNlMode::GradAtFields, x_tr);
+      }
+#endif
+      const bool done = NonlinearGradientBatched(g);
+      AddElementTermBlocks(elements, blocks, done);
+      return ReducedGradient(MultNlMode::GradAtFields, x_tr, done);
+   }
+
+   /// The overload above with the caller's live face stabilization @a tau.
+   template <typename Integrand, typename Stab>
+   Operator &NPCGradient(const BlockVector &x, const Vector &x_tr, Integrand g,
+                         Stab tau, const Array<int> &elements,
+                         const Vector &blocks)
+   {
+      NPCCheck();
+      darcy_u = x.GetBlock(0);
+      darcy_p = x.GetBlock(1);
+#ifdef MFEM_USE_MPI
+      if (ParallelC())
+      {
+         AddElementTermBlocks(elements, blocks, false);
+         return ParReducedGradient(MultNlMode::GradAtFields, x_tr);
+      }
+#endif
+      bool done = false, faces = false;
+      HDGNLResidualWork w;
+      if (NonlinearGradientPrepare(w, true))
+      {
+         HDGNLGradientQuadrature(w, g);
+         NonlinearGradientFinish();
+         done = true;
+         HDGFaceStabWork fw;
+         if (FaceStabGradPrepare(x_tr, fw))
+         {
+            HDGFaceStabilizationEval(fw, tau);
+            faces = true;
+         }
+      }
+      AddElementTermBlocks(elements, blocks, done);
       return ReducedGradient(MultNlMode::GradAtFields, x_tr, done, faces);
    }
 
