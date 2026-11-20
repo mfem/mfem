@@ -397,3 +397,53 @@ TEST_CASE("The batched reconstruction takes a stabilization frozen as data",
    REQUIRE(r.scale > 1e-3);
    REQUIRE(r.worst <= 1e-10 * r.scale);
 }
+
+/** meq's request (2): LocalOpType::FullNL with the flux law supplied by the
+    caller as a device callable, NPCFluxLawResidual() and NPCFluxLawGradient(),
+    against the element loop asking the same law of the integrator. The law
+    is anisotropic, not symmetric, and depends on x, p and |u|; the residual
+    and what DarcyNPCSolver solves with the gradient are compared at three
+    Newton-shaped states on the same hybridizations. With and without a
+    linear flux mass beside the law; on both local factorisations. */
+TEST_CASE("The caller's flux law solves what the element loop solves",
+          "[DarcyHybridization][NPC][Batched][GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const bool tri = GENERATE(false, true);
+   const bool lin_mass = GENERATE(false, true);
+   const bool factor_batched = GENERATE(false, true);
+   CAPTURE(order, tri, lin_mass, factor_batched);
+   const darcy_plain_npc::CallerRouteOutcome r =
+      darcy_plain_npc::FluxLawRoute(order, 3, 4, tri, lin_mass,
+                                    factor_batched);
+   CAPTURE(r.worst_r, r.scale_r, r.worst_y, r.scale_y);
+   REQUIRE(r.took_residual);
+   REQUIRE(r.took_gradient);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale_r > 0.0);
+   REQUIRE(r.scale_y > 0.0);
+   REQUIRE(r.worst_r < 1e-10 * r.scale_r);
+   REQUIRE(r.worst_y < 1e-10 * r.scale_y);
+}
+
+/** The controls for the case above: a callable that differs from the host
+    law must move the answer, the residual through F and the solve through
+    dF/du -- or the comparison would pass on a route that fell back to the
+    element loop, which asks the same law of the integrator. */
+TEST_CASE("The caller's flux law reaches the residual and the Jacobian",
+          "[DarcyHybridization][NPC][Batched][GPU]")
+{
+   const bool tri = GENERATE(false, true);
+   CAPTURE(tri);
+   const darcy_plain_npc::CallerRouteOutcome a =
+      darcy_plain_npc::FluxLawRoute(1, 2, 2, tri, false, true, 1);
+   const darcy_plain_npc::CallerRouteOutcome b =
+      darcy_plain_npc::FluxLawRoute(1, 2, 2, tri, false, true, 2);
+   CAPTURE(a.worst_r, a.scale_r, b.worst_r, b.worst_y, b.scale_y);
+   REQUIRE(a.took_residual);
+   REQUIRE(b.took_gradient);
+   REQUIRE(a.worst_r > 1e-3 * a.scale_r);
+   // dF/du alone: the residual is the law's, the solve is not.
+   REQUIRE(b.worst_r < 1e-10 * b.scale_r);
+   REQUIRE(b.worst_y > 1e-3 * b.scale_y);
+}
