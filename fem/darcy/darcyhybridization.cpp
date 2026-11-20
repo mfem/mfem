@@ -819,6 +819,7 @@ void DarcyHybridization::AssemblePotMassMatrix(int el, const DenseMatrix &D)
 
 void DarcyHybridization::AssembleDivMatrix(int el, const DenseMatrix &B)
 {
+   div_assembled = true;
    const int o = hat_offsets[el];
    const int w = hat_offsets[el+1] - o;
    const int h = Df_f_offsets[el+1] - Df_f_offsets[el];
@@ -1527,10 +1528,31 @@ bool DarcyHybridization::CanBatchDiv(MixedBilinearForm *B) const
 
 bool DarcyHybridization::AssembleDivMatricesBatched(MixedBilinearForm *B)
 {
-   if (!CanBatchDiv(B)) { return false; }
-
    Vector emat;
-   HDGElementDivBatched(fes, fes_p, *B->GetDBFI(), emat);
+   if (compensated_assembly)
+   {
+      // SetCompensatedAssembly(): whatever the assembly mode, B from the
+      // exact kernel, or an abort -- never the plain route quietly.
+      std::string why;
+      Array<BilinearFormIntegrator*> *dbfi = B ? B->GetDBFI() : nullptr;
+      const bool ok = CanCompensateAssembly(&why);
+      MFEM_VERIFY(ok, "SetCompensatedAssembly() is on, but " << why);
+      auto *dv = (dbfi && dbfi->Size() == 1)
+                 ? dynamic_cast<VectorDivergenceIntegrator*>((*dbfi)[0])
+                 : nullptr;
+      MFEM_VERIFY(dv && typeid(*dv) == typeid(VectorDivergenceIntegrator)
+                  && !dv->GetCoefficient(),
+                  "SetCompensatedAssembly() is on, but B's domain "
+                  "integrators are not one VectorDivergenceIntegrator "
+                  "without a coefficient");
+      HDGCompensatedDivBatched(fes, fes_p, emat);
+   }
+   else
+   {
+      if (!CanBatchDiv(B)) { return false; }
+      HDGElementDivBatched(fes, fes_p, *B->GetDBFI(), emat);
+   }
+   div_assembled = true;
 
    const int NE = fes.GetNE();
    Array<int> free_map, ess_map, ess_offsets;
@@ -3352,7 +3374,7 @@ void DarcyHybridization::ConstructC()
    }
 
    Ct_data.SetSize(Ct_offsets[num_faces]);
-   const bool batched = CanBatchConstraintAssembly();
+   const bool batched = compensated_assembly || CanBatchConstraintAssembly();
    if (batched)
    {
       // Zeroed where the kernel will write, so that the faces it does not
@@ -3363,7 +3385,12 @@ void DarcyHybridization::ConstructC()
    else { Ct_data = 0.; }
 
    // Assemble the constraint element matrices
-   if (c_bfi)
+   if (c_bfi && compensated_assembly)
+   {
+      // SetCompensatedAssembly(): every face from the exact kernel.
+      ConstructCCompensated(mtol);
+   }
+   else if (c_bfi)
    {
       DenseMatrix elmat;
 
@@ -3627,6 +3654,188 @@ bool DarcyHybridization::ConstructCInteriorBatched(real_t mtol)
    HDGCompactConstraint(NF, NR, TRD, mtol, blocks, fo, h1, h2, fs1, fs2, row,
                         Ct_data);
    return true;
+}
+
+/** @brief HDGCompactConstraint() for items of @a ns sides (1: a boundary
+    face's side 1; 2: an interior face, side 1 then side 2): each item's
+    stacked blocks thresholded at @a mtol of their largest entry, stored into
+    its compacted rows. A free function for the nvcc reason. */
+void HDGCompactConstraintSides(int NF, int ns, int NR, int TRD, real_t mtol,
+                               const Vector &blocks, const Array<int> &fo,
+                               const Array<int> &h1, const Array<int> &h2,
+                               const Array<int> &fs1, const Array<int> &row,
+                               Vector &Ct_data)
+{
+   const real_t *d_B = blocks.Read();
+   const int *d_fo = fo.Read(), *d_h1 = h1.Read(), *d_h2 = h2.Read();
+   const int *d_fs1 = fs1.Read(), *d_row = row.Read();
+   real_t *d_C = Ct_data.ReadWrite();
+   const int nr = NR, trd = TRD, nsd = ns;
+   const real_t tol_rel = mtol;
+   mfem::forall(NF, [=] MFEM_HOST_DEVICE (int fi)
+   {
+      const real_t *B0 = d_B + nsd * nr * trd * fi;
+      real_t m = 0.0;
+      for (int i = 0; i < nsd * nr * trd; i++)
+      {
+         const real_t a = fabs(B0[i]);
+         if (m < a) { m = a; }
+      }
+      const real_t tol = tol_rel * m;
+      for (int side = 0; side < nsd; side++)
+      {
+         const real_t *B = B0 + side * nr * trd;
+         const int h = side ? d_h2[fi] : d_h1[fi];
+         const int fs = side ? (d_fo[fi + NF] - d_fo[fi]) / trd - d_fs1[fi]
+                        : d_fs1[fi];
+         real_t *C = d_C + d_fo[fi] + (side ? d_fs1[fi] * trd : 0);
+         for (int i = 0; i < nr; i++)
+         {
+            const int r = d_row[h + i];
+            if (r < 0) { continue; }
+            for (int j = 0; j < trd; j++)
+            {
+               const real_t v = B[i + nr * j];
+               C[r + fs * j] = (fabs(v) <= tol) ? 0.0 : v;
+            }
+         }
+      }
+   });
+}
+
+bool DarcyHybridization::CanCompensateAssembly(std::string *why) const
+{
+   auto no = [&](const char *w) { if (why) { *why = w; } return false; };
+   if (ParallelC()) { return no("the constraint space is parallel"); }
+   if (c_nlfi || !boundary_constraint_nonlin_integs.empty())
+   { return no("a nonlinear flux constraint"); }
+   if (!c_bfi || typeid(*c_bfi) != typeid(NormalTraceJumpIntegrator))
+   { return no("the flux constraint is not a NormalTraceJumpIntegrator"); }
+   const real_t sign =
+      static_cast<const NormalTraceJumpIntegrator&>(*c_bfi).GetSign();
+   for (BilinearFormIntegrator *b : boundary_constraint_integs)
+   {
+      if (!b || typeid(*b) != typeid(NormalTraceJumpIntegrator)
+          || static_cast<const NormalTraceJumpIntegrator*>(b)->GetSign() != sign)
+      {
+         return no("a boundary constraint integrator other than the flux "
+                   "constraint's NormalTraceJumpIntegrator");
+      }
+   }
+   return HDGCompensatedAssemblyCanBatch(fes, fes_p, c_fes, why);
+}
+
+void DarcyHybridization::SetCompensatedAssembly(bool on)
+{
+   if (on == compensated_assembly) { return; }
+   MFEM_VERIFY(!div_assembled, "SetCompensatedAssembly() after B was "
+               "assembled; call it between EnableHybridization() and "
+               "Assemble().");
+   if (on)
+   {
+      std::string why;
+      const bool ok = CanCompensateAssembly(&why);
+      MFEM_VERIFY(ok, "SetCompensatedAssembly() cannot take this "
+                  "configuration: " << why);
+   }
+   compensated_assembly = on;
+   // Init() built C inside DarcyForm::EnableHybridization(); build it again
+   // the way the switch now says.
+   if (Ct_offsets.Size() > 0) { ConstructC(); }
+}
+
+void DarcyHybridization::ConstructCCompensated(real_t mtol)
+{
+   std::string why;
+   const bool ok = CanCompensateAssembly(&why);
+   MFEM_VERIFY(ok, "SetCompensatedAssembly() is on, but " << why);
+
+   const Mesh *mesh = fes.GetMesh();
+   const int NE = mesh->GetNE();
+   const int NR = fes.GetFE(0)->GetDof() * fes.GetVDim();
+   const real_t sign =
+      static_cast<const NormalTraceJumpIntegrator&>(*c_bfi).GetSign();
+
+   // Each hat dof's row in its element's compacted block, or -1 where it is
+   // essential; see ConstructCInteriorBatched().
+   Array<int> row(hat_offsets[NE]);
+   for (int el = 0; el < NE; el++)
+   {
+      int r = 0;
+      for (int i = hat_offsets[el]; i < hat_offsets[el+1]; i++)
+      {
+         row[i] = (hat_dofs_marker[i] == 1) ? -1 : r++;
+      }
+   }
+
+   for (int pass = 0; pass < 2; pass++)
+   {
+      // pass 0: interior faces, both sides; pass 1: the boundary faces any
+      // boundary constraint integrator marks, side 1 (one block per face:
+      // every such integrator is the same NormalTraceJumpIntegrator, and
+      // AssembleCtFaceMatrix() overwrites).
+      Array<int> flist;
+      if (pass == 0) { InteriorFaceList(flist); }
+      else if (!boundary_constraint_integs.empty())
+      {
+         Array<int> mark(mesh->bdr_attributes.Size()
+                         ? mesh->bdr_attributes.Max() : 0);
+         mark = 0;
+         for (size_t k = 0; k < boundary_constraint_integs.size(); k++)
+         {
+            if (!boundary_constraint_integs_marker[k]) { mark = 1; break; }
+            const Array<int> &bm = *boundary_constraint_integs_marker[k];
+            for (int i = 0; i < mark.Size(); i++) { mark[i] |= bm[i]; }
+         }
+         for (int be = 0; be < mesh->GetNBE(); be++)
+         {
+            if (mark[mesh->GetBdrAttribute(be) - 1] == 0) { continue; }
+            const int f = mesh->GetBdrElementFaceIndex(be);
+            int e1, e2;
+            mesh->GetFaceElements(f, &e1, &e2);
+            // A periodic mesh's leftover boundary element on an interior
+            // face: GetBdrFaceTransformations() is null there, and the loop
+            // this replaces skips it.
+            if (e2 >= 0) { continue; }
+            flist.Append(f);
+         }
+      }
+      const int NF = flist.Size();
+      if (NF == 0) { continue; }
+      const int ns = pass == 0 ? 2 : 1;
+      const int TRD = c_fes.GetFaceElement(flist[0])->GetDof() * c_fes.GetVDim();
+      Array<int> faces(ns * NF), sides(ns * NF);
+      for (int fi = 0; fi < NF; fi++)
+      {
+         for (int sd = 0; sd < ns; sd++)
+         {
+            faces[ns * fi + sd] = flist[fi];
+            sides[ns * fi + sd] = sd;
+         }
+      }
+      Vector blocks;
+      HDGCompensatedTraceJumpBatched(c_fes, fes, fes_p, sign, faces, sides,
+                                     blocks);
+      // fo carries NF + 1 extra entries: fo[fi + NF] is face fi's block end,
+      // so the kernel has side 2's compacted height without another array.
+      Array<int> fo(2 * NF), h1(NF), h2(NF), fs1(NF);
+      for (int fi = 0; fi < NF; fi++)
+      {
+         int el1, el2;
+         mesh->GetFaceElements(flist[fi], &el1, &el2);
+         MFEM_ASSERT(hat_offsets[el1+1] - hat_offsets[el1] == NR,
+                     "an element's hat dofs are not its constraint rows");
+         fo[fi] = Ct_offsets[flist[fi]];
+         fo[fi + NF] = Ct_offsets[flist[fi] + 1];
+         h1[fi] = hat_offsets[el1];
+         h2[fi] = (el2 >= 0) ? hat_offsets[el2] : 0;
+         fs1[fi] = Af_f_offsets[el1+1] - Af_f_offsets[el1];
+      }
+      HDGCompactConstraintSides(NF, ns, NR, TRD, mtol, blocks, fo, h1, h2,
+                                fs1, row, Ct_data);
+   }
+   // Every later reader of Ct indexes it raw on the host; see ConstructC().
+   Ct_data.HostRead();
 }
 
 void DarcyHybridization::AllocD(bool on_dev) const
@@ -15496,6 +15705,7 @@ void DarcyHybridization::Reset()
 {
    Hybridization::Reset();
    bfin = false;
+   div_assembled = false;
    He.reset();
    pHe.Clear();
    Grad.reset();

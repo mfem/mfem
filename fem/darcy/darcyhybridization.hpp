@@ -558,6 +558,10 @@ private:
    mutable Vector Af_unf_data, Df_unf_data;
    bool local_refinement{false};   ///< see SetLocalRefinement()
    bool compensated_residual{false};   ///< see SetCompensatedResidual()
+   bool compensated_assembly{false};   ///< see SetCompensatedAssembly()
+   /// B has been assembled since Init()/Reset(); SetCompensatedAssembly()
+   /// must come before that.
+   bool div_assembled{false};
 
    Array<int> Ct_offsets;
    Vector Ct_data;
@@ -1440,6 +1444,9 @@ private:
        AssembleCtFaceMatrix() does. False, having done nothing, unless
        CanBatchConstraintAssembly(). */
    bool ConstructCInteriorBatched(real_t mtol);
+   /// ConstructC() under SetCompensatedAssembly(): every face, interior and
+   /// boundary, from HDGCompensatedTraceJumpBatched().
+   void ConstructCCompensated(real_t mtol);
    /** @brief Allocate and zero D, E and G, or H. The zero goes on the
        device when @a on_dev, which Init() passes as ZeroBlocksOnDevice() and
        nothing else does: the lazy calls sit inside host loops that write
@@ -5079,6 +5086,64 @@ public:
        potential and trace rows. Off by default, and then every route is bit
        for bit what it was. Settable between evaluations. */
    void SetCompensatedResidual(bool on) { compensated_residual = on; }
+
+   /** @brief Assemble the divergence B and the constraint C with every entry
+       its EXACT value rounded once to real_t. meq's request, for a
+       single-precision build; off by default, and then nothing moves.
+
+       **What it is for.** In single precision the float assembly of B is
+       wrong by a few float epsilons of its block, and almost all of that is
+       the SAME in every element: it comes from the reference element -- the
+       basis values (a triangle's nodal basis is a Vandermonde solve in
+       float), the quadrature points and weights, which a single build
+       computes in float. Shared between elements, it is a systematic defect
+       in the discrete divergence identity that ties B to C (for a constant
+       potential, sum_k B_e(k, j) = sum over e's faces of C), so local
+       conservation is broken by the same amount everywhere, and the
+       solution is biased: meq measured its limited tokamak's psi_ax 1.0e-4
+       to 1.4e-4 from double, and only 2.8e-7 when B and C were assembled in
+       double and rounded. A compensated quadrature sum does not remove it --
+       measured, the sum is not where the error is. Measured on an 8x8
+       perturbed triangle mesh (session notes, "B and C in single
+       precision"): the element-common part of the identity defect is 0.5 /
+       2.1 / 2.0 float eps (rms, k = 1 / 2 / 3) as MFEM assembles, 0.08 /
+       0.07 / 0.03 for double rounded to float, and the same as the latter
+       with B and C built this way.
+
+       **What it does.** Everything on the device, no FP64: each basis is
+       rebuilt from its element's own nodes (a monomial Vandermonde inverted
+       in double-word real_t), the reference integrals are the monomials'
+       exact closed forms (no quadrature rule at all, so the result is the
+       exact integral, not the integrator's rule), the Jacobian and the face
+       normals come from the vertices held exactly as pairs, and each entry
+       is contracted in double-word arithmetic and rounded once.
+       HDGCompensatedDivBatched(), HDGCompensatedTraceJumpBatched(). C keeps
+       ConstructC()'s threshold. The rest of the hybridization -- A, D, the
+       face terms, the residual -- is untouched; see SetCompensatedResidual()
+       for the residual's own rounding.
+
+       **Where it applies:** CanCompensateAssembly(), and B's domain
+       integrator a single VectorDivergenceIntegrator without a coefficient
+       (checked when B is assembled). Whatever the assembly mode: on, B and C
+       always come from these kernels, and a configuration they do not take
+       aborts rather than quietly not compensating.
+
+       **When.** After DarcyForm::EnableHybridization() and before
+       DarcyForm::Assemble() -- the window SetTraceOrders() has. C exists
+       already (Init() built it inside EnableHybridization()) and is built
+       again here; B is built when Assemble() comes. Turning it on after
+       Assemble() aborts. */
+   void SetCompensatedAssembly(bool on);
+
+   /// Whether SetCompensatedAssembly() is on.
+   bool GetCompensatedAssembly() const { return compensated_assembly; }
+
+   /** @brief Whether SetCompensatedAssembly() takes this configuration: a
+       serial constraint space, the flux constraint a NormalTraceJumpIntegrator
+       (its boundary integrators too, of the same sign), no nonlinear flux
+       constraint, and the spaces HDGCompensatedAssemblyCanBatch() takes.
+       @a why, when given, receives the first condition that fails. */
+   bool CanCompensateAssembly(std::string *why = nullptr) const;
 
    /// Whether SetCompensatedResidual() is on.
    bool GetCompensatedResidual() const { return compensated_residual; }
