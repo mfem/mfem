@@ -1145,6 +1145,51 @@ void HDGNormalTraceJumpBatched(const FiniteElementSpace &tr_fes,
                                const Array<int> &sides,
                                Vector &blocks);
 
+/** @brief Whether the compensated assembly of the HDG divergence B and
+    constraint C -- HDGCompensatedDivBatched() and
+    HDGCompensatedTraceJumpBatched() -- takes these spaces. @a why, when
+    given, receives the first condition that fails.
+
+    The conditions: a conforming 2-D mesh of one geometry, triangles or
+    squares, its map affine (triangles) or bilinear (squares) -- no nodes, or
+    nodes of order 1 -- not NURBS; a flux space of `vdim == 2` and a scalar
+    potential space, each one nodal VALUE-mapped L2 element for the mesh,
+    its dofs the full P_k (triangle) or Q_k (square); a DG_Interface trace
+    of one nodal segment element; every order at most
+    HDGCompensatedMaxOrder(). See DarcyHybridization::SetCompensatedAssembly(). */
+bool HDGCompensatedAssemblyCanBatch(const FiniteElementSpace &u_fes,
+                                    const FiniteElementSpace &p_fes,
+                                    const FiniteElementSpace &tr_fes,
+                                    std::string *why = nullptr);
+
+/// The highest element order the compensated assembly takes; see there.
+constexpr int HDGCompensatedMaxOrder() { return 4; }
+
+/** @brief B = VectorDivergenceIntegrator (no coefficient) for every element,
+    in HDGElementDivBatched()'s layout, every entry its exact value rounded
+    once to real_t -- meq's request, for a single-precision build.
+
+    Everything on the device, with no FP64: the basis rebuilt from the
+    elements' own nodes (a monomial Vandermonde inverted in double-word
+    real_t), its reference integrals taken EXACTLY from the monomials'
+    closed forms (no quadrature rule), the Jacobian from the vertices held
+    exactly as pairs, the contraction in double-word arithmetic. Requires
+    HDGCompensatedAssemblyCanBatch(). */
+void HDGCompensatedDivBatched(const FiniteElementSpace &u_fes,
+                              const FiniteElementSpace &p_fes,
+                              Vector &emat);
+
+/** @brief NormalTraceJumpIntegrator(@a sign) on (face, side) items, in
+    HDGNormalTraceJumpBatched()'s layout (side 2's block carries the minus
+    the integrator subtracts it with), every entry its exact value rounded
+    once; the same construction as HDGCompensatedDivBatched(). @a sides may
+    name side 1 of a boundary face. */
+void HDGCompensatedTraceJumpBatched(const FiniteElementSpace &tr_fes,
+                                    const FiniteElementSpace &u_fes,
+                                    const FiniteElementSpace &p_fes,
+                                    real_t sign, const Array<int> &faces,
+                                    const Array<int> &sides, Vector &blocks);
+
 /** @brief Whether HDGFaceSideBatched() can take @a integs.
 
     Every integrator has to be an HDGDiffusionIntegrator with a constant (or

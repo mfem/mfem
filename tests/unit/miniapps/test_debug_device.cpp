@@ -3464,6 +3464,105 @@ TEST_CASE("The compensated element loop under a device", "[DebugDevice]")
    REQUIRE(worst > 0.0);
 }
 
+namespace compensated_assembly_debug
+{
+
+/// The hybridized system of a perturbed-mesh Darcy problem, in Batched
+/// assembly, with SetCompensatedAssembly(@a comp): A v and the reduced
+/// right-hand side, read back on the host.
+void TraceSystem(Element::Type et, int order, bool comp, Vector &Av,
+                 Vector &rhs)
+{
+   const auto saved = DarcyHybridization::GetDefaultAssemblyMode();
+   DarcyHybridization::SetDefaultAssemblyMode(
+      DarcyHybridization::AssemblyMode::Batched);
+   Mesh mesh = Mesh::MakeCartesian2D(5, 5, et, true, 1.0, 0.8);
+   for (int v = 0; v < mesh.GetNV(); v++)
+   {
+      real_t *x = mesh.GetVertex(v);
+      const real_t X = x[0], Y = x[1];
+      const bool bdr = X < 1e-12 || X > 1 - 1e-12 || Y < 1e-12 || Y > 0.8 - 1e-12;
+      x[1] += 0.6;
+      if (!bdr)
+      {
+         x[0] += 0.031 * std::sin(17.3 * X + 5.1 * Y);
+         x[1] += 0.027 * std::cos(11.7 * X - 13.9 * Y);
+      }
+   }
+   L2_FECollection u_coll(order, 2, BasisType::GaussLobatto), p_coll(order, 2);
+   DG_Interface_FECollection t_coll(order, 2);
+   FiniteElementSpace fes_u(&mesh, &u_coll, 2), fes_p(&mesh, &p_coll),
+                      fes_t(&mesh, &t_coll);
+   ConstantCoefficient one(1.0);
+   FunctionCoefficient f([](const Vector &x)
+   { return std::sin(3.0 * x(0)) * std::cos(2.0 * x(1)) + 1.0; });
+   DarcyForm darcy(&fes_u, &fes_p);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   darcy.GetPotentialMassForm()->AddDomainIntegrator(new MassIntegrator(one));
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 1.0));
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 1.0));
+   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(f));
+   Array<int> ess;
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   darcy.GetHybridization()->SetCompensatedAssembly(comp);
+   darcy.Assemble();
+   BlockVector x(darcy.GetOffsets());
+   x = 0.0;
+   OperatorPtr A;
+   Vector X, RHS;
+   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+   Vector v(A->Width());
+   for (int i = 0; i < v.Size(); i++) { v(i) = std::sin(0.37 * i + 0.2); }
+   Av.SetSize(A->Height());
+   A->Mult(v, Av);
+   rhs = RHS;
+   Av.HostRead();
+   rhs.HostRead();
+   DarcyHybridization::SetDefaultAssemblyMode(saved);
+}
+
+} // namespace compensated_assembly_debug
+
+/** SetCompensatedAssembly() under Device("debug"): the reference stage, the
+    B and C kernels, the constraint's compaction and the batched B scatter on
+    the device, the hybridized system formed after them, against the plain
+    assembly. The host twins are "The compensated B and C are the
+    integrators' exact values" and "The compensated assembly solves what the
+    plain assembly solves". */
+TEST_CASE("The compensated assembly under a device", "[DebugDevice]")
+{
+   using namespace compensated_assembly_debug;
+   const auto et = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+   const int order = GENERATE(1, 2);
+   CAPTURE(et, order);
+   Vector Av0, r0, Av1, r1;
+   TraceSystem(et, order, false, Av0, r0);
+   TraceSystem(et, order, true, Av1, r1);
+   REQUIRE(Av1.CheckFinite() == 0);
+   REQUIRE(r1.CheckFinite() == 0);
+   real_t d = 0.0, s = 0.0;
+   for (int i = 0; i < Av0.Size(); i++)
+   {
+      d = std::max(d, std::abs(Av1(i) - Av0(i)));
+      s = std::max(s, std::abs(Av0(i)));
+   }
+   for (int i = 0; i < r0.Size(); i++)
+   {
+      d = std::max(d, std::abs(r1(i) - r0(i)));
+      s = std::max(s, std::abs(r0(i)));
+   }
+   CAPTURE(d, s);
+   REQUIRE(s > 1e-3);
+   CHECK(d < 1e-12 * s);
+   CHECK(d > 0.0);
+}
+
 /** The batched element mass reading a QuadratureFunctionCoefficient under
     Device("debug"): the function's values go to the device for the kernel,
     as meq's would already be there. The host twin is "The batched HDG

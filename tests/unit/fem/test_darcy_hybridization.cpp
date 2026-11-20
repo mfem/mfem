@@ -1839,3 +1839,278 @@ TEST_CASE("A compensated local refinement gains what the double one gains",
    Recover(et, order, false, 1.0, true, comp, p_ex, lfm, true);
    CHECK(RelDiff(comp, plain) < 1e-12);
 }
+
+namespace darcy_compensated_assembly
+{
+
+/// An n x n mesh of @a et on [0,1] x [0.6,1.4], interior vertices moved so
+/// that no two elements are alike and a quadrilateral is not a
+/// parallelogram; @a nodes: give it nodes of order 1 as well.
+Mesh Perturbed(Element::Type et, int n, bool nodes)
+{
+   Mesh m = Mesh::MakeCartesian2D(n, n, et, true, 1.0, 0.8);
+   for (int v = 0; v < m.GetNV(); v++)
+   {
+      real_t *x = m.GetVertex(v);
+      const real_t X = x[0], Y = x[1];
+      const bool bdr = X < 1e-12 || X > 1 - 1e-12 || Y < 1e-12
+                       || Y > 0.8 - 1e-12;
+      x[1] += 0.6;
+      if (!bdr)
+      {
+         x[0] += 0.031 * std::sin(17.3 * X + 5.1 * Y);
+         x[1] += 0.027 * std::cos(11.7 * X - 13.9 * Y);
+      }
+   }
+   if (nodes) { m.SetCurvature(1); }
+   return m;
+}
+
+/// One hybridized linear solve; @a comp: SetCompensatedAssembly().
+/// @a coarse: give B's integrator (1) or C's (2) an inexact rule of order 1,
+/// which the plain assembly obeys and the exact one does not read.
+void Solve(Element::Type et, int order, bool comp,
+           DarcyHybridization::AssemblyMode am, Vector &sol_out,
+           bool &taken, int coarse = 0)
+{
+   struct Scope
+   {
+      DarcyHybridization::AssemblyMode saved;
+      explicit Scope(DarcyHybridization::AssemblyMode m)
+         : saved(DarcyHybridization::GetDefaultAssemblyMode())
+      { DarcyHybridization::SetDefaultAssemblyMode(m); }
+      ~Scope() { DarcyHybridization::SetDefaultAssemblyMode(saved); }
+   } scope(am);
+
+   Mesh mesh = Perturbed(et, 6, false);
+   L2_FECollection u_coll(order, 2, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, 2);
+   DG_Interface_FECollection t_coll(order, 2);
+   FiniteElementSpace fes_u(&mesh, &u_coll, 2), fes_p(&mesh, &p_coll),
+                      fes_t(&mesh, &t_coll);
+   ConstantCoefficient one(1.0);
+   FunctionCoefficient f([](const Vector &x)
+   { return std::sin(3.0 * x(0)) * std::cos(2.0 * x(1)) + 1.0; });
+   DarcyForm darcy(&fes_u, &fes_p);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   auto *div = new VectorDivergenceIntegrator();
+   if (coarse == 1) { div->SetIntRule(&IntRules.Get(mesh.GetElementBaseGeometry(0), 1)); }
+   B->AddDomainIntegrator(div);
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 1.0));
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 1.0));
+   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(f));
+   // B's boundary integrator makes every boundary face a zero-flux
+   // constraint (so the boundary constraint blocks are exercised), and with
+   // no trace datum the problem would be pure Neumann with a source of
+   // nonzero mean: singular, and UMFPack would say nothing. A reaction term
+   // makes it well posed.
+   darcy.GetPotentialMassForm()->AddDomainIntegrator(new MassIntegrator(one));
+
+   Array<int> ess;
+   auto *cint = new NormalTraceJumpIntegrator();
+   if (coarse == 2) { cint->SetIntRule(&IntRules.Get(Geometry::SEGMENT, 1)); }
+   darcy.EnableHybridization(&fes_t, cint, ess);
+   DarcyHybridization *dh = darcy.GetHybridization();
+   REQUIRE(dh->CanCompensateAssembly());
+   dh->SetCompensatedAssembly(comp);
+   taken = dh->GetCompensatedAssembly();
+   darcy.Assemble();
+
+   BlockVector x(darcy.GetOffsets());
+   x = 0.0;
+   OperatorPtr A;
+   Vector X, RHS;
+   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+   UMFPackSolver lu;
+   lu.SetOperator(*A);
+   lu.Mult(RHS, X);
+   Vector res(RHS.Size());
+   A->Mult(X, res);
+   res -= RHS;
+   REQUIRE(res.CheckFinite() == 0);
+   REQUIRE(res.Normlinf() <= 1e-10 * RHS.Normlinf());
+   BlockVector b(darcy.GetOffsets()), sol(darcy.GetOffsets());
+   b = 0.0;
+   sol = 0.0;
+   darcy.RecoverFEMSolution(X, b, sol);
+   sol_out = sol;
+}
+
+} // namespace darcy_compensated_assembly
+
+/**
+ * @brief The compensated B and C are the exact integrals: against MFEM's own
+ * VectorDivergenceIntegrator and NormalTraceJumpIntegrator, in double (where
+ * those rules are exact for these integrands), every entry of every element
+ * and every side of every face, on a perturbed mesh of triangles or
+ * non-parallelogram quadrilaterals, with and without nodes of order 1.
+ *
+ * What the switch is for -- single precision, where the float basis values
+ * and quadrature points leave a defect common to every element -- cannot
+ * show in double; the session's measurements are in the doxygen of
+ * DarcyHybridization::SetCompensatedAssembly().
+ */
+TEST_CASE("The compensated B and C are the integrators' exact values",
+          "[DarcyHybridization][HDG]")
+{
+   using namespace darcy_compensated_assembly;
+   const auto et = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+   const int order = GENERATE(1, 2, 3);
+   const bool nodes = GENERATE(false, true);
+   CAPTURE(et, order, nodes);
+
+   Mesh mesh = Perturbed(et, 5, nodes);
+   L2_FECollection u_coll(order, 2, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, 2);
+   DG_Interface_FECollection t_coll(order, 2);
+   FiniteElementSpace fes_u(&mesh, &u_coll, 2), fes_p(&mesh, &p_coll),
+                      fes_t(&mesh, &t_coll);
+   std::string why;
+   REQUIRE(HDGCompensatedAssemblyCanBatch(fes_u, fes_p, fes_t, &why));
+
+   // B, element by element.
+   Vector emat;
+   HDGCompensatedDivBatched(fes_u, fes_p, emat);
+   emat.HostRead();
+   VectorDivergenceIntegrator bi;
+   DenseMatrix elmat;
+   real_t worst_b = 0.0;
+   const int np = fes_p.GetFE(0)->GetDof(), w = 2 * fes_u.GetFE(0)->GetDof();
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      bi.AssembleElementMatrix2(*fes_u.GetFE(e), *fes_p.GetFE(e),
+                                *mesh.GetElementTransformation(e), elmat);
+      REQUIRE(elmat.Height() == np);
+      REQUIRE(elmat.Width() == w);
+      const real_t sc = elmat.MaxMaxNorm();
+      REQUIRE(sc > 0.0);
+      for (int j = 0; j < w; j++)
+         for (int i = 0; i < np; i++)
+         {
+            worst_b = std::max(worst_b, std::abs(emat(i + np * j + np * w * e)
+                                                 - elmat(i, j)) / sc);
+         }
+   }
+   CAPTURE(worst_b);
+   CHECK(worst_b < 1e-13);
+
+   // C, every side of every face.
+   Array<int> faces, sides;
+   for (int f = 0; f < mesh.GetNumFaces(); f++)
+   {
+      int e1, e2;
+      mesh.GetFaceElements(f, &e1, &e2);
+      faces.Append(f); sides.Append(0);
+      if (e2 >= 0) { faces.Append(f); sides.Append(1); }
+   }
+   Vector blocks;
+   HDGCompensatedTraceJumpBatched(fes_t, fes_u, fes_p, 1.0, faces, sides,
+                                  blocks);
+   blocks.HostRead();
+   NormalTraceJumpIntegrator ci;
+   const int nr = w, nt = fes_t.GetFaceElement(0)->GetDof();
+   real_t worst_c = 0.0;
+   for (int k = 0; k < faces.Size(); k++)
+   {
+      FaceElementTransformations *FT =
+         mesh.GetFaceElementTransformations(faces[k]);
+      const int e2 = FT->Elem2No;
+      ci.AssembleFaceMatrix(*fes_t.GetFaceElement(faces[k]),
+                            *fes_u.GetFE(FT->Elem1No),
+                            *fes_u.GetFE(e2 >= 0 ? e2 : FT->Elem1No), *FT,
+                            elmat);
+      REQUIRE(elmat.Width() == nt);
+      const real_t sc = elmat.MaxMaxNorm();
+      REQUIRE(sc > 0.0);
+      const int r0 = sides[k] ? nr : 0;
+      for (int j = 0; j < nt; j++)
+         for (int r = 0; r < nr; r++)
+         {
+            worst_c = std::max(worst_c, std::abs(blocks(r + nr * j + nr * nt * k)
+                                                 - elmat(r0 + r, j)) / sc);
+         }
+   }
+   CAPTURE(worst_c);
+   CHECK(worst_c < 1e-13);
+
+   // An order the construction does not take is refused, by name.
+   L2_FECollection big(HDGCompensatedMaxOrder() + 1, 2);
+   FiniteElementSpace fes_big(&mesh, &big);
+   REQUIRE_FALSE(HDGCompensatedAssemblyCanBatch(fes_u, fes_big, fes_t, &why));
+   REQUIRE(why.find("order") != std::string::npos);
+}
+
+/**
+ * @brief SetCompensatedAssembly() solves what the plain assembly solves: a
+ * hybridized Darcy solve on a perturbed mesh, with the switch on and off,
+ * in the Serial and Batched assembly modes, agrees to round-off of the
+ * solution -- and not to the bit, so the switch changed the blocks.
+ */
+TEST_CASE("The compensated assembly solves what the plain assembly solves",
+          "[DarcyHybridization][HDG]")
+{
+   using namespace darcy_compensated_assembly;
+   const auto et = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+   const int order = GENERATE(1, 2);
+   const auto am = GENERATE(DarcyHybridization::AssemblyMode::Serial,
+                            DarcyHybridization::AssemblyMode::Batched);
+   CAPTURE(et, order, (int)am);
+
+   Vector plain, comp;
+   bool taken_plain = true, taken_comp = false;
+   Solve(et, order, false, am, plain, taken_plain);
+   Solve(et, order, true, am, comp, taken_comp);
+   REQUIRE_FALSE(taken_plain);
+   REQUIRE(taken_comp);
+   REQUIRE(comp.CheckFinite() == 0);
+   real_t d = 0.0, s = 0.0;
+   for (int i = 0; i < plain.Size(); i++)
+   {
+      d = std::max(d, std::abs(comp(i) - plain(i)));
+      s = std::max(s, std::abs(plain(i)));
+   }
+   CAPTURE(d, s);
+   REQUIRE(s > 0.1);
+   CHECK(d < 1e-11 * s);
+   CHECK(d > 0.0);
+}
+
+/**
+ * @brief Each of B and C comes from the exact kernel, which a comparison of
+ * solves in double cannot show (both assemblies agree to round-off there).
+ * Give B's integrator, then C's, an inexact rule: the plain assembly obeys
+ * it and moves; the compensated one integrates exactly, does not read it,
+ * and so must give the same solution TO THE BIT as with the default rule.
+ */
+TEST_CASE("The compensated assembly takes neither integrator's rule",
+          "[DarcyHybridization][HDG]")
+{
+   using namespace darcy_compensated_assembly;
+   const auto et = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+   const int coarse = GENERATE(1, 2);
+   const auto am = GENERATE(DarcyHybridization::AssemblyMode::Serial,
+                            DarcyHybridization::AssemblyMode::Batched);
+   CAPTURE(et, coarse, (int)am);
+   const int order = 2;
+   Vector plain, plain_c, comp, comp_c;
+   bool t;
+   Solve(et, order, false, am, plain, t);
+   Solve(et, order, false, am, plain_c, t, coarse);
+   Solve(et, order, true, am, comp, t);
+   Solve(et, order, true, am, comp_c, t, coarse);
+   real_t moved = 0.0, s = 0.0, same = 0.0;
+   for (int i = 0; i < plain.Size(); i++)
+   {
+      moved = std::max(moved, std::abs(plain_c(i) - plain(i)));
+      s = std::max(s, std::abs(plain(i)));
+      same = std::max(same, std::abs(comp_c(i) - comp(i)));
+   }
+   CAPTURE(moved, s, same);
+   REQUIRE(moved > 1e-6 * s);
+   REQUIRE(same == 0.0);
+}
