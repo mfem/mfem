@@ -2286,3 +2286,283 @@ TEST_CASE("The reconstruction restricted to elements and its transpose",
       CHECK(std::abs(lhs - rhs) <= 1e-12 * lscale);
    }
 }
+
+namespace darcy_flux_law_device
+{
+
+/** The anisotropy's matrix, a(p) M(x), and the law's value at zero flux,
+    g(x, p), shared by the host law and the device callable so the two are
+    the same expressions. M is not symmetric and both depend on x and p, so a
+    transposed K, a wrong point or a wrong potential each move the answer. */
+MFEM_HOST_DEVICE inline void AnisoK(const real_t *x, real_t p, real_t *K)
+{
+   const real_t a = 1.0 + 0.5 * p * p;
+   K[0] = a * 2.0;
+   K[1] = a * (-0.1);
+   K[2] = a * (0.3 + 0.2 * x[0]);
+   K[3] = a * (1.0 + 0.5 * x[1]);
+}
+
+MFEM_HOST_DEVICE inline void AnisoG(const real_t *x, real_t p, real_t *g)
+{
+   g[0] = 0.3 * p + x[1];
+   g[1] = -0.2 + 0.4 * x[0] * p;
+}
+
+/// The dual flux a(p) M(x) u + g(x, p), on the host.
+class AnisoFlux : public MixedFluxFunction
+{
+public:
+   AnisoFlux() : MixedFluxFunction(1, 2) { }
+
+   real_t ComputeDualFlux(const Vector &state, const DenseMatrix &flux,
+                          ElementTransformation &Tr,
+                          DenseMatrix &dual) const override
+   {
+      Vector x;
+      Tr.Transform(Tr.GetIntPoint(), x);
+      real_t K[4], g[2];
+      AnisoK(x.GetData(), state(0), K);
+      AnisoG(x.GetData(), state(0), g);
+      dual.SetSize(1, 2);
+      for (int i = 0; i < 2; i++)
+      {
+         dual(0, i) = K[i] * flux(0, 0) + K[i + 2] * flux(0, 1) + g[i];
+      }
+      return K[0];
+   }
+
+   real_t ComputeFlux(const Vector &, ElementTransformation &,
+                      DenseMatrix &flux) const override
+   {
+      flux = 0.0;
+      return 0.0;
+   }
+
+   void ComputeDualFluxJacobian(const Vector &state, const DenseMatrix &flux,
+                                ElementTransformation &Tr, DenseMatrix &J_u,
+                                DenseMatrix &J_F) const override
+   {
+      Vector x;
+      Tr.Transform(Tr.GetIntPoint(), x);
+      const real_t p = state(0);
+      real_t K[4];
+      AnisoK(x.GetData(), p, K);
+      J_F.SetSize(2);
+      for (int k = 0; k < 2; k++)
+         for (int l = 0; l < 2; l++) { J_F(k, l) = K[k + 2 * l]; }
+      // d/dp: a'(p) M u + dg/dp, a' = p.
+      const real_t a = 1.0 + 0.5 * p * p;
+      J_u.SetSize(2, 1);
+      for (int i = 0; i < 2; i++)
+      {
+         J_u(i, 0) = (p / a) * (K[i] * flux(0, 0) + K[i + 2] * flux(0, 1));
+      }
+      J_u(0, 0) += 0.3;
+      J_u(1, 0) += 0.4 * x(0);
+   }
+};
+
+real_t Datum(const Vector &x) { return x(0) * x(1) + 0.5; }
+real_t Source(const Vector &x) { return 1.0 + x(0); }
+
+/// The four reconstructed fields, copied.
+struct Fields
+{
+   Vector ut, u, p, tr;
+};
+
+Fields Copy(const GridFunction &ut, const GridFunction &u,
+            const GridFunction &p, const GridFunction &tr)
+{
+   Fields f;
+   f.ut = ut;
+   f.u = u;
+   f.p = p;
+   f.tr = tr;
+   for (Vector *v : {&f.ut, &f.u, &f.p, &f.tr}) { v->HostRead(); }
+   return f;
+}
+
+real_t MaxRel(const Fields &a, const Fields &b)
+{
+   using darcy_reconstruction_batched::RelDiff;
+   return std::max(std::max(RelDiff(a.ut, b.ut), RelDiff(a.u, b.u)),
+                   std::max(RelDiff(a.p, b.p), RelDiff(a.tr, b.tr)));
+}
+
+bool Bitwise(const Fields &a, const Fields &b)
+{
+   auto same = [](const Vector &x, const Vector &y)
+   {
+      if (x.Size() != y.Size()) { return false; }
+      for (int i = 0; i < x.Size(); i++) { if (x(i) != y(i)) { return false; } }
+      return true;
+   };
+   return same(a.ut, b.ut) && same(a.u, b.u) && same(a.p, b.p)
+          && same(a.tr, b.tr);
+}
+
+} // namespace darcy_flux_law_device
+
+TEST_CASE("The batched reconstruction takes a frozen flux law from the "
+          "caller's device callable",
+          "[DarcyForm][Reconstruction][BatchedLinAlg][GPU]")
+{
+   // meq's request (3): the frozen law's two tables -- K, the Jacobian in the
+   // flux at zero flux, and g, the value there -- from a device callable at
+   // the flux mass's points, in place of FrozenDualFluxCoefficient and
+   // FrozenDualFluxOffsetCoefficient per point on the host. The same law
+   // written both ways must reconstruct the same fields; the per-element
+   // route ignores the callable; and the callable's tables reach the answer.
+   using namespace darcy_flux_law_device;
+
+   const bool tri = GENERATE(false, true);
+   const bool nodes = GENERATE(false, true);
+   const int order = GENERATE(1, 2);
+   CAPTURE(tri, nodes, order);
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, tri ? Element::TRIANGLE
+                                     : Element::QUADRILATERAL, true);
+   if (nodes)
+   {
+      mesh.SetCurvature(2);
+      mesh.Transform([](const Vector &x, Vector &y)
+      {
+         y = x;
+         y(0) += 0.05 * std::sin(M_PI * x(1)) * x(0) * (1.0 - x(0));
+         y(1) += 0.04 * std::sin(M_PI * x(0)) * x(1) * (1.0 - x(1));
+      });
+   }
+   const int dim = 2;
+   L2_FECollection u_coll(order, dim), p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   FiniteElementSpace fes_u(&mesh, &u_coll, dim);
+   FiniteElementSpace fes_p(&mesh, &p_coll);
+   FiniteElementSpace fes_t(&mesh, &t_coll);
+
+   AnisoFlux law;
+   ConstantCoefficient one(1.0);
+   FunctionCoefficient datum(Datum), source(Source);
+   Array<int> bdr(mesh.bdr_attributes.Max());
+   bdr = 1;
+
+   DarcyForm darcy(&fes_u, &fes_p);
+   darcy.GetBlockNonlinearForm()->AddDomainIntegrator(
+      new MixedConductionNLFIntegrator(law));
+   const real_t td = 2.0 * mesh.GetElementSize(0);
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator);
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.)));
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-2.)), bdr);
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(one, td));
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(one, td), bdr);
+   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(source));
+
+   Array<int> ess;
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator, ess);
+   DarcyHybridization *dh = darcy.GetHybridization();
+   dh->SetEssentialBC(bdr);
+   darcy.Assemble();
+   dh->SetLocalNLSolver(DarcyHybridization::LSsolveType::Newton, 100, 1e-14,
+                        1e-16, -1);
+   dh->SetLocalNLPreconditioner(DarcyHybridization::LPrecType::GMRES);
+
+   BlockVector x(darcy.GetOffsets());
+   x = 0.0;
+   OperatorPtr op;
+   Vector X, RHS;
+   {
+      GridFunction tr0(&fes_t);
+      tr0 = 0.0;
+      tr0.ProjectBdrCoefficient(datum, bdr);
+      X = tr0;
+   }
+   darcy.FormLinearSystem(ess, x, op, X, RHS, true);
+
+   GSSmoother prec;
+   GMRESSolver lin;
+   lin.SetKDim(500);
+   lin.SetMaxIter(5000);
+   lin.SetRelTol(1e-14);
+   lin.SetAbsTol(0.0);
+   lin.SetPreconditioner(prec);
+   NewtonSolver newton;
+   newton.SetSolver(lin);
+   newton.SetOperator(*op);
+   newton.SetRelTol(1e-12);
+   newton.SetAbsTol(1e-14);
+   newton.SetMaxIter(50);
+   newton.SetPrintLevel(-1);
+   newton.Mult(RHS, X);
+   REQUIRE(newton.GetConverged());
+   darcy.RecoverFEMSolution(X, x);
+
+   auto device_law = [] MFEM_HOST_DEVICE (int, int, const real_t *xq,
+                                          real_t p, real_t *K, real_t *g)
+   {
+      AnisoK(xq, p, K);
+      AnisoG(xq, p, g);
+   };
+
+   // The per-element route, the reference; then the batched one, the law on
+   // the host and from the callable.
+   GridFunction ut0, u0, p0, tr0;
+   darcy.Reconstruct(x, X, ut0, u0, p0, tr0);
+   const Fields serial = Copy(ut0, u0, p0, tr0);
+   {
+      GridFunction ut1, u1, p1, tr1;
+      REQUIRE_FALSE(darcy.Reconstruct(x, X, ut1, u1, p1, tr1, device_law));
+      // Ignored there, to the bit.
+      CHECK(Bitwise(serial, Copy(ut1, u1, p1, tr1)));
+   }
+
+   dh->SetAssemblyMode(DarcyHybridization::AssemblyMode::Batched);
+   GridFunction ut2, u2, p2, tr2;
+   darcy.Reconstruct(x, X, ut2, u2, p2, tr2);
+   REQUIRE(darcy.CanBatchReconstruction(ut2, u2, p2, tr2));
+   const Fields host = Copy(ut2, u2, p2, tr2);
+
+   GridFunction ut3, u3, p3, tr3;
+   REQUIRE(darcy.Reconstruct(x, X, ut3, u3, p3, tr3, device_law));
+   REQUIRE(darcy.CanBatchReconstruction(ut3, u3, p3, tr3));
+   const Fields dev = Copy(ut3, u3, p3, tr3);
+
+   INFO("host law against the per-element route " << MaxRel(serial, host)
+        << ", callable against the host law " << MaxRel(host, dev));
+   CHECK(MaxRel(serial, host) < 1e-11);
+   CHECK(MaxRel(host, dev) < 1e-12);
+
+   // The controls: each table reaches the answer.
+   {
+      GridFunction ut4, u4, p4, tr4;
+      REQUIRE(darcy.Reconstruct(x, X, ut4, u4, p4, tr4,
+                                [] MFEM_HOST_DEVICE (int, int, const real_t *xq,
+                                                     real_t p, real_t *K, real_t *g)
+      {
+         AnisoK(xq, p, K);
+         K[2] *= 1.5;
+         AnisoG(xq, p, g);
+      }));
+      const real_t d = MaxRel(dev, Copy(ut4, u4, p4, tr4));
+      INFO("K's (0, 1) entry scaled moves the fields by " << d);
+      CHECK(d > 1e-4);
+   }
+   {
+      GridFunction ut5, u5, p5, tr5;
+      REQUIRE(darcy.Reconstruct(x, X, ut5, u5, p5, tr5,
+                                [] MFEM_HOST_DEVICE (int, int, const real_t *xq,
+                                                     real_t p, real_t *K, real_t *)
+      {
+         AnisoK(xq, p, K);
+      }));
+      const real_t d = MaxRel(dev, Copy(ut5, u5, p5, tr5));
+      INFO("g dropped moves the fields by " << d);
+      CHECK(d > 1e-4);
+   }
+   dh->SetAssemblyMode(DarcyHybridization::AssemblyMode::Serial);
+}

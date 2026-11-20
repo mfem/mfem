@@ -824,6 +824,22 @@ void HDGElementMassBatched(const FiniteElementSpace &fes,
                            const Array<BilinearFormIntegrator*> &integs,
                            Vector &emat);
 
+/** @brief The same element mass blocks from weights the caller holds, in the
+    place of an integrator's coefficient: @a wt is (VD, VD, NQ, NE), the
+    weight of block (k, l) at point q of element e at
+    `k + VD*l + VD*VD*(q + NQ*e)` -- the quadrature weight, the Jacobian's
+    and a coupled coefficient's (k, l) entry in one number, which is what the
+    overload above forms on the host for a MatrixCoefficient. @a ir is the
+    rule the weights sit at, one across the mesh; @a fes needs one element
+    geometry, one order, nodes of one order and a VALUE-mapped element, so
+    that one shape table serves the mesh. The contraction is the overload
+    above's, unchanged. What the batched reconstruction takes under a flux
+    law the caller evaluates on the device; see
+    DarcyForm::ReconstructFluxAndPot(..., Law). */
+void HDGElementMassBatched(const FiniteElementSpace &fes,
+                           const IntegrationRule &ir, const Vector &wt,
+                           Vector &emat);
+
 /** @brief Whether HDGElementDivBatched() can take @a integs.
 
     Every integrator has to be a VectorDivergenceIntegrator -- the one the
