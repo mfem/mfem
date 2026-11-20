@@ -815,7 +815,11 @@ struct Fixture
    Vector x_tr;
 };
 
-std::unique_ptr<Fixture> Build(int order, real_t c, bool linear_slot = false)
+/// @a live: the HDG face term on the potential NONLINEAR form under
+/// DarcyForm::FaceConstraintMode::Live (c_nlfi_p) instead of the bilinear
+/// one; the element loop then evaluates it per face.
+std::unique_ptr<Fixture> Build(int order, real_t c, bool linear_slot = false,
+                               bool live = false)
 {
    auto F = std::unique_ptr<Fixture>(new Fixture);
    const int dim = 2, n = 4;
@@ -862,11 +866,23 @@ std::unique_ptr<Fixture> Build(int order, real_t c, bool linear_slot = false)
          new CubicReactionNLF(c, &ir));
    }
 
-   // The face constraint stays LINEAR and on the bilinear form, which is what
-   // keeps c_bfi_p live and Df_lin_data non-empty.
-   BilinearForm *M_p = F->darcy->GetPotentialMassForm();
-   M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(*F->one, 1.0));
-   M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(*F->one, 1.0));
+   if (live)
+   {
+      // Not GetPotentialMassForm(): asking for it constructs M_p.
+      NonlinearForm *Mnl_p = F->darcy->GetPotentialMassNonlinearForm();
+      Mnl_p->AddInteriorFaceIntegrator(
+         new HDGDiffusionIntegrator(*F->one, 1.0));
+      Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(*F->one, 1.0));
+      F->darcy->SetFaceConstraintMode(DarcyForm::FaceConstraintMode::Live);
+   }
+   else
+   {
+      // The face constraint stays LINEAR and on the bilinear form, which is
+      // what keeps c_bfi_p live and Df_lin_data non-empty.
+      BilinearForm *M_p = F->darcy->GetPotentialMassForm();
+      M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(*F->one, 1.0));
+      M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(*F->one, 1.0));
+   }
 
    Array<int> ess_flux;
    F->darcy->EnableHybridization(F->Mh.get(), new NormalTraceJumpIntegrator(),
@@ -1401,6 +1417,154 @@ TEST_CASE("A compensated NPC residual is as accurate as the residual",
    Vector rt_off;
    F->dh->SetTraceRHS(nullptr);
    Eval(*F, integrand, false, x1, xt1, r_off, rt_off);
+   REQUIRE(MaxDiff(r_off, r_first) == 0.0);
+   REQUIRE(MaxDiff(rt_off, rt_first) == 0.0);
+}
+
+/**
+ * @brief SetCompensatedResidual() on MultNL()'s element loop: the linear
+ * terms as the batched route's compensated rows, the integrators evaluated
+ * per element and folded in. meq's request: a run with no caller's
+ * integrand (a CPU run) takes the element loop, which used to abort with
+ * the switch on.
+ *
+ * The fixture's potential mass is the integrator `u + c u^3` at c = 0 and
+ * the face term HDG diffusion with a constant tau, so the residual is
+ * linear and homogeneous at b = 0 -- the linearity measure of "A
+ * compensated NPC residual is as accurate as the residual" applies -- while
+ * neither batched route takes it: the slot is not bilinear, and no
+ * integrand is given. @a live puts the face term on the nonlinear form
+ * (c_nlfi_p), evaluated per face by the loop.
+ *
+ * What is claimed: the flux row, every term of which is a block, to its own
+ * round-off; the trace row too where the face term is in the blocks
+ * (frozen), and only agreement where it is the integrator's plain sum
+ * (live); the potential row, which carries the mass integrator's plain sum,
+ * agreement. Plus: against the plain element loop to round-off of a rough
+ * state, repeatable to the bit, and the switch off is the loop to the bit.
+ */
+TEST_CASE("The compensated NPC residual reaches the element loop",
+          "[DarcyHybridization][NPC][Batched]")
+{
+   using namespace darcy_compensated_residual;
+
+   const int order = GENERATE(1, 2);
+   const bool live = GENERATE(false, true);
+   CAPTURE(order, live);
+
+   auto F = Build(order, 0.0, false, live);
+   *F->b = 0.0;
+   auto eval = [&](bool comp, const BlockVector &x, const Vector &xt,
+                   BlockVector &r, Vector &rt)
+   {
+      Eval(*F, /*integrand=*/false, comp, x, xt, r, rt);
+   };
+
+   BlockVector x0(F->darcy->GetOffsets());
+   x0 = 0.0;
+   {
+      FunctionCoefficient pc([](const Vector &X)
+      { return std::exp(0.6 * X(0) + 0.8 * X(1)); });
+      VectorFunctionCoefficient uc(2, [](const Vector &X, Vector &v)
+      {
+         const real_t e = std::exp(0.6 * X(0) + 0.8 * X(1));
+         v(0) = -0.6 * e;
+         v(1) = -0.8 * e;
+      });
+      GridFunction ug(F->Vh.get(), x0.GetBlock(0), 0);
+      GridFunction pg(F->Wh.get(), x0.GetBlock(1), 0);
+      ug.ProjectCoefficient(uc);
+      pg.ProjectCoefficient(pc);
+   }
+   Vector xt0(F->Mh->GetVSize());
+   F->dh->ProjectSolution(x0, xt0);
+
+   BlockVector x1(x0), dx(x0);
+   Vector xt1(xt0), dxt(xt0);
+   {
+      Vector w(x0.Size()), wt(xt0.Size());
+      FillWavy(w, 0.3);
+      FillWavy(wt, 1.9);
+      const real_t sc = 1e-6 * std::max(x0.Normlinf(), xt0.Normlinf());
+      for (int i = 0; i < x0.Size(); i++)
+      {
+         x1(i) = x0(i) + sc * w(i);
+         dx(i) = x1(i) - x0(i);
+      }
+      for (int i = 0; i < xt0.Size(); i++)
+      {
+         xt1(i) = xt0(i) + sc * wt(i);
+         dxt(i) = xt1(i) - xt0(i);
+      }
+   }
+
+   BlockVector r_first(x0);
+   Vector rt_first;
+   eval(false, x1, xt1, r_first, rt_first);
+
+   BlockVector rd(x0), rd_plain(x0);
+   Vector rdt, rdt_plain;
+   eval(true, dx, dxt, rd, rdt);
+   // CanBatchNonlinearResidual() may hold: it says the caller-integrand
+   // route is AVAILABLE, and without an integrand this call does not take it.
+   REQUIRE_FALSE(F->dh->CanBatchLinearResidual());
+   REQUIRE(F->dh->CanCompensateElementLoop());
+   eval(false, dx, dxt, rd_plain, rdt_plain);
+   {
+      const real_t sc = std::max(rd_plain.Normlinf(), rdt_plain.Normlinf());
+      REQUIRE(sc > 0.0);
+      REQUIRE(MaxDiff(rd, rd_plain) <= 1e-12 * sc);
+      REQUIRE(MaxDiff(rdt, rdt_plain) <= 1e-12 * sc);
+      // And not the plain loop itself: a route that fell back would agree
+      // to the bit.
+      REQUIRE(MaxDiff(rd, rd_plain) + MaxDiff(rdt, rdt_plain) > 0.0);
+   }
+
+   const real_t eps = std::numeric_limits<real_t>::epsilon();
+   real_t defect[2][3], size[3];
+   BlockVector r0(x0), r1(x0), r1b(x0);
+   Vector rt0, rt1, rt1b;
+   for (int comp = 0; comp < 2; comp++)
+   {
+      eval(comp, x0, xt0, r0, rt0);
+      eval(comp, x1, xt1, r1, rt1);
+      defect[comp][0] = LinearityDefect(r1.GetBlock(0), r0.GetBlock(0),
+                                        rd.GetBlock(0));
+      defect[comp][1] = LinearityDefect(r1.GetBlock(1), r0.GetBlock(1),
+                                        rd.GetBlock(1));
+      defect[comp][2] = LinearityDefect(rt1, rt0, rdt);
+      if (comp)
+      {
+         size[0] = r0.GetBlock(0).Normlinf() + r1.GetBlock(0).Normlinf()
+                   + rd.GetBlock(0).Normlinf();
+         size[1] = r0.GetBlock(1).Normlinf() + r1.GetBlock(1).Normlinf()
+                   + rd.GetBlock(1).Normlinf();
+         size[2] = rt0.Normlinf() + rt1.Normlinf() + rdt.Normlinf();
+         eval(true, x1, xt1, r1b, rt1b);
+         REQUIRE(MaxDiff(r1, r1b) == 0.0);
+         REQUIRE(MaxDiff(rt1, rt1b) == 0.0);
+      }
+   }
+   CAPTURE(defect[0][0], defect[1][0], size[0]);
+   CAPTURE(defect[0][1], defect[1][1], size[1]);
+   CAPTURE(defect[0][2], defect[1][2], size[2]);
+
+   REQUIRE(defect[1][0] <= 8.0 * eps * size[0]);
+   REQUIRE(4.0 * defect[1][0] < defect[0][0]);
+   if (!live)
+   {
+      REQUIRE(defect[1][2] <= 8.0 * eps * size[2]);
+      REQUIRE(4.0 * defect[1][2] < defect[0][2]);
+   }
+   else
+   {
+      REQUIRE(defect[1][2] <= 2.0 * defect[0][2] + 8.0 * eps * size[2]);
+   }
+   REQUIRE(defect[1][1] <= 2.0 * defect[0][1] + 8.0 * eps * size[1]);
+
+   BlockVector r_off(x0);
+   Vector rt_off;
+   eval(false, x1, xt1, r_off, rt_off);
    REQUIRE(MaxDiff(r_off, r_first) == 0.0);
    REQUIRE(MaxDiff(rt_off, rt_first) == 0.0);
 }

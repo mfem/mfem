@@ -2035,6 +2035,18 @@ private:
    bool ResidualRowsBatched(const Vector &x, const Vector &bu,
                             const Vector &bp, bool frozen_dp) const;
 
+   /** @brief MultNL(MultNlMode::AtFields)'s element loop under
+       SetCompensatedResidual(): ResidualRowsBatched()'s compensated rows for
+       every linear term, then each element's integrators evaluated on the
+       host -- the potential mass slot and the live face constraint, as the
+       loop evaluates them -- added to the rows' later terms, then
+       NonlinearResidualFinish(). False, with nothing written, where
+       CanCompensateElementLoop() does not hold. @a threaded: MultNL()'s own
+       decision, already vetted against racing integrators there. */
+   bool CompensatedElementResidual(const Vector &x, const Vector &bu,
+                                   const Vector &bp, BlockVector &r_local,
+                                   Vector &y, bool threaded) const;
+
    /// NPCResidual()'s head and tail, shared with its templated overload.
    void NPCResidualStart(const BlockVector &x, const Vector &x_tr,
                          BlockVector &r, Vector &r_tr, Vector &x_tr_l,
@@ -2898,6 +2910,21 @@ public:
        symbol a caller's existing objects link against is still there. */
    bool CanBatchNonlinearResidual(bool face_stabilization) const;
    bool CanBatchNonlinearResidual() const;
+
+   /** @brief Whether an NPC residual that takes MultNL()'s element loop is
+       compensated under SetCompensatedResidual() rather than refused.
+
+       The batched caller-integrand route's configurations with the caller's
+       integrand replaced by the integrators themselves, evaluated on the
+       host: NPC, LocalOpType::PotNL, a serial constraint space, no trace
+       boundary condition, no flux nonlinearity (`m_nlfi`, `m_nlfi_u`), no
+       block face constraint (`c_nlfi`), the potential face constraint
+       either linear (`c_bfi_p`) or live (`c_nlfi_p`, then alone, with its
+       boundary integrators), no nonconforming master face, uniform block
+       sizes, and the element maps built. The potential mass slot may be
+       anything an element loop evaluates. Public, as the batched
+       predicates are, so a test can assert the route was taken. */
+   bool CanCompensateElementLoop() const;
 
    /** @brief Whether NonlinearGradientBatched() applies.
 
@@ -5027,10 +5054,25 @@ public:
        **Where it applies:** the batched residual routes,
        LinearResidualBatched() (CanBatchLinearResidual()) and the
        caller-integrand NPCResidual() (CanBatchNonlinearResidual()), on the
-       host and on a device alike. An NPC residual that takes the element
-       loop instead ABORTS while this is on, rather than quietly not
-       compensating: the element loop evaluates through the integrators,
-       which this does not reach.
+       host and on a device alike; and MultNL()'s element loop wherever
+       CanCompensateElementLoop() holds (meq's request, so that a run with
+       no caller's integrand -- a CPU run -- can have it). There the linear
+       terms are the batched route's compensated rows, and the integrators
+       -- the potential mass slot, the live face constraint -- are
+       evaluated per element on the host and folded in as the caller's
+       integrand is: each integrator's vector is its own plain quadrature
+       sum, and the sum of them joins the row's pair before its one
+       rounding. **So a LIVE face constraint gains nothing on the potential
+       and trace rows**: its term there is the integrator's plain quadrature,
+       as large as the rows' other terms, and only the flux row (all blocks)
+       comes out to its own round-off. Measured in double on "The
+       compensated NPC residual reaches the element loop": live, the
+       linearity defect of those two rows is the plain route's (1e-15);
+       frozen, the trace row drops to 1e-21 and the potential row to 2e-17.
+       The batched face stabilization seam contracts its term plainly too.
+       An NPC residual that takes the element loop in any other
+       configuration ABORTS while this is on, rather than quietly not
+       compensating.
 
        Cost: about five times the arithmetic of the plain rows (a Dot2 term
        is some ten flops against two), and two extra arrays of each of the
