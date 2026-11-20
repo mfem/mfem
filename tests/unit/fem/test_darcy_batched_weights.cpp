@@ -12,6 +12,7 @@
 #include "mfem.hpp"
 #include "unit_tests.hpp"
 
+#include <limits>
 #include <memory>
 
 using namespace mfem;
@@ -799,4 +800,72 @@ TEST_CASE("Element points and weights on the device are the transformations'",
       Mesh mixed("../../data/star-mixed.mesh");
       REQUIRE_FALSE(HDGElementPointsOnDevice(mixed));
    }
+}
+
+/** A 2-D rule's z is not part of it: IntegrationRule's tensor-product
+    constructor, which builds every quadrilateral rule IntRules hands out,
+    never writes it, so it holds whatever the heap did. The device predicate
+    compared it, and a NaN left there by an earlier allocation refused the
+    integrator's own rule against itself -- the unit suite failed or passed
+    by the order of its cases. Here z is NaN on purpose, on the space's rule
+    and on the integrator's, which is the same rule; and a copy whose z holds
+    something else entirely is the same rule too. */
+TEST_CASE("A quadrature-function mass ignores what a 2-D rule's z holds",
+          "[DarcyHybridization][BatchedLinAlg]")
+{
+   const bool copy = GENERATE(false, true);
+   CAPTURE(copy);
+   Mesh mesh = Mesh::MakeCartesian2D(3, 2, Element::QUADRILATERAL);
+   const int dim = mesh.Dimension();
+   L2_FECollection u_coll(1, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim);
+
+   IntegrationRule seg = IntRules.Get(Geometry::SEGMENT, 5);
+   IntegrationRule ir(seg, seg);
+   for (int q = 0; q < ir.GetNPoints(); q++)
+   { ir.IntPoint(q).z = std::numeric_limits<real_t>::quiet_NaN(); }
+   IntegrationRule other(ir);
+   for (int q = 0; q < other.GetNPoints(); q++) { other.IntPoint(q).z = 7.0; }
+
+   QuadratureSpace qs(mesh, ir);
+   QuadratureFunction w(qs);
+   {
+      Vector x, wv;
+      for (int e = 0; e < mesh.GetNE(); e++)
+      {
+         ElementTransformation *T = mesh.GetElementTransformation(e);
+         w.GetValues(e, wv);
+         for (int q = 0; q < ir.GetNPoints(); q++)
+         {
+            T->Transform(ir.IntPoint(q), x);
+            wv(q) = 1.0 + 0.5 * x(0) * x(1);
+         }
+      }
+   }
+   QuadratureFunctionCoefficient wq(w);
+   VectorMassIntegrator m(wq);
+   m.SetIntRule(copy ? &other : &ir);
+   REQUIRE(HDGElementMassOnDevice(m, Vh));
+
+   Array<BilinearFormIntegrator*> list({&m});
+   Vector md;
+   HDGElementMassBatched(Vh, list, md);
+   md.HostRead();
+   REQUIRE(md.CheckFinite() == 0);
+   const int N = Vh.GetFE(0)->GetDof() * dim;
+   DenseMatrix elmat;
+   real_t worst = 0.0, scale = 0.0;
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      m.AssembleElementMatrix(*Vh.GetFE(e), *mesh.GetElementTransformation(e),
+                              elmat);
+      for (int j = 0; j < N * N; j++)
+      {
+         worst = std::max(worst, std::abs(md(j + N * N * e) - elmat.GetData()[j]));
+         scale = std::max(scale, std::abs(elmat.GetData()[j]));
+      }
+   }
+   CAPTURE(worst, scale);
+   REQUIRE(scale > 1e-6);
+   REQUIRE(worst <= 1e-14 * scale);
 }
