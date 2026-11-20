@@ -6387,6 +6387,193 @@ void DarcyHybridization::NonlinearResidualFinish(BlockVector &r_local,
                        NE, y);
 }
 
+bool DarcyHybridization::CanCompensateElementLoop() const
+{
+   // CanBatchNLRoute()'s structure, restated for a route whose integrand is
+   // the integrators: no rule condition, no geometry condition, and the live
+   // face constraint taken as the element loop takes it, not through a seam.
+   if (!NPCEnabled()) { return false; }
+   if (ParallelC()) { return false; }
+   if (HasTraceBCFaces()) { return false; }
+   if (lop_type != LocalOpType::PotNL) { return false; }
+   // A flux nonlinearity would have to join the flux row, which
+   // HDGCompensatedRows() rounds at once; not built.
+   if (m_nlfi || m_nlfi_u || c_nlfi) { return false; }
+   if (!boundary_constraint_nonlin_integs.empty()) { return false; }
+   // The element loop reaches the boundary potential integrators only beside
+   // c_nlfi_p (AddMultDE(), and the trace row's `c_nlfi_p || c_nlfi`), so
+   // that is what "live" is here.
+   const bool live = (c_nlfi_p != nullptr);
+   if (live)
+   {
+      // No frozen half beside the live one: EnsureResidualCache() gathers E,
+      // G and H only for a linear constraint, and a live one rewrites E_data
+      // at every gradient. CanBatchFaceStabilization() refuses the same.
+      if (c_bfi_p || E_lin_data.Size()) { return false; }
+   }
+   else
+   {
+      if (!c_bfi_p) { return false; }
+      if (!boundary_constraint_pot_nonlin_integs.empty()) { return false; }
+   }
+   // The face loop below visits each face once, as itself.
+   if (HasNCMasterFaces()) { return false; }
+
+   const int NE = fes.GetNE();
+   if (NE <= 0) { return false; }
+   const int na = UniformBlockSize(Af_f_offsets, NE);
+   const int nd = UniformBlockSize(Df_f_offsets, NE);
+   if (na <= 0 || nd <= 0) { return false; }
+   // What ResidualRowsBatched() reads; PotNL backs A and D up in Finalize().
+   if (A_empty || Af_lin_data.Size() != Af_offsets.Last()) { return false; }
+   if (D_empty && !live) { return false; }
+   if (!D_empty && Df_lin_data.Size() != Df_offsets.Last()) { return false; }
+   if (Bf_data.Size() != Bf_offsets.Last()) { return false; }
+
+   BuildElementDofMaps();
+   if (el_c_dofs.Size() == 0) { return false; }
+   // The face block offsets the element maps index; with no linear
+   // constraint nothing has built them before the first gradient. As
+   // CanBatchFaceStabilization() does, and for the trap's reason: a new
+   // route builds what it reads.
+   if (live)
+   {
+      if (!E_data.Size() || !G_data.Size()) { AllocEG(); }
+      if (!H_data.Size()) { AllocH(); }
+   }
+   return EnsureResidualCache(na, nd);
+}
+
+bool DarcyHybridization::CompensatedElementResidual(
+   const Vector &x, const Vector &bu, const Vector &bp, BlockVector &r_local,
+   Vector &y, bool threaded) const
+{
+   if (!CanCompensateElementLoop()) { return false; }
+   MFEM_ASSERT(compensated_residual, "the compensated route without the switch");
+   // `false`: the integrator supplies the potential slot's term below, so
+   // the frozen cache must not also supply it.
+   if (!ResidualRowsBatched(x, bu, bp, false)) { return false; }
+
+   ResidualCache &rc = const_cast<ResidualCache&>(*res_cache);
+   MFEM_VERIFY(rc.pairs, "the compensated rows were not formed");
+   Mesh *mesh = fes.GetMesh();
+   const int NE = fes.GetNE();
+   const int nd = rc.nd, nf = rc.nf, nc = rc.nc, T = nf * nc;
+   const bool live = (c_nlfi_p != nullptr);
+   if (live && f_2_b.Size() == 0) { f_2_b = mesh->GetFaceToBdrElMap(); }
+
+   // The rows' LATER terms, which NonlinearResidualFinish() folds into the
+   // pairs before their one rounding: rp_all per potential row, y_all per
+   // (element, face) trace slot. Both arrive zeroed from the rows above, and
+   // every element writes only its own, so the loop needs no colouring.
+   const real_t *hp = rc.p_all.HostRead();
+   const real_t *hx = rc.x_all.HostRead();
+   real_t *hrp = rc.rp_all.HostReadWrite();
+   real_t *hy = rc.y_all.HostReadWrite();
+
+   const int ELEM_TRACE = NonlinearFormIntegrator::HDGFaceType::ELEM
+                          | NonlinearFormIntegrator::HDGFaceType::TRACE;
+   const int CONSTR_FACE = NonlinearFormIntegrator::HDGFaceType::CONSTR
+                           | NonlinearFormIntegrator::HDGFaceType::FACE;
+
+   ThreadedExceptionTrap trap;
+#ifdef MFEM_USE_OPENMP
+   #pragma omp parallel if (threaded)
+#endif
+   {
+      TransWorkspace ws;
+      Array<int> faces;
+      Vector v;
+#ifdef MFEM_USE_OPENMP
+      #pragma omp for schedule(dynamic)
+#endif
+      for (int e = 0; e < NE; e++)
+      {
+         if (trap.Raised()) { continue; }
+         try
+         {
+            const FiniteElement &fe_p = *fes_p.GetFE(e);
+            const Vector p_l(const_cast<real_t*>(hp + nd * e), nd);
+            real_t *rpe = hrp + nd * e;
+            auto add_p = [&]()
+            {
+               MFEM_ASSERT(v.Size() == nd, "a potential row of another size");
+               for (int k = 0; k < nd; k++) { rpe[k] += v(k); }
+            };
+
+            // The potential mass slot, as AddMultDE() evaluates it.
+            if (m_nlfi_p)
+            {
+               mesh->GetElementTransformation(e, &ws.elem);
+               m_nlfi_p->AssembleElementVector(fe_p, ws.elem, p_l, v);
+               add_p();
+            }
+            if (!live) { continue; }
+
+            // The live face constraint: its element side onto the potential
+            // row (AddMultDE()), its constraint side onto this element's
+            // trace slot (MultNL()'s trace row), each with the loop's type.
+            GetElementFaces(e, faces);
+            MFEM_ASSERT(faces.Size() == nf, "a face count the map does not hold");
+            for (int f = 0; f < nf; f++)
+            {
+               const int face = faces[f];
+               const Vector x_f(const_cast<real_t*>(hx + T * e + nc * f), nc);
+               real_t *ye = hy + T * e + nc * f;
+               auto add_y = [&]()
+               {
+                  if (v.Size() == 0) { return; }
+                  MFEM_ASSERT(v.Size() == nc, "a trace row of another size");
+                  for (int j = 0; j < nc; j++) { ye[j] += v(j); }
+               };
+               FaceElementTransformations *FTr = GetFaceTransformation(face, ws);
+               const FiniteElement &tr_fe = *c_fes.GetFaceElement(face);
+               if (FTr->Elem2No >= 0)
+               {
+                  const int side = (FTr->Elem1No != e) ? 1 : 0;
+                  v.SetSize(0);
+                  c_nlfi_p->AssembleHDGFaceVector(ELEM_TRACE | side, tr_fe,
+                                                  fe_p, *FTr, x_f, p_l, v);
+                  add_p();
+                  v.SetSize(0);
+                  c_nlfi_p->AssembleHDGFaceVector(CONSTR_FACE | side, tr_fe,
+                                                  fe_p, *FTr, x_f, p_l, v);
+                  add_y();
+               }
+               else
+               {
+                  const int bdr_attr = mesh->GetBdrAttribute(f_2_b[face]);
+                  for (size_t i = 0;
+                       i < boundary_constraint_pot_nonlin_integs.size(); i++)
+                  {
+                     const Array<int> *mk =
+                        boundary_constraint_pot_nonlin_integs_marker[i];
+                     if (mk && (*mk)[bdr_attr-1] == 0) { continue; }
+                     NonlinearFormIntegrator *bi =
+                        boundary_constraint_pot_nonlin_integs[i];
+                     v.SetSize(0);
+                     bi->AssembleHDGFaceVector(ELEM_TRACE, tr_fe, fe_p, *FTr,
+                                               x_f, p_l, v);
+                     add_p();
+                     v.SetSize(0);
+                     bi->AssembleHDGFaceVector(CONSTR_FACE, tr_fe, fe_p, *FTr,
+                                               x_f, p_l, v);
+                     add_y();
+                  }
+               }
+            }
+         }
+         catch (...) { trap.Capture(); }
+      }
+   }
+   trap.Rethrow();
+
+   // MultNL()'s AtFields mode is the only caller and NPCResidualFinish()
+   // follows it, as for LinearResidualBatched().
+   NonlinearResidualFinish(r_local, y, true);
+   return true;
+}
+
 bool DarcyHybridization::CanBatchNonlinearGradient(
    bool face_stabilization) const
 {
@@ -9178,15 +9365,21 @@ void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
    {
       return;
    }
-   // Refused rather than quietly not done: the element loop evaluates
-   // through the integrators, whose quadrature this switch does not reach.
+   // The element loop compensated: the linear rows as the batched route
+   // forms them, the integrators evaluated per element and folded in.
+   if (compensated_residual && mode == MultNlMode::AtFields && r_local
+       && CompensatedElementResidual(x, bu, bp, *r_local, y, threaded))
+   {
+      return;
+   }
+   // Refused rather than quietly not done.
    MFEM_VERIFY(!(compensated_residual && mode == MultNlMode::AtFields
                  && r_local),
                "SetCompensatedResidual() is on, but this NPC residual takes "
-               "the element loop, which it does not compensate. It applies "
-               "where CanBatchLinearResidual() holds, or "
-               "CanBatchNonlinearResidual() through the caller-integrand "
-               "NPCResidual().");
+               "the element loop in a configuration it does not compensate. "
+               "It applies where CanBatchLinearResidual() or "
+               "CanCompensateElementLoop() holds, or CanBatchNonlinearResidual() "
+               "through the caller-integrand NPCResidual().");
 
    for (int pass = 0; pass < npasses; pass++)
    {

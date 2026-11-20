@@ -3287,7 +3287,7 @@ struct Fx
    Vector x_tr;
 };
 
-void Build(Fx &F, int order, real_t c, bool comp)
+void Build(Fx &F, int order, real_t c, bool comp, bool live = false)
 {
    const int dim = 2, n = 4;
    F.mesh.reset(new Mesh(Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL,
@@ -3308,9 +3308,19 @@ void Build(Fx &F, int order, real_t c, bool comp)
    const IntegrationRule &ir = IntRules.Get(Geometry::SQUARE, 2 * order + 3);
    F.darcy->GetPotentialMassNonlinearForm()->AddDomainIntegrator(
       new darcy_plain_npc::CallerCubicNLF(c, &ir));
-   BilinearForm *M_p = F.darcy->GetPotentialMassForm();
-   M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
-   M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+   if (live)
+   {
+      NonlinearForm *Mnl_p = F.darcy->GetPotentialMassNonlinearForm();
+      Mnl_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+      Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+      F.darcy->SetFaceConstraintMode(DarcyForm::FaceConstraintMode::Live);
+   }
+   else
+   {
+      BilinearForm *M_p = F.darcy->GetPotentialMassForm();
+      M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+      M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+   }
    Array<int> ess_flux;
    F.darcy->EnableHybridization(F.Mh.get(), new NormalTraceJumpIntegrator(),
                                 ess_flux);
@@ -3392,6 +3402,65 @@ TEST_CASE("The compensated NPC residual under a device", "[DebugDevice]")
    REQUIRE(worst < 1e-12 * scale);
    // And they differ at all: a compensated route that fell back to the
    // plain one would agree to the bit.
+   REQUIRE(worst > 0.0);
+}
+
+/** SetCompensatedResidual() on MultNL()'s element loop under
+    Device("debug"): the compensated rows on the device, the integrators read
+    and written through the host, the fold and scatter on the device again,
+    over several states on one hybridization, against the plain element loop
+    on a second. The host twin is "The compensated NPC residual reaches the
+    element loop". */
+TEST_CASE("The compensated element loop under a device", "[DebugDevice]")
+{
+   using namespace compensated_debug;
+   const int order = GENERATE(1, 2);
+   const bool live = GENERATE(false, true);
+   CAPTURE(order, live);
+   const real_t c = 0.35;
+   Fx pl, cp;
+   Build(pl, order, c, false, live);
+   Build(cp, order, c, true, live);
+   Vector load(pl.x_tr.Size());
+   for (int i = 0; i < load.Size(); i++) { load(i) = 0.3 * std::cos(0.5 * i); }
+   pl.dh->SetTraceRHS(&load);
+   cp.dh->SetTraceRHS(&load);
+
+   BlockVector b(pl.darcy->GetOffsets()), r_pl(b), r_cp(b), r_again(b);
+   b = 0.0;
+   Vector rt_pl, rt_cp, rt_again;
+   real_t worst = 0.0, scale = 0.0;
+   for (int k = 0; k < 3; k++)
+   {
+      pl.dh->NPCResidual(b, *pl.x, pl.x_tr, r_pl, rt_pl);
+      cp.dh->NPCResidual(b, *cp.x, cp.x_tr, r_cp, rt_cp);
+      REQUIRE(cp.dh->CanCompensateElementLoop());
+      REQUIRE_FALSE(cp.dh->CanBatchLinearResidual());
+      cp.dh->NPCResidual(b, *cp.x, cp.x_tr, r_again, rt_again);
+      r_pl.HostRead(); r_cp.HostRead(); rt_pl.HostRead(); rt_cp.HostRead();
+      r_again.HostRead(); rt_again.HostRead();
+      REQUIRE(r_cp.CheckFinite() == 0);
+      REQUIRE(rt_cp.CheckFinite() == 0);
+      for (int i = 0; i < r_cp.Size(); i++)
+      {
+         REQUIRE(r_again(i) == r_cp(i));
+         worst = std::max(worst, std::abs(r_cp(i) - r_pl(i)));
+         scale = std::max(scale, std::abs(r_pl(i)));
+      }
+      for (int i = 0; i < rt_cp.Size(); i++)
+      {
+         REQUIRE(rt_again(i) == rt_cp(i));
+         worst = std::max(worst, std::abs(rt_cp(i) - rt_pl(i)));
+         scale = std::max(scale, std::abs(rt_pl(i)));
+      }
+      *pl.x *= 1.1;
+      *cp.x *= 1.1;
+      pl.x_tr *= 0.9;
+      cp.x_tr *= 0.9;
+   }
+   CAPTURE(worst, scale);
+   REQUIRE(scale > 1e-3);
+   REQUIRE(worst < 1e-12 * scale);
    REQUIRE(worst > 0.0);
 }
 
