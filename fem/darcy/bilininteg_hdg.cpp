@@ -4203,6 +4203,51 @@ const IntegrationRule *HDGMassRule(const BilinearFormIntegrator *bfi,
    return NULL;
 }
 
+/** @brief The element mass blocks from weights and shapes, added into
+    @a emat: @a wt is (WK, NQ, NE) -- one weight per point, VD of them
+    (diagonal) or VD*VD (coupled) -- and @a sh (NQ, ND), one reference table,
+    when @a tabled, else (NQ, ND, NE). */
+void HDGElementMassContract(int NE, int ND, int VD, int NQ, int WK,
+                            bool tabled, bool coupled, bool diagonal,
+                            const Vector &wt, const Vector &sh, Vector &emat)
+{
+   const real_t *d_w = wt.Read();
+   const real_t *d_s = sh.Read();
+   real_t *d_M = emat.ReadWrite();
+
+   const int nd = ND, vd = VD, nq = NQ, n = ND * VD, wk = WK;
+   const int sstride = tabled ? 0 : NQ * ND;
+
+   // ONE THREAD PER ENTRY, its sum over the points held in a register and
+   // written once. The one-thread-per-element version this replaces read
+   // and wrote its element's whole block from global memory at every
+   // point, which a GPU does slowly: 180 ms a call on meq's enriched flux
+   // (103k triangles, 20 dofs) on an RTX 2070, nsys. The sum runs over the
+   // points in the same order, so each entry is the same number.
+   mfem::forall(NE * n * n, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int r = idx % n, c = (idx / n) % n, e = idx / (n * n);
+      const int k = r / nd, a = r % nd, l = c / nd, b = c % nd;
+      // The block (k, l): a coupled weight, or the diagonal one -- per
+      // component, or one shared -- and nothing off it.
+      if (!coupled && k != l) { return; }
+      const real_t *S = d_s + sstride * e;
+      real_t sum = 0.0;
+      for (int q = 0; q < nq; q++)
+      {
+         const real_t *W = d_w + wk * (q + nq * e);
+         const real_t w = coupled ? W[k + vd * l] : (diagonal ? W[k] : W[0]);
+         if (w == 0.0) { continue; }
+         // Field-outermost, native dof order: block (k,l) at rows nd*k
+         // and columns nd*l, which is what
+         // VectorMassIntegrator::AssembleElementMatrix() writes and what
+         // Ordering::byNODES indexes.
+         sum += (w * S[q + nq * b]) * S[q + nq * a];
+      }
+      d_M[(nd * k + a) + n * (nd * l + b) + n * n * e] += sum;
+   });
+}
+
 } // namespace
 
 bool HDGElementMassCanBatch(const FiniteElementSpace &fes,
@@ -4434,43 +4479,44 @@ void HDGElementMassBatched(const FiniteElementSpace &fes,
          }
       }
 
-      const real_t *d_w = wt.Read();
-      const real_t *d_s = sh.Read();
-      real_t *d_M = emat.ReadWrite();
-
-      const int nd = ND, vd = VD, nq = NQ, n = N, wk = WK;
-      const int sstride = tabled ? 0 : NQ * ND;
-      const bool coupled = (MQ != NULL), diagonal = (VQ != NULL);
-
-      // ONE THREAD PER ENTRY, its sum over the points held in a register and
-      // written once. The one-thread-per-element version this replaces read
-      // and wrote its element's whole block from global memory at every
-      // point, which a GPU does slowly: 180 ms a call on meq's enriched flux
-      // (103k triangles, 20 dofs) on an RTX 2070, nsys. The sum runs over the
-      // points in the same order, so each entry is the same number.
-      mfem::forall(NE * n * n, [=] MFEM_HOST_DEVICE (int idx)
-      {
-         const int r = idx % n, c = (idx / n) % n, e = idx / (n * n);
-         const int k = r / nd, a = r % nd, l = c / nd, b = c % nd;
-         // The block (k, l): a coupled weight, or the diagonal one -- per
-         // component, or one shared -- and nothing off it.
-         if (!coupled && k != l) { return; }
-         const real_t *S = d_s + sstride * e;
-         real_t sum = 0.0;
-         for (int q = 0; q < nq; q++)
-         {
-            const real_t *W = d_w + wk * (q + nq * e);
-            const real_t w = coupled ? W[k + vd * l] : (diagonal ? W[k] : W[0]);
-            if (w == 0.0) { continue; }
-            // Field-outermost, native dof order: block (k,l) at rows nd*k
-            // and columns nd*l, which is what
-            // VectorMassIntegrator::AssembleElementMatrix() writes and what
-            // Ordering::byNODES indexes.
-            sum += (w * S[q + nq * b]) * S[q + nq * a];
-         }
-         d_M[(nd * k + a) + n * (nd * l + b) + n * n * e] += sum;
-      });
+      HDGElementMassContract(NE, ND, VD, NQ, WK, tabled, MQ != NULL,
+                             VQ != NULL, wt, sh, emat);
    }
+}
+
+void HDGElementMassBatched(const FiniteElementSpace &fes,
+                           const IntegrationRule &ir, const Vector &wt,
+                           Vector &emat)
+{
+   const int NE = fes.GetNE();
+   const int ND = fes.GetFE(0)->GetDof();
+   const int VD = fes.GetVDim();
+   const int N = ND * VD;
+   const int NQ = ir.GetNPoints();
+   const FiniteElement &fe0 = *fes.GetFE(0);
+   MFEM_VERIFY(HDGOneRule(fes) && fe0.GetMapType() == FiniteElement::VALUE,
+               "the mass from weights needs one VALUE-mapped element");
+   MFEM_VERIFY(wt.Size() == VD * VD * NQ * NE, "weights of size " << wt.Size()
+               << ", not " << VD * VD * NQ * NE);
+
+   emat.SetSize(N * N * NE);
+   emat.UseDevice(true);
+   emat = 0.;
+   if (NE == 0) { return; }
+
+   Vector sh(NQ * ND);
+   sh.UseDevice(true);
+   {
+      Vector shape(ND);
+      real_t *ps = sh.HostWrite();
+      for (int q = 0; q < NQ; q++)
+      {
+         fe0.CalcShape(ir.IntPoint(q), shape);
+         for (int i = 0; i < ND; i++) { ps[q + NQ * i] = shape(i); }
+      }
+   }
+   HDGElementMassContract(NE, ND, VD, NQ, VD * VD, true, true, false, wt, sh,
+                          emat);
 }
 
 

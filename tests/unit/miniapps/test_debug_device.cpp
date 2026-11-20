@@ -3574,6 +3574,176 @@ TEST_CASE("The batched element mass reads a quadrature function under a device",
    REQUIRE(worst <= 1e-14 * scale);
 }
 
+namespace flux_law_debug
+{
+
+/// A non-symmetric anisotropy a(p) M(x) and a value at zero flux g(x, p),
+/// one set of expressions for the host law and the device callable.
+MFEM_HOST_DEVICE inline void LawK(const real_t *x, real_t p, real_t *K)
+{
+   const real_t a = 1.0 + 0.5 * p * p;
+   K[0] = a * 2.0;
+   K[1] = a * (-0.1);
+   K[2] = a * (0.3 + 0.2 * x[0]);
+   K[3] = a * (1.0 + 0.5 * x[1]);
+}
+
+MFEM_HOST_DEVICE inline void LawG(const real_t *x, real_t p, real_t *g)
+{
+   g[0] = 0.3 * p + x[1];
+   g[1] = -0.2 + 0.4 * x[0] * p;
+}
+
+/// The law a(p) M(x) u + g(x, p) on the host, at zero flux all the
+/// reconstruction asks of it.
+class Law : public MixedFluxFunction
+{
+public:
+   Law() : MixedFluxFunction(1, 2) { }
+
+   real_t ComputeDualFlux(const Vector &state, const DenseMatrix &flux,
+                          ElementTransformation &Tr,
+                          DenseMatrix &dual) const override
+   {
+      Vector x;
+      Tr.Transform(Tr.GetIntPoint(), x);
+      real_t K[4], g[2];
+      LawK(x.GetData(), state(0), K);
+      LawG(x.GetData(), state(0), g);
+      dual.SetSize(1, 2);
+      for (int i = 0; i < 2; i++)
+      {
+         dual(0, i) = K[i] * flux(0, 0) + K[i + 2] * flux(0, 1) + g[i];
+      }
+      return K[0];
+   }
+
+   real_t ComputeFlux(const Vector &, ElementTransformation &,
+                      DenseMatrix &flux) const override
+   {
+      flux = 0.0;
+      return 0.0;
+   }
+
+   void ComputeDualFluxJacobian(const Vector &state, const DenseMatrix &,
+                                ElementTransformation &Tr, DenseMatrix &J_u,
+                                DenseMatrix &J_F) const override
+   {
+      Vector x;
+      Tr.Transform(Tr.GetIntPoint(), x);
+      real_t K[4];
+      LawK(x.GetData(), state(0), K);
+      J_F.SetSize(2);
+      for (int k = 0; k < 2; k++)
+         for (int l = 0; l < 2; l++) { J_F(k, l) = K[k + 2 * l]; }
+      J_u.SetSize(2, 1);
+      J_u = 0.0;
+   }
+};
+
+} // namespace flux_law_debug
+
+/**
+ * @brief The batched reconstruction of a frozen flux law from the caller's
+ * device callable, under a device.
+ *
+ * The law's points, the frozen potential at them, the caller's K and g, the
+ * mass weights and the load are all formed on the device; under
+ * Device("debug") a host read of any of them, or of an input read on the
+ * device first, faults. The answer must be the per-element route's through
+ * the host law.
+ */
+TEST_CASE("The batched reconstruction takes a device flux law under a device",
+          "[DebugDevice]")
+{
+   using namespace flux_law_debug;
+   using AM = DarcyHybridization::AssemblyMode;
+   const int order = GENERATE(1, 2);
+   const bool nodes = GENERATE(false, true);
+   CAPTURE(order, nodes);
+
+   const AM saved = DarcyHybridization::GetDefaultAssemblyMode();
+   DarcyHybridization::SetDefaultAssemblyMode(AM::Batched);
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 3, Element::TRIANGLE, true, 1.0, 1.0);
+   if (nodes) { mesh.SetCurvature(2); }
+   mesh.Transform([](const Vector &x, Vector &y)
+   {
+      y = x;
+      y(0) += 0.1 * x(1) * x(1);
+   });
+   const int dim = mesh.Dimension();
+   L2_FECollection u_coll(order, dim), p_coll(order, dim);
+   FiniteElementSpace fes_u(&mesh, &u_coll, dim), fes_p(&mesh, &p_coll);
+   ConstantCoefficient one(1.0);
+   Law law;
+
+   DarcyForm darcy(&fes_u, &fes_p);
+   darcy.GetBlockNonlinearForm()->AddDomainIntegrator(
+      new MixedConductionNLFIntegrator(law));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   Array<int> bdr(mesh.bdr_attributes.Max());
+   bdr = 1;
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)), bdr);
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 2.0));
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 2.0), bdr);
+
+   Array<int> ess;
+   DG_Interface_FECollection trace_coll(order, dim);
+   FiniteElementSpace fes_t(&mesh, &trace_coll);
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   DarcyHybridization *h = darcy.GetHybridization();
+   h->SetEssentialBC(bdr);
+   darcy.Assemble();
+
+   BlockVector x(darcy.GetOffsets());
+   x.Randomize(1);
+   Vector X(fes_t.GetVSize());
+   X.Randomize(2);
+
+   auto device_law = [] MFEM_HOST_DEVICE (int, int, const real_t *xq,
+                                          real_t p, real_t *K, real_t *g)
+   {
+      LawK(xq, p, K);
+      LawG(xq, p, g);
+   };
+
+   GridFunction ut[2], u[2], p[2], tr[2];
+   h->SetAssemblyMode(AM::Batched);
+   bool used = false;
+   REQUIRE_NOTHROW(used = darcy.Reconstruct(x, X, ut[0], u[0], p[0], tr[0],
+                                            device_law));
+   REQUIRE(used);
+   REQUIRE(darcy.CanBatchReconstruction(ut[0], u[0], p[0], tr[0]));
+   h->SetAssemblyMode(AM::Serial);
+   REQUIRE_NOTHROW(darcy.Reconstruct(x, X, ut[1], u[1], p[1], tr[1]));
+   DarcyHybridization::SetDefaultAssemblyMode(saved);
+
+   auto same = [](const GridFunction &a, const GridFunction &b)
+   {
+      REQUIRE(a.Size() == b.Size());
+      const real_t *pa = a.HostRead(), *pb = b.HostRead();
+      real_t scale = 0.0, diff = 0.0;
+      for (int i = 0; i < a.Size(); i++)
+      {
+         REQUIRE(std::isfinite(pa[i]));
+         scale = std::max(scale, std::abs(pb[i]));
+         diff = std::max(diff, std::abs(pa[i] - pb[i]));
+      }
+      CAPTURE(diff, scale);
+      REQUIRE(scale > 0.0);
+      REQUIRE(diff <= 1e-11 * scale);
+   };
+   same(ut[0], ut[1]);
+   same(u[0], u[1]);
+   same(p[0], p[1]);
+   same(tr[0], tr[1]);
+}
+
 int main(int argc, char *argv[])
 {
    Device device("debug");

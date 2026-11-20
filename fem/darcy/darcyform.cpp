@@ -1675,7 +1675,8 @@ void DarcyForm::ReconstructFluxAndPotOn(const BlockVector &sol,
                                         const GridFunction &ut, GridFunction &u,
                                         GridFunction &p, GridFunction &tr,
                                         const Array<int> *elem_list,
-                                        ReconFreeze *freeze) const
+                                        ReconFreeze *freeze,
+                                        DarcyFluxLawSeam *law) const
 {
    if (!hybridization) { return; }
 
@@ -1983,7 +1984,8 @@ void DarcyForm::ReconstructFluxAndPotOn(const BlockVector &sol,
                         ? dynamic_cast<const FrozenDualFluxCoefficient*>(Mu_nl_coeff.get())
                         : nullptr;
    reconstruction->ReconstructFluxAndPot(*hybridization, pc, ut, u, p, tr,
-                                         &Mp_nl_lift, frozen, elem_list, freeze);
+                                         &Mp_nl_lift, frozen, elem_list, freeze,
+                                         law);
 }
 
 namespace
@@ -2076,7 +2078,8 @@ void DarcyForm::ReconstructFluxAndPot(const DarcyHybridization &h,
                                       const Array<NonlinearFormIntegrator*> *Mp_nl,
                                       const FrozenDualFluxCoefficient *frozen,
                                       const Array<int> *elem_list,
-                                      ReconFreeze *freeze)
+                                      ReconFreeze *freeze,
+                                      DarcyFluxLawSeam *law)
 const
 {
    MFEM_VERIFY(!freeze || elem_list, "a frozen reconstruction needs a list");
@@ -2147,7 +2150,7 @@ const
    // A list, or a frozen pass, takes the per-element route: the batched one
    // is a whole-mesh pass and holds nothing per element.
    if (!elem_list &&
-       ReconstructFluxAndPotBatched(h, pc, ut, u, p, tr, Mp_nl, frozen))
+       ReconstructFluxAndPotBatched(h, pc, ut, u, p, tr, Mp_nl, frozen, law))
    {
       return;
    }
@@ -3400,11 +3403,173 @@ bool DarcyForm::CanBatchReconstruction(const GridFunction &ut,
                                                  &Mp_nl_lift);
 }
 
+namespace
+{
+
+/** The frozen potential at every point: @a sh (NQ, NPC) the scalar,
+    VALUE-mapped element's reference shapes, @a vd its element vdofs into
+    @a pc. Into @a P (NQ, NE). Free, for nvcc; see FluxLawTable(). */
+void HDGLawPotential(int NE, int NQ, int NPC, const Vector &sh,
+                     const Vector &pc, const Array<int> &vd, Vector &P)
+{
+   const real_t *d_s = sh.Read();
+   const real_t *d_pc = pc.Read();
+   const int *d_vd = vd.Read();
+   real_t *d_P = P.Write();
+   const int nq = NQ, npc = NPC;
+   mfem::forall(NQ * NE, [=] MFEM_HOST_DEVICE (int qe)
+   {
+      const int q = qe % nq, e = qe / nq;
+      real_t v = 0.0;
+      for (int i = 0; i < npc; i++)
+      {
+         v += d_s[q + nq * i] * d_pc[d_vd[i + npc * e]];
+      }
+      d_P[qe] = v;
+   });
+}
+
+/// The mass weights: @a W (point weight, per point) times each of @a K's
+/// @a nn entries at that point, into @a wt.
+void HDGLawMassWeights(int nn, const Vector &W, const Vector &K, Vector &wt)
+{
+   wt.SetSize(K.Size());
+   wt.UseDevice(true);
+   const real_t *d_W = W.Read();
+   const real_t *d_K = K.Read();
+   real_t *d_wt = wt.Write();
+   mfem::forall(K.Size(), [=] MFEM_HOST_DEVICE (int i)
+   {
+      d_wt[i] = d_W[i / nn] * d_K[i];
+   });
+}
+
+/// The load (g, v): @a G (n, NQ, NE), @a sh (NQ, ND), into @a Gu
+/// (ND * n, NE), field-outermost as VectorDomainLFIntegrator writes it.
+void HDGLawLoad(int NE, int NQ, int ND, int n, const Vector &sh,
+                const Vector &W, const Vector &G, Vector &Gu)
+{
+   const int NU = ND * n;
+   Gu.SetSize(NU * NE);
+   Gu.UseDevice(true);
+   const real_t *d_s = sh.Read();
+   const real_t *d_W = W.Read();
+   const real_t *d_G = G.Read();
+   real_t *d_g = Gu.Write();
+   const int nq = NQ, nd = ND, nu = NU, nv = n;
+   mfem::forall(NU * NE, [=] MFEM_HOST_DEVICE (int ie)
+   {
+      const int i = ie % nu, e = ie / nu;
+      const int a = i % nd, d = i / nd;
+      real_t v = 0.0;
+      for (int q = 0; q < nq; q++)
+      {
+         const int qe = q + nq * e;
+         v += (d_W[qe] * d_G[d + nv * qe]) * d_s[q + nq * a];
+      }
+      d_g[ie] = v;
+   });
+}
+
+} // namespace
+
+bool DarcyForm::FluxLawTable(const GridFunction &pc, const Array<int> &pc_vd,
+                             DarcyFluxLawSeam &law, Vector &Mu,
+                             Vector &Gu) const
+{
+   Mesh &mesh = *fes_u->GetMesh();
+   const int NE = mesh.GetNE();
+   if (NE == 0 || !M_u || M_u->GetDBFI()->Size() != 1) { return false; }
+   auto *vm = dynamic_cast<VectorMassIntegrator*>((*M_u->GetDBFI())[0]);
+   if (!vm || !vm->GetMatrixCoefficient()) { return false; }
+   const FiniteElement &fe_u = *fes_u->GetFE(0);
+   const FiniteElement &fe_pc = *pc.FESpace()->GetFE(0);
+   if (fe_u.GetMapType() != FiniteElement::VALUE
+       || fe_pc.GetMapType() != FiniteElement::VALUE
+       || pc.FESpace()->GetVDim() != 1
+       || !HDGElementPointsOnDevice(mesh)) { return false; }
+
+   // The mass's rule, and the load's: the per-element route integrates the
+   // load at 2k + OrderW, which is the mass's own unless the integrator was
+   // given another. One table serves both only when they are one rule.
+   ElementTransformation &T0 = *mesh.GetElementTransformation(0);
+   const IntegrationRule &ir = vm->GetElementIntRule(fe_u, T0);
+   if (&ir != &IntRules.Get(fe_u.GetGeomType(),
+                            2 * fe_u.GetOrder() + T0.OrderW()))
+   { return false; }
+
+   const int NQ = ir.GetNPoints();
+   const int ND = fe_u.GetDof();
+   const int n = fes_u->GetVDim();
+   const int NU = ND * n;
+   const int NPC = fe_pc.GetDof();
+   const int sdim = mesh.SpaceDimension();
+   MFEM_VERIFY(vm->GetMatrixCoefficient()->GetHeight() == n,
+               "the frozen law is " << vm->GetMatrixCoefficient()->GetHeight()
+               << " square, the flux space has vdim " << n);
+
+   DarcyFluxLawTable t;
+   t.NE = NE;
+   t.NQ = NQ;
+   t.sdim = sdim;
+   t.n = n;
+   t.K.SetSize(n * n * NQ * NE);
+   t.G.SetSize(n * NQ * NE);
+   t.P.SetSize(NQ * NE);
+   t.P.UseDevice(true);
+
+   // The points and their weights, ip.weight times the Jacobian's, as the
+   // host's Transform() and Weight() give them.
+   Vector W;
+   HDGElementPointsAndWeights(mesh, ir, t.X, W);
+
+   // The frozen potential at the points: one reference table, the
+   // coefficient's GetValue() arithmetic (a VALUE-mapped scalar space).
+   {
+      Vector sh(NQ * NPC), shape(NPC);
+      sh.UseDevice(true);
+      real_t *ps = sh.HostWrite();
+      for (int q = 0; q < NQ; q++)
+      {
+         fe_pc.CalcShape(ir.IntPoint(q), shape);
+         for (int i = 0; i < NPC; i++) { ps[q + NQ * i] = shape(i); }
+      }
+      HDGLawPotential(NE, NQ, NPC, sh, pc, pc_vd, t.P);
+   }
+
+   // The caller's kernel.
+   law.eval(t, law.law);
+   law.used = true;
+
+   // The mass weights, as HDGElementMassBatched() forms a MatrixCoefficient's
+   // on the host: the point's weight times K's entry.
+   {
+      Vector wt;
+      HDGLawMassWeights(n * n, W, t.K, wt);
+      HDGElementMassBatched(*fes_u, ir, wt, Mu);
+   }
+
+   // The load (g, v), NU per element, field-outermost as
+   // VectorDomainLFIntegrator writes it.
+   {
+      Vector sh(NQ * ND), shape(ND);
+      sh.UseDevice(true);
+      real_t *ps = sh.HostWrite();
+      for (int q = 0; q < NQ; q++)
+      {
+         fe_u.CalcShape(ir.IntPoint(q), shape);
+         for (int i = 0; i < ND; i++) { ps[q + NQ * i] = shape(i); }
+      }
+      HDGLawLoad(NE, NQ, ND, n, sh, W, t.G, Gu);
+   }
+   return true;
+}
+
 bool DarcyForm::ReconstructFluxAndPotBatched(
    const DarcyHybridization &h, const GridFunction &pc, const GridFunction &ut,
    GridFunction &u, GridFunction &p, GridFunction &tr,
    const Array<NonlinearFormIntegrator*> *Mp_nl,
-   const FrozenDualFluxCoefficient *frozen) const
+   const FrozenDualFluxCoefficient *frozen, DarcyFluxLawSeam *law) const
 {
    const FiniteElementSpace &fes_tr = *tr.FESpace();
    const FiniteElementSpace &fes_pc = *pc.FESpace();
@@ -3483,13 +3648,20 @@ bool DarcyForm::ReconstructFluxAndPotBatched(
 
    // ---- The blocks, in kernels. ----------------------------------------
    Vector Mu, Bd, Ct, Pf;
-   HDGElementMassBatched(*fes_u, *M_u->GetDBFI(), Mu);
+   Vector Gu;
+   // A frozen law from the caller's device callable: the mass and its load
+   // from the law's tables, nothing per point on the host.
+   const bool law_tabled = frozen && law
+                           && FluxLawTable(pc, pc_vd, *law, Mu, Gu);
+   if (!law_tabled)
+   {
+      HDGElementMassBatched(*fes_u, *M_u->GetDBFI(), Mu);
+   }
    // A frozen law's load: on the host, by the per-element route's own
    // integrator and rule, so that the two routes agree to the bit. A host
    // loop beside the frozen mass's, which evaluates its coefficient on the
    // host too; see FrozenDualFluxOffsetCoefficient.
-   Vector Gu;
-   if (frozen)
+   if (frozen && !law_tabled)
    {
       FrozenDualFluxOffsetCoefficient g_coeff(*frozen);
       std::unique_ptr<LinearFormIntegrator> g;
