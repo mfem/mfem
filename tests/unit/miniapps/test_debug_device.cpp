@@ -3744,6 +3744,35 @@ TEST_CASE("The batched reconstruction takes a device flux law under a device",
    same(tr[0], tr[1]);
 }
 
+/**
+ * @brief The caller's flux law (LocalOpType::FullNL) under a device.
+ *
+ * NPCFluxLawResidual() and NPCFluxLawGradient() write the flux row, A and
+ * the (0,1) block on the device; the host factorisation reads them through
+ * SyncLocalBlocksToHost(), the batched one where they are. A stale page on
+ * either faults here. The host twin is in test_darcy_plain_npc.cpp.
+ */
+TEST_CASE("The caller's flux law solves what the element loop solves under a "
+          "device", "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   const bool tri = GENERATE(false, true);
+   const bool lin_mass = GENERATE(false, true);
+   const bool factor_batched = GENERATE(false, true);
+   CAPTURE(order, tri, lin_mass, factor_batched);
+   const darcy_plain_npc::CallerRouteOutcome r =
+      darcy_plain_npc::FluxLawRoute(order, 3, 4, tri, lin_mass,
+                                    factor_batched);
+   CAPTURE(r.worst_r, r.scale_r, r.worst_y, r.scale_y);
+   REQUIRE(r.took_residual);
+   REQUIRE(r.took_gradient);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale_r > 0.0);
+   REQUIRE(r.scale_y > 0.0);
+   REQUIRE(r.worst_r < 1e-10 * r.scale_r);
+   REQUIRE(r.worst_y < 1e-10 * r.scale_y);
+}
+
 int main(int argc, char *argv[])
 {
    Device device("debug");

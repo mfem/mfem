@@ -11,6 +11,7 @@
 
 #include "darcyhybridization.hpp"
 #include "bilininteg_hdg.hpp"
+#include "../nonlininteg_mixed.hpp"
 #include "../../linalg/batched/batched.hpp"
 #include "../../general/forall.hpp"
 
@@ -224,6 +225,12 @@ struct DarcyHybridization::ResidualCache
        weights. @a q_nq is zero until they are built. */
    int q_nq{0}, q_dim{0};
    Vector q_shape, q_coord, q_weight;
+
+   /** @brief The flux-law seam's tables (CanBatchFluxLaw()): the flux and
+       potential reference shapes at the MixedConductionNLFIntegrator's rule,
+       and the points and weights there. @a fl_nq is zero until built. */
+   int fl_nq{0};
+   Vector fl_shape_u, fl_shape_p, fl_coord, fl_weight;
 
    /** @brief The caller's face stabilization seam: every (element, local
        face) pair's points, tabulated once by BuildFaceStabTables(), and the
@@ -5472,7 +5479,7 @@ MFEM_HOST_DEVICE inline void HDGPairAddProduct(real_t a, real_t x, real_t &s,
     form's constant part), @a D and @a Dp may be null, and every block is the
     plain route's DenseTensor view, read in its column-major layout. */
 void HDGCompensatedRows(int NE, int na, int nd, int T, real_t sgn,
-                        const DenseTensor &A, const DenseTensor &B,
+                        const DenseTensor *A, const DenseTensor &B,
                         const DenseTensor *D, const DenseTensor *Dp,
                         const DenseTensor &Ct, const DenseTensor &E,
                         const DenseTensor &G, const DenseTensor &H,
@@ -5481,7 +5488,7 @@ void HDGCompensatedRows(int NE, int na, int nd, int T, real_t sgn,
                         Vector &rp_hi, Vector &rp_lo, Vector &y_hi,
                         Vector &y_lo)
 {
-   const real_t *d_A = A.Read(), *d_B = B.Read();
+   const real_t *d_A = A ? A->Read() : nullptr, *d_B = B.Read();
    const real_t *d_D = D ? D->Read() : nullptr;
    const real_t *d_Dp = Dp ? Dp->Read() : nullptr;
    const real_t *d_Ct = Ct.Read(), *d_E = E.Read();
@@ -5496,7 +5503,7 @@ void HDGCompensatedRows(int NE, int na, int nd, int T, real_t sgn,
    {
       const int r = idx % R, e = idx / R;
       const real_t *ue = d_u + na * e, *pe = d_p + nd * e, *xe = d_x + T * e;
-      const real_t *Ae = d_A + na * na * e;   // A(i,j)  = Ae[i + na j]
+      const real_t *Ae = d_A ? d_A + na * na * e : nullptr;  // A(i,j) = Ae[i + na j]
       const real_t *Be = d_B + nd * na * e;   // B(k,j)  = Be[k + nd j]
       const real_t *Cte = d_Ct + na * T * e;  // Ct(i,t) = Cte[i + na t]
       const real_t *Ee = d_E + nd * T * e;    // E(k,t)  = Ee[k + nd t]
@@ -5507,7 +5514,10 @@ void HDGCompensatedRows(int NE, int na, int nd, int T, real_t sgn,
       {
          // ru = A u + sgn B^T p + Ct x - bu
          const int i = r;
-         for (int j = 0; j < na; j++) { HDGPairAddProduct(Ae[i + na * j], ue[j], s, c); }
+         if (Ae)
+         {
+            for (int j = 0; j < na; j++) { HDGPairAddProduct(Ae[i + na * j], ue[j], s, c); }
+         }
          for (int k = 0; k < nd; k++) { HDGPairAddProduct(sgn * Be[k + nd * i], pe[k], s, c); }
          for (int t = 0; t < T; t++) { HDGPairAddProduct(Cte[i + na * t], xe[t], s, c); }
          HDGPairAdd(-d_bu[na * e + i], s, c);
@@ -5873,7 +5883,7 @@ void DarcyHybridization::SyncResidualViews(const DenseTensor &A,
                                            const DenseTensor &B,
                                            const DenseTensor &D) const
 {
-   if (!m_nlfi_u)
+   if (!m_nlfi_u && !A_empty)
    {
       const_cast<Array<real_t>&>(Af_lin_data).GetMemory().Sync(A.GetMemory());
    }
@@ -5932,7 +5942,11 @@ bool DarcyHybridization::ResidualRowsBatched(
 
    // ---- the face blocks come from the cache above, not from a gather here.
    DenseTensor A, B, D, Ct, E, G, H;
-   if (!m_nlfi_u)
+   // No linear flux mass is possible on the flux-law route alone
+   // (CanBatchFluxLaw()), where the caller's law is the whole of it and is
+   // added to the flux row afterwards; the row then starts from zero.
+   const bool with_A = m_nlfi_u || !A_empty;
+   if (!m_nlfi_u && !A_empty)
    {
       A.NewMemoryAndSize(const_cast<Array<real_t>&>(Af_lin_data).GetMemory(),
                          na, na, NE, false);
@@ -6000,7 +6014,8 @@ bool DarcyHybridization::ResidualRowsBatched(
          v->SetSize(T*NE);
          v->UseDevice(true);
       }
-      HDGCompensatedRows(NE, na, nd, T, sgn, m_nlfi_u ? Au : A, B,
+      HDGCompensatedRows(NE, na, nd, T, sgn,
+                         with_A ? (m_nlfi_u ? &Au : &A) : nullptr, B,
                          D_empty ? nullptr : &D, with_dp ? &Dp : nullptr,
                          Ct, E, G, H, u_all, p_all, x_all, bu_all, bp_all,
                          ru_all, wk.rp_hi, wk.rp_lo, wk.y_hi, wk.y_lo);
@@ -6023,9 +6038,13 @@ bool DarcyHybridization::ResidualRowsBatched(
                           na, na, NE, false);
       BatchedLinAlg::Mult(Au, u_all, ru_all);                   // Au u
    }
-   else
+   else if (with_A)
    {
       BatchedLinAlg::Mult(A, u_all, ru_all);                    // A u
+   }
+   else
+   {
+      ru_all = 0.;
    }
    BatchedLinAlg::AddMult(B, p_all, ru_all, sgn, 1.0,
                           BatchedLinAlg::Op::T);   // + sgn B^T p
@@ -6074,13 +6093,30 @@ bool DarcyHybridization::CanBatchNonlinearGradient() const
 bool DarcyHybridization::CanBatchNonlinearResidual(
    bool face_stabilization) const
 {
+   return CanBatchNLRoute(face_stabilization, false);
+}
+
+bool DarcyHybridization::CanBatchFluxLaw() const
+{
+   return CanBatchFluxLaw(false);
+}
+
+bool DarcyHybridization::CanBatchFluxLaw(bool face_stabilization) const
+{
+   return CanBatchNLRoute(face_stabilization, true);
+}
+
+bool DarcyHybridization::CanBatchNLRoute(bool face_stabilization,
+                                         bool flux_law) const
+{
    // Everything CanBatchLinearResidual() asks for its own reasons, restated
    // rather than called: that predicate REFUSES the two conditions this one
    // requires, so it cannot be delegated to.
    if (!NPCEnabled()) { return false; }
    if (ParallelC()) { return false; }
    if (HasTraceBCFaces()) { return false; }
-   if (m_nlfi) { return false; }
+   // The flux law is the caller's on the flux-law route, and nowhere else.
+   if (m_nlfi && !flux_law) { return false; }
    if (c_nlfi) { return false; }
    if (!boundary_constraint_nonlin_integs.empty()) { return false; }
    // A LIVE potential face constraint is evaluated per call, which is an
@@ -6100,11 +6136,43 @@ bool DarcyHybridization::CanBatchNonlinearResidual(
    // mode that leaves it as the only nonlinearity. A bilinear slot belongs on
    // the LINEAR route, which assembles it once and is strictly better.
    if (!m_nlfi_p || HDGIntegratorIsLinear(m_nlfi_p)) { return false; }
-   if (lop_type != LocalOpType::PotNL) { return false; }
-   // PotNL implies these, and they are what makes the flux row expressible:
-   // a nonlinear flux mass would have to be evaluated too and there is no
-   // second integrand.
+   // PotNL implies this, and it is what makes the flux row expressible: a
+   // nonlinear flux mass would have to be evaluated too and there is no
+   // second integrand. On the flux-law route the law is that integrand, and
+   // a nonlinear flux mass beside it would still be a third.
    if (m_nlfi_u) { return false; }
+   if (!flux_law)
+   {
+      if (lop_type != LocalOpType::PotNL) { return false; }
+   }
+   else
+   {
+      // FullNL, its flux nonlinearity ONE mixed conduction integrator of one
+      // equation on a scalar-valued flux space of vdim = dim: the shape
+      // HDGFluxLawQuadrature() contracts, and the layout of its blocks.
+      if (lop_type != LocalOpType::FullNL) { return false; }
+      auto *mc = dynamic_cast<MixedConductionNLFIntegrator*>(m_nlfi);
+      if (!mc) { return false; }
+      const MixedFluxFunction &fun = mc->GetFluxFunction();
+      Mesh *fm = fes.GetMesh();
+      if (!fm || fes.GetNE() == 0) { return false; }
+      const int sdim = fm->SpaceDimension();
+      if (fun.num_equations != 1 || fun.dim != sdim || sdim > 3)
+      { return false; }
+      if (fes.GetVDim() != sdim) { return false; }
+      const FiniteElement &fu0 = *fes.GetFE(0);
+      if (fu0.GetRangeType() != FiniteElement::SCALAR
+          || fu0.GetMapType() != FiniteElement::VALUE) { return false; }
+      // One rule for the mesh: one geometry and dof count (asked below of
+      // the potential, here of the flux), and nodes of one order.
+      const FiniteElementSpace *nfes = fm->GetNodalFESpace();
+      if (nfes && nfes->IsVariableOrder()) { return false; }
+      for (int e = 1; e < fes.GetNE(); e++)
+      {
+         if (fes.GetFE(e)->GetDof() != fu0.GetDof()
+             || fes.GetFE(e)->GetOrder() != fu0.GetOrder()) { return false; }
+      }
+   }
 
    // The rule is the integrator's and this does not choose one; see the
    // doxygen. An integrator that leaves it null picks per element from the
@@ -6124,9 +6192,19 @@ bool DarcyHybridization::CanBatchNonlinearResidual(
    // configuration -- a source on the nonlinear slot and the face term live),
    // PotNL backs nothing up, and the rows skip the term on the same flag the
    // element loop does.
-   if (A_empty) { return false; }
+   // The flux-law route may have no linear flux mass at all: the law is
+   // then the whole of it, which is meq's anisotropic configuration.
+   if (A_empty && !flux_law) { return false; }
    if (D_empty && !live) { return false; }
-   if (Af_lin_data.Size() != Af_offsets.Last()) { return false; }
+   if (!A_empty && Af_lin_data.Size() != Af_offsets.Last()) { return false; }
+   if (flux_law)
+   {
+      // The blocks the gradient assigns, laid out as the kernel indexes
+      // them; see FluxLawGradientPrepare().
+      if (na != fes.GetFE(0)->GetDof() * fes.GetVDim()) { return false; }
+      if (Af_offsets.Last() != na*na*NE) { return false; }
+      if (Bf_offsets.Last() != na*nd*NE) { return false; }
+   }
    if (!D_empty && Df_lin_data.Size() != Df_offsets.Last()) { return false; }
    if (Bf_data.Size() != Bf_offsets.Last()) { return false; }
 
@@ -6466,6 +6544,221 @@ void DarcyHybridization::NonlinearGradientFinish() const
                "The linear D is sized " << Df_lin_data.Size()
                << " against D's " << Df_data.Size());
    Df_data += Df_lin_data;
+}
+
+// ---------------------------------------------------------------------------
+// The caller's flux law (LocalOpType::FullNL). See CanBatchFluxLaw().
+
+void DarcyHybridization::EnsureFluxLawTables(int &nq_out) const
+{
+   ResidualCache &rc = const_cast<ResidualCache&>(*res_cache);
+   auto *mc = dynamic_cast<MixedConductionNLFIntegrator*>(m_nlfi);
+   MFEM_ASSERT(mc, "the flux-law route needs a MixedConductionNLFIntegrator");
+   Mesh *mesh = fes.GetMesh();
+   const int NE = fes.GetNE();
+   const FiniteElement &fe_u = *fes.GetFE(0);
+   const FiniteElement &fe_p = *fes_p.GetFE(0);
+   ElementTransformation *Tr0 = mesh->GetElementTransformation(0);
+   // The integrator's own rule, through its own accessor, so the law is
+   // asked where AssembleElementVector() and AssembleElementGrad() ask it.
+   const IntegrationRule &ir = mc->GetElementIntRule(fe_u, *Tr0);
+   const int nq = ir.GetNPoints();
+   const int nu = fe_u.GetDof(), nd = fe_p.GetDof();
+   const int dim = mesh->SpaceDimension();
+   if (rc.fl_nq != nq || rc.fl_shape_u.Size() != nq*nu
+       || rc.fl_shape_p.Size() != nq*nd)
+   {
+      rc.fl_shape_u.SetSize(nq*nu);
+      rc.fl_shape_p.SetSize(nq*nd);
+      rc.fl_coord.SetSize(dim*nq*NE);
+      rc.fl_weight.SetSize(nq*NE);
+      for (Vector *v :
+           {
+              &rc.fl_shape_u, &rc.fl_shape_p, &rc.fl_coord,
+              &rc.fl_weight
+           })
+      { v->UseDevice(true); }
+      // CalcShape(), as the integrator calls it for a scalar-valued flux
+      // and the potential; both are VALUE-mapped, so one table each.
+      real_t *su = rc.fl_shape_u.HostWrite();
+      real_t *sp = rc.fl_shape_p.HostWrite();
+      Vector shu(nu), shp(nd);
+      for (int q = 0; q < nq; q++)
+      {
+         fe_u.CalcShape(ir.IntPoint(q), shu);
+         fe_p.CalcShape(ir.IntPoint(q), shp);
+         for (int j = 0; j < nu; j++) { su[q + nq*j] = shu(j); }
+         for (int j = 0; j < nd; j++) { sp[q + nq*j] = shp(j); }
+      }
+      // The points and weights as EnsureElementQuadratureTables() takes
+      // them.
+      if (HDGElementPointsOnDevice(*mesh))
+      {
+         HDGElementPointsAndWeights(*mesh, ir, rc.fl_coord, rc.fl_weight);
+      }
+      else
+      {
+         real_t *d_x = rc.fl_coord.HostWrite();
+         real_t *d_w = rc.fl_weight.HostWrite();
+         Vector xq(dim);
+         for (int e = 0; e < NE; e++)
+         {
+            ElementTransformation *Tr = mesh->GetElementTransformation(e);
+            for (int q = 0; q < nq; q++)
+            {
+               const IntegrationPoint &ip = ir.IntPoint(q);
+               Tr->SetIntPoint(&ip);
+               Tr->Transform(ip, xq);
+               for (int d = 0; d < dim; d++)
+               { d_x[d + dim*(q + nq*e)] = xq(d); }
+               d_w[q + nq*e] = ip.weight * Tr->Weight();
+            }
+         }
+      }
+      rc.fl_nq = nq;
+   }
+   nq_out = nq;
+}
+
+void DarcyHybridization::FluxLawWork(HDGFluxLawWork &lw) const
+{
+   ResidualCache &rc = const_cast<ResidualCache&>(*res_cache);
+   int nq = 0;
+   EnsureFluxLawTables(nq);
+   lw.NE = fes.GetNE();
+   lw.dim = fes.GetMesh()->SpaceDimension();
+   lw.nu = fes.GetFE(0)->GetDof();
+   lw.na = rc.na;
+   lw.nd = rc.nd;
+   lw.nq = nq;
+   MFEM_ASSERT(lw.na == lw.nu * lw.dim, "flux block " << lw.na << " is not "
+               << lw.nu << " x " << lw.dim);
+   lw.shape_u = rc.fl_shape_u.Read();
+   lw.shape_p = rc.fl_shape_p.Read();
+   lw.coord = rc.fl_coord.Read();
+   lw.weight = rc.fl_weight.Read();
+   lw.u = rc.u_all.Read();
+   lw.p = rc.p_all.Read();
+}
+
+bool DarcyHybridization::FluxLawResidualPrepare(
+   const Vector &x, const Vector &bu, const Vector &bp, HDGNLResidualWork &w,
+   HDGFluxLawWork &lw, bool face_stabilization) const
+{
+   if (!CanBatchFluxLaw(face_stabilization)) { return false; }
+   // The rows, with no linear flux mass where there is none (the law is
+   // then the flux row's whole mass term) and the integrand's slot left to
+   // the caller; see ResidualRowsBatched().
+   if (!ResidualRowsBatched(x, bu, bp, false)) { return false; }
+
+   // NonlinearResidualPrepare()'s tail: the potential integrand's tables.
+   ResidualCache &rc = const_cast<ResidualCache&>(*res_cache);
+   int nq = 0, dim = 0;
+   EnsureElementQuadratureTables(nq, dim);
+   w.NE = fes_p.GetNE();
+   w.nd = rc.nd;
+   w.nq = nq;
+   w.dim = dim;
+   w.shape = rc.q_shape.Read();
+   w.coord = rc.q_coord.Read();
+   w.weight = rc.q_weight.Read();
+   w.p = rc.p_all.Read();
+   w.rp = rc.rp_all.ReadWrite();
+
+   // The law's: at the fields the rows gathered, into the flux row. Under
+   // SetCompensatedResidual() that row is already rounded, and the law's
+   // sum joins it plainly, as the integrand's joins the potential row's
+   // pair.
+   FluxLawWork(lw);
+   lw.ru = rc.ru_all.ReadWrite();
+   lw.gA = nullptr;
+   lw.gB = nullptr;
+   return true;
+}
+
+bool DarcyHybridization::FluxLawGradientPrepare(
+   HDGNLResidualWork &w, HDGFluxLawWork &lw, bool face_stabilization) const
+{
+   if (!CanBatchFluxLaw(face_stabilization)) { return false; }
+   // D is the integrand's destination, as in CanBatchNonlinearGradient().
+   if (!Df_data.Size()) { AllocD(); }
+   if (Df_data.Size() != Df_offsets.Last()) { return false; }
+
+   const int NE = fes_p.GetNE();
+   const int na = UniformBlockSize(Af_f_offsets, NE);
+   const int nd = UniformBlockSize(Df_f_offsets, NE);
+   if (!EnsureResidualCache(na, nd)) { return false; }
+   ResidualCache &rc = const_cast<ResidualCache&>(*res_cache);
+
+   // The linearisation point is the Newton state, as in
+   // NonlinearGradientPrepare(); the law reads the flux too.
+   rc.p_all.SetSize(nd*NE);
+   rc.p_all.UseDevice(true);
+   darcy_p.GetSubVector(el_p_dofs, rc.p_all);
+   rc.u_all.SetSize(na*NE);
+   rc.u_all.UseDevice(true);
+   darcy_u.GetSubVector(el_u_dofs, rc.u_all);
+
+   int nq = 0, dim = 0;
+   EnsureElementQuadratureTables(nq, dim);
+   w.NE = NE;
+   w.nd = nd;
+   w.nq = nq;
+   w.dim = dim;
+   w.shape = rc.q_shape.Read();
+   w.coord = rc.q_coord.Read();
+   w.weight = rc.q_weight.Read();
+   w.p = rc.p_all.Read();
+   MFEM_ASSERT(Df_offsets.Last() == nd*nd*NE, "D layout");
+   w.gD = Df_data.Write();
+
+   // A and the (0,1) block, ASSIGNED as ConstructGrad() assigns grad_A and
+   // grad_Aup, laid out `na*na*e` and `na*nd*e` (CanBatchFluxLaw() checked
+   // the offsets). Sized here if the first linearisation finds them so; the
+   // host loop sizes Bnl lazily the same way.
+   if (Af_data.Size() != Af_offsets.Last())
+   {
+      Af_data.SetSize(Af_offsets.Last());
+      Af_data = 0.;
+   }
+   if (Af_ipiv.Size() != Af_f_offsets.Last())
+   {
+      Af_ipiv.SetSize(Af_f_offsets.Last());
+   }
+   if (Bnl_data.Size() != Bf_offsets.Last())
+   {
+      Bnl_data.SetSize(Bf_offsets.Last());
+      Bnl_data = 0.;
+   }
+   FluxLawWork(lw);
+   lw.ru = nullptr;
+   lw.gA = Af_data.Write();
+   Bnl_data.UseDevice(true);
+   lw.gB = Bnl_data.Write();
+   return true;
+}
+
+/** @brief ConstructGrad()'s additions after the integrators' blocks, with
+    the loop taken off: D's linear part (NonlinearGradientFinish()), a linear
+    flux mass beside the law into A, and the (0,1) block marked written. */
+void DarcyHybridization::FluxLawGradientFinish() const
+{
+   NonlinearGradientFinish();
+   if (!A_empty)
+   {
+      MFEM_ASSERT(Af_lin_data.Size() == Af_data.Size(), "linear A layout");
+      Vector A_v, L_v;
+      A_v.NewMemoryAndSize(Af_data.GetMemory(), Af_data.Size(), false);
+      L_v.NewMemoryAndSize(const_cast<Array<real_t>&>(Af_lin_data).GetMemory(),
+                           Af_lin_data.Size(), false);
+      A_v.UseDevice(true);
+      L_v.UseDevice(true);
+      A_v += L_v;
+      Af_data.GetMemory().Sync(A_v.GetMemory());
+      const_cast<Array<real_t>&>(Af_lin_data).GetMemory().Sync(
+         L_v.GetMemory());
+   }
+   Bnl_empty = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -8689,11 +8982,19 @@ void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
                             (c_nlfi_p || c_nlfi
                              || !boundary_constraint_pot_nonlin_integs.empty()
                              || !boundary_constraint_nonlin_integs.empty());
+      // On the flux-law route (CanBatchFluxLaw()) the caller's law has
+      // written A and the (0,1) block, and the integrand D, on the device:
+      // the mixed integrator is then not the loop's either. ad_external
+      // beside m_nlfi arises there and nowhere else, because
+      // CanBatchNonlinearGradient() refuses m_nlfi.
+      const bool law_ext = ad_external && m_nlfi;
       own = LB_NONE;
-      if (lop_type != LocalOpType::PotNL) { own |= LB_FLUX; }
-      if (m_nlfi || nl_faces || !ad_external) { own |= LB_POT; }
+      if (lop_type != LocalOpType::PotNL && !law_ext) { own |= LB_FLUX; }
+      if ((m_nlfi && !law_ext) || nl_faces || !ad_external) { own |= LB_POT; }
       if (nl_faces) { own |= LB_FACE; }
-      if (m_nlfi) { own |= LB_BNL; }
+      if (m_nlfi && !law_ext) { own |= LB_BNL; }
+      MFEM_VERIFY(!law_ext || own == LB_NONE, "the caller's flux law wrote "
+                  "the element blocks but the element loop still has work");
 
       // **And when that is nothing, so is the loop.** Every write in
       // ConstructGrad() and AssembleHDGGrad() is behind one of the four

@@ -2099,6 +2099,28 @@ private:
    /// @brief Add the linear part of D, which the kernel does not write.
    void NonlinearGradientFinish() const;
 
+   /** @name The caller's flux-law seam (FullNL); see CanBatchFluxLaw().
+       Each Prepare returns false, having written nothing, when the
+       predicate declines. */
+   ///@{
+   /// CanBatchNonlinearResidual() and CanBatchFluxLaw(), one body.
+   bool CanBatchNLRoute(bool face_stabilization, bool flux_law) const;
+   /// The integrator's rule, tabled once; see EnsureElementQuadratureTables().
+   void EnsureFluxLawTables(int &nq_out) const;
+   /// Point @a lw at the tables and the gathered fields of the cache.
+   void FluxLawWork(HDGFluxLawWork &lw) const;
+   /// NonlinearResidualPrepare() on the FullNL route, and @a lw at the flux row.
+   bool FluxLawResidualPrepare(const Vector &x, const Vector &bu,
+                               const Vector &bp, HDGNLResidualWork &w,
+                               HDGFluxLawWork &lw,
+                               bool face_stabilization) const;
+   /// NonlinearGradientPrepare() on the FullNL route, and @a lw at A and Bnl.
+   bool FluxLawGradientPrepare(HDGNLResidualWork &w, HDGFluxLawWork &lw,
+                               bool face_stabilization) const;
+   /// The linear parts of A and D added, and Bnl marked written.
+   void FluxLawGradientFinish() const;
+   ///@}
+
    /** @name The caller's face stabilization seam
        What the templated NPCResidual(), NPCGradient() and
        NPCFaceStabilizationColumn() call either side of
@@ -2886,6 +2908,28 @@ public:
        @a face_stabilization as for CanBatchNonlinearResidual(). */
    bool CanBatchNonlinearGradient(bool face_stabilization) const;
    bool CanBatchNonlinearGradient() const;
+
+   /** @brief Whether NPCFluxLawResidual() and NPCFluxLawGradient() take the
+       batched route: LocalOpType::FullNL with the flux law supplied by the
+       caller on the device. meq's request (2).
+
+       What CanBatchNonlinearResidual() asks, with the flux side widened:
+       * LocalOpType::FullNL, its flux nonlinearity ONE
+         MixedConductionNLFIntegrator on the block nonlinear form (whose
+         MixedFluxFunction the caller's law replaces) of one equation, and no
+         nonlinear flux mass form beside it;
+       * a scalar-valued (L2, VALUE-mapped) flux space of vdim = dim <= 3, of
+         one element geometry and order, at the integrator's own rule;
+       * a linear flux mass beside the law is allowed (it is added), and so
+         is none at all;
+       * the potential side as for the caller-integrand route: a genuinely
+         nonlinear potential mass with a rule of its own, and the face
+         constraint linear or (with @a face_stabilization) through the
+         caller's stabilization seam.
+
+       Ask it after a first call, as its siblings are asked. */
+   bool CanBatchFluxLaw(bool face_stabilization) const;
+   bool CanBatchFluxLaw() const;
 
    /** @brief Whether the LIVE potential face constraint can be evaluated
        through the caller's stabilization seam: meq's request, a
@@ -4638,6 +4682,150 @@ public:
          }
       }
       AddElementTermBlocks(elements, blocks, done);
+      return ReducedGradient(MultNlMode::GradAtFields, x_tr, done, faces);
+   }
+
+   /** @brief NPCResidual() with the FLUX LAW supplied by the caller as a
+       device callable too: LocalOpType::FullNL on the device. meq's request
+       (2).
+
+       Where CanBatchFluxLaw() holds, every row is the batched route's: the
+       linear terms from the stored blocks, the potential integrand from
+       @a f (as NPCResidual() with @a f), and the flux row's law term
+       `(F(x, p_h, u_h), v)` from @a law at the points of the
+       MixedConductionNLFIntegrator's own rule, contracted on the device --
+       see HDGFluxLawQuadrature() for @a law's signature (on a residual its
+       derivative pointers are NULL). Elsewhere this is NPCResidual(), whose
+       element loop asks the integrator's MixedFluxFunction on the host -- so
+       @a law must be that law, as @a f must be the integrator's.
+
+       Under SetCompensatedResidual() the law's sum joins the flux row after
+       its compensated linear part, plainly, as @a f's does the potential
+       row's: the law's values carry their own rounding. */
+   template <typename Law, typename Integrand>
+   void NPCFluxLawResidual(const BlockVector &b, const BlockVector &x,
+                           const Vector &x_tr, BlockVector &r, Vector &r_tr,
+                           Law law, Integrand f)
+   {
+      Vector x_tr_l, r_tr_l;
+      NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
+      HDGNLResidualWork w;
+      HDGFluxLawWork lw;
+      if (FluxLawResidualPrepare(x_tr_l, b.GetBlock(0), b.GetBlock(1), w, lw,
+                                 false))
+      {
+         HDGNLResidualQuadrature(w, f);
+         HDGFluxLawQuadrature(lw, law);
+         NonlinearResidualFinish(r, r_tr_l, true);
+      }
+      else
+      {
+         MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
+      }
+      NPCResidualFinish(r_tr_l, r_tr);
+   }
+
+   /// The overload above with the caller's live face stabilization @a tau,
+   /// as NPCResidual() takes it.
+   template <typename Law, typename Integrand, typename Stab>
+   void NPCFluxLawResidual(const BlockVector &b, const BlockVector &x,
+                           const Vector &x_tr, BlockVector &r, Vector &r_tr,
+                           Law law, Integrand f, Stab tau)
+   {
+      Vector x_tr_l, r_tr_l;
+      NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
+      HDGNLResidualWork w;
+      HDGFluxLawWork lw;
+      if (FluxLawResidualPrepare(x_tr_l, b.GetBlock(0), b.GetBlock(1), w, lw,
+                                 true))
+      {
+         HDGNLResidualQuadrature(w, f);
+         HDGFluxLawQuadrature(lw, law);
+         HDGFaceStabWork fw;
+         if (FaceStabResidualPrepare(fw))
+         {
+            HDGFaceStabilizationEval(fw, tau);
+            FaceStabResidualFinish();
+         }
+         NonlinearResidualFinish(r, r_tr_l, true);
+      }
+      else
+      {
+         MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
+      }
+      NPCResidualFinish(r_tr_l, r_tr);
+   }
+
+   /** @brief NPCGradient() with the flux law's derivatives supplied by the
+       caller: the Jacobian of NPCFluxLawResidual().
+
+       Where CanBatchFluxLaw() holds, the element blocks are written on the
+       device and the element loop is not entered: the flux-flux block A
+       from @a law's dFdu (plus a linear flux mass, if any), the
+       flux-potential block from its dFdp, and the potential block D from
+       @a g (plus D's linear part) -- what ConstructGrad() writes from the
+       integrators. @a law is called as for the residual, with both
+       derivative pointers set. Elsewhere this is NPCGradient().
+
+       **Give it the derivatives of the law and the integrand the residual
+       was given**; see NPCGradient() for what a mismatched pair does. */
+   template <typename Law, typename Integrand>
+   Operator &NPCFluxLawGradient(const BlockVector &x, const Vector &x_tr,
+                                Law law, Integrand g)
+   {
+      NPCCheck();
+      darcy_u = x.GetBlock(0);
+      darcy_p = x.GetBlock(1);
+#ifdef MFEM_USE_MPI
+      if (ParallelC())
+      {
+         return ParReducedGradient(MultNlMode::GradAtFields, x_tr);
+      }
+#endif
+      bool done = false;
+      HDGNLResidualWork w;
+      HDGFluxLawWork lw;
+      if (FluxLawGradientPrepare(w, lw, false))
+      {
+         HDGNLGradientQuadrature(w, g);
+         HDGFluxLawQuadrature(lw, law);
+         FluxLawGradientFinish();
+         done = true;
+      }
+      return ReducedGradient(MultNlMode::GradAtFields, x_tr, done);
+   }
+
+   /// The overload above with the caller's live face stabilization @a tau,
+   /// as NPCGradient() takes it.
+   template <typename Law, typename Integrand, typename Stab>
+   Operator &NPCFluxLawGradient(const BlockVector &x, const Vector &x_tr,
+                                Law law, Integrand g, Stab tau)
+   {
+      NPCCheck();
+      darcy_u = x.GetBlock(0);
+      darcy_p = x.GetBlock(1);
+#ifdef MFEM_USE_MPI
+      if (ParallelC())
+      {
+         return ParReducedGradient(MultNlMode::GradAtFields, x_tr);
+      }
+#endif
+      bool done = false, faces = false;
+      HDGNLResidualWork w;
+      HDGFluxLawWork lw;
+      if (FluxLawGradientPrepare(w, lw, true))
+      {
+         HDGNLGradientQuadrature(w, g);
+         HDGFluxLawQuadrature(lw, law);
+         FluxLawGradientFinish();
+         done = true;
+         HDGFaceStabWork fw;
+         if (FaceStabGradPrepare(x_tr, fw))
+         {
+            HDGFaceStabilizationEval(fw, tau);
+            faces = true;
+         }
+      }
       return ReducedGradient(MultNlMode::GradAtFields, x_tr, done, faces);
    }
 

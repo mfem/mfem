@@ -2098,6 +2098,254 @@ inline TauReconOutcome TauRecon(int order, Element::Type etype)
    return out;
 }
 
+/** @brief The flux-law fixture's law, one set of expressions for the host
+    MixedFluxFunction and the device callable: the dual flux
+    `F = a(p, |u|) M(x) u + g(x, p)`, `a = 1 + p^2/2 + |u|^2/4`, M not
+    symmetric and both M and g depending on x -- so a transposed block, a
+    wrong point, a dropped |u| term or a dropped p term each move the answer.
+    Writes F (2), and the derivatives when @a Jp (2, dF/dp) and @a Ju
+    (2 x 2 column-major, dF_k/du_l) are not NULL. */
+MFEM_HOST_DEVICE inline void FluxLawEval(const real_t *x, real_t p,
+                                         const real_t *u, real_t *F,
+                                         real_t *Jp, real_t *Ju)
+{
+   const real_t M[4] = {2.0, -0.1, 0.3 + 0.2 * x[0], 1.0 + 0.5 * x[1]};
+   const real_t a = 1.0 + 0.5 * p * p + 0.25 * (u[0] * u[0] + u[1] * u[1]);
+   const real_t Mu[2] = {M[0] * u[0] + M[2] * u[1], M[1] * u[0] + M[3] * u[1]};
+   F[0] = a * Mu[0] + 0.3 * p + x[1];
+   F[1] = a * Mu[1] - 0.2 + 0.4 * x[0] * p;
+   if (Jp)
+   {
+      Jp[0] = p * Mu[0] + 0.3;
+      Jp[1] = p * Mu[1] + 0.4 * x[0];
+   }
+   if (Ju)
+   {
+      for (int l = 0; l < 2; l++)
+         for (int k = 0; k < 2; k++)
+         { Ju[k + 2 * l] = a * M[k + 2 * l] + Mu[k] * 0.5 * u[l]; }
+   }
+}
+
+/// FluxLawEval() as the MixedFluxFunction the element loop asks on the host.
+class FluxLawFunction : public MixedFluxFunction
+{
+public:
+   FluxLawFunction() : MixedFluxFunction(1, 2) { }
+
+   real_t ComputeDualFlux(const Vector &state, const DenseMatrix &flux,
+                          ElementTransformation &Tr,
+                          DenseMatrix &dual) const override
+   {
+      Vector x;
+      Tr.Transform(Tr.GetIntPoint(), x);
+      const real_t u[2] = {flux(0, 0), flux(0, 1)};
+      real_t F[2];
+      FluxLawEval(x.GetData(), state(0), u, F, nullptr, nullptr);
+      dual.SetSize(1, 2);
+      dual(0, 0) = F[0];
+      dual(0, 1) = F[1];
+      return 1.0;
+   }
+
+   real_t ComputeFlux(const Vector &, ElementTransformation &,
+                      DenseMatrix &flux) const override
+   {
+      flux = 0.0;
+      return 0.0;
+   }
+
+   void ComputeDualFluxJacobian(const Vector &state, const DenseMatrix &flux,
+                                ElementTransformation &Tr, DenseMatrix &J_u,
+                                DenseMatrix &J_F) const override
+   {
+      Vector x;
+      Tr.Transform(Tr.GetIntPoint(), x);
+      const real_t u[2] = {flux(0, 0), flux(0, 1)};
+      real_t F[2], Jp[2], Ju[4];
+      FluxLawEval(x.GetData(), state(0), u, F, Jp, Ju);
+      J_u.SetSize(2, 1);
+      J_u(0, 0) = Jp[0];
+      J_u(1, 0) = Jp[1];
+      J_F.SetSize(2);
+      for (int l = 0; l < 2; l++)
+         for (int k = 0; k < 2; k++) { J_F(k, l) = Ju[k + 2 * l]; }
+   }
+};
+
+/** @brief CallerRoute() for LocalOpType::FullNL: the flux law on the block
+    nonlinear form (a MixedConductionNLFIntegrator of FluxLawFunction) beside
+    the caller-integrand potential mass. The batched side is
+    NPCFluxLawResidual() / NPCFluxLawGradient() with FluxLawEval() as the
+    caller's device law; the reference is the element loop, which asks the
+    integrator. @a lin_mass puts a linear flux mass beside the law (the
+    route adds it); without, the law is the whole flux mass, meq's shape.
+    @a factor_batched picks the batched side's LocalFactorMode, so the
+    host factorisation reads the blocks the device wrote. @a perturb makes
+    the CALLABLE differ from the host law -- 1: F scaled on the residual,
+    2: dF/du scaled on the gradient -- for the controls that say the route,
+    and not the element loop asking the same law, produced the answer. */
+inline CallerRouteOutcome FluxLawRoute(int order, int steps, int ncols,
+                                       bool tri, bool lin_mass,
+                                       bool factor_batched, int perturb = 0)
+{
+   const real_t c = 0.35;
+   struct Fx
+   {
+      std::unique_ptr<Mesh> mesh;
+      std::unique_ptr<L2_FECollection> u_coll, p_coll;
+      std::unique_ptr<DG_Interface_FECollection> t_coll;
+      std::unique_ptr<FiniteElementSpace> Vh, Wh, Mh;
+      std::unique_ptr<DarcyForm> darcy;
+      ConstantCoefficient one{1.0}, half{0.5};
+      FluxLawFunction law;
+      DarcyHybridization *dh{nullptr};
+      std::unique_ptr<BlockVector> x;
+      Vector x_tr;
+   };
+   auto build = [&](Fx &F, bool batched)
+   {
+      const int dim = 2, n = 4;
+      F.mesh.reset(new Mesh(Mesh::MakeCartesian2D(
+                               n, n, tri ? Element::TRIANGLE
+                               : Element::QUADRILATERAL, false, 0.8, 1.2)));
+      F.u_coll.reset(new L2_FECollection(order, dim, BasisType::GaussLobatto));
+      F.p_coll.reset(new L2_FECollection(order, dim));
+      F.t_coll.reset(new DG_Interface_FECollection(order, dim));
+      F.Vh.reset(new FiniteElementSpace(F.mesh.get(), F.u_coll.get(), dim));
+      F.Wh.reset(new FiniteElementSpace(F.mesh.get(), F.p_coll.get()));
+      F.Mh.reset(new FiniteElementSpace(F.mesh.get(), F.t_coll.get()));
+      F.darcy.reset(new DarcyForm(F.Vh.get(), F.Wh.get()));
+      F.darcy->GetFluxDivForm()->AddDomainIntegrator(
+         new VectorDivergenceIntegrator());
+      F.darcy->GetFluxDivForm()->AddBdrFaceIntegrator(
+         new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+      F.darcy->GetBlockNonlinearForm()->AddDomainIntegrator(
+         new MixedConductionNLFIntegrator(F.law));
+      if (lin_mass)
+      {
+         F.darcy->GetFluxMassForm()->AddDomainIntegrator(
+            new VectorMassIntegrator(F.half));
+      }
+      const IntegrationRule &ir =
+         IntRules.Get(tri ? Geometry::TRIANGLE : Geometry::SQUARE, 2 * order + 3);
+      F.darcy->GetPotentialMassNonlinearForm()->AddDomainIntegrator(
+         new CallerCubicNLF(c, &ir));
+      BilinearForm *M_p = F.darcy->GetPotentialMassForm();
+      M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+      M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+      Array<int> ess_flux;
+      F.darcy->EnableHybridization(F.Mh.get(), new NormalTraceJumpIntegrator(),
+                                   ess_flux);
+      F.dh = F.darcy->GetHybridization();
+      F.dh->EnableNPC();
+      if (batched && factor_batched)
+      { F.dh->SetLocalFactorMode(DarcyHybridization::LocalFactorMode::Batched); }
+      Array<int> all(F.mesh->bdr_attributes.Max());
+      all = 1;
+      F.dh->SetEssentialBC(all);
+      F.darcy->Assemble();
+      F.darcy->Finalize();
+      F.x.reset(new BlockVector(F.darcy->GetOffsets()));
+      for (int i = 0; i < F.x->Size(); i++)
+      { (*F.x)(i) = 0.5 * std::sin(0.71 * i + 0.5) + 0.25 * std::cos(0.113 * i); }
+      F.x_tr.SetSize(F.Mh->GetVSize());
+      for (int i = 0; i < F.x_tr.Size(); i++)
+      { F.x_tr(i) = std::sin(0.71 * i + 2.1) + 0.5 * std::cos(0.113 * i); }
+   };
+   Fx ref, bat;
+   build(ref, false);
+   build(bat, true);
+
+   const Array<int> &doffs = ref.darcy->GetOffsets();
+   const int nu = doffs[1], np = doffs[2] - doffs[1], nt = ref.x_tr.Size();
+   Array<int> offs({0, nu, nu + np, nu + np + nt}), loc_offs({0, nu, nu + np});
+   const int N = offs.Last();
+
+   std::vector<Vector> X(ncols), Yr(ncols), Yb(ncols);
+   Array<const Vector *> XP(ncols);
+   Array<Vector *> YRP(ncols), YBP(ncols);
+   for (int j = 0; j < ncols; j++)
+   {
+      X[j].SetSize(N);
+      for (int i = 0; i < N; i++)
+      { X[j](i) = std::sin(0.37 * i + 1.7 * j) + 0.25 * (j + 1) * std::cos(0.11 * i); }
+      Yr[j].SetSize(N);
+      Yb[j].SetSize(N);
+      Yb[j].UseDevice(true);
+      XP[j] = &X[j];
+      YRP[j] = &Yr[j];
+      YBP[j] = &Yb[j];
+   }
+
+   UMFPackSolver trace_ref, trace_bat;
+   DarcyNPCSolver lin_ref(trace_ref), lin_bat(trace_bat);
+   BlockVector b(doffs), r_ref(doffs), r_bat(doffs);
+   b = 0.0;
+   Vector rt_ref, rt_bat;
+
+   auto law = [perturb] MFEM_HOST_DEVICE (const HDGFluxPoint &pt, real_t *F,
+                                          real_t *Jp, real_t *Ju)
+   {
+      FluxLawEval(pt.x, pt.p, pt.u, F, Jp, Ju);
+      if (perturb == 1 && !Jp) { F[0] *= 1.25; }
+      if (perturb == 2 && Ju) { Ju[0] *= 1.25; }
+   };
+
+   CallerRouteOutcome out;
+   out.took_residual = out.took_gradient = true;
+   auto worst = [](const Vector &got, const Vector &want, real_t &w, real_t &s)
+   {
+      for (int i = 0; i < want.Size(); i++)
+      {
+         w = std::max(w, std::abs(got(i) - want(i)));
+         s = std::max(s, std::abs(want(i)));
+      }
+   };
+   for (int k = 0; k < steps; k++)
+   {
+      ref.dh->NPCResidual(b, *ref.x, ref.x_tr, r_ref, rt_ref);
+      bat.dh->NPCFluxLawResidual(b, *bat.x, bat.x_tr, r_bat, rt_bat, law,
+                                 [c] MFEM_HOST_DEVICE (int, int, real_t, real_t,
+                                                       real_t u)
+      { return CallerLaw(u, c); });
+      out.took_residual = out.took_residual && bat.dh->CanBatchFluxLaw();
+
+      Operator &S_ref = ref.dh->NPCGradient(*ref.x, ref.x_tr);
+      Operator &S_bat =
+         bat.dh->NPCFluxLawGradient(*bat.x, bat.x_tr, law,
+                                    [c] MFEM_HOST_DEVICE (int, int, real_t,
+                                                          real_t, real_t u)
+      { return CallerDLaw(u, c); });
+      out.took_gradient = out.took_gradient && bat.dh->CanBatchFluxLaw();
+
+      DarcyNPCOperator::Jacobian J_ref(*ref.dh, S_ref, offs, loc_offs);
+      DarcyNPCOperator::Jacobian J_bat(*bat.dh, S_bat, offs, loc_offs);
+      lin_ref.SetOperator(J_ref);
+      lin_bat.SetOperator(J_bat);
+      for (int j = 0; j < ncols; j++) { Yb[j].Write(); }
+      lin_ref.ArrayMult(XP, YRP);
+      lin_bat.ArrayMult(XP, YBP);
+      out.took_traversal = bat.dh->CanBatchNPCTraversal();
+
+      r_ref.HostRead(); r_bat.HostRead(); rt_ref.HostRead(); rt_bat.HostRead();
+      out.nonfinite += r_bat.CheckFinite() + rt_bat.CheckFinite();
+      worst(r_bat, r_ref, out.worst_r, out.scale_r);
+      worst(rt_bat, rt_ref, out.worst_r, out.scale_r);
+      for (int j = 0; j < ncols; j++)
+      {
+         Yr[j].HostRead();
+         Yb[j].HostRead();
+         out.nonfinite += Yb[j].CheckFinite();
+         worst(Yb[j], Yr[j], out.worst_y, out.scale_y);
+      }
+
+      *ref.x *= 1.1;
+      *bat.x *= 1.1;
+   }
+   return out;
+}
+
 } // namespace darcy_plain_npc
 
 #endif // MFEM_UNIT_FEM_DARCY_PLAIN_NPC_HPP
