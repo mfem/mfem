@@ -3269,6 +3269,64 @@ TEST_CASE("The caller's element-local term under a device", "[DebugDevice]")
    CHECK(t.without_g > 1e-4 * t.scale_g);
 }
 
+/** The batched element mass reading a QuadratureFunctionCoefficient under
+    Device("debug"): the function's values go to the device for the kernel,
+    as meq's would already be there. The host twin is "The batched HDG
+    element mass reads a quadrature function on the device". */
+TEST_CASE("The batched element mass reads a quadrature function under a device",
+          "[DebugDevice]")
+{
+   const int order = GENERATE(0, 2);
+   CAPTURE(order);
+   Mesh mesh = Mesh::MakeCartesian2D(4, 3, Element::TRIANGLE, true, 1.0, 1.0);
+   const int dim = mesh.Dimension();
+   L2_FECollection u_coll(order, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim);
+   const IntegrationRule &ir = IntRules.Get(Geometry::TRIANGLE, 2 * order + 3);
+   QuadratureSpace qs(mesh, ir);
+   QuadratureFunction w(qs);
+   {
+      Vector x, wv;
+      for (int e = 0; e < mesh.GetNE(); e++)
+      {
+         ElementTransformation *T = mesh.GetElementTransformation(e);
+         w.GetValues(e, wv);
+         for (int q = 0; q < ir.GetNPoints(); q++)
+         {
+            T->Transform(ir.IntPoint(q), x);
+            wv(q) = 1.0 / (1.0 - 0.4 * std::sin(3.0 * x(0) + 2.0 * x(1)));
+         }
+      }
+   }
+   QuadratureFunctionCoefficient wq(w);
+   ConstantCoefficient two(2.0);
+   ProductCoefficient Q(two, wq);
+   VectorMassIntegrator m(Q);
+   m.SetIntRule(&ir);
+   Array<BilinearFormIntegrator*> list({&m});
+   REQUIRE(HDGElementMassOnDevice(m, Vh));
+   Vector md;
+   HDGElementMassBatched(Vh, list, md);
+   md.HostRead();
+   REQUIRE(md.CheckFinite() == 0);
+   const int N = Vh.GetFE(0)->GetDof() * dim;
+   DenseMatrix elmat;
+   real_t worst = 0.0, scale = 0.0;
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      m.AssembleElementMatrix(*Vh.GetFE(e), *mesh.GetElementTransformation(e),
+                              elmat);
+      for (int j = 0; j < N * N; j++)
+      {
+         worst = std::max(worst, std::abs(md(j + N * N * e) - elmat.GetData()[j]));
+         scale = std::max(scale, std::abs(elmat.GetData()[j]));
+      }
+   }
+   CAPTURE(worst, scale);
+   REQUIRE(scale > 1e-6);
+   REQUIRE(worst <= 1e-14 * scale);
+}
+
 int main(int argc, char *argv[])
 {
    Device device("debug");
