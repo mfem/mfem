@@ -2454,10 +2454,65 @@ void HDGElementPointsAndWeights(const Mesh &mesh, const IntegrationRule &ir,
    });
 }
 
-bool HDGCoefficientOnDevice(Coefficient *Q, const Mesh &mesh)
+namespace
+{
+
+/** @brief Whether @a qr and @a ir are the same rule for a
+    QuadratureFunctionCoefficient's purposes: the same points with the same
+    weights, in the same order, and every point of @a ir carrying its own
+    position as IntegrationPoint::index.
+
+    The index condition is the host route's. QuadratureFunctionCoefficient::
+    Eval() looks a value up by `ip.index` of the point it is HANDED, which is
+    the integrator's rule, while the device reads point q's value at q. The
+    two read the same value exactly when the integrator's point q says q. */
+bool HDGSameQuadratureRule(const IntegrationRule &qr, const IntegrationRule &ir)
+{
+   const int n = ir.GetNPoints();
+   if (qr.GetNPoints() != n) { return false; }
+   for (int q = 0; q < n; q++)
+   {
+      const IntegrationPoint &a = qr.IntPoint(q), &b = ir.IntPoint(q);
+      if (a.x != b.x || a.y != b.y || a.z != b.z || a.weight != b.weight)
+      { return false; }
+      if (b.index != q) { return false; }
+   }
+   return true;
+}
+
+/** @brief HDGCoefficientOnDevice(), and with @a el_ir also a
+    QuadratureFunctionCoefficient on that rule -- see HDGElementMassOnDevice(),
+    the one caller that passes a rule. A QuadratureFunction holds values at
+    ELEMENT points, so a face routine, which passes none, never sees one. */
+bool HDGCoefficientOnDeviceAt(Coefficient *Q, const Mesh &mesh,
+                              const IntegrationRule *el_ir)
 {
    if (!Q) { return false; }
    if (dynamic_cast<ConstantCoefficient*>(Q)) { return true; }
+   if (auto *pq = dynamic_cast<ProductCoefficient*>(Q))
+   {
+      // ProductCoefficient::Eval() is `(a ? a->Eval() : aConst) * b->Eval()`;
+      // HDGEvalCoefficient() forms the same product of the same two values.
+      Coefficient *a = pq->GetACoef(), *b = pq->GetBCoef();
+      return b && (!a || HDGCoefficientOnDeviceAt(a, mesh, el_ir))
+             && HDGCoefficientOnDeviceAt(b, mesh, el_ir);
+   }
+   if (auto *qq = dynamic_cast<QuadratureFunctionCoefficient*>(Q))
+   {
+      if (!el_ir) { return false; }
+      const QuadratureFunction &qf = qq->GetQuadFunction();
+      auto *qs = dynamic_cast<const QuadratureSpace*>(qf.GetSpace());
+      if (!qs || qs->GetMesh() != &mesh || qf.GetVDim() != 1) { return false; }
+      const int NE = mesh.GetNE();
+      if (NE == 0 || mesh.GetNumGeometries(mesh.Dimension()) != 1)
+      { return false; }
+      // One geometry, so QuadratureSpace lays the values out element-major
+      // with a uniform stride (QuadratureSpace::ConstructOffsets()); the
+      // device gathers point q of element e at q + nq e.
+      const int nq = el_ir->GetNPoints();
+      if (qs->GetSize() != nq * NE || qf.Size() != nq * NE) { return false; }
+      return HDGSameQuadratureRule(qs->GetIntRule(0), *el_ir);
+   }
    auto *gq = dynamic_cast<GridFunctionCoefficient*>(Q);
    if (!gq || !gq->GetGridFunction()) { return false; }
    const FiniteElementSpace &gfes = *gq->GetGridFunction()->FESpace();
@@ -2473,16 +2528,26 @@ bool HDGCoefficientOnDevice(Coefficient *Q, const Mesh &mesh)
           && fe.GetRangeType() == FiniteElement::SCALAR;
 }
 
+} // namespace
+
+bool HDGCoefficientOnDevice(Coefficient *Q, const Mesh &mesh)
+{
+   return HDGCoefficientOnDeviceAt(Q, mesh, nullptr);
+}
+
 namespace
 {
 
 /** @brief @a Q at points of elements, on the device: @a out(q, k) is @a Q at
     point q of @a pts[@a item_slot[k]] on element @a item_el[k].
 
-    @a Q must pass HDGCoefficientOnDevice(). A GridFunctionCoefficient is
-    gathered by its space's ElementRestriction and summed against one shape
-    table per rule in @a pts, which is GridFunction::GetValue()'s arithmetic
-    at a VALUE-mapped element. */
+    @a Q must pass HDGCoefficientOnDevice(), or HDGCoefficientOnDeviceAt()
+    with the one rule in @a pts. A GridFunctionCoefficient is gathered by its
+    space's ElementRestriction and summed against one shape table per rule in
+    @a pts, which is GridFunction::GetValue()'s arithmetic at a VALUE-mapped
+    element. A QuadratureFunctionCoefficient is read: point q of element e is
+    the function's value q + NQ e. A ProductCoefficient is its two factors,
+    each evaluated so, multiplied in ProductCoefficient::Eval()'s order. */
 void HDGEvalCoefficient(Coefficient &Q, int NQ,
                         const std::vector<IntegrationRule> &pts,
                         const Array<int> &item_el, const Array<int> &item_slot,
@@ -2494,6 +2559,43 @@ void HDGEvalCoefficient(Coefficient &Q, int NQ,
    if (auto *cq = dynamic_cast<ConstantCoefficient*>(&Q))
    {
       out = cq->constant;
+      return;
+   }
+   if (auto *pq = dynamic_cast<ProductCoefficient*>(&Q))
+   {
+      Vector bv;
+      HDGEvalCoefficient(*pq->GetBCoef(), NQ, pts, item_el, item_slot, bv);
+      const real_t *d_b = bv.Read();
+      real_t *d_o = out.Write();
+      if (Coefficient *a = pq->GetACoef())
+      {
+         Vector av;
+         HDGEvalCoefficient(*a, NQ, pts, item_el, item_slot, av);
+         const real_t *d_a = av.Read();
+         mfem::forall(NQ * NI, [=] MFEM_HOST_DEVICE (int i)
+         { d_o[i] = d_a[i] * d_b[i]; });
+      }
+      else
+      {
+         const real_t c = pq->GetAConst();
+         mfem::forall(NQ * NI, [=] MFEM_HOST_DEVICE (int i)
+         { d_o[i] = c * d_b[i]; });
+      }
+      return;
+   }
+   if (auto *qq = dynamic_cast<QuadratureFunctionCoefficient*>(&Q))
+   {
+      MFEM_ASSERT(pts.size() == 1 && pts[0].GetNPoints() == NQ,
+                  "a quadrature function is read at its own rule");
+      const real_t *d_q = qq->GetQuadFunction().Read();
+      const int *d_el = item_el.Read();
+      real_t *d_o = out.Write();
+      const int nq = NQ;
+      mfem::forall(NQ * NI, [=] MFEM_HOST_DEVICE (int qk)
+      {
+         const int q = qk % nq, k = qk / nq;
+         d_o[qk] = d_q[q + nq * d_el[k]];
+      });
       return;
    }
    auto &gq = static_cast<GridFunctionCoefficient&>(Q);
@@ -4149,8 +4251,8 @@ bool HDGElementMassCanBatch(const FiniteElementSpace &fes,
 bool HDGElementMassOnDevice(const BilinearFormIntegrator &bfi,
                             const FiniteElementSpace &fes)
 {
-   const Mesh *mesh = fes.GetMesh();
-   if (!mesh) { return false; }
+   Mesh *mesh = fes.GetMesh();
+   if (!mesh || mesh->GetNE() == 0) { return false; }
    const Coefficient *Q = nullptr;
    if (auto *v = dynamic_cast<const VectorMassIntegrator*>(&bfi))
    {
@@ -4164,7 +4266,14 @@ bool HDGElementMassOnDevice(const BilinearFormIntegrator &bfi,
       Q = m->GetCoefficient();
    }
    else { return false; }
-   return !Q || HDGCoefficientOnDevice(const_cast<Coefficient*>(Q), *mesh);
+   if (!Q) { return true; }
+   // The rule HDGElementMassBatched() integrates at, asked of the integrator
+   // on element 0 as that routine asks it: a QuadratureFunctionCoefficient
+   // must hold its values at exactly these points.
+   const IntegrationRule *ir = HDGMassRule(&bfi, *fes.GetFE(0),
+                                           *mesh->GetElementTransformation(0));
+   return ir && HDGCoefficientOnDeviceAt(const_cast<Coefficient*>(Q), *mesh,
+                                         ir);
 }
 
 void HDGElementMassBatched(const FiniteElementSpace &fes,

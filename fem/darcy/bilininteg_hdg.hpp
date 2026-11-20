@@ -711,7 +711,13 @@ class HDGDiffusionIntegrator;
     any vector dimension, its component taken as the coefficient asks. The
     function is gathered by the space's ElementRestriction, so it is READ ON
     THE DEVICE, and evaluated against one shape table per set of reference
-    points.
+    points. And for a ProductCoefficient whose factors are each one of these
+    (or a constant times one), evaluated factor by factor and multiplied in
+    ProductCoefficient::Eval()'s order, so the product is the host's bits.
+
+    A QuadratureFunctionCoefficient is NOT taken here: its values sit at
+    element points, and this predicate also serves the face routes. The
+    element mass takes one at its own rule; see HDGElementMassOnDevice().
 
     That last condition is what makes an axisymmetric radius cheap: on an
     affine mesh $R$ is linear on every element, so a GridFunctionCoefficient
@@ -764,7 +770,24 @@ bool HDGFaceWeightsOnDevice(const HDGDiffusionIntegrator &dif,
 /** @brief Whether HDGElementMassBatched() weighs @a bfi's points on the
     device: no coefficient, or a scalar one HDGCoefficientOnDevice() takes,
     with the determinants from HDGElementGeometry. A vector or matrix
-    coefficient, or any other scalar one, is evaluated on the host. */
+    coefficient, or any other scalar one, is evaluated on the host.
+
+    **And a QuadratureFunctionCoefficient** -- alone or as a factor of a
+    ProductCoefficient -- whose QuadratureFunction is scalar, on a
+    QuadratureSpace of @a fes's mesh (one element geometry), with the rule
+    the integrator integrates at: the same points and weights in the same
+    order, each integrator point carrying its position as its `index`, which
+    is what QuadratureFunctionCoefficient::Eval() looks the value up by on the
+    host. The values are then READ on the device, never evaluated, so a caller
+    that fills them on the device (meq's `R/(1 - Delta(x))`, as
+    `GridFunctionCoefficient(R) * QuadratureFunctionCoefficient(w)`) keeps the
+    whole flux mass there, and the host and device routes assemble the same
+    bits. The simplest way to meet the rule condition is to give the
+    integrator the space's own rule, `SetIntRule(&qs.GetIntRule(0))`. A rule
+    that differs refuses rather than interpolates, and the mass is then
+    weighed on the host as before, through QuadratureFunctionCoefficient::
+    Eval() -- which looks values up by index whatever the points are, so at
+    another rule it was never meaningful on either route. */
 bool HDGElementMassOnDevice(const BilinearFormIntegrator &bfi,
                             const FiniteElementSpace &fes);
 

@@ -49,6 +49,7 @@ enum class Weight
    Plain,        ///< no coefficient, the built-in stabilization
    Constant,     ///< a ConstantCoefficient, the built-in stabilization
    GridFn,       ///< x_0 as a GridFunctionCoefficient, the built-in one
+   Product,      ///< x_0 times the constant, a ProductCoefficient
    TauConstant,  ///< a constant HDGRuleStabilization
    TauInvR       ///< HDGRuleStabilization tau0/max(x_0, R_f)
 };
@@ -60,6 +61,7 @@ const char *Name(Weight w)
       case Weight::Plain:       return "no coefficient";
       case Weight::Constant:    return "constant coefficient";
       case Weight::GridFn:      return "GridFunctionCoefficient";
+      case Weight::Product:     return "ProductCoefficient";
       case Weight::TauConstant: return "constant tau rule";
       case Weight::TauInvR:     return "tau0/max(R, R_f) rule";
    }
@@ -78,6 +80,8 @@ struct Weights
    ConstantCoefficient c{2.5};
    std::unique_ptr<VectorConstantCoefficient> zv;
    std::unique_ptr<HostOnly> host_c, host_R;
+   std::unique_ptr<ProductCoefficient> Rc;
+   std::unique_ptr<HostOnly> host_Rc;
    HDGStabilizationRule tau_const, tau_invr;
    std::unique_ptr<HDGRuleStabilization> rule_const, rule_invr;
    std::unique_ptr<NoRule> norule_const, norule_invr;
@@ -104,6 +108,8 @@ struct Weights
       zv.reset(new VectorConstantCoefficient(z));
       host_c.reset(new HostOnly(c));
       host_R.reset(new HostOnly(*R));
+      Rc.reset(new ProductCoefficient(*R, c));
+      host_Rc.reset(new HostOnly(*Rc));
       tau_const.c0 = 1.7;
       tau_invr.c0 = 3.0;
       tau_invr.coord = 0;
@@ -138,6 +144,10 @@ struct Weights
          case Weight::GridFn:
             d = host ? new HDGDiffusionIntegrator(*host_R, 1.3)
                 : new HDGDiffusionIntegrator(*R, 1.3);
+            break;
+         case Weight::Product:
+            d = host ? new HDGDiffusionIntegrator(*host_Rc, 1.3)
+                : new HDGDiffusionIntegrator(*Rc, 1.3);
             break;
          case Weight::TauConstant:
             // The coefficient is dead weight under a rule, which is meq's
@@ -309,7 +319,8 @@ TEST_CASE("The batched HDG face weights on the device are the host weights",
    const int order = GENERATE(0, 1, 2);
    const bool nodes = GENERATE(false, true);
    const Weight w = GENERATE(Weight::Plain, Weight::Constant, Weight::GridFn,
-                             Weight::TauConstant, Weight::TauInvR);
+                             Weight::Product, Weight::TauConstant,
+                             Weight::TauInvR);
    CAPTURE(GeomName(geom), order, nodes, Name(w));
    if (geom >= 2 && order == 2) { return; }
 
@@ -371,7 +382,8 @@ TEST_CASE("The batched one-sided HDG face matrices weigh on the device",
    const int order = GENERATE(0, 1, 2);
    const bool nodes = GENERATE(false, true);
    const Weight w = GENERATE(Weight::Plain, Weight::Constant, Weight::GridFn,
-                             Weight::TauConstant, Weight::TauInvR);
+                             Weight::Product, Weight::TauConstant,
+                             Weight::TauInvR);
    CAPTURE(GeomName(geom), order, nodes, Name(w));
    if (geom >= 2 && order == 2) { return; }
 
@@ -511,6 +523,113 @@ TEST_CASE("The batched HDG element mass weighs a GridFunctionCoefficient on "
 }
 
 /**
+ * @brief The batched element mass reads a QuadratureFunctionCoefficient on
+ * the device -- alone, beside a constant, and as a factor beside a
+ * GridFunctionCoefficient -- and gets the per-element blocks; a quadrature
+ * function at any other rule is refused.
+ *
+ * meq's anisotropic flux mass, R/(1 - Delta(x)): R the coordinate field's
+ * first component, 1/(1 - Delta) values at the integrator's own points.
+ */
+TEST_CASE("The batched HDG element mass reads a quadrature function on the "
+          "device", "[DarcyHybridization][BatchedLinAlg][GPU]")
+{
+   using namespace darcy_batched_weights;
+
+   const int geom = GENERATE(0, 1, 2, 3);
+   const int order = GENERATE(0, 1, 2);
+   const bool nodes = GENERATE(false, true);
+   const int form = GENERATE(0, 1, 2);
+   const char *form_name[] = { "w", "2.5 w", "R w" };
+   CAPTURE(GeomName(geom), order, nodes, form_name[form]);
+   if (geom >= 2 && order == 2) { return; }
+
+   Mesh mesh = MakeMesh(geom, nodes);
+   const int dim = mesh.Dimension();
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim);
+   Weights ws(mesh);
+
+   const Geometry::Type g = Vh.GetFE(0)->GetGeomType();
+   const IntegrationRule &ir = IntRules.Get(g, 2 * order + 3);
+   QuadratureSpace qs(mesh, ir);
+   QuadratureFunction w(qs);
+   {
+      Vector x, wv;
+      for (int e = 0; e < mesh.GetNE(); e++)
+      {
+         ElementTransformation *T = mesh.GetElementTransformation(e);
+         w.GetValues(e, wv);
+         for (int q = 0; q < ir.GetNPoints(); q++)
+         {
+            T->Transform(ir.IntPoint(q), x);
+            const real_t delta = 0.4 * std::sin(3.0 * x(0) + 2.0 * x(1));
+            wv(q) = 1.0 / (1.0 - delta);
+         }
+      }
+   }
+   QuadratureFunctionCoefficient wq(w);
+   ProductCoefficient cw(2.5, wq), rw(*ws.R, wq);
+   Coefficient *Q = (form == 0) ? (Coefficient*)&wq
+                    : (form == 1) ? (Coefficient*)&cw : (Coefficient*)&rw;
+   HostOnly host_q(*Q);
+
+   VectorMassIntegrator dev_m(*Q), host_m(host_q);
+   dev_m.SetIntRule(&ir);
+   host_m.SetIntRule(&ir);
+   Array<BilinearFormIntegrator*> d_list({&dev_m}), h_list({&host_m});
+   REQUIRE(HDGElementMassCanBatch(Vh, d_list));
+   REQUIRE(HDGElementMassOnDevice(dev_m, Vh));
+   REQUIRE_FALSE(HDGElementMassOnDevice(host_m, Vh));
+   // The face routes have no values at their points.
+   REQUIRE_FALSE(HDGCoefficientOnDevice(Q, mesh));
+
+   // Refused: the integrator at another rule, and at a rule of the same
+   // points whose first point's index is not its position.
+   const IntegrationRule &ir_hi = IntRules.Get(g, 2 * order + 5);
+   REQUIRE(ir_hi.GetNPoints() != ir.GetNPoints());
+   IntegrationRule ir_idx(ir);
+   ir_idx.IntPoint(0).index = 1;
+   VectorMassIntegrator m_hi(*Q), m_idx(*Q);
+   m_hi.SetIntRule(&ir_hi);
+   m_idx.SetIntRule(&ir_idx);
+   REQUIRE_FALSE(HDGElementMassOnDevice(m_hi, Vh));
+   REQUIRE_FALSE(HDGElementMassOnDevice(m_idx, Vh));
+
+   Vector md, mh;
+   HDGElementMassBatched(Vh, d_list, md);
+   HDGElementMassBatched(Vh, h_list, mh);
+   REQUIRE(md.Size() == mh.Size());
+   md.HostRead();
+   mh.HostRead();
+
+   // Against the integrator's own element matrices, whose coefficient is
+   // QuadratureFunctionCoefficient::Eval() on the host.
+   const int N = Vh.GetFE(0)->GetDof() * dim;
+   Vector ref(md.Size());
+   DenseMatrix elmat;
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      dev_m.AssembleElementMatrix(*Vh.GetFE(e),
+                                  *mesh.GetElementTransformation(e), elmat);
+      REQUIRE(elmat.Height() == N);
+      for (int j = 0; j < N * N; j++) { ref(j + N * N * e) = elmat.GetData()[j]; }
+   }
+   const real_t scale = ref.Normlinf();
+   REQUIRE(scale > 1e-6);
+   REQUIRE(md.CheckFinite() == 0);
+   Vector d(md);
+   d -= ref;
+   CAPTURE(d.Normlinf(), scale);
+   REQUIRE(d.Normlinf() <= 1e-14 * scale);
+   d = md;
+   d -= mh;
+   CAPTURE(d.Normlinf());
+   REQUIRE(d.Normlinf() <= 1e-14 * scale);
+   REQUIRE((mesh.GetNodes() != nullptr) == nodes);
+}
+
+/**
  * @brief HDGRuleStabilization is its rule, and the device predicates say
  * what they admit.
  */
@@ -581,6 +700,13 @@ TEST_CASE("HDGRuleStabilization and the device predicates",
    REQUIRE_FALSE(HDGCoefficientOnDevice(&fc, mesh));
    REQUIRE_FALSE(HDGCoefficientOnDevice(&gbad, mesh));
    REQUIRE_FALSE(HDGCoefficientOnDevice(&go, mesh));
+   // A product of two it takes, or of a constant and one, and not of one it
+   // refuses -- in either slot.
+   ProductCoefficient p_gg(gx, gs), p_cg(2.0, gs), p_gf(gx, fc), p_fg(fc, gs);
+   REQUIRE(HDGCoefficientOnDevice(&p_gg, mesh));
+   REQUIRE(HDGCoefficientOnDevice(&p_cg, mesh));
+   REQUIRE_FALSE(HDGCoefficientOnDevice(&p_gf, mesh));
+   REQUIRE_FALSE(HDGCoefficientOnDevice(&p_fg, mesh));
    REQUIRE(mesh.GetNodes() == nullptr);
 }
 

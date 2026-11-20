@@ -1139,3 +1139,268 @@ TEST_CASE("The batched Jacobian refuses what it cannot take",
    y_ref.HostRead();
    REQUIRE(MaxDiff(y, y_ref) == MFEM_Approx(0.0));
 }
+
+namespace darcy_compensated_residual
+{
+
+using darcy_batched_residual::FillWavy;
+using darcy_caller_integrand::Build;
+using darcy_caller_integrand::Fixture;
+using darcy_caller_integrand::MaxDiff;
+
+/// One NPC residual, on the linear route or the caller-integrand one, with
+/// SetCompensatedResidual() as asked.
+void Eval(Fixture &F, bool integrand, bool comp, const BlockVector &x,
+          const Vector &xt, BlockVector &r, Vector &rt)
+{
+   F.dh->SetCompensatedResidual(comp);
+   r.Update(F.darcy->GetOffsets());
+   if (integrand)
+   {
+      // c = 0: the cubic law is u, so the problem is linear on this route
+      // too, and the same discrete problem as the linear slot's.
+      F.dh->NPCResidual(*F.b, x, xt, r, rt,
+                        [] MFEM_HOST_DEVICE (int, int, real_t, real_t,
+      real_t u) { return u; });
+   }
+   else
+   {
+      F.dh->NPCResidual(*F.b, x, xt, r, rt);
+   }
+   r.HostRead();
+   rt.HostRead();
+}
+
+/// The largest entry of (a1 - a0) - d: how far a difference of two
+/// residuals is from the residual of the difference.
+real_t LinearityDefect(const Vector &a1, const Vector &a0, const Vector &d)
+{
+   REQUIRE(a1.Size() == d.Size());
+   REQUIRE(a0.Size() == d.Size());
+   real_t m = 0.0;
+   for (int i = 0; i < d.Size(); i++)
+   {
+      m = std::max(m, std::abs((a1(i) - a0(i)) - d(i)));
+   }
+   return m;
+}
+
+} // namespace darcy_compensated_residual
+
+/**
+ * @brief SetCompensatedResidual(): the batched NPC residual's rows come out
+ * as accurate as the result allows, not as the terms that cancel into it.
+ *
+ * meq's request, for single precision; the property is checked in double,
+ * which has the same structure. The problem is linear and homogeneous
+ * (b = 0, c = 0), so r(x) = J x and r(x1) - r(x0) = r(x1 - x0) exactly in
+ * exact arithmetic. At x0, the projection of p = exp(0.6x + 0.8y) (so
+ * -Delta p + p = 0, the reaction problem's own solution), u = -grad p, and
+ * its trace, every row CANCELS: its terms are far larger than the row.
+ * Evaluated plainly each row carries eps times its terms; compensated, eps
+ * times itself. The difference r(x1) - r(x0) for a tiny step shows which:
+ * against r(x1 - x0) -- a rough step whose rows do not cancel, so any route
+ * gets it right -- the plain defect is the terms' round-off and the
+ * compensated one the rows'.
+ *
+ * And a skeleton load equal to the trace row at x0 makes the trace residual
+ * itself cancel against the load, which the compensated trace sum has to
+ * take inside, not after.
+ */
+TEST_CASE("A compensated NPC residual is as accurate as the residual",
+          "[DarcyHybridization][NPC][Batched][GPU]")
+{
+   using namespace darcy_compensated_residual;
+
+   const int order = GENERATE(1, 2);
+   const bool integrand = GENERATE(false, true);
+   CAPTURE(order, integrand);
+
+   auto F = Build(order, 0.0, !integrand);
+   *F->b = 0.0;
+
+   // x0: the reaction problem's exact solution, projected.
+   BlockVector x0(F->darcy->GetOffsets());
+   x0 = 0.0;
+   {
+      FunctionCoefficient pc([](const Vector &X)
+      { return std::exp(0.6 * X(0) + 0.8 * X(1)); });
+      VectorFunctionCoefficient uc(2, [](const Vector &X, Vector &v)
+      {
+         const real_t e = std::exp(0.6 * X(0) + 0.8 * X(1));
+         v(0) = -0.6 * e;
+         v(1) = -0.8 * e;
+      });
+      GridFunction ug(F->Vh.get(), x0.GetBlock(0), 0);
+      GridFunction pg(F->Wh.get(), x0.GetBlock(1), 0);
+      ug.ProjectCoefficient(uc);
+      pg.ProjectCoefficient(pc);
+   }
+   Vector xt0(F->Mh->GetVSize());
+   F->dh->ProjectSolution(x0, xt0);
+
+   // x1 = x0 + a rough step of relative size 1e-6, and dx = x1 - x0, which
+   // is EXACT (the two are within a factor two of each other entrywise), so
+   // linearity holds for these very numbers.
+   BlockVector x1(x0), dx(x0);
+   Vector xt1(xt0), dxt(xt0);
+   {
+      Vector w(x0.Size()), wt(xt0.Size());
+      FillWavy(w, 0.3);
+      FillWavy(wt, 1.9);
+      const real_t sc = 1e-6 * std::max(x0.Normlinf(), xt0.Normlinf());
+      for (int i = 0; i < x0.Size(); i++)
+      {
+         x1(i) = x0(i) + sc * w(i);
+         dx(i) = x1(i) - x0(i);
+      }
+      for (int i = 0; i < xt0.Size(); i++)
+      {
+         xt1(i) = xt0(i) + sc * wt(i);
+         dxt(i) = xt1(i) - xt0(i);
+      }
+   }
+
+   // The plain route, before the switch has ever been on: what "off" must
+   // keep to the bit.
+   BlockVector r_first(x0);
+   Vector rt_first;
+   Eval(*F, integrand, false, x1, xt1, r_first, rt_first);
+
+   // The load: the trace row at x0, so that with it the trace residual at x0
+   // is (nearly) zero and cancels against the load.
+   BlockVector r_tmp(x0);
+   Vector load;
+   Eval(*F, integrand, true, x0, xt0, r_tmp, load);
+   REQUIRE(load.Normlinf() > 0.0);
+   // The reference, r(dx) = J dx, without the load: dx is rough, its rows
+   // do not cancel, and either route has it to round-off of itself.
+   BlockVector rd(x0), rd_plain(x0);
+   Vector rdt, rdt_plain;
+   Eval(*F, integrand, true, dx, dxt, rd, rdt);
+   if (integrand) { REQUIRE(F->dh->CanBatchNonlinearResidual()); }
+   else { REQUIRE(F->dh->CanBatchLinearResidual()); }
+   // Where nothing cancels the two routes agree to round-off of the result;
+   // a compensated route that lost a term (the caller's integrand, say) would
+   // keep linearity, since the reference would lose it too, but not this.
+   Eval(*F, integrand, false, dx, dxt, rd_plain, rdt_plain);
+   {
+      const real_t sc = std::max(rd_plain.Normlinf(), rdt_plain.Normlinf());
+      REQUIRE(sc > 0.0);
+      REQUIRE(MaxDiff(rd, rd_plain) <= 1e-12 * sc);
+      REQUIRE(MaxDiff(rdt, rdt_plain) <= 1e-12 * sc);
+   }
+   F->dh->SetTraceRHS(&load);
+
+   const real_t eps = std::numeric_limits<real_t>::epsilon();
+   real_t defect[2][3], size[3];
+   BlockVector r0(x0), r1(x0), r1b(x0);
+   Vector rt0, rt1, rt1b;
+   for (int comp = 0; comp < 2; comp++)
+   {
+      Eval(*F, integrand, comp, x0, xt0, r0, rt0);
+      Eval(*F, integrand, comp, x1, xt1, r1, rt1);
+      defect[comp][0] = LinearityDefect(r1.GetBlock(0), r0.GetBlock(0),
+                                        rd.GetBlock(0));
+      defect[comp][1] = LinearityDefect(r1.GetBlock(1), r0.GetBlock(1),
+                                        rd.GetBlock(1));
+      defect[comp][2] = LinearityDefect(rt1, rt0, rdt);
+      if (comp)
+      {
+         size[0] = r0.GetBlock(0).Normlinf() + r1.GetBlock(0).Normlinf()
+                   + rd.GetBlock(0).Normlinf();
+         size[1] = r0.GetBlock(1).Normlinf() + r1.GetBlock(1).Normlinf()
+                   + rd.GetBlock(1).Normlinf();
+         size[2] = rt0.Normlinf() + rt1.Normlinf() + rdt.Normlinf();
+         // Repeatable to the bit: one fixed order, no atomic.
+         Eval(*F, integrand, true, x1, xt1, r1b, rt1b);
+         REQUIRE(MaxDiff(r1, r1b) == 0.0);
+         REQUIRE(MaxDiff(rt1, rt1b) == 0.0);
+      }
+   }
+   CAPTURE(defect[0][0], defect[1][0], size[0]);
+   CAPTURE(defect[0][1], defect[1][1], size[1]);
+   CAPTURE(defect[0][2], defect[1][2], size[2]);
+   CAPTURE(rd.GetBlock(0).Normlinf(), rdt.Normlinf());
+
+   // The flux and trace rows: compensated, the defect is the rows' own
+   // round-off; plain, the terms', larger by the cancellation.
+   for (int k : {0, 2})
+   {
+      REQUIRE(defect[1][k] <= 8.0 * eps * size[k]);
+      REQUIRE(4.0 * defect[1][k] < defect[0][k]);
+   }
+   // The potential row: on the linear route the same. On the integrand
+   // route the caller's quadrature is summed plainly (its values carry
+   // their own rounding, which no compensation of the sum removes), so only
+   // agreement is claimed there.
+   if (!integrand)
+   {
+      REQUIRE(defect[1][1] <= 8.0 * eps * size[1]);
+      REQUIRE(4.0 * defect[1][1] < defect[0][1]);
+   }
+   else
+   {
+      REQUIRE(defect[1][1] <= 2.0 * defect[0][1] + 8.0 * eps * size[1]);
+   }
+
+   // **A skeleton load the trace row cancels against.** At x0 the trace row
+   // is itself small (the state is consistent), so the load above is small
+   // and subtracting it after the rounding would lose little: that load
+   // cannot tell whether it was taken inside the sum. Move the state roughly,
+   // so the trace row is large, and make the load THAT row: the residual
+   // with the load is then a small difference of two large vectors, and only
+   // a trace sum that holds the load inside its pair gets it to the result's
+   // own round-off.
+   {
+      BlockVector y0(x0), y1(x0);
+      Vector yt0(xt0), yt1(xt0);
+      Vector w(x0.Size()), wt(xt0.Size());
+      FillWavy(w, 1.1);
+      FillWavy(wt, 0.7);
+      const real_t big = std::max(x0.Normlinf(), xt0.Normlinf());
+      for (int i = 0; i < x0.Size(); i++)
+      {
+         y0(i) = x0(i) + big * w(i);
+         y1(i) = y0(i) + dx(i);
+      }
+      for (int i = 0; i < xt0.Size(); i++)
+      {
+         yt0(i) = xt0(i) + big * wt(i);
+         yt1(i) = yt0(i) + dxt(i);
+      }
+      // y1 - y0 is again dx only if the sums were exact; take what they are.
+      BlockVector dy(x0);
+      Vector dyt(xt0);
+      for (int i = 0; i < x0.Size(); i++) { dy(i) = y1(i) - y0(i); }
+      for (int i = 0; i < xt0.Size(); i++) { dyt(i) = yt1(i) - yt0(i); }
+
+      F->dh->SetTraceRHS(nullptr);
+      BlockVector rr(x0), rdy(x0);
+      Vector load2, rdyt;
+      Eval(*F, integrand, true, y0, yt0, rr, load2);
+      Eval(*F, integrand, true, dy, dyt, rdy, rdyt);
+      F->dh->SetTraceRHS(&load2);
+      real_t td[2];
+      real_t tsize = 0.0;
+      for (int comp = 0; comp < 2; comp++)
+      {
+         Eval(*F, integrand, comp, y0, yt0, r0, rt0);
+         Eval(*F, integrand, comp, y1, yt1, r1, rt1);
+         td[comp] = LinearityDefect(rt1, rt0, rdyt);
+         if (comp) { tsize = rt0.Normlinf() + rt1.Normlinf() + rdyt.Normlinf(); }
+      }
+      CAPTURE(td[0], td[1], tsize, load2.Normlinf());
+      REQUIRE(load2.Normlinf() > 1e3 * tsize);
+      REQUIRE(td[1] <= 8.0 * eps * tsize);
+      REQUIRE(4.0 * td[1] < td[0]);
+   }
+
+   // Off again is the plain route to the bit.
+   BlockVector r_off(x0);
+   Vector rt_off;
+   F->dh->SetTraceRHS(nullptr);
+   Eval(*F, integrand, false, x1, xt1, r_off, rt_off);
+   REQUIRE(MaxDiff(r_off, r_first) == 0.0);
+   REQUIRE(MaxDiff(rt_off, rt_first) == 0.0);
+}

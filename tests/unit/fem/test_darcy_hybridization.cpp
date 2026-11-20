@@ -1640,7 +1640,8 @@ real_t PExact(const Vector &x) { return 1.0 + 0.5 * x(0) - 0.25 * x(1); }
 void Recover(Element::Type et, int order, bool bsym, real_t a, bool refine,
              Vector &p_h, Vector &p_ex,
              DarcyHybridization::LocalFactorMode lfm =
-                DarcyHybridization::LocalFactorMode::Serial)
+                DarcyHybridization::LocalFactorMode::Serial,
+             bool compensated = false)
 {
    Mesh mesh = Mesh::MakeCartesian2D(4, 4, et, true);
    L2_FECollection u_coll(order, 2, BasisType::GaussLobatto);
@@ -1672,6 +1673,7 @@ void Recover(Element::Type et, int order, bool bsym, real_t a, bool refine,
    darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
    darcy.GetHybridization()->SetLocalRefinement(refine);
    REQUIRE(darcy.GetHybridization()->GetLocalRefinement() == refine);
+   darcy.GetHybridization()->SetCompensatedResidual(compensated);
    darcy.GetHybridization()->SetLocalFactorMode(lfm);
    darcy.Assemble();
 
@@ -1800,4 +1802,40 @@ TEST_CASE("The batched local solve refines as the element loop does",
    CHECK(e_refined < e_plain / 50);
    CHECK(e_refined < 1e-12);
    CHECK(RelDiff(refined, serial_refined) < 1e-13);
+}
+
+/**
+ * @brief Under SetCompensatedResidual() the refinement's residual is a
+ * compensated dot product in real_t instead of a double accumulation, on
+ * both routes, and it gains what the double one gains.
+ *
+ * The bsym arm at tau h = 1e-4 against the exact potential and against the
+ * double-accumulated refinement; the other convention at tau h = 1, where a
+ * residual of the wrong sign would move the answer by O(1).
+ */
+TEST_CASE("A compensated local refinement gains what the double one gains",
+          "[DarcyForm]")
+{
+   using namespace darcy_local_refinement;
+   using LFM = DarcyHybridization::LocalFactorMode;
+   const auto et = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+   const int order = GENERATE(1, 3);
+   const LFM lfm = GENERATE(LFM::Serial, LFM::Batched);
+   CAPTURE(et, order, lfm == LFM::Batched);
+
+   Vector plain, refined, comp, p_ex;
+   Recover(et, order, true, 1e-4, false, plain, p_ex, lfm);
+   Recover(et, order, true, 1e-4, true, refined, p_ex, lfm);
+   Recover(et, order, true, 1e-4, true, comp, p_ex, lfm, true);
+   const real_t e_plain = RelDiff(plain, p_ex);
+   const real_t e_comp = RelDiff(comp, p_ex);
+   CAPTURE(e_plain, e_comp, RelDiff(refined, p_ex));
+   CHECK(e_plain > 5e-12);
+   CHECK(e_comp < e_plain / 50);
+   CHECK(e_comp < 1e-12);
+   CHECK(RelDiff(comp, refined) < 1e-13);
+
+   Recover(et, order, false, 1.0, false, plain, p_ex, lfm);
+   Recover(et, order, false, 1.0, true, comp, p_ex, lfm, true);
+   CHECK(RelDiff(comp, plain) < 1e-12);
 }
