@@ -3501,7 +3501,6 @@ bool DarcyForm::FluxLawTable(const GridFunction &pc, const Array<int> &pc_vd,
    const int NQ = ir.GetNPoints();
    const int ND = fe_u.GetDof();
    const int n = fes_u->GetVDim();
-   const int NU = ND * n;
    const int NPC = fe_pc.GetDof();
    const int sdim = mesh.SpaceDimension();
    MFEM_VERIFY(vm->GetMatrixCoefficient()->GetHeight() == n,
