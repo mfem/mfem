@@ -3269,6 +3269,132 @@ TEST_CASE("The caller's element-local term under a device", "[DebugDevice]")
    CHECK(t.without_g > 1e-4 * t.scale_g);
 }
 
+namespace compensated_debug
+{
+
+/// The fixture of darcy_plain_npc::CallerRoute(), on the caller-integrand
+/// route, with SetCompensatedResidual() as asked.
+struct Fx
+{
+   std::unique_ptr<Mesh> mesh;
+   std::unique_ptr<L2_FECollection> u_coll, p_coll;
+   std::unique_ptr<DG_Interface_FECollection> t_coll;
+   std::unique_ptr<FiniteElementSpace> Vh, Wh, Mh;
+   std::unique_ptr<DarcyForm> darcy;
+   ConstantCoefficient one{1.0};
+   DarcyHybridization *dh{nullptr};
+   std::unique_ptr<BlockVector> x;
+   Vector x_tr;
+};
+
+void Build(Fx &F, int order, real_t c, bool comp)
+{
+   const int dim = 2, n = 4;
+   F.mesh.reset(new Mesh(Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL,
+                                               false, 0.8, 1.2)));
+   F.u_coll.reset(new L2_FECollection(order, dim, BasisType::GaussLobatto));
+   F.p_coll.reset(new L2_FECollection(order, dim));
+   F.t_coll.reset(new DG_Interface_FECollection(order, dim));
+   F.Vh.reset(new FiniteElementSpace(F.mesh.get(), F.u_coll.get(), dim));
+   F.Wh.reset(new FiniteElementSpace(F.mesh.get(), F.p_coll.get()));
+   F.Mh.reset(new FiniteElementSpace(F.mesh.get(), F.t_coll.get()));
+   F.darcy.reset(new DarcyForm(F.Vh.get(), F.Wh.get()));
+   F.darcy->GetFluxDivForm()->AddDomainIntegrator(
+      new VectorDivergenceIntegrator());
+   F.darcy->GetFluxDivForm()->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   F.darcy->GetFluxMassForm()->AddDomainIntegrator(
+      new VectorMassIntegrator(F.one));
+   const IntegrationRule &ir = IntRules.Get(Geometry::SQUARE, 2 * order + 3);
+   F.darcy->GetPotentialMassNonlinearForm()->AddDomainIntegrator(
+      new darcy_plain_npc::CallerCubicNLF(c, &ir));
+   BilinearForm *M_p = F.darcy->GetPotentialMassForm();
+   M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+   M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+   Array<int> ess_flux;
+   F.darcy->EnableHybridization(F.Mh.get(), new NormalTraceJumpIntegrator(),
+                                ess_flux);
+   F.dh = F.darcy->GetHybridization();
+   F.dh->EnableNPC();
+   F.dh->SetLocalFactorMode(DarcyHybridization::LocalFactorMode::Batched);
+   F.dh->SetCompensatedResidual(comp);
+   Array<int> all(F.mesh->bdr_attributes.Max());
+   all = 1;
+   F.dh->SetEssentialBC(all);
+   F.darcy->Assemble();
+   F.darcy->Finalize();
+   F.x.reset(new BlockVector(F.darcy->GetOffsets()));
+   for (int i = 0; i < F.x->Size(); i++)
+   { (*F.x)(i) = std::sin(0.71 * i + 0.5) + 0.5 * std::cos(0.113 * i); }
+   F.x_tr.SetSize(F.Mh->GetVSize());
+   for (int i = 0; i < F.x_tr.Size(); i++)
+   { F.x_tr(i) = std::sin(0.71 * i + 2.1) + 0.5 * std::cos(0.113 * i); }
+}
+
+} // namespace compensated_debug
+
+/** SetCompensatedResidual() under Device("debug"): the compensated rows, the
+    pairs, the inverse trace map and the folded skeleton load are all read
+    and written on the device, over several states on one hybridization
+    (the inverse map is built once and reused), against the plain route on
+    an identical second one. The host twin, which checks the accuracy, is
+    "A compensated NPC residual is as accurate as the residual". */
+TEST_CASE("The compensated NPC residual under a device", "[DebugDevice]")
+{
+   using namespace compensated_debug;
+   const int order = GENERATE(1, 2);
+   CAPTURE(order);
+   const real_t c = 0.35;
+   Fx pl, cp;
+   Build(pl, order, c, false);
+   Build(cp, order, c, true);
+   // A skeleton load, so that the compensated trace sum folds it in.
+   Vector load(pl.x_tr.Size());
+   for (int i = 0; i < load.Size(); i++) { load(i) = 0.3 * std::cos(0.5 * i); }
+   pl.dh->SetTraceRHS(&load);
+   cp.dh->SetTraceRHS(&load);
+
+   BlockVector b(pl.darcy->GetOffsets()), r_pl(b), r_cp(b), r_again(b);
+   b = 0.0;
+   Vector rt_pl, rt_cp, rt_again;
+   auto law = [c] MFEM_HOST_DEVICE (int, int, real_t, real_t, real_t u)
+   { return darcy_plain_npc::CallerLaw(u, c); };
+   real_t worst = 0.0, scale = 0.0;
+   for (int k = 0; k < 3; k++)
+   {
+      pl.dh->NPCResidual(b, *pl.x, pl.x_tr, r_pl, rt_pl, law);
+      cp.dh->NPCResidual(b, *cp.x, cp.x_tr, r_cp, rt_cp, law);
+      REQUIRE(cp.dh->CanBatchNonlinearResidual());
+      cp.dh->NPCResidual(b, *cp.x, cp.x_tr, r_again, rt_again, law);
+      r_pl.HostRead(); r_cp.HostRead(); rt_pl.HostRead(); rt_cp.HostRead();
+      r_again.HostRead(); rt_again.HostRead();
+      REQUIRE(r_cp.CheckFinite() == 0);
+      REQUIRE(rt_cp.CheckFinite() == 0);
+      for (int i = 0; i < r_cp.Size(); i++)
+      {
+         REQUIRE(r_again(i) == r_cp(i));
+         worst = std::max(worst, std::abs(r_cp(i) - r_pl(i)));
+         scale = std::max(scale, std::abs(r_pl(i)));
+      }
+      for (int i = 0; i < rt_cp.Size(); i++)
+      {
+         REQUIRE(rt_again(i) == rt_cp(i));
+         worst = std::max(worst, std::abs(rt_cp(i) - rt_pl(i)));
+         scale = std::max(scale, std::abs(rt_pl(i)));
+      }
+      *pl.x *= 1.1;
+      *cp.x *= 1.1;
+      pl.x_tr *= 0.9;
+      cp.x_tr *= 0.9;
+   }
+   CAPTURE(worst, scale);
+   REQUIRE(scale > 1e-3);
+   REQUIRE(worst < 1e-12 * scale);
+   // And they differ at all: a compensated route that fell back to the
+   // plain one would agree to the bit.
+   REQUIRE(worst > 0.0);
+}
+
 /** The batched element mass reading a QuadratureFunctionCoefficient under
     Device("debug"): the function's values go to the device for the kernel,
     as meq's would already be there. The host twin is "The batched HDG

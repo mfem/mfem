@@ -518,6 +518,7 @@ private:
        @a Af_offsets and @a Df_offsets. */
    mutable Vector Af_unf_data, Df_unf_data;
    bool local_refinement{false};   ///< see SetLocalRefinement()
+   bool compensated_residual{false};   ///< see SetCompensatedResidual()
 
    Array<int> Ct_offsets;
    Vector Ct_data;
@@ -1989,8 +1990,12 @@ private:
                                  const Vector &bp, HDGNLResidualWork &w,
                                  bool face_stabilization) const;
 
-   /// The scatter, after the kernel; see NonlinearResidualBatched().
-   void NonlinearResidualFinish(BlockVector &r_local, Vector &y) const;
+   /** @brief The scatter, after the kernel; see NonlinearResidualBatched().
+       @a fold_trace_rhs: under SetCompensatedResidual(), take the skeleton
+       load into the compensated trace sum -- only for a caller that ends in
+       NPCResidualFinish(), which then does not subtract it again. */
+   void NonlinearResidualFinish(BlockVector &r_local, Vector &y,
+                                bool fold_trace_rhs = false) const;
    /** @brief The caller's element-local term on the residual's potential
        rows; see NPCResidual() with @a elements. @a batched: added on the
        device to the batched route's per-element rows, before
@@ -4210,8 +4215,15 @@ public:
    {
       Vector x_tr_l, r_tr_l;
       NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
-      if (!NonlinearResidualBatched(x_tr_l, b.GetBlock(0), b.GetBlock(1), r,
-                                    r_tr_l, f))
+      // NonlinearResidualBatched()'s body, with the skeleton load offered to
+      // a compensated trace sum: NPCResidualFinish() follows.
+      HDGNLResidualWork w;
+      if (NonlinearResidualPrepare(x_tr_l, b.GetBlock(0), b.GetBlock(1), w))
+      {
+         HDGNLResidualQuadrature(w, f);
+         NonlinearResidualFinish(r, r_tr_l, true);
+      }
+      else
       {
          MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
       }
@@ -4230,8 +4242,21 @@ public:
    {
       Vector x_tr_l, r_tr_l;
       NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
-      if (!NonlinearResidualBatched(x_tr_l, b.GetBlock(0), b.GetBlock(1), r,
-                                    r_tr_l, f, tau))
+      // NonlinearResidualBatched()'s body; see the overload above.
+      HDGNLResidualWork w;
+      if (NonlinearResidualPrepare(x_tr_l, b.GetBlock(0), b.GetBlock(1), w,
+                                   true))
+      {
+         HDGNLResidualQuadrature(w, f);
+         HDGFaceStabWork fw;
+         if (FaceStabResidualPrepare(fw))
+         {
+            HDGFaceStabilizationEval(fw, tau);
+            FaceStabResidualFinish();
+         }
+         NonlinearResidualFinish(r, r_tr_l, true);
+      }
+      else
       {
          MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
       }
@@ -4277,7 +4302,7 @@ public:
       {
          HDGNLResidualQuadrature(w, f);
          AddElementTermRows(elements, rows, true, r);
-         NonlinearResidualFinish(r, r_tr_l);
+         NonlinearResidualFinish(r, r_tr_l, true);
       }
       else
       {
@@ -4308,7 +4333,7 @@ public:
             FaceStabResidualFinish();
          }
          AddElementTermRows(elements, rows, true, r);
-         NonlinearResidualFinish(r, r_tr_l);
+         NonlinearResidualFinish(r, r_tr_l, true);
       }
       else
       {
@@ -4668,6 +4693,66 @@ public:
 
    /// Whether SetLocalRefinement() is on.
    bool GetLocalRefinement() const { return local_refinement; }
+
+   /** @brief Evaluate the batched NPC residual with error-free
+       transformations: every local row as ONE compensated dot product, in
+       real_t. meq's request, for a single-precision build.
+
+       **What it is for.** A Newton iteration converges to a root of the
+       residual it EVALUATES. Near the solution each row of the NPC residual
+       -- the flux row `A u + B^T p + C^T x - b_u` above all -- is the small
+       difference of terms far larger than itself, and plain arithmetic
+       leaves eps times those terms in it: an error that varies from state
+       to state, so that two solves meant to agree stop at different points
+       of a ball of that radius, and the problem amplifies it (meq measured
+       its limited tokamak 1.7e-4 from double in single precision). The
+       error of the stored blocks' own rounding is the other part, and is
+       not touched here; meq measured it at 2.8e-7 on the same problem.
+
+       **What it does.** ResidualRowsBatched() forms each flux, potential and
+       trace row of an element as one Dot2 (Ogita, Rump and Oishi, SIAM J.
+       Sci. Comput. 26, 2005): every product exact by TwoProduct (one FMA),
+       every sum exact by TwoSum, the errors carried beside the sum, loads
+       included as terms. The result is the row as if formed in twice the
+       working precision and rounded once: eps times the ROW, plus a term of
+       order (n eps)^2 times the terms. No double anywhere. Terms added after
+       that -- the caller's integrand, the live face stabilization seam, a
+       caller's element term -- are folded into the pair before its one
+       rounding, and the trace row's two element contributions are summed the
+       same way, through an inverse of the trace map in increasing slot
+       order: no atomic, so the result is repeatable to the bit, on the
+       device as on the host. Where NPCResidualFinish() follows, a skeleton
+       load (SetTraceRHS()) joins the trace sum instead of being subtracted
+       after it.
+
+       It also reaches SetLocalRefinement(): the refinement's residual is
+       then a compensated dot product in real_t on both routes instead of a
+       double accumulation, as accurate (in double it is better than the
+       plain double one) and with no FP64 unit involved.
+
+       **What it does not do.** The caller's integrand is summed in plain
+       arithmetic before the fold: its values carry the caller's own
+       rounding, which no compensation of the sum would remove. The gradient
+       is not compensated, and needs not be: Newton's step only has to point
+       the right way, the residual decides where it stops. The stored blocks
+       are not refined (see above).
+
+       **Where it applies:** the batched residual routes,
+       LinearResidualBatched() (CanBatchLinearResidual()) and the
+       caller-integrand NPCResidual() (CanBatchNonlinearResidual()), on the
+       host and on a device alike. An NPC residual that takes the element
+       loop instead ABORTS while this is on, rather than quietly not
+       compensating: the element loop evaluates through the integrators,
+       which this does not reach.
+
+       Cost: about five times the arithmetic of the plain rows (a Dot2 term
+       is some ten flops against two), and two extra arrays of each of the
+       potential and trace rows. Off by default, and then every route is bit
+       for bit what it was. Settable between evaluations. */
+   void SetCompensatedResidual(bool on) { compensated_residual = on; }
+
+   /// Whether SetCompensatedResidual() is on.
+   bool GetCompensatedResidual() const { return compensated_residual; }
 
    /// N/A, use SetConstraintIntegrators()
    void SetConstraintIntegrator(BilinearFormIntegrator *c_integ) = delete;

@@ -236,6 +236,27 @@ struct DarcyHybridization::ResidualCache
        @a fr_frozen; see FreezeFaceStabilization(). */
    FaceTables fr;
    bool fr_frozen{false};
+
+   /** @brief SetCompensatedResidual()'s state. The potential and trace rows
+       leave ResidualRowsBatched() as unevaluated pairs (hi, lo), their sum
+       the row to about twice real_t's precision; rp_all and y_all are then
+       ZEROED, so whatever is added after (the caller's integrand, the face
+       stabilization seam, a caller's element term) lands in them alone, and
+       NonlinearResidualFinish() folds them into the pair by a compensated
+       sum before the one rounding. The flux row has no later term and is
+       rounded where it is formed. */
+   Vector rp_hi, rp_lo, y_hi, y_lo;
+   /** The trace scatter's inverse: trace L-dof t receives the element slots
+       tr_slot[tr_ptr[t]] .. tr_slot[tr_ptr[t+1]-1], in increasing slot
+       order, so the compensated sum runs in one fixed order and needs no
+       atomic. Built on first use from el_c_dofs. */
+   Array<int> tr_ptr, tr_slot;
+   /** Set by a compensated NonlinearResidualFinish() that folded the
+       skeleton load into the trace sum, so that NPCResidualFinish() does not
+       subtract it a second time in plain arithmetic; cleared there. */
+   bool trace_rhs_folded{false};
+   /// rp/y pairs left by ResidualRowsBatched(), for the next Finish.
+   bool pairs{false};
 };
 
 struct DarcyHybridization::TraceHMap
@@ -5330,6 +5351,199 @@ void HDGScatterTraceRows(const Vector &src, const Array<int> &map,
    });
 }
 
+namespace
+{
+
+/** @name Error-free transformations, for SetCompensatedResidual()
+
+    Ogita, Rump and Oishi, "Accurate sum and dot product", SIAM J. Sci.
+    Comput. 26 (2005). TwoSum gives `s + e == a + b` exactly; TwoProduct
+    gives `p + e == a b` exactly, by one FMA. A row accumulated through them
+    (their Dot2) is an unevaluated pair (s, c) whose rounded sum is as
+    accurate as the row formed in twice the working precision and rounded:
+    the error is eps |row| plus a term of order (n eps)^2 times the sum of
+    the magnitudes, where plain accumulation leaves n eps times that sum.
+    All in real_t, so single precision never touches the FP64 units.
+
+    Nothing here may be contracted or reassociated. MFEM builds with
+    `-std=c++17`, under which GCC does not contract (-ffp-contract=off);
+    nvcc contracts a product into a following add, and there is no such
+    product in TwoSum, while TwoProduct asks for its FMA explicitly. */
+///@{
+MFEM_HOST_DEVICE inline real_t HDGFma(real_t a, real_t b, real_t c)
+{
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+   return fma(a, b, c);
+#else
+   return std::fma(a, b, c);
+#endif
+}
+
+/// s + e = a + b exactly, s = fl(a + b).
+MFEM_HOST_DEVICE inline void HDGTwoSum(real_t a, real_t b, real_t &s,
+                                       real_t &e)
+{
+   s = a + b;
+   const real_t z = s - a;
+   e = (a - (s - z)) + (b - z);
+}
+
+/// The pair (s, c) += v: the sum exact in s + e, e carried into c.
+MFEM_HOST_DEVICE inline void HDGPairAdd(real_t v, real_t &s, real_t &c)
+{
+   real_t e;
+   HDGTwoSum(s, v, s, e);
+   c += e;
+}
+
+/// The pair (s, c) += a x: Dot2's step, the product exact in p + pe.
+MFEM_HOST_DEVICE inline void HDGPairAddProduct(real_t a, real_t x, real_t &s,
+                                               real_t &c)
+{
+   const real_t p = a * x;
+   const real_t pe = HDGFma(a, x, -p);
+   real_t se;
+   HDGTwoSum(s, p, s, se);
+   c += pe + se;
+}
+///@}
+
+} // namespace
+
+/** @brief ResidualRowsBatched()'s three rows as compensated dot products --
+    SetCompensatedResidual()'s arithmetic, one thread per row of an element.
+
+    The terms are the plain route's, with its signs (see there), each row
+    ONE sum over every product and load it holds, so the cancellation
+    between, say, the flux mass, the divergence and the trace coupling of a
+    flux row happens inside the pair rather than between rounded partial
+    results. The flux row is rounded at once into @a ru (nothing is added to
+    it later); the potential and trace rows are left as pairs (@a rp_hi,
+    @a rp_lo) and (@a y_hi, @a y_lo) for NonlinearResidualFinish().
+
+    @a A is the flux block in use (the linear A, or the nonlinear flux mass
+    form's constant part), @a D and @a Dp may be null, and every block is the
+    plain route's DenseTensor view, read in its column-major layout. */
+void HDGCompensatedRows(int NE, int na, int nd, int T, real_t sgn,
+                        const DenseTensor &A, const DenseTensor &B,
+                        const DenseTensor *D, const DenseTensor *Dp,
+                        const DenseTensor &Ct, const DenseTensor &E,
+                        const DenseTensor &G, const DenseTensor &H,
+                        const Vector &u, const Vector &p, const Vector &x,
+                        const Vector &bu, const Vector &bp, Vector &ru,
+                        Vector &rp_hi, Vector &rp_lo, Vector &y_hi,
+                        Vector &y_lo)
+{
+   const real_t *d_A = A.Read(), *d_B = B.Read();
+   const real_t *d_D = D ? D->Read() : nullptr;
+   const real_t *d_Dp = Dp ? Dp->Read() : nullptr;
+   const real_t *d_Ct = Ct.Read(), *d_E = E.Read();
+   const real_t *d_G = G.Read(), *d_H = H.Read();
+   const real_t *d_u = u.Read(), *d_p = p.Read(), *d_x = x.Read();
+   const real_t *d_bu = bu.Read(), *d_bp = bp.Read();
+   real_t *d_ru = ru.Write();
+   real_t *d_rph = rp_hi.Write(), *d_rpl = rp_lo.Write();
+   real_t *d_yh = y_hi.Write(), *d_yl = y_lo.Write();
+   const int R = na + nd + T;
+   mfem::forall(R * NE, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int r = idx % R, e = idx / R;
+      const real_t *ue = d_u + na * e, *pe = d_p + nd * e, *xe = d_x + T * e;
+      const real_t *Ae = d_A + na * na * e;   // A(i,j)  = Ae[i + na j]
+      const real_t *Be = d_B + nd * na * e;   // B(k,j)  = Be[k + nd j]
+      const real_t *Cte = d_Ct + na * T * e;  // Ct(i,t) = Cte[i + na t]
+      const real_t *Ee = d_E + nd * T * e;    // E(k,t)  = Ee[k + nd t]
+      const real_t *Ge = d_G + T * nd * e;    // G(t,j)  = Ge[t + T j]
+      const real_t *He = d_H + T * T * e;     // H(t,s)  = He[t + T s]
+      real_t s = 0.0, c = 0.0;
+      if (r < na)
+      {
+         // ru = A u + sgn B^T p + Ct x - bu
+         const int i = r;
+         for (int j = 0; j < na; j++) { HDGPairAddProduct(Ae[i + na * j], ue[j], s, c); }
+         for (int k = 0; k < nd; k++) { HDGPairAddProduct(sgn * Be[k + nd * i], pe[k], s, c); }
+         for (int t = 0; t < T; t++) { HDGPairAddProduct(Cte[i + na * t], xe[t], s, c); }
+         HDGPairAdd(-d_bu[na * e + i], s, c);
+         d_ru[na * e + i] = s + c;
+      }
+      else if (r < na + nd)
+      {
+         // rp = B u + D p + Dp p + E x - sgn bp
+         const int k = r - na;
+         for (int j = 0; j < na; j++) { HDGPairAddProduct(Be[k + nd * j], ue[j], s, c); }
+         if (d_D)
+         {
+            const real_t *De = d_D + nd * nd * e;
+            for (int j = 0; j < nd; j++) { HDGPairAddProduct(De[k + nd * j], pe[j], s, c); }
+         }
+         if (d_Dp)
+         {
+            const real_t *De = d_Dp + nd * nd * e;
+            for (int j = 0; j < nd; j++) { HDGPairAddProduct(De[k + nd * j], pe[j], s, c); }
+         }
+         for (int t = 0; t < T; t++) { HDGPairAddProduct(Ee[k + nd * t], xe[t], s, c); }
+         HDGPairAdd(-sgn * d_bp[nd * e + k], s, c);
+         d_rph[nd * e + k] = s;
+         d_rpl[nd * e + k] = c;
+      }
+      else
+      {
+         // y = Ct^T u + G p + H x
+         const int t = r - na - nd;
+         for (int i = 0; i < na; i++) { HDGPairAddProduct(Cte[i + na * t], ue[i], s, c); }
+         for (int j = 0; j < nd; j++) { HDGPairAddProduct(Ge[t + T * j], pe[j], s, c); }
+         for (int q = 0; q < T; q++) { HDGPairAddProduct(He[t + T * q], xe[q], s, c); }
+         d_yh[T * e + t] = s;
+         d_yl[T * e + t] = c;
+      }
+   });
+}
+
+/// @a v = fl(hi + lo + v) entry by entry, the sum compensated.
+void HDGFoldPairs(const Vector &hi, const Vector &lo, Vector &v)
+{
+   const real_t *d_h = hi.Read(), *d_l = lo.Read();
+   real_t *d_v = v.ReadWrite();
+   mfem::forall(v.Size(), [=] MFEM_HOST_DEVICE (int i)
+   {
+      real_t s = d_h[i], c = d_l[i];
+      HDGPairAdd(d_v[i], s, c);
+      d_v[i] = s + c;
+   });
+}
+
+/** @brief HDGScatterTraceRows() for SetCompensatedResidual(): every trace
+    dof the sum of its element slots' pairs (@a hi, @a lo) and later terms
+    @a add, by a compensated sum in increasing slot order, minus @a load at
+    the dof when given, rounded once. @a y is OVERWRITTEN, every entry,
+    a dof no slot names taking zero (or -@a load).
+
+    No atomic: one thread per dof gathers through the inverse map @a ptr /
+    @a slot, so the order -- and so every bit -- is fixed. */
+void HDGCompensatedTraceScatter(const Vector &hi, const Vector &lo,
+                                const Vector &add, const Array<int> &ptr,
+                                const Array<int> &slot, const Vector *load,
+                                Vector &y)
+{
+   const real_t *d_h = hi.Read(), *d_l = lo.Read(), *d_a = add.Read();
+   const real_t *d_ld = load ? load->Read() : nullptr;
+   const int *d_ptr = ptr.Read(), *d_sl = slot.Read();
+   real_t *d_y = y.Write();
+   mfem::forall(y.Size(), [=] MFEM_HOST_DEVICE (int t)
+   {
+      real_t s = 0.0, c = 0.0;
+      for (int k = d_ptr[t]; k < d_ptr[t + 1]; k++)
+      {
+         const int q = d_sl[k];
+         HDGPairAdd(d_h[q], s, c);
+         c += d_l[q];
+         HDGPairAdd(d_a[q], s, c);
+      }
+      if (d_ld) { HDGPairAdd(-d_ld[t], s, c); }
+      d_y[t] = s + c;
+   });
+}
+
 /** @brief SparseMatrix::SetDiagIdentity(), as one kernel.
 
     Same arithmetic and same test: a row with exactly one entry whose value is
@@ -5579,7 +5793,9 @@ bool DarcyHybridization::LinearResidualBatched(
    // this route's whole premise and is exactly what the nonlinear sibling
    // must NOT do.
    if (!ResidualRowsBatched(x, bu, bp, true)) { return false; }
-   NonlinearResidualFinish(r_local, y);
+   // MultNL()'s AtFields mode is the only caller and NPCResidualFinish()
+   // follows it, so a compensated trace row may take the skeleton load.
+   NonlinearResidualFinish(r_local, y, true);
    return true;
 }
 
@@ -5703,6 +5919,47 @@ bool DarcyHybridization::ResidualRowsBatched(
    ru_all.UseDevice(true);
    rp_all.UseDevice(true);
    y_all.UseDevice(true);
+
+   if (compensated_residual)
+   {
+      // The same rows, each one compensated dot product; see
+      // SetCompensatedResidual() and HDGCompensatedRows().
+      DenseTensor Au, Dp;
+      if (m_nlfi_u)
+      {
+         Au.NewMemoryAndSize(const_cast<Vector&>(rc.Au_all).GetMemory(),
+                             na, na, NE, false);
+      }
+      const bool with_dp = m_nlfi_p && frozen_dp;
+      if (with_dp)
+      {
+         Dp.NewMemoryAndSize(const_cast<Vector&>(rc.Dp_all).GetMemory(),
+                             nd, nd, NE, false);
+      }
+      for (Vector *v : { &wk.rp_hi, &wk.rp_lo })
+      {
+         v->SetSize(nd*NE);
+         v->UseDevice(true);
+      }
+      for (Vector *v : { &wk.y_hi, &wk.y_lo })
+      {
+         v->SetSize(T*NE);
+         v->UseDevice(true);
+      }
+      HDGCompensatedRows(NE, na, nd, T, sgn, m_nlfi_u ? Au : A, B,
+                         D_empty ? nullptr : &D, with_dp ? &Dp : nullptr,
+                         Ct, E, G, H, u_all, p_all, x_all, bu_all, bp_all,
+                         ru_all, wk.rp_hi, wk.rp_lo, wk.y_hi, wk.y_lo);
+      // Whatever is added to these rows from here on is folded into the
+      // pairs by NonlinearResidualFinish().
+      rp_all = 0.;
+      y_all = 0.;
+      wk.pairs = true;
+      SyncResidualViews(A, B, D);
+      return true;
+   }
+   wk.pairs = false;
+
    if (m_nlfi_u)
    {
       // The nonlinear flux mass form's constant part, INSTEAD of the linear
@@ -5982,10 +6239,16 @@ bool DarcyHybridization::NonlinearResidualPrepare(
     are equal digit for digit. Only the destination differed, and only in
     what was in it beforehand. */
 void DarcyHybridization::NonlinearResidualFinish(BlockVector &r_local,
-                                                 Vector &y) const
+                                                 Vector &y,
+                                                 bool fold_trace_rhs) const
 {
-   const ResidualCache &rc = *res_cache;
+   ResidualCache &rc = const_cast<ResidualCache&>(*res_cache);
    const int NE = fes.GetNE();
+   const bool pairs = rc.pairs;
+   rc.pairs = false;
+   rc.trace_rhs_folded = false;
+   // The potential row's later terms into its pair, one rounding.
+   if (pairs) { HDGFoldPairs(rc.rp_hi, rc.rp_lo, rc.rp_all); }
 
    r_local.GetBlock(0).UseDevice(true);
    r_local.GetBlock(1).UseDevice(true);
@@ -6010,6 +6273,37 @@ void DarcyHybridization::NonlinearResidualFinish(BlockVector &r_local,
    r_local.GetBlock(1).SyncAliasMemory(r_local);
 
    y.UseDevice(true);
+   if (pairs)
+   {
+      // The inverse of el_c_dofs, built once: dof t's slots in increasing
+      // order, so that the compensated sum is taken in one fixed order.
+      const int nt = y.Size(), ns = el_c_dofs.Size();
+      if (rc.tr_ptr.Size() != nt + 1 || rc.tr_slot.Size() != ns)
+      {
+         const int *m = el_c_dofs.HostRead();
+         rc.tr_ptr.SetSize(nt + 1);
+         rc.tr_ptr = 0;
+         for (int k = 0; k < ns; k++)
+         {
+            MFEM_ASSERT(m[k] >= 0 && m[k] < nt, "trace map out of range");
+            rc.tr_ptr[m[k] + 1]++;
+         }
+         rc.tr_ptr.PartialSum();
+         rc.tr_slot.SetSize(ns);
+         Array<int> next(nt);
+         for (int t = 0; t < nt; t++) { next[t] = rc.tr_ptr[t]; }
+         for (int k = 0; k < ns; k++) { rc.tr_slot[next[m[k]]++] = k; }
+      }
+      // The skeleton load joins the sum when the caller will not subtract it
+      // afterwards (NPCResidualFinish(), told through trace_rhs_folded): the
+      // trace row cancels against it as the field rows cancel internally.
+      const bool fold = fold_trace_rhs && trace_rhs && !TraceProlongation()
+                        && trace_rhs->Size() == y.Size();
+      HDGCompensatedTraceScatter(rc.y_hi, rc.y_lo, rc.y_all, rc.tr_ptr,
+                                 rc.tr_slot, fold ? trace_rhs : nullptr, y);
+      rc.trace_rhs_folded = fold;
+      return;
+   }
    y = 0.0;
    HDGScatterTraceRows(const_cast<Vector&>(rc.y_all), el_c_dofs, rc.nf, rc.nc,
                        NE, y);
@@ -8583,6 +8877,15 @@ void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
    {
       return;
    }
+   // Refused rather than quietly not done: the element loop evaluates
+   // through the integrators, whose quadrature this switch does not reach.
+   MFEM_VERIFY(!(compensated_residual && mode == MultNlMode::AtFields
+                 && r_local),
+               "SetCompensatedResidual() is on, but this NPC residual takes "
+               "the element loop, which it does not compensate. It applies "
+               "where CanBatchLinearResidual() holds, or "
+               "CanBatchNonlinearResidual() through the caller-integrand "
+               "NPCResidual().");
 
    for (int pass = 0; pass < npasses; pass++)
    {
@@ -10439,19 +10742,42 @@ void DarcyHybridization::RefineLocalSolve(int el, const Vector &bu,
    // double it is the same arithmetic.
    const double s = bsym ? -1. : 1.;
    Vector ru(a_dofs_size), rp(d_dofs_size);
-   for (int i = 0; i < a_dofs_size; i++)
+   if (compensated_residual)
    {
-      double r = bu(i);
-      for (int j = 0; j < a_dofs_size; j++) { r -= double(A(i,j)) * u(j); }
-      for (int j = 0; j < d_dofs_size; j++) { r -= s * double(B(j,i)) * p(j); }
-      ru(i) = real_t(r);
+      // SetCompensatedResidual(): the same rows as compensated dot products
+      // in real_t; see HDGLocalResidualBatched().
+      const real_t sr = real_t(-s);
+      for (int i = 0; i < a_dofs_size; i++)
+      {
+         real_t sum = bu(i), c = 0.0;
+         for (int j = 0; j < a_dofs_size; j++) { HDGPairAddProduct(-A(i,j), u(j), sum, c); }
+         for (int j = 0; j < d_dofs_size; j++) { HDGPairAddProduct(sr * B(j,i), p(j), sum, c); }
+         ru(i) = sum + c;
+      }
+      for (int i = 0; i < d_dofs_size; i++)
+      {
+         real_t sum = bp(i), c = 0.0;
+         for (int j = 0; j < a_dofs_size; j++) { HDGPairAddProduct(-B(i,j), u(j), sum, c); }
+         for (int j = 0; j < d_dofs_size; j++) { HDGPairAddProduct(-D(i,j), p(j), sum, c); }
+         rp(i) = sum + c;
+      }
    }
-   for (int i = 0; i < d_dofs_size; i++)
+   else
    {
-      double r = bp(i);
-      for (int j = 0; j < a_dofs_size; j++) { r -= double(B(i,j)) * u(j); }
-      for (int j = 0; j < d_dofs_size; j++) { r -= double(D(i,j)) * p(j); }
-      rp(i) = real_t(r);
+      for (int i = 0; i < a_dofs_size; i++)
+      {
+         double r = bu(i);
+         for (int j = 0; j < a_dofs_size; j++) { r -= double(A(i,j)) * u(j); }
+         for (int j = 0; j < d_dofs_size; j++) { r -= s * double(B(j,i)) * p(j); }
+         ru(i) = real_t(r);
+      }
+      for (int i = 0; i < d_dofs_size; i++)
+      {
+         double r = bp(i);
+         for (int j = 0; j < a_dofs_size; j++) { r -= double(B(i,j)) * u(j); }
+         for (int j = 0; j < d_dofs_size; j++) { r -= double(D(i,j)) * p(j); }
+         rp(i) = real_t(r);
+      }
    }
 
    Vector du, dp;
@@ -11796,7 +12122,12 @@ void DarcyHybridization::NPCResidualFinish(Vector &r_tr_l, Vector &r_tr)
    // here and ADDS in ReduceRHS(), r = A x - b being the same convention read
    // both ways. It goes in before the essential rows are cleared, so a load
    // sitting on an essential dof is discarded rather than fighting the datum.
-   AddTraceRHS(r_tr, -1.0);
+   if (res_cache && res_cache->trace_rhs_folded)
+   {
+      // Already in the compensated trace sum; see NonlinearResidualFinish().
+      res_cache->trace_rhs_folded = false;
+   }
+   else { AddTraceRHS(r_tr, -1.0); }
 
    // Essential trace dofs, carried exactly as Mult() carries them: the values
    // ride in x_tr, the residual is zero on those rows, and NPCGradient()
@@ -12900,7 +13231,9 @@ void DarcyHybridization::NPCRecover(const Array<const BlockVector *> &r,
     blocks as assembled ((na, na), (nd, na), (nd, nd) per element, column
     major, element after element) and u, p, bu, bp (n, NE). One thread a row,
     each ACCUMULATED IN DOUBLE whatever real_t is, as
-    DarcyHybridization::RefineLocalSolve() does per element.
+    DarcyHybridization::RefineLocalSolve() does per element -- or, with
+    @a comp (SetCompensatedResidual()), as one compensated dot product in
+    real_t, which is as accurate and touches no FP64 unit.
 
     A free function and not a member: nvcc refuses an extended lambda inside a
     private member function. */
@@ -12908,7 +13241,8 @@ static void HDGLocalResidualBatched(int NE, int na, int nd, double s,
                                     const Vector &A, const Vector &B,
                                     const Vector &D, const Vector &bu,
                                     const Vector &bp, const Vector &u,
-                                    const Vector &p, Vector &ru, Vector &rp)
+                                    const Vector &p, Vector &ru, Vector &rp,
+                                    bool comp)
 {
    const real_t *Ad = A.Read(), *Bd = B.Read(), *Dd = D.Read();
    const real_t *bud = bu.Read(), *bpd = bp.Read();
@@ -12922,6 +13256,28 @@ static void HDGLocalResidualBatched(int NE, int na, int nd, double s,
       const real_t *Be = Bd + e * nd * na;
       const real_t *De = Dd + e * nd * nd;
       const real_t *ue = ud + e * na, *pe = pd + e * nd;
+      if (comp)
+      {
+         // The same rows, -s exact (s is +-1).
+         const real_t sr = real_t(-s);
+         real_t sum, c = 0.0;
+         if (i < na)
+         {
+            sum = bud[e * na + i];
+            for (int j = 0; j < na; j++) { HDGPairAddProduct(-Ae[i + j * na], ue[j], sum, c); }
+            for (int j = 0; j < nd; j++) { HDGPairAddProduct(sr * Be[j + i * nd], pe[j], sum, c); }
+            rud[e * na + i] = sum + c;
+         }
+         else
+         {
+            const int k = i - na;
+            sum = bpd[e * nd + k];
+            for (int j = 0; j < na; j++) { HDGPairAddProduct(-Be[k + j * nd], ue[j], sum, c); }
+            for (int j = 0; j < nd; j++) { HDGPairAddProduct(-De[k + j * nd], pe[j], sum, c); }
+            rpd[e * nd + k] = sum + c;
+         }
+         return;
+      }
       if (i < na)
       {
          double r = bud[e * na + i];
@@ -13149,7 +13505,7 @@ void DarcyHybridization::ComputeSolution(const BlockVector &b_t,
          rp_all.UseDevice(true);
          HDGLocalResidualBatched(NE, na, nd, bsym ? -1. : 1., Af_unf_data,
                                  Bf_data, Df_unf_data, bu_all, bp_all, u_all,
-                                 p_all, ru_all, rp_all);
+                                 p_all, ru_all, rp_all, compensated_residual);
          MultInvBatched(ru_all, rp_all, du_all, dp_all);
          u_all += du_all;
          p_all += dp_all;
