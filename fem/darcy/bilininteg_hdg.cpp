@@ -2465,16 +2465,31 @@ namespace
     The index condition is the host route's. QuadratureFunctionCoefficient::
     Eval() looks a value up by `ip.index` of the point it is HANDED, which is
     the integrator's rule, while the device reads point q's value at q. The
-    two read the same value exactly when the integrator's point q says q. */
-bool HDGSameQuadratureRule(const IntegrationRule &qr, const IntegrationRule &ir)
+    two read the same value exactly when the integrator's point q says q.
+
+    **Only the @a dim coordinates the element uses are compared**, and one
+    rule object is the same rule whatever its points hold. A 2-D rule built by
+    IntegrationRule's tensor-product constructor -- every quadrilateral rule
+    IntRules hands out -- never writes IntegrationPoint::z, so z is whatever
+    the heap held. Compared, it made the answer depend on which allocation
+    came before: a NaN there refused the integrator's own rule against
+    itself, and the unit suite failed or passed by the order of its cases
+    (an inert boundary flux mass case, run first, left the NaN). */
+bool HDGSameQuadratureRule(const IntegrationRule &qr, const IntegrationRule &ir,
+                           int dim)
 {
    const int n = ir.GetNPoints();
    if (qr.GetNPoints() != n) { return false; }
+   const bool same = (&qr == &ir);
    for (int q = 0; q < n; q++)
    {
       const IntegrationPoint &a = qr.IntPoint(q), &b = ir.IntPoint(q);
-      if (a.x != b.x || a.y != b.y || a.z != b.z || a.weight != b.weight)
-      { return false; }
+      if (!same)
+      {
+         if (a.x != b.x || a.weight != b.weight) { return false; }
+         if (dim > 1 && a.y != b.y) { return false; }
+         if (dim > 2 && a.z != b.z) { return false; }
+      }
       if (b.index != q) { return false; }
    }
    return true;
@@ -2511,7 +2526,8 @@ bool HDGCoefficientOnDeviceAt(Coefficient *Q, const Mesh &mesh,
       // device gathers point q of element e at q + nq e.
       const int nq = el_ir->GetNPoints();
       if (qs->GetSize() != nq * NE || qf.Size() != nq * NE) { return false; }
-      return HDGSameQuadratureRule(qs->GetIntRule(0), *el_ir);
+      return HDGSameQuadratureRule(qs->GetIntRule(0), *el_ir,
+                                   mesh.Dimension());
    }
    auto *gq = dynamic_cast<GridFunctionCoefficient*>(Q);
    if (!gq || !gq->GetGridFunction()) { return false; }
