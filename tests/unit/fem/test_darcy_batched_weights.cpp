@@ -1026,3 +1026,149 @@ TEST_CASE("The batched HDG divergence weighs a coefficient on the device",
    CAPTURE(d.Normlinf());
    REQUIRE(d.Normlinf() <= 1e-13 * scale);
 }
+
+namespace darcy_batched_weights
+{
+
+/// Every element HDGDeviceShapes() builds, at @a order where it has one.
+std::vector<std::unique_ptr<FiniteElement>> DeviceShapeElements(int order)
+{
+   std::vector<std::unique_ptr<FiniteElement>> v;
+   const int p = order;
+   for (int bt :
+        {
+           BasisType::GaussLegendre, BasisType::GaussLobatto,
+           BasisType::OpenUniform, BasisType::ClosedUniform
+        })
+   {
+      const bool closed = (bt == BasisType::GaussLobatto
+                           || bt == BasisType::ClosedUniform);
+      v.emplace_back(new L2_SegmentElement(p, bt));
+      v.emplace_back(new L2_QuadrilateralElement(p, bt));
+      v.emplace_back(new L2_HexahedronElement(p, bt));
+      v.emplace_back(new L2_TriangleElement(p, bt));
+      v.emplace_back(new L2_TetrahedronElement(p, bt));
+      if (closed && p >= 1)
+      {
+         v.emplace_back(new H1_SegmentElement(p, bt));
+         v.emplace_back(new H1_QuadrilateralElement(p, bt));
+         v.emplace_back(new H1_HexahedronElement(p, bt));
+         v.emplace_back(new H1_TriangleElement(p, bt));
+         v.emplace_back(new H1_TetrahedronElement(p, bt));
+      }
+   }
+   if (p == 1)
+   {
+      v.emplace_back(new Linear1DFiniteElement);
+      v.emplace_back(new Linear2DFiniteElement);
+      v.emplace_back(new Linear3DFiniteElement);
+      v.emplace_back(new BiLinear2DFiniteElement);
+      v.emplace_back(new TriLinear3DFiniteElement);
+   }
+   return v;
+}
+
+} // namespace darcy_batched_weights
+
+/**
+ * @brief HDGDeviceShapes() builds every element's shapes and derivatives on
+ * the device as CalcShape() and CalcDShape() build them on the host.
+ *
+ * L2 and H1 on segments, squares, cubes, triangles and tetrahedra, four
+ * nodal 1D bases, orders 0 to 6, and the fixed linear elements; at random
+ * points inside the reference element (some on its boundary and at its
+ * nodes, where the barycentric formula takes its other branch), in two
+ * sets. The same arithmetic in the same order, so to the bit in a host
+ * build without LAPACK; to round-off on a GPU or with a LAPACK
+ * factorisation of the simplex's Vandermonde.
+ */
+TEST_CASE("HDGDeviceShapes builds the reference tables CalcShape builds",
+          "[DarcyHybridization][BatchedLinAlg][GPU]")
+{
+   using namespace darcy_batched_weights;
+
+   const int order = GENERATE(0, 1, 2, 3, 4, 5, 6);
+   CAPTURE(order);
+#ifdef MFEM_USE_LAPACK
+   const bool exact = false;
+#else
+   const bool exact = !Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK);
+#endif
+   for (auto &up : DeviceShapeElements(order))
+   {
+      const FiniteElement &fe = *up;
+      CAPTURE(typeid(fe).name(), fe.GetDim(), fe.GetOrder(), fe.GetDof());
+      REQUIRE(HDGDeviceShapesCanBuild(fe));
+      const int dim = fe.GetDim(), ND = fe.GetDof();
+      const Geometry::Type g = fe.GetGeomType();
+
+      // Two sets: random interior points, then the element's own nodes and
+      // the reference vertices.
+      const int NQ = 12, NS = 2;
+      std::vector<IntegrationPoint> ips(NQ * NS);
+      srand(17 + order);
+      for (int q = 0; q < NQ; q++)
+      {
+         IntegrationPoint &ip = ips[q];
+         do
+         {
+            ip.x = rand() / (real_t)RAND_MAX;
+            ip.y = (dim > 1) ? rand() / (real_t)RAND_MAX : 0.0;
+            ip.z = (dim > 2) ? rand() / (real_t)RAND_MAX : 0.0;
+         }
+         while (!Geometry::CheckPoint(g, ip));
+      }
+      const IntegrationRule &nodes = fe.GetNodes();
+      const IntegrationRule &verts = *Geometries.GetVertices(g);
+      for (int q = 0; q < NQ; q++)
+      {
+         IntegrationPoint &ip = ips[NQ + q];
+         const int nn = nodes.GetNPoints(), nv = verts.GetNPoints();
+         ip = (q < nn) ? nodes.IntPoint(q) : verts.IntPoint((q - nn) % nv);
+      }
+      Vector pts(dim * NQ * NS);
+      for (int k = 0; k < NQ * NS; k++)
+      {
+         pts(dim * k) = ips[k].x;
+         if (dim > 1) { pts(1 + dim * k) = ips[k].y; }
+         if (dim > 2) { pts(2 + dim * k) = ips[k].z; }
+      }
+      pts.UseDevice(true);
+
+      Vector sh, ds;
+      HDGDeviceShapes(fe, NQ, NS, pts, &sh, &ds);
+      sh.HostRead();
+      ds.HostRead();
+      REQUIRE(sh.Size() == NQ * ND * NS);
+      REQUIRE(ds.Size() == NQ * ND * dim * NS);
+
+      real_t worst = 0.0, scale = 0.0;
+      int differ = 0;
+      Vector s(ND);
+      DenseMatrix dd(ND, dim);
+      for (int k = 0; k < NQ * NS; k++)
+      {
+         const int q = k % NQ, set = k / NQ;
+         fe.CalcShape(ips[k], s);
+         fe.CalcDShape(ips[k], dd);
+         for (int i = 0; i < ND; i++)
+         {
+            const real_t a = sh(q + NQ * (i + ND * set));
+            differ += (a != s(i));
+            worst = std::max(worst, std::abs(a - s(i)));
+            scale = std::max(scale, std::abs(s(i)));
+            for (int c = 0; c < dim; c++)
+            {
+               const real_t b = ds(q + NQ * (i + ND * (c + dim * set)));
+               differ += (b != dd(i, c));
+               worst = std::max(worst, std::abs(b - dd(i, c)));
+               scale = std::max(scale, std::abs(dd(i, c)));
+            }
+         }
+      }
+      CAPTURE(differ, worst, scale);
+      REQUIRE(scale > 0.0);
+      if (exact) { REQUIRE(differ == 0); }
+      else { REQUIRE(worst <= 1e-12 * scale); }
+   }
+}

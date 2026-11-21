@@ -1930,6 +1930,42 @@ void HDGNLFaceResidualBatched(
    const Vector &el_state, const Vector &tr_state,
    Vector &r_el, Vector &r_tr, ParMesh *pmesh = NULL);
 
+/** @brief Whether HDGDeviceShapes() builds @a fe's tables on the device.
+
+    The scalar nodal families the HDG device routes read: L2 and H1 on a
+    segment, a square and a cube with a nodal (barycentric) 1D basis -- every
+    BasisType but Positive and IntegratedGLL -- L2 and H1 on a triangle and a
+    tetrahedron, and the fixed linear and multilinear elements a mesh without
+    nodes is mapped by (Linear1D/2D/3D, BiLinear2D, TriLinear3D). */
+bool HDGDeviceShapesCanBuild(const FiniteElement &fe);
+
+/** @brief @a fe's shapes, and optionally their reference derivatives, at
+    @a NS sets of @a NQ reference points each, computed ON THE DEVICE.
+
+    @a pts is (dim, NQ, NS), `pts[c + dim*(q + NQ*s)]`, dim = fe.GetDim().
+    @a shape, when given, becomes (NQ, ND, NS), `shape[q + NQ*(i + ND*s)]`;
+    @a dshape, when given, (NQ, ND, dim, NS), `dshape[q + NQ*(i + ND*(d +
+    dim*s))]` -- the layouts the batched kernels' tables already use, so a
+    slot-per-set table is one call.
+
+    The arithmetic is MFEM's own, in its order: Poly_1D::Basis::Eval()'s
+    barycentric formula on the 1D nodes Poly_1D::GetPoints() gives (the
+    weights formed as its constructor forms them), the tensor products as the
+    L2/H1 elements form them, and for a simplex the Chebyshev products at the
+    element's nodes factored by kernels::LUFactor() -- the arithmetic of
+    LUFactors::Factor() without LAPACK -- and solved per point by
+    kernels::LSolve()/USolve(). So on the host, in a build without LAPACK,
+    the tables are CalcShape()'s and CalcDShape()'s bits; on a GPU, or with
+    a LAPACK factorisation on the host side, they agree to round-off. Only
+    configuration is uploaded (the 1D nodes, a simplex's node coordinates);
+    the device route's "the CPU is a potato" rule. @a fe must pass
+    HDGDeviceShapesCanBuild(). */
+void HDGDeviceShapes(const FiniteElement &fe, int NQ, int NS,
+                     const Vector &pts, Vector *shape, Vector *dshape = NULL);
+
+/// The points of @a ir as @a pts for HDGDeviceShapes(), (dim, NQ).
+void HDGRulePoints(const IntegrationRule &ir, int dim, Vector &pts);
+
 }
 
 #endif //MFEM_BILININTEG_HDG

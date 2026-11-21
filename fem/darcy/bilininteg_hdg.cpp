@@ -15,6 +15,7 @@
 #include "../nonlininteg_mixed.hpp"
 #include "../../general/forall.hpp"
 #include "../../linalg/dtensor.hpp"
+#include "../../linalg/kernels.hpp"
 #ifdef MFEM_USE_MPI
 #include "../../mesh/pmesh.hpp"
 #endif
@@ -8141,6 +8142,462 @@ void HDGCompensatedTraceJumpBatched(const FiniteElementSpace &tr_fes,
       const int t = (d_s[k] * nu + i) * nt + j;
       const HDGDW v = HDGDWMul(HDGDWMul(n, { d_Sh[t], d_Sl[t] }), { d_sg[k], 0.0 });
       d_B[r + nr * j + nr * nt * k] = v.hi;
+   });
+}
+
+
+namespace
+{
+
+/// The largest 1D order the device shape builder's per-thread arrays hold.
+constexpr int HDGShapeMaxP = 16;
+
+/** @brief Poly_1D::Basis::Eval(y, u) and Eval(y, u, d) for a Barycentric
+    basis on nodes @a x (p + 1 of them), with the weights its constructor
+    forms, in its order. @a d may be null. */
+MFEM_HOST_DEVICE inline void HDGBary1D(int p, const real_t *x, real_t y,
+                                       real_t *u, real_t *d)
+{
+   if (p == 0)
+   {
+      u[0] = 1.0;
+      if (d) { d[0] = 0.0; }
+      return;
+   }
+   real_t w[HDGShapeMaxP + 1];
+   for (int i = 0; i <= p; i++) { w[i] = 1.0; }
+   for (int i = 0; i <= p; i++)
+   {
+      for (int j = 0; j < i; j++)
+      {
+         const real_t xij = x[i] - x[j];
+         w[i] *= xij;
+         w[j] *= -xij;
+      }
+   }
+   for (int i = 0; i <= p; i++) { w[i] = 1.0/w[i]; }
+
+   int i, k;
+   real_t l, lk = 1.0;
+   for (k = 0; k < p; k++)
+   {
+      if (y >= (x[k] + x[k+1])/2)
+      {
+         lk *= y - x[k];
+      }
+      else
+      {
+         for (i = k+1; i <= p; i++)
+         {
+            lk *= y - x[i];
+         }
+         break;
+      }
+   }
+   l = lk * (y - x[k]);
+   if (!d)
+   {
+      for (i = 0; i < k; i++)
+      {
+         u[i] = l * w[i] / (y - x[i]);
+      }
+      u[k] = lk * w[k];
+      for (i++; i <= p; i++)
+      {
+         u[i] = l * w[i] / (y - x[i]);
+      }
+      return;
+   }
+   real_t sk = 0.0, si;
+   for (i = 0; i < k; i++)
+   {
+      si = 1.0/(y - x[i]);
+      sk += si;
+      u[i] = l * si * w[i];
+   }
+   u[k] = lk * w[k];
+   for (i++; i <= p; i++)
+   {
+      si = 1.0/(y - x[i]);
+      sk += si;
+      u[i] = l * si * w[i];
+   }
+   const real_t lp = l * sk + lk;
+   for (i = 0; i < k; i++)
+   {
+      d[i] = (lp * w[i] - u[i])/(y - x[i]);
+   }
+   d[k] = sk * u[k];
+   for (i++; i <= p; i++)
+   {
+      d[i] = (lp * w[i] - u[i])/(y - x[i]);
+   }
+}
+
+/// Poly_1D::CalcChebyshev(p, x, u) and (p, x, u, d); @a d may be null.
+MFEM_HOST_DEVICE inline void HDGCheb1D(int p, real_t x, real_t *u, real_t *d)
+{
+   real_t z;
+   u[0] = 1.;
+   if (d) { d[0] = 0.; }
+   if (p == 0) { return; }
+   u[1] = z = 2.*x - 1.;
+   if (d) { d[1] = 2.; }
+   for (int n = 1; n < p; n++)
+   {
+      u[n+1] = 2*z*u[n] - u[n-1];
+      if (d) { d[n+1] = (n + 1)*(z*d[n]/n + 2*u[n]); }
+   }
+}
+
+/** @brief The Chebyshev product basis of a simplex at one point, in the
+    L2/H1 triangle and tetrahedron elements' order: @a u (ND) and, when
+    @a du is given, its reference derivatives (ND, dim) column-major, each
+    as those elements' CalcShape()/CalcDShape() forms them. */
+MFEM_HOST_DEVICE inline void HDGSimplexBasis(int p, int dim, const real_t *X,
+                                             real_t *u, real_t *du, int nd)
+{
+   real_t sx[HDGShapeMaxP + 1], sy[HDGShapeMaxP + 1], sz[HDGShapeMaxP + 1],
+          sl[HDGShapeMaxP + 1];
+   real_t dx[HDGShapeMaxP + 1], dy[HDGShapeMaxP + 1], dz[HDGShapeMaxP + 1],
+          dl[HDGShapeMaxP + 1];
+   const bool g = (du != nullptr);
+   if (dim == 2)
+   {
+      HDGCheb1D(p, X[0], sx, g ? dx : nullptr);
+      HDGCheb1D(p, X[1], sy, g ? dy : nullptr);
+      HDGCheb1D(p, 1. - X[0] - X[1], sl, g ? dl : nullptr);
+      for (int o = 0, j = 0; j <= p; j++)
+         for (int i = 0; i + j <= p; i++)
+         {
+            const int k = p - i - j;
+            if (u) { u[o] = sx[i]*sy[j]*sl[k]; }
+            if (g)
+            {
+               du[o] = ((dx[i]* sl[k]) - ( sx[i]*dl[k]))*sy[j];
+               du[o + nd] = ((dy[j]* sl[k]) - ( sy[j]*dl[k]))*sx[i];
+            }
+            o++;
+         }
+   }
+   else
+   {
+      HDGCheb1D(p, X[0], sx, g ? dx : nullptr);
+      HDGCheb1D(p, X[1], sy, g ? dy : nullptr);
+      HDGCheb1D(p, X[2], sz, g ? dz : nullptr);
+      HDGCheb1D(p, 1. - X[0] - X[1] - X[2], sl, g ? dl : nullptr);
+      for (int o = 0, k = 0; k <= p; k++)
+         for (int j = 0; j + k <= p; j++)
+            for (int i = 0; i + j + k <= p; i++)
+            {
+               const int l = p - i - j - k;
+               if (u) { u[o] = sx[i]*sy[j]*sz[k]*sl[l]; }
+               if (g)
+               {
+                  du[o] = ((dx[i]* sl[l]) - ( sx[i]*dl[l]))*sy[j]*sz[k];
+                  du[o + nd] = ((dy[j]* sl[l]) - ( sy[j]*dl[l]))*sx[i]*sz[k];
+                  du[o + 2*nd] = ((dz[k]* sl[l]) - ( sz[k]*dl[l]))*sx[i]*sy[j];
+               }
+               o++;
+            }
+   }
+}
+
+/// Which of the builder's families @a fe is; -1 if none.
+enum HDGShapeKind
+{
+   HDGShapeNone = -1, HDGShapeTensor = 0, HDGShapeSimplex = 1,
+   HDGShapeLinear = 2
+};
+
+HDGShapeKind HDGShapeKindOf(const FiniteElement &fe)
+{
+   const std::type_info &t = typeid(fe);
+   if (t == typeid(Linear1DFiniteElement) || t == typeid(Linear2DFiniteElement)
+       || t == typeid(Linear3DFiniteElement)
+       || t == typeid(BiLinear2DFiniteElement)
+       || t == typeid(TriLinear3DFiniteElement))
+   { return HDGShapeLinear; }
+   if (t == typeid(L2_TriangleElement) || t == typeid(H1_TriangleElement)
+       || t == typeid(L2_TetrahedronElement) || t == typeid(H1_TetrahedronElement))
+   {
+      return (fe.GetOrder() <= HDGShapeMaxP) ? HDGShapeSimplex : HDGShapeNone;
+   }
+   if (t == typeid(L2_SegmentElement) || t == typeid(H1_SegmentElement)
+       || t == typeid(L2_QuadrilateralElement)
+       || t == typeid(H1_QuadrilateralElement)
+       || t == typeid(L2_HexahedronElement) || t == typeid(H1_HexahedronElement))
+   {
+      auto *tb = dynamic_cast<const TensorBasisElement*>(&fe);
+      if (!tb) { return HDGShapeNone; }
+      const int bt = tb->GetBasisType();
+      if (bt == BasisType::Positive || bt == BasisType::IntegratedGLL)
+      { return HDGShapeNone; }
+      return (fe.GetOrder() <= HDGShapeMaxP) ? HDGShapeTensor : HDGShapeNone;
+   }
+   return HDGShapeNone;
+}
+
+} // namespace
+
+bool HDGDeviceShapesCanBuild(const FiniteElement &fe)
+{
+   return HDGShapeKindOf(fe) != HDGShapeNone;
+}
+
+void HDGRulePoints(const IntegrationRule &ir, int dim, Vector &pts)
+{
+   const int NQ = ir.GetNPoints();
+   pts.UseDevice(true);
+   pts.SetSize(dim * NQ);
+   real_t *pp = pts.HostWrite();
+   for (int q = 0; q < NQ; q++)
+   {
+      const IntegrationPoint &ip = ir.IntPoint(q);
+      pp[dim * q] = ip.x;
+      if (dim > 1) { pp[1 + dim * q] = ip.y; }
+      if (dim > 2) { pp[2 + dim * q] = ip.z; }
+   }
+}
+
+void HDGDeviceShapes(const FiniteElement &fe, int NQ, int NS,
+                     const Vector &pts, Vector *shape, Vector *dshape)
+{
+   const HDGShapeKind kind = HDGShapeKindOf(fe);
+   MFEM_VERIFY(kind != HDGShapeNone, "HDGDeviceShapes() does not build this "
+               "element's tables; see HDGDeviceShapesCanBuild()");
+   const int dim = fe.GetDim(), ND = fe.GetDof(), p = fe.GetOrder();
+   MFEM_VERIFY(pts.Size() == dim * NQ * NS, "the points are (dim, NQ, NS)");
+   const int NP = NQ * NS;
+   if (shape) { shape->UseDevice(true); shape->SetSize(NQ * ND * NS); }
+   if (dshape) { dshape->UseDevice(true); dshape->SetSize(NQ * ND * dim * NS); }
+   if (NP == 0) { return; }
+
+   const real_t *d_x = pts.Read();
+   real_t *d_s = shape ? shape->Write() : nullptr;
+   real_t *d_d = dshape ? dshape->Write() : nullptr;
+   const int nq = NQ, nd = ND, d = dim, pp = p;
+
+   if (kind == HDGShapeLinear)
+   {
+      const int g = fe.GetGeomType();
+      mfem::forall(NP, [=] MFEM_HOST_DEVICE (int qs)
+      {
+         const int q = qs % nq, s = qs / nq;
+         const real_t *X = d_x + d * qs;
+         // CalcShape()/CalcDShape() of Linear1D/2D/3D, BiLinear2D and
+         // TriLinear3D, expression for expression.
+         real_t sh[8], ds[24];
+         const real_t x = X[0], y = (d > 1) ? X[1] : 0.0,
+                      z = (d > 2) ? X[2] : 0.0;
+         if (g == Geometry::SEGMENT)
+         {
+            sh[0] = 1. - x; sh[1] = x;
+            ds[0] = -1.; ds[1] = 1.;
+         }
+         else if (g == Geometry::TRIANGLE)
+         {
+            sh[0] = 1. - x - y; sh[1] = x; sh[2] = y;
+            ds[0] = -1.; ds[1] = 1.; ds[2] = 0.;
+            ds[3] = -1.; ds[4] = 0.; ds[5] = 1.;
+         }
+         else if (g == Geometry::SQUARE)
+         {
+            sh[0] = (1. - x) * (1. - y);
+            sh[1] = x * (1. - y);
+            sh[2] = x * y;
+            sh[3] = (1. - x) * y;
+            ds[0] = -1. + y; ds[1] = 1. - y; ds[2] = y; ds[3] = -y;
+            ds[4] = -1. + x; ds[5] = -x; ds[6] = x; ds[7] = 1. - x;
+         }
+         else if (g == Geometry::TETRAHEDRON)
+         {
+            sh[0] = 1. - x - y - z; sh[1] = x; sh[2] = y; sh[3] = z;
+            ds[0] = -1.; ds[1] = 1.; ds[2] = 0.; ds[3] = 0.;
+            ds[4] = -1.; ds[5] = 0.; ds[6] = 1.; ds[7] = 0.;
+            ds[8] = -1.; ds[9] = 0.; ds[10] = 0.; ds[11] = 1.;
+         }
+         else
+         {
+            const real_t ox = 1.-x, oy = 1.-y, oz = 1.-z;
+            sh[0] = ox * oy * oz; sh[1] =  x * oy * oz;
+            sh[2] =  x *  y * oz; sh[3] = ox *  y * oz;
+            sh[4] = ox * oy *  z; sh[5] =  x * oy *  z;
+            sh[6] =  x *  y *  z; sh[7] = ox *  y *  z;
+            ds[0] = - oy * oz; ds[8] = - ox * oz; ds[16] = - ox * oy;
+            ds[1] =   oy * oz; ds[9] = -  x * oz; ds[17] = -  x * oy;
+            ds[2] =    y * oz; ds[10] =   x * oz; ds[18] = -  x *  y;
+            ds[3] = -  y * oz; ds[11] =  ox * oz; ds[19] = - ox *  y;
+            ds[4] = - oy *  z; ds[12] = - ox *  z; ds[20] =   ox * oy;
+            ds[5] =   oy *  z; ds[13] = -  x *  z; ds[21] =    x * oy;
+            ds[6] =    y *  z; ds[14] =    x *  z; ds[22] =    x *  y;
+            ds[7] = -  y *  z; ds[15] =   ox *  z; ds[23] =   ox *  y;
+         }
+         for (int i = 0; i < nd; i++)
+         {
+            if (d_s) { d_s[q + nq * (i + nd * s)] = sh[i]; }
+            for (int c = 0; d_d && c < d; c++)
+            { d_d[q + nq * (i + nd * (c + d * s))] = ds[i + nd * c]; }
+         }
+      });
+      return;
+   }
+
+   if (kind == HDGShapeTensor)
+   {
+      // The 1D nodes and the lexicographic-to-dof map: configuration.
+      auto &tb = dynamic_cast<const TensorBasisElement&>(fe);
+      const int bt = tb.GetBasisType();
+      Vector x1(p + 1);
+      x1.UseDevice(true);
+      {
+         const real_t *nodes = poly1d.GetPoints(p, bt);
+         real_t *px = x1.HostWrite();
+         for (int i = 0; i <= p; i++) { px[i] = nodes[i]; }
+      }
+      const int nlex = (p + 1) * ((d > 1) ? (p + 1) : 1) * ((d > 2) ? (p + 1) : 1);
+      MFEM_VERIFY(nlex == ND, "a tensor element of " << ND << " dofs");
+      Array<int> dmap(ND);
+      {
+         const Array<int> &m = tb.GetDofMap();
+         const bool h1seg = (typeid(fe) == typeid(H1_SegmentElement));
+         for (int o = 0; o < ND; o++)
+         {
+            // H1_SegmentElement orders (0, p, 1, ..., p-1) explicitly in
+            // CalcShape() rather than through a dof map.
+            if (h1seg) { dmap[o] = (o == 0) ? 0 : ((o == p) ? 1 : o + 1); }
+            else { dmap[o] = m.Size() ? m[o] : o; }
+         }
+      }
+      const real_t *d_x1 = x1.Read();
+      const int *d_m = dmap.Read();
+      const bool g = (d_d != nullptr);
+      mfem::forall(NP, [=] MFEM_HOST_DEVICE (int qs)
+      {
+         const int q = qs % nq, s = qs / nq;
+         const real_t *X = d_x + d * qs;
+         real_t ux[HDGShapeMaxP + 1], uy[HDGShapeMaxP + 1], uz[HDGShapeMaxP + 1];
+         real_t vx[HDGShapeMaxP + 1], vy[HDGShapeMaxP + 1], vz[HDGShapeMaxP + 1];
+         // The derivatives through Eval(y, u, d), whose u it forms as
+         // `l * (1/(y - x_i)) * w_i`; CalcDShape() multiplies by THAT u. The
+         // shapes through Eval(y, u), `l * w_i / (y - x_i)`, as CalcShape()
+         // takes them: the two u agree only to round-off, so each table is
+         // formed the way its host counterpart forms it.
+         real_t tx[HDGShapeMaxP + 1], ty[HDGShapeMaxP + 1], tz[HDGShapeMaxP + 1];
+         if (g)
+         {
+            HDGBary1D(pp, d_x1, X[0], tx, vx);
+            if (d > 1) { HDGBary1D(pp, d_x1, X[1], ty, vy); }
+            if (d > 2) { HDGBary1D(pp, d_x1, X[2], tz, vz); }
+         }
+         HDGBary1D(pp, d_x1, X[0], ux, nullptr);
+         if (d > 1) { HDGBary1D(pp, d_x1, X[1], uy, nullptr); }
+         if (d > 2) { HDGBary1D(pp, d_x1, X[2], uz, nullptr); }
+         const int n1 = pp + 1, ny = (d > 1) ? n1 : 1, nz = (d > 2) ? n1 : 1;
+         for (int o = 0, k = 0; k < nz; k++)
+            for (int j = 0; j < ny; j++)
+               for (int i = 0; i < n1; i++, o++)
+               {
+                  const int dof = d_m[o];
+                  real_t v, g0 = 0., g1 = 0., g2 = 0.;
+                  if (d == 1)
+                  {
+                     v = ux[i];
+                     if (g) { g0 = vx[i]; }
+                  }
+                  else if (d == 2)
+                  {
+                     v = ux[i]*uy[j];
+                     if (g)
+                     {
+                        g0 = vx[i]* ty[j];
+                        g1 =  tx[i]*vy[j];
+                     }
+                  }
+                  else
+                  {
+                     v = ux[i]*uy[j]*uz[k];
+                     if (g)
+                     {
+                        g0 = vx[i]* ty[j]* tz[k];
+                        g1 =  tx[i]*vy[j]* tz[k];
+                        g2 =  tx[i]* ty[j]*vz[k];
+                     }
+                  }
+                  if (d_s) { d_s[q + nq * (dof + nd * s)] = v; }
+                  if (g)
+                  {
+                     d_d[q + nq * (dof + nd * (0 + d * s))] = g0;
+                     if (d > 1) { d_d[q + nq * (dof + nd * (1 + d * s))] = g1; }
+                     if (d > 2) { d_d[q + nq * (dof + nd * (2 + d * s))] = g2; }
+                  }
+               }
+      });
+      return;
+   }
+
+   // A simplex: T(o, k) = basis o at node k, factored once; then T s = u per
+   // point, as Ti.Mult(u, shape) solves it.
+   Vector nodes(dim * ND), T(ND * ND);
+   Array<int> ipiv(ND);
+   nodes.UseDevice(true);
+   T.UseDevice(true);
+   {
+      const IntegrationRule &nr = fe.GetNodes();
+      real_t *pn = nodes.HostWrite();
+      for (int k = 0; k < ND; k++)
+      {
+         const IntegrationPoint &ip = nr.IntPoint(k);
+         pn[dim * k] = ip.x;
+         pn[1 + dim * k] = ip.y;
+         if (dim > 2) { pn[2 + dim * k] = ip.z; }
+      }
+   }
+   {
+      const real_t *d_n = nodes.Read();
+      real_t *d_T = T.Write();
+      int *d_piv = ipiv.Write();
+      mfem::forall(1, [=] MFEM_HOST_DEVICE (int)
+      {
+         for (int k = 0; k < nd; k++)
+         {
+            HDGSimplexBasis(pp, d, d_n + d * k, d_T + nd * k, nullptr, nd);
+         }
+         kernels::LUFactor(d_T, nd, d_piv);
+      });
+   }
+   // Per-point scratch, contiguous per point: (ND) for the shapes and
+   // (ND, dim) for the derivatives.
+   Vector work(NP * ND * (1 + (dshape ? dim : 0)));
+   work.UseDevice(true);
+   const real_t *d_T = T.Read();
+   const int *d_piv = ipiv.Read();
+   real_t *d_w = work.Write();
+   const int wstride = ND * (1 + (dshape ? dim : 0));
+   mfem::forall(NP, [=] MFEM_HOST_DEVICE (int qs)
+   {
+      const int q = qs % nq, s = qs / nq;
+      const real_t *X = d_x + d * qs;
+      real_t *u = d_w + wstride * qs;
+      real_t *du = d_d ? u + nd : nullptr;
+      HDGSimplexBasis(pp, d, X, u, du, nd);
+      if (d_s)
+      {
+         kernels::LSolve(d_T, nd, d_piv, u);
+         kernels::USolve(d_T, nd, u);
+         for (int i = 0; i < nd; i++) { d_s[q + nq * (i + nd * s)] = u[i]; }
+      }
+      if (d_d)
+      {
+         for (int c = 0; c < d; c++)
+         {
+            real_t *col = du + nd * c;
+            kernels::LSolve(d_T, nd, d_piv, col);
+            kernels::USolve(d_T, nd, col);
+            for (int i = 0; i < nd; i++)
+            { d_d[q + nq * (i + nd * (c + d * s))] = col[i]; }
+         }
+      }
    });
 }
 
