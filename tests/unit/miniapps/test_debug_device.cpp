@@ -2671,6 +2671,65 @@ TEST_CASE("The caller's face stabilization reproduces the element loop under "
    REQUIRE(r.worst_X <= 1e-11 * std::max(r.scale_X, real_t(1.0)));
 }
 
+/** @brief The face blocks the seam writes on the device every gradient are
+    fetched by the host readers that need them, not sent back after every
+    gradient: DarcyHybridization::FaceBlocksToHost(). The seam's gradient in
+    GradientMode::MatrixFree marks the empty trace rows from Ct, G and H on
+    the host right after FaceStabGradFinish() wrote G and H on the device;
+    with no sync that read faults here. Compared against the same problem's
+    assembled gradient, applied to a vector, at two states on one
+    hybridization each. */
+TEST_CASE("The seam's matrix-free gradient reads its face blocks back under "
+          "a device", "[DebugDevice]")
+{
+   using namespace darcy_plain_npc;
+   const int order = GENERATE(1, 2);
+   CAPTURE(order);
+   const real_t c = 0.35, theta = 3.0;
+   FollowingStab fa(theta, true), fm(theta, true);
+   TauHDG A(4, order, Element::TRIANGLE, fa, c), M(4, order, Element::TRIANGLE,
+                                                   fm, c);
+   Vector x_tr0, x_tr0m;
+   BlockVector b, bm;
+   TauSetup(A, x_tr0, b, true);
+   TauSetup(M, x_tr0m, bm, true);
+   DarcyHybridization *da = A.darcy.GetHybridization();
+   DarcyHybridization *dm = M.darcy.GetHybridization();
+   dm->SetGradientMode(DarcyHybridization::GradientMode::MatrixFree);
+   const TauCallable tau{0, theta, 1.0};
+   auto g = [c] MFEM_HOST_DEVICE (int, int, real_t, real_t, real_t u)
+   { return CallerDLaw(u, c); };
+
+   real_t worst = 0.0, scale = 0.0;
+   for (int k = 0; k < 2; k++)
+   {
+      BlockVector x(A.darcy.GetOffsets());
+      for (int i = 0; i < x.Size(); i++)
+      { x(i) = 1.0 + 0.5 * std::sin(0.71 * i + 0.5 + k) + 0.3 * std::cos(0.113 * i); }
+      Vector x_tr(x_tr0);
+      for (int i = 0; i < x_tr.Size(); i++)
+      { x_tr(i) += 1.0 + 0.4 * std::sin(0.37 * i + 2.1 + k); }
+      Operator &Sa = da->NPCGradient(x, x_tr, g, tau);
+      Operator &Sm = dm->NPCGradient(x, x_tr, g, tau);
+      REQUIRE(dm->CanBatchNonlinearGradient(true));
+      Vector v(Sa.Width()), ya(Sa.Height()), ym(Sm.Height());
+      for (int i = 0; i < v.Size(); i++) { v(i) = std::cos(0.53 * i + 0.2 + k); }
+      Sa.Mult(v, ya);
+      Sm.Mult(v, ym);
+      ya.HostRead();
+      ym.HostRead();
+      REQUIRE(ym.CheckFinite() == 0);
+      for (int i = 0; i < ya.Size(); i++)
+      {
+         worst = std::max(worst, std::abs(ym(i) - ya(i)));
+         scale = std::max(scale, std::abs(ya(i)));
+      }
+   }
+   CAPTURE(worst, scale);
+   REQUIRE(scale > 1e-3);
+   REQUIRE(worst <= 1e-10 * scale);
+}
+
 /// The column of meq's request (5) under Device("debug").
 TEST_CASE("The face stabilization column is the residual's derivative under "
           "a device", "[DebugDevice]")

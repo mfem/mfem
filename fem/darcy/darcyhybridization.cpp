@@ -2635,6 +2635,22 @@ void DarcyHybridization::BuildElementDofMaps() const
    el_p_dofs.UseDevice(true);
 }
 
+void DarcyHybridization::FaceBlocksToHost() const
+{
+   // And the offsets they are indexed by: the seam's and the batched face
+   // kernels read those on the device too, and a raw Array<int>::operator[]
+   // after that faults under Device("debug").
+   if (Ct_offsets.Size()) { Ct_offsets.HostRead(); }
+   if (E_offsets.Size()) { E_offsets.HostRead(); }
+   if (G_offsets.Size()) { G_offsets.HostRead(); }
+   if (H_offsets.Size()) { H_offsets.HostRead(); }
+   if (Ct_data.Size()) { Ct_data.HostRead(); }
+   if (E_data.Size()) { E_data.HostRead(); }
+   if (G_data.Size()) { G_data.HostRead(); }
+   if (H_data.Size()) { H_data.HostRead(); }
+   if (Bnl_data.Size()) { Bnl_data.HostRead(); }
+}
+
 void DarcyHybridization::SyncLocalBlocksToHost(unsigned own,
                                                unsigned leave) const
 {
@@ -8632,6 +8648,11 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
       ws.Hfull.UseDevice(true);
    }
 
+   // A batched factorisation with the host face-pair loop: ComputeElementH()
+   // reads Ct, E, G, H and Bnl raw, and the batched gradient may have
+   // written them on the device. The !prefactored branch synced above.
+   if (prefactored && !batched_asm && assemble) { FaceBlocksToHost(); }
+
    for (int el_0 = 0; el_0 < NE; el_0 += chunk)
    {
       const int el_1 = std::min(el_0 + chunk, NE);
@@ -8778,7 +8799,14 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
       // meq: 24 MB of a run's 38 MB down, D's factors at every gradient and
       // A's once. The face blocks are still read: ReduceRHS() and
       // ReconstructTotalFlux() index them raw on every route.
-      SyncLocalBlocksToHost(LB_NONE, LB_FLUX | LB_POT | LB_FACTORS);
+      //
+      // **Nor, any more, the face blocks and Bnl.** A live face term and the
+      // flux law write E, G, H and Bnl on the device every gradient, and this
+      // sent them back every gradient for host readers that do not run in an
+      // NPC Newton step -- ReconstructTotalFlux() reads only Ct. The readers
+      // take them now; see FaceBlocksToHost().
+      SyncLocalBlocksToHost(LB_NONE, LB_FLUX | LB_POT | LB_FACTORS | LB_FACE
+                            | LB_BNL);
    }
 
    // Everything past here finalizes the assembled matrix, and there is none
@@ -9386,7 +9414,12 @@ void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
    // write nothing at all; anywhere else it would be evaluated twice.
    MFEM_VERIFY(!faces_external, "the caller's face stabilization was supplied "
                "but the element loop still has work to do");
-   SyncLocalBlocksToHost(own);
+   // The sync for the element loop is taken just before it, below the
+   // batched residual's returns: taken here, it handed every local block to
+   // the host (ownership, LB_ALL) on every batched residual, which reads
+   // none of them there -- and the next kernel uploaded them all again (the
+   // device-route audit, 2026-11-20). Nothing between here and the loop
+   // indexes a local block raw.
    const int NE = fes.GetNE();
    const int dim = fes.GetMesh()->Dimension();
 
@@ -9617,6 +9650,7 @@ void DarcyHybridization::MultNL(MultNlMode mode, const Vector &bu,
                "It applies where CanBatchLinearResidual() or "
                "CanCompensateElementLoop() holds, or CanBatchNonlinearResidual() "
                "through the caller-integrand NPCResidual().");
+   SyncLocalBlocksToHost(own);
 
    for (int pass = 0; pass < npasses; pass++)
    {
@@ -11175,7 +11209,13 @@ void DarcyHybridization::MultInvNL(int el, const Vector &bu_l,
 
 void DarcyHybridization::MarkEmptyTraceRows() const
 {
+   // Ct, G and H are read raw below, after a gradient that may have written
+   // them on the device; see FaceBlocksToHost().
+   FaceBlocksToHost();
    mf_diag_marker.SetSize(c_fes.GetVSize());
+   // The previous gradient's Mult() read the marker on the device
+   // (HDGCopyMarkedRows()), and it is refilled through raw host writes.
+   mf_diag_marker.HostWrite();
    mf_diag_marker = 1;   // 1 = no face carrying this dof contributes anything
 
    Array<int> c_dofs;
@@ -12518,6 +12558,8 @@ void DarcyHybridization::ReduceRHS(const BlockVector &b_t, Vector &b_tr) const
    // MultInv() reads the factors raw, and ComputeH()'s batched branch
    // leaves them where they are. See SyncLocalBlocksToHost().
    if (!batched_solve) { SyncLocalBlocksToHost(LB_NONE); }
+   // The face loop below reads the face blocks raw; see FaceBlocksToHost().
+   else { FaceBlocksToHost(); }
    if (batched_solve)
    {
       const int na = Af_f_offsets.Last(), nd = Df_f_offsets.Last();
@@ -13183,8 +13225,9 @@ void DarcyHybridization::NPCReduceBatched(const Array<const BlockVector *> &r,
       this is a flag update, not a copy. HostRead() and not the ownership
       SyncLocalBlocksToHost() takes: nothing here wrote them, and the next
       kernel should find its device copy still valid. */
+   // Ct only: G is read back by the host readers that need it (see
+   // FaceBlocksToHost()), not after every reduction.
    Ct_data.HostRead();
-   if (with_g) { G_data.HostRead(); }
 }
 
 void DarcyHybridization::NPCRecoverBatched(
@@ -13269,9 +13312,9 @@ void DarcyHybridization::NPCRecoverBatched(
       d.SyncFromBlocks();
       d.UseDevice(caller_dev);
    }
-   // Back to host-readable, for the reason at the end of NPCReduceBatched().
+   // Back to host-readable, for the reason at the end of NPCReduceBatched();
+   // Ct only, as there.
    Ct_data.HostRead();
-   if (with_e) { E_data.HostRead(); }
 }
 
 void DarcyHybridization::NPCReduce(const BlockVector &r, const Vector &r_tr,
@@ -13340,6 +13383,8 @@ void DarcyHybridization::NPCReduce(const BlockVector &r, const Vector &r_tr,
    // MultInv() reads the factors raw, and ComputeH()'s batched branch
    // leaves them where they are. See SyncLocalBlocksToHost().
    if (!batched_solve) { SyncLocalBlocksToHost(LB_NONE); }
+   // The face loop below reads the face blocks raw; see FaceBlocksToHost().
+   else { FaceBlocksToHost(); }
    if (batched_solve)
    {
       Vector ru_all(Af_f_offsets.Last()), rp_all(Df_f_offsets.Last());
@@ -13529,6 +13574,8 @@ void DarcyHybridization::NPCRecover(const BlockVector &r, const Vector &dtr,
    // MultInv() reads the factors raw, and ComputeH()'s batched branch
    // leaves them where they are. See SyncLocalBlocksToHost().
    if (!batched_solve) { SyncLocalBlocksToHost(LB_NONE); }
+   // The face loop below reads the face blocks raw; see FaceBlocksToHost().
+   else { FaceBlocksToHost(); }
    Vector ru_all, rp_all, du_all, dp_all;
    if (batched_solve)
    {
@@ -14111,6 +14158,8 @@ void DarcyHybridization::ComputeSolution(const BlockVector &b_t,
    // MultInv() reads the factors raw, and ComputeH()'s batched branch
    // leaves them where they are. See SyncLocalBlocksToHost().
    if (!batched_solve) { SyncLocalBlocksToHost(LB_NONE); }
+   // The face loop below reads the face blocks raw; see FaceBlocksToHost().
+   else { FaceBlocksToHost(); }
    // RefineLocalSolve() reads the copies raw, and the batched factorisation
    // may have left them on the device. Once here, not per element inside a
    // threaded loop.

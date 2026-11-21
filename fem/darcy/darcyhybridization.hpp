@@ -3105,12 +3105,16 @@ public:
        @a side is 0 for the face's first element and 1 for its second. The
        matrices ALIAS the hybridization's storage rather than copying it, so a
        caller must not assemble into them -- doing exactly that once left the
-       hybridization corrupt behind a reconstruction. */
+       hybridization corrupt behind a reconstruction.
+
+       They take the blocks to the host first (FaceBlocksToHost()): a batched
+       gradient leaves them where its kernels wrote them. */
    void GetFaceE(int f, int side, DenseMatrix &E) const
-   { GetEFaceMatrix(f, side, E); }
+   { FaceBlocksToHost(); GetEFaceMatrix(f, side, E); }
    void GetFaceG(int f, int side, DenseMatrix &G) const
-   { GetGFaceMatrix(f, side, G); }
-   void GetFaceH(int f, DenseMatrix &H) const { GetHFaceMatrix(f, H); }
+   { FaceBlocksToHost(); GetGFaceMatrix(f, side, G); }
+   void GetFaceH(int f, DenseMatrix &H) const
+   { FaceBlocksToHost(); GetHFaceMatrix(f, H); }
 
    /** @brief The nonlinear face constraint's integrators, sums unwrapped.
 
@@ -3489,6 +3493,24 @@ public:
    };
    void SyncLocalBlocksToHost(unsigned own = LB_ALL,
                               unsigned leave = LB_NONE) const;
+
+   /** @brief Make the face blocks Ct, E, G, H and the (0,1) block Bnl
+       host-readable, for a host loop that indexes them raw. A flag check
+       where the host copy is current; a download where a kernel wrote them.
+
+       **The readers take them, not the writers.** The batched gradient writes
+       E, G, H (a live face term) and Bnl (the flux law) on the device every
+       gradient, and nothing in an NPC Newton step reads them on the host, so
+       ComputeH() no longer sends them back after each gradient (the
+       device-route audit, 2026-11-20: 2.2 MB of E, G, H and 1.3 MB of Bnl per
+       gradient in single at k = 2 on 48x48 triangles). Each raw host reader
+       that can follow a device write calls this at its entry instead:
+       ReduceRHS(), ComputeSolution(), NPCReduce() and NPCRecover() on a
+       batched local solve (on the other they take SyncLocalBlocksToHost()),
+       MarkEmptyTraceRows(), ComputeH()'s host face-pair loop after a
+       batched factorisation, and the public GetFaceE(), GetFaceG(),
+       GetFaceH(). */
+   void FaceBlocksToHost() const;
 
    /** @brief Take the sets @a own names to the host before a host loop
        writes them through raw pointers, and touch nothing else: the other
