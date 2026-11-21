@@ -2670,6 +2670,9 @@ void DarcyHybridization::SyncLocalBlocksToHost(unsigned own,
    if (Df_f_offsets.Size()) { Df_f_offsets.HostRead(); }
    if (E_offsets.Size()) { E_offsets.HostRead(); }
    if (H_offsets.Size()) { H_offsets.HostRead(); }
+   // Ct's too, which every host face loop indexes raw (GetCtFaceMatrix()),
+   // and which the seam and HDGMarkEmptyTraceRows() read on the device.
+   if (Ct_offsets.Size()) { Ct_offsets.HostRead(); }
 #ifdef MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
    if (Ae_offsets.Size()) { Ae_offsets.HostRead(); }
    if (Be_offsets.Size()) { Be_offsets.HostRead(); }
@@ -11207,8 +11210,110 @@ void DarcyHybridization::MultInvNL(int el, const Vector &bu_l,
    delete lop;
 }
 
+/** @brief MarkEmptyTraceRows() as one kernel over the faces: a face is live
+    when any entry of its Ct, G or H block is nonzero, and each of its @a nc
+    trace dofs (@a face_dofs, (NF*nc)) is marked 0 if it is, 1 if not.
+
+    The blocks are read where they are -- on the device after a seam or
+    batched gradient wrote them there -- so nothing crosses the bus per
+    gradient. @a face_dofs is BuildTraceHMap()'s, whose conditions make every
+    trace dof belong to exactly ONE face: each marker entry is written by one
+    thread, exactly once, and needs no prior fill. @a G and @a H may be empty
+    (no potential coupling, no H yet), and are then skipped as the host loop
+    skips them. A free function for the nvcc reason on
+    TransposeBlocksScaled(). */
+void HDGMarkEmptyTraceRows(int NF, int nc, const Array<int> &face_dofs,
+                           const Array<int> &Ct_off, const Vector &Ct,
+                           const Array<int> &G_off, const Vector &G,
+                           const Array<int> &H_off, const Vector &H,
+                           Array<int> &marker)
+{
+   const bool has_G = G.Size() > 0, has_H = H.Size() > 0;
+   const int *d_fd = face_dofs.Read();
+   const int *d_co = Ct_off.Read();
+   const real_t *d_ct = Ct.Read();
+   // Named above the kernel whether or not they are used: an extended lambda
+   // may not first-capture inside a branch (see the nvcc trap).
+   const int *d_go = has_G ? G_off.Read() : nullptr;
+   const real_t *d_g = has_G ? G.Read() : nullptr;
+   const int *d_ho = has_H ? H_off.Read() : nullptr;
+   const real_t *d_h = has_H ? H.Read() : nullptr;
+   // Which inputs were host-readable before the kernel's Read(): those are
+   // handed back host-readable after it (a flag update, no copy), because
+   // host face loops index Ct, its offsets, and on host routes G and H, raw
+   // -- CanBatchNPCTraversal()'s Ct_offsets.Last() faulted under
+   // Device("debug") on the first run without this. What was valid only on
+   // the device (a seam gradient's G and H) stays there: bringing it back
+   // is what this kernel exists to avoid, and its host readers sync for
+   // themselves (FaceBlocksToHost()).
+   const bool hv_co = Ct_off.GetMemory().HostIsValid();
+   const bool hv_ct = Ct.GetMemory().HostIsValid();
+   const bool hv_go = has_G && G_off.GetMemory().HostIsValid();
+   const bool hv_g = has_G && G.GetMemory().HostIsValid();
+   const bool hv_ho = has_H && H_off.GetMemory().HostIsValid();
+   const bool hv_h = has_H && H.GetMemory().HostIsValid();
+   int *d_m = marker.Write();
+   mfem::forall(NF, [=] MFEM_HOST_DEVICE (int f)
+   {
+      bool live = false;
+      for (int i = d_co[f]; i < d_co[f+1] && !live; i++)
+      {
+         if (d_ct[i] != 0.) { live = true; }
+      }
+      if (has_G)
+      {
+         for (int i = d_go[f]; i < d_go[f+1] && !live; i++)
+         {
+            if (d_g[i] != 0.) { live = true; }
+         }
+      }
+      if (has_H)
+      {
+         for (int i = d_ho[f]; i < d_ho[f+1] && !live; i++)
+         {
+            if (d_h[i] != 0.) { live = true; }
+         }
+      }
+      for (int k = 0; k < nc; k++) { d_m[d_fd[f*nc + k]] = live ? 0 : 1; }
+   });
+   if (hv_co) { Ct_off.HostRead(); }
+   if (hv_ct) { Ct.HostRead(); }
+   if (hv_go) { G_off.HostRead(); }
+   if (hv_g) { G.HostRead(); }
+   if (hv_ho) { H_off.HostRead(); }
+   if (hv_h) { H.HostRead(); }
+}
+
 void DarcyHybridization::MarkEmptyTraceRows() const
 {
+   // On the device when the trace space admits BuildTraceHMap()'s
+   // (face, local dof) map -- serial, one dof count a face, every dof on
+   // exactly one face, DIAG_ONE/ZERO, which is every configuration that
+   // reads this marker (Gradient::Mult() applies it under DIAG_ONE only) --
+   // and no prolongation to sum through. This runs once per matrix-free
+   // gradient, so the host loop below cost a download of Ct, G and H and a
+   // pass over every face each time (device-route audit, 2026-11-20). The
+   // host loop stays for what the map refuses: a nonconforming trace (the
+   // prolongation pass) and a non-uniform face, neither of which a batched
+   // route takes.
+   const Operator *P = ParallelC() ? c_fes.GetProlongationMatrix()
+                       : static_cast<const Operator*>(
+                          c_fes.GetConformingProlongation());
+   const TraceHMap *tm = P ? NULL : BuildTraceHMap();
+   if (tm && tm->ncdofs == c_fes.GetVSize()
+       && Ct_offsets.Size() == tm->NF + 1)
+   {
+      mf_diag_marker.SetSize(tm->ncdofs);
+      static const Array<int> no_off;
+      static const Vector no_data;
+      const bool g = G_data.Size() > 0, h = H_data.Size() > 0;
+      HDGMarkEmptyTraceRows(tm->NF, tm->nc, tm->face_dofs, Ct_offsets, Ct_data,
+                            g ? G_offsets : no_off, g ? G_data : no_data,
+                            h ? H_offsets : no_off, h ? H_data : no_data,
+                            mf_diag_marker);
+      return;
+   }
+
    // Ct, G and H are read raw below, after a gradient that may have written
    // them on the device; see FaceBlocksToHost().
    FaceBlocksToHost();
@@ -11260,9 +11365,6 @@ void DarcyHybridization::MarkEmptyTraceRows() const
    // the zeros. In parallel the assembled counterpart of this is
    // HypreParMatrix::EliminateZeroRows(), which is likewise a true-dof
    // operation.
-   const Operator *P = ParallelC() ? c_fes.GetProlongationMatrix()
-                       : static_cast<const Operator*>(
-                          c_fes.GetConformingProlongation());
    if (!P) { return; }
 
    Vector live_l(mf_diag_marker.Size()), live_t(P->Width());
