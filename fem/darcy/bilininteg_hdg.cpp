@@ -7461,19 +7461,25 @@ MFEM_HOST_DEVICE inline int HDGBinom(int n, int k)
    return r;
 }
 
-/// p^n for p in {-1, 0, 1}, 0^0 = 1.
+/// p^n for a small integer p, 0^0 = 1.
 MFEM_HOST_DEVICE inline int HDGIPow(int p, int n)
 {
-   if (n == 0) { return 1; }
-   if (p == 0) { return 0; }
-   return (p < 0 && (n & 1)) ? -1 : 1;
+   int r = 1;
+   for (int i = 0; i < n; i++) { r *= p; }
+   return r;
 }
 
 /** @brief The reference stage, on the device: each basis rebuilt from its
     element's nodes, its integrals exact.
 
-    @a Cu / @a Cp / @a Ct: phi_j = sum_m C(m, j) x^a_m y^b_m, the monomial
+    @a Cu / @a Cp / @a Ct: phi_j = sum_m C(m, j) X^a_m Y^b_m, the monomial
     Vandermonde of the element's nodes inverted in double-word arithmetic.
+    On a triangle X = x, Y = y; on a square X = 2x - 1, Y = 2y - 1, centred
+    and scaled to [-1, 1] -- plain monomials on [0, 1]^2 are so ill
+    conditioned at Q_4 that double-word arithmetic lost the identity to
+    1.2 float eps (measured on the RTX 2070), and these keep the integrals
+    as simple: int_0^1 (2x - 1)^n dx = 1/(n + 1) for n even, 0 for n odd.
+    The trace's segment keeps s^a on [0, 1].
     @a T(s, k, j, d) = int_ref m_s psi_k d_d phi_j, m_0 = 1, m_1 = xi,
     m_2 = eta (the moments a bilinear map's adj(J) needs), each the exact
     monomial integrals' combination. @a S(slot, i, j) = int_0^1 phi_i(xi(s))
@@ -7574,20 +7580,24 @@ void HDGCompBuildRef(const FiniteElement &fu, const FiniteElement &fp,
       const real_t *d_nod = nodes.Read();
       real_t *d_Ch = Ch.Write(), *d_Cl = Cl.Write();
       real_t *d_Vh = Vh.Write(), *d_Vl = Vl.Write();
-      const int nm_all = NM;
+      const int nm_all = NM, tri = R.tri;
       mfem::forall(3, [=] MFEM_HOST_DEVICE (int f)
       {
          const int o = d_moff[f], n = d_moff[f + 1] - o;
          // Square blocks laid out in the (NM, NM) arrays at row o, column o.
          auto V = [&](int i, int m) -> int { return (o + i) * nm_all + o + m; };
+         const bool shift = (f < 2) && !tri;
          for (int i = 0; i < n; i++)
          {
             const real_t x = d_nod[2 * (o + i)], y = d_nod[2 * (o + i) + 1];
+            // 2x - 1 exactly, as a pair
+            const HDGDW X = shift ? HDGDWTwoSum(2 * x, -1.0) : HDGDW{ x, 0.0 };
+            const HDGDW Y = shift ? HDGDWTwoSum(2 * y, -1.0) : HDGDW{ y, 0.0 };
             for (int m = 0; m < n; m++)
             {
                HDGDW v = { 1.0, 0.0 };
-               for (int t = 0; t < d_mono[2 * (o + m)]; t++) { v = HDGDWMul(v, { x, 0.0 }); }
-               for (int t = 0; t < d_mono[2 * (o + m) + 1]; t++) { v = HDGDWMul(v, { y, 0.0 }); }
+               for (int t = 0; t < d_mono[2 * (o + m)]; t++) { v = HDGDWMul(v, X); }
+               for (int t = 0; t < d_mono[2 * (o + m) + 1]; t++) { v = HDGDWMul(v, Y); }
                d_Vh[V(i, m)] = v.hi;
                d_Vl[V(i, m)] = v.lo;
                d_Ch[V(i, m)] = (i == m) ? 1.0 : 0.0;
@@ -7662,12 +7672,34 @@ void HDGCompBuildRef(const FiniteElement &fu, const FiniteElement &fp,
                const int au = d_mono[2 * (ou + mm)], bu = d_mono[2 * (ou + mm) + 1];
                const int fac = d ? bu : au;
                if (fac == 0) { continue; }
-               const int a = d_mono[2 * (op + m)] + au - (d ? 0 : 1) + (sm == 1 ? 1 : 0);
-               const int b = d_mono[2 * (op + m) + 1] + bu - (d ? 1 : 0) + (sm == 2 ? 1 : 0);
-               // the exact integral of x^a y^b over the reference element
-               const int den = tri ? HDGBinom(a + b, a) * (a + b + 1) * (a + b + 2)
-                               : (a + 1) * (b + 1);
-               const HDGDW I = HDGDWDiv({ (real_t)fac, 0.0 }, { (real_t)den, 0.0 });
+               HDGDW I;
+               if (tri)
+               {
+                  // int x^a y^b over the reference triangle = a! b!/(a+b+2)!
+                  const int a = d_mono[2 * (op + m)] + au - (d ? 0 : 1) + (sm == 1 ? 1 : 0);
+                  const int b = d_mono[2 * (op + m) + 1] + bu - (d ? 1 : 0) + (sm == 2 ? 1 : 0);
+                  const int den = HDGBinom(a + b, a) * (a + b + 1) * (a + b + 2);
+                  I = HDGDWDiv({ (real_t)fac, 0.0 }, { (real_t)den, 0.0 });
+               }
+               else
+               {
+                  // X = 2x - 1: d/dx X^a = 2a X^(a-1); int_0^1 X^n dx is
+                  // 1/(n+1), n even, else 0; the moment xi = (X + 1)/2 keeps
+                  // exactly one parity, 1/(2(n+1)) or 1/(2(n+2)).
+                  const int A = d_mono[2 * (op + m)] + au - (d ? 0 : 1);
+                  const int Bx = d_mono[2 * (op + m) + 1] + bu - (d ? 1 : 0);
+                  auto I1 = [](int n, bool mom, int &num, int &den)
+                  {
+                     if (!mom) { num = (n % 2 == 0) ? 1 : 0; den = n + 1; }
+                     else if (n % 2 == 0) { num = 1; den = 2 * (n + 1); }
+                     else { num = 1; den = 2 * (n + 2); }
+                  };
+                  int na, da, nb, db;
+                  I1(A, sm == 1, na, da);
+                  I1(Bx, sm == 2, nb, db);
+                  if (na * nb == 0) { continue; }
+                  I = HDGDWDiv({ (real_t)(2 * fac), 0.0 }, { (real_t)(da * db), 0.0 });
+               }
                const HDGDW cu = { d_Ch[(ou + mm) * nm_all + ou + j], d_Cl[(ou + mm) * nm_all + ou + j] };
                acc = HDGDWAdd(acc, HDGDWMul(HDGDWMul(cp, cu), I));
             }
@@ -7697,8 +7729,12 @@ void HDGCompBuildRef(const FiniteElement &fu, const FiniteElement &fp,
          // xi(s) = P0 + s (P1 - P0): column so[q] of the local point matrix
          // is the edge's vertex q, so[] = {0,1} or {1,0}.
          const int v0 = d_edg[2 * le + (o ? 1 : 0)], v1 = d_edg[2 * le + (o ? 0 : 1)];
-         const int x0 = d_ref[2 * v0], y0 = d_ref[2 * v0 + 1];
-         const int dx = d_ref[2 * v1] - x0, dy = d_ref[2 * v1 + 1] - y0;
+         // In the basis's own variables: X(s) = c0 + c1 s, integer
+         // coefficients either way (X = 2x - 1 on a square).
+         const int sc = tri ? 1 : 2, sh = tri ? 0 : 1;
+         const int x0 = sc * d_ref[2 * v0] - sh, y0 = sc * d_ref[2 * v0 + 1] - sh;
+         const int dx = sc * (d_ref[2 * v1] - d_ref[2 * v0]);
+         const int dy = sc * (d_ref[2 * v1 + 1] - d_ref[2 * v0 + 1]);
          // M_n = int_0^1 s^n mu_j(s) ds
          HDGDW M[MAXD];
          for (int n = 0; n < MAXD; n++)
