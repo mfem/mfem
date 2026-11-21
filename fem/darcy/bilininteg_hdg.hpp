@@ -802,8 +802,9 @@ void HDGFaceStabTablesDevice(const HDGDiffusionIntegrator &dif,
                              Vector &sel);
 
 /** @brief Whether HDGElementMassBatched() weighs @a bfi's points on the
-    device: no coefficient, or a scalar one HDGCoefficientOnDevice() takes,
-    with the determinants from HDGElementGeometry. A vector or matrix
+    device: no coefficient, or a scalar one HDGCoefficientOnDevice() takes, or
+    a VectorConstantCoefficient or MatrixConstantCoefficient, with the
+    determinants from HDGElementGeometry. A varying vector or matrix
     coefficient, or any other scalar one, is evaluated on the host.
 
     **And a QuadratureFunctionCoefficient** -- alone or as a factor of a
@@ -897,7 +898,13 @@ bool HDGElementDivCanBatch(const FiniteElementSpace &trial_fes,
 
     Columns are field-outermost -- column `k*trial_dofs + a` is component k of
     trial dof a -- which is DenseMatrix::GradToDiv()'s own layout and
-    Ordering::byNODES's, so the caller's element vdofs index it directly. */
+    Ordering::byNODES's, so the caller's element vdofs index it directly.
+
+    Weighed on the device when the mesh is 2-D or 3-D in its own dimension,
+    the test space VALUE-mapped, and the integrator carries no coefficient or
+    one HDGCoefficientOnDevice() takes at the integrator's rule (a
+    QuadratureFunctionCoefficient at that rule included); otherwise per
+    element on the host. */
 void HDGElementDivBatched(const FiniteElementSpace &trial_fes,
                           const FiniteElementSpace &test_fes,
                           const Array<BilinearFormIntegrator*> &integs,

@@ -869,3 +869,160 @@ TEST_CASE("A quadrature-function mass ignores what a 2-D rule's z holds",
    REQUIRE(scale > 1e-6);
    REQUIRE(worst <= 1e-14 * scale);
 }
+
+/**
+ * @brief The batched element mass forms a CONSTANT vector or matrix
+ * coefficient on the device, and gets what the host forms.
+ *
+ * The device arm is a VectorConstantCoefficient / MatrixConstantCoefficient;
+ * the host arm is the same constants through a Vector/MatrixFunctionCoefficient,
+ * which only the host can evaluate. Both against the integrator's own element
+ * matrices, and against each other: the same products in the same order, so
+ * to the bit on the host.
+ */
+TEST_CASE("The batched HDG element mass forms a constant vector or matrix "
+          "coefficient on the device", "[DarcyHybridization][BatchedLinAlg][GPU]")
+{
+   using namespace darcy_batched_weights;
+
+   const int geom = GENERATE(0, 1, 2, 3);
+   const int order = GENERATE(0, 1, 2);
+   const bool matrix = GENERATE(false, true);
+   CAPTURE(GeomName(geom), order, matrix);
+   if (geom >= 2 && order == 2) { return; }
+
+   Mesh mesh = MakeMesh(geom, false);
+   const int dim = mesh.Dimension();
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim);
+
+   Vector cv(dim);
+   DenseMatrix cm(dim);
+   for (int k = 0; k < dim; k++)
+   {
+      cv(k) = 1.3 + 0.4 * k;
+      for (int l = 0; l < dim; l++) { cm(k, l) = (k == l) ? 2.0 + k : 0.3 / (1 + k + 2 * l); }
+   }
+   VectorConstantCoefficient dv(cv);
+   MatrixConstantCoefficient dm(cm);
+   VectorFunctionCoefficient hv(dim, [&](const Vector &, Vector &y) { y = cv; });
+   MatrixFunctionCoefficient hm(dim, [&](const Vector &, DenseMatrix &M) { M = cm; });
+
+   std::unique_ptr<VectorMassIntegrator> dev_m, host_m;
+   if (matrix)
+   {
+      dev_m.reset(new VectorMassIntegrator(dm));
+      host_m.reset(new VectorMassIntegrator(hm));
+   }
+   else
+   {
+      dev_m.reset(new VectorMassIntegrator(dv));
+      host_m.reset(new VectorMassIntegrator(hv));
+   }
+   Array<BilinearFormIntegrator*> d_list({dev_m.get()}), h_list({host_m.get()});
+   REQUIRE(HDGElementMassCanBatch(Vh, d_list));
+   REQUIRE(HDGElementMassOnDevice(*dev_m, Vh));
+   REQUIRE_FALSE(HDGElementMassOnDevice(*host_m, Vh));
+
+   Vector md, mh;
+   HDGElementMassBatched(Vh, d_list, md);
+   HDGElementMassBatched(Vh, h_list, mh);
+   REQUIRE(md.Size() == mh.Size());
+   md.HostRead();
+   mh.HostRead();
+
+   const int N = Vh.GetFE(0)->GetDof() * dim;
+   Vector ref(md.Size());
+   DenseMatrix elmat;
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      dev_m->AssembleElementMatrix(*Vh.GetFE(e),
+                                   *mesh.GetElementTransformation(e), elmat);
+      REQUIRE(elmat.Height() == N);
+      for (int j = 0; j < N * N; j++) { ref(j + N * N * e) = elmat.GetData()[j]; }
+   }
+   const real_t scale = ref.Normlinf();
+   REQUIRE(scale > 1e-6);
+   Vector d(md);
+   d -= ref;
+   CAPTURE(d.Normlinf(), scale);
+   REQUIRE(d.Normlinf() <= 1e-14 * scale);
+   d = md;
+   d -= mh;
+   CAPTURE(d.Normlinf());
+   if (Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK))
+   {
+      REQUIRE(d.Normlinf() <= 1e-14 * scale);
+   }
+   else
+   {
+      REQUIRE(d.Normlinf() == 0.0);
+   }
+}
+
+/**
+ * @brief The batched divergence weighs a coefficient the device can evaluate
+ * on the device, and gets the per-element blocks.
+ *
+ * The device arm's coefficient is x_0 as a GridFunctionCoefficient (or times a
+ * constant, a ProductCoefficient); the host arm is the host-only twin of the
+ * same, which takes the per-element host loop. Both against
+ * VectorDivergenceIntegrator's own element matrices.
+ */
+TEST_CASE("The batched HDG divergence weighs a coefficient on the device",
+          "[DarcyHybridization][BatchedLinAlg][GPU]")
+{
+   using namespace darcy_batched_weights;
+
+   const int geom = GENERATE(0, 1, 2, 3);
+   const int order = GENERATE(0, 1, 2);
+   const bool nodes = GENERATE(false, true);
+   const bool product = GENERATE(false, true);
+   CAPTURE(GeomName(geom), order, nodes, product);
+   if (geom >= 2 && order == 2) { return; }
+
+   Mesh mesh = MakeMesh(geom, nodes);
+   const int dim = mesh.Dimension();
+   L2_FECollection u_coll(order + 1, dim, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim), Wh(&mesh, &p_coll);
+   Weights ws(mesh);
+
+   Coefficient &qd = product ? (Coefficient&)*ws.Rc : (Coefficient&)*ws.R;
+   Coefficient &qh = product ? (Coefficient&)*ws.host_Rc
+                     : (Coefficient&)*ws.host_R;
+   VectorDivergenceIntegrator dev_b(qd), host_b(qh);
+   Array<BilinearFormIntegrator*> d_list({&dev_b}), h_list({&host_b});
+   REQUIRE(HDGElementDivCanBatch(Vh, Wh, d_list));
+   REQUIRE(HDGCoefficientOnDevice(&qd, mesh));
+   REQUIRE_FALSE(HDGCoefficientOnDevice(&qh, mesh));
+
+   Vector bd, bh;
+   HDGElementDivBatched(Vh, Wh, d_list, bd);
+   HDGElementDivBatched(Vh, Wh, h_list, bh);
+   REQUIRE(bd.Size() == bh.Size());
+   bd.HostRead();
+   bh.HostRead();
+
+   const int NDP = Wh.GetFE(0)->GetDof(), W = Vh.GetFE(0)->GetDof() * dim;
+   Vector ref(bd.Size());
+   DenseMatrix elmat;
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      dev_b.AssembleElementMatrix2(*Vh.GetFE(e), *Wh.GetFE(e),
+                                   *mesh.GetElementTransformation(e), elmat);
+      REQUIRE(elmat.Height() == NDP);
+      REQUIRE(elmat.Width() == W);
+      for (int j = 0; j < NDP * W; j++) { ref(j + NDP * W * e) = elmat.GetData()[j]; }
+   }
+   const real_t scale = ref.Normlinf();
+   REQUIRE(scale > 1e-6);
+   Vector d(bd);
+   d -= ref;
+   CAPTURE(d.Normlinf(), scale);
+   REQUIRE(d.Normlinf() <= 1e-13 * scale);
+   d = bd;
+   d -= bh;
+   CAPTURE(d.Normlinf());
+   REQUIRE(d.Normlinf() <= 1e-13 * scale);
+}

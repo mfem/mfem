@@ -4318,8 +4318,12 @@ bool HDGElementMassOnDevice(const BilinearFormIntegrator &bfi,
    if (auto *v = dynamic_cast<const VectorMassIntegrator*>(&bfi))
    {
       auto *vm = const_cast<VectorMassIntegrator*>(v);
-      if (vm->GetVectorCoefficient() || vm->GetMatrixCoefficient())
-      { return false; }
+      // Constant ones are taken (HDGElementMassBatched() forms them on the
+      // device); varying ones are evaluated on the host.
+      if (VectorCoefficient *vq = vm->GetVectorCoefficient())
+      { return dynamic_cast<VectorConstantCoefficient*>(vq) != nullptr; }
+      if (MatrixCoefficient *mq = vm->GetMatrixCoefficient())
+      { return dynamic_cast<MatrixConstantCoefficient*>(mq) != nullptr; }
       Q = vm->GetCoefficient();
    }
    else if (auto *m = dynamic_cast<const MassIntegrator*>(&bfi))
@@ -4393,7 +4397,13 @@ void HDGElementMassBatched(const FiniteElementSpace &fes,
       // mesh's nodes or vertices are, and Q from HDGEvalCoefficient().
       auto *cq = dynamic_cast<ConstantCoefficient*>(Q);
       const bool dev_q = Q && !cq && HDGElementMassOnDevice(*bfi, fes);
-      const bool geom_only = !MQ && !VQ && (!Q || cq || dev_q);
+      // A CONSTANT vector or matrix coefficient is WK constants times
+      // ip.weight * det J, which the device forms as it forms the scalar
+      // case; a varying one is evaluated on the host below.
+      auto *cvq = dynamic_cast<VectorConstantCoefficient*>(VQ);
+      auto *cmq = dynamic_cast<MatrixConstantCoefficient*>(MQ);
+      const bool geom_only = (!MQ && !VQ && (!Q || cq || dev_q))
+                             || (MQ && cmq) || (!MQ && VQ && cvq);
 
       Vector wt(WK * NQ * NE), sh(NQ * ND * (tabled ? 1 : NE));
       wt.UseDevice(true);
@@ -4424,6 +4434,25 @@ void HDGElementMassBatched(const FiniteElementSpace &fes,
                for (int q = 0; q < NQ; q++) { pq[q] = ir.IntPoint(q).weight; }
             }
             const real_t c = cq ? cq->constant : 1.0;
+            // The constant vector or matrix, (WK), in the host loop's
+            // w[k + VD * l] order; one entry of 1 (or the scalar) otherwise.
+            Vector cw(WK);
+            cw.UseDevice(true);
+            {
+               real_t *pc = cw.HostWrite();
+               if (cmq)
+               {
+                  const DenseMatrix &mcst = cmq->GetMatrix();
+                  for (int k = 0; k < VD; k++)
+                     for (int l = 0; l < VD; l++) { pc[k + VD * l] = mcst(k, l); }
+               }
+               else if (cvq)
+               {
+                  const Vector &vcst = cvq->GetVec();
+                  for (int k = 0; k < VD; k++) { pc[k] = vcst(k); }
+               }
+               else { pc[0] = c; }
+            }
             // The coefficient at every point of every element, one rule.
             Vector qv;
             if (dev_q)
@@ -4437,12 +4466,18 @@ void HDGElementMassBatched(const FiniteElementSpace &fes,
             const auto d_det = Reshape(geom.DetJ().Read(), NQ, NE);
             const real_t *d_wq = wq.Read();
             const real_t *d_qv = dev_q ? qv.Read() : nullptr;
+            const real_t *d_cw = cw.Read();
             real_t *d_wt = wt.Write();
-            const int nq = NQ;
+            const int nq = NQ, wk = WK;
             mfem::forall(NQ * NE, [=] MFEM_HOST_DEVICE (int qe)
             {
                const int q = qe % nq, e = qe / nq;
-               d_wt[qe] = (d_wq[q] * d_det(q, e)) * (d_qv ? d_qv[qe] : c);
+               const real_t norm = d_wq[q] * d_det(q, e);
+               if (d_qv) { d_wt[qe] = norm * d_qv[qe]; }
+               else
+               {
+                  for (int k = 0; k < wk; k++) { d_wt[k + wk * qe] = norm * d_cw[k]; }
+               }
             });
          }
          if (!tabled || !geom_only)
@@ -4795,7 +4830,12 @@ void HDGElementDivBatched(const FiniteElementSpace &trial_fes,
       // times adj(J), and J comes from HDGElementGeometry, computed wherever
       // the mesh's nodes or vertices are. The host-packed route below it
       // uploaded NE*NQ*NDU*SDIM gradients, 264 MB on meq's enriched flux.
-      if (!Q && DIM == SDIM && (DIM == 2 || DIM == 3)
+      // A coefficient the device can evaluate at these points (a constant,
+      // a GridFunction on this mesh, a quadrature function at this rule, a
+      // product of those) is taken here too, at `c = ip.weight * Q` as the
+      // host loop below forms it; anything else stays on the host.
+      const bool dev_q = Q && HDGCoefficientOnDeviceAt(Q, *mesh, &ir);
+      if ((!Q || dev_q) && DIM == SDIM && (DIM == 2 || DIM == 3)
           && fp0.GetMapType() == FiniteElement::VALUE)
       {
          Vector dsh(NQ * NDU * DIM), psh(NQ * NDP), wq(NQ);
@@ -4820,10 +4860,20 @@ void HDGElementDivBatched(const FiniteElementSpace &trial_fes,
             }
          }
          const HDGElementGeometry geom(*mesh, ir, GeometricFactors::JACOBIANS);
+         Vector qv;
+         if (dev_q)
+         {
+            Array<int> els(NE), slot(NE);
+            for (int e = 0; e < NE; e++) { els[e] = e; }
+            slot = 0;
+            HDGEvalCoefficient(*Q, NQ, std::vector<IntegrationRule>(1, ir),
+                               els, slot, qv);
+         }
          const auto d_J = Reshape(geom.J().Read(), NQ, DIM, DIM, NE);
          const auto d_ds = Reshape(dsh.Read(), NQ, NDU, DIM);
          const auto d_ps = Reshape(psh.Read(), NQ, NDP);
          const real_t *d_wq = wq.Read();
+         const real_t *d_qv = dev_q ? qv.Read() : nullptr;
          d_B = emat.ReadWrite();
 
          mfem::forall(NE * ndp * w, [=] MFEM_HOST_DEVICE (int idx)
@@ -4856,7 +4906,8 @@ void HDGElementDivBatched(const FiniteElementSpace &trial_fes,
                      g += d_ds(q, a, d) * cof;
                   }
                }
-               sum += (d_wq[q] * g) * d_ps(q, i);
+               const real_t c = d_qv ? (d_wq[q] * d_qv[q + nq * e]) : d_wq[q];
+               sum += (c * g) * d_ps(q, i);
             }
             d_B[i + ndp * col + ndp * w * e] += sum;
          });
