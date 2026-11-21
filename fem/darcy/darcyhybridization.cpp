@@ -19,6 +19,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <map>
 #include <vector>
 #ifdef MFEM_USE_OPENMP
 #include <omp.h>
@@ -7543,6 +7544,31 @@ bool DarcyHybridization::BuildFaceStabTables(bool recon) const
       rich_tr.reset(tc->Clone(trs_order));
    }
 
+   // **On the device** when every integrator that can apply passes
+   // HDGFaceStabTablesOnDevice(): the points, weights, physical points and
+   // shapes then come from HDGFaceStabTablesDevice(), with one
+   // transformation per (local face, orientation) slot instead of one per
+   // pair, and pass 1 asks each integrator's rule ONCE (HDGOneRule() is
+   // among the conditions) instead of building a transformation per pair to
+   // ask it. The host loop below stays for a velocity, a matrix
+   // coefficient, a coefficient only the host can evaluate (meq's
+   // FunctionCoefficient radius; a GridFunctionCoefficient of the
+   // coordinate field is the device one) and a geometry the device face
+   // maps do not take. Device-route audit, 2026-11-20.
+   bool dev = (dif_int && HDGFaceStabTablesOnDevice(*dif_int, fes_p));
+   if (!recon)
+   {
+      for (size_t i = 0; dev && i < boundary_constraint_pot_nonlin_integs.size();
+           i++)
+      {
+         const HDGDiffusionIntegrator *b =
+            HDGCallerStabilized(boundary_constraint_pot_nonlin_integs[i]);
+         dev = b && HDGFaceStabTablesOnDevice(*b, fes_p);
+      }
+   }
+   // The rule each integrator gives, asked of its first pair when dev.
+   std::map<const HDGDiffusionIntegrator*, const IntegrationRule*> rule_of;
+
    // Pass 1: which integrator applies to each pair, and one rule for all.
    std::vector<const HDGDiffusionIntegrator*> pdif(NP, nullptr);
    Array<int> faces;
@@ -7555,13 +7581,17 @@ bool DarcyHybridization::BuildFaceStabTables(bool recon) const
       for (int lf = 0; lf < nf; lf++)
       {
          const int f = faces[lf];
-         FaceElementTransformations *FTr = mesh->GetFaceElementTransformations(f);
+         // Elem2No without building the transformation: the face table's.
+         int fe1, fe2;
+         mesh->GetFaceElements(f, &fe1, &fe2);
+         FaceElementTransformations *FTr =
+            dev ? nullptr : mesh->GetFaceElementTransformations(f);
          const HDGDiffusionIntegrator *d = nullptr;
          // The reconstruction's local problem applies the INTERIOR integrator
          // on every face of the element, boundary faces included, and reads
          // no boundary integrator -- DarcyForm::ReconstructFluxAndPot()'s
          // `c_nlfi_p->AssembleHDGFaceGrad()` per face. Its table follows it.
-         if (FTr->Elem2No >= 0 || recon) { d = dif_int; }
+         if (fe2 >= 0 || recon) { d = dif_int; }
          else if (f_2_b.Size() > f && f_2_b[f] >= 0)
          {
             const int attr = mesh->GetBdrAttribute(f_2_b[f]);
@@ -7582,6 +7612,12 @@ bool DarcyHybridization::BuildFaceStabTables(bool recon) const
          if (fgeom == Geometry::INVALID) { fgeom = tr_fe.GetGeomType(); }
          else if (tr_fe.GetGeomType() != fgeom) { return false; }
          const IntegrationRule *ir = d->GetIntRule();
+         if (!ir && dev)
+         {
+            auto it = rule_of.find(d);
+            if (it != rule_of.end()) { ir = it->second; }
+            else { FTr = mesh->GetFaceElementTransformations(f); }
+         }
          if (!ir && recon)
          {
             ir = &d->GetHDGFaceIntRule(
@@ -7590,6 +7626,7 @@ bool DarcyHybridization::BuildFaceStabTables(bool recon) const
                     *FTr);
          }
          else if (!ir) { ir = &d->GetHDGFaceIntRule(tr_fe, el_fe, *FTr); }
+         if (dev) { rule_of[d] = ir; }
          if (!ir0) { ir0 = ir; }
          else if (ir != ir0) { return false; }
          pdif[nf * e + lf] = d;
@@ -7620,10 +7657,65 @@ bool DarcyHybridization::BuildFaceStabTables(bool recon) const
    t.sel = 0.;
 
    std::vector<std::array<int, 2>> fpairs(mesh->GetNumFaces(), {{-1, -1}});
+   if (dev)
+   {
+      // The topology on the host (integers, the one upload), the points on
+      // the device, grouped by integrator: each group's items go to their
+      // own pairs of the zeroed tables.
+      for (Vector *v : { &t.coord, &t.facew, &t.sdiff, &t.un, &t.sel })
+      {
+         v->UseDevice(true);
+         *v = 0.;
+      }
+      std::map<const HDGDiffusionIntegrator*, std::array<Array<int>, 3>> groups;
+      const FiniteElement *tr_fe0 = nullptr;
+      for (int e = 0; e < NE; e++)
+      {
+         GetElementFaces(e, faces);
+         for (int lf = 0; lf < nf; lf++)
+         {
+            const int p = nf * e + lf;
+            const int f = faces[lf];
+            t.el[p] = e;
+            t.face[p] = f;
+            t.active[p] = pdif[p] ? 1 : 0;
+            t.Eo[p] = t.Go[p] = t.Ho[p] = 0;
+            if (!pdif[p]) { continue; }
+            int fe1, fe2;
+            mesh->GetFaceElements(f, &fe1, &fe2);
+            const int side = (fe2 >= 0 && fe1 != e) ? 1 : 0;
+            t.Eo[p] = E_offsets[f] + (side ? nc * nd : 0);
+            t.Go[p] = G_offsets[f] + (side ? nc * nd : 0);
+            t.Ho[p] = H_offsets[f];
+            std::array<int, 2> &fp = fpairs[f];
+            if (fp[0] < 0) { fp[0] = p; }
+            else { fp[1] = p; }
+            std::array<Array<int>, 3> &g = groups[pdif[p]];
+            g[0].Append(f);
+            g[1].Append(side);
+            g[2].Append(p);
+            if (!tr_fe0) { tr_fe0 = c_fes.GetFaceElement(f); }
+         }
+      }
+      for (auto &g : groups)
+      {
+         HDGFaceStabTablesDevice(*g.first, fes_p, *ir0, g.second[0],
+                                 g.second[1], g.second[2], t.coord, t.facew,
+                                 t.sdiff, t.sel);
+      }
+      // The trace shapes at the rule's points: one reference table.
+      Vector tsh(nc);
+      real_t *ps = t.str.HostWrite();
+      for (int q = 0; q < nq; q++)
+      {
+         tr_fe0->CalcShape(ir0->IntPoint(q), tsh);
+         for (int j = 0; j < nc; j++) { ps[q + nq * j] = tsh(j); }
+      }
+   }
    Vector nor(dim), vu(dim), nh(dim), ni(dim), shape(nd), X(dim), tsh(nc);
    DenseMatrix mq(dim);
    bool str_done = false;
-   for (int e = 0; e < NE; e++)
+   for (int e = 0; e < NE && !dev; e++)
    {
       GetElementFaces(e, faces);
       for (int lf = 0; lf < nf; lf++)

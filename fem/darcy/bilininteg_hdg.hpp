@@ -767,6 +767,40 @@ bool HDGCoefficientOnDevice(Coefficient *Q, const Mesh &mesh);
 bool HDGFaceWeightsOnDevice(const HDGDiffusionIntegrator &dif,
                             const FiniteElementSpace &el_fes);
 
+/** @brief Whether HDGFaceStabTablesDevice() can tabulate @a dif's face points
+    on the device: the face geometry HDGFaceWeightsOnDevice() needs
+    (HDGFaceGeometryOnDevice()), one rule for every face (one element
+    geometry, one order, nodes of one order), VALUE-mapped elements, no
+    velocity and no matrix coefficient, and no coefficient or one
+    HDGCoefficientOnDevice() takes. The stabilization object is not read: the
+    tables hold what the caller's stabilization is evaluated FROM. */
+bool HDGFaceStabTablesOnDevice(const HDGDiffusionIntegrator &dif,
+                               const FiniteElementSpace &el_fes);
+
+/** @brief The state-independent per-point quantities of the caller's face
+    stabilization seam (DarcyHybridization::CanBatchFaceStabilization()), for
+    one-sided face items, on the device.
+
+    Item k is side @a sides[k] of face @a faces[k], integrated at @a ir, and
+    its values go to pair @a item_pair[k] of the caller's tables:
+    `coord[c + dim*(q + nq*p)]` the physical point (the side's element map at
+    its own reference point), `facew[q + nq*p]` = ip.weight |n|,
+    `sdiff[q + nq*p]` = wq beta / facew with wq = (ip.weight / |J_e|) Q n.n,
+    and `sel[q + nq*(i + nd*p)]` the element shapes there. These are
+    DarcyHybridization::BuildFaceStabTables()' host expressions in its order
+    (the normal and the element Jacobian summed as
+    IsoparametricTransformation sums them), with no transformation built per
+    item. Entries of pairs not listed are left as they are. @a dif must pass
+    HDGFaceStabTablesOnDevice(); with no velocity the normal velocity is zero
+    and is not written. */
+void HDGFaceStabTablesDevice(const HDGDiffusionIntegrator &dif,
+                             const FiniteElementSpace &el_fes,
+                             const IntegrationRule &ir,
+                             const Array<int> &faces, const Array<int> &sides,
+                             const Array<int> &item_pair,
+                             Vector &coord, Vector &facew, Vector &sdiff,
+                             Vector &sel);
+
 /** @brief Whether HDGElementMassBatched() weighs @a bfi's points on the
     device: no coefficient, or a scalar one HDGCoefficientOnDevice() takes,
     with the determinants from HDGElementGeometry. A vector or matrix

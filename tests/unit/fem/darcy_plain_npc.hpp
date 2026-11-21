@@ -1593,9 +1593,18 @@ struct TauHDG
    ConstantCoefficient one;
    const IntegrationRule &ir;
    Array<int> ess_flux;
+   /// The degree-1 coordinate field and its x component, built when asked.
+   std::unique_ptr<H1_FECollection> x_col;
+   std::unique_ptr<FiniteElementSpace> x_fes;
+   std::unique_ptr<GridFunction> x_gf;
+   std::unique_ptr<GridFunctionCoefficient> x_q;
 
+   /// @a face_q, when given, is the face integrators' coefficient in place
+   /// of @a one (it must outlive the object); @a coord_q makes it x, as a
+   /// GridFunctionCoefficient of this mesh's own coordinate field.
    TauHDG(int n, int order, Element::Type etype,
-          const HDGStabilization &stab, real_t c = 0.35)
+          const HDGStabilization &stab, real_t c = 0.35,
+          Coefficient *face_q = nullptr, bool coord_q = false)
       : mesh(Mesh::MakeCartesian2D(n, n, etype)),
         u_coll(order, 2, BasisType::GaussLobatto), p_coll(order, 2),
         t_coll(order, 2),
@@ -1613,8 +1622,18 @@ struct TauHDG
          new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)), all);
       NonlinearForm *Mnl_p = darcy.GetPotentialMassNonlinearForm();
       Mnl_p->AddDomainIntegrator(new CallerCubicNLF(c, &ir));
-      auto *fi = new HDGDiffusionIntegrator(one, 1.0);
-      auto *fb = new HDGDiffusionIntegrator(one, 1.0);
+      if (coord_q)
+      {
+         x_col.reset(new H1_FECollection(1, 2));
+         x_fes.reset(new FiniteElementSpace(&mesh, x_col.get(), 2));
+         x_gf.reset(new GridFunction(x_fes.get()));
+         mesh.GetNodes(*x_gf);
+         x_q.reset(new GridFunctionCoefficient(x_gf.get(), 1));
+         face_q = x_q.get();
+      }
+      Coefficient &fq = face_q ? *face_q : one;
+      auto *fi = new HDGDiffusionIntegrator(fq, 1.0);
+      auto *fb = new HDGDiffusionIntegrator(fq, 1.0);
       fi->SetStabilization(stab);
       fb->SetStabilization(stab);
       Mnl_p->AddInteriorFaceIntegrator(fi);
@@ -1939,6 +1958,119 @@ inline TauSeamOutcome TauSeam(int order, Element::Type etype, int kind,
    worst(Xs, Xr, out.worst_X, out.scale_X);
    out.evals = fr.evals;
    out.binds = fr.binds;
+   return out;
+}
+
+/// The seam with its point tables taken on the device against the host.
+struct TauTablesOutcome
+{
+   bool dev_a{}, dev_b{};                ///< HDGFaceStabTablesOnDevice()
+   bool took_a{}, took_b{};              ///< CanBatchFaceStabilization()
+   int np{};
+   real_t worst_P{}, scale_P{};          ///< the pairs' physical points
+   real_t worst_r{}, scale_r{};          ///< residual, both rows
+   real_t worst_S{}, scale_S{};          ///< reduced operator on a vector
+   int nonfinite{};
+};
+
+/** @brief The face stabilization seam on TauHDG built twice with the same
+    face coefficient VALUES, once in a form HDGFaceStabTablesOnDevice() takes
+    (arm a: tables from HDGFaceStabTablesDevice()) and once as a
+    FunctionCoefficient only the host can evaluate (arm b: the host loop of
+    BuildFaceStabTables()). @a kind 0: the constant 1.7. @a kind 1: the
+    coordinate x, as a GridFunctionCoefficient of the degree-1 coordinate
+    field against `x(0)` -- equal in exact arithmetic, not to the bit (see
+    HDGCoefficientOnDevice()). Compared: the pairs' points, the residual's two
+    rows and the reduced gradient applied to a vector. */
+inline TauTablesOutcome TauTables(int order, Element::Type etype, int kind,
+                                  bool batched_factor)
+{
+   const real_t c = 0.35, theta = 3.0;
+   FollowingStab sa(theta, true), sb(theta, true);
+   // The coefficients first: TauHDG holds them by pointer.
+   ConstantCoefficient ca(1.7);
+   FunctionCoefficient cb_const([](const Vector &) { return 1.7; });
+   FunctionCoefficient cb_x([](const Vector &x) { return x(0); });
+   Coefficient *qb = kind ? (Coefficient*)&cb_x : (Coefficient*)&cb_const;
+   std::unique_ptr<TauHDG> A(kind ? new TauHDG(4, order, etype, sa, c,
+                                               nullptr, true)
+                             : new TauHDG(4, order, etype, sa, c, &ca));
+   std::unique_ptr<TauHDG> B(new TauHDG(4, order, etype, sb, c, qb));
+   Coefficient *qa = kind ? (Coefficient*)A->x_q.get() : (Coefficient*)&ca;
+
+   Vector x_tra, x_trb;
+   BlockVector ba, bb;
+   TauSetup(*A, x_tra, ba, batched_factor);
+   TauSetup(*B, x_trb, bb, batched_factor);
+   DarcyHybridization *da = A->darcy.GetHybridization();
+   DarcyHybridization *db = B->darcy.GetHybridization();
+
+   TauTablesOutcome out;
+   {
+      NonlinearForm *Ma = A->darcy.GetPotentialMassNonlinearForm();
+      NonlinearForm *Mb = B->darcy.GetPotentialMassNonlinearForm();
+      auto *fa = dynamic_cast<HDGDiffusionIntegrator*>(
+                    Ma->GetInteriorFaceIntegrators()[0]);
+      auto *fb = dynamic_cast<HDGDiffusionIntegrator*>(
+                    Mb->GetInteriorFaceIntegrators()[0]);
+      out.dev_a = fa && fa->GetCoefficient() == qa
+                  && HDGFaceStabTablesOnDevice(*fa, A->Wh);
+      out.dev_b = fb && HDGFaceStabTablesOnDevice(*fb, B->Wh);
+   }
+
+   const TauCallable tau{0, theta, 1.0};
+   auto f = [c] MFEM_HOST_DEVICE (int, int, real_t, real_t, real_t u)
+   { return CallerLaw(u, c); };
+   auto g = [c] MFEM_HOST_DEVICE (int, int, real_t, real_t, real_t u)
+   { return CallerDLaw(u, c); };
+   auto worst = [](const Vector &got, const Vector &want, real_t &w, real_t &sc)
+   {
+      got.HostRead();
+      want.HostRead();
+      for (int i = 0; i < want.Size(); i++)
+      {
+         w = std::max(w, std::abs(got(i) - want(i)));
+         sc = std::max(sc, std::abs(want(i)));
+      }
+   };
+
+   BlockVector x(A->darcy.GetOffsets());
+   for (int i = 0; i < x.Size(); i++)
+   { x(i) = 1.0 + 0.5 * std::sin(0.71 * i + 0.5) + 0.3 * std::cos(0.113 * i); }
+   Vector x_tr(x_tra);
+   for (int i = 0; i < x_tr.Size(); i++)
+   { x_tr(i) += 1.0 + 0.4 * std::sin(0.37 * i + 2.1); }
+
+   BlockVector ra(A->darcy.GetOffsets()), rb(A->darcy.GetOffsets());
+   Vector rtra, rtrb;
+   da->NPCResidual(ba, x, x_tr, ra, rtra, f, tau);
+   db->NPCResidual(bb, x, x_tr, rb, rtrb, f, tau);
+   out.took_a = da->CanBatchFaceStabilization();
+   out.took_b = db->CanBatchFaceStabilization();
+   worst(ra, rb, out.worst_r, out.scale_r);
+   worst(rtra, rtrb, out.worst_r, out.scale_r);
+   out.nonfinite += ra.CheckFinite() + rtra.CheckFinite();
+
+   Operator &Sa = da->NPCGradient(x, x_tr, g, tau);
+   Operator &Sb = db->NPCGradient(x, x_tr, g, tau);
+   Vector v(Sb.Width()), Sva(Sa.Height()), Svb(Sb.Height());
+   for (int i = 0; i < v.Size(); i++) { v(i) = std::cos(0.53 * i + 0.2); }
+   Sa.Mult(v, Sva);
+   Sb.Mult(v, Svb);
+   worst(Sva, Svb, out.worst_S, out.scale_S);
+   out.nonfinite += Sva.CheckFinite();
+
+   Array<int> pel, pface, pact, qel, qface, qact;
+   Vector pa, pb;
+   int nqa = 0, nqb = 0;
+   if (da->FaceStabilizationPoints(pel, pface, pact, pa, nqa)
+       && db->FaceStabilizationPoints(qel, qface, qact, pb, nqb)
+       && nqa == nqb && pa.Size() == pb.Size())
+   {
+      out.np = pel.Size();
+      worst(pa, pb, out.worst_P, out.scale_P);
+   }
+   else { out.nonfinite++; }
    return out;
 }
 

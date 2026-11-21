@@ -329,6 +329,50 @@ TEST_CASE("The caller's face stabilization reproduces the element loop",
    REQUIRE(r.worst_X <= 1e-11 * std::max(r.scale_X, real_t(1.0)));
 }
 
+/** @brief The face stabilization seam's point tables taken on the device
+    (HDGFaceStabTablesDevice()) against the host loop of
+    BuildFaceStabTables(), through the same coefficient values in a form each
+    route takes: see darcy_plain_npc::TauTables(). With a constant the two
+    are the same arithmetic in the same order, so on the host they agree to
+    the bit; the coordinate field differs from `x(0)` at the ulp by
+    construction. */
+TEST_CASE("The face stabilization seam tabulates its points on the device",
+          "[DarcyHybridization][NPC][Batched]")
+{
+   const int order = GENERATE(1, 2);
+   const Element::Type etype = GENERATE(Element::QUADRILATERAL,
+                                        Element::TRIANGLE);
+   const int kind = GENERATE(0, 1);
+   const bool batched_factor = GENERATE(false, true);
+   CAPTURE(order, etype, kind, batched_factor);
+   const darcy_plain_npc::TauTablesOutcome r =
+      darcy_plain_npc::TauTables(order, etype, kind, batched_factor);
+   CAPTURE(r.np, r.worst_P, r.scale_P, r.worst_r, r.scale_r, r.worst_S,
+           r.scale_S);
+   // Each arm took the route it was built for.
+   REQUIRE(r.dev_a);
+   REQUIRE_FALSE(r.dev_b);
+   REQUIRE(r.took_a);
+   REQUIRE(r.took_b);
+   REQUIRE(r.np > 0);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale_P > 0.5);
+   REQUIRE(r.scale_r > 1e-3);
+   REQUIRE(r.scale_S > 1e-3);
+   if (kind == 0)
+   {
+      REQUIRE(r.worst_P == 0.0);
+      REQUIRE(r.worst_r == 0.0);
+      REQUIRE(r.worst_S == 0.0);
+   }
+   else
+   {
+      REQUIRE(r.worst_P <= 1e-14 * r.scale_P);
+      REQUIRE(r.worst_r <= 1e-12 * r.scale_r);
+      REQUIRE(r.worst_S <= 1e-12 * r.scale_S);
+   }
+}
+
 /** @brief A stabilization that does not say EvaluatedByCaller() keeps the
     element loop even when a callable is passed: the seam is the caller's
     promise and the library takes it only when the stabilization makes it.

@@ -7381,6 +7381,135 @@ void HDGFaceSideBatched(const FiniteElementSpace &tr_fes,
    HDGFaceSideContract(NI, NQ, ND, TRD, tab, trs, wt, blocks);
 }
 
+bool HDGFaceStabTablesOnDevice(const HDGDiffusionIntegrator &dif,
+                               const FiniteElementSpace &el_fes)
+{
+   const Mesh *mesh = el_fes.GetMesh();
+   if (!mesh || !HDGFaceGeometryOnDevice(*mesh)) { return false; }
+   if (!HDGOneRule(el_fes)) { return false; }
+   if (el_fes.GetFE(0)->GetMapType() != FiniteElement::VALUE) { return false; }
+   if (dif.GetVelocity() || dif.GetMatrixCoefficient()) { return false; }
+   Coefficient *Q = dif.GetCoefficient();
+   return !Q || HDGCoefficientOnDevice(Q, *mesh);
+}
+
+void HDGFaceStabTablesDevice(const HDGDiffusionIntegrator &dif,
+                             const FiniteElementSpace &el_fes,
+                             const IntegrationRule &ir,
+                             const Array<int> &faces, const Array<int> &sides,
+                             const Array<int> &item_pair,
+                             Vector &coord, Vector &facew, Vector &sdiff,
+                             Vector &sel)
+{
+   MFEM_ASSERT(HDGFaceStabTablesOnDevice(dif, el_fes),
+               "the face stabilization tables are taken on the host here");
+   MFEM_VERIFY(faces.Size() == sides.Size() && faces.Size() == item_pair.Size(),
+               "one side and one pair per face item");
+   const int NI = faces.Size();
+   if (NI == 0) { return; }
+   Mesh &mesh = *el_fes.GetMesh();
+   const int NQ = ir.GetNPoints();
+   const int ND = el_fes.GetFE(0)->GetDof();
+
+   // The element side: its slot, its element, its shapes at the slot's
+   // reference points (one table per slot, built from one transformation per
+   // slot), and the point matrices of elements and faces.
+   HDGSideTables tab;
+   HDGBuildSideTables(mesh, el_fes, faces, sides, ir, tab);
+   const HDGSideMaps m(mesh, ir, tab.eip, faces);
+
+   Vector qw(NQ);
+   qw.UseDevice(true);
+   {
+      real_t *pw = qw.HostWrite();
+      for (int q = 0; q < NQ; q++) { pw[q] = ir.IntPoint(q).weight; }
+   }
+   Coefficient *Q = dif.GetCoefficient();
+   Vector qv;
+   if (Q) { HDGEvalCoefficient(*Q, NQ, tab.eip, tab.el, tab.slot, qv); }
+
+   const int dim = m.dim;
+   const auto d_sh = Reshape(m.tsh.Read(), NQ, m.NV, m.NS);
+   const auto d_ds = Reshape(m.tds.Read(), NQ, m.NV, dim, m.NS);
+   const auto d_X = Reshape(m.X.Read(), m.NV, dim, m.NE);
+   const auto d_fds = Reshape(m.fds.Read(), NQ, m.NVF, dim - 1);
+   const auto d_XF = Reshape(m.XF.Read(), m.NVF, dim, m.NF);
+   const auto d_sr = Reshape(tab.sref.Read(), NQ, ND, tab.nslot);
+   const real_t *d_qw = qw.Read();
+   const real_t *d_q = Q ? qv.Read() : nullptr;
+   const int *d_el = tab.el.Read(), *d_sl = tab.slot.Read();
+   const int *d_p = item_pair.Read();
+   real_t *d_c = coord.ReadWrite();
+   real_t *d_fw = facew.ReadWrite();
+   real_t *d_sd = sdiff.ReadWrite();
+   real_t *d_se = sel.ReadWrite();
+   const int nq = NQ, nv = m.NV, nvf = m.NVF, d = dim, nd = ND;
+   const real_t beta = dif.GetBeta();
+
+   mfem::forall(NQ * NI, [=] MFEM_HOST_DEVICE (int qk)
+   {
+      const int q = qk % nq, k = qk / nq;
+      const int e = d_el[k], s = d_sl[k], p = d_p[k];
+      const int idx = q + nq * p;
+
+      // CalcOrtho() of the face Jacobian. Its sign (negated on side 2 by
+      // the host) never reaches a stored value: only n.n and |n| do.
+      real_t n[3];
+      HDGFaceNormal(q, k, nvf, d, d_fds, d_XF, n);
+
+      // The element's Jacobian at the face point, ElTr->Weight(), and
+      // wn = ip.weight / Weight() times the coefficient.
+      real_t J[9];
+      for (int j = 0; j < d; j++)
+         for (int i = 0; i < d; i++)
+         {
+            real_t sum = 0.0;
+            for (int v = 0; v < nv; v++) { sum += d_X(v, i, e) * d_ds(q, v, j, s); }
+            J[i + d * j] = sum;
+         }
+      const real_t ipw = d_qw[q];
+      real_t wn = ipw / HDGJacobianWeight(J, d, d);
+      if (d_q) { wn *= d_q[qk]; }
+      // ni = wn n, wq = ni . n, as Vector::Set() and operator* form them.
+      real_t wq = 0.0;
+      for (int i = 0; i < d; i++) { wq += (wn * n[i]) * n[i]; }
+
+      // Vector::Norml2()'s scaled sum, in order.
+      real_t scale = 0.0, ssq = 0.0;
+      for (int i = 0; i < d; i++)
+      {
+         const real_t a = fabs(n[i]);
+         if (a > 0.0)
+         {
+            if (scale <= a)
+            {
+               const real_t r = scale / a;
+               ssq = ssq * (r * r) + 1.0;
+               scale = a;
+            }
+            else
+            {
+               const real_t r = a / scale;
+               ssq += r * r;
+            }
+         }
+      }
+      const real_t face_w = ipw * (scale * sqrt(ssq));
+      d_fw[idx] = face_w;
+      // No velocity: un = 0, so a = 0 and b = beta.
+      d_sd[idx] = (face_w != 0.) ? wq * (beta + 0.0) / face_w : 0.;
+
+      // The physical point, as IsoparametricTransformation::Transform().
+      for (int i = 0; i < d; i++)
+      {
+         real_t sum = 0.0;
+         for (int v = 0; v < nv; v++) { sum += d_X(v, i, e) * d_sh(q, v, s); }
+         d_c[i + d * idx] = sum;
+      }
+      for (int i = 0; i < nd; i++) { d_se[q + nq * (i + nd * p)] = d_sr(q, i, s); }
+   });
+}
+
 
 // ---------------------------------------------------------------------------
 // The compensated assembly of B and C (DarcyHybridization::
