@@ -1960,7 +1960,7 @@ TEST_CASE("The compensated B and C are the integrators' exact values",
 {
    using namespace darcy_compensated_assembly;
    const auto et = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
-   const int order = GENERATE(1, 2, 3);
+   const int order = GENERATE(1, 2, 3, 4);
    const bool nodes = GENERATE(false, true);
    CAPTURE(et, order, nodes);
 
