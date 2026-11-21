@@ -3337,6 +3337,12 @@ static void CheckConstraintBlockShape(const DenseMatrix &elmat,
                "dimension.");
 }
 
+void HDGCompactConstraintSides(int NF, int ns, int NR, int TRD, real_t mtol,
+                               const Vector &blocks, const Array<int> &fo,
+                               const Array<int> &h1, const Array<int> &h2,
+                               const Array<int> &fs1, const Array<int> &row,
+                               Vector &Ct_data);
+
 void DarcyHybridization::ConstructC()
 {
    Mesh *mesh = fes.GetMesh();
@@ -3401,9 +3407,95 @@ void DarcyHybridization::ConstructC()
       // later reader of Ct indexes it raw on the host, and
       // SyncLocalBlocksToHost() would read it back anyway.
       const bool interior_done = batched && ConstructCInteriorBatched(mtol);
+
+      // The boundary faces as one kernel per boundary integrator, beside the
+      // interior ones, when each passes HDGNormalTraceJumpCanBatch() and no
+      // boundary face carries two of them: AssembleCtSubMatrix() writes only
+      // the NONZERO entries, so two integrators on one face overlay, where
+      // the compaction writes the whole block. The thresholding and the
+      // compaction are the interior kernel's at one side
+      // (HDGCompactConstraintSides()), as ConstructCCompensated() does. The
+      // hat dofs' -1 mark AssembleCtSubMatrix() leaves on a nonzero row is
+      // not set here; nothing distinguishes -1 from 0 (every reader asks
+      // == 1). Device-route audit, 2026-11-20: this was a host pass over
+      // every boundary element building a transformation each.
+      bool bdr_done = boundary_constraint_integs.empty();
+      if (interior_done && !bdr_done)
+      {
+         bdr_done = true;
+         for (size_t k = 0; k < boundary_constraint_integs.size() && bdr_done;
+              k++)
+         {
+            bdr_done = HDGNormalTraceJumpCanBatch(c_fes, fes,
+                                                  boundary_constraint_integs[k]);
+         }
+         std::vector<Array<int>> klist(boundary_constraint_integs.size());
+         for (int be = 0; be < mesh->GetNBE() && bdr_done; be++)
+         {
+            const int f = mesh->GetBdrElementFaceIndex(be);
+            int e1, e2;
+            mesh->GetFaceElements(f, &e1, &e2);
+            // GetBdrFaceTransformations() returns null on such a face (a
+            // periodic mesh's leftover boundary element), and the host pass
+            // skips it.
+            if (e2 >= 0) { continue; }
+            const int attr = mesh->GetBdrAttribute(be);
+            int n_on = 0;
+            for (size_t k = 0; k < boundary_constraint_integs.size(); k++)
+            {
+               const Array<int> *mk = boundary_constraint_integs_marker[k];
+               if (mk && (*mk)[attr-1] == 0) { continue; }
+               klist[k].Append(f);
+               n_on++;
+            }
+            if (n_on > 1) { bdr_done = false; }
+         }
+         if (bdr_done)
+         {
+            const int NE = mesh->GetNE();
+            const int NR = fes.GetFE(0)->GetDof() * fes.GetVDim();
+            Array<int> row(hat_offsets[NE]);
+            for (int el = 0; el < NE; el++)
+            {
+               int r = 0;
+               for (int i = hat_offsets[el]; i < hat_offsets[el+1]; i++)
+               {
+                  row[i] = (hat_dofs_marker[i] == 1) ? -1 : r++;
+               }
+            }
+            for (size_t k = 0; k < klist.size(); k++)
+            {
+               const Array<int> &flist = klist[k];
+               const int NB = flist.Size();
+               if (NB == 0) { continue; }
+               const int TRD = c_fes.GetFaceElement(flist[0])->GetDof()
+                               * c_fes.GetVDim();
+               Array<int> sides(NB), fo(2 * NB), h1(NB), h2(NB), fs1(NB);
+               sides = 0;
+               h2 = 0;
+               for (int fi = 0; fi < NB; fi++)
+               {
+                  int el1, el2;
+                  mesh->GetFaceElements(flist[fi], &el1, &el2);
+                  MFEM_ASSERT(hat_offsets[el1+1] - hat_offsets[el1] == NR,
+                              "an element's hat dofs are not its constraint rows");
+                  fo[fi] = Ct_offsets[flist[fi]];
+                  fo[fi + NB] = Ct_offsets[flist[fi] + 1];
+                  h1[fi] = hat_offsets[el1];
+                  fs1[fi] = Af_f_offsets[el1+1] - Af_f_offsets[el1];
+               }
+               Vector blocks;
+               HDGNormalTraceJumpBatched(c_fes, fes, *boundary_constraint_integs[k],
+                                         flist, sides, blocks);
+               HDGCompactConstraintSides(NB, 1, NR, TRD, mtol, blocks, fo, h1,
+                                         h2, fs1, row, Ct_data);
+            }
+         }
+      }
+
       if (interior_done)
       {
-         bool host_writes = !boundary_constraint_integs.empty();
+         bool host_writes = !bdr_done;
 #ifdef MFEM_USE_MPI
          if (c_pfes && c_pfes->GetParMesh()->GetNSharedFaces() > 0)
          {
@@ -3467,7 +3559,7 @@ void DarcyHybridization::ConstructC()
       }
 #endif
 
-      if (boundary_constraint_integs.size())
+      if (boundary_constraint_integs.size() && !(interior_done && bdr_done))
       {
          const FiniteElement *fe1, *fe2;
          const FiniteElement *face_el;
