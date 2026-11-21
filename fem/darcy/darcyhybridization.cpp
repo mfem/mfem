@@ -15680,6 +15680,29 @@ bool DarcyHybridization::CanBatchReconstructTotalFlux(
    return true;
 }
 
+/** @brief @a parts laid end to end in @a out, which is already their total
+    size: one kernel per part, run where the parts are. A free function for
+    the nvcc reason on TransposeBlocksScaled(). */
+void HDGConcatBlocks(const std::vector<Vector> &parts, Vector &out)
+{
+   int total = 0;
+   for (const Vector &v : parts) { total += v.Size(); }
+   MFEM_VERIFY(out.Size() == total, "the parts' total is " << total
+               << ", not " << out.Size());
+   if (total == 0) { return; }
+   real_t *d_out = out.Write();
+   int off = 0;
+   for (const Vector &v : parts)
+   {
+      const int n = v.Size();
+      if (n == 0) { continue; }
+      const real_t *d_v = v.Read();
+      real_t *d_o = d_out + off;
+      mfem::forall(n, [=] MFEM_HOST_DEVICE (int i) { d_o[i] = d_v[i]; });
+      off += n;
+   }
+}
+
 bool DarcyHybridization::ReconstructTotalFluxBatched(const BlockVector &sol,
                                                      const Vector &x,
                                                      GridFunction &ut) const
@@ -15781,14 +15804,10 @@ bool DarcyHybridization::ReconstructTotalFluxBatched(const BlockVector &sol,
       const int N = NP + TRD;
       Pb.SetSize(N * N * total);
       Pb.UseDevice(true);
-      real_t *pp = Pb.HostWrite();
-      int off = 0;
-      for (int k = 0; k < nbi; k++)
-      {
-         const real_t *src = parts[k].HostRead();
-         for (int i = 0; i < parts[k].Size(); i++) { pp[off + i] = src[i]; }
-         off += parts[k].Size();
-      }
+      // Concatenated where the parts are -- on the device when
+      // HDGFaceSideBatched() put them there -- and not through a download,
+      // a host copy and an upload (device-route audit, 2026-11-20).
+      HDGConcatBlocks(parts, Pb);
    }
 
    // The face mass. MassIntegrator between the total flux's INTEGRAL-mapped
