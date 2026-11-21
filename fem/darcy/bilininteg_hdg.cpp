@@ -7756,7 +7756,11 @@ bool HDGCompensatedAssemblyCanBatch(const FiniteElementSpace &u_fes,
    if (mesh->NURBSext) { return no("a NURBS mesh"); }
    if (mesh->Dimension() != 2 || mesh->SpaceDimension() != 2)
    { return no("not a 2-D mesh in 2-D"); }
-   if (!HDGUniformMesh(*mesh, u_fes) || p_fes.IsVariableOrder())
+   // The trace too: the C kernel takes one trace element for every face,
+   // and a per-face order (SetTraceOrders(), p-adaptivity) is a different
+   // element on some of them.
+   if (!HDGUniformMesh(*mesh, u_fes) || p_fes.IsVariableOrder()
+       || tr_fes.IsVariableOrder())
    { return no("not a conforming mesh of one geometry and one order"); }
    const Geometry::Type g = mesh->GetElementBaseGeometry(0);
    if (g != Geometry::TRIANGLE && g != Geometry::SQUARE)
