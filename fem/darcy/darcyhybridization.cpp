@@ -8637,27 +8637,55 @@ void DarcyHybridization::ComputeH(ComputeHMode mode,
       const int el_1 = std::min(el_0 + chunk, NE);
       const int nel = el_1 - el_0;
 
-      // Sizing the chunk is serial and cheap, and it is also what lets the
-      // loop below write into a plain array with no allocation of its own.
-      Hel_offsets.SetSize(nel+1);
-      Hel_offsets[0] = 0;
-      for (int el = el_0; el < el_1; el++)
+      // Sizing the chunk. **On the batched path every block is (nf nc)^2**
+      // -- that is batched_asm's condition -- so nothing per element is asked
+      // of the mesh: the face walk below was a host pass over the chunk's
+      // elements on every gradient (the device-route audit, 2026-11-20).
+      // The offsets themselves are read only by the host branches, the
+      // face-pair loop and the CSR scatter without a trace map, so they are
+      // filled only where one of those will run. Elsewhere sizing is serial
+      // and cheap, and it is what lets the loop below write into a plain
+      // array with no allocation of its own.
+      if (batched_asm)
       {
-         int size = 0;
-         if (assemble)
+         const int blk = nf * nc * nf * nc;
+#ifdef MFEM_DEBUG
+         // What BuildElementHFaceMap() established, checked as the walk did.
+         for (int el = el_0; el < el_1; el++)
          {
             GetElementFaces(el, faces);
             const int t_size = GetElementTraceSize(faces);
-            size = t_size * t_size;
+            MFEM_ASSERT(t_size * t_size == blk,
+                        "the batched face-pair loop needs one trace size");
          }
-         Hel_offsets[el-el_0+1] = Hel_offsets[el-el_0] + size;
+#endif
+         Hel_data.SetSize(nel * blk);
+         if (!thmap)
+         {
+            Hel_offsets.SetSize(nel+1);
+            for (int i = 0; i <= nel; i++) { Hel_offsets[i] = i * blk; }
+         }
       }
-      Hel_data.SetSize(Hel_offsets[nel]);
+      else
+      {
+         Hel_offsets.SetSize(nel+1);
+         Hel_offsets[0] = 0;
+         for (int el = el_0; el < el_1; el++)
+         {
+            int size = 0;
+            if (assemble)
+            {
+               GetElementFaces(el, faces);
+               const int t_size = GetElementTraceSize(faces);
+               size = t_size * t_size;
+            }
+            Hel_offsets[el-el_0+1] = Hel_offsets[el-el_0] + size;
+         }
+         Hel_data.SetSize(Hel_offsets[nel]);
+      }
 
       if (batched_asm)
       {
-         MFEM_ASSERT(Hel_offsets[nel] == nel*nf*nc*nf*nc,
-                     "the batched face-pair loop needs one trace size");
          ComputeElementsHBatched(mode, el_0, nel, na, nd, nf, nc, AiBt_all,
                                  face_map, ws, Hel_data, cc);
       }
