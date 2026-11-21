@@ -1966,6 +1966,25 @@ void HDGDeviceShapes(const FiniteElement &fe, int NQ, int NS,
 /// The points of @a ir as @a pts for HDGDeviceShapes(), (dim, NQ).
 void HDGRulePoints(const IntegrationRule &ir, int dim, Vector &pts);
 
+/** @brief The reference points, in an element of geometry @a egeom, of the
+    face rule @a face_ir seen from each of @a slots -- a slot being a side's
+    `local_face_id * 64 + orientation`, the info word Mesh::FaceInformation
+    carries -- computed ON THE DEVICE, as @a pts (dim, NQ, NS) for
+    HDGDeviceShapes().
+
+    These are the points FaceElementTransformations::GetElement1IntPoint() /
+    GetElement2IntPoint() give a side with that info, by the same
+    arithmetic: Mesh::GetLocalSegToTriTransformation(),
+    GetLocalSegToQuadTransformation(), GetLocalTriToTetTransformation() or
+    GetLocalQuadToHexTransformation()'s point matrix (configuration, from the
+    reference vertices and the orientation tables) applied to the face's
+    linear element's shapes in kernels::Mult()'s order. So on the host they
+    are those points' bits. Triangles, squares, tetrahedra and cubes;
+    conforming faces only (a nonconforming slave's point matrix is not a
+    function of the slot). */
+void HDGFaceSlotPoints(Geometry::Type egeom, const Array<int> &slots,
+                       const IntegrationRule &face_ir, Vector &pts);
+
 }
 
 #endif //MFEM_BILININTEG_HDG

@@ -10,6 +10,7 @@
 // CONTRIBUTING.md for details.
 
 #include "mfem.hpp"
+#include <set>
 #include "unit_tests.hpp"
 
 #include <limits>
@@ -1171,4 +1172,74 @@ TEST_CASE("HDGDeviceShapes builds the reference tables CalcShape builds",
       if (exact) { REQUIRE(differ == 0); }
       else { REQUIRE(worst <= 1e-12 * scale); }
    }
+}
+
+/**
+ * @brief HDGFaceSlotPoints() gives every side of every face the element
+ * reference points FaceElementTransformations gives it.
+ *
+ * Triangles, quadrilaterals, tetrahedra and hexahedra (MakeMesh()'s, which
+ * exhibit several orientations), every face's side 1 and, where there is
+ * one, side 2, at a face rule of several points. To the bit on the host.
+ */
+TEST_CASE("HDGFaceSlotPoints gives the face transformation's element points",
+          "[DarcyHybridization][BatchedLinAlg][GPU]")
+{
+   using namespace darcy_batched_weights;
+
+   const int geom = GENERATE(0, 1, 2, 3);
+   CAPTURE(GeomName(geom));
+   Mesh mesh = MakeMesh(geom, false);
+   const int dim = mesh.Dimension();
+   const Geometry::Type eg = mesh.GetElementBaseGeometry(0);
+   const Geometry::Type fg = mesh.GetFaceGeometry(0);
+   const IntegrationRule &fir = IntRules.Get(fg, 5);
+   const int NQ = fir.GetNPoints();
+
+   // Every side of every face as an item, its slot its info word.
+   Array<int> slots, item_face, item_side;
+   for (int f = 0; f < mesh.GetNumFaces(); f++)
+   {
+      const Mesh::FaceInformation fin = mesh.GetFaceInformation(f);
+      for (int side = 0; side < 2; side++)
+      {
+         if (fin.element[side].index < 0) { continue; }
+         slots.Append(fin.element[side].local_face_id * 64
+                      + fin.element[side].orientation);
+         item_face.Append(f);
+         item_side.Append(side);
+      }
+   }
+   Vector pts;
+   HDGFaceSlotPoints(eg, slots, fir, pts);
+   pts.HostRead();
+   REQUIRE(pts.Size() == dim * NQ * slots.Size());
+
+   std::set<int> distinct(slots.begin(), slots.end());
+   CAPTURE(slots.Size(), distinct.size());
+   REQUIRE(distinct.size() > 2);
+   const bool exact = !Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK);
+   int differ = 0;
+   real_t worst = 0.0;
+   for (int k = 0; k < slots.Size(); k++)
+   {
+      FaceElementTransformations *ftr =
+         mesh.GetFaceElementTransformations(item_face[k]);
+      for (int q = 0; q < NQ; q++)
+      {
+         ftr->SetAllIntPoints(&fir.IntPoint(q));
+         const IntegrationPoint &e = item_side[k] ? ftr->GetElement2IntPoint()
+                                     : ftr->GetElement1IntPoint();
+         const real_t want[3] = { e.x, e.y, e.z };
+         for (int c = 0; c < dim; c++)
+         {
+            const real_t got = pts(c + dim * (q + NQ * k));
+            differ += (got != want[c]);
+            worst = std::max(worst, std::abs(got - want[c]));
+         }
+      }
+   }
+   CAPTURE(differ, worst);
+   if (exact) { REQUIRE(differ == 0); }
+   else { REQUIRE(worst <= 1e-15); }
 }
