@@ -5103,12 +5103,16 @@ public:
        solution is biased: meq measured its limited tokamak's psi_ax 1.0e-4
        to 1.4e-4 from double, and only 2.8e-7 when B and C were assembled in
        double and rounded. A compensated quadrature sum does not remove it --
-       measured, the sum is not where the error is. Measured on an 8x8
-       perturbed triangle mesh (session notes, "B and C in single
-       precision"): the element-common part of the identity defect is 0.5 /
-       2.1 / 2.0 float eps (rms, k = 1 / 2 / 3) as MFEM assembles, 0.08 /
-       0.07 / 0.03 for double rounded to float, and the same as the latter
-       with B and C built this way.
+       measured, the sum is not where the error is. Measured in single
+       precision on an RTX 2070 (8x8 perturbed mesh, float vertices, these
+       kernels under Device("cuda")): the identity defect, rms float eps of
+       the block, k = 1..4, is 0.15 / 0.52 / 0.80 / 3.7 on triangles and
+       1.3 / 1.5 / 1.8 / 1.6 on quadrilaterals as MFEM assembles; 0.11 /
+       0.10 / 0.08 / 0.07 and 0.10 / 0.10 / 0.09 / 0.08 built this way; and
+       0.12 / 0.11 / 0.08 / 0.07 and 0.09 / 0.11 / 0.08 / 0.08 for double
+       rounded to float. On triangles its element-common part is 0.51 / 2.1 /
+       2.0 / -- as MFEM assembles and 0.13 / 0.035 / 0.025 / 0.022 this
+       way. Device("cpu") agrees to 0.5 eps of the block or better.
 
        **What it does.** Everything on the device, no FP64: each basis is
        rebuilt from its element's own nodes (a monomial Vandermonde inverted
