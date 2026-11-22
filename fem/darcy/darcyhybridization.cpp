@@ -6529,7 +6529,6 @@ void DarcyHybridization::EnsureElementQuadratureTables(int &nq_out,
       rc.q_nq = nq;
       rc.q_dim = dim;
 
-      real_t *d_sh = rc.q_shape.HostWrite();
 
       // The REFERENCE shape, once: CalcShape() and not CalcPhysShape(),
       // because an L2 potential is map_type VALUE and the two then agree,
@@ -6537,15 +6536,8 @@ void DarcyHybridization::EnsureElementQuadratureTables(int &nq_out,
       // map_type divided by Trans.Weight() would need a table per element and
       // is refused by the vdim and dof-count conditions above being asked of
       // fes_p rather than of a general space.
-      {
-         Vector shape(nd);
-         const FiniteElement &fe = *fes_p.GetFE(0);
-         for (int q = 0; q < nq; q++)
-         {
-            fe.CalcShape(ir.IntPoint(q), shape);
-            for (int j = 0; j < nd; j++) { d_sh[q + nq*j] = shape(j); }
-         }
-      }
+      // Built on the device (HDGRuleShapes()).
+      HDGRuleShapes(*fes_p.GetFE(0), ir, &rc.q_shape);
 
       // The points and weights in a kernel where the mesh admits it, from the
       // elements' point matrices: on the host the same bits as the loop
@@ -7034,16 +7026,9 @@ void DarcyHybridization::EnsureFluxLawTables(int &nq_out) const
       { v->UseDevice(true); }
       // CalcShape(), as the integrator calls it for a scalar-valued flux
       // and the potential; both are VALUE-mapped, so one table each.
-      real_t *su = rc.fl_shape_u.HostWrite();
-      real_t *sp = rc.fl_shape_p.HostWrite();
-      Vector shu(nu), shp(nd);
-      for (int q = 0; q < nq; q++)
-      {
-         fe_u.CalcShape(ir.IntPoint(q), shu);
-         fe_p.CalcShape(ir.IntPoint(q), shp);
-         for (int j = 0; j < nu; j++) { su[q + nq*j] = shu(j); }
-         for (int j = 0; j < nd; j++) { sp[q + nq*j] = shp(j); }
-      }
+      // Built on the device (HDGRuleShapes()).
+      HDGRuleShapes(fe_u, ir, &rc.fl_shape_u);
+      HDGRuleShapes(fe_p, ir, &rc.fl_shape_p);
       // The points and weights as EnsureElementQuadratureTables() takes
       // them.
       if (HDGElementPointsOnDevice(*mesh))
@@ -7795,14 +7780,9 @@ bool DarcyHybridization::BuildFaceStabTables(bool recon) const
                                  g.second[1], g.second[2], t.coord, t.facew,
                                  t.sdiff, t.sel);
       }
-      // The trace shapes at the rule's points: one reference table.
-      Vector tsh(nc);
-      real_t *ps = t.str.HostWrite();
-      for (int q = 0; q < nq; q++)
-      {
-         tr_fe0->CalcShape(ir0->IntPoint(q), tsh);
-         for (int j = 0; j < nc; j++) { ps[q + nq * j] = tsh(j); }
-      }
+      // The trace shapes at the rule's points: one reference table, built
+      // on the device (HDGRuleShapes()).
+      HDGRuleShapes(*tr_fe0, *ir0, &t.str);
    }
    Vector nor(dim), vu(dim), nh(dim), ni(dim), shape(nd), X(dim), tsh(nc);
    DenseMatrix mq(dim);
@@ -15858,20 +15838,20 @@ bool DarcyHybridization::ReconstructTotalFluxBatched(const BlockVector &sol,
                                              orderw + 2 * fe_ut.GetOrder());
    const int NQB = irb.GetNPoints(), NQM = irm.GetNPoints();
 
-   Vector wb(NQB), wm(NQM), su(NQB * ND), vb(NQB * NDUT * dim),
-          vm(NQM * NDUT * dim);
-   for (Vector *v : {&wb, &wm, &su, &vb, &vm}) { v->UseDevice(true); }
+   Vector wb(NQB), wm(NQM), su, vb(NQB * NDUT * dim), vm(NQM * NDUT * dim);
+   for (Vector *v : {&wb, &wm, &vb, &vm}) { v->UseDevice(true); }
+   // The flux shapes on the device (HDGRuleShapes()). The total flux space's
+   // VECTOR shapes (an H(div) element) are not among what HDGDeviceShapes()
+   // builds and stay a host reference table.
+   HDGRuleShapes(fe_u, irb, &su);
    {
       real_t *pwb = wb.HostWrite(), *pwm = wm.HostWrite();
-      real_t *psu = su.HostWrite(), *pvb = vb.HostWrite(), *pvm = vm.HostWrite();
-      Vector s(ND);
+      real_t *pvb = vb.HostWrite(), *pvm = vm.HostWrite();
       DenseMatrix v(NDUT, dim);
       for (int q = 0; q < NQB; q++)
       {
          const IntegrationPoint &ip = irb.IntPoint(q);
          pwb[q] = ip.weight;
-         fe_u.CalcShape(ip, s);
-         for (int i = 0; i < ND; i++) { psu[q + NQB * i] = s(i); }
          fe_ut.CalcVShape(ip, v);
          for (int d = 0; d < dim; d++)
             for (int a = 0; a < NDUT; a++) { pvb[q + NQB * (a + NDUT * d)] = v(a, d); }

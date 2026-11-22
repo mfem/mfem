@@ -3514,14 +3514,8 @@ bool DarcyForm::FluxLawTable(const GridFunction &pc, const Array<int> &pc_vd,
    // The frozen potential at the points: one reference table, the
    // coefficient's GetValue() arithmetic (a VALUE-mapped scalar space).
    {
-      Vector sh(NQ * NPC), shape(NPC);
-      sh.UseDevice(true);
-      real_t *ps = sh.HostWrite();
-      for (int q = 0; q < NQ; q++)
-      {
-         fe_pc.CalcShape(ir.IntPoint(q), shape);
-         for (int i = 0; i < NPC; i++) { ps[q + NQ * i] = shape(i); }
-      }
+      Vector sh;
+      HDGRuleShapes(fe_pc, ir, &sh);
       HDGLawPotential(NE, NQ, NPC, sh, pc, pc_vd, t.P);
    }
 
@@ -3540,14 +3534,8 @@ bool DarcyForm::FluxLawTable(const GridFunction &pc, const Array<int> &pc_vd,
    // The load (g, v), NU per element, field-outermost as
    // VectorDomainLFIntegrator writes it.
    {
-      Vector sh(NQ * ND), shape(ND);
-      sh.UseDevice(true);
-      real_t *ps = sh.HostWrite();
-      for (int q = 0; q < NQ; q++)
-      {
-         fe_u.CalcShape(ir.IntPoint(q), shape);
-         for (int i = 0; i < ND; i++) { ps[q + NQ * i] = shape(i); }
-      }
+      Vector sh;
+      HDGRuleShapes(fe_u, ir, &sh);
       HDGLawLoad(NE, NQ, ND, n, sh, W, t.G, Gu);
    }
    return true;
@@ -3703,48 +3691,32 @@ bool DarcyForm::ReconstructFluxAndPotBatched(
                "an INTEGRAL-mapped trace divides by the face weight per face");
    const int NQE = ire.GetNPoints(), NQF = irf.GetNPoints(),
              NQC = irc.GetNPoints();
-   Vector we(NQE), phe(NQE * NP), dve(NQE * NDUT);
-   Vector wf(NQF), trf(NQF * TRD), utf(NQF * TRUT);
-   Vector wc(NQC), phc(NQC * NP), pcc(NQC * NPC);
-   for (Vector *v : {&we, &phe, &dve, &wf, &trf, &utf, &wc, &phc, &pcc})
+   Vector we(NQE), phe, dve(NQE * NDUT);
+   Vector wf(NQF), trf, utf;
+   Vector wc(NQC), phc, pcc;
+   for (Vector *v : {&we, &dve, &wf, &wc}) { v->UseDevice(true); }
+   // The scalar reference tables on the device (HDGRuleShapes()); the total
+   // flux's DIVERGENCE table (an H(div) element, which HDGDeviceShapes() does
+   // not build) and the rules' weights on the host.
+   HDGRuleShapes(fe_p, ire, &phe);
+   HDGRuleShapes(fe_tr, irf, &trf);
+   HDGRuleShapes(fe_utf, irf, &utf);
+   HDGRuleShapes(fe_p, irc, &phc);
+   HDGRuleShapes(fe_pc, irc, &pcc);
    {
-      v->UseDevice(true);
-   }
-   {
-      Vector s;
-      real_t *pwe = we.HostWrite(), *pphe = phe.HostWrite();
-      real_t *pdve = dve.HostWrite();
+      Vector s(NDUT);
+      real_t *pwe = we.HostWrite(), *pdve = dve.HostWrite();
       for (int q = 0; q < NQE; q++)
       {
          const IntegrationPoint &ip = ire.IntPoint(q);
          pwe[q] = ip.weight;
-         s.SetSize(NP); fe_p.CalcShape(ip, s);
-         for (int i = 0; i < NP; i++) { pphe[q + NQE * i] = s(i); }
-         s.SetSize(NDUT); fe_ut.CalcDivShape(ip, s);
+         fe_ut.CalcDivShape(ip, s);
          for (int a = 0; a < NDUT; a++) { pdve[q + NQE * a] = s(a); }
       }
-      real_t *pwf = wf.HostWrite(), *ptrf = trf.HostWrite();
-      real_t *putf = utf.HostWrite();
-      for (int q = 0; q < NQF; q++)
-      {
-         const IntegrationPoint &ip = irf.IntPoint(q);
-         pwf[q] = ip.weight;
-         s.SetSize(TRD); fe_tr.CalcShape(ip, s);
-         for (int l = 0; l < TRD; l++) { ptrf[q + NQF * l] = s(l); }
-         s.SetSize(TRUT); fe_utf.CalcShape(ip, s);
-         for (int a = 0; a < TRUT; a++) { putf[q + NQF * a] = s(a); }
-      }
-      real_t *pwc = wc.HostWrite(), *pphc = phc.HostWrite();
-      real_t *ppcc = pcc.HostWrite();
-      for (int q = 0; q < NQC; q++)
-      {
-         const IntegrationPoint &ip = irc.IntPoint(q);
-         pwc[q] = ip.weight;
-         s.SetSize(NP); fe_p.CalcShape(ip, s);
-         for (int i = 0; i < NP; i++) { pphc[q + NQC * i] = s(i); }
-         s.SetSize(NPC); fe_pc.CalcShape(ip, s);
-         for (int i = 0; i < NPC; i++) { ppcc[q + NQC * i] = s(i); }
-      }
+      real_t *pwf = wf.HostWrite();
+      for (int q = 0; q < NQF; q++) { pwf[q] = irf.IntPoint(q).weight; }
+      real_t *pwc = wc.HostWrite();
+      for (int q = 0; q < NQC; q++) { pwc[q] = irc.IntPoint(q).weight; }
    }
    // Not Mesh::GetGeometricFactors(), which would add nodes to a mesh
    // without them; see HDGElementGeometry.

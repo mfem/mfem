@@ -1966,6 +1966,14 @@ void HDGDeviceShapes(const FiniteElement &fe, int NQ, int NS,
 /// The points of @a ir as @a pts for HDGDeviceShapes(), (dim, NQ).
 void HDGRulePoints(const IntegrationRule &ir, int dim, Vector &pts);
 
+/** @brief @a fe's shapes (NQ, ND) and derivatives (NQ, ND, dim) at the
+    points of @a ir: HDGDeviceShapes() when HDGDeviceShapesCanBuild(), and
+    CalcShape()/CalcDShape() on the host, in the same layouts, for an element
+    it does not build (an RT space's vector shapes are not among what this
+    serves). Either may be null. */
+void HDGRuleShapes(const FiniteElement &fe, const IntegrationRule &ir,
+                   Vector *shape, Vector *dshape = NULL);
+
 /** @brief The reference points, in an element of geometry @a egeom, of the
     face rule @a face_ir seen from each of @a slots -- a slot being a side's
     `local_face_id * 64 + orientation`, the info word Mesh::FaceInformation
