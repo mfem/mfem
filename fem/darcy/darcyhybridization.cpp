@@ -19,6 +19,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <map>
 #include <vector>
 #ifdef MFEM_USE_OPENMP
 #include <omp.h>
@@ -2691,6 +2692,9 @@ void DarcyHybridization::SyncLocalBlocksToHost(unsigned own,
    if (Df_f_offsets.Size()) { Df_f_offsets.HostRead(); }
    if (E_offsets.Size()) { E_offsets.HostRead(); }
    if (H_offsets.Size()) { H_offsets.HostRead(); }
+   // Ct's too, which every host face loop indexes raw (GetCtFaceMatrix()),
+   // and which the seam and HDGMarkEmptyTraceRows() read on the device.
+   if (Ct_offsets.Size()) { Ct_offsets.HostRead(); }
 #ifdef MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
    if (Ae_offsets.Size()) { Ae_offsets.HostRead(); }
    if (Be_offsets.Size()) { Be_offsets.HostRead(); }
@@ -3354,6 +3358,12 @@ static void CheckConstraintBlockShape(const DenseMatrix &elmat,
                "dimension.");
 }
 
+void HDGCompactConstraintSides(int NF, int ns, int NR, int TRD, real_t mtol,
+                               const Vector &blocks, const Array<int> &fo,
+                               const Array<int> &h1, const Array<int> &h2,
+                               const Array<int> &fs1, const Array<int> &row,
+                               Vector &Ct_data);
+
 void DarcyHybridization::ConstructC()
 {
    Mesh *mesh = fes.GetMesh();
@@ -3418,9 +3428,95 @@ void DarcyHybridization::ConstructC()
       // later reader of Ct indexes it raw on the host, and
       // SyncLocalBlocksToHost() would read it back anyway.
       const bool interior_done = batched && ConstructCInteriorBatched(mtol);
+
+      // The boundary faces as one kernel per boundary integrator, beside the
+      // interior ones, when each passes HDGNormalTraceJumpCanBatch() and no
+      // boundary face carries two of them: AssembleCtSubMatrix() writes only
+      // the NONZERO entries, so two integrators on one face overlay, where
+      // the compaction writes the whole block. The thresholding and the
+      // compaction are the interior kernel's at one side
+      // (HDGCompactConstraintSides()), as ConstructCCompensated() does. The
+      // hat dofs' -1 mark AssembleCtSubMatrix() leaves on a nonzero row is
+      // not set here; nothing distinguishes -1 from 0 (every reader asks
+      // == 1). Device-route audit, 2026-11-20: this was a host pass over
+      // every boundary element building a transformation each.
+      bool bdr_done = boundary_constraint_integs.empty();
+      if (interior_done && !bdr_done)
+      {
+         bdr_done = true;
+         for (size_t k = 0; k < boundary_constraint_integs.size() && bdr_done;
+              k++)
+         {
+            bdr_done = HDGNormalTraceJumpCanBatch(c_fes, fes,
+                                                  boundary_constraint_integs[k]);
+         }
+         std::vector<Array<int>> klist(boundary_constraint_integs.size());
+         for (int be = 0; be < mesh->GetNBE() && bdr_done; be++)
+         {
+            const int f = mesh->GetBdrElementFaceIndex(be);
+            int e1, e2;
+            mesh->GetFaceElements(f, &e1, &e2);
+            // GetBdrFaceTransformations() returns null on such a face (a
+            // periodic mesh's leftover boundary element), and the host pass
+            // skips it.
+            if (e2 >= 0) { continue; }
+            const int attr = mesh->GetBdrAttribute(be);
+            int n_on = 0;
+            for (size_t k = 0; k < boundary_constraint_integs.size(); k++)
+            {
+               const Array<int> *mk = boundary_constraint_integs_marker[k];
+               if (mk && (*mk)[attr-1] == 0) { continue; }
+               klist[k].Append(f);
+               n_on++;
+            }
+            if (n_on > 1) { bdr_done = false; }
+         }
+         if (bdr_done)
+         {
+            const int NE = mesh->GetNE();
+            const int NR = fes.GetFE(0)->GetDof() * fes.GetVDim();
+            Array<int> row(hat_offsets[NE]);
+            for (int el = 0; el < NE; el++)
+            {
+               int r = 0;
+               for (int i = hat_offsets[el]; i < hat_offsets[el+1]; i++)
+               {
+                  row[i] = (hat_dofs_marker[i] == 1) ? -1 : r++;
+               }
+            }
+            for (size_t k = 0; k < klist.size(); k++)
+            {
+               const Array<int> &flist = klist[k];
+               const int NB = flist.Size();
+               if (NB == 0) { continue; }
+               const int TRD = c_fes.GetFaceElement(flist[0])->GetDof()
+                               * c_fes.GetVDim();
+               Array<int> sides(NB), fo(2 * NB), h1(NB), h2(NB), fs1(NB);
+               sides = 0;
+               h2 = 0;
+               for (int fi = 0; fi < NB; fi++)
+               {
+                  int el1, el2;
+                  mesh->GetFaceElements(flist[fi], &el1, &el2);
+                  MFEM_ASSERT(hat_offsets[el1+1] - hat_offsets[el1] == NR,
+                              "an element's hat dofs are not its constraint rows");
+                  fo[fi] = Ct_offsets[flist[fi]];
+                  fo[fi + NB] = Ct_offsets[flist[fi] + 1];
+                  h1[fi] = hat_offsets[el1];
+                  fs1[fi] = Af_f_offsets[el1+1] - Af_f_offsets[el1];
+               }
+               Vector blocks;
+               HDGNormalTraceJumpBatched(c_fes, fes, *boundary_constraint_integs[k],
+                                         flist, sides, blocks);
+               HDGCompactConstraintSides(NB, 1, NR, TRD, mtol, blocks, fo, h1,
+                                         h2, fs1, row, Ct_data);
+            }
+         }
+      }
+
       if (interior_done)
       {
-         bool host_writes = !boundary_constraint_integs.empty();
+         bool host_writes = !bdr_done;
 #ifdef MFEM_USE_MPI
          if (c_pfes && c_pfes->GetParMesh()->GetNSharedFaces() > 0)
          {
@@ -3484,7 +3580,7 @@ void DarcyHybridization::ConstructC()
       }
 #endif
 
-      if (boundary_constraint_integs.size())
+      if (boundary_constraint_integs.size() && !(interior_done && bdr_done))
       {
          const FiniteElement *fe1, *fe2;
          const FiniteElement *face_el;
@@ -6487,7 +6583,6 @@ void DarcyHybridization::EnsureElementQuadratureTables(int &nq_out,
       rc.q_nq = nq;
       rc.q_dim = dim;
 
-      real_t *d_sh = rc.q_shape.HostWrite();
 
       // The REFERENCE shape, once: CalcShape() and not CalcPhysShape(),
       // because an L2 potential is map_type VALUE and the two then agree,
@@ -6495,15 +6590,8 @@ void DarcyHybridization::EnsureElementQuadratureTables(int &nq_out,
       // map_type divided by Trans.Weight() would need a table per element and
       // is refused by the vdim and dof-count conditions above being asked of
       // fes_p rather than of a general space.
-      {
-         Vector shape(nd);
-         const FiniteElement &fe = *fes_p.GetFE(0);
-         for (int q = 0; q < nq; q++)
-         {
-            fe.CalcShape(ir.IntPoint(q), shape);
-            for (int j = 0; j < nd; j++) { d_sh[q + nq*j] = shape(j); }
-         }
-      }
+      // Built on the device (HDGRuleShapes()).
+      HDGRuleShapes(*fes_p.GetFE(0), ir, &rc.q_shape);
 
       // The points and weights in a kernel where the mesh admits it, from the
       // elements' point matrices: on the host the same bits as the loop
@@ -6992,16 +7080,9 @@ void DarcyHybridization::EnsureFluxLawTables(int &nq_out) const
       { v->UseDevice(true); }
       // CalcShape(), as the integrator calls it for a scalar-valued flux
       // and the potential; both are VALUE-mapped, so one table each.
-      real_t *su = rc.fl_shape_u.HostWrite();
-      real_t *sp = rc.fl_shape_p.HostWrite();
-      Vector shu(nu), shp(nd);
-      for (int q = 0; q < nq; q++)
-      {
-         fe_u.CalcShape(ir.IntPoint(q), shu);
-         fe_p.CalcShape(ir.IntPoint(q), shp);
-         for (int j = 0; j < nu; j++) { su[q + nq*j] = shu(j); }
-         for (int j = 0; j < nd; j++) { sp[q + nq*j] = shp(j); }
-      }
+      // Built on the device (HDGRuleShapes()).
+      HDGRuleShapes(fe_u, ir, &rc.fl_shape_u);
+      HDGRuleShapes(fe_p, ir, &rc.fl_shape_p);
       // The points and weights as EnsureElementQuadratureTables() takes
       // them.
       if (HDGElementPointsOnDevice(*mesh))
@@ -7594,6 +7675,31 @@ bool DarcyHybridization::BuildFaceStabTables(bool recon) const
       rich_tr.reset(tc->Clone(trs_order));
    }
 
+   // **On the device** when every integrator that can apply passes
+   // HDGFaceStabTablesOnDevice(): the points, weights, physical points and
+   // shapes then come from HDGFaceStabTablesDevice(), with one
+   // transformation per (local face, orientation) slot instead of one per
+   // pair, and pass 1 asks each integrator's rule ONCE (HDGOneRule() is
+   // among the conditions) instead of building a transformation per pair to
+   // ask it. The host loop below stays for a velocity, a matrix
+   // coefficient, a coefficient only the host can evaluate (meq's
+   // FunctionCoefficient radius; a GridFunctionCoefficient of the
+   // coordinate field is the device one) and a geometry the device face
+   // maps do not take. Device-route audit, 2026-11-20.
+   bool dev = (dif_int && HDGFaceStabTablesOnDevice(*dif_int, fes_p));
+   if (!recon)
+   {
+      for (size_t i = 0; dev && i < boundary_constraint_pot_nonlin_integs.size();
+           i++)
+      {
+         const HDGDiffusionIntegrator *b =
+            HDGCallerStabilized(boundary_constraint_pot_nonlin_integs[i]);
+         dev = b && HDGFaceStabTablesOnDevice(*b, fes_p);
+      }
+   }
+   // The rule each integrator gives, asked of its first pair when dev.
+   std::map<const HDGDiffusionIntegrator*, const IntegrationRule*> rule_of;
+
    // Pass 1: which integrator applies to each pair, and one rule for all.
    std::vector<const HDGDiffusionIntegrator*> pdif(NP, nullptr);
    Array<int> faces;
@@ -7606,13 +7712,17 @@ bool DarcyHybridization::BuildFaceStabTables(bool recon) const
       for (int lf = 0; lf < nf; lf++)
       {
          const int f = faces[lf];
-         FaceElementTransformations *FTr = mesh->GetFaceElementTransformations(f);
+         // Elem2No without building the transformation: the face table's.
+         int fe1, fe2;
+         mesh->GetFaceElements(f, &fe1, &fe2);
+         FaceElementTransformations *FTr =
+            dev ? nullptr : mesh->GetFaceElementTransformations(f);
          const HDGDiffusionIntegrator *d = nullptr;
          // The reconstruction's local problem applies the INTERIOR integrator
          // on every face of the element, boundary faces included, and reads
          // no boundary integrator -- DarcyForm::ReconstructFluxAndPot()'s
          // `c_nlfi_p->AssembleHDGFaceGrad()` per face. Its table follows it.
-         if (FTr->Elem2No >= 0 || recon) { d = dif_int; }
+         if (fe2 >= 0 || recon) { d = dif_int; }
          else if (f_2_b.Size() > f && f_2_b[f] >= 0)
          {
             const int attr = mesh->GetBdrAttribute(f_2_b[f]);
@@ -7633,6 +7743,12 @@ bool DarcyHybridization::BuildFaceStabTables(bool recon) const
          if (fgeom == Geometry::INVALID) { fgeom = tr_fe.GetGeomType(); }
          else if (tr_fe.GetGeomType() != fgeom) { return false; }
          const IntegrationRule *ir = d->GetIntRule();
+         if (!ir && dev)
+         {
+            auto it = rule_of.find(d);
+            if (it != rule_of.end()) { ir = it->second; }
+            else { FTr = mesh->GetFaceElementTransformations(f); }
+         }
          if (!ir && recon)
          {
             ir = &d->GetHDGFaceIntRule(
@@ -7641,6 +7757,7 @@ bool DarcyHybridization::BuildFaceStabTables(bool recon) const
                     *FTr);
          }
          else if (!ir) { ir = &d->GetHDGFaceIntRule(tr_fe, el_fe, *FTr); }
+         if (dev) { rule_of[d] = ir; }
          if (!ir0) { ir0 = ir; }
          else if (ir != ir0) { return false; }
          pdif[nf * e + lf] = d;
@@ -7671,10 +7788,60 @@ bool DarcyHybridization::BuildFaceStabTables(bool recon) const
    t.sel = 0.;
 
    std::vector<std::array<int, 2>> fpairs(mesh->GetNumFaces(), {{-1, -1}});
+   if (dev)
+   {
+      // The topology on the host (integers, the one upload), the points on
+      // the device, grouped by integrator: each group's items go to their
+      // own pairs of the zeroed tables.
+      for (Vector *v : { &t.coord, &t.facew, &t.sdiff, &t.un, &t.sel })
+      {
+         v->UseDevice(true);
+         *v = 0.;
+      }
+      std::map<const HDGDiffusionIntegrator*, std::array<Array<int>, 3>> groups;
+      const FiniteElement *tr_fe0 = nullptr;
+      for (int e = 0; e < NE; e++)
+      {
+         GetElementFaces(e, faces);
+         for (int lf = 0; lf < nf; lf++)
+         {
+            const int p = nf * e + lf;
+            const int f = faces[lf];
+            t.el[p] = e;
+            t.face[p] = f;
+            t.active[p] = pdif[p] ? 1 : 0;
+            t.Eo[p] = t.Go[p] = t.Ho[p] = 0;
+            if (!pdif[p]) { continue; }
+            int fe1, fe2;
+            mesh->GetFaceElements(f, &fe1, &fe2);
+            const int side = (fe2 >= 0 && fe1 != e) ? 1 : 0;
+            t.Eo[p] = E_offsets[f] + (side ? nc * nd : 0);
+            t.Go[p] = G_offsets[f] + (side ? nc * nd : 0);
+            t.Ho[p] = H_offsets[f];
+            std::array<int, 2> &fp = fpairs[f];
+            if (fp[0] < 0) { fp[0] = p; }
+            else { fp[1] = p; }
+            std::array<Array<int>, 3> &g = groups[pdif[p]];
+            g[0].Append(f);
+            g[1].Append(side);
+            g[2].Append(p);
+            if (!tr_fe0) { tr_fe0 = c_fes.GetFaceElement(f); }
+         }
+      }
+      for (auto &g : groups)
+      {
+         HDGFaceStabTablesDevice(*g.first, fes_p, *ir0, g.second[0],
+                                 g.second[1], g.second[2], t.coord, t.facew,
+                                 t.sdiff, t.sel);
+      }
+      // The trace shapes at the rule's points: one reference table, built
+      // on the device (HDGRuleShapes()).
+      HDGRuleShapes(*tr_fe0, *ir0, &t.str);
+   }
    Vector nor(dim), vu(dim), nh(dim), ni(dim), shape(nd), X(dim), tsh(nc);
    DenseMatrix mq(dim);
    bool str_done = false;
-   for (int e = 0; e < NE; e++)
+   for (int e = 0; e < NE && !dev; e++)
    {
       GetElementFaces(e, faces);
       for (int lf = 0; lf < nf; lf++)
@@ -11288,8 +11455,110 @@ void DarcyHybridization::MultInvNL(int el, const Vector &bu_l,
    delete lop;
 }
 
+/** @brief MarkEmptyTraceRows() as one kernel over the faces: a face is live
+    when any entry of its Ct, G or H block is nonzero, and each of its @a nc
+    trace dofs (@a face_dofs, (NF*nc)) is marked 0 if it is, 1 if not.
+
+    The blocks are read where they are -- on the device after a seam or
+    batched gradient wrote them there -- so nothing crosses the bus per
+    gradient. @a face_dofs is BuildTraceHMap()'s, whose conditions make every
+    trace dof belong to exactly ONE face: each marker entry is written by one
+    thread, exactly once, and needs no prior fill. @a G and @a H may be empty
+    (no potential coupling, no H yet), and are then skipped as the host loop
+    skips them. A free function for the nvcc reason on
+    TransposeBlocksScaled(). */
+void HDGMarkEmptyTraceRows(int NF, int nc, const Array<int> &face_dofs,
+                           const Array<int> &Ct_off, const Vector &Ct,
+                           const Array<int> &G_off, const Vector &G,
+                           const Array<int> &H_off, const Vector &H,
+                           Array<int> &marker)
+{
+   const bool has_G = G.Size() > 0, has_H = H.Size() > 0;
+   const int *d_fd = face_dofs.Read();
+   const int *d_co = Ct_off.Read();
+   const real_t *d_ct = Ct.Read();
+   // Named above the kernel whether or not they are used: an extended lambda
+   // may not first-capture inside a branch (see the nvcc trap).
+   const int *d_go = has_G ? G_off.Read() : nullptr;
+   const real_t *d_g = has_G ? G.Read() : nullptr;
+   const int *d_ho = has_H ? H_off.Read() : nullptr;
+   const real_t *d_h = has_H ? H.Read() : nullptr;
+   // Which inputs were host-readable before the kernel's Read(): those are
+   // handed back host-readable after it (a flag update, no copy), because
+   // host face loops index Ct, its offsets, and on host routes G and H, raw
+   // -- CanBatchNPCTraversal()'s Ct_offsets.Last() faulted under
+   // Device("debug") on the first run without this. What was valid only on
+   // the device (a seam gradient's G and H) stays there: bringing it back
+   // is what this kernel exists to avoid, and its host readers sync for
+   // themselves (FaceBlocksToHost()).
+   const bool hv_co = Ct_off.GetMemory().HostIsValid();
+   const bool hv_ct = Ct.GetMemory().HostIsValid();
+   const bool hv_go = has_G && G_off.GetMemory().HostIsValid();
+   const bool hv_g = has_G && G.GetMemory().HostIsValid();
+   const bool hv_ho = has_H && H_off.GetMemory().HostIsValid();
+   const bool hv_h = has_H && H.GetMemory().HostIsValid();
+   int *d_m = marker.Write();
+   mfem::forall(NF, [=] MFEM_HOST_DEVICE (int f)
+   {
+      bool live = false;
+      for (int i = d_co[f]; i < d_co[f+1] && !live; i++)
+      {
+         if (d_ct[i] != 0.) { live = true; }
+      }
+      if (has_G)
+      {
+         for (int i = d_go[f]; i < d_go[f+1] && !live; i++)
+         {
+            if (d_g[i] != 0.) { live = true; }
+         }
+      }
+      if (has_H)
+      {
+         for (int i = d_ho[f]; i < d_ho[f+1] && !live; i++)
+         {
+            if (d_h[i] != 0.) { live = true; }
+         }
+      }
+      for (int k = 0; k < nc; k++) { d_m[d_fd[f*nc + k]] = live ? 0 : 1; }
+   });
+   if (hv_co) { Ct_off.HostRead(); }
+   if (hv_ct) { Ct.HostRead(); }
+   if (hv_go) { G_off.HostRead(); }
+   if (hv_g) { G.HostRead(); }
+   if (hv_ho) { H_off.HostRead(); }
+   if (hv_h) { H.HostRead(); }
+}
+
 void DarcyHybridization::MarkEmptyTraceRows() const
 {
+   // On the device when the trace space admits BuildTraceHMap()'s
+   // (face, local dof) map -- serial, one dof count a face, every dof on
+   // exactly one face, DIAG_ONE/ZERO, which is every configuration that
+   // reads this marker (Gradient::Mult() applies it under DIAG_ONE only) --
+   // and no prolongation to sum through. This runs once per matrix-free
+   // gradient, so the host loop below cost a download of Ct, G and H and a
+   // pass over every face each time (device-route audit, 2026-11-20). The
+   // host loop stays for what the map refuses: a nonconforming trace (the
+   // prolongation pass) and a non-uniform face, neither of which a batched
+   // route takes.
+   const Operator *P = ParallelC() ? c_fes.GetProlongationMatrix()
+                       : static_cast<const Operator*>(
+                          c_fes.GetConformingProlongation());
+   const TraceHMap *tm = P ? NULL : BuildTraceHMap();
+   if (tm && tm->ncdofs == c_fes.GetVSize()
+       && Ct_offsets.Size() == tm->NF + 1)
+   {
+      mf_diag_marker.SetSize(tm->ncdofs);
+      static const Array<int> no_off;
+      static const Vector no_data;
+      const bool g = G_data.Size() > 0, h = H_data.Size() > 0;
+      HDGMarkEmptyTraceRows(tm->NF, tm->nc, tm->face_dofs, Ct_offsets, Ct_data,
+                            g ? G_offsets : no_off, g ? G_data : no_data,
+                            h ? H_offsets : no_off, h ? H_data : no_data,
+                            mf_diag_marker);
+      return;
+   }
+
    // Ct, G and H are read raw below, after a gradient that may have written
    // them on the device; see FaceBlocksToHost().
    FaceBlocksToHost();
@@ -11341,9 +11610,6 @@ void DarcyHybridization::MarkEmptyTraceRows() const
    // the zeros. In parallel the assembled counterpart of this is
    // HypreParMatrix::EliminateZeroRows(), which is likewise a true-dof
    // operation.
-   const Operator *P = ParallelC() ? c_fes.GetProlongationMatrix()
-                       : static_cast<const Operator*>(
-                          c_fes.GetConformingProlongation());
    if (!P) { return; }
 
    Vector live_l(mf_diag_marker.Size()), live_t(P->Width());
@@ -15571,6 +15837,29 @@ bool DarcyHybridization::CanBatchReconstructTotalFlux(
    return true;
 }
 
+/** @brief @a parts laid end to end in @a out, which is already their total
+    size: one kernel per part, run where the parts are. A free function for
+    the nvcc reason on TransposeBlocksScaled(). */
+void HDGConcatBlocks(const std::vector<Vector> &parts, Vector &out)
+{
+   int total = 0;
+   for (const Vector &v : parts) { total += v.Size(); }
+   MFEM_VERIFY(out.Size() == total, "the parts' total is " << total
+               << ", not " << out.Size());
+   if (total == 0) { return; }
+   real_t *d_out = out.Write();
+   int off = 0;
+   for (const Vector &v : parts)
+   {
+      const int n = v.Size();
+      if (n == 0) { continue; }
+      const real_t *d_v = v.Read();
+      real_t *d_o = d_out + off;
+      mfem::forall(n, [=] MFEM_HOST_DEVICE (int i) { d_o[i] = d_v[i]; });
+      off += n;
+   }
+}
+
 bool DarcyHybridization::ReconstructTotalFluxBatched(const BlockVector &sol,
                                                      const Vector &x,
                                                      GridFunction &ut) const
@@ -15672,14 +15961,10 @@ bool DarcyHybridization::ReconstructTotalFluxBatched(const BlockVector &sol,
       const int N = NP + TRD;
       Pb.SetSize(N * N * total);
       Pb.UseDevice(true);
-      real_t *pp = Pb.HostWrite();
-      int off = 0;
-      for (int k = 0; k < nbi; k++)
-      {
-         const real_t *src = parts[k].HostRead();
-         for (int i = 0; i < parts[k].Size(); i++) { pp[off + i] = src[i]; }
-         off += parts[k].Size();
-      }
+      // Concatenated where the parts are -- on the device when
+      // HDGFaceSideBatched() put them there -- and not through a download,
+      // a host copy and an upload (device-route audit, 2026-11-20).
+      HDGConcatBlocks(parts, Pb);
    }
 
    // The face mass. MassIntegrator between the total flux's INTEGRAL-mapped
@@ -15730,20 +16015,20 @@ bool DarcyHybridization::ReconstructTotalFluxBatched(const BlockVector &sol,
                                              orderw + 2 * fe_ut.GetOrder());
    const int NQB = irb.GetNPoints(), NQM = irm.GetNPoints();
 
-   Vector wb(NQB), wm(NQM), su(NQB * ND), vb(NQB * NDUT * dim),
-          vm(NQM * NDUT * dim);
-   for (Vector *v : {&wb, &wm, &su, &vb, &vm}) { v->UseDevice(true); }
+   Vector wb(NQB), wm(NQM), su, vb(NQB * NDUT * dim), vm(NQM * NDUT * dim);
+   for (Vector *v : {&wb, &wm, &vb, &vm}) { v->UseDevice(true); }
+   // The flux shapes on the device (HDGRuleShapes()). The total flux space's
+   // VECTOR shapes (an H(div) element) are not among what HDGDeviceShapes()
+   // builds and stay a host reference table.
+   HDGRuleShapes(fe_u, irb, &su);
    {
       real_t *pwb = wb.HostWrite(), *pwm = wm.HostWrite();
-      real_t *psu = su.HostWrite(), *pvb = vb.HostWrite(), *pvm = vm.HostWrite();
-      Vector s(ND);
+      real_t *pvb = vb.HostWrite(), *pvm = vm.HostWrite();
       DenseMatrix v(NDUT, dim);
       for (int q = 0; q < NQB; q++)
       {
          const IntegrationPoint &ip = irb.IntPoint(q);
          pwb[q] = ip.weight;
-         fe_u.CalcShape(ip, s);
-         for (int i = 0; i < ND; i++) { psu[q + NQB * i] = s(i); }
          fe_ut.CalcVShape(ip, v);
          for (int d = 0; d < dim; d++)
             for (int a = 0; a < NDUT; a++) { pvb[q + NQB * (a + NDUT * d)] = v(a, d); }

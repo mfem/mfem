@@ -767,9 +767,44 @@ bool HDGCoefficientOnDevice(Coefficient *Q, const Mesh &mesh);
 bool HDGFaceWeightsOnDevice(const HDGDiffusionIntegrator &dif,
                             const FiniteElementSpace &el_fes);
 
+/** @brief Whether HDGFaceStabTablesDevice() can tabulate @a dif's face points
+    on the device: the face geometry HDGFaceWeightsOnDevice() needs
+    (HDGFaceGeometryOnDevice()), one rule for every face (one element
+    geometry, one order, nodes of one order), VALUE-mapped elements, no
+    velocity and no matrix coefficient, and no coefficient or one
+    HDGCoefficientOnDevice() takes. The stabilization object is not read: the
+    tables hold what the caller's stabilization is evaluated FROM. */
+bool HDGFaceStabTablesOnDevice(const HDGDiffusionIntegrator &dif,
+                               const FiniteElementSpace &el_fes);
+
+/** @brief The state-independent per-point quantities of the caller's face
+    stabilization seam (DarcyHybridization::CanBatchFaceStabilization()), for
+    one-sided face items, on the device.
+
+    Item k is side @a sides[k] of face @a faces[k], integrated at @a ir, and
+    its values go to pair @a item_pair[k] of the caller's tables:
+    `coord[c + dim*(q + nq*p)]` the physical point (the side's element map at
+    its own reference point), `facew[q + nq*p]` = ip.weight |n|,
+    `sdiff[q + nq*p]` = wq beta / facew with wq = (ip.weight / |J_e|) Q n.n,
+    and `sel[q + nq*(i + nd*p)]` the element shapes there. These are
+    DarcyHybridization::BuildFaceStabTables()' host expressions in its order
+    (the normal and the element Jacobian summed as
+    IsoparametricTransformation sums them), with no transformation built per
+    item. Entries of pairs not listed are left as they are. @a dif must pass
+    HDGFaceStabTablesOnDevice(); with no velocity the normal velocity is zero
+    and is not written. */
+void HDGFaceStabTablesDevice(const HDGDiffusionIntegrator &dif,
+                             const FiniteElementSpace &el_fes,
+                             const IntegrationRule &ir,
+                             const Array<int> &faces, const Array<int> &sides,
+                             const Array<int> &item_pair,
+                             Vector &coord, Vector &facew, Vector &sdiff,
+                             Vector &sel);
+
 /** @brief Whether HDGElementMassBatched() weighs @a bfi's points on the
-    device: no coefficient, or a scalar one HDGCoefficientOnDevice() takes,
-    with the determinants from HDGElementGeometry. A vector or matrix
+    device: no coefficient, or a scalar one HDGCoefficientOnDevice() takes, or
+    a VectorConstantCoefficient or MatrixConstantCoefficient, with the
+    determinants from HDGElementGeometry. A varying vector or matrix
     coefficient, or any other scalar one, is evaluated on the host.
 
     **And a QuadratureFunctionCoefficient** -- alone or as a factor of a
@@ -863,7 +898,13 @@ bool HDGElementDivCanBatch(const FiniteElementSpace &trial_fes,
 
     Columns are field-outermost -- column `k*trial_dofs + a` is component k of
     trial dof a -- which is DenseMatrix::GradToDiv()'s own layout and
-    Ordering::byNODES's, so the caller's element vdofs index it directly. */
+    Ordering::byNODES's, so the caller's element vdofs index it directly.
+
+    Weighed on the device when the mesh is 2-D or 3-D in its own dimension,
+    the test space VALUE-mapped, and the integrator carries no coefficient or
+    one HDGCoefficientOnDevice() takes at the integrator's rule (a
+    QuadratureFunctionCoefficient at that rule included); otherwise per
+    element on the host. */
 void HDGElementDivBatched(const FiniteElementSpace &trial_fes,
                           const FiniteElementSpace &test_fes,
                           const Array<BilinearFormIntegrator*> &integs,
@@ -1888,6 +1929,69 @@ void HDGNLFaceResidualBatched(
    const Array<int> &face_list,
    const Vector &el_state, const Vector &tr_state,
    Vector &r_el, Vector &r_tr, ParMesh *pmesh = NULL);
+
+/** @brief Whether HDGDeviceShapes() builds @a fe's tables on the device.
+
+    The scalar nodal families the HDG device routes read: L2 and H1 on a
+    segment, a square and a cube with a nodal (barycentric) 1D basis -- every
+    BasisType but Positive and IntegratedGLL -- L2 and H1 on a triangle and a
+    tetrahedron, and the fixed linear and multilinear elements a mesh without
+    nodes is mapped by (Linear1D/2D/3D, BiLinear2D, TriLinear3D). */
+bool HDGDeviceShapesCanBuild(const FiniteElement &fe);
+
+/** @brief @a fe's shapes, and optionally their reference derivatives, at
+    @a NS sets of @a NQ reference points each, computed ON THE DEVICE.
+
+    @a pts is (dim, NQ, NS), `pts[c + dim*(q + NQ*s)]`, dim = fe.GetDim().
+    @a shape, when given, becomes (NQ, ND, NS), `shape[q + NQ*(i + ND*s)]`;
+    @a dshape, when given, (NQ, ND, dim, NS), `dshape[q + NQ*(i + ND*(d +
+    dim*s))]` -- the layouts the batched kernels' tables already use, so a
+    slot-per-set table is one call.
+
+    The arithmetic is MFEM's own, in its order: Poly_1D::Basis::Eval()'s
+    barycentric formula on the 1D nodes Poly_1D::GetPoints() gives (the
+    weights formed as its constructor forms them), the tensor products as the
+    L2/H1 elements form them, and for a simplex the Chebyshev products at the
+    element's nodes factored by kernels::LUFactor() -- the arithmetic of
+    LUFactors::Factor() without LAPACK -- and solved per point by
+    kernels::LSolve()/USolve(). So on the host, in a build without LAPACK,
+    the tables are CalcShape()'s and CalcDShape()'s bits; on a GPU, or with
+    a LAPACK factorisation on the host side, they agree to round-off. Only
+    configuration is uploaded (the 1D nodes, a simplex's node coordinates);
+    the device route's "the CPU is a potato" rule. @a fe must pass
+    HDGDeviceShapesCanBuild(). */
+void HDGDeviceShapes(const FiniteElement &fe, int NQ, int NS,
+                     const Vector &pts, Vector *shape, Vector *dshape = NULL);
+
+/// The points of @a ir as @a pts for HDGDeviceShapes(), (dim, NQ).
+void HDGRulePoints(const IntegrationRule &ir, int dim, Vector &pts);
+
+/** @brief @a fe's shapes (NQ, ND) and derivatives (NQ, ND, dim) at the
+    points of @a ir: HDGDeviceShapes() when HDGDeviceShapesCanBuild(), and
+    CalcShape()/CalcDShape() on the host, in the same layouts, for an element
+    it does not build (an RT space's vector shapes are not among what this
+    serves). Either may be null. */
+void HDGRuleShapes(const FiniteElement &fe, const IntegrationRule &ir,
+                   Vector *shape, Vector *dshape = NULL);
+
+/** @brief The reference points, in an element of geometry @a egeom, of the
+    face rule @a face_ir seen from each of @a slots -- a slot being a side's
+    `local_face_id * 64 + orientation`, the info word Mesh::FaceInformation
+    carries -- computed ON THE DEVICE, as @a pts (dim, NQ, NS) for
+    HDGDeviceShapes().
+
+    These are the points FaceElementTransformations::GetElement1IntPoint() /
+    GetElement2IntPoint() give a side with that info, by the same
+    arithmetic: Mesh::GetLocalSegToTriTransformation(),
+    GetLocalSegToQuadTransformation(), GetLocalTriToTetTransformation() or
+    GetLocalQuadToHexTransformation()'s point matrix (configuration, from the
+    reference vertices and the orientation tables) applied to the face's
+    linear element's shapes in kernels::Mult()'s order. So on the host they
+    are those points' bits. Triangles, squares, tetrahedra and cubes;
+    conforming faces only (a nonconforming slave's point matrix is not a
+    function of the slot). */
+void HDGFaceSlotPoints(Geometry::Type egeom, const Array<int> &slots,
+                       const IntegrationRule &face_ir, Vector &pts);
 
 }
 
