@@ -2890,6 +2890,37 @@ TEST_CASE("A per-element stabilization's gradient gives the Newton step "
    REQUIRE(r.worst_list == 0.0);
 }
 
+/// The reconstruction's tangent on the batched route under Device("debug");
+/// see test_darcy_plain_npc.cpp.
+TEST_CASE("The reconstruction's tangent meets its central difference under "
+          "a device", "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   const bool refine = GENERATE(false, true);
+   const real_t c2 = GENERATE(0.0, 0.3);
+   CAPTURE(order, refine, c2);
+   const darcy_plain_npc::TangentOutcome r =
+      darcy_plain_npc::Tangent(order, Element::TRIANGLE, true, c2, refine);
+   CAPTURE(r.took, r.err_state, r.scale_state, r.zero_worst, r.zero_scale);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.took);
+   REQUIRE(r.err_fd.size() == 2);
+   for (size_t i = 0; i < r.err_fd.size(); i++)
+   {
+      CAPTURE(i, r.err_fd[i], r.spread[i], r.err_ctrl[i]);
+      REQUIRE(r.err_fd[i] <= 1e-8);
+      REQUIRE(r.err_fd[i] <= r.spread[i]);
+      REQUIRE(r.err_ctrl[i] >= 0.1);
+   }
+   REQUIRE(r.scale_state > 1e-3);
+   REQUIRE(r.err_state <= 1e-11 * r.scale_state);
+   if (c2 == 0.0)
+   {
+      REQUIRE(r.zero_scale > 1e-3);
+      REQUIRE(r.zero_worst <= 1e-11 * r.zero_scale);
+   }
+}
+
 /// meq's request (4) under Device("debug"); see test_darcy_plain_npc.cpp.
 TEST_CASE("The batched reconstruction takes a stabilization frozen as data "
           "under a device", "[DebugDevice]")

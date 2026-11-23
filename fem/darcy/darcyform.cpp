@@ -1523,6 +1523,78 @@ void DarcyForm::ReconstructTotalFlux(const BlockVector &sol,
    ReconstructTotalFluxOn(sol, sol_r, ut, nullptr, nullptr);
 }
 
+void DarcyForm::MakeTotalFluxSpace(GridFunction &ut) const
+{
+   if (ut.FESpace()) { return; }
+   const int neq = fes_p->GetVDim();
+   Mesh *mesh = fes_u->GetMesh();
+   const int dim = fes_u->GetMesh()->Dimension();
+   const FiniteElementCollection *u_coll = fes_u->FEColl();
+   int ut_order = u_coll->GetOrder();
+   if (dynamic_cast<const RT_FECollection*>(u_coll)
+       || dynamic_cast<const BrokenRT_FECollection*>(u_coll)) { ut_order--; }
+   FiniteElementCollection *ut_coll = new RT_FECollection(ut_order, dim);
+   FiniteElementSpace *ut_space = NULL;
+#ifdef MFEM_USE_MPI
+   ParMesh *pmesh = dynamic_cast<ParMesh*>(mesh);
+   if (pmesh)
+   {
+      ut_space = new ParFiniteElementSpace(pmesh, ut_coll, neq);
+   }
+   else
+#endif //MFEM_USE_MPI
+   {
+      ut_space = new FiniteElementSpace(mesh, ut_coll, neq);
+   }
+
+   ut.SetSpace(ut_space);
+   ut.MakeOwner(ut_coll);
+   // Defined everywhere: a restricted call writes only its own elements.
+   ut = 0.0;
+}
+
+bool DarcyForm::TotalFluxLawIsIdentity() const
+{
+   // ReconstructTotalFluxOn()'s choice of law, asked the same way.
+   if (M_p && M_p->GetDBFI())
+   {
+      for (BilinearFormIntegrator *dbfi : *M_p->GetDBFI())
+      {
+         if (dynamic_cast<ConvectionIntegrator*>(dbfi)
+             || dynamic_cast<ConservativeConvectionIntegrator*>(dbfi))
+         { return false; }
+      }
+   }
+   else if (Mnl_p && Mnl_p->GetDNFI())
+   {
+      for (NonlinearFormIntegrator *dnfi : *Mnl_p->GetDNFI())
+      {
+         if (dynamic_cast<ConvectionIntegrator*>(dnfi)
+             || dynamic_cast<ConservativeConvectionIntegrator*>(dnfi)
+             || dynamic_cast<HyperbolicFormIntegrator*>(dnfi))
+         { return false; }
+      }
+   }
+   return true;
+}
+
+bool DarcyForm::TotalFluxLawIsAffine() const
+{
+   if (M_p && M_p->GetDBFI()) { return true; }
+   if (Mnl_p && Mnl_p->GetDNFI())
+   {
+      for (NonlinearFormIntegrator *dnfi : *Mnl_p->GetDNFI())
+      {
+         // The first convective integrator decides the law, as there.
+         if (dynamic_cast<ConvectionIntegrator*>(dnfi)
+             || dynamic_cast<ConservativeConvectionIntegrator*>(dnfi))
+         { return true; }
+         if (dynamic_cast<HyperbolicFormIntegrator*>(dnfi)) { return false; }
+      }
+   }
+   return true;
+}
+
 void DarcyForm::ReconstructTotalFluxOn(const BlockVector &sol,
                                        const Vector &sol_r, GridFunction &ut,
                                        const Array<int> *face_list,
@@ -1543,33 +1615,7 @@ void DarcyForm::ReconstructTotalFluxOn(const BlockVector &sol,
                << "; reconstruction needs them equal");
 
    // automatically set up the finite element space
-   if (!ut.FESpace())
-   {
-      Mesh *mesh = fes_u->GetMesh();
-      const int dim = fes_u->GetMesh()->Dimension();
-      const FiniteElementCollection *u_coll = fes_u->FEColl();
-      int ut_order = u_coll->GetOrder();
-      if (dynamic_cast<const RT_FECollection*>(u_coll)
-          || dynamic_cast<const BrokenRT_FECollection*>(u_coll)) { ut_order--; }
-      FiniteElementCollection *ut_coll = new RT_FECollection(ut_order, dim);
-      FiniteElementSpace *ut_space = NULL;
-#ifdef MFEM_USE_MPI
-      ParMesh *pmesh = dynamic_cast<ParMesh*>(mesh);
-      if (pmesh)
-      {
-         ut_space = new ParFiniteElementSpace(pmesh, ut_coll, neq);
-      }
-      else
-#endif //MFEM_USE_MPI
-      {
-         ut_space = new FiniteElementSpace(mesh, ut_coll, neq);
-      }
-
-      ut.SetSpace(ut_space);
-      ut.MakeOwner(ut_coll);
-      // Defined everywhere: a restricted call writes only its own elements.
-      ut = 0.0;
-   }
+   MakeTotalFluxSpace(ut);
 
    VectorCoefficient *vel = NULL;
    const FluxFunction *flux_fun = NULL;
@@ -1677,6 +1723,17 @@ void DarcyForm::ReconstructFluxAndPotOn(const BlockVector &sol,
                                         const Array<int> *elem_list,
                                         ReconFreeze *freeze,
                                         DarcyFluxLawSeam *law) const
+{
+   ReconstructFluxAndPotOn(sol, ut, u, p, tr, elem_list, freeze, law, nullptr);
+}
+
+void DarcyForm::ReconstructFluxAndPotOn(const BlockVector &sol,
+                                        const GridFunction &ut, GridFunction &u,
+                                        GridFunction &p, GridFunction &tr,
+                                        const Array<int> *elem_list,
+                                        ReconFreeze *freeze,
+                                        DarcyFluxLawSeam *law,
+                                        ReconTangent *tangent) const
 {
    if (!hybridization) { return; }
 
@@ -1985,7 +2042,7 @@ void DarcyForm::ReconstructFluxAndPotOn(const BlockVector &sol,
                         : nullptr;
    reconstruction->ReconstructFluxAndPot(*hybridization, pc, ut, u, p, tr,
                                          &Mp_nl_lift, frozen, elem_list, freeze,
-                                         law);
+                                         law, tangent);
 }
 
 namespace
@@ -2007,6 +2064,8 @@ namespace
 struct ReconstructWorkspace
 {
    DenseMatrix elmat, Mu_z, Mp_z, B_z, Ct_f, Ct_fz, DEGH_f, D_fz, Mp_k, P_lift;
+   /// ReconstructTangent()'s A_tau(dtau): the constraint's blocks alone.
+   DenseMatrix Atau;
    /// The accumulator the reentrant ComputeElementMatrix() needs when a form
    /// carries more than one domain integrator; untouched when it carries one.
    DenseMatrix ce_work;
@@ -2067,8 +2126,24 @@ struct ReconstructWorkspace
 struct DarcyForm::ReconFreeze
 {
    bool capture = true;
-   struct Rec { DenseMatrix elmat; Vector g_e; };
+   /** ReconstructTangent()'s replay: the potential constraint's blocks, as
+       the swapped-in dtau stabilization assembles them, applied to the
+       element's own local solution at the state and moved across. */
+   bool tangent = false;
+   /// @a y0: the element's own local solution, taken on the capturing pass.
+   struct Rec { DenseMatrix elmat; Vector g_e; Vector y0; };
    std::map<int, Rec> rec;
+};
+
+/** ReconstructTangent()'s batched directions: each one's total flux, its
+    potential, its outputs, and dtau at the reconstruction table's points.
+    @a declined is set where the batched route will not take them, so the
+    caller can fall back having written nothing it does not overwrite. */
+struct DarcyForm::ReconTangent
+{
+   std::vector<DarcyTangentDirection> *dirs = nullptr;
+   const std::vector<Vector> *dtau_r = nullptr;
+   bool declined = false;
 };
 
 void DarcyForm::ReconstructFluxAndPot(const DarcyHybridization &h,
@@ -2079,7 +2154,8 @@ void DarcyForm::ReconstructFluxAndPot(const DarcyHybridization &h,
                                       const FrozenDualFluxCoefficient *frozen,
                                       const Array<int> *elem_list,
                                       ReconFreeze *freeze,
-                                      DarcyFluxLawSeam *law)
+                                      DarcyFluxLawSeam *law,
+                                      ReconTangent *tangent)
 const
 {
    MFEM_VERIFY(!freeze || elem_list, "a frozen reconstruction needs a list");
@@ -2149,6 +2225,18 @@ const
    // per-element route, and under AssemblyMode::Serial the exact one.
    // A list, or a frozen pass, takes the per-element route: the batched one
    // is a whole-mesh pass and holds nothing per element.
+   if (tangent)
+   {
+      // The batched tangent, or nothing: its caller falls back to the
+      // per-element tangent as a whole.
+      if (frozen || elem_list ||
+          !ReconstructFluxAndPotBatched(h, pc, ut, u, p, tr, Mp_nl, frozen,
+                                        law, tangent))
+      {
+         tangent->declined = true;
+      }
+      return;
+   }
    if (!elem_list &&
        ReconstructFluxAndPotBatched(h, pc, ut, u, p, tr, Mp_nl, frozen, law))
    {
@@ -2239,6 +2327,13 @@ const
       const int elmat_h = elmat_w;
       w.elmat.SetSize(elmat_h, elmat_w);
       w.elmat = 0.;
+      // ReconstructTangent()'s replay; see ReconFreeze::tangent.
+      const bool tangent_pass = freeze && freeze->tangent && !freeze->capture;
+      if (tangent_pass)
+      {
+         w.Atau.SetSize(elmat_h, elmat_w);
+         w.Atau = 0.;
+      }
 
       w.rhs.SetSize(elmat_h);
       w.rhs = 0.;
@@ -2466,6 +2561,17 @@ const
             w.elmat.CopyMN(w.DEGH_f, ndof_tr_f, ndof_p, ndof_p, 0, off_tr, ndof_u);
             w.elmat.CopyMN(w.DEGH_f, ndof_tr_f, ndof_tr_f, ndof_p, ndof_p, off_tr,
                            off_tr);
+            if (tangent_pass)
+            {
+               // Assembled with the direction's dtau swapped in, so these
+               // blocks are A_tau(dtau): the face terms are linear in the
+               // stabilization and carry nothing else.
+               w.Atau.AddMatrix(w.D_fz, ndof_u, ndof_u);
+               w.Atau.CopyMN(w.DEGH_f, ndof_p, ndof_tr_f, 0, ndof_p, ndof_u, off_tr);
+               w.Atau.CopyMN(w.DEGH_f, ndof_tr_f, ndof_p, ndof_p, 0, off_tr, ndof_u);
+               w.Atau.CopyMN(w.DEGH_f, ndof_tr_f, ndof_tr_f, ndof_p, ndof_p,
+                             off_tr, off_tr);
+            }
          }
 
          // rhs
@@ -2685,6 +2791,33 @@ const
          }
       }
 
+      if (tangent_pass)
+      {
+         // - A_tau(dtau) y0, moved across. The closure rows are the
+         // closure's, which carries no tau, so A_tau's rows there go; in
+         // double under SetLocalRefinement(), as the load is.
+         const Vector &y0 = freeze->rec.at(z).y0;
+         MFEM_ASSERT(y0.Size() == elmat_w, "element " << z << "'s state solution");
+         for (int e = 0; e < neq; e++) { w.Atau.SetRow(ndof_u + e * ndof_p_s, 0.); }
+         for (int i = 0; i < elmat_h; i++)
+         {
+            if (refine)
+            {
+               double a = 0.0;
+               for (int j = 0; j < elmat_w; j++)
+               { a += double(w.Atau(i, j)) * double(y0(j)); }
+               w.rhs_d[i] -= a;
+               w.rhs(i) = real_t(w.rhs_d[i]);
+            }
+            else
+            {
+               real_t a = 0.0;
+               for (int j = 0; j < elmat_w; j++) { a += w.Atau(i, j) * y0(j); }
+               w.rhs(i) -= a;
+            }
+         }
+      }
+
       // LU decompose
       if (freeze)
       {
@@ -2717,6 +2850,9 @@ const
          w.inv.Mult(w.res, w.cor);
          sol += w.cor;
       }
+      // The element's own local solution at the state, for a tangent's
+      // replay: its own trace on its faces, which the scatter may overwrite.
+      if (freeze && freeze->capture) { freeze->rec.at(z).y0 = sol; }
    };
 
    // ------------------------------------------------------------------
@@ -2951,6 +3087,180 @@ MFEM_HOST_DEVICE inline real_t HDGReconSignedAt(const real_t *v, int j)
    return (j >= 0) ? v[j] : -v[-1 - j];
 }
 
+/** @brief HDGReconAssemble()'s RIGHT-HAND SIDE alone, for elements
+    [@a z0, @a z0 + @a nc): the closure's element average of @a pc, the
+    divergence rows from @a ut, the face rows <ut . n, mu>, and a frozen law's
+    load @a Gu if it has entries. ReconstructTangent() forms each direction's
+    load with it, against the state's matrices. */
+void HDGReconRHS(int z0, int nc, int NU, int NP, int NFE, int TRD, int TRUT,
+                 int NDUT, int NPC, const Array<int> &side,
+                 int NQE, const Vector &we, const Vector &phe,
+                 const Vector &dve, const Vector &dete,
+                 int NQF, const Vector &wf, const Vector &trf,
+                 const Vector &utf,
+                 int NQC, const Vector &wc, const Vector &pcc,
+                 const Vector &detc,
+                 const Array<int> &ut_evd, const Array<int> &ut_fvd,
+                 const Array<int> &pc_vd, const Vector &ut, const Vector &pc,
+                 const Vector &Gu, Vector &rhs)
+{
+   const int nu = NU, np = NP, nfe = NFE, trd = TRD, ndut = NDUT, npc = NPC;
+   const int trut = TRUT;
+   const int N = NU + NP + NFE * TRD;
+   const int nqe = NQE, nqf = NQF, nqc = NQC, zb = z0;
+   const int *d_side = side.Read();
+   const real_t *d_we = we.Read(), *d_wf = wf.Read(), *d_wc = wc.Read();
+   const auto d_phe = Reshape(phe.Read(), NQE, NP);
+   const auto d_dve = Reshape(dve.Read(), NQE, NDUT);
+   const auto d_trf = Reshape(trf.Read(), NQF, TRD);
+   const auto d_utf = Reshape(utf.Read(), NQF, TRUT);
+   const auto d_pcc = Reshape(pcc.Read(), NQC, NPC);
+   const real_t *d_dete = dete.Read(), *d_detc = detc.Read();
+   const int *d_utevd = ut_evd.Read(), *d_utfvd = ut_fvd.Read();
+   const int *d_pcvd = pc_vd.Read();
+   const real_t *d_ut = ut.Read(), *d_pc = pc.Read();
+   // A frozen law's load per element, NU each, or nothing.
+   const real_t *d_g = Gu.Size() ? Gu.Read() : nullptr;
+   real_t *d_r = rhs.Write();
+
+   // The RIGHT-HAND SIDE, one thread per entry.
+   mfem::forall(nc * N, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int r = idx % N, c = idx / N;
+      const int z = zb + c;
+      real_t v = 0.0;
+      if (r == nu)
+      {
+         const int *pv = d_pcvd + npc * z;
+         for (int q = 0; q < nqc; q++)
+         {
+            const real_t w = d_wc[q] * d_detc[q + nqc * z];
+            real_t val = 0.0;
+            for (int i = 0; i < npc; i++)
+            {
+               val += d_pcc(q, i) * HDGReconSignedAt(d_pc, pv[i]);
+            }
+            v += val * w;
+         }
+      }
+      else if (r > nu && r < nu + np)
+      {
+         // (div u*_t, w), VectorDomainLFIntegrator's arithmetic.
+         const int i = r - nu;
+         const int *tv = d_utevd + ndut * z;
+         for (int q = 0; q < nqe; q++)
+         {
+            real_t s = 0.0;
+            for (int a = 0; a < ndut; a++)
+            {
+               s += d_dve(q, a) * HDGReconSignedAt(d_ut, tv[a]);
+            }
+            const real_t det = d_dete[q + nqe * z];
+            const real_t cf = det * (s / det);
+            v += d_we[q] * cf * d_phe(q, i);
+         }
+      }
+      else if (r >= nu + np)
+      {
+         // <u*_t . n, mu>, negated on the face's second side.
+         const int j = (r - nu - np) / trd, l = (r - nu - np) % trd;
+         const int k = nfe * z + j;
+         const int *fv = d_utfvd + trut * k;
+         const real_t sgn = d_side[k] ? -1.0 : 1.0;
+         for (int q = 0; q < nqf; q++)
+         {
+            real_t s = 0.0;
+            for (int a = 0; a < trut; a++)
+            {
+               s += d_utf(q, a) * HDGReconSignedAt(d_ut, fv[a]);
+            }
+            const real_t w = d_wf[q] * s;
+            v += sgn * (w * d_trf(q, l));
+         }
+      }
+      else if (r < nu && d_g)
+      {
+         // A frozen law's value at zero flux, moved across: -(g, v).
+         v = -d_g[r + nu * z];
+      }
+      d_r[r + N * c] = v;
+   });
+}
+
+/** @brief ReconstructTangent()'s `- A_tau(dtau) y0` on elements
+    [@a z0, @a z0 + @a nc): @a Pt the chunk's one-sided potential face
+    blocks at dtau (HDGFaceSideBatched()'s layout, item nfe c + j), @a y0 the
+    chunk's local solutions at the state, subtracted from @a rhs entry by
+    entry as HDGReconAssemble() places the blocks -- the flux rows carry
+    none, and the closure row is the closure's. With @a lo, the load is the
+    pair (@a rhs, @a lo) of HDGReconLoadDouble(), and the product is
+    accumulated and subtracted in double before the pair is re-split. */
+void HDGReconTauApply(int nc, int NU, int NP, int NFE, int TRD,
+                      const Vector &Pt, const Vector &y0, Vector &rhs,
+                      Vector *lo)
+{
+   const int nu = NU, np = NP, nfe = NFE, trd = TRD;
+   const int N = NU + NP + NFE * TRD, NPT = NP + TRD;
+   const real_t *d_P = Pt.Read(), *d_y = y0.Read();
+   real_t *d_r = rhs.ReadWrite();
+   real_t *d_lo = lo ? lo->ReadWrite() : nullptr;
+   mfem::forall(nc * N, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int r = idx % N, c = idx / N;
+      if (r <= nu) { return; }
+      const real_t *y = d_y + N * c;
+      double a = 0.0;
+      real_t ar = 0.0;
+      if (r < nu + np)
+      {
+         const int ai = r - nu;
+         for (int j = 0; j < nfe; j++)
+         {
+            const real_t *B = d_P + NPT * NPT * (nfe * c + j);
+            for (int i = 0; i < np; i++)
+            {
+               const real_t b = B[ai + NPT * i], yv = y[nu + i];
+               if (d_lo) { a += double(b) * double(yv); }
+               else { ar += b * yv; }
+            }
+            for (int l = 0; l < trd; l++)
+            {
+               const real_t b = B[ai + NPT * (np + l)];
+               const real_t yv = y[nu + np + trd * j + l];
+               if (d_lo) { a += double(b) * double(yv); }
+               else { ar += b * yv; }
+            }
+         }
+      }
+      else
+      {
+         const int j = (r - nu - np) / trd, l = (r - nu - np) % trd;
+         const real_t *B = d_P + NPT * NPT * (nfe * c + j);
+         for (int i = 0; i < np; i++)
+         {
+            const real_t b = B[(np + l) + NPT * i], yv = y[nu + i];
+            if (d_lo) { a += double(b) * double(yv); }
+            else { ar += b * yv; }
+         }
+         for (int m = 0; m < trd; m++)
+         {
+            const real_t b = B[(np + l) + NPT * (np + m)];
+            const real_t yv = y[nu + np + trd * j + m];
+            if (d_lo) { a += double(b) * double(yv); }
+            else { ar += b * yv; }
+         }
+      }
+      if (d_lo)
+      {
+         const double v = double(d_r[idx]) + double(d_lo[idx]) - a;
+         const real_t h = real_t(v);
+         d_r[idx] = h;
+         d_lo[idx] = real_t(v - double(h));
+      }
+      else { d_r[idx] -= ar; }
+   });
+}
+
 /** @brief Assemble the local problems of elements [@a z0, @a z0 + @a nc) of
     DarcyForm::ReconstructFluxAndPotBatched() into @a A (N x N each,
     column-major) and @a rhs, in the per-element route's order of writes.
@@ -2972,29 +3282,16 @@ void HDGReconAssemble(int z0, int nc, int NU, int NP, int NFE, int TRD,
                       const Vector &pc, const Vector &Gu, DenseTensor &A,
                       Vector &rhs)
 {
-   const int nu = NU, np = NP, nfe = NFE, trd = TRD, ndut = NDUT, npc = NPC;
-   const int trut = TRUT;
+   const int nu = NU, np = NP, nfe = NFE, trd = TRD;
    const int N = NU + NP + NFE * TRD, NPT = NP + TRD;
-   const int nqe = NQE, nqf = NQF, nqc = NQC, zb = z0;
+   const int nqc = NQC, zb = z0;
    const bool pot = have_pot;
    const real_t *d_Mu = Mu.Read(), *d_Bd = Bd.Read(), *d_Ct = Ct.Read();
    const real_t *d_Pf = pot ? Pf.Read() : nullptr;
-   const int *d_side = side.Read();
-   const real_t *d_we = we.Read(), *d_wf = wf.Read(), *d_wc = wc.Read();
-   const auto d_phe = Reshape(phe.Read(), NQE, NP);
-   const auto d_dve = Reshape(dve.Read(), NQE, NDUT);
-   const auto d_trf = Reshape(trf.Read(), NQF, TRD);
-   const auto d_utf = Reshape(utf.Read(), NQF, TRUT);
+   const real_t *d_wc = wc.Read();
    const auto d_phc = Reshape(phc.Read(), NQC, NP);
-   const auto d_pcc = Reshape(pcc.Read(), NQC, NPC);
-   const real_t *d_dete = dete.Read(), *d_detc = detc.Read();
-   const int *d_utevd = ut_evd.Read(), *d_utfvd = ut_fvd.Read();
-   const int *d_pcvd = pc_vd.Read();
-   const real_t *d_ut = ut.Read(), *d_pc = pc.Read();
+   const real_t *d_detc = detc.Read();
    real_t *d_A = A.Write();
-   // A frozen law's load per element, NU each, or nothing.
-   const real_t *d_g = Gu.Size() ? Gu.Read() : nullptr;
-   real_t *d_r = rhs.Write();
 
    // The MATRIX, one thread per entry. Each entry belongs to exactly one block
    // of the local problem, and the thread finds which and computes it in the
@@ -3069,68 +3366,9 @@ void HDGReconAssemble(int z0, int nc, int NU, int NP, int NFE, int TRD,
       d_A[r + N * cl + N * N * c] = v;
    });
 
-   // The RIGHT-HAND SIDE, one thread per entry.
-   mfem::forall(nc * N, [=] MFEM_HOST_DEVICE (int idx)
-   {
-      const int r = idx % N, c = idx / N;
-      const int z = zb + c;
-      real_t v = 0.0;
-      if (r == nu)
-      {
-         const int *pv = d_pcvd + npc * z;
-         for (int q = 0; q < nqc; q++)
-         {
-            const real_t w = d_wc[q] * d_detc[q + nqc * z];
-            real_t val = 0.0;
-            for (int i = 0; i < npc; i++)
-            {
-               val += d_pcc(q, i) * HDGReconSignedAt(d_pc, pv[i]);
-            }
-            v += val * w;
-         }
-      }
-      else if (r > nu && r < nu + np)
-      {
-         // (div u*_t, w), VectorDomainLFIntegrator's arithmetic.
-         const int i = r - nu;
-         const int *tv = d_utevd + ndut * z;
-         for (int q = 0; q < nqe; q++)
-         {
-            real_t s = 0.0;
-            for (int a = 0; a < ndut; a++)
-            {
-               s += d_dve(q, a) * HDGReconSignedAt(d_ut, tv[a]);
-            }
-            const real_t det = d_dete[q + nqe * z];
-            const real_t cf = det * (s / det);
-            v += d_we[q] * cf * d_phe(q, i);
-         }
-      }
-      else if (r >= nu + np)
-      {
-         // <u*_t . n, mu>, negated on the face's second side.
-         const int j = (r - nu - np) / trd, l = (r - nu - np) % trd;
-         const int k = nfe * z + j;
-         const int *fv = d_utfvd + trut * k;
-         const real_t sgn = d_side[k] ? -1.0 : 1.0;
-         for (int q = 0; q < nqf; q++)
-         {
-            real_t s = 0.0;
-            for (int a = 0; a < trut; a++)
-            {
-               s += d_utf(q, a) * HDGReconSignedAt(d_ut, fv[a]);
-            }
-            const real_t w = d_wf[q] * s;
-            v += sgn * (w * d_trf(q, l));
-         }
-      }
-      else if (r < nu && d_g)
-      {
-         // A frozen law's value at zero flux, moved across: -(g, v).
-         v = -d_g[r + nu * z];
-      }
-      d_r[r + N * c] = v;
-   });
+   HDGReconRHS(z0, nc, NU, NP, NFE, TRD, TRUT, NDUT, NPC, side, NQE, we, phe,
+               dve, dete, NQF, wf, trf, utf, NQC, wc, pcc, detc, ut_evd, ut_fvd,
+               pc_vd, ut, pc, Gu, rhs);
 }
 
 /** @brief HDGReconAssemble()'s LOAD, formed in double, for
@@ -3556,7 +3794,8 @@ bool DarcyForm::ReconstructFluxAndPotBatched(
    const DarcyHybridization &h, const GridFunction &pc, const GridFunction &ut,
    GridFunction &u, GridFunction &p, GridFunction &tr,
    const Array<NonlinearFormIntegrator*> *Mp_nl,
-   const FrozenDualFluxCoefficient *frozen, DarcyFluxLawSeam *law) const
+   const FrozenDualFluxCoefficient *frozen, DarcyFluxLawSeam *law,
+   ReconTangent *tangent) const
 {
    const FiniteElementSpace &fes_tr = *tr.FESpace();
    const FiniteElementSpace &fes_pc = *pc.FESpace();
@@ -3678,6 +3917,8 @@ bool DarcyForm::ReconstructFluxAndPotBatched(
    Array<BilinearFormIntegrator*> integs;
    ReconPotIntegrators(h.GetPotConstraintIntegrator(), integs);
    bool have_pot = integs.Size() > 0;
+   // A tangent's dtau is the live constraint's, at the frozen table's points.
+   if (tangent && (have_pot || !h.HasFrozenFaceStabilization())) { return false; }
    if (have_pot) { HDGFaceSideBatched(fes_tr, *fes_p, integs, el_face, side, Pf); }
    else if (h.HasFrozenFaceStabilization())
    {
@@ -3750,6 +3991,30 @@ bool DarcyForm::ReconstructFluxAndPotBatched(
    rhs_lo.UseDevice(true);
    A0.UseDevice(true);
    res.UseDevice(true);
+   // ReconstructTangent(): each direction's outputs on the state's spaces.
+   const int ND = tangent ? (int)tangent->dirs->size() : 0;
+   for (int i = 0; i < ND; i++)
+   {
+      DarcyTangentDirection &d = (*tangent->dirs)[i];
+      for (std::pair<GridFunction*, GridFunction*> g :
+           {
+              std::make_pair(d.du, &u), std::make_pair(d.dp, &p),
+              std::make_pair(d.dtr, &tr)
+           })
+      {
+         if (!g.first->FESpace()) { g.first->SetSpace(g.second->FESpace()); }
+         MFEM_VERIFY(g.first->FESpace() == g.second->FESpace(),
+                     "tangent direction " << i << ": an output is not on the "
+                     "state's reconstructed space");
+      }
+   }
+   Vector rhs_t, lo_t, hi_t, Pt;
+   rhs_t.UseDevice(true);
+   lo_t.UseDevice(true);
+   hi_t.UseDevice(true);
+   Array<int> fc, sc;
+   const Vector no_load;
+
    for (int z0 = 0; z0 < NE; z0 += chunk)
    {
       const int nc = std::min(chunk, NE - z0);
@@ -3788,6 +4053,61 @@ bool DarcyForm::ReconstructFluxAndPotBatched(
       }
       HDGReconScatter(z0, nc, NU, NP, NFE, TRD, u_vd, p_vd, el_face, owner,
                       tr_vd, rhs, u, p, tr);
+
+      // ReconstructTangent()'s directions, against the factors just taken:
+      // each one's load from its total flux and potential, less
+      // A_tau(dtau) y0 with y0 = the state's local solutions, in @a rhs.
+      if (ND > 0)
+      {
+         // Copies, not views: both lists have been read on the device, and a
+         // MakeRef() of a registered buffer would be read raw on the host
+         // (a fault under Device("debug")) and register an alias besides.
+         const int *pe = el_face.HostRead(), *ps = side.HostRead();
+         fc.SetSize(NFE * nc);
+         sc.SetSize(NFE * nc);
+         for (int k = 0; k < NFE * nc; k++)
+         {
+            fc[k] = pe[NFE * z0 + k];
+            sc[k] = ps[NFE * z0 + k];
+         }
+      }
+      for (int i = 0; i < ND; i++)
+      {
+         DarcyTangentDirection &d = (*tangent->dirs)[i];
+         const Vector &dpc = d.dsol->GetBlock(1);
+         rhs_t.SetSize(N * nc);
+         if (refine)
+         {
+            lo_t.SetSize(N * nc);
+            HDGReconLoadDouble(z0, nc, NU, NP, NFE, TRD, TRUT, NDUT, NPC, side,
+                               NQE, we, phe, dve, ge.DetJ(), NQF, wf, trf, utf,
+                               NQC, wc, pcc, gc.DetJ(), ut_evd, ut_fvd, pc_vd,
+                               *d.dut, dpc, no_load, rhs_t, lo_t);
+         }
+         else
+         {
+            HDGReconRHS(z0, nc, NU, NP, NFE, TRD, TRUT, NDUT, NPC, side, NQE,
+                        we, phe, dve, ge.DetJ(), NQF, wf, trf, utf, NQC, wc,
+                        pcc, gc.DetJ(), ut_evd, ut_fvd, pc_vd, *d.dut, dpc,
+                        no_load, rhs_t);
+         }
+         MFEM_VERIFY(h.TangentFaceSideBlocks(fes_tr, *fes_p, fc, sc, NFE * z0,
+                                             (*tangent->dtau_r)[i], Pt),
+                     "the tangent's dtau table is not this reconstruction's");
+         HDGReconTauApply(nc, NU, NP, NFE, TRD, Pt, rhs, rhs_t,
+                          refine ? &lo_t : nullptr);
+         if (refine) { hi_t = rhs_t; }
+         BatchedLinAlg::LUSolve(A, piv, rhs_t);
+         if (refine)
+         {
+            res.SetSize(N * nc);
+            HDGReconResidual(nc, N, A0, rhs_t, hi_t, lo_t, res);
+            BatchedLinAlg::LUSolve(A, piv, res);
+            rhs_t += res;
+         }
+         HDGReconScatter(z0, nc, NU, NP, NFE, TRD, u_vd, p_vd, el_face, owner,
+                         tr_vd, rhs_t, *d.du, *d.dp, *d.dtr);
+      }
    }
    return true;
 }
@@ -4600,6 +4920,185 @@ void HDGReconElementFaces(Mesh &mesh, int z, Array<int> &faces)
 
 /// Storage index of a possibly signed vdof.
 inline int HDGRawIndex(int v) { return (v >= 0) ? v : -1 - v; }
+}
+
+namespace
+{
+/** Every HDGDiffusionIntegrator of the potential constraint given @a s for
+    the life of the object, and its own back after: ReconstructTangent()'s
+    per-element route assembles a direction's A_tau(dtau) and T_tau dtau with
+    the integrators' own code this way. Serial: the integrators are shared. */
+class HDGStabSwap
+{
+   Array<HDGDiffusionIntegrator*> &difs;
+   std::vector<const HDGStabilization*> old;
+public:
+   HDGStabSwap(Array<HDGDiffusionIntegrator*> &d, const HDGStabilization &s)
+      : difs(d)
+   {
+      for (HDGDiffusionIntegrator *i : difs)
+      {
+         old.push_back(i->GetStabilization());
+         i->SetStabilization(s);
+      }
+   }
+   ~HDGStabSwap()
+   {
+      // In reverse, so an integrator listed twice ends with its own.
+      for (int k = difs.Size() - 1; k >= 0; k--)
+      {
+         difs[k]->SetStabilization(*old[k]);
+      }
+   }
+};
+
+/// A direction's output on the state's space, given it if it has none.
+void HDGTangentSpace(GridFunction *g, const GridFunction &state, int i)
+{
+   MFEM_VERIFY(g, "tangent direction " << i << " is missing an output");
+   if (!g->FESpace())
+   {
+      g->SetSpace(const_cast<FiniteElementSpace*>(state.FESpace()));
+   }
+   MFEM_VERIFY(g->FESpace() == state.FESpace(), "tangent direction " << i
+               << ": an output is not on the state's reconstructed space");
+}
+} // namespace
+
+void DarcyForm::ReconstructTangent(const BlockVector &sol, const Vector &sol_r,
+                                   GridFunction &ut, GridFunction &u,
+                                   GridFunction &p, GridFunction &tr,
+                                   std::vector<DarcyTangentDirection> &dirs) const
+{
+   MFEM_VERIFY(hybridization, "ReconstructTangent() needs a hybridization");
+   // A frozen flux law's own tangent (K and g along dp and dq) is not
+   // carried; nor is a nonlinear total flux law's.
+   {
+      const bool Mu_domain = M_u && M_u->GetDBFI()->Size();
+      const bool Mnlu_domain = Mnl_u && Mnl_u->GetDNFI()->Size();
+      MFEM_VERIFY(Mu_domain || Mnlu_domain, "ReconstructTangent() does not "
+                  "take a frozen flux law: its tangent moves K and g too");
+   }
+   MFEM_VERIFY(TotalFluxLawIsAffine(), "ReconstructTangent() needs a total "
+               "flux affine in the state; a HyperbolicFormIntegrator's is not");
+
+   const int D = (int)dirs.size();
+   bool any_dtau = false;
+   for (int i = 0; i < D; i++)
+   {
+      MFEM_VERIFY(dirs[i].dsol && dirs[i].dsol_r,
+                  "tangent direction " << i << " has no state direction");
+      if (dirs[i].dtau)
+      {
+         MFEM_VERIFY(dirs[i].dtau->IsConstant(), "tangent direction " << i
+                     << ": the dtau stabilization must say IsConstant()");
+         any_dtau = true;
+      }
+   }
+   Array<HDGDiffusionIntegrator*> difs;
+   if (any_dtau)
+   {
+      bool others = false;
+      hybridization->PotConstraintDiffusionIntegrators(difs, others);
+      MFEM_VERIFY(!others && difs.Size(), "the tangent's dtau term needs a "
+                  "potential constraint of HDGDiffusionIntegrators alone");
+      for (HDGDiffusionIntegrator *d : difs)
+      {
+         MFEM_VERIFY(d->GetStabilization(), "the tangent's dtau term needs "
+                     "every HDGDiffusionIntegrator of the potential "
+                     "constraint to hold a stabilization");
+      }
+   }
+
+   // ---- The total flux: the state's, then each direction's: the map at
+   // the state's tau applied to the direction, plus T_tau[x0] dtau -- the
+   // constraint's face vector at the state with dtau in tau's place, with
+   // no flux (zero) and the identity law, since it is the response to a
+   // face load alone.
+   ReconstructTotalFlux(sol, sol_r, ut);
+   BlockVector zp(offsets);
+   GridFunction utB;
+   if (any_dtau)
+   {
+      zp.GetBlock(0) = 0.0;
+      zp.GetBlock(1) = sol.GetBlock(1);
+      zp.SyncFromBlocks();
+      utB.SetSpace(ut.FESpace());
+   }
+   for (int i = 0; i < D; i++)
+   {
+      HDGTangentSpace(dirs[i].dut, ut, i);
+      ReconstructTotalFlux(*dirs[i].dsol, *dirs[i].dsol_r, *dirs[i].dut);
+      if (!dirs[i].dtau) { continue; }
+      HDGStabSwap swap(difs, *dirs[i].dtau);
+      auto fx = [](ElementTransformation &, const Vector &q, const Vector &,
+                   Vector &qt)
+      {
+         qt = q;
+      };
+      utB = 0.0;
+      hybridization->ReconstructTotalFluxOn(zp, sol_r, fx, utB, nullptr,
+                                            nullptr);
+      *dirs[i].dut += utB;
+   }
+
+   // ---- The local problems: captured at the state (the matrices and
+   // every element's own local solution), then replayed per direction.
+   const int NE = fes_p->GetNE();
+   Array<int> all(NE);
+   for (int z = 0; z < NE; z++) { all[z] = z; }
+   ReconFreeze fz;
+   ReconstructFluxAndPotOn(sol, ut, u, p, tr, &all, &fz);
+   fz.capture = false;
+   for (int i = 0; i < D; i++)
+   {
+      HDGTangentSpace(dirs[i].du, u, i);
+      HDGTangentSpace(dirs[i].dp, p, i);
+      HDGTangentSpace(dirs[i].dtr, tr, i);
+      fz.tangent = (dirs[i].dtau != nullptr);
+      std::unique_ptr<HDGStabSwap> swap;
+      if (fz.tangent) { swap.reset(new HDGStabSwap(difs, *dirs[i].dtau)); }
+      ReconstructFluxAndPotOn(*dirs[i].dsol, *dirs[i].dut, *dirs[i].du,
+                              *dirs[i].dp, *dirs[i].dtr, &all, &fz);
+   }
+}
+
+bool DarcyForm::ReconstructTangentBatched(
+   const BlockVector &sol, const Vector &sol_r, GridFunction &ut,
+   GridFunction &u, GridFunction &p, GridFunction &tr,
+   std::vector<DarcyTangentDirection> &dirs, const std::vector<Vector> &du_s,
+   const std::vector<Vector> &duh_s, const std::vector<Vector> &dtau_s,
+   const std::vector<Vector> &dtau_r) const
+{
+   if (!hybridization || !TotalFluxLawIsIdentity()) { return false; }
+   {
+      // A frozen flux law: declined here as ReconstructFluxAndPot() would.
+      const bool Mu_domain = M_u && M_u->GetDBFI()->Size();
+      const bool Mnlu_domain = Mnl_u && Mnl_u->GetDNFI()->Size();
+      if (!Mu_domain && !Mnlu_domain) { return false; }
+   }
+   MakeTotalFluxSpace(ut);
+   if (!hybridization->CanBatchReconstructTotalFluxLive(*ut.FESpace()))
+   { return false; }
+   const int D = (int)dirs.size();
+
+   // ---- The total flux, the state's and each direction's, on the device.
+   hybridization->ReconstructTotalFluxLiveBatched(sol.GetBlock(0), ut, nullptr,
+                                                  nullptr, nullptr);
+   for (int i = 0; i < D; i++)
+   {
+      HDGTangentSpace(dirs[i].dut, ut, i);
+      hybridization->ReconstructTotalFluxLiveBatched(
+         dirs[i].dsol->GetBlock(0), *dirs[i].dut, &du_s[i], &duh_s[i],
+         &dtau_s[i]);
+   }
+
+   // ---- The local problems, every direction against one factorisation.
+   ReconTangent tb;
+   tb.dirs = &dirs;
+   tb.dtau_r = &dtau_r;
+   ReconstructFluxAndPotOn(sol, ut, u, p, tr, nullptr, nullptr, nullptr, &tb);
+   return !tb.declined;
 }
 
 void DarcyForm::ReconstructElements(const BlockVector &sol,

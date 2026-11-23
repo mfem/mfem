@@ -8309,6 +8309,213 @@ bool DarcyHybridization::FrozenFaceSideBlocks(const FiniteElementSpace &tr_fes,
    return true;
 }
 
+void DarcyHybridization::PotConstraintDiffusionIntegrators(
+   Array<HDGDiffusionIntegrator*> &difs, bool &others) const
+{
+   difs.SetSize(0);
+   others = false;
+   auto take = [&](NonlinearFormIntegrator *nlfi)
+   {
+      if (auto *d = dynamic_cast<HDGDiffusionIntegrator*>(nlfi)) { difs.Append(d); }
+      else { others = true; }
+   };
+   Array<BilinearFormIntegrator*> bl;
+   PotFaceConstraintIntegrators(bl);
+   for (BilinearFormIntegrator *b : bl) { take(b); }
+   Array<NonlinearFormIntegrator*> nl;
+   Array<BlockNonlinearFormIntegrator*> bnl;
+   NLFaceConstraintIntegrators(nl, bnl);
+   if (bnl.Size()) { others = true; }
+   for (NonlinearFormIntegrator *n : nl) { take(n); }
+   for (BilinearFormIntegrator *b : boundary_constraint_pot_integs) { take(b); }
+   for (NonlinearFormIntegrator *n : boundary_constraint_pot_nonlin_integs)
+   { take(n); }
+}
+
+bool DarcyHybridization::TangentStatePrepare(const Vector &p, const Vector &tr,
+                                             HDGFaceStabWork &ws,
+                                             HDGFaceStabWork &wr) const
+{
+   if (!CanBatchFaceStabilization()) { return false; }
+   if (!BuildFaceStabTables(true)) { return false; }
+   ResidualCache &rc = const_cast<ResidualCache&>(*res_cache);
+   MFEM_VERIFY(p.Size() == fes_p.GetVSize() && tr.Size() == c_fes.GetVSize(),
+               "the tangent takes the potential and the trace as the spaces' "
+               "VDOF vectors");
+   const int NE = fes_p.GetNE();
+   rc.p_all.SetSize(rc.nd * NE);
+   rc.p_all.UseDevice(true);
+   p.GetSubVector(el_p_dofs, rc.p_all);
+   rc.x_all.SetSize(rc.nf * rc.nc * NE);
+   rc.x_all.UseDevice(true);
+   tr.GetSubVector(el_c_dofs, rc.x_all);
+   // Both tables' state from the one gather: the seam's (the total flux's
+   // points) and the reconstruction's (the local problem's).
+   FaceStabState(ws, true, false);
+   FaceStabState(wr, true, true);
+   rc.fr_frozen = false;
+   return true;
+}
+
+void DarcyHybridization::TangentStateFinish() const
+{
+   const_cast<ResidualCache&>(*res_cache).fr_frozen = true;
+}
+
+void DarcyHybridization::TangentDirectionPrepare(
+   const Vector &dp, const Vector &dtr, const HDGFaceStabWork &ws,
+   const HDGFaceStabWork &wr, Vector &du_s, Vector &duh_s, Vector &du_r,
+   Vector &duh_r, Vector &dtau_s, Vector &dtau_r, HDGFaceStabWork &ks,
+   HDGFaceStabWork &kr) const
+{
+   ResidualCache &rc = const_cast<ResidualCache&>(*res_cache);
+   const int NE = fes_p.GetNE();
+   MFEM_VERIFY(dp.Size() == fes_p.GetVSize() && dtr.Size() == c_fes.GetVSize(),
+               "a tangent direction's potential and trace must be the spaces' "
+               "VDOF vectors");
+   // The direction overwrites the gather; the state's values at the points
+   // are already in the tables, which @a ws and @a wr read.
+   rc.p_all.SetSize(rc.nd * NE);
+   rc.p_all.UseDevice(true);
+   dp.GetSubVector(el_p_dofs, rc.p_all);
+   rc.x_all.SetSize(rc.nf * rc.nc * NE);
+   rc.x_all.UseDevice(true);
+   dtr.GetSubVector(el_c_dofs, rc.x_all);
+   const int NP = NE * rc.nf;
+   auto gather = [&](const ResidualCache::FaceTables &t, Vector &du,
+                     Vector &duh)
+   {
+      du.SetSize(t.nq * NP);
+      duh.SetSize(t.nq * NP);
+      du.UseDevice(true);
+      duh.UseDevice(true);
+      HDGFaceStabStateKernel(NP, t.nq, rc.nd, rc.nc, rc.nf, t.sel, t.str,
+                             t.active, rc.p_all, rc.x_all, du, duh);
+   };
+   gather(rc.fs, du_s, duh_s);
+   gather(rc.fr, du_r, duh_r);
+   dtau_s.SetSize(ws.nq * ws.NP);
+   dtau_r.SetSize(wr.nq * wr.NP);
+   dtau_s.UseDevice(true);
+   dtau_r.UseDevice(true);
+   ks = ws;
+   ks.s = dtau_s.Write();
+   ks.d1s = ks.d2s = nullptr;
+   kr = wr;
+   kr.s = dtau_r.Write();
+   kr.d1s = kr.d2s = nullptr;
+}
+
+namespace
+{
+/// `wt = facew * s` over @a n entries from @a off, on the device.
+void HDGWeighStab(int off, int n, const Vector &facew, const Vector &s,
+                  Vector &wt)
+{
+   const int o = off;
+   const real_t *d_fw = facew.Read(), *d_s = s.Read();
+   real_t *d_w = wt.Write();
+   mfem::forall(n, [=] MFEM_HOST_DEVICE (int i)
+   { d_w[i] = d_fw[o + i] * d_s[o + i]; });
+}
+
+/** The live potential constraint's trace rows per face, for
+    DarcyHybridization::ReconstructTotalFluxLiveBatched(): face @a f's sides
+    are pairs @a fpair[2f] and @a fpair[2f+1] (-1 where absent), and each
+    point weighs `face_w W` with W as documented there; side 2 is negated, as
+    the host route negates the second side's face vector. One thread per
+    face, so no atomic. */
+void HDGLiveTotalFluxLoad(int NF, int nq, int nc, const Array<int> &fpair,
+                          const Vector &facew, const Vector &s,
+                          const Vector &u, const Vector &uhat,
+                          const Vector *du, const Vector *duh,
+                          const Vector *dtau, const Vector &str, Vector &Yf)
+{
+   const int n = nq, m = nc;
+   const int *d_fp = fpair.Read();
+   const real_t *d_fw = facew.Read(), *d_s = s.Read();
+   const real_t *d_u = u.Read(), *d_uh = uhat.Read();
+   const bool dir = (du != nullptr);
+   const real_t *d_du = dir ? du->Read() : nullptr;
+   const real_t *d_duh = dir ? duh->Read() : nullptr;
+   const real_t *d_dt = (dir && dtau) ? dtau->Read() : nullptr;
+   const real_t *d_str = str.Read();
+   real_t *d_Y = Yf.Write();
+   mfem::forall(NF, [=] MFEM_HOST_DEVICE (int f)
+   {
+      real_t *Y = d_Y + m * f;
+      for (int j = 0; j < m; j++) { Y[j] = 0.0; }
+      for (int side = 0; side < 2; side++)
+      {
+         const int p = d_fp[2 * f + side];
+         if (p < 0) { continue; }
+         const real_t sgn = side ? -1.0 : 1.0;
+         for (int q = 0; q < n; q++)
+         {
+            const int idx = q + n * p;
+            const real_t jump = d_u[idx] - d_uh[idx];
+            real_t W;
+            if (dir)
+            {
+               W = d_s[idx] * (d_du[idx] - d_duh[idx]);
+               if (d_dt) { W += d_dt[idx] * jump; }
+            }
+            else { W = d_s[idx] * jump; }
+            const real_t w = sgn * (d_fw[idx] * W);
+            for (int j = 0; j < m; j++) { Y[j] += w * d_str[q + n * j]; }
+         }
+      }
+   });
+}
+} // namespace
+
+bool DarcyHybridization::TangentFaceSideBlocks(
+   const FiniteElementSpace &tr_fes, const FiniteElementSpace &el_fes,
+   const Array<int> &faces, const Array<int> &sides, int pair0,
+   const Vector &s_pts, Vector &blocks) const
+{
+   if (!HasFrozenFaceStabilization()) { return false; }
+   const ResidualCache::FaceTables &t = res_cache->fr;
+   const int NP = t.el.Size(), n = faces.Size();
+   if (sides.Size() != n || n == 0 || pair0 < 0 || pair0 + n > NP)
+   { return false; }
+   if (s_pts.Size() != t.nq * NP) { return false; }
+   // The rule, asked of these spaces as FrozenFaceSideBlocks() asks it.
+   {
+      Array<NonlinearFormIntegrator*> integs;
+      Array<BlockNonlinearFormIntegrator*> bintegs;
+      NLFaceConstraintIntegrators(integs, bintegs);
+      const HDGDiffusionIntegrator *dif =
+         integs.Size() ? HDGCallerStabilized(integs[0]) : nullptr;
+      if (!dif) { return false; }
+      const IntegrationRule *ir = dif->GetIntRule();
+      if (!ir)
+      {
+         FaceElementTransformations *ftr0 =
+            el_fes.GetMesh()->GetFaceElementTransformations(faces[0]);
+         const FiniteElement &el0 =
+            *el_fes.GetFE(sides[0] ? ftr0->Elem2No : ftr0->Elem1No);
+         ir = &dif->GetHDGFaceIntRule(*tr_fes.GetFaceElement(faces[0]), el0,
+                                      *ftr0);
+      }
+      if (ir != t.ir) { return false; }
+   }
+   Mesh *mesh = fes_p.GetMesh();
+   const int *pe = t.el.HostRead(), *pf = t.face.HostRead();
+   for (int k = 0; k < n; k++)
+   {
+      if (faces[k] != pf[pair0 + k]) { return false; }
+      int e1, e2;
+      mesh->GetFaceElements(faces[k], &e1, &e2);
+      if ((sides[k] ? e2 : e1) != pe[pair0 + k]) { return false; }
+   }
+   Vector wt(t.nq * n);
+   wt.UseDevice(true);
+   HDGWeighStab(t.nq * pair0, t.nq * n, t.facew, s_pts, wt);
+   HDGFaceSideBatched(tr_fes, el_fes, *t.ir, faces, sides, wt, blocks);
+   return true;
+}
+
 void DarcyHybridization::SetTraceAssemblyMode(TraceAssemblyMode mode)
 {
    tasm_mode = mode;
@@ -15670,8 +15877,12 @@ void HDGTotalFluxFaces(int NF, int NR, int NP, int TRD,
                        const Vector &Pi, const Vector &Pb,
                        const Vector &Minv,
                        const Vector &sol_u, const Vector &sol_p,
-                       const Vector &x, Vector &bf_buf, Vector &ut)
+                       const Vector &x, Vector &bf_buf, Vector &ut,
+                       const Vector *Yf)
 {
+   // The live constraint's trace rows per face, from the caller's seam
+   // (ReconstructTotalFluxLiveBatched()); null on the bilinear route.
+   const real_t *d_Y = Yf ? Yf->Read() : nullptr;
    const int *d_el1 = el1.Read(), *d_el2 = el2.Read();
    const int *d_ct = ct_off.Read(), *d_bi = b_idx.Read();
    const int *d_pi = pi_idx.Read(), *d_pb = pb_idx.Read();
@@ -15760,6 +15971,10 @@ void HDGTotalFluxFaces(int NF, int NR, int NP, int TRD,
       {
          const int idx = d_pb[nf * k + f];
          if (idx >= 0) { add_side(d_Pb + N * N * idx, e1, 1.0); }
+      }
+      if (d_Y)
+      {
+         for (int j = 0; j < trd; j++) { bf[j] += d_Y[trd * f + j]; }
       }
 
       // The face mass solve, against the one inverse every face shares; and
@@ -15908,6 +16123,12 @@ bool DarcyHybridization::CanBatchReconstructTotalFlux(
       if (!HDGFaceSideCanBatch(c_fes, fes_p, one)) { return false; }
    }
 
+   return TotalFluxSpacesCanBatch(fes_ut);
+}
+
+bool DarcyHybridization::TotalFluxSpacesCanBatch(
+   const FiniteElementSpace &fes_ut) const
+{
    // The stored C has a row per hat dof only when none is essential; the
    // host route multiplies it by the whole element vector either way.
    if (Af_f_offsets.Size() == 0 || Af_f_offsets.Last() != hat_offsets.Last())
@@ -15960,14 +16181,92 @@ bool DarcyHybridization::ReconstructTotalFluxBatched(const BlockVector &sol,
                                                      const Vector &x,
                                                      GridFunction &ut) const
 {
-   const FiniteElementSpace &fes_ut = *ut.FESpace();
-   if (!CanBatchReconstructTotalFlux(fes_ut)) { return false; }
+   if (!CanBatchReconstructTotalFlux(*ut.FESpace())) { return false; }
+   TotalFluxBatchedCore(sol.GetBlock(0), sol.GetBlock(1), x, ut, nullptr);
+   return true;
+}
 
+bool DarcyHybridization::CanBatchReconstructTotalFluxLive(
+   const FiniteElementSpace &fes_ut) const
+{
+   if (asm_mode != AssemblyMode::Batched) { return false; }
+#ifdef MFEM_USE_MPI
+   if (pfes || pfes_p || c_pfes) { return false; }
+#endif
+   if (!c_nlfi_p) { return false; }
+   // The live constraint alone: a linear one beside it would have to be
+   // contracted too, and the seam refuses that pairing anyway.
+   if (c_bfi_p || !boundary_constraint_pot_integs.empty()) { return false; }
+   if (!CanBatchFaceStabilization()) { return false; }
+   if (!HDGNormalTraceJumpCanBatch(c_fes, fes, c_bfi.get())) { return false; }
+   if (!TotalFluxSpacesCanBatch(fes_ut)) { return false; }
+   // The seam's trace rows are in each pair's el_c_dofs order and the face
+   // pass's in the face's own; the load below assumes they are one order.
+   const ResidualCache &rc = *res_cache;
+   const ResidualCache::FaceTables &t = rc.fs;
+   const int TRD = c_fes.GetFaceElement(0)->GetDof();
+   if (rc.nc != TRD) { return false; }
+   const int T = rc.nf * rc.nc;
+   const int *pe = t.el.HostRead(), *pf = t.face.HostRead();
+   const int *pa = t.active.HostRead();
+   const int *pc = el_c_dofs.HostRead();
+   Array<int> vd;
+   for (int p = 0; p < t.el.Size(); p++)
+   {
+      if (!pa[p]) { continue; }
+      const int e = pe[p], lf = p - rc.nf * e;
+      c_fes.GetFaceVDofs(pf[p], vd);
+      if (vd.Size() != rc.nc) { return false; }
+      for (int j = 0; j < rc.nc; j++)
+      {
+         if (pc[T * e + rc.nc * lf + j] != vd[j]) { return false; }
+      }
+   }
+   return true;
+}
+
+bool DarcyHybridization::ReconstructTotalFluxLiveBatched(
+   const Vector &sol_u, GridFunction &ut, const Vector *du, const Vector *duh,
+   const Vector *dtau) const
+{
+   if (!CanBatchReconstructTotalFluxLive(*ut.FESpace())) { return false; }
+   const ResidualCache &rc = *res_cache;
+   const ResidualCache::FaceTables &t = rc.fs;
+   Mesh &mesh = *fes.GetMesh();
+   const int NF = mesh.GetNumFaces();
+   // Each face's pairs by side, from the table's own lists.
+   Array<int> fpair(2 * NF);
+   fpair = -1;
+   {
+      const int *pe = t.el.HostRead(), *pf = t.face.HostRead();
+      const int *pa = t.active.HostRead();
+      for (int p = 0; p < t.el.Size(); p++)
+      {
+         if (!pa[p]) { continue; }
+         int e1, e2;
+         mesh.GetFaceElements(pf[p], &e1, &e2);
+         fpair[2 * pf[p] + ((pe[p] == e1) ? 0 : 1)] = p;
+      }
+   }
+   Vector Yf(NF * rc.nc);
+   Yf.UseDevice(true);
+   HDGLiveTotalFluxLoad(NF, t.nq, rc.nc, fpair, t.facew, t.s, t.u, t.uhat,
+                        du, duh, dtau, t.str, Yf);
+   Vector none;
+   TotalFluxBatchedCore(sol_u, none, none, ut, &Yf);
+   return true;
+}
+
+void DarcyHybridization::TotalFluxBatchedCore(const Vector &sol_u,
+                                              const Vector &sol_p,
+                                              const Vector &x,
+                                              GridFunction &ut,
+                                              const Vector *Yf) const
+{
+   const FiniteElementSpace &fes_ut = *ut.FESpace();
    Mesh &mesh = *fes.GetMesh();
    const int NF = mesh.GetNumFaces(), NE = mesh.GetNE();
    const int dim = mesh.Dimension();
-   const Vector &sol_u = sol.GetBlock(0);
-   const Vector &sol_p = sol.GetBlock(1);
 
    const int ND = fes.GetFE(0)->GetDof(), NR = ND * dim;
    const int NP = fes_p.GetFE(0)->GetDof();
@@ -16086,7 +16385,7 @@ bool DarcyHybridization::ReconstructTotalFluxBatched(const BlockVector &sol,
    bf_buf.UseDevice(true);
    HDGTotalFluxFaces(NF, NR, NP, TRD, el1, el2, ct_off, b_idx, pi_idx, pb_idx,
                      nbi, u_vd, p_vd, x_vd, ut_vd, Ct_data, Cb, Pi, Pb, Minv,
-                     sol_u, sol_p, x, bf_buf, ut);
+                     sol_u, sol_p, x, bf_buf, ut, Yf);
    // C was read on the device, and every host loop that reads it indexes it
    // raw (GetCtFaceMatrix()); under Device("debug") a device read re-protects
    // the host pages even though the host copy stays valid, so the next host
@@ -16095,7 +16394,7 @@ bool DarcyHybridization::ReconstructTotalFluxBatched(const BlockVector &sol,
    // keeps; see SyncLocalBlocksToHost().
    Ct_data.HostRead();
 
-   if (fes_ut.FEColl()->GetOrder() <= 1) { return true; }
+   if (fes_ut.FEColl()->GetOrder() <= 1) { return; }
 
    // ---- The element interior. ------------------------------------------
    const FiniteElement &fe_u = *fes.GetFE(0);
@@ -16156,7 +16455,6 @@ bool DarcyHybridization::ReconstructTotalFluxBatched(const BlockVector &sol,
    HDGTotalFluxElements(NE, ND, dim, NDUT, nid, NQB, NQM, wb, wm, su, vb, vm,
                         gb.J(), gb.DetJ(), gm.J(), gm.DetJ(), u_vd, ut_evd, sol_u,
                         scratch, ut);
-   return true;
 }
 
 void DarcyHybridization::Reset()

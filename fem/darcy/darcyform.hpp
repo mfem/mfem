@@ -167,6 +167,36 @@ private:
     to DarcyHybridization for more detailed explanation of the process.
  */
 class DarcyReconstructionOperator;
+class HDGStabilization;
+
+/** @brief One direction of DarcyForm::ReconstructTangent(): a direction of
+    the hybridized state, and where the reconstruction's derivative along it
+    goes.
+
+    @a dsol and @a dsol_r are laid out as the state's `sol` and `sol_r`. The
+    four outputs are given the state's reconstructed spaces when they have
+    none (by reference: the state's grid functions must outlive them), and
+    must otherwise be on those spaces. */
+struct DarcyTangentDirection
+{
+   const BlockVector *dsol = nullptr;   ///< the flux and potential direction
+   const Vector *dsol_r = nullptr;      ///< the trace direction
+   GridFunction *dut = nullptr;         ///< the total flux's derivative
+   GridFunction *du = nullptr;          ///< the enriched flux's
+   GridFunction *dp = nullptr;          ///< the enriched potential's
+   GridFunction *dtr = nullptr;         ///< the enriched trace's
+   /** @brief The per-element route's derivative of the stabilization along
+       this direction: its Eval(), at a face point and a side's element
+       transformation, returns dtau there. It must say IsConstant() (its
+       value is a function of position: it reads the state and the
+       direction itself, as a frozen stabilization reads the state) and is
+       swapped into every HDGDiffusionIntegrator of the potential constraint
+       for the direction's passes; the arguments Eval() is given there are
+       not the state's. Null: dtau is zero, and the tangent is the
+       reconstruction of the direction with everything frozen at the state.
+       Not read by the batched route, which takes dtau from callables. */
+   const HDGStabilization *dtau = nullptr;
+};
 
 class DarcyForm : public Operator
 {
@@ -409,6 +439,8 @@ protected:
        flux right-hand side (see FrozenDualFluxOffsetCoefficient). */
    /// Per-element data BuildReconstructionOperator() freezes; see there.
    struct ReconFreeze;
+   /// The batched tangent's directions, for ReconstructFluxAndPotBatched().
+   struct ReconTangent;
 
    /** @a elem_list restricts the local problems to those elements, leaving
        every other dof of @a u, @a p and @a tr as it was; @a freeze captures
@@ -422,7 +454,8 @@ protected:
                               const FrozenDualFluxCoefficient *frozen = NULL,
                               const Array<int> *elem_list = NULL,
                               ReconFreeze *freeze = NULL,
-                              DarcyFluxLawSeam *law = NULL) const;
+                              DarcyFluxLawSeam *law = NULL,
+                              ReconTangent *tangent = NULL) const;
 
    /// ReconstructTotalFlux() on lists; see DarcyHybridization::ReconstructTotalFluxOn().
    void ReconstructTotalFluxOn(const BlockVector &sol, const Vector &sol_r,
@@ -436,6 +469,39 @@ protected:
                                 const Array<int> *elem_list,
                                 ReconFreeze *freeze,
                                 DarcyFluxLawSeam *law = NULL) const;
+   /** The overload above with ReconstructTangent()'s batched directions. A
+       separate overload rather than a defaulted parameter: the template
+       ReconstructFluxAndPot(..., Law) calls the one above from the CALLER'S
+       translation unit, so its symbol is part of what objects compiled
+       against an older header link to. */
+   void ReconstructFluxAndPotOn(const BlockVector &sol, const GridFunction &ut,
+                                GridFunction &u, GridFunction &p, GridFunction &tr,
+                                const Array<int> *elem_list,
+                                ReconFreeze *freeze, DarcyFluxLawSeam *law,
+                                ReconTangent *tangent) const;
+
+   /// The total flux's space, made as ReconstructTotalFlux() makes it, if
+   /// @a ut has none.
+   void MakeTotalFluxSpace(GridFunction &ut) const;
+   /// Whether the total flux law is the identity (no convective or
+   /// hyperbolic term on the potential mass); see ReconstructTotalFlux().
+   bool TotalFluxLawIsIdentity() const;
+   /// Whether it is affine in the state: no HyperbolicFormIntegrator.
+   bool TotalFluxLawIsAffine() const;
+
+   /** @brief ReconstructTangent()'s batched route, after its template has
+       evaluated the caller's callables: @a du_s, @a duh_s and @a dtau_s are
+       each direction's values at the seam's points, @a dtau_r its dtau at
+       the reconstruction's. False, having written nothing the per-element
+       route does not overwrite, when the batched route declines. */
+   bool ReconstructTangentBatched(const BlockVector &sol, const Vector &sol_r,
+                                  GridFunction &ut, GridFunction &u,
+                                  GridFunction &p, GridFunction &tr,
+                                  std::vector<DarcyTangentDirection> &dirs,
+                                  const std::vector<Vector> &du_s,
+                                  const std::vector<Vector> &duh_s,
+                                  const std::vector<Vector> &dtau_s,
+                                  const std::vector<Vector> &dtau_r) const;
 
    /** @brief The local problems of ReconstructFluxAndPot() assembled, factored
        and solved in batches, one element per kernel thread, on whatever
@@ -470,7 +536,8 @@ protected:
                                      GridFunction &p, GridFunction &tr,
                                      const Array<NonlinearFormIntegrator*> *Mp_nl,
                                      const FrozenDualFluxCoefficient *frozen,
-                                     DarcyFluxLawSeam *law = NULL)
+                                     DarcyFluxLawSeam *law = NULL,
+                                     ReconTangent *tangent = NULL)
    const;
 
    /** @brief The frozen flux mass's weights and load from a caller's law, on
@@ -1204,6 +1271,131 @@ public:
                                     GridFunction &u, GridFunction &p,
                                     GridFunction &tr,
                                     DarcyReconstructionOperator &op) const;
+
+   /** @brief The derivative of Reconstruct() along one or more directions
+       of the hybridized state, with a stabilization that depends on the
+       state: meq's request (HDG-RECONSTRUCT-TAU-DERIVATIVE).
+
+       Reconstruct() reads the potential constraint's stabilization tau at
+       the state (frozen there: an IsConstant() stabilization on this route,
+       DarcyHybridization::FreezeFaceStabilization() on the batched one), and
+       both of its halves are LINEAR in tau: the total flux through the
+       constraint's face vector, the local problems through its face blocks.
+       So with T and A(tau) the total flux map and an element's local matrix,
+       y0 the element's OWN local solution at the state (its own enriched
+       trace on each of its faces, not the face's last writer),
+
+           dut = T(tau0)[dx] + T_tau[x0] dtau
+           A(tau0) dy = b(dut, dp_avg) - A_tau(dtau) y0
+
+       where T_tau and A_tau are the constraint's face vector and blocks with
+       the stabilization replaced by dtau. Both are evaluated by the
+       constraint's own integrators: an HDGDiffusionIntegrator's face terms
+       are `face_w s (u - uhat)` and nothing else, so with s := dtau they are
+       exactly the derivative, with no difference taken.
+
+       Writes the state's reconstruction into @a ut, @a u, @a p and @a tr,
+       as Reconstruct() would, and each direction's tangent into its outputs.
+       One local matrix per element serves the state and every direction.
+       DarcyHybridization::SetLocalRefinement() is respected: each direction
+       takes the one refinement pass Reconstruct() takes, with
+       `A_tau(dtau) y0` accumulated in double.
+
+       **This overload is the per-element route**, and takes dtau from
+       DarcyTangentDirection::dtau, a host stabilization per direction. It
+       runs serially, stores every element's local matrix and local solution
+       for the call, and factors each element's matrix once per direction.
+       See the overload with callables for the batched one.
+
+       What it holds: everything the local problem reads other than tau is
+       held at the state -- in particular a frozen nonlinear potential
+       block, which Reconstruct() of the direction would take at the
+       direction. With every dtau null the tangent is therefore Reconstruct()
+       of the direction with its local matrices taken at the state, which
+       where nothing else depends on the state is Reconstruct() of the
+       direction to the bit.
+
+       Refused: a frozen flux law (its own tangent is a separate request), a
+       nonlinear total flux law (a HyperbolicFormIntegrator), and -- where a
+       direction has a dtau -- a potential constraint holding anything but
+       HDGDiffusionIntegrators with a stabilization. */
+   void ReconstructTangent(const BlockVector &sol, const Vector &sol_r,
+                           GridFunction &ut, GridFunction &u, GridFunction &p,
+                           GridFunction &tr,
+                           std::vector<DarcyTangentDirection> &dirs) const;
+
+   /** @brief ReconstructTangent() with dtau formed on the DEVICE from the
+       caller's callables: the batched route.
+
+       @a tau is the live stabilization's callable, as NPCResidual() and
+       FreezeFaceStabilization() take it, and is called at the state with its
+       derivative pointers set. @a extra is called as
+
+           real_t extra(const HDGFacePoint &pt, int dir)   // MFEM_HOST_DEVICE
+
+       at every point of both tables for every direction @a dir, @a pt
+       carrying the STATE's values, and returns the part of dtau that is not
+       through the solution at the point -- meq's labels and profile
+       parameters, which move tau with no du. At each point
+
+           dtau = (ds/du) du + (ds/duhat) duhat + extra(pt, dir),
+
+       du and duhat the direction's potential and trace there. That is
+       formed at the reconstruction's points (the local problems, whose
+       table this call freezes at the state as FreezeFaceStabilization()
+       does, and leaves frozen) and at the seam's (the total flux, which on
+       this route is a device pass over the live constraint; see
+       DarcyHybridization::ReconstructTotalFluxLiveBatched() -- so the state's
+       total flux here agrees with Reconstruct()'s host loop to round-off,
+       not to the bit). Every element's local matrix is factored once, in
+       batches, and serves the state and every direction.
+
+       Where the batched route declines -- no seam
+       (DarcyHybridization::CanBatchFaceStabilization()), the reconstruction
+       not batchable (CanBatchReconstruction()'s conditions), a total flux
+       law that is not the identity, a frozen flux law -- this is the
+       per-element overload, which then needs every direction's
+       DarcyTangentDirection::dtau. @returns whether the batched route ran. */
+   template <typename Stab, typename Extra>
+   bool ReconstructTangent(const BlockVector &sol, const Vector &sol_r,
+                           GridFunction &ut, GridFunction &u, GridFunction &p,
+                           GridFunction &tr,
+                           std::vector<DarcyTangentDirection> &dirs,
+                           Stab tau, Extra extra) const
+   {
+      DarcyHybridization *h = hybridization.get();
+      HDGFaceStabWork ws, wr;
+      if (h && h->TangentStatePrepare(sol.GetBlock(1), sol_r, ws, wr))
+      {
+         HDGFaceStabilizationEval(ws, tau);
+         HDGFaceStabilizationEval(wr, tau);
+         h->TangentStateFinish();
+         const int D = (int)dirs.size();
+         std::vector<Vector> du_s(D), duh_s(D), dtau_s(D), dtau_r(D);
+         Vector du_r, duh_r;
+         for (int i = 0; i < D; i++)
+         {
+            MFEM_VERIFY(dirs[i].dsol && dirs[i].dsol_r,
+                        "tangent direction " << i << " has no state direction");
+            HDGFaceStabWork ks, kr;
+            h->TangentDirectionPrepare(dirs[i].dsol->GetBlock(1), *dirs[i].dsol_r,
+                                       ws, wr, du_s[i], duh_s[i], du_r, duh_r,
+                                       dtau_s[i], dtau_r[i], ks, kr);
+            HDGFaceStabilizationEval(ks, HDGTangentStab<Extra>
+            {
+               extra, i, ws.nq, ws.d1s, ws.d2s, du_s[i].Read(), duh_s[i].Read()
+            });
+            HDGFaceStabilizationEval(kr, HDGTangentStab<Extra>
+            {
+               extra, i, wr.nq, wr.d1s, wr.d2s, du_r.Read(), duh_r.Read()
+            });
+         }
+         if (ReconstructTangentBatched(sol, sol_r, ut, u, p, tr, dirs, du_s,
+                                       duh_s, dtau_s, dtau_r)) { return true; }
+      }
+      ReconstructTangent(sol, sol_r, ut, u, p, tr, dirs);
+      return false;
+   }
 
    /// Use the stored eliminated part of the system to modify the r.h.s.
    /** @param tdofs_flux   list of flux true DOFs
