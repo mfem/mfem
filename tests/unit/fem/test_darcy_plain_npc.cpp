@@ -447,6 +447,54 @@ TEST_CASE("A per-element stabilization's gradient gives the Newton step",
    REQUIRE(r.worst_list == 0.0);
 }
 
+/** @brief DarcyForm::ReconstructTangent() with a state-dependent
+    stabilization, against meq's own instrument: the central difference of
+    Reconstruct(), tau frozen at each perturbed state, along two directions
+    taken in one call (one through (u, p, trace) and a parameter, one through
+    the parameter alone), on all four outputs. The frozen-tau map -- the
+    same call with dtau zero -- must miss. On the batched route tau depends
+    on the trace as well; the per-element route takes dtau as a host
+    stabilization and cannot read the trace, so there it does not. With dtau
+    zero the per-element tangent is Reconstruct() of the direction to the
+    bit; on the batched route its total flux is the device pass and
+    Reconstruct()'s the host loop, so to round-off. See
+    darcy_plain_npc::Tangent(). */
+TEST_CASE("The reconstruction's tangent meets its central difference",
+          "[DarcyForm][DarcyHybridization][Batched][GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const Element::Type etype = GENERATE(Element::QUADRILATERAL,
+                                        Element::TRIANGLE);
+   const bool batched = GENERATE(false, true);
+   const bool refine = GENERATE(false, true);
+   // Trace dependence on the batched route only; see above.
+   const real_t c2 = GENERATE(0.0, 0.3);
+   if (!batched && c2 != 0.0) { return; }
+   CAPTURE(order, etype, batched, refine, c2);
+   const darcy_plain_npc::TangentOutcome r =
+      darcy_plain_npc::Tangent(order, etype, batched, c2, refine);
+   CAPTURE(r.took, r.err_state, r.scale_state, r.zero_worst, r.zero_scale);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.took == batched);
+   REQUIRE(r.err_fd.size() == 2);
+   for (size_t i = 0; i < r.err_fd.size(); i++)
+   {
+      CAPTURE(i, r.err_fd[i], r.spread[i], r.err_ctrl[i]);
+      // To the ladder's spread, and the frozen-tau map misses by O(1).
+      REQUIRE(r.err_fd[i] <= 1e-8);
+      REQUIRE(r.err_fd[i] <= r.spread[i]);
+      REQUIRE(r.err_ctrl[i] >= 0.1);
+   }
+   REQUIRE(r.scale_state > 1e-3);
+   REQUIRE(r.err_state <= 1e-11 * r.scale_state);
+   if (c2 == 0.0)
+   {
+      REQUIRE(r.zero_scale > 1e-3);
+      if (batched) { REQUIRE(r.zero_worst <= 1e-11 * r.zero_scale); }
+      else { REQUIRE(r.zero_worst == 0.0); }
+   }
+}
+
 /** @brief meq's request (4): the batched reconstruction with the
     state-dependent stabilization frozen AS DATA by
     DarcyHybridization::FreezeFaceStabilization(), against the per-element

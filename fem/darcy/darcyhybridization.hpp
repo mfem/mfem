@@ -2102,6 +2102,14 @@ private:
    bool FaceStabGradPrepare(const Vector &x_tr, HDGFaceStabWork &w) const;
    /// D, E, G and H from the tables; ReducedGradient() calls it.
    void FaceStabGradFinish() const;
+   /** The body of ReconstructTotalFluxBatched(), with the live constraint's
+       per-face trace rows @a Yf (NF x TRD) added when given; see
+       ReconstructTotalFluxLiveBatched(). */
+   void TotalFluxBatchedCore(const Vector &sol_u, const Vector &sol_p,
+                             const Vector &x, GridFunction &ut,
+                             const Vector *Yf) const;
+   /// CanBatchReconstructTotalFlux()'s questions of the spaces alone.
+   bool TotalFluxSpacesCanBatch(const FiniteElementSpace &fes_ut) const;
    /** After FaceStabGradPrepare(): @a kw is @a fw writing the caller's
        ds/dtau_K, and @a tau_grad is held for the next FaceStabGradFinish(),
        which adds the element stabilization's share of D and G. */
@@ -2991,6 +2999,52 @@ public:
                              const FiniteElementSpace &el_fes,
                              const Array<int> &faces, const Array<int> &sides,
                              Vector &blocks) const;
+
+   /** @name The plumbing of DarcyForm::ReconstructTangent()
+
+       Public because the DarcyForm templates that drive them have to reach
+       them; nothing else should call them. See DarcyForm::ReconstructTangent()
+       for what the tangent is. */
+   ///@{
+   /** @brief Every integrator of the potential constraint, interior and
+       boundary, linear and nonlinear, with the SumIntegrator wrappers
+       unwrapped: the HDGDiffusionIntegrator ones in @a difs, and @a others
+       set if there is any other kind. The per-element tangent swaps the
+       stabilizations of @a difs and refuses @a others. */
+   void PotConstraintDiffusionIntegrators(Array<HDGDiffusionIntegrator*> &difs,
+                                          bool &others) const;
+
+   /** @brief The state (@a p, @a tr) at the seam's points (@a ws, the
+       residual's table) and at the reconstruction's (@a wr, the table
+       FreezeFaceStabilization() fills), both with ds/du and ds/duhat to be
+       written. False, with nothing gathered, when CanBatchFaceStabilization()
+       declines. */
+   bool TangentStatePrepare(const Vector &p, const Vector &tr,
+                            HDGFaceStabWork &ws, HDGFaceStabWork &wr) const;
+   /// Mark the reconstruction's table frozen at the state just evaluated.
+   void TangentStateFinish() const;
+   /** @brief One direction (@a dp, @a dtr) at both tables' points: @a du_s,
+       @a duh_s (the seam's) and @a du_r, @a duh_r (the reconstruction's),
+       and @a ks, @a kr set up as @a ws, @a wr -- the STATE's values at the
+       points -- writing into @a dtau_s and @a dtau_r. */
+   void TangentDirectionPrepare(const Vector &dp, const Vector &dtr,
+                                const HDGFaceStabWork &ws,
+                                const HDGFaceStabWork &wr,
+                                Vector &du_s, Vector &duh_s,
+                                Vector &du_r, Vector &duh_r,
+                                Vector &dtau_s, Vector &dtau_r,
+                                HDGFaceStabWork &ks,
+                                HDGFaceStabWork &kr) const;
+   /** @brief FrozenFaceSideBlocks() for the items @a faces, @a sides --
+       the reconstruction table's pairs @a pair0, @a pair0 + 1, ... -- with
+       the per-point stabilization @a s_pts (the whole table's, (nq, NP)) in
+       place of the frozen one. False, with nothing written, as there. */
+   bool TangentFaceSideBlocks(const FiniteElementSpace &tr_fes,
+                              const FiniteElementSpace &el_fes,
+                              const Array<int> &faces, const Array<int> &sides,
+                              int pair0, const Vector &s_pts,
+                              Vector &blocks) const;
+   ///@}
 
    /** @brief The whole local residual with the element-local nonlinearity
        supplied by the CALLER as a device callable.
@@ -5801,6 +5855,31 @@ public:
        CanBatchReconstructTotalFlux(). */
    bool ReconstructTotalFluxBatched(const BlockVector &sol, const Vector &sol_r,
                                     GridFunction &ut) const;
+
+   /** @brief Whether ReconstructTotalFluxLiveBatched() can serve @a fes_ut:
+       what CanBatchReconstructTotalFlux() asks of the spaces and the flux
+       constraint, with the potential constraint the LIVE one of the caller's
+       face stabilization seam (CanBatchFaceStabilization()) and no linear
+       one beside it. */
+   bool CanBatchReconstructTotalFluxLive(const FiniteElementSpace &fes_ut) const;
+
+   /** @brief ReconstructTotalFluxBatched() with the potential constraint
+       taken from the seam's table, which TangentStatePrepare() filled at a
+       state with its stabilization s: the face term's trace rows are
+       `face_w W (mu)` per point, summed over a face's sides with the second
+       negated, where
+
+           W = s (u - uhat)                          @a du null: the state
+           W = s (du - duh) + dtau (u - uhat)        otherwise: a direction
+
+       u, uhat the state's at the point; @a dtau may be null (zero). The flux
+       constraint and the element interiors are read from @a sol_u, the flux
+       of the state or of the direction. The identity flux law only; the
+       caller checks it. False, having done nothing, unless
+       CanBatchReconstructTotalFluxLive(). */
+   bool ReconstructTotalFluxLiveBatched(const Vector &sol_u, GridFunction &ut,
+                                        const Vector *du, const Vector *duh,
+                                        const Vector *dtau) const;
 
    /// Reconstruct the total flux of a single field.
    /** Equivalent to the overload above with a one-entry potential; provided so

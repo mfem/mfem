@@ -476,6 +476,31 @@ void HDGFaceStabilizationEval(const HDGFaceStabWork &w, Stab tau)
    });
 }
 
+/** @brief The stabilization's derivative along one direction of the state,
+    as a callable HDGFaceStabilizationEval() can call: at a point,
+
+        dtau = d1s du + d2s duhat + extra(pt, dir),
+
+    @a d1s and @a d2s the stabilization's ds/du and ds/duhat at the state,
+    @a du and @a duh the direction's potential and trace at the points (all
+    point-major, (nq, NP), device), and @a extra the caller's part of dtau
+    that is not through the solution at the point. What
+    DarcyForm::ReconstructTangent() forms its dtau tables with. */
+template <typename Extra>
+struct HDGTangentStab
+{
+   Extra extra;
+   int dir;
+   int nq;
+   const real_t *d1s, *d2s, *du, *duh;
+   MFEM_HOST_DEVICE real_t operator()(const HDGFacePoint &pt, real_t *,
+                                      real_t *) const
+   {
+      const int idx = pt.point + nq * pt.pair;
+      return d1s[idx] * du[idx] + d2s[idx] * duh[idx] + extra(pt, dir);
+   }
+};
+
 } // namespace mfem
 
 #endif
