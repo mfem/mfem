@@ -2478,6 +2478,280 @@ inline CallerRouteOutcome FluxLawRoute(int order, int steps, int ncols,
    return out;
 }
 
+/** @brief A stabilization that depends on its ELEMENT's whole potential
+    through one scalar per element, meq's per-element tau in a smooth form:
+
+        s = s_diff + tau_K (1 + 0.2 u^2),   tau_K = kappa m_K^2,
+
+    m_K the mean of element K's potential dofs. Smooth on purpose: the case
+    built on it takes a finite difference, and a max() kink would put the
+    difference across a branch. The weight ds/dtau_K = 1 + 0.2 u^2 varies over
+    the points and ds/du = 0.4 tau_K u is not zero, so a kernel that dropped
+    the per-point weight, or let one derivative replace the other, fails.
+    The host Eval() reads tau_K from @a tK by the element transformation's
+    number, which is what the element loop's residual is checked by. */
+class ElemTauStab : public HDGStabilization
+{
+public:
+   bool IsConstant() const override { return false; }
+   bool EvaluatedByCaller() const override { return true; }
+   real_t Eval(real_t s, real_t, real_t u, real_t,
+               ElementTransformation &Tr) const override
+   { return s + tK[Tr.ElementNo] * (1.0 + 0.2 * u * u); }
+   void EvalGrad(real_t, real_t, real_t u, real_t,
+                 ElementTransformation &Tr, real_t &d1s,
+                 real_t &d2s) const override
+   {
+      d1s = 0.4 * tK[Tr.ElementNo] * u;
+      d2s = 0.0;
+   }
+   const real_t *tK{nullptr};   ///< host, (NE)
+};
+
+/// ElemTauStab as the caller's device callable, reading tau_K by element.
+struct ElemTauCallable
+{
+   const real_t *tK;   ///< device, (NE)
+   MFEM_HOST_DEVICE real_t operator()(const HDGFacePoint &pt, real_t *d1s,
+                                      real_t *d2s) const
+   {
+      const real_t t = tK[pt.element];
+      if (d1s) { *d1s = 0.4 * t * pt.u; *d2s = 0.0; }
+      return pt.s_diff + t * (1.0 + 0.2 * pt.u * pt.u);
+   }
+};
+
+/// ElemTauStab's ds/dtau_K at the point.
+struct ElemTauWeight
+{
+   MFEM_HOST_DEVICE real_t operator()(const HDGFacePoint &pt, real_t *,
+                                      real_t *) const
+   { return 1.0 + 0.2 * pt.u * pt.u; }
+};
+
+/// tau_K = kappa m_K^2 and its gradient 2 kappa m_K / nd, from @a p.
+inline void ElemTauTables(const FiniteElementSpace &Wh, const Vector &p,
+                          real_t kappa, Vector &tK, Vector &grad)
+{
+   const int NE = Wh.GetNE(), nd = Wh.GetFE(0)->GetDof();
+   tK.SetSize(NE);
+   grad.SetSize(nd * NE);
+   tK.UseDevice(true);
+   grad.UseDevice(true);
+   const real_t *pp = p.HostRead();
+   real_t *t = tK.HostWrite();
+   real_t *g = grad.HostWrite();
+   Array<int> dofs;
+   for (int e = 0; e < NE; e++)
+   {
+      Wh.GetElementDofs(e, dofs);
+      real_t m = 0.0;
+      for (int j = 0; j < nd; j++) { m += pp[dofs[j]]; }
+      m /= nd;
+      t[e] = kappa * m * m;
+      for (int j = 0; j < nd; j++) { g[j + nd * e] = 2.0 * kappa * m / nd; }
+   }
+}
+
+/// What the element stabilization's gradient gave.
+struct ElemTauOutcome
+{
+   bool took_res{}, took_grad{}, took_face{};
+   real_t worst_r{}, scale_r{};   ///< seam residual against the element loop
+   real_t solve_res{};            ///< |S dtr - b_tr| / |b_tr|
+   real_t err_with{}, err_without{};   ///< |FD(dx) + r| / |r|
+   real_t worst_list{};           ///< the list overload against this one
+   real_t scale_g{};              ///< |g_K| at the state
+   int nonfinite{};
+};
+
+/** @brief The per-element stabilization's Jacobian through
+    NPCGradient(..., tau, dtau, tau_grad), by what Newton needs of it: the
+    step it gives, recovered from the reduced solve, must satisfy J dx = -r,
+    so the central difference of the RESIDUAL along that step gives back -r.
+    That checks D, G and the reduction together, against a residual computed
+    with no derivative at all. The same step from the overload without the
+    element share is the control: it must MISS by a margin, or the share did
+    not matter at this state.
+
+    The residual with the element's tau through the plain callable is also
+    compared with the element loop asking ElemTauStab::Eval() -- that the
+    seam already carries the VALUE of a per-element tau was meq's question.
+    And the overload with an (empty) element list must give the same reduced
+    operator to the bit. */
+inline ElemTauOutcome ElemTau(int order, Element::Type etype,
+                              bool batched_factor)
+{
+   const real_t c = 0.35, kappa = 2.0;
+   ElemTauStab sr, ss;
+   TauHDG R(4, order, etype, sr, c), S(4, order, etype, ss, c);
+   Vector x_tr0, x_tr0s;
+   BlockVector b, bs;
+   TauSetup(R, x_tr0, b, false);
+   TauSetup(S, x_tr0s, bs, batched_factor);
+   DarcyHybridization *dr = R.darcy.GetHybridization();
+   DarcyHybridization *ds = S.darcy.GetHybridization();
+   auto f = [c] MFEM_HOST_DEVICE (int, int, real_t, real_t, real_t u)
+   { return CallerLaw(u, c); };
+   auto g = [c] MFEM_HOST_DEVICE (int, int, real_t, real_t, real_t u)
+   { return CallerDLaw(u, c); };
+
+   ElemTauOutcome out;
+   BlockVector x(S.darcy.GetOffsets());
+   for (int i = 0; i < x.Size(); i++)
+   { x(i) = 1.0 + 0.5 * std::sin(0.71 * i + 0.5) + 0.3 * std::cos(0.113 * i); }
+   Vector x_tr(x_tr0s);
+   for (int i = 0; i < x_tr.Size(); i++)
+   { x_tr(i) += 1.0 + 0.4 * std::sin(0.37 * i + 2.1); }
+
+   // The seam's residual at a state, tau_K taken from that state.
+   auto residual = [&](const BlockVector &xs, const Vector &xts,
+                       BlockVector &r, Vector &r_tr)
+   {
+      Vector tK, grad;
+      ElemTauTables(S.Wh, xs.GetBlock(1), kappa, tK, grad);
+      ds->NPCResidual(bs, xs, xts, r, r_tr, f, ElemTauCallable{tK.Read()});
+      r.HostRead();
+      r_tr.HostRead();
+   };
+
+   BlockVector r(S.darcy.GetOffsets());
+   Vector r_tr;
+   {
+      // The element loop first: its host tau_K pointer is taken before any
+      // device read of the table (the debug device re-protects host pages).
+      Vector tK, grad;
+      ElemTauTables(R.Wh, x.GetBlock(1), kappa, tK, grad);
+      sr.tK = tK.HostRead();
+      BlockVector rr(R.darcy.GetOffsets());
+      Vector rtr;
+      dr->NPCResidual(b, x, x_tr, rr, rtr);
+      residual(x, x_tr, r, r_tr);
+      out.took_res = ds->CanBatchNonlinearResidual(true);
+      out.took_face = ds->CanBatchFaceStabilization();
+      // Through HostRead() pointers: under Device("debug") a raw v(i) after
+      // a device read of v faults even with the host copy valid.
+      const real_t *pr = rr.HostRead(), *prt = rtr.HostRead();
+      const real_t *ps = r.HostRead(), *pst = r_tr.HostRead();
+      for (int i = 0; i < rr.Size(); i++)
+      {
+         out.worst_r = std::max(out.worst_r, std::abs(ps[i] - pr[i]));
+         out.scale_r = std::max(out.scale_r, std::abs(pr[i]));
+      }
+      for (int i = 0; i < rtr.Size(); i++)
+      {
+         out.worst_r = std::max(out.worst_r, std::abs(pst[i] - prt[i]));
+         out.scale_r = std::max(out.scale_r, std::abs(prt[i]));
+      }
+      out.nonfinite += r.CheckFinite() + r_tr.CheckFinite();
+   }
+
+   Vector tK, grad;
+   ElemTauTables(S.Wh, x.GetBlock(1), kappa, tK, grad);
+   out.scale_g = grad.Normlinf();
+   const ElemTauCallable tau{tK.Read()};
+   const ElemTauWeight dtau;
+
+   // The Newton step from one gradient, and how far the residual's
+   // central difference along it is from -r.
+   auto step_error = [&](bool with_share, real_t *solve_res)
+   {
+      Operator &Sg = with_share
+                     ? ds->NPCGradient(x, x_tr, g, tau, dtau, grad)
+                     : ds->NPCGradient(x, x_tr, g, tau);
+      if (with_share) { out.took_grad = ds->CanBatchNonlinearGradient(true); }
+      Vector b_tr, dtr;
+      ds->NPCReduce(r, r_tr, b_tr);
+      UMFPackSolver umf;
+      umf.SetOperator(Sg);
+      dtr.SetSize(b_tr.Size());
+      dtr = 0.0;
+      umf.Mult(b_tr, dtr);
+      Vector chk(b_tr.Size());
+      Sg.Mult(dtr, chk);
+      chk -= b_tr;
+      if (solve_res)
+      { *solve_res = chk.Normlinf() / std::max(b_tr.Normlinf(), real_t(1e-300)); }
+      BlockVector dx(S.darcy.GetOffsets());
+      ds->NPCRecover(r, dtr, dx);
+      out.nonfinite += dx.CheckFinite() + dtr.CheckFinite();
+      const real_t eps = 1e-5 / std::max(std::max(dx.Normlinf(),
+                                                  dtr.Normlinf()),
+                                         real_t(1e-300));
+      BlockVector xp(S.darcy.GetOffsets()), xm(S.darcy.GetOffsets()),
+                  rp(S.darcy.GetOffsets()), rm(S.darcy.GetOffsets());
+      Vector xtp(x_tr.Size()), xtm(x_tr.Size()), rtp, rtm;
+      {
+         const real_t *px = x.HostRead(), *pd = dx.HostRead();
+         real_t *pp = xp.HostWrite(), *pm = xm.HostWrite();
+         for (int i = 0; i < x.Size(); i++)
+         {
+            pp[i] = px[i] + eps * pd[i];
+            pm[i] = px[i] - eps * pd[i];
+         }
+         const real_t *pt = x_tr.HostRead(), *pdt = dtr.HostRead();
+         real_t *ptp = xtp.HostWrite(), *ptm = xtm.HostWrite();
+         for (int i = 0; i < x_tr.Size(); i++)
+         {
+            ptp[i] = pt[i] + eps * pdt[i];
+            ptm[i] = pt[i] - eps * pdt[i];
+         }
+      }
+      xp.SyncToBlocks();
+      xm.SyncToBlocks();
+      residual(xp, xtp, rp, rtp);
+      residual(xm, xtm, rm, rtm);
+      // The state is the hybridization's: put it back at x for what follows.
+      BlockVector r0(S.darcy.GetOffsets());
+      Vector rt0;
+      residual(x, x_tr, r0, rt0);
+      real_t worst = 0.0, scale = 0.0;
+      const real_t *pr = r.HostRead(), *prt = r_tr.HostRead();
+      const real_t *pp = rp.HostRead(), *pm = rm.HostRead();
+      const real_t *ptp = rtp.HostRead(), *ptm = rtm.HostRead();
+      for (int i = 0; i < r.Size(); i++)
+      {
+         worst = std::max(worst, std::abs((pp[i] - pm[i]) / (2 * eps) + pr[i]));
+         scale = std::max(scale, std::abs(pr[i]));
+      }
+      for (int i = 0; i < r_tr.Size(); i++)
+      {
+         worst = std::max(worst,
+                          std::abs((ptp[i] - ptm[i]) / (2 * eps) + prt[i]));
+         scale = std::max(scale, std::abs(prt[i]));
+      }
+      return worst / std::max(scale, real_t(1e-300));
+   };
+   out.err_with = step_error(true, &out.solve_res);
+   out.err_without = step_error(false, nullptr);
+
+   // The list overload, with no element listed, against the one without.
+   {
+      Vector v, Sv1, Sv2;
+      Operator &S1 = ds->NPCGradient(x, x_tr, g, tau, dtau, grad);
+      v.SetSize(S1.Width());
+      for (int i = 0; i < v.Size(); i++) { v(i) = std::cos(0.53 * i + 0.2); }
+      Sv1.SetSize(S1.Height());
+      S1.Mult(v, Sv1);
+      Vector keep(Sv1.Size());
+      {
+         const real_t *p1 = Sv1.HostRead();
+         real_t *pk = keep.HostWrite();
+         for (int i = 0; i < keep.Size(); i++) { pk[i] = p1[i]; }
+      }
+      Array<int> none;
+      Vector no_blocks;
+      Operator &S2 = ds->NPCGradient(x, x_tr, g, tau, dtau, grad, none,
+                                     no_blocks);
+      Sv2.SetSize(S2.Height());
+      S2.Mult(v, Sv2);
+      const real_t *p2 = Sv2.HostRead(), *pk = keep.HostRead();
+      for (int i = 0; i < keep.Size(); i++)
+      { out.worst_list = std::max(out.worst_list, std::abs(p2[i] - pk[i])); }
+   }
+   return out;
+}
+
 } // namespace darcy_plain_npc
 
 #endif // MFEM_UNIT_FEM_DARCY_PLAIN_NPC_HPP

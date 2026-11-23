@@ -414,6 +414,39 @@ TEST_CASE("The face stabilization column is the residual's derivative",
    REQUIRE(r.worst <= 1e-11 * r.scale);
 }
 
+/** @brief A stabilization with one scalar per element that depends on the
+    element's whole potential (meq's per-element tau): its value through the
+    plain callable, against the element loop, and its rank-one share of the
+    Jacobian through NPCGradient(..., tau, dtau, tau_grad), checked by the
+    Newton step it gives -- the residual's central difference along that step
+    is -r -- with the step from the overload without the share as the control.
+    See darcy_plain_npc::ElemTau(). */
+TEST_CASE("A per-element stabilization's gradient gives the Newton step",
+          "[DarcyHybridization][NPC][Batched][GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const Element::Type etype = GENERATE(Element::QUADRILATERAL,
+                                        Element::TRIANGLE);
+   const bool batched_factor = GENERATE(false, true);
+   CAPTURE(order, etype, batched_factor);
+   const darcy_plain_npc::ElemTauOutcome r =
+      darcy_plain_npc::ElemTau(order, etype, batched_factor);
+   CAPTURE(r.took_res, r.took_grad, r.took_face, r.worst_r, r.scale_r,
+           r.solve_res, r.err_with, r.err_without, r.worst_list, r.scale_g);
+   REQUIRE(r.took_face);
+   REQUIRE(r.took_res);
+   REQUIRE(r.took_grad);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale_g > 0.1);
+   REQUIRE(r.scale_r > 1e-3);
+   REQUIRE(r.worst_r <= 1e-11 * r.scale_r);
+   // The direct solve was a solve (UMFPack reports nothing on a singular S).
+   REQUIRE(r.solve_res <= 1e-10);
+   REQUIRE(r.err_with <= 1e-7);
+   REQUIRE(r.err_without >= 0.1);
+   REQUIRE(r.worst_list == 0.0);
+}
+
 /** @brief meq's request (4): the batched reconstruction with the
     state-dependent stabilization frozen AS DATA by
     DarcyHybridization::FreezeFaceStabilization(), against the per-element
