@@ -256,6 +256,10 @@ struct DarcyHybridization::ResidualCache
       Vector sel;                    ///< (nq, nd, NP)
       Vector str;                    ///< (nq, nc), one table
       Vector u, uhat, s, d1s, d2s;   ///< (nq, NP), per call
+      /// (nq, NP) the caller's ds/dtau_K, and its element gradient (nd, NE),
+      /// for the next FaceStabGradFinish() only; see FaceStabElementPrepare().
+      Vector dsK;
+      const Vector *tau_grad{nullptr};
    };
    /// The residual's and the gradient's faces.
    FaceTables fs;
@@ -7569,6 +7573,72 @@ void HDGFaceStabGradHKernel(int nh, int nq, int nc, const Vector &facew,
    });
 }
 
+/** The share of a stabilization that depends on its ELEMENT's whole
+    potential through one scalar tau_K per element: per point the weight
+    `w_K = face_w dsK (u - uhat)`, dsK the caller's ds/dtau_K there, and per
+    element the caller's gradient g_K = dtau_K/dp (nd), so that
+
+        D += a ⊗ g_K,  a_i = sum_q w_K s_el,i     (every active pair of K)
+        G += b ⊗ g_K,  b_i = sum_q w_K s_tr,i     (that pair's own block)
+
+    the residual's `s (u - uhat)` against both test spaces, differentiated
+    through tau_K. E and H do not move: tau_K does not depend on the trace.
+    Run after HDGFaceStabGradElemKernel(), which zeroed and filled G; one
+    thread per element, every block its own, so no atomic. */
+void HDGFaceStabElementTauKernel(int NE, int nf, int nq, int nd, int nc,
+                                 const Vector &facew, const Vector &dsK,
+                                 const Vector &u, const Vector &uhat,
+                                 const Vector &sel, const Vector &str,
+                                 const Array<int> &active,
+                                 const Array<int> &Go, const Vector &tau_grad,
+                                 Vector &Df, Vector &G)
+{
+   const auto d_fw = facew.Read();
+   const auto d_c = dsK.Read();
+   const auto d_u = u.Read();
+   const auto d_uh = uhat.Read();
+   const auto d_sel = sel.Read();
+   const auto d_str = str.Read();
+   const auto d_act = active.Read();
+   const auto d_Go = Go.Read();
+   const auto d_g = tau_grad.Read();
+   auto d_D = Df.ReadWrite();
+   auto d_G = G.ReadWrite();
+   mfem::forall(NE, [=] MFEM_HOST_DEVICE (int e)
+   {
+      real_t *D_e = d_D + nd * nd * e;
+      const real_t *g_e = d_g + nd * e;
+      for (int lf = 0; lf < nf; lf++)
+      {
+         const int p = nf * e + lf;
+         if (!d_act[p]) { continue; }
+         real_t *G_p = d_G + d_Go[p];
+         for (int i = 0; i < nd; i++)
+         {
+            real_t a = 0.;
+            for (int q = 0; q < nq; q++)
+            {
+               const int idx = q + nq * p;
+               a += d_fw[idx] * d_c[idx] * (d_u[idx] - d_uh[idx])
+                    * d_sel[q + nq * (i + nd * p)];
+            }
+            for (int j = 0; j < nd; j++) { D_e[i + nd * j] += a * g_e[j]; }
+         }
+         for (int i = 0; i < nc; i++)
+         {
+            real_t b = 0.;
+            for (int q = 0; q < nq; q++)
+            {
+               const int idx = q + nq * p;
+               b += d_fw[idx] * d_c[idx] * (d_u[idx] - d_uh[idx])
+                    * d_str[q + nq * i];
+            }
+            for (int j = 0; j < nd; j++) { G_p[i + nc * j] += b * g_e[j]; }
+         }
+      }
+   });
+}
+
 /// The stabilization an integrator holds, when the caller will evaluate it.
 const HDGDiffusionIntegrator *HDGCallerStabilized(NonlinearFormIntegrator *nlfi)
 {
@@ -7952,7 +8022,7 @@ bool DarcyHybridization::BuildFaceStabTables(bool recon) const
         {
            &t.coord, &t.facew, &t.sdiff, &t.un,
            &t.sel, &t.str, &t.u, &t.uhat,
-           &t.s, &t.d1s, &t.d2s
+           &t.s, &t.d1s, &t.d2s, &t.dsK
         })
    { v->UseDevice(true); }
    t.state = 1;
@@ -8048,11 +8118,30 @@ bool DarcyHybridization::FaceStabGradPrepare(const Vector &x_tr,
    // predicate refuses a space that has one.
    if (!c_nlfi_p || !res_cache || res_cache->fs.state <= 0) { return false; }
    ResidualCache &rc = const_cast<ResidualCache&>(*res_cache);
+   // A gradient takes an element share only when its own call asks.
+   rc.fs.tau_grad = nullptr;
    rc.x_all.SetSize(rc.nf * rc.nc * fes_p.GetNE());
    rc.x_all.UseDevice(true);
    x_tr.GetSubVector(el_c_dofs, rc.x_all);
    FaceStabState(w, true);
    return true;
+}
+
+void DarcyHybridization::FaceStabElementPrepare(const Vector &tau_grad,
+                                                const HDGFaceStabWork &fw,
+                                                HDGFaceStabWork &kw) const
+{
+   ResidualCache &rc = const_cast<ResidualCache&>(*res_cache);
+   ResidualCache::FaceTables &t = rc.fs;
+   MFEM_VERIFY(tau_grad.Size() == rc.nd * fes_p.GetNE(),
+               "the element stabilization's gradient has " << tau_grad.Size()
+               << " entries against (potential dofs per element) x (elements)"
+               " = " << rc.nd * fes_p.GetNE());
+   kw = fw;
+   t.dsK.SetSize(fw.nq * fw.NP);
+   kw.s = t.dsK.Write();
+   kw.d1s = kw.d2s = nullptr;
+   t.tau_grad = &tau_grad;
 }
 
 void DarcyHybridization::FaceStabGradFinish() const
@@ -8064,6 +8153,13 @@ void DarcyHybridization::FaceStabGradFinish() const
                              t.s, t.d1s, t.d2s, t.u,
                              t.uhat, t.sel, t.str, t.active,
                              t.Eo, t.Go, Df_data, E_data, G_data);
+   if (t.tau_grad)
+   {
+      HDGFaceStabElementTauKernel(NE, rc.nf, t.nq, rc.nd, rc.nc, t.facew,
+                                  t.dsK, t.u, t.uhat, t.sel, t.str, t.active,
+                                  t.Go, *t.tau_grad, Df_data, G_data);
+      t.tau_grad = nullptr;
+   }
    HDGFaceStabGradHKernel(t.hface_pairs.Size() / 2, t.nq, rc.nc,
                           t.facew, t.s, t.d2s, t.u, t.uhat,
                           t.str, t.hface_pairs, t.Ho, H_data);

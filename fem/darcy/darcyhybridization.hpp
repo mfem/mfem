@@ -2168,6 +2168,12 @@ private:
    bool FaceStabGradPrepare(const Vector &x_tr, HDGFaceStabWork &w) const;
    /// D, E, G and H from the tables; ReducedGradient() calls it.
    void FaceStabGradFinish() const;
+   /** After FaceStabGradPrepare(): @a kw is @a fw writing the caller's
+       ds/dtau_K, and @a tau_grad is held for the next FaceStabGradFinish(),
+       which adds the element stabilization's share of D and G. */
+   void FaceStabElementPrepare(const Vector &tau_grad,
+                               const HDGFaceStabWork &fw,
+                               HDGFaceStabWork &kw) const;
    /// The state is @a darcy_p and @a x_tr_l (L-dofs).
    bool FaceStabColumnPrepare(const Vector &x_tr_l, HDGFaceStabWork &w) const;
    /// The contraction with the caller's weights, scattered to @a r, @a r_tr_l.
@@ -4734,6 +4740,117 @@ public:
          if (FaceStabGradPrepare(x_tr, fw))
          {
             HDGFaceStabilizationEval(fw, tau);
+            faces = true;
+         }
+      }
+      AddElementTermBlocks(elements, blocks, done);
+      return ReducedGradient(MultNlMode::GradAtFields, x_tr, done, faces);
+   }
+
+   /** @brief NPCGradient() with a stabilization that depends on its
+       ELEMENT's whole potential through one scalar per element, tau_K, as
+       well as on the point: meq's per-element tau.
+
+       The residual needs nothing new. @a tau sees HDGFacePoint::element, so
+       a callable holding a device array of tau_K returns, say,
+       `max(s_floor(pt), tau_K[pt.element])`, and NPCResidual(),
+       FreezeFaceStabilization() and NPCFaceStabilizationColumn() take it as
+       they take any callable. What a callable cannot say is the derivative
+       with respect to the potential dofs of the rest of the element. That is
+       this overload's: with s the stabilization, the face term
+       `s (u - uhat)` against both test spaces gains, per side K of each face,
+
+           d/dp_j :  sum_q face_w (ds/dtau_K) (u - uhat) [phi_i ; mu_i] * g_K,j
+
+       -- a rank-one block on K's potential columns, added to K's D (summed
+       over K's faces) and to each of K's (face, side) G blocks. E and H do
+       not move: tau_K is taken not to depend on the trace.
+
+       * @a dtau is called as HDGFaceStabilizationEval() calls a
+         stabilization, with @a d1s and @a d2s NULL, and returns ds/dtau_K at
+         the point: for the max() above, 1 where tau_K is the larger and 0
+         elsewhere. The library knows no law; the weight is the caller's.
+       * @a tau_grad holds g_K = dtau_K/dp, (nd, NE) element-major:
+         `tau_grad[j + nd*e]`, j in the element's potential dof order (the
+         order AddNextGradientCorrection()'s blocks use). Read on the device.
+       * @a tau must report ds/du and ds/duhat at FIXED tau_K, as for the
+         overload without @a dtau. The two derivatives add; neither may
+         include the other's.
+
+       Where the batched route holds (CanBatchNonlinearGradient(true)) the
+       block is added on the device after the face term's own share of D and
+       G, before ApplyNextGradientCorrections() and the factorisation.
+       **Elsewhere this is the overload without @a dtau and @a tau_grad, and
+       the element loop's integrator must add the block itself** -- the
+       library's HDGDiffusionIntegrator does not, since EvalGrad() is
+       pointwise; a subclass that overrides AssembleHDGFaceGrad() can. That is
+       the same agreement @a tau already carries with the stabilization's
+       Eval(). With @a tau_grad zero this is the overload without it, plus
+       one kernel adding zero. */
+   template <typename Integrand, typename Stab, typename Weight>
+   Operator &NPCGradient(const BlockVector &x, const Vector &x_tr, Integrand g,
+                         Stab tau, Weight dtau, const Vector &tau_grad)
+   {
+      NPCCheck();
+      darcy_u = x.GetBlock(0);
+      darcy_p = x.GetBlock(1);
+#ifdef MFEM_USE_MPI
+      if (ParallelC())
+      {
+         return ParReducedGradient(MultNlMode::GradAtFields, x_tr);
+      }
+#endif
+      bool done = false, faces = false;
+      HDGNLResidualWork w;
+      if (NonlinearGradientPrepare(w, true))
+      {
+         HDGNLGradientQuadrature(w, g);
+         NonlinearGradientFinish();
+         done = true;
+         HDGFaceStabWork fw;
+         if (FaceStabGradPrepare(x_tr, fw))
+         {
+            HDGFaceStabilizationEval(fw, tau);
+            HDGFaceStabWork kw;
+            FaceStabElementPrepare(tau_grad, fw, kw);
+            HDGFaceStabilizationEval(kw, dtau);
+            faces = true;
+         }
+      }
+      return ReducedGradient(MultNlMode::GradAtFields, x_tr, done, faces);
+   }
+
+   /// The overload above with the caller's element-local term, @a elements
+   /// and @a blocks as NPCGradient() takes them: meq's cut elements.
+   template <typename Integrand, typename Stab, typename Weight>
+   Operator &NPCGradient(const BlockVector &x, const Vector &x_tr, Integrand g,
+                         Stab tau, Weight dtau, const Vector &tau_grad,
+                         const Array<int> &elements, const Vector &blocks)
+   {
+      NPCCheck();
+      darcy_u = x.GetBlock(0);
+      darcy_p = x.GetBlock(1);
+#ifdef MFEM_USE_MPI
+      if (ParallelC())
+      {
+         AddElementTermBlocks(elements, blocks, false);
+         return ParReducedGradient(MultNlMode::GradAtFields, x_tr);
+      }
+#endif
+      bool done = false, faces = false;
+      HDGNLResidualWork w;
+      if (NonlinearGradientPrepare(w, true))
+      {
+         HDGNLGradientQuadrature(w, g);
+         NonlinearGradientFinish();
+         done = true;
+         HDGFaceStabWork fw;
+         if (FaceStabGradPrepare(x_tr, fw))
+         {
+            HDGFaceStabilizationEval(fw, tau);
+            HDGFaceStabWork kw;
+            FaceStabElementPrepare(tau_grad, fw, kw);
+            HDGFaceStabilizationEval(kw, dtau);
             faces = true;
          }
       }
