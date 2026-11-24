@@ -98,6 +98,10 @@ struct Refinement
       static constexpr Pattern EDGE_12_2_QUADS_1_TRI { Geometry::SQUARE, 16 };
       static constexpr Pattern EDGE_23_2_QUADS_1_TRI { Geometry::SQUARE, 17 };
       static constexpr Pattern EDGE_30_2_QUADS_1_TRI { Geometry::SQUARE, 18 };
+      static constexpr Pattern EDGES_01_12_3_QUADS { Geometry::SQUARE, 19 };
+      static constexpr Pattern EDGES_12_23_3_QUADS { Geometry::SQUARE, 20 };
+      static constexpr Pattern EDGES_23_30_3_QUADS { Geometry::SQUARE, 21 };
+      static constexpr Pattern EDGES_30_01_3_QUADS { Geometry::SQUARE, 22 };
    };
 
    /** Existing tetrahedron refinement patterns. */

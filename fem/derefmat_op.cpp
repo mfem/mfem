@@ -35,6 +35,21 @@ Geometry::Type PointMatrixGeometry(const DenseMatrixStack &pmats, int matrix)
    return Geometry::INVALID;
 }
 
+bool NeedsL2MassProjection(Geometry::Type parent,
+                           const DenseMatrixStack &pmats, int matrix)
+{
+   if (matrix == 0) { return false; }
+   if (parent == Geometry::PRISM) { return true; }
+   if (parent != Geometry::SQUARE ||
+       PointMatrixGeometry(pmats, matrix) != Geometry::SQUARE)
+   { return false; }
+
+   IsoparametricTransformation embedding;
+   embedding.SetIdentityTransformation(Geometry::SQUARE);
+   embedding.SetPointMat(pmats(matrix));
+   return embedding.OrderJ() > 0;
+}
+
 void GetMixedNodalRestriction(const FiniteElement &coarse_fe,
                               const FiniteElement &fine_fe,
                               Geometry::Type fine_geom,
@@ -259,7 +274,7 @@ DerefineMatrixOp::DerefineMatrixOp(FiniteElementSpace &fespace_, int old_ndofs,
    bool general_restriction = false;
    const bool is_l2 =
       dynamic_cast<const L2_FECollection *>(fespace->FEColl()) != nullptr;
-   // Prism L2 coarsening needs a mass projection to preserve fine-grid moments.
+   // Prism and bilinear quadrilateral L2 coarsening need mass projection.
    for (int k = 0; k < dtrans.embeddings.Size(); k++)
    {
       const Embedding &emb = dtrans.embeddings[k];
@@ -268,7 +283,8 @@ DerefineMatrixOp::DerefineMatrixOp(FiniteElementSpace &fespace_, int old_ndofs,
       const DenseMatrixStack &pmats = dtrans.point_matrices[parent_geom];
       general_restriction |=
          internal::PointMatrixGeometry(pmats, emb.matrix) != parent_geom ||
-         (is_l2 && parent_geom == Geometry::PRISM && emb.matrix != 0);
+         (is_l2 && internal::NeedsL2MassProjection(parent_geom, pmats,
+                                                   emb.matrix));
    }
    int total_rows = 0;
    int total_cols = 0;

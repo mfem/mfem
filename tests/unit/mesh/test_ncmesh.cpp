@@ -63,6 +63,10 @@ constexpr FacePatternCase geometry_specific_2d_patterns[] =
    {Geometry::SQUARE, Refinement::Quadrilateral::EDGE_12_2_QUADS_1_TRI, 3},
    {Geometry::SQUARE, Refinement::Quadrilateral::EDGE_23_2_QUADS_1_TRI, 3},
    {Geometry::SQUARE, Refinement::Quadrilateral::EDGE_30_2_QUADS_1_TRI, 3},
+   {Geometry::SQUARE, Refinement::Quadrilateral::EDGES_01_12_3_QUADS, 3},
+   {Geometry::SQUARE, Refinement::Quadrilateral::EDGES_12_23_3_QUADS, 3},
+   {Geometry::SQUARE, Refinement::Quadrilateral::EDGES_23_30_3_QUADS, 3},
+   {Geometry::SQUARE, Refinement::Quadrilateral::EDGES_30_01_3_QUADS, 3},
    {Geometry::TRIANGLE, Refinement::Triangle::CORNER_0_TRI_QUAD, 2},
    {Geometry::TRIANGLE, Refinement::Triangle::CORNER_1_TRI_QUAD, 2},
    {Geometry::TRIANGLE, Refinement::Triangle::CORNER_2_TRI_QUAD, 2},
@@ -332,7 +336,7 @@ TEST_CASE("NCMesh geometry-specific refinement patterns", "[NCMesh]")
 {
    SECTION("pattern descriptors")
    {
-      const std::array<Refinement::Pattern, 40> patterns =
+      const std::array<Refinement::Pattern, 44> patterns =
       {
          Refinement::Segment::BISECTION,
          Refinement::Triangle::EDGE_01_2_TRIS,
@@ -358,6 +362,10 @@ TEST_CASE("NCMesh geometry-specific refinement patterns", "[NCMesh]")
          Refinement::Quadrilateral::EDGE_12_2_QUADS_1_TRI,
          Refinement::Quadrilateral::EDGE_23_2_QUADS_1_TRI,
          Refinement::Quadrilateral::EDGE_30_2_QUADS_1_TRI,
+         Refinement::Quadrilateral::EDGES_01_12_3_QUADS,
+         Refinement::Quadrilateral::EDGES_12_23_3_QUADS,
+         Refinement::Quadrilateral::EDGES_23_30_3_QUADS,
+         Refinement::Quadrilateral::EDGES_30_01_3_QUADS,
          Refinement::Tetrahedron::EDGE_01_2_TETS,
          Refinement::Tetrahedron::EDGE_02_2_TETS,
          Refinement::Tetrahedron::EDGE_03_2_TETS,
@@ -860,6 +868,83 @@ TEST_CASE("NCMesh quadrilateral edge-to-center mixed children", "[NCMesh]")
                       std::abs(point[1] - 0.5) < EPS;
    }
    REQUIRE(found_midpoint == 1);
+   REQUIRE(found_center == 1);
+
+   if (nested_child >= 0)
+   {
+      refs[0].Set(nested_child, Refinement::X);
+      mesh.GeneralRefinement(refs);
+      REQUIRE(mesh.GetNE() == 4);
+      REQUIRE(SummarizeRefinedElements(mesh).volume == MFEM_Approx(1.0));
+      REQUIRE(mesh.CheckElementOrientation(false) == 0);
+   }
+
+   std::stringstream serialized;
+   mesh.Print(serialized);
+   Mesh reloaded(serialized, 1, 1);
+   REQUIRE(reloaded.GetNE() == mesh.GetNE());
+   for (int level = 0; level < (nested_child >= 0 ? 2 : 1); level++)
+   {
+      Vector errors(reloaded.GetNE());
+      errors = 0.0;
+      REQUIRE(reloaded.DerefineByError(errors, 1.0));
+   }
+   REQUIRE(reloaded.GetNE() == 1);
+   REQUIRE(reloaded.GetNBE() == 4);
+}
+
+TEST_CASE("NCMesh quadrilateral adjacent-edge three-quad children", "[NCMesh]")
+{
+   const Refinement::Pattern pattern = GENERATE(
+                                          Refinement::Quadrilateral::EDGES_01_12_3_QUADS,
+                                          Refinement::Quadrilateral::EDGES_12_23_3_QUADS,
+                                          Refinement::Quadrilateral::EDGES_23_30_3_QUADS,
+                                          Refinement::Quadrilateral::EDGES_30_01_3_QUADS);
+   const int nested_child = GENERATE(-1, 0, 1, 2);
+   CAPTURE(pattern.GetId(), nested_child);
+   Mesh mesh("../../data/ref-square.mesh", 1, 1);
+   mesh.EnsureNCMesh(true);
+   const int first_edge = pattern.GetId() -
+                          Refinement::Quadrilateral::EDGES_01_12_3_QUADS.GetId();
+   real_t midpoints[2][2];
+   for (int i = 0; i < 2; i++)
+   {
+      const real_t *v0 = mesh.GetVertex((first_edge + i) % 4);
+      const real_t *v1 = mesh.GetVertex((first_edge + i + 1) % 4);
+      for (int d = 0; d < 2; d++)
+      {
+         midpoints[i][d] = 0.5*(v0[d] + v1[d]);
+      }
+   }
+
+   Array<Refinement> refs(1);
+   refs[0].Set(0, pattern);
+   mesh.GeneralRefinement(refs);
+   REQUIRE(mesh.GetNE() == 3);
+   REQUIRE(mesh.GetNV() == 7);
+   REQUIRE(mesh.GetNBE() == 6);
+   REQUIRE(mesh.CheckElementOrientation(false) == 0);
+   REQUIRE(mesh.CheckBdrElementOrientation(false) == 0);
+   for (int child = 0; child < 3; child++)
+   {
+      REQUIRE(mesh.GetElementBaseGeometry(child) == Geometry::SQUARE);
+   }
+   REQUIRE(SummarizeRefinedElements(mesh).volume == MFEM_Approx(1.0));
+   int found_midpoints[2] = {0, 0};
+   int found_center = 0;
+   for (int v = 0; v < mesh.GetNV(); v++)
+   {
+      const real_t *point = mesh.GetVertex(v);
+      for (int i = 0; i < 2; i++)
+      {
+         found_midpoints[i] += std::abs(point[0] - midpoints[i][0]) < EPS &&
+                               std::abs(point[1] - midpoints[i][1]) < EPS;
+      }
+      found_center += std::abs(point[0] - 0.5) < EPS &&
+                      std::abs(point[1] - 0.5) < EPS;
+   }
+   REQUIRE(found_midpoints[0] == 1);
+   REQUIRE(found_midpoints[1] == 1);
    REQUIRE(found_center == 1);
 
    if (nested_child >= 0)
@@ -2139,6 +2224,57 @@ TEST_CASE("ParNCMesh geometry-specific 2D patterns", "[Parallel][NCMesh]")
    errors = 0.0;
    REQUIRE(mesh.DerefineByError(errors, 1.0));
    REQUIRE(mesh.GetGlobalNE() == 2);
+}
+
+TEST_CASE("ParNCMesh adjacent-edge quad L2 transfer", "[Parallel][NCMesh]")
+{
+   if (Mpi::WorldSize() != 2) { return; }
+   const Refinement::Pattern pattern = GENERATE(
+                                          Refinement::Quadrilateral::EDGES_01_12_3_QUADS,
+                                          Refinement::Quadrilateral::EDGES_12_23_3_QUADS,
+                                          Refinement::Quadrilateral::EDGES_23_30_3_QUADS,
+                                          Refinement::Quadrilateral::EDGES_30_01_3_QUADS);
+   CAPTURE(pattern.GetId());
+   Mesh serial_mesh = Mesh::MakeCartesian2D(2, 1, Element::QUADRILATERAL);
+   serial_mesh.EnsureNCMesh(true);
+   int partitioning[2] = {0, 1};
+   ParMesh mesh(MPI_COMM_WORLD, serial_mesh, partitioning);
+   L2_FECollection fec(2, 2, BasisType::GaussLegendre,
+                       FiniteElement::VALUE);
+   ParFiniteElementSpace fes(&mesh, &fec);
+   ParGridFunction field(&fes);
+   for (int i = 0; i < field.Size(); i++)
+   {
+      field(i) = (i % 11 - 5) / 7.0 + Mpi::WorldRank() / 10.0;
+   }
+   real_t coarse_integral = IntegrateGridFunction(mesh, field);
+   MPI_Allreduce(MPI_IN_PLACE, &coarse_integral, 1,
+                 MPITypeMap<real_t>::mpi_type, MPI_SUM, MPI_COMM_WORLD);
+
+   Array<Refinement> refs;
+   if (Mpi::WorldRank() == 0)
+   {
+      refs.Append(Refinement(0, pattern));
+   }
+   mesh.GeneralRefinement(refs);
+   REQUIRE(mesh.GetGlobalNE() == 4);
+   fes.Update();
+   field.Update();
+   real_t integral = IntegrateGridFunction(mesh, field);
+   MPI_Allreduce(MPI_IN_PLACE, &integral, 1,
+                 MPITypeMap<real_t>::mpi_type, MPI_SUM, MPI_COMM_WORLD);
+   REQUIRE(integral == MFEM_Approx(coarse_integral, EPS));
+
+   Vector errors(mesh.GetNE());
+   errors = 0.0;
+   REQUIRE(mesh.DerefineByError(errors, 1.0));
+   REQUIRE(mesh.GetGlobalNE() == 2);
+   fes.Update();
+   field.Update();
+   integral = IntegrateGridFunction(mesh, field);
+   MPI_Allreduce(MPI_IN_PLACE, &integral, 1,
+                 MPITypeMap<real_t>::mpi_type, MPI_SUM, MPI_COMM_WORLD);
+   REQUIRE(integral == MFEM_Approx(coarse_integral, EPS));
 }
 
 TEST_CASE("ParNCMesh anisotropic tet shared face", "[Parallel][NCMesh]")

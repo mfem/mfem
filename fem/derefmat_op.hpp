@@ -24,6 +24,8 @@ namespace mfem
 namespace internal
 {
 Geometry::Type PointMatrixGeometry(const DenseMatrixStack &pmats, int matrix);
+bool NeedsL2MassProjection(Geometry::Type parent,
+                           const DenseMatrixStack &pmats, int matrix);
 
 void GetMixedNodalRestriction(const FiniteElement &coarse_fe,
                               const FiniteElement &fine_fe,

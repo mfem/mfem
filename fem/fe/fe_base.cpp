@@ -786,6 +786,14 @@ void NodalFiniteElement::GetLocalRestriction(ElementTransformation &Trans,
 {
    IntegrationPoint ipt;
    Vector pt(&ipt.x, dim);
+   const bool bilinear_square = Trans.GetGeometryType() == Geometry::SQUARE &&
+                                Trans.OrderJ() > 0;
+   Vector physical, mapped;
+   if (bilinear_square)
+   {
+      physical.SetSize(dim);
+      mapped.SetSize(dim);
+   }
 
 #ifdef MFEM_THREAD_SAFE
    Vector shape(dof);
@@ -794,12 +802,30 @@ void NodalFiniteElement::GetLocalRestriction(ElementTransformation &Trans,
    vshape.GetColumnReference(0, shape);
 #endif
 
-   Trans.SetIntPoint(&Nodes[0]);
-
    for (int j = 0; j < dof; j++)
    {
+      Trans.SetIntPoint(&Nodes[0]);
       InvertLinearTrans(Trans, Nodes[j], pt);
       constexpr real_t eps = MFEM_PRECISION_SWITCH(1e-14,1e-6f);
+      if (bilinear_square)
+      {
+         // One inverse-Jacobian step need not invert a bilinear child map.
+         Nodes[j].Get(physical.GetData(), dim);
+         bool accurate = false;
+         if (Geometries.CheckPoint(geom_type, ipt, eps))
+         {
+            Trans.Transform(ipt, mapped);
+            mapped -= physical;
+            accurate = mapped.Norml2() <= eps*(1.0 + physical.Norml2());
+         }
+         if (!accurate &&
+             Trans.TransformBack(physical, ipt) !=
+             InverseElementTransformation::Inside)
+         {
+            R.SetRow(j, infinity());
+            continue;
+         }
+      }
       if (Geometries.CheckPoint(geom_type, ipt, eps))
       {
          CalcShape(ipt, shape);

@@ -218,7 +218,8 @@ ParDerefineMatrixOp::ParDerefineMatrixOp(ParFiniteElementSpace &fespace_,
       {
          general_restriction |=
             internal::PointMatrixGeometry(pmats, matrix) != geom ||
-            (is_l2 && geom == Geometry::PRISM && matrix != 0);
+            (is_l2 && internal::NeedsL2MassProjection(
+                Geometry::Type(geom), pmats, matrix));
       }
    }
    auto get_dofs = [&](int k) -> std::pair<int, int>

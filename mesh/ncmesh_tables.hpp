@@ -95,6 +95,26 @@ static constexpr int quad_edge_quad_tri_face_local[4][4] =
 static constexpr Geometry::Type quad_two_quad_one_tri_children[3] =
 { Geometry::SQUARE, Geometry::SQUARE, Geometry::TRIANGLE };
 
+// Edges i and i+1 are bisected. Child 2 occupies their common corner;
+// children 0 and 1 cover the remaining corners in counterclockwise order.
+static constexpr int quad_adjacent_edges_deref[4][4 + 4] =
+{
+   {1, 2, 0, 1, /**/ 2, 0, 0, 1},
+   {1, 1, 2, 0, /**/ 1, 2, 0, 0},
+   {0, 1, 1, 2, /**/ 0, 1, 2, 0},
+   {2, 0, 1, 1, /**/ 0, 0, 1, 2}
+};
+static constexpr int quad_adjacent_edges_vertex_local[4][4] =
+{
+   {1, 1, 1, 0}, {0, 1, 1, 1},
+   {1, 0, 1, 1}, {1, 1, 0, 1}
+};
+static constexpr int quad_adjacent_edges_face_local[4][4] =
+{
+   {0, 0, 1, 0}, {0, 0, 0, 1},
+   {1, 0, 0, 0}, {0, 1, 0, 0}
+};
+
 static constexpr int tri_deref_table[4][3 + 3] =
 {
    { 0, 1, 0, /**/ 0, 1, 0 }, // 1 - X
@@ -238,7 +258,7 @@ static constexpr NCRefinementPattern triangle_patterns[13] =
       tri_center_quads_vertex_local, tri_center_quads_face_local
    }
 };
-static constexpr NCRefinementPattern quadrilateral_patterns[19] =
+static constexpr NCRefinementPattern quadrilateral_patterns[23] =
 {
    {}, {2, quad_deref_table[0]}, {2, quad_deref_table[1]},
    {4, quad_deref_table[2]}, {}, {}, {}, {},
@@ -285,6 +305,22 @@ static constexpr NCRefinementPattern quadrilateral_patterns[19] =
    {
       3, quad_edge_quad_tri_deref[3], quad_two_quad_one_tri_children,
       quad_edge_quad_tri_vertex_local[3], quad_edge_quad_tri_face_local[3]
+   },
+   {
+      3, quad_adjacent_edges_deref[0], nullptr,
+      quad_adjacent_edges_vertex_local[0], quad_adjacent_edges_face_local[0]
+   },
+   {
+      3, quad_adjacent_edges_deref[1], nullptr,
+      quad_adjacent_edges_vertex_local[1], quad_adjacent_edges_face_local[1]
+   },
+   {
+      3, quad_adjacent_edges_deref[2], nullptr,
+      quad_adjacent_edges_vertex_local[2], quad_adjacent_edges_face_local[2]
+   },
+   {
+      3, quad_adjacent_edges_deref[3], nullptr,
+      quad_adjacent_edges_vertex_local[3], quad_adjacent_edges_face_local[3]
    }
 };
 static constexpr NCRefinementPattern tetrahedron_patterns[9] =
