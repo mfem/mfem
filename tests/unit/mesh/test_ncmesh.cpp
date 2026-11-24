@@ -638,7 +638,7 @@ TEST_CASE("NCMesh geometry-specific H1 field transfer round trip", "[NCMesh]")
 TEST_CASE("NCMesh mixed 2D attribute pattern round trip", "[NCMesh]")
 {
    Mesh mesh("../../data/rings-mixed.mesh", 1, 0);
-   REQUIRE(mesh.GetNE() == 21);
+   REQUIRE(mesh.GetNE() == 25);
    mesh.EnsureNCMesh(true);
    H1_FECollection fec(2, 2);
    FiniteElementSpace fes(&mesh, &fec);
@@ -648,13 +648,19 @@ TEST_CASE("NCMesh mixed 2D attribute pattern round trip", "[NCMesh]")
    field.ProjectCoefficient(affine);
 
    Array<Refinement> refs;
+   int new_quad_patterns[4] = {0, 0, 0, 0};
    for (int elem = 0; elem < mesh.GetNE(); elem++)
    {
       const int pattern = mesh.GetElement(elem)->GetAttribute();
-      if (pattern != 15)
-      { refs.Append(Refinement(elem, static_cast<char>(pattern))); }
+      if (pattern == 19) { continue; }
+      const Geometry::Type geometry = mesh.GetElementBaseGeometry(elem);
+      const Refinement::Pattern ref_pattern {geometry, static_cast<char>(pattern)};
+      refs.Append(Refinement(elem, ref_pattern));
+      if (geometry == Geometry::SQUARE && pattern >= 15 && pattern <= 18)
+      { new_quad_patterns[pattern - 15]++; }
    }
-   REQUIRE(refs.Size() == 19);
+   REQUIRE(refs.Size() == 23);
+   for (int count : new_quad_patterns) { REQUIRE(count == 1); }
    mesh.GeneralRefinement(refs);
    {
       std::ofstream mesh_ofs("rings-mixed-refined.mesh");
@@ -662,7 +668,7 @@ TEST_CASE("NCMesh mixed 2D attribute pattern round trip", "[NCMesh]")
       mesh.Print(mesh_ofs);
    }
 
-   REQUIRE(mesh.GetNE() == 52);
+   REQUIRE(mesh.GetNE() == 64);
    REQUIRE(mesh.CheckElementOrientation(false) == 0);
    fes.Update();
    field.Update();
@@ -674,7 +680,7 @@ TEST_CASE("NCMesh mixed 2D attribute pattern round trip", "[NCMesh]")
    Vector errors(mesh.GetNE());
    errors = 0.0;
    REQUIRE(mesh.DerefineByError(errors, 1.0));
-   REQUIRE(mesh.GetNE() == 21);
+   REQUIRE(mesh.GetNE() == 25);
    fes.Update();
    field.Update();
    difference.Update();
