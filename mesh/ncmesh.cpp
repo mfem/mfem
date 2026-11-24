@@ -2046,6 +2046,29 @@ void NCMesh::RefineElement(const Refinement & ref)
          child[2] = NewQuadrilateral(mid01, no[v1], mid12, center,
                                      attr, fa[v0], fa[v1], -1, -1);
       }
+      else if (ref_type ==
+               Refinement::Quadrilateral::ALL_EDGES_4_TRIS_1_QUAD.GetId())
+      {
+         GI[Geometry::TRIANGLE].InitGeom(Geometry::TRIANGLE);
+         const int mid01 = GetMidEdgeNode(no[0], no[1]);
+         const int mid12 = GetMidEdgeNode(no[1], no[2]);
+         const int mid23 = GetMidEdgeNode(no[2], no[3]);
+         const int mid30 = GetMidEdgeNode(no[3], no[0]);
+         nodes[mid01].SetScale(0.5);
+         nodes[mid12].SetScale(0.5);
+         nodes[mid23].SetScale(0.5);
+         nodes[mid30].SetScale(0.5);
+         child[0] = NewTriangle(no[0], mid01, mid30,
+                                attr, fa[0], -1, fa[3]);
+         child[1] = NewTriangle(mid01, no[1], mid12,
+                                attr, fa[0], fa[1], -1);
+         child[2] = NewTriangle(mid12, no[2], mid23,
+                                attr, fa[1], fa[2], -1);
+         child[3] = NewTriangle(mid23, no[3], mid30,
+                                attr, fa[2], fa[3], -1);
+         child[4] = NewQuadrilateral(mid01, mid12, mid23, mid30,
+                                     attr, -1, -1, -1, -1);
+      }
       else if (ref_type == Refinement::X) // X split
       {
          const int mid01 = nodes.GetId(no[0], no[1]);
@@ -5507,6 +5530,22 @@ void NCMesh::GetPointMatrix(Geometry::Type geom, const char* ref_path,
             { pm = PointMatrix(pm(v3), pm(v0), mid01, center); }
             else if (child == 2)
             { pm = PointMatrix(mid01, pm(v1), mid12, center); }
+         }
+         else if (ref_type ==
+                  Refinement::Quadrilateral::ALL_EDGES_4_TRIS_1_QUAD.GetId())
+         {
+            Point mid01(pm(0), pm(1)), mid12(pm(1), pm(2));
+            Point mid23(pm(2), pm(3)), mid30(pm(3), pm(0));
+            if (child == 0)
+            { pm = PointMatrix(pm(0), mid01, mid30); }
+            else if (child == 1)
+            { pm = PointMatrix(mid01, pm(1), mid12); }
+            else if (child == 2)
+            { pm = PointMatrix(mid12, pm(2), mid23); }
+            else if (child == 3)
+            { pm = PointMatrix(mid23, pm(3), mid30); }
+            else if (child == 4)
+            { pm = PointMatrix(mid01, mid12, mid23, mid30); }
          }
          else if (ref_type == 1) // X split
          {

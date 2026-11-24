@@ -102,6 +102,7 @@ struct Refinement
       static constexpr Pattern EDGES_12_23_3_QUADS { Geometry::SQUARE, 20 };
       static constexpr Pattern EDGES_23_30_3_QUADS { Geometry::SQUARE, 21 };
       static constexpr Pattern EDGES_30_01_3_QUADS { Geometry::SQUARE, 22 };
+      static constexpr Pattern ALL_EDGES_4_TRIS_1_QUAD { Geometry::SQUARE, 23 };
    };
 
    /** Existing tetrahedron refinement patterns. */

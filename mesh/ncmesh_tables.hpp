@@ -115,6 +115,18 @@ static constexpr int quad_adjacent_edges_face_local[4][4] =
    {1, 0, 0, 0}, {0, 1, 0, 0}
 };
 
+static constexpr int quad_midpoint_diamond_deref[4 + 4] =
+{0, 1, 2, 3, /**/ 0, 1, 2, 3};
+static constexpr int quad_midpoint_diamond_vertex_local[4] =
+{0, 1, 1, 1};
+static constexpr int quad_midpoint_diamond_face_local[4] =
+{0, 1, 1, 1};
+static constexpr Geometry::Type quad_midpoint_diamond_children[5] =
+{
+   Geometry::TRIANGLE, Geometry::TRIANGLE,
+   Geometry::TRIANGLE, Geometry::TRIANGLE, Geometry::SQUARE
+};
+
 static constexpr int tri_deref_table[4][3 + 3] =
 {
    { 0, 1, 0, /**/ 0, 1, 0 }, // 1 - X
@@ -258,7 +270,7 @@ static constexpr NCRefinementPattern triangle_patterns[13] =
       tri_center_quads_vertex_local, tri_center_quads_face_local
    }
 };
-static constexpr NCRefinementPattern quadrilateral_patterns[23] =
+static constexpr NCRefinementPattern quadrilateral_patterns[24] =
 {
    {}, {2, quad_deref_table[0]}, {2, quad_deref_table[1]},
    {4, quad_deref_table[2]}, {}, {}, {}, {},
@@ -321,6 +333,10 @@ static constexpr NCRefinementPattern quadrilateral_patterns[23] =
    {
       3, quad_adjacent_edges_deref[3], nullptr,
       quad_adjacent_edges_vertex_local[3], quad_adjacent_edges_face_local[3]
+   },
+   {
+      5, quad_midpoint_diamond_deref, quad_midpoint_diamond_children,
+      quad_midpoint_diamond_vertex_local, quad_midpoint_diamond_face_local
    }
 };
 static constexpr NCRefinementPattern tetrahedron_patterns[9] =

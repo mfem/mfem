@@ -67,6 +67,7 @@ constexpr FacePatternCase geometry_specific_2d_patterns[] =
    {Geometry::SQUARE, Refinement::Quadrilateral::EDGES_12_23_3_QUADS, 3},
    {Geometry::SQUARE, Refinement::Quadrilateral::EDGES_23_30_3_QUADS, 3},
    {Geometry::SQUARE, Refinement::Quadrilateral::EDGES_30_01_3_QUADS, 3},
+   {Geometry::SQUARE, Refinement::Quadrilateral::ALL_EDGES_4_TRIS_1_QUAD, 5},
    {Geometry::TRIANGLE, Refinement::Triangle::CORNER_0_TRI_QUAD, 2},
    {Geometry::TRIANGLE, Refinement::Triangle::CORNER_1_TRI_QUAD, 2},
    {Geometry::TRIANGLE, Refinement::Triangle::CORNER_2_TRI_QUAD, 2},
@@ -336,7 +337,7 @@ TEST_CASE("NCMesh geometry-specific refinement patterns", "[NCMesh]")
 {
    SECTION("pattern descriptors")
    {
-      const std::array<Refinement::Pattern, 44> patterns =
+      const std::array<Refinement::Pattern, 45> patterns =
       {
          Refinement::Segment::BISECTION,
          Refinement::Triangle::EDGE_01_2_TRIS,
@@ -366,6 +367,7 @@ TEST_CASE("NCMesh geometry-specific refinement patterns", "[NCMesh]")
          Refinement::Quadrilateral::EDGES_12_23_3_QUADS,
          Refinement::Quadrilateral::EDGES_23_30_3_QUADS,
          Refinement::Quadrilateral::EDGES_30_01_3_QUADS,
+         Refinement::Quadrilateral::ALL_EDGES_4_TRIS_1_QUAD,
          Refinement::Tetrahedron::EDGE_01_2_TETS,
          Refinement::Tetrahedron::EDGE_02_2_TETS,
          Refinement::Tetrahedron::EDGE_03_2_TETS,
@@ -952,6 +954,77 @@ TEST_CASE("NCMesh quadrilateral adjacent-edge three-quad children", "[NCMesh]")
       refs[0].Set(nested_child, Refinement::X);
       mesh.GeneralRefinement(refs);
       REQUIRE(mesh.GetNE() == 4);
+      REQUIRE(SummarizeRefinedElements(mesh).volume == MFEM_Approx(1.0));
+      REQUIRE(mesh.CheckElementOrientation(false) == 0);
+   }
+
+   std::stringstream serialized;
+   mesh.Print(serialized);
+   Mesh reloaded(serialized, 1, 1);
+   REQUIRE(reloaded.GetNE() == mesh.GetNE());
+   for (int level = 0; level < (nested_child >= 0 ? 2 : 1); level++)
+   {
+      Vector errors(reloaded.GetNE());
+      errors = 0.0;
+      REQUIRE(reloaded.DerefineByError(errors, 1.0));
+   }
+   REQUIRE(reloaded.GetNE() == 1);
+   REQUIRE(reloaded.GetNBE() == 4);
+}
+
+TEST_CASE("NCMesh quadrilateral midpoint diamond children", "[NCMesh]")
+{
+   const int nested_child = GENERATE(-1, 0, 1, 2, 3, 4);
+   CAPTURE(nested_child);
+   Mesh mesh("../../data/ref-square.mesh", 1, 1);
+   mesh.EnsureNCMesh(true);
+   Array<Refinement> refs(1);
+   refs[0].Set(0, Refinement::Quadrilateral::ALL_EDGES_4_TRIS_1_QUAD);
+   mesh.GeneralRefinement(refs);
+   REQUIRE(mesh.GetNE() == 5);
+   REQUIRE(mesh.GetNV() == 8);
+   REQUIRE(mesh.GetNBE() == 8);
+   REQUIRE(mesh.CheckElementOrientation(false) == 0);
+   REQUIRE(mesh.CheckBdrElementOrientation(false) == 0);
+   int boundary_count[5] = {};
+   for (int bdr = 0; bdr < mesh.GetNBE(); bdr++)
+   {
+      const int attribute = mesh.GetBdrAttribute(bdr);
+      REQUIRE(attribute >= 1);
+      REQUIRE(attribute <= 4);
+      boundary_count[attribute]++;
+   }
+   for (int attribute = 1; attribute <= 4; attribute++)
+   {
+      REQUIRE(boundary_count[attribute] == 2);
+   }
+   const RefinedElementSummary summary = SummarizeRefinedElements(mesh);
+   REQUIRE(summary.geometry_counts[Geometry::TRIANGLE] == 4);
+   REQUIRE(summary.geometry_counts[Geometry::SQUARE] == 1);
+   REQUIRE(summary.volume == MFEM_Approx(1.0));
+   for (int edge = 0; edge < 4; edge++)
+   {
+      const real_t *v0 = mesh.GetVertex(edge);
+      const real_t *v1 = mesh.GetVertex((edge + 1) % 4);
+      const real_t mid_x = 0.5*(v0[0] + v1[0]);
+      const real_t mid_y = 0.5*(v0[1] + v1[1]);
+      const int diamond_vertex = mesh.GetElement(4)->GetVertices()[edge];
+      const real_t *mid = mesh.GetVertex(diamond_vertex);
+      REQUIRE(mid[0] == MFEM_Approx(mid_x));
+      REQUIRE(mid[1] == MFEM_Approx(mid_y));
+   }
+   for (int v = 0; v < mesh.GetNV(); v++)
+   {
+      const real_t *point = mesh.GetVertex(v);
+      REQUIRE((std::abs(point[0] - 0.5) >= EPS ||
+               std::abs(point[1] - 0.5) >= EPS));
+   }
+
+   if (nested_child >= 0)
+   {
+      refs[0].Set(nested_child, Refinement::X);
+      mesh.GeneralRefinement(refs);
+      REQUIRE(mesh.GetNE() == 6);
       REQUIRE(SummarizeRefinedElements(mesh).volume == MFEM_Approx(1.0));
       REQUIRE(mesh.CheckElementOrientation(false) == 0);
    }
@@ -2226,14 +2299,15 @@ TEST_CASE("ParNCMesh geometry-specific 2D patterns", "[Parallel][NCMesh]")
    REQUIRE(mesh.GetGlobalNE() == 2);
 }
 
-TEST_CASE("ParNCMesh adjacent-edge quad L2 transfer", "[Parallel][NCMesh]")
+TEST_CASE("ParNCMesh new quadrilateral L2 transfer", "[Parallel][NCMesh]")
 {
    if (Mpi::WorldSize() != 2) { return; }
    const Refinement::Pattern pattern = GENERATE(
                                           Refinement::Quadrilateral::EDGES_01_12_3_QUADS,
                                           Refinement::Quadrilateral::EDGES_12_23_3_QUADS,
                                           Refinement::Quadrilateral::EDGES_23_30_3_QUADS,
-                                          Refinement::Quadrilateral::EDGES_30_01_3_QUADS);
+                                          Refinement::Quadrilateral::EDGES_30_01_3_QUADS,
+                                          Refinement::Quadrilateral::ALL_EDGES_4_TRIS_1_QUAD);
    CAPTURE(pattern.GetId());
    Mesh serial_mesh = Mesh::MakeCartesian2D(2, 1, Element::QUADRILATERAL);
    serial_mesh.EnsureNCMesh(true);
@@ -2257,7 +2331,9 @@ TEST_CASE("ParNCMesh adjacent-edge quad L2 transfer", "[Parallel][NCMesh]")
       refs.Append(Refinement(0, pattern));
    }
    mesh.GeneralRefinement(refs);
-   REQUIRE(mesh.GetGlobalNE() == 4);
+   REQUIRE(mesh.GetGlobalNE() ==
+           (pattern.GetId() ==
+            Refinement::Quadrilateral::ALL_EDGES_4_TRIS_1_QUAD.GetId() ? 6 : 4));
    fes.Update();
    field.Update();
    real_t integral = IntegrateGridFunction(mesh, field);
