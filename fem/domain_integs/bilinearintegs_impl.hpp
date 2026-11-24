@@ -3665,6 +3665,7 @@ void DomainBilinearFormIntegrator<T>::AssembleEAImpl(
     const mfem::FiniteElementSpace &trial_space,
     const mfem::FiniteElementSpace &test_space, mfem::Vector &emat,
     bool add, bool same_space_interface) {
+  const auto &integration_rule = AssemblyRule();
   internal::VerifyEAElementSpaces<blf_traits>(trial_space, test_space);
   const int elements = trial_space.GetNE();
   if (elements == 0) {
@@ -3674,24 +3675,24 @@ void DomainBilinearFormIntegrator<T>::AssembleEAImpl(
   }
   const auto &trial_fe = *trial_space.GetFE(0);
   const auto &test_fe = *test_space.GetFE(0);
-  const bool supports = SupportsTensorProduct(trial_fe, test_fe, integration_rule_);
+  const bool supports = SupportsTensorProduct(trial_fe, test_fe, integration_rule);
   MFEM_VERIFY(tensor_product_mode_ != BlfTensorProductMode::Force || supports,
               "forced tensor-product EA is unsupported for these elements, "
               "operators, or quadrature rule");
   const bool use_tensor = supports && tensor_product_mode_ != BlfTensorProductMode::Disable &&
       (tensor_product_mode_ == BlfTensorProductMode::Force ||
-       WithinTensorOptimizationLimits(trial_fe, test_fe, integration_rule_, tensor_product_limits_));
+       WithinTensorOptimizationLimits(trial_fe, test_fe, integration_rule, tensor_product_limits_));
   if (!use_tensor) {
     AssembleEAFullKernels::Run(trial_fe.GetDof() * blf_traits::TrialVDim,
-        test_fe.GetDof() * blf_traits::TestVDim, integration_rule_.GetNPoints(),
-        integrator_, trial_space, test_space, integration_rule_, emat, add, same_space_interface);
+        test_fe.GetDof() * blf_traits::TestVDim, integration_rule.GetNPoints(),
+        integrator_, trial_space, test_space, integration_rule, emat, add, same_space_interface);
     return;
   }
   if constexpr (UsesScalarMassTensorEA) {
-    const auto &trial_map = trial_fe.GetDofToQuad(integration_rule_, mfem::DofToQuad::TENSOR);
-    const auto &test_map = test_fe.GetDofToQuad(integration_rule_, mfem::DofToQuad::TENSOR);
+    const auto &trial_map = trial_fe.GetDofToQuad(integration_rule, mfem::DofToQuad::TENSOR);
+    const auto &test_map = test_fe.GetDofToQuad(integration_rule, mfem::DofToQuad::TENSOR);
     AssembleEATensorKernels::Run(trial_map.ndof, test_map.ndof, trial_map.nqpt,
-        integrator_, trial_space, test_space, integration_rule_, emat, add, same_space_interface);
+        integrator_, trial_space, test_space, integration_rule, emat, add, same_space_interface);
   } else {
     const int trial_dofs = trial_fe.GetDof() * blf_traits::TrialVDim;
     const int test_dofs = test_fe.GetDof() * blf_traits::TestVDim;
@@ -3705,7 +3706,7 @@ void DomainBilinearFormIntegrator<T>::AssembleEAImpl(
         test_dofs, trial_dofs, test_fe.GetDof(), trial_fe.GetDof(),
         !UsesOperatorTensorEA && internal::HasSymmetricEA<T> && &trial_space == &test_space,
         add};
-    LaunchTensorEA(integrator_, trial_space, test_space, integration_rule_, entry);
+    LaunchTensorEA(integrator_, trial_space, test_space, integration_rule, entry);
   }
 }
 
@@ -3713,6 +3714,7 @@ template <class T>
 void DomainBilinearFormIntegrator<T>::AssembleElementMatrix2Impl(
     const mfem::FiniteElement &trial_fe, const mfem::FiniteElement &test_fe,
     mfem::ElementTransformation &transformation, mfem::DenseMatrix &element_matrix) {
+  const auto &integration_rule = AssemblyRule();
   static_assert(internal::BlfHostQDataAssembler<T>,
                 "single-element assembly requires "
                 "AssembleQDataHost(ElementTransformation &, const "
@@ -3736,8 +3738,8 @@ void DomainBilinearFormIntegrator<T>::AssembleElementMatrix2Impl(
 
   element_matrix.SetSize(test_dofs, trial_dofs);
   element_matrix = 0.0;
-  for (int q = 0; q < integration_rule_.GetNPoints(); ++q) {
-    const auto &ip = integration_rule_.IntPoint(q);
+  for (int q = 0; q < integration_rule.GetNPoints(); ++q) {
+    const auto &ip = integration_rule.IntPoint(q);
     transformation.SetIntPoint(&ip);
     internal::CalcReferenceShape<blf_traits::TrialBasisOperator,
                                  blf_traits::trial_type, trial_components,
@@ -4260,6 +4262,7 @@ template <BlfPAStorage Storage, int SpaceDimensions>
 void DomainBilinearFormIntegrator<T>::AssembleCompactPA(const mfem::FiniteElementSpace &trial_space,
                           const mfem::FiniteElementSpace &test_space,
                           bool use_device) {
+  const auto &integration_rule = AssemblyRule();
   const int nq = quadrature_points_;
   constexpr int components =
       internal::BlfPAAction<Storage, blf_traits, SpaceDimensions>::Components;
@@ -4267,17 +4270,17 @@ void DomainBilinearFormIntegrator<T>::AssembleCompactPA(const mfem::FiniteElemen
       pa_mt == mfem::MemoryType::DEFAULT ? mfem::Device::GetDeviceMemoryType() : pa_mt);
   qdata_.UseDevice(true);
   auto *qdata = qdata_.Write(use_device);
-  const auto *weights = integration_rule_.GetWeights().Read(use_device);
+  const auto *weights = integration_rule.GetWeights().Read(use_device);
   if constexpr (Storage == BlfPAStorage::Symmetric ||
                 Storage == BlfPAStorage::Diagonal ||
                 Storage == BlfPAStorage::UniformDiagonal) {
     const auto prepared = integrator_.PrepareQData(
-        trial_space, test_space, integration_rule_, use_device);
+        trial_space, test_space, integration_rule, use_device);
     internal::AssembleCompactBilinearQData<blf_traits, Storage, SpaceDimensions>(
         nq, elements_, prepared, qdata, weights);
   } else {
     const auto prepared = integrator_.PreparePAData(
-        trial_space, test_space, integration_rule_, use_device);
+        trial_space, test_space, integration_rule, use_device);
     internal::AssembleCompactBilinearQData<blf_traits, Storage, SpaceDimensions>(
         nq, elements_, prepared, qdata, weights);
   }
@@ -4315,6 +4318,7 @@ template <class T>
 void DomainBilinearFormIntegrator<T>::Assemble(const mfem::FiniteElementSpace &trial_space,
                 const mfem::FiniteElementSpace &test_space,
                 bool same_space_interface) {
+  const auto &integration_rule = AssemblyRule();
   MFEM_VERIFY(trial_space.GetVDim() == blf_traits::TrialVDim &&
                   test_space.GetVDim() == blf_traits::TestVDim,
               "finite-element space vdim does not match the operation");
@@ -4332,11 +4336,11 @@ void DomainBilinearFormIntegrator<T>::Assemble(const mfem::FiniteElementSpace &t
   same_space_ = same_space_interface;
   trial_dofs_ = trial_fe->GetDof() * blf_traits::TrialVDim;
   test_dofs_ = test_fe->GetDof() * blf_traits::TestVDim;
-  quadrature_points_ = integration_rule_.GetNPoints();
+  quadrature_points_ = integration_rule.GetNPoints();
   space_dimensions_ = trial_space.GetMesh()->SpaceDimension();
 
   const bool supports_tensor =
-      SupportsTensorProduct(*trial_fe, *test_fe, integration_rule_);
+      SupportsTensorProduct(*trial_fe, *test_fe, integration_rule);
   MFEM_VERIFY(tensor_product_mode_ != BlfTensorProductMode::Force ||
                   supports_tensor,
               "forced tensor-product partial assembly is unsupported for "
@@ -4354,15 +4358,15 @@ void DomainBilinearFormIntegrator<T>::Assemble(const mfem::FiniteElementSpace &t
   }
   if (supports_tensor) {
     trial_maps_ =
-        &trial_fe->GetDofToQuad(integration_rule_, mfem::DofToQuad::TENSOR);
+        &trial_fe->GetDofToQuad(integration_rule, mfem::DofToQuad::TENSOR);
     test_maps_ =
-        &test_fe->GetDofToQuad(integration_rule_, mfem::DofToQuad::TENSOR);
+        &test_fe->GetDofToQuad(integration_rule, mfem::DofToQuad::TENSOR);
     if constexpr (internal::IsVectorTensorMap(blf_traits::trial_type)) {
       const auto *trial_vector =
           dynamic_cast<const mfem::VectorTensorFiniteElement *>(trial_fe);
       MFEM_VERIFY(trial_vector, "missing vector tensor trial element");
       trial_open_maps_ = &trial_vector->GetDofToQuadOpen(
-          integration_rule_, mfem::DofToQuad::TENSOR);
+          integration_rule, mfem::DofToQuad::TENSOR);
     } else {
       trial_open_maps_ = trial_maps_;
     }
@@ -4371,7 +4375,7 @@ void DomainBilinearFormIntegrator<T>::Assemble(const mfem::FiniteElementSpace &t
           dynamic_cast<const mfem::VectorTensorFiniteElement *>(test_fe);
       MFEM_VERIFY(test_vector, "missing vector tensor test element");
       test_open_maps_ = &test_vector->GetDofToQuadOpen(
-          integration_rule_, mfem::DofToQuad::TENSOR);
+          integration_rule, mfem::DofToQuad::TENSOR);
     } else {
       test_open_maps_ = test_maps_;
     }
@@ -4411,9 +4415,9 @@ void DomainBilinearFormIntegrator<T>::Assemble(const mfem::FiniteElementSpace &t
     const auto test_ordering = same_space_interface
                                    ? mfem::GetEVectorOrdering(test_space)
                                    : mfem::ElementDofOrdering::LEXICOGRAPHIC;
-    trial_basis_ = std::make_unique<TrialBasis>(*trial_fe, integration_rule_,
+    trial_basis_ = std::make_unique<TrialBasis>(*trial_fe, integration_rule,
                                                 trial_ordering);
-    test_basis_ = std::make_unique<TestBasis>(*test_fe, integration_rule_,
+    test_basis_ = std::make_unique<TestBasis>(*test_fe, integration_rule,
                                               test_ordering);
   } else {
     trial_basis_.reset();
@@ -4423,14 +4427,14 @@ void DomainBilinearFormIntegrator<T>::Assemble(const mfem::FiniteElementSpace &t
   const bool use_device =
       mfem::Device::Allows(mfem::Backend::CUDA | mfem::Backend::HIP |
                            mfem::Backend::RAJA_CUDA | mfem::Backend::RAJA_HIP);
-  WithPALayout([this, &trial_space, &test_space,
+  WithPALayout([this, &trial_space, &test_space, &integration_rule,
                 use_device]<BlfPAStorage Storage, int SpaceDimensions>() {
     if constexpr (Storage != BlfPAStorage::Dense) {
       AssembleCompactPA<Storage, SpaceDimensions>(trial_space, test_space, use_device);
     } else {
       const auto prepared = integrator_.PrepareQData(
-          trial_space, test_space, integration_rule_, use_device);
-      const auto *weights = integration_rule_.GetWeights().Read(use_device);
+          trial_space, test_space, integration_rule, use_device);
+      const auto *weights = integration_rule.GetWeights().Read(use_device);
       constexpr int qdata_components =
           blf_traits::TrialComponents * blf_traits::TestComponents;
       qdata_.SetSize(elements_ * quadrature_points_ * qdata_components,

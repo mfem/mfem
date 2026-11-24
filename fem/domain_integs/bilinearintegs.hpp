@@ -308,7 +308,10 @@ public:
 /// PA always selects the smaller preferred representation at compile time for
 /// each Cartesian space dimension; no runtime representation policy exists.
 /// T and the rule must outlive this integrator; reassemble PA after geometry
-/// or coefficient changes. EA calls do not invalidate the assembled PA cache.
+/// or coefficient changes. EA calls and integration-rule changes do not
+/// invalidate the assembled PA cache. SetIntRule selects the rule for the
+/// next element, EA, or PA assembly. Assembly requires an explicit rule;
+/// clearing the rule does not prevent application of previously assembled PA.
 template <class T>
 class DomainBilinearFormIntegrator : public mfem::BilinearFormIntegrator {
 public:
@@ -329,9 +332,13 @@ private:
                         blf_traits::TestComponents, blf_traits::TestVDim>;
 
   T &integrator_;
-  const mfem::IntegrationRule &integration_rule_;
   BlfTensorProductMode tensor_product_mode_;
   BlfTensorProductLimits tensor_product_limits_;
+
+  const mfem::IntegrationRule &AssemblyRule() const {
+    MFEM_VERIFY(IntRule, "domain assembly requires an integration rule");
+    return *IntRule;
+  }
 
   /// @param fe Finite element whose reference dimension and map are checked.
   /// @param expected_map Required MFEM map on this side of the form.
@@ -436,8 +443,8 @@ public:
       BlfTensorProductMode tensor_product_mode = BlfTensorProductMode::Auto,
       BlfTensorProductLimits tensor_product_limits = {},
       mfem::real_t multiplier = 1.0)
-      : multiplier(multiplier), integrator_(integrator),
-        integration_rule_(integration_rule),
+      : mfem::BilinearFormIntegrator(&integration_rule),
+        multiplier(multiplier), integrator_(integrator),
         tensor_product_mode_(tensor_product_mode),
         tensor_product_limits_(tensor_product_limits) {
     tensor_product_limits_.Verify();
@@ -468,7 +475,7 @@ public:
                               mfem::DenseMatrix &element_matrix) override {
     if constexpr (requires {
                     integrator_.AssembleQDataHost(
-                        transformation, integration_rule_.IntPoint(0),
+                        transformation, AssemblyRule().IntPoint(0),
                         element_matrix);
                   }) {
       AssembleElementMatrix2Impl(trial_fe, test_fe, transformation, element_matrix);
