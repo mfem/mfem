@@ -14,6 +14,8 @@
 
 #include "lor.hpp"
 #include "../qspace.hpp"
+#include "lor_integrator.hpp"
+#include "../../general/forall.hpp"
 
 namespace mfem
 {
@@ -166,6 +168,9 @@ T *GetInteriorFaceIntegrator(BilinearForm &a)
 /// points per dimension.
 IntegrationRule GetLobattoIntRule(Geometry::Type geom, int nd1d);
 
+/// Process-lifetime rule for interpolation caches that borrow its address.
+const IntegrationRule &GetLORIntRule(Geometry::Type geom, int nd1d);
+
 /// @brief Return the Gauss-Lobatto rule collocated with the element nodes.
 ///
 /// Assumes @a fes uses Gauss-Lobatto basis.
@@ -176,20 +181,45 @@ IntegrationRule GetCollocatedIntRule(FiniteElementSpace &fes);
 /// Assumes @a fes uses Gauss-Lobatto basis.
 IntegrationRule GetCollocatedFaceIntRule(FiniteElementSpace &fes);
 
-template <typename INTEGRATOR>
-void ProjectLORCoefficient(BilinearForm &a, CoefficientVector &coeff_vector)
+inline void ProjectLORCoefficient(BilinearForm &a, LORIntegratorType type,
+                                  CoefficientVector &coeff_vector)
 {
-   INTEGRATOR *i = GetIntegrator<INTEGRATOR>(a);
-   if (i)
+   if (auto *integrators = a.GetDBFI())
    {
-      CoefficientBase *coeff = i->GetCoefficientBase();
-      if (coeff) { coeff_vector.Project(*coeff); }
-      else { coeff_vector.SetConstant(1.0); }
+      for (const auto *integrator : *integrators)
+      {
+         const auto info = GetBatchedLORIntegratorInfo(*integrator);
+         if (info.type != type) { continue; }
+         if (info.coefficient)
+         {
+            coeff_vector.Project(*info.coefficient);
+            if (info.scale != 1.0)
+            {
+               // Projection may alias a coefficient's QuadratureFunction.
+               // Scale an owned copy without changing the original coefficient.
+               Vector values(coeff_vector);
+               values *= info.scale;
+               const int vdim = coeff_vector.GetVDim();
+               auto &qf = coeff_vector.SetupQuadratureFunction(vdim);
+               if (values.Size() == qf.Size()) { qf = values; }
+               else
+               {
+                  MFEM_VERIFY(values.Size() == vdim, "invalid constant coefficient");
+                  const auto *source = values.Read();
+                  auto *destination = qf.Write();
+                  mfem::forall(qf.Size(), [=] MFEM_HOST_DEVICE (int i)
+                  {
+                     destination[i] = source[i % vdim];
+                  });
+               }
+               coeff_vector.SyncMemory(qf);
+            }
+         }
+         else { coeff_vector.SetConstant(info.scale); }
+         return;
+      }
    }
-   else
-   {
-      coeff_vector.SetConstant(0.0);
-   }
+   coeff_vector.SetConstant(0.0);
 }
 
 /// Abstract base class for the batched LOR assembly kernels.
@@ -200,7 +230,7 @@ protected:
    Vector &X_vert; ///< Mesh coordinate vector.
    Vector &sparse_ij; ///< Local element sparsity matrix data.
    Array<int> &sparse_mapping; ///< Local element sparsity pattern.
-   IntegrationRule ir; ///< Collocated integration rule.
+   const IntegrationRule &ir; ///< Collocated rule with cache-safe lifetime.
    QuadratureSpace qs; ///< Quadrature space for coefficients.
    CoefficientVector c1; ///< Coefficient of first integrator.
    CoefficientVector c2; ///< Coefficient of second integrator.
@@ -209,7 +239,9 @@ protected:
                     Vector &sparse_ij_,
                     Array<int> &sparse_mapping_)
       : fes_ho(fes_ho_), X_vert(X_vert_), sparse_ij(sparse_ij_),
-        sparse_mapping(sparse_mapping_), ir(GetCollocatedIntRule(fes_ho)),
+        sparse_mapping(sparse_mapping_),
+        ir(GetLORIntRule(fes_ho.GetMesh()->GetTypicalElementGeometry(),
+                        fes_ho.GetMaxElementOrder() + 1)),
         qs(*fes_ho.GetMesh(), ir), c1(qs, CoefficientStorage::CONSTANTS),
         c2(qs, CoefficientStorage::CONSTANTS)
    { }

@@ -31,8 +31,8 @@ public:
                  Array<int> &sparse_mapping_)
       : BatchedLORKernel(fes_ho_, X_vert_, sparse_ij_, sparse_mapping_)
    {
-      ProjectLORCoefficient<MassIntegrator>(a, c1);
-      ProjectLORCoefficient<DiffusionIntegrator>(a, c2);
+      ProjectLORCoefficient(a, LORIntegratorType::Mass, c1);
+      ProjectLORCoefficient(a, LORIntegratorType::Diffusion, c2);
    }
 };
 

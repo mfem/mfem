@@ -313,7 +313,8 @@ public:
 /// next element, EA, or PA assembly. Assembly requires an explicit rule;
 /// clearing the rule does not prevent application of previously assembled PA.
 template <class T>
-class DomainBilinearFormIntegrator : public mfem::BilinearFormIntegrator {
+class DomainBilinearFormIntegrator : public mfem::BilinearFormIntegrator,
+                                    public mfem::BatchedLORIntegrator {
 public:
   using blf_traits = internal::BlfIntegratorTraits<T>;
   static_assert(internal::BlfQDataAssembler<T>,
@@ -322,6 +323,16 @@ public:
 
   /// Uniform scale for PA multiplication; absolute actions use its absolute value.
   mfem::real_t multiplier = 1.0;
+
+  BatchedLORIntegratorInfo GetBatchedLORIntegratorInfo() const override {
+    if constexpr (requires { integrator_.GetBatchedLORIntegratorInfo(); }) {
+      auto info = integrator_.GetBatchedLORIntegratorInfo();
+      info.scale *= multiplier;
+      return info;
+    } else {
+      return {};
+    }
+  }
 
 private:
   using TrialBasis =

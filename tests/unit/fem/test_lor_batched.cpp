@@ -198,6 +198,35 @@ TEST_CASE("LOR Batched H1", "[LOR][BatchedLOR][GPU]")
       make_scalar_coeff, make_matrix_coeff);
 }
 
+TEST_CASE("Batched LOR rule cache lifetime", "[LOR][BatchedLOR][GPU]")
+{
+   for (int dim : {2, 3})
+   {
+      Mesh mesh = dim == 2
+         ? Mesh::MakeCartesian2D(2, 1, Element::QUADRILATERAL)
+         : Mesh::MakeCartesian3D(2, 1, 1, Element::HEXAHEDRON);
+      mesh.SetCurvature(2);
+      // The mesh's nodal space and its interpolation caches survive all orders.
+      for (int order : {1, 2, 3})
+      {
+         H1_FECollection collection(order, dim);
+         FiniteElementSpace space(&mesh, &collection);
+         ConstantCoefficient mass(1.0), diffusion(0.2);
+         BilinearForm form(&space);
+         form.AddDomainIntegrator(new MassIntegrator(mass));
+         form.AddDomainIntegrator(new DiffusionIntegrator(diffusion));
+         Array<int> essential;
+         LORDiscretization reference(space);
+         reference.LegacyAssembleSystem(form, essential);
+         for (int repeat = 0; repeat < 2; ++repeat)
+         {
+            LORDiscretization actual(form, essential);
+            TestSameMatrices(reference.GetAssembledMatrix(), actual.GetAssembledMatrix());
+         }
+      }
+   }
+}
+
 TEST_CASE("LOR Batched ND", "[LOR][BatchedLOR][GPU]")
 {
    TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(

@@ -9,6 +9,7 @@
 #include "formintegs_impl.hpp"
 #include "parallel_wrappers.hpp"
 #include "bilinearintegs_tensor_coefficients.hpp"
+#include "../lor/lor_integrator.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1070,6 +1071,48 @@ struct BilinearFormOperator {
   mfem::Coefficient *scalar_coefficient = nullptr;
   mfem::VectorCoefficient *vector_coefficient = nullptr;
   mfem::MatrixCoefficient *matrix_coefficient = nullptr;
+
+  /// Standard scalar and native-vector forms supported by existing batched
+  /// LOR kernels. Vector coefficients describe diagonal physical matrices;
+  /// full matrices have the same symmetry requirement as native batched LOR.
+  BatchedLORIntegratorInfo GetBatchedLORIntegratorInfo() const {
+    BatchedLORIntegratorInfo info;
+    constexpr bool scalar = CoefficientKind == BlfCoefficient::Identity ||
+                            CoefficientKind == BlfCoefficient::Scalar;
+    constexpr bool matrix = CoefficientKind == BlfCoefficient::DiagonalMatrix ||
+                            CoefficientKind == BlfCoefficient::SymmetricMatrix ||
+                            CoefficientKind == BlfCoefficient::Matrix;
+    if constexpr (Dims >= 2 && !IsMixed && TrialVDim == 1 && TestVDim == 1 &&
+                  !TrialOutOfPlane && !TestOutOfPlane &&
+                  TrialMap == TestMap && TrialOperator == TestOperator) {
+      if constexpr (TrialMap == mfem::FiniteElement::VALUE) {
+        if constexpr (TrialOperator == BlfFieldOperator::Value && scalar) {
+          info.type = LORIntegratorType::Mass;
+        } else if constexpr (TrialOperator == BlfFieldOperator::Gradient &&
+                             (scalar || matrix)) {
+          info.type = LORIntegratorType::Diffusion;
+        }
+      } else if constexpr (TrialMap == mfem::FiniteElement::H_CURL) {
+        if constexpr (TrialOperator == BlfFieldOperator::Value && (scalar || matrix)) {
+          info.type = LORIntegratorType::VectorFEMass;
+        } else if constexpr (TrialOperator == BlfFieldOperator::Curl &&
+                             (scalar || (Dims == 3 && matrix))) {
+          info.type = LORIntegratorType::CurlCurl;
+        }
+      } else if constexpr (TrialMap == mfem::FiniteElement::H_DIV) {
+        if constexpr (TrialOperator == BlfFieldOperator::Value && (scalar || matrix)) {
+          info.type = LORIntegratorType::VectorFEMass;
+        } else if constexpr (TrialOperator == BlfFieldOperator::Divergence && scalar) {
+          info.type = LORIntegratorType::DivDiv;
+        }
+      }
+      if constexpr (scalar) { info.coefficient = scalar_coefficient; }
+      else if constexpr (CoefficientKind == BlfCoefficient::DiagonalMatrix) {
+        info.coefficient = vector_coefficient;
+      } else if constexpr (matrix) { info.coefficient = matrix_coefficient; }
+    }
+    return info;
+  }
   /// Cartesian dimension declared by structured tensor adapters; zero for
   /// unstructured coefficients. Must match the mesh space dimension.
   int tensor_dimensions = 0;

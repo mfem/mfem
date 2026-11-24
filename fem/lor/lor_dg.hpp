@@ -21,7 +21,7 @@ namespace mfem
 // classes BatchedLORAssembly and BatchedLORKernel .
 class BatchedLOR_DG : BatchedLORKernel
 {
-   IntegrationRule ir_face; ///< Collocated Gauss-Lobatto face quadrature rule.
+   const IntegrationRule &ir_face; ///< Collocated Gauss-Lobatto face quadrature rule.
    real_t kappa; ///< DG penalty parameter.
    bool has_bdr_integ; ///< Is there a boundary integrator?
    const Array<int> *bdr_markers; ///< Boundary integrator markers.
@@ -34,11 +34,11 @@ public:
                  Vector &sparse_ij_,
                  Array<int> &sparse_mapping_)
       : BatchedLORKernel(fes_ho_, X_vert_, sparse_ij_, sparse_mapping_),
-        ir_face(GetLobattoIntRule(fes_ho_.GetMesh()->GetTypicalFaceGeometry(),
+        ir_face(GetLORIntRule(fes_ho_.GetMesh()->GetTypicalFaceGeometry(),
                                   fes_ho_.GetMaxElementOrder() + 1))
    {
-      ProjectLORCoefficient<MassIntegrator>(a, c1);
-      ProjectLORCoefficient<DiffusionIntegrator>(a, c2);
+      ProjectLORCoefficient(a, LORIntegratorType::Mass, c1);
+      ProjectLORCoefficient(a, LORIntegratorType::Diffusion, c2);
 
       if (auto *integ = GetInteriorFaceIntegrator<DGDiffusionIntegrator>(a))
       {

@@ -25,25 +25,52 @@
 namespace mfem
 {
 
-template <typename T1, typename T2>
-bool HasIntegrators(BilinearForm &a)
+BatchedLORIntegratorInfo GetBatchedLORIntegratorInfo(
+   const BilinearFormIntegrator &integrator)
+{
+   if (const auto *custom = dynamic_cast<const BatchedLORIntegrator *>(&integrator))
+   {
+      return custom->GetBatchedLORIntegratorInfo();
+   }
+   if (const auto *native = dynamic_cast<const MassIntegrator *>(&integrator))
+   {
+      return {LORIntegratorType::Mass, native->GetCoefficientBase(), 1.0};
+   }
+   if (const auto *native = dynamic_cast<const DiffusionIntegrator *>(&integrator))
+   {
+      return {LORIntegratorType::Diffusion, native->GetCoefficientBase(), 1.0};
+   }
+   if (const auto *native = dynamic_cast<const VectorFEMassIntegrator *>(&integrator))
+   {
+      return {LORIntegratorType::VectorFEMass, native->GetCoefficientBase(), 1.0};
+   }
+   if (const auto *native = dynamic_cast<const CurlCurlIntegrator *>(&integrator))
+   {
+      return {LORIntegratorType::CurlCurl, native->GetCoefficientBase(), 1.0};
+   }
+   if (const auto *native = dynamic_cast<const DivDivIntegrator *>(&integrator))
+   {
+      return {LORIntegratorType::DivDiv, native->GetCoefficientBase(), 1.0};
+   }
+   return {};
+}
+
+bool HasIntegrators(BilinearForm &a, LORIntegratorType type1,
+                     LORIntegratorType type2)
 {
    Array<BilinearFormIntegrator*> *integs = a.GetDBFI();
    if (integs == NULL) { return false; }
    if (integs->Size() == 1)
    {
-      BilinearFormIntegrator *i0 = (*integs)[0];
-      if (dynamic_cast<T1*>(i0) || dynamic_cast<T2*>(i0)) { return true; }
+      const auto type = GetBatchedLORIntegratorInfo(*(*integs)[0]).type;
+      return type == type1 || type == type2;
    }
    else if (integs->Size() == 2)
    {
-      BilinearFormIntegrator *i0 = (*integs)[0];
-      BilinearFormIntegrator *i1 = (*integs)[1];
-      if ((dynamic_cast<T1*>(i0) && dynamic_cast<T2*>(i1)) ||
-          (dynamic_cast<T2*>(i0) && dynamic_cast<T1*>(i1)))
-      {
-         return true;
-      }
+      const auto first = GetBatchedLORIntegratorInfo(*(*integs)[0]).type;
+      const auto second = GetBatchedLORIntegratorInfo(*(*integs)[1]).type;
+      return (first == type1 && second == type2) ||
+             (first == type2 && second == type1);
    }
    return false;
 }
@@ -63,15 +90,15 @@ bool BatchedLORAssembly::FormIsSupported(BilinearForm &a)
    if (dynamic_cast<const H1_FECollection*>(fec) ||
        dynamic_cast<const DG_FECollection*>(fec))
    {
-      return HasIntegrators<DiffusionIntegrator, MassIntegrator>(a);
+      return HasIntegrators(a, LORIntegratorType::Diffusion, LORIntegratorType::Mass);
    }
    else if (dynamic_cast<const ND_FECollection*>(fec))
    {
-      return HasIntegrators<CurlCurlIntegrator, VectorFEMassIntegrator>(a);
+      return HasIntegrators(a, LORIntegratorType::CurlCurl, LORIntegratorType::VectorFEMass);
    }
    else if (dynamic_cast<const RT_FECollection*>(fec))
    {
-      return HasIntegrators<DivDivIntegrator, VectorFEMassIntegrator>(a);
+      return HasIntegrators(a, LORIntegratorType::DivDiv, LORIntegratorType::VectorFEMass);
    }
    return false;
 }
@@ -101,7 +128,7 @@ void BatchedLORAssembly::FormLORVertexCoordinates(FiniteElementSpace &fes_ho,
    Vector nodal_evec(nodal_restriction->Height());
    nodal_restriction->Mult(*nodal_gf, nodal_evec);
 
-   const IntegrationRule ir = GetLobattoIntRule(
+   const IntegrationRule &ir = GetLORIntRule(
                                  mesh_ho.GetTypicalElementGeometry(), nd1d);
 
    // Map from nodal E-vector to Q-vector at the LOR vertex points
@@ -617,7 +644,7 @@ void BatchedLORAssembly::AssembleWithoutBC(BilinearForm &a, OperatorHandle &A)
    // handling face terms.
    if (dynamic_cast<const DG_FECollection*>(fec))
    {
-      if (HasIntegrators<DiffusionIntegrator, MassIntegrator>(a))
+      if (HasIntegrators(a, LORIntegratorType::Diffusion, LORIntegratorType::Mass))
       {
          AssemblyKernel<BatchedLOR_DG>(a);
       }
@@ -627,21 +654,21 @@ void BatchedLORAssembly::AssembleWithoutBC(BilinearForm &a, OperatorHandle &A)
 
    if (dynamic_cast<const H1_FECollection*>(fec))
    {
-      if (HasIntegrators<DiffusionIntegrator, MassIntegrator>(a))
+      if (HasIntegrators(a, LORIntegratorType::Diffusion, LORIntegratorType::Mass))
       {
          AssemblyKernel<BatchedLOR_H1>(a);
       }
    }
    else if (dynamic_cast<const ND_FECollection*>(fec))
    {
-      if (HasIntegrators<CurlCurlIntegrator, VectorFEMassIntegrator>(a))
+      if (HasIntegrators(a, LORIntegratorType::CurlCurl, LORIntegratorType::VectorFEMass))
       {
          AssemblyKernel<BatchedLOR_ND>(a);
       }
    }
    else if (dynamic_cast<const RT_FECollection*>(fec))
    {
-      if (HasIntegrators<DivDivIntegrator, VectorFEMassIntegrator>(a))
+      if (HasIntegrators(a, LORIntegratorType::DivDiv, LORIntegratorType::VectorFEMass))
       {
          AssemblyKernel<BatchedLOR_RT>(a);
       }
@@ -740,10 +767,17 @@ BatchedLORAssembly::BatchedLORAssembly(FiniteElementSpace &fes_ho_)
    FormLORVertexCoordinates(fes_ho, X_vert);
 }
 
+const IntegrationRule &GetLORIntRule(Geometry::Type geom, int nd1d)
+{
+   // FE basis maps and quadrature interpolators cache the rule's address.
+   // A kernel-local rule leaves dangling cache keys after LOR assembly.
+   static IntegrationRules irs(0, Quadrature1D::GaussLobatto);
+   return irs.Get(geom, 2*nd1d - 3);
+}
+
 IntegrationRule GetLobattoIntRule(Geometry::Type geom, int nd1d)
 {
-   IntegrationRules irs(0, Quadrature1D::GaussLobatto);
-   return irs.Get(geom, 2*nd1d - 3);
+   return GetLORIntRule(geom, nd1d);
 }
 
 IntegrationRule GetCollocatedIntRule(FiniteElementSpace &fes)
