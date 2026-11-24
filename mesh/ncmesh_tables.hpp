@@ -73,6 +73,28 @@ static constexpr int quad_edge_face_local[4][4] =
    {1, 2, 0, 1}, {1, 1, 2, 0}
 };
 
+// Edge i is bisected. Children 0 and 1 are quadrilaterals beside its
+// endpoints; child 2 is a triangle on the opposite parent edge.
+static constexpr int quad_edge_quad_tri_deref[4][4 + 4] =
+{
+   {0, 1, 1, 0, /**/ 0, 1, 2, 0},
+   {0, 0, 1, 1, /**/ 0, 0, 1, 2},
+   {1, 0, 0, 1, /**/ 2, 0, 0, 1},
+   {1, 1, 0, 0, /**/ 1, 2, 0, 0}
+};
+static constexpr int quad_edge_quad_tri_vertex_local[4][4] =
+{
+   {0, 1, 2, 3}, {3, 0, 1, 2},
+   {2, 3, 0, 1}, {1, 2, 3, 0}
+};
+static constexpr int quad_edge_quad_tri_face_local[4][4] =
+{
+   {0, 1, 1, 3}, {3, 0, 1, 1},
+   {1, 3, 0, 1}, {1, 1, 3, 0}
+};
+static constexpr Geometry::Type quad_two_quad_one_tri_children[3] =
+{ Geometry::SQUARE, Geometry::SQUARE, Geometry::TRIANGLE };
+
 static constexpr int tri_deref_table[4][3 + 3] =
 {
    { 0, 1, 0, /**/ 0, 1, 0 }, // 1 - X
@@ -216,7 +238,7 @@ static constexpr NCRefinementPattern triangle_patterns[13] =
       tri_center_quads_vertex_local, tri_center_quads_face_local
    }
 };
-static constexpr NCRefinementPattern quadrilateral_patterns[15] =
+static constexpr NCRefinementPattern quadrilateral_patterns[19] =
 {
    {}, {2, quad_deref_table[0]}, {2, quad_deref_table[1]},
    {4, quad_deref_table[2]}, {}, {}, {}, {},
@@ -247,6 +269,22 @@ static constexpr NCRefinementPattern quadrilateral_patterns[15] =
    {
       3, quad_edge_deref[3], quad_three_triangle_children,
       quad_edge_vertex_local[3], quad_edge_face_local[3]
+   },
+   {
+      3, quad_edge_quad_tri_deref[0], quad_two_quad_one_tri_children,
+      quad_edge_quad_tri_vertex_local[0], quad_edge_quad_tri_face_local[0]
+   },
+   {
+      3, quad_edge_quad_tri_deref[1], quad_two_quad_one_tri_children,
+      quad_edge_quad_tri_vertex_local[1], quad_edge_quad_tri_face_local[1]
+   },
+   {
+      3, quad_edge_quad_tri_deref[2], quad_two_quad_one_tri_children,
+      quad_edge_quad_tri_vertex_local[2], quad_edge_quad_tri_face_local[2]
+   },
+   {
+      3, quad_edge_quad_tri_deref[3], quad_two_quad_one_tri_children,
+      quad_edge_quad_tri_vertex_local[3], quad_edge_quad_tri_face_local[3]
    }
 };
 static constexpr NCRefinementPattern tetrahedron_patterns[9] =

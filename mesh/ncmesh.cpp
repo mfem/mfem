@@ -1995,6 +1995,31 @@ void NCMesh::RefineElement(const Refinement & ref)
          child[2] = NewTriangle(mid, no[v2], no[v3],
                                 attr, -1, fa[v2], -1);
       }
+      else if (ref_type >=
+               Refinement::Quadrilateral::EDGE_01_2_QUADS_1_TRI.GetId() &&
+               ref_type <=
+               Refinement::Quadrilateral::EDGE_30_2_QUADS_1_TRI.GetId())
+      {
+         GI[Geometry::TRIANGLE].InitGeom(Geometry::TRIANGLE);
+         const int edge = ref_type -
+                          Refinement::Quadrilateral::EDGE_01_2_QUADS_1_TRI.GetId();
+         const int v0 = edge;
+         const int v1 = (edge + 1) % 4;
+         const int v2 = (edge + 2) % 4;
+         const int v3 = (edge + 3) % 4;
+         const int mid = GetMidEdgeNode(no[v0], no[v1]);
+         const int opposite_mid = GetMidEdgeNode(no[v2], no[v3]);
+         nodes[mid].SetScale(0.5);
+         nodes[opposite_mid].SetScale(0.5);
+         const int center = GetMidEdgeNode(mid, opposite_mid);
+         nodes[center].SetScale(0.5);
+         child[0] = NewQuadrilateral(no[v0], mid, center, no[v3],
+                                     attr, fa[v0], -1, -1, fa[v3]);
+         child[1] = NewQuadrilateral(mid, no[v1], no[v2], center,
+                                     attr, fa[v0], fa[v1], -1, -1);
+         child[2] = NewTriangle(center, no[v2], no[v3],
+                                attr, -1, fa[v2], -1);
+      }
       else if (ref_type == Refinement::X) // X split
       {
          const int mid01 = nodes.GetId(no[0], no[1]);
@@ -5414,6 +5439,27 @@ void NCMesh::GetPointMatrix(Geometry::Type geom, const char* ref_path,
             { pm = PointMatrix(mid, pm(v1), pm(v2)); }
             else if (child == 2)
             { pm = PointMatrix(mid, pm(v2), pm(v3)); }
+         }
+         else if (ref_type >=
+                  Refinement::Quadrilateral::EDGE_01_2_QUADS_1_TRI.GetId() &&
+                  ref_type <=
+                  Refinement::Quadrilateral::EDGE_30_2_QUADS_1_TRI.GetId())
+         {
+            const int edge = ref_type -
+                             Refinement::Quadrilateral::EDGE_01_2_QUADS_1_TRI.GetId();
+            const int v0 = edge;
+            const int v1 = (edge + 1) % 4;
+            const int v2 = (edge + 2) % 4;
+            const int v3 = (edge + 3) % 4;
+            Point mid(pm(v0), pm(v1));
+            Point opposite_mid(pm(v2), pm(v3));
+            Point center(mid, opposite_mid);
+            if (child == 0)
+            { pm = PointMatrix(pm(v0), mid, center, pm(v3)); }
+            else if (child == 1)
+            { pm = PointMatrix(mid, pm(v1), pm(v2), center); }
+            else if (child == 2)
+            { pm = PointMatrix(center, pm(v2), pm(v3)); }
          }
          else if (ref_type == 1) // X split
          {

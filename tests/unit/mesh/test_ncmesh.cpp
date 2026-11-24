@@ -59,6 +59,10 @@ constexpr FacePatternCase geometry_specific_2d_patterns[] =
    {Geometry::SQUARE, Refinement::Quadrilateral::EDGE_12_3_TRIS, 3},
    {Geometry::SQUARE, Refinement::Quadrilateral::EDGE_23_3_TRIS, 3},
    {Geometry::SQUARE, Refinement::Quadrilateral::EDGE_30_3_TRIS, 3},
+   {Geometry::SQUARE, Refinement::Quadrilateral::EDGE_01_2_QUADS_1_TRI, 3},
+   {Geometry::SQUARE, Refinement::Quadrilateral::EDGE_12_2_QUADS_1_TRI, 3},
+   {Geometry::SQUARE, Refinement::Quadrilateral::EDGE_23_2_QUADS_1_TRI, 3},
+   {Geometry::SQUARE, Refinement::Quadrilateral::EDGE_30_2_QUADS_1_TRI, 3},
    {Geometry::TRIANGLE, Refinement::Triangle::CORNER_0_TRI_QUAD, 2},
    {Geometry::TRIANGLE, Refinement::Triangle::CORNER_1_TRI_QUAD, 2},
    {Geometry::TRIANGLE, Refinement::Triangle::CORNER_2_TRI_QUAD, 2},
@@ -328,7 +332,7 @@ TEST_CASE("NCMesh geometry-specific refinement patterns", "[NCMesh]")
 {
    SECTION("pattern descriptors")
    {
-      const std::array<Refinement::Pattern, 36> patterns =
+      const std::array<Refinement::Pattern, 40> patterns =
       {
          Refinement::Segment::BISECTION,
          Refinement::Triangle::EDGE_01_2_TRIS,
@@ -350,6 +354,10 @@ TEST_CASE("NCMesh geometry-specific refinement patterns", "[NCMesh]")
          Refinement::Quadrilateral::EDGE_12_3_TRIS,
          Refinement::Quadrilateral::EDGE_23_3_TRIS,
          Refinement::Quadrilateral::EDGE_30_3_TRIS,
+         Refinement::Quadrilateral::EDGE_01_2_QUADS_1_TRI,
+         Refinement::Quadrilateral::EDGE_12_2_QUADS_1_TRI,
+         Refinement::Quadrilateral::EDGE_23_2_QUADS_1_TRI,
+         Refinement::Quadrilateral::EDGE_30_2_QUADS_1_TRI,
          Refinement::Tetrahedron::EDGE_01_2_TETS,
          Refinement::Tetrahedron::EDGE_02_2_TETS,
          Refinement::Tetrahedron::EDGE_03_2_TETS,
@@ -804,6 +812,71 @@ TEST_CASE("NCMesh quadrilateral triangle-child patterns", "[NCMesh]")
    {
       REQUIRE(boundary_count[attribute] == 1);
    }
+}
+
+TEST_CASE("NCMesh quadrilateral edge-to-center mixed children", "[NCMesh]")
+{
+   const Refinement::Pattern pattern = GENERATE(
+                                          Refinement::Quadrilateral::EDGE_01_2_QUADS_1_TRI,
+                                          Refinement::Quadrilateral::EDGE_12_2_QUADS_1_TRI,
+                                          Refinement::Quadrilateral::EDGE_23_2_QUADS_1_TRI,
+                                          Refinement::Quadrilateral::EDGE_30_2_QUADS_1_TRI);
+   const int nested_child = GENERATE(-1, 0, 1, 2);
+   CAPTURE(pattern.GetId(), nested_child);
+   Mesh mesh("../../data/ref-square.mesh", 1, 1);
+   mesh.EnsureNCMesh(true);
+   const int edge = pattern.GetId() -
+                    Refinement::Quadrilateral::EDGE_01_2_QUADS_1_TRI.GetId();
+   const real_t *v0 = mesh.GetVertex(edge);
+   const real_t *v1 = mesh.GetVertex((edge + 1) % 4);
+   const real_t mid_x = 0.5*(v0[0] + v1[0]);
+   const real_t mid_y = 0.5*(v0[1] + v1[1]);
+
+   Array<Refinement> refs(1);
+   refs[0].Set(0, pattern);
+   mesh.GeneralRefinement(refs);
+   REQUIRE(mesh.GetNE() == 3);
+   REQUIRE(mesh.GetNV() == 6);
+   REQUIRE(mesh.GetNBE() == 5);
+   REQUIRE(mesh.CheckElementOrientation(false) == 0);
+   REQUIRE(mesh.CheckBdrElementOrientation(false) == 0);
+   REQUIRE(mesh.GetElementBaseGeometry(0) == Geometry::SQUARE);
+   REQUIRE(mesh.GetElementBaseGeometry(1) == Geometry::SQUARE);
+   REQUIRE(mesh.GetElementBaseGeometry(2) == Geometry::TRIANGLE);
+   REQUIRE(SummarizeRefinedElements(mesh).volume == MFEM_Approx(1.0));
+   int found_midpoint = 0, found_center = 0;
+   for (int v = 0; v < mesh.GetNV(); v++)
+   {
+      const real_t *point = mesh.GetVertex(v);
+      found_midpoint += std::abs(point[0] - mid_x) < EPS &&
+                        std::abs(point[1] - mid_y) < EPS;
+      found_center += std::abs(point[0] - 0.5) < EPS &&
+                      std::abs(point[1] - 0.5) < EPS;
+   }
+   REQUIRE(found_midpoint == 1);
+   REQUIRE(found_center == 1);
+
+   if (nested_child >= 0)
+   {
+      refs[0].Set(nested_child, Refinement::X);
+      mesh.GeneralRefinement(refs);
+      REQUIRE(mesh.GetNE() == 4);
+      REQUIRE(SummarizeRefinedElements(mesh).volume == MFEM_Approx(1.0));
+      REQUIRE(mesh.CheckElementOrientation(false) == 0);
+   }
+
+   std::stringstream serialized;
+   mesh.Print(serialized);
+   Mesh reloaded(serialized, 1, 1);
+   REQUIRE(reloaded.GetNE() == mesh.GetNE());
+   for (int level = 0; level < (nested_child >= 0 ? 2 : 1); level++)
+   {
+      Vector errors(reloaded.GetNE());
+      errors = 0.0;
+      REQUIRE(reloaded.DerefineByError(errors, 1.0));
+   }
+   REQUIRE(reloaded.GetNE() == 1);
+   REQUIRE(reloaded.GetNBE() == 4);
 }
 
 TEST_CASE("NCMesh geometry-specific 2D L2 transfer", "[NCMesh]")
