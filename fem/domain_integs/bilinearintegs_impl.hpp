@@ -11,12 +11,26 @@ namespace mfem {
 
 namespace internal {
 
+/// Apply the compile-time absolute-value policy to a basis/payload entry.
+template <bool Absolute>
+MFEM_HOST_DEVICE MFEM_NESTED_ALWAYS_INLINE mfem::real_t
+BlfPAValue(mfem::real_t value) {
+  if constexpr (Absolute) {
+    return std::abs(value);
+  } else {
+    return value;
+  }
+}
+
 /// Inlined pointwise policy shared by full and tensor-product basis kernels.
 /// Representation and space dimension are compile-time kernel properties.
 /// @tparam Storage Payload representation.
 /// @tparam Traits Trial/test reference component and field metadata.
-/// @tparam SpaceDimensions Cartesian space dimension for structured physical actions.
-template <BlfPAStorage Storage, class Traits, int SpaceDimensions = Traits::Dims>
+/// @tparam SpaceDimensions Cartesian space dimension for structured physical
+/// actions.
+/// @tparam Absolute Apply entrywise Abs to the reference action, not its
+/// geometry/material factors.
+template <BlfPAStorage Storage, class Traits, int SpaceDimensions = Traits::Dims, bool Absolute>
 struct BlfPAAction {
   const mfem::real_t *data;
   int nq;
@@ -54,17 +68,23 @@ struct BlfPAAction {
   /// @param component Stored payload index.
   /// @return Payload entry in either point-major or component-major storage.
   MFEM_HOST_DEVICE mfem::real_t Load(int element, int point, int component) const {
+    int index;
     if constexpr (Storage != BlfPAStorage::Dense) {
-      return data[point + nq * (component + Components * element)];
+      index = point + nq * (component + Components * element);
     } else if constexpr (Components == 1) {
-      return data[point + nq * element];
+      index = point + nq * element;
     } else if constexpr (Traits::HasComponentFields) {
-      return data[component + Components * (point + nq * element)];
+      index = component + Components * (point + nq * element);
     } else {
-      return data[ordering[0]
-                      ? point + nq * (component + Components * element)
-                      : component + Components * (point + nq * element)];
+      index = ordering[0] ? point + nq * (component + Components * element)
+                          : component + Components * (point + nq * element);
     }
+    // Kelvin/isotropic factors require signed reconstruction before Abs.
+    constexpr bool absolute_payload =
+        Absolute && Storage != BlfPAStorage::Kelvin &&
+        Storage != BlfPAStorage::SymmetricKelvin &&
+        Storage != BlfPAStorage::IsotropicSymmetric;
+    return BlfPAValue<absolute_payload>(data[index]);
   }
 
   /// @param element Element index.
@@ -103,7 +123,52 @@ struct BlfPAAction {
     constexpr int output_fields = Transpose ? Traits::TrialVDim : Traits::TestVDim;
     constexpr bool input_oop = Transpose ? Traits::TestOutOfPlane : Traits::TrialOutOfPlane;
     constexpr bool output_oop = Transpose ? Traits::TrialOutOfPlane : Traits::TestOutOfPlane;
-    if constexpr (Storage == BlfPAStorage::Kronecker) {
+    if constexpr (Absolute && Pointwise && Storage != BlfPAStorage::Kronecker) {
+      // Geometry/material products may cancel. Reconstruct the signed
+      // reference action first, then take entrywise Abs. Reuse major symmetry
+      // when the reference pullbacks coincide, even for rectangular FE spaces.
+      constexpr bool symmetric =
+          (Storage == BlfPAStorage::SymmetricKelvin ||
+           Storage == BlfPAStorage::IsotropicSymmetric) &&
+          Traits::trial_operator == Traits::test_operator &&
+          Traits::trial_type == Traits::test_type &&
+          Traits::TrialVDim == Traits::TestVDim &&
+          Traits::TrialOutOfPlane == Traits::TestOutOfPlane;
+      constexpr int entries =
+          symmetric ? trial_components * (trial_components + 1) / 2
+                    : trial_components * test_components;
+      mfem::real_t reference[entries];
+      const BlfPAAction<Storage, Traits, SpaceDimensions, false> signed_action{
+          data, nq, false};
+      for (int column = 0; column < trial_components; ++column) {
+        mfem::real_t unit[trial_components] = {};
+        mfem::real_t result[test_components];
+        unit[column] = 1.0;
+        signed_action.template ApplyPoint<false, 1>(element, point, unit,
+                                                    result);
+        const int rows = symmetric ? column + 1 : test_components;
+        for (int row = 0; row < rows; ++row) {
+          const int index = symmetric ? row + column * (column + 1) / 2
+                                      : column + trial_components * row;
+          reference[index] = std::abs(result[row]);
+        }
+      }
+      constexpr int inputs = Transpose ? test_components : trial_components;
+      constexpr int outputs = Transpose ? trial_components : test_components;
+      for (int row = 0; row < outputs; ++row) {
+        mfem::real_t value = 0.0;
+        for (int column = 0; column < inputs; ++column) {
+          const int test = Transpose ? column : row;
+          const int trial = Transpose ? row : column;
+          const int lower = test < trial ? test : trial;
+          const int upper = test < trial ? trial : test;
+          const int index = symmetric ? lower + upper * (upper + 1) / 2
+                                      : trial + trial_components * test;
+          value += reference[index] * input[component_stride * column];
+        }
+        output[component_stride * row] = value;
+      }
+    } else if constexpr (Storage == BlfPAStorage::Kronecker) {
       for (int field = 0; field < output_fields; ++field) {
         for (int direction = 0; direction < dimensions; ++direction) {
           mfem::real_t value = 0.0;
@@ -318,7 +383,7 @@ inline mfem::real_t *PrepareEAOutput(mfem::Vector &emat, int size,
   return add ? emat.ReadWrite(use_device) : emat.Write(use_device);
 }
 
-}
+} // namespace internal
 
 namespace internal {
 
@@ -1969,7 +2034,8 @@ template <class Traits, bool Transpose> struct ScalarTensorFieldSizes {
 };
 
 template <class Traits, bool Transpose, int FixedD1DIn = 0, int FixedD1DOut = 0,
-          int FixedQ1D = 0, BlfPAStorage Storage = BlfPAStorage::Dense>
+          int FixedQ1D = 0, BlfPAStorage Storage = BlfPAStorage::Dense,
+          bool Absolute = false>
 struct ScalarTensorFieldApplyFunctor {
   const mfem::real_t *input_basis, *input_derivative, *output_basis,
       *output_derivative, *qdata, *input;
@@ -1988,7 +2054,7 @@ struct ScalarTensorFieldApplyFunctor {
     auto *batched_buffer_x = reinterpret_cast<mfem::real_t *>(workspace);
     auto *batched_buffer_y =
         batched_buffer_x + sizes.element_batch * sizes.buffer_x_size;
-    internal::BlfPAAction<Storage, Traits, 3> action(qdata, sizes.nq, true);
+    internal::BlfPAAction<Storage, Traits, 3, Absolute> action(qdata, sizes.nq, true);
     for (int batch_begin = begin; batch_begin < end;
          batch_begin += sizes.element_batch) {
       const int batch_size = std::min(sizes.element_batch, end - batch_begin);
@@ -2004,9 +2070,10 @@ struct ScalarTensorFieldApplyFunctor {
                 input[dx + input_d1d * (dy + input_d1d * dz) +
                       sizes.input_dofs *
                           (field + Sizes::InputFields * element)];
-            value += input_basis[qx + q1d * dx] * entry;
+            value += BlfPAValue<Absolute>(input_basis[qx + q1d * dx]) * entry;
             if constexpr (Sizes::InputGradient) {
-              gradient += input_derivative[qx + q1d * dx] * entry;
+              gradient +=
+                  BlfPAValue<Absolute>(input_derivative[qx + q1d * dx]) * entry;
             }
           }
           buffer_x[point + sizes.input_stage_x *
@@ -2030,11 +2097,12 @@ struct ScalarTensorFieldApplyFunctor {
             const auto entry =
                 buffer_x[source +
                          sizes.input_stage_x * (Sizes::InputXChannels * field)];
-            value += input_basis[qy + q1d * dy] * entry;
+            value += BlfPAValue<Absolute>(input_basis[qy + q1d * dy]) * entry;
             if constexpr (Sizes::InputGradient) {
-              gradient_y += input_derivative[qy + q1d * dy] * entry;
+              gradient_y +=
+                  BlfPAValue<Absolute>(input_derivative[qy + q1d * dy]) * entry;
               gradient_x +=
-                  input_basis[qy + q1d * dy] *
+                  BlfPAValue<Absolute>(input_basis[qy + q1d * dy]) *
                   buffer_x[source + sizes.input_stage_x * (2 * field + 1)];
             }
           }
@@ -2065,17 +2133,17 @@ struct ScalarTensorFieldApplyFunctor {
             const int source = qx + q1d * (qy + q1d * dz);
             if constexpr (Sizes::InputGradient) {
               input_values[3 * field] +=
-                  input_basis[qz + q1d * dz] *
+                  BlfPAValue<Absolute>(input_basis[qz + q1d * dz]) *
                   buffer_y[source + sizes.input_stage_y * (3 * field)];
               input_values[3 * field + 1] +=
-                  input_basis[qz + q1d * dz] *
+                  BlfPAValue<Absolute>(input_basis[qz + q1d * dz]) *
                   buffer_y[source + sizes.input_stage_y * (3 * field + 1)];
               input_values[3 * field + 2] +=
-                  input_derivative[qz + q1d * dz] *
+                  BlfPAValue<Absolute>(input_derivative[qz + q1d * dz]) *
                   buffer_y[source + sizes.input_stage_y * (3 * field + 2)];
             } else {
               input_values[field] +=
-                  input_basis[qz + q1d * dz] *
+                  BlfPAValue<Absolute>(input_basis[qz + q1d * dz]) *
                   buffer_y[source + sizes.input_stage_y * field];
             }
           }
@@ -2118,7 +2186,7 @@ struct ScalarTensorFieldApplyFunctor {
                                   : output_basis;
           for (int qz = 0; qz < q1d; ++qz) {
             value +=
-                table[qz + q1d * dz] *
+                BlfPAValue<Absolute>(table[qz + q1d * dz]) *
                 buffer_x[qx + q1d * (qy + q1d * qz) + sizes.nq * component];
           }
           buffer_y[point + sizes.output_stage_y * component] = value;
@@ -2136,16 +2204,16 @@ struct ScalarTensorFieldApplyFunctor {
           for (int qy = 0; qy < q1d; ++qy) {
             const int source = qx + q1d * (qy + q1d * dz);
             if constexpr (Sizes::OutputGradient) {
-              gradient += output_basis[qy + q1d * dy] *
+              gradient += BlfPAValue<Absolute>(output_basis[qy + q1d * dy]) *
                           buffer_y[source + sizes.output_stage_y * (3 * field)];
               value +=
-                  output_derivative[qy + q1d * dy] *
+                  BlfPAValue<Absolute>(output_derivative[qy + q1d * dy]) *
                       buffer_y[source +
                                sizes.output_stage_y * (3 * field + 1)] +
-                  output_basis[qy + q1d * dy] *
+                  BlfPAValue<Absolute>(output_basis[qy + q1d * dy]) *
                       buffer_y[source + sizes.output_stage_y * (3 * field + 2)];
             } else {
-              value += output_basis[qy + q1d * dy] *
+              value += BlfPAValue<Absolute>(output_basis[qy + q1d * dy]) *
                        buffer_y[source + sizes.output_stage_y * field];
             }
           }
@@ -2166,12 +2234,12 @@ struct ScalarTensorFieldApplyFunctor {
           mfem::real_t value = 0.0;
           for (int qx = 0; qx < q1d; ++qx) {
             const int source = qx + q1d * (dy + output_d1d * dz);
-            value += output_basis[qx + q1d * dx] *
+            value += BlfPAValue<Absolute>(output_basis[qx + q1d * dx]) *
                      buffer_x[source + sizes.output_stage_x *
                                            (Sizes::OutputXChannels * field)];
             if constexpr (Sizes::OutputGradient) {
               value +=
-                  output_derivative[qx + q1d * dx] *
+                  BlfPAValue<Absolute>(output_derivative[qx + q1d * dx]) *
                   buffer_x[source + sizes.output_stage_x * (2 * field + 1)];
             }
           }
@@ -2301,7 +2369,7 @@ struct TensorApplySizes {
 };
 
 /// Direct full-basis PA application for the one-input/one-output-DOF case.
-struct FullApplySingleFunctor {
+template <bool Absolute = false> struct FullApplySingleFunctor {
   const mfem::real_t *input_basis;
   const mfem::real_t *output_basis;
   const mfem::real_t *qdata;
@@ -2312,7 +2380,9 @@ struct FullApplySingleFunctor {
   /// @param element Zero-based element index for the one-DOF contraction.
   MFEM_HOST_DEVICE MFEM_NESTED_ALWAYS_INLINE void operator()(int element) const {
     output[element] +=
-        multiplier * output_basis[0] * qdata[element] * input_basis[0] *
+        multiplier * BlfPAValue<Absolute>(output_basis[0]) *
+                       BlfPAValue<Absolute>(qdata[element]) *
+                       BlfPAValue<Absolute>(input_basis[0]) *
         input[element];
   }
 };
@@ -2323,7 +2393,7 @@ struct FullApplySingleFunctor {
 /// @tparam FixedOutputDofs Output DOFs per element, or zero for runtime sizing.
 /// @tparam FixedNQ Quadrature points per element, or zero for runtime sizing.
 template <class Traits, bool Transpose, int FixedInputDofs = 0,
-          int FixedOutputDofs = 0, int FixedNQ = 0>
+          int FixedOutputDofs = 0, int FixedNQ = 0, bool Absolute = false>
 struct FullScalarApplyFunctor {
   const mfem::real_t *input_basis;
   const mfem::real_t *output_basis;
@@ -2354,11 +2424,13 @@ struct FullScalarApplyFunctor {
                    (cache_basis ? staged_output_basis_size : 0);
     if (cache_basis) {
       MFEM_FOREACH_THREAD_2D(q, dof, x, nq, input_dofs) {
-        staged_input_basis[q + nq * dof] = input_basis[q + nq * dof];
+        staged_input_basis[q + nq * dof] =
+            BlfPAValue<Absolute>(input_basis[q + nq * dof]);
       }
       if constexpr (!BlfShareFullBasis<Traits>) {
         MFEM_FOREACH_THREAD_2D(q, dof, x, nq, output_dofs) {
-          staged_output_basis[q + nq * dof] = output_basis[q + nq * dof];
+          staged_output_basis[q + nq * dof] =
+              BlfPAValue<Absolute>(output_basis[q + nq * dof]);
         }
       }
       MFEM_SYNC_THREAD;
@@ -2375,17 +2447,18 @@ struct FullScalarApplyFunctor {
           MFEM_UNROLL(FixedInputDofs)
           for (int dof = 0; dof < FixedInputDofs; ++dof) {
             value += (cache_basis ? staged_input_basis[q + nq * dof]
-                                  : input_basis[q + nq * dof]) *
+                                  : BlfPAValue<Absolute>(input_basis[q + nq * dof])) *
                      input[dof + input_dofs * element];
           }
         } else {
           for (int dof = 0; dof < input_dofs; ++dof) {
             value += (cache_basis ? staged_input_basis[q + nq * dof]
-                                  : input_basis[q + nq * dof]) *
+                                  : BlfPAValue<Absolute>(input_basis[q + nq * dof])) *
                      input[dof + input_dofs * element];
           }
         }
-        values[local_element * nq + q] = qdata[q + nq * element] * value;
+        values[local_element * nq + q] =
+            BlfPAValue<Absolute>(qdata[q + nq * element]) * value;
       }
       MFEM_SYNC_THREAD;
       MFEM_FOREACH_THREAD_2D(dof, local_element, x, output_dofs,
@@ -2396,13 +2469,13 @@ struct FullScalarApplyFunctor {
           MFEM_UNROLL(FixedNQ < 8 ? FixedNQ : 8)
           for (int q = 0; q < FixedNQ; ++q) {
             value += (cache_basis ? cached_output_basis[q + nq * dof]
-                                  : output_basis[q + nq * dof]) *
+                                  : BlfPAValue<Absolute>(output_basis[q + nq * dof])) *
                      values[local_element * nq + q];
           }
         } else {
           for (int q = 0; q < nq; ++q) {
             value += (cache_basis ? cached_output_basis[q + nq * dof]
-                                  : output_basis[q + nq * dof]) *
+                                  : BlfPAValue<Absolute>(output_basis[q + nq * dof])) *
                      values[local_element * nq + q];
           }
         }
@@ -2416,13 +2489,15 @@ struct FullScalarApplyFunctor {
 /// Full-basis PA contraction with arbitrary reference output components.
 /// @tparam Transpose Apply the transposed quadrature action and swap sides.
 /// @tparam Storage Inlined coefficient action layout.
-/// @tparam SpaceDimensions Cartesian space dimension for factored tensor actions.
+/// @tparam SpaceDimensions Cartesian space dimension for factored tensor
+/// actions.
 /// @tparam FixedInputDofs Input DOFs per element, or zero for runtime sizing.
 /// @tparam FixedOutputDofs Output DOFs per element, or zero for runtime sizing.
 /// @tparam FixedNQ Quadrature points per element, or zero for runtime sizing.
 template <class Traits, bool Transpose, BlfPAStorage Storage = BlfPAStorage::Dense,
           int SpaceDimensions = Traits::Dims, int FixedInputDofs = 0,
-          int FixedOutputDofs = 0, int FixedNQ = 0> struct FullApplyFunctor {
+          int FixedOutputDofs = 0, int FixedNQ = 0, bool Absolute = false>
+struct FullApplyFunctor {
   const mfem::real_t *input_basis;
   const mfem::real_t *output_basis;
   const mfem::real_t *qdata;
@@ -2465,13 +2540,13 @@ template <class Traits, bool Transpose, BlfPAStorage Storage = BlfPAStorage::Den
       MFEM_FOREACH_THREAD_2D(q, column, x, nq,
                              input_components * input_dofs) {
         staged_input_basis[q + basis_stride * column] =
-            input_basis[q + column * nq];
+            BlfPAValue<Absolute>(input_basis[q + column * nq]);
       }
       if constexpr (!BlfShareFullBasis<Traits>) {
         MFEM_FOREACH_THREAD_2D(q, column, x, nq,
                                output_components * output_dofs) {
           staged_output_basis[q + basis_stride * column] =
-              output_basis[q + nq * column];
+              BlfPAValue<Absolute>(output_basis[q + nq * column]);
         }
       }
       MFEM_SYNC_THREAD;
@@ -2492,14 +2567,14 @@ template <class Traits, bool Transpose, BlfPAStorage Storage = BlfPAStorage::Den
           const int column = component + input_components * dof;
           const mfem::real_t basis_value =
               cache_basis ? staged_input_basis[q + basis_stride * column]
-                          : input_basis[q + nq * column];
+                          : BlfPAValue<Absolute>(input_basis[q + nq * column]);
           value += basis_value * input[dof + input_dofs * element];
         }
         input_at_q[local_element * input_values + local_index] = value;
       }
       MFEM_SYNC_THREAD;
-      const internal::BlfPAAction<Storage, Traits, SpaceDimensions> action{
-          qdata, nq, component_major};
+      const internal::BlfPAAction<Storage, Traits, SpaceDimensions, Absolute>
+          action{qdata, nq, component_major};
       if constexpr (decltype(action)::Pointwise) {
         MFEM_FOREACH_THREAD_2D(q, local_element, x, nq, batch_size) {
           action.template ApplyPoint<Transpose>(
@@ -2536,7 +2611,7 @@ template <class Traits, bool Transpose, BlfPAStorage Storage = BlfPAStorage::Den
             const int column = component + output_components * dof;
             const mfem::real_t basis_value =
                 cache_basis ? cached_output_basis[q + basis_stride * column]
-                            : output_basis[q + nq * column];
+                            : BlfPAValue<Absolute>(output_basis[q + nq * column]);
             value += basis_value *
                      output_at_q[local_element * output_values + q +
                                  nq * component];
@@ -2559,7 +2634,7 @@ template <class Traits, bool Transpose, BlfPAStorage Storage = BlfPAStorage::Den
 template <class Traits, bool Transpose, bool Direct, int FixedD1DIn = 0,
           int FixedD1DOut = 0, int FixedQ1D = 0,
           BlfPAStorage Storage = BlfPAStorage::Dense,
-          int SpaceDimensions = Traits::Dims>
+          int SpaceDimensions = Traits::Dims, bool Absolute = false>
 struct TensorOperatorApplyFunctor {
   const mfem::real_t *input_gradient;
   const mfem::real_t *input_closed;
@@ -2633,19 +2708,19 @@ struct TensorOperatorApplyFunctor {
       cached_output_open = cached_input_open;
     }
     MFEM_FOREACH_THREAD_1D_MODE(Direct, i, x, input_closed_size) {
-      cached_input_gradient[i] = input_gradient[i];
-      cached_input_closed[i] = input_closed[i];
+      cached_input_gradient[i] = BlfPAValue<Absolute>(input_gradient[i]);
+      cached_input_closed[i] = BlfPAValue<Absolute>(input_closed[i]);
     }
     MFEM_FOREACH_THREAD_1D_MODE(Direct, i, x, input_open_size) {
-      cached_input_open[i] = input_open[i];
+      cached_input_open[i] = BlfPAValue<Absolute>(input_open[i]);
     }
     if constexpr (!BlfShareTensorBasis<Traits>) {
       MFEM_FOREACH_THREAD_1D_MODE(Direct, i, x, output_closed_size) {
-        cached_output_gradient[i] = output_gradient[i];
-        cached_output_closed[i] = output_closed[i];
+        cached_output_gradient[i] = BlfPAValue<Absolute>(output_gradient[i]);
+        cached_output_closed[i] = BlfPAValue<Absolute>(output_closed[i]);
       }
       MFEM_FOREACH_THREAD_1D_MODE(Direct, i, x, output_open_size) {
-        cached_output_open[i] = output_open[i];
+        cached_output_open[i] = BlfPAValue<Absolute>(output_open[i]);
       }
     }
     MFEM_SYNC_THREAD;
@@ -2704,7 +2779,8 @@ struct TensorOperatorApplyFunctor {
                 value += basis_x[qx + q1d * dx] * input[x_offset + dx];
               }
               input_at_q[local_element * input_values + qx +
-                         nq * component] += term.sign * value;
+                         nq * component] +=
+                  (Absolute ? 1.0 : term.sign) * value;
             }
           } else {
             MFEM_FOREACH_THREAD_4D_MODE(Direct, qx, dy, dz, local_element, x,
@@ -2735,7 +2811,8 @@ struct TensorOperatorApplyFunctor {
                                  q1d * dy];
               }
               input_at_q[local_element * input_values + point +
-                         nq * component] += term.sign * value;
+                         nq * component] +=
+                  (Absolute ? 1.0 : term.sign) * value;
             }
           } else if constexpr (dims == 3) {
             MFEM_FOREACH_THREAD_4D_MODE(Direct, qx, qy, dz, local_element, x,
@@ -2760,15 +2837,16 @@ struct TensorOperatorApplyFunctor {
                                  q1d * (qy + q1d * dz)];
               }
               input_at_q[local_element * input_values + point +
-                         nq * component] += term.sign * value;
+                         nq * component] +=
+                  (Absolute ? 1.0 : term.sign) * value;
             }
           }
           MFEM_SYNC_THREAD;
         }
       }
 
-      const internal::BlfPAAction<Storage, Traits, SpaceDimensions> action{
-          qdata, nq, true};
+      const internal::BlfPAAction<Storage, Traits, SpaceDimensions, Absolute>
+          action{qdata, nq, true};
       if constexpr (decltype(action)::Pointwise) {
         MFEM_FOREACH_THREAD_2D_MODE(Direct, point, local_element, x, nq,
                                     batch_size) {
@@ -2839,7 +2917,7 @@ struct TensorOperatorApplyFunctor {
                          output_at_q[local_element * output_values + qx +
                                      nq * component];
               }
-              output[component_offset + dx] += multiplier * term.sign * value;
+              output[component_offset + dx] += multiplier * (Absolute ? 1.0 : term.sign) * value;
             }
           } else if constexpr (dims == 2) {
             MFEM_FOREACH_THREAD_3D_MODE(Direct, dx, qy, local_element, x, nx,
@@ -2867,7 +2945,7 @@ struct TensorOperatorApplyFunctor {
                     basis_y[qy + q1d * dy] *
                     buffer0[local_element * intermediate_size + dx + nx * qy];
               }
-              output[component_offset + index] += multiplier * term.sign * value;
+              output[component_offset + index] += multiplier * (Absolute ? 1.0 : term.sign) * value;
             }
           } else {
             MFEM_FOREACH_THREAD_4D_MODE(Direct, dx, qy, qz, local_element, x,
@@ -2907,7 +2985,7 @@ struct TensorOperatorApplyFunctor {
                          buffer1[local_element * intermediate_size + dx +
                                  nx * (dy + ny * qz)];
               }
-              output[component_offset + index] += multiplier * term.sign * value;
+              output[component_offset + index] += multiplier * (Absolute ? 1.0 : term.sign) * value;
             }
           }
           MFEM_SYNC_THREAD;
@@ -2917,13 +2995,14 @@ struct TensorOperatorApplyFunctor {
   }
 };
 
-/// Scalar value/value tensor PA block kernel with staged separable contractions.
+/// Scalar value/value tensor PA block kernel with staged separable
+/// contractions.
 /// @tparam Direct Use direct CPU iteration rather than cooperative GPU threads.
 /// @tparam FixedD1DIn Input basis DOFs per axis, or zero for runtime sizing.
 /// @tparam FixedD1DOut Output basis DOFs per axis, or zero for runtime sizing.
 /// @tparam FixedQ1D Quadrature points per axis, or zero for runtime sizing.
 template <class Traits, bool Direct, int FixedD1DIn = 0, int FixedD1DOut = 0,
-          int FixedQ1D = 0, int QDataVDim = 1>
+          int FixedQ1D = 0, int QDataVDim = 1, bool Absolute = false>
 struct TensorApplyFunctor {
   const mfem::real_t *basis;
   const mfem::real_t *basis_transpose;
@@ -2971,12 +3050,13 @@ struct TensorApplyFunctor {
     auto *buffer1 = buffer0 + element_batch * buffer0_size;
 
     MFEM_FOREACH_THREAD_2D_MODE(Direct, qx, dx, x, q1d, d1d_in) {
-      shared_basis[qx + basis_stride * dx] = basis[qx + q1d * dx];
+      shared_basis[qx + basis_stride * dx] =
+          BlfPAValue<Absolute>(basis[qx + q1d * dx]);
     }
     if constexpr (!BlfShareTensorBasis<Traits>) {
       MFEM_FOREACH_THREAD_2D_MODE(Direct, qx, dx, x, q1d, d1d_out) {
         shared_basis_transpose[qx + basis_stride * dx] =
-            basis_transpose[dx + d1d_out * qx];
+            BlfPAValue<Absolute>(basis_transpose[dx + d1d_out * qx]);
       }
     }
     MFEM_SYNC_THREAD;
@@ -2992,10 +3072,10 @@ struct TensorApplyFunctor {
         MFEM_FOREACH_THREAD_2D_MODE(Direct, qx, local_element, x, q1d,
                                     batch_size) {
           const int e = batch_begin + local_element;
-          const mfem::real_t value = Contract(
-              d1d_in, shared_basis + qx, basis_stride, input + input_dofs * e, 1);
+          const mfem::real_t value =
+              Contract(d1d_in, shared_basis + qx, basis_stride, input + input_dofs * e, 1);
           buffer0[local_element * buffer0_size + qx] =
-              qdata[qx + nq * (e / QDataVDim)] * value;
+              BlfPAValue<Absolute>(qdata[qx + nq * (e / QDataVDim)]) * value;
         }
         MFEM_SYNC_THREAD;
         MFEM_FOREACH_THREAD_2D_MODE(Direct, dx, local_element, x, d1d_out,
@@ -3025,7 +3105,7 @@ struct TensorApplyFunctor {
               Contract(d1d_in, shared_basis + qy, basis_stride,
                        buffer0 + local_element * buffer0_size + qx, q1d);
           buffer1[local_element * buffer1_size + point] =
-              qdata[point + nq * (e / QDataVDim)] * value;
+              BlfPAValue<Absolute>(qdata[point + nq * (e / QDataVDim)]) * value;
         }
         MFEM_SYNC_THREAD;
         MFEM_FOREACH_THREAD_3D_MODE(Direct, dx, qy, local_element, x, d1d_out, q1d,
@@ -3075,11 +3155,11 @@ struct TensorApplyFunctor {
           const int e = batch_begin + local_element;
           for (int qz = 0; qz < q1d; ++qz) {
             const int point = qx + q1d * (qy + q1d * qz);
-            const mfem::real_t value = Contract(
-                d1d_in, shared_basis + qz, basis_stride,
+            const mfem::real_t value =
+                Contract(d1d_in, shared_basis + qz, basis_stride,
                 buffer1 + local_element * buffer1_size + qx + q1d * qy, q1d * q1d);
             buffer0[local_element * buffer0_size + point] =
-                qdata[point + nq * (e / QDataVDim)] * value;
+                BlfPAValue<Absolute>(qdata[point + nq * (e / QDataVDim)]) * value;
           }
         }
         MFEM_SYNC_THREAD;
@@ -3200,9 +3280,8 @@ struct BlfEAAccumulatingEntry {
   }
 };
 
-template <class Traits, int QDataVDim = 1>
-void ApplyScalarTensorOrderZero(
-    int elements, const mfem::real_t *basis,
+template <class Traits, int QDataVDim = 1, bool Absolute = false>
+void ApplyScalarTensorOrderZero(int elements, const mfem::real_t *basis,
     const mfem::real_t *basis_transpose, const mfem::real_t *qdata,
     const mfem::real_t *input, mfem::real_t *output,
     mfem::real_t apply_multiplier) {
@@ -3210,9 +3289,11 @@ void ApplyScalarTensorOrderZero(
                           apply_multiplier] MFEM_HOST_DEVICE(int e) {
     mfem::real_t scale = 1.0;
     for (int dimension = 0; dimension < Traits::Dims; ++dimension) {
-      scale *= basis[0] * basis_transpose[0];
+      scale *= BlfPAValue<Absolute>(basis[0]) *
+               BlfPAValue<Absolute>(basis_transpose[0]);
     }
-    output[e] += apply_multiplier * scale * qdata[e / QDataVDim] * input[e];
+    output[e] += apply_multiplier * scale *
+                 BlfPAValue<Absolute>(qdata[e / QDataVDim]) * input[e];
   });
 }
 
@@ -3891,8 +3972,9 @@ void DomainBilinearFormIntegrator<T>::Launch(F &kernel, int threads, std::size_t
 template <class T>
 template <bool Transpose, int FixedInputDofs, int FixedOutputDofs,
             int FixedNQ, BlfPAStorage Storage,
-            int SpaceDimensions>
-void DomainBilinearFormIntegrator<T>::ApplyFullImpl(const mfem::Vector &x, mfem::Vector &y, mfem::real_t apply_scale) const {
+            int SpaceDimensions, bool Absolute>
+void DomainBilinearFormIntegrator<T>::ApplyFullImpl(
+    const mfem::Vector &x, mfem::Vector &y, mfem::real_t apply_scale) const {
   constexpr int input_components =
       Transpose ? blf_traits::TestComponents : blf_traits::TrialComponents;
   constexpr int output_components =
@@ -3914,8 +3996,8 @@ void DomainBilinearFormIntegrator<T>::ApplyFullImpl(const mfem::Vector &x, mfem:
 
   if constexpr (input_components == 1 && output_components == 1) {
     if (input_dofs == 1 && output_dofs == 1 && nq == 1) {
-      mfem::forall(elements_, FullApplySingleFunctor{
-                                input_basis, output_basis, qdata, input, output,
+      mfem::forall(elements_, FullApplySingleFunctor<Absolute>{
+                                  input_basis, output_basis, qdata, input, output,
                                 apply_scale});
       return;
     }
@@ -3926,7 +4008,8 @@ void DomainBilinearFormIntegrator<T>::ApplyFullImpl(const mfem::Vector &x, mfem:
         FullApplySizes<Transpose, true, FixedNQ>(input_dofs, output_dofs, nq);
     const int staged_basis_size =
         staged_input_basis_size + staged_output_basis_size;
-    FullScalarApplyFunctor<Transpose, FixedInputDofs, FixedOutputDofs, FixedNQ>
+    FullScalarApplyFunctor<Transpose, FixedInputDofs, FixedOutputDofs, FixedNQ,
+                           Absolute>
         scalar_apply{input_basis,
                      output_basis,
                      qdata,
@@ -3954,9 +4037,9 @@ void DomainBilinearFormIntegrator<T>::ApplyFullImpl(const mfem::Vector &x, mfem:
   const bool component_major_qdata = UsesComponentMajorQData();
 
   FullApplyFunctor<Transpose, Storage, SpaceDimensions, FixedInputDofs,
-                   FixedOutputDofs, FixedNQ> apply{
-      input_basis,
-      output_basis,
+                   FixedOutputDofs, FixedNQ, Absolute>
+      apply{input_basis,
+            output_basis,
       qdata,
       input,
       output,
@@ -3976,8 +4059,9 @@ void DomainBilinearFormIntegrator<T>::ApplyFullImpl(const mfem::Vector &x, mfem:
 template <class T>
 template <bool Transpose, int FixedD1DIn, int FixedD1DOut,
             int FixedQ1D, BlfPAStorage Storage,
-            int SpaceDimensions>
-void DomainBilinearFormIntegrator<T>::ApplyVectorTensorImpl(const mfem::Vector &x, mfem::Vector &y, mfem::real_t apply_scale) const {
+            int SpaceDimensions, bool Absolute>
+void DomainBilinearFormIntegrator<T>::ApplyVectorTensorImpl(
+    const mfem::Vector &x, mfem::Vector &y, mfem::real_t apply_scale) const {
   static_assert(blf_traits::Dims >= 1 && blf_traits::Dims <= 3);
 
   const auto &input_closed_map = Transpose ? *test_maps_ : *trial_maps_;
@@ -4015,7 +4099,7 @@ void DomainBilinearFormIntegrator<T>::ApplyVectorTensorImpl(const mfem::Vector &
       basis_workspace_size + element_batch * element_workspace_size;
 
   TensorOperatorApplyFunctor<Transpose, false, FixedD1DIn, FixedD1DOut,
-                             FixedQ1D, Storage, SpaceDimensions>
+                             FixedQ1D, Storage, SpaceDimensions, Absolute>
       apply{input_gradient,
             input_closed,
             input_open,
@@ -4037,7 +4121,7 @@ void DomainBilinearFormIntegrator<T>::ApplyVectorTensorImpl(const mfem::Vector &
       static_cast<std::size_t>(workspace_reals) * sizeof(mfem::real_t);
   if (parallel_work <= threads) {
     TensorOperatorApplyFunctor<Transpose, true, FixedD1DIn, FixedD1DOut,
-                               FixedQ1D, Storage, SpaceDimensions>
+                               FixedQ1D, Storage, SpaceDimensions, Absolute>
         direct_apply{input_gradient,
                      input_closed,
                      input_open,
@@ -4057,8 +4141,10 @@ void DomainBilinearFormIntegrator<T>::ApplyVectorTensorImpl(const mfem::Vector &
 
 template <class T>
 template <bool Transpose, int FixedD1DIn, int FixedD1DOut,
-            int FixedQ1D>
-void DomainBilinearFormIntegrator<T>::ApplyScalarTensorGeneric(const mfem::Vector &x, mfem::Vector &y, mfem::real_t apply_scale) const {
+            int FixedQ1D,
+          bool Absolute>
+void DomainBilinearFormIntegrator<T>::ApplyScalarTensorGeneric(
+    const mfem::Vector &x, mfem::Vector &y, mfem::real_t apply_scale) const {
   const int elements = elements_ * blf_traits::TrialVDim;
   const auto &input_map = Transpose ? *test_maps_ : *trial_maps_;
   const auto &output_map = Transpose ? *trial_maps_ : *test_maps_;
@@ -4082,7 +4168,8 @@ void DomainBilinearFormIntegrator<T>::ApplyScalarTensorGeneric(const mfem::Vecto
   if (d1d_in == 1 && d1d_out == 1 && q1d == 1) {
     internal::ApplyScalarTensorOrderZero<blf_traits,
         SelectedPAStorage<blf_traits::Dims> == BlfPAStorage::UniformDiagonal
-            ? blf_traits::TrialVDim : 1>(
+            ? blf_traits::TrialVDim : 1,
+                                         Absolute>(
         elements, basis, basis_transpose, qdata, input, output,
         apply_multiplier);
     return;
@@ -4091,7 +4178,7 @@ void DomainBilinearFormIntegrator<T>::ApplyScalarTensorGeneric(const mfem::Vecto
   const int workspace_reals = input_basis_size + output_basis_size +
                               element_batch * (buffer0_size + buffer1_size);
 
-  TensorApplyFunctor<false, FixedD1DIn, FixedD1DOut, FixedQ1D> apply{
+  TensorApplyFunctor<false, FixedD1DIn, FixedD1DOut, FixedQ1D, Absolute> apply{
       basis, basis_transpose, input, qdata, output, apply_scale,
       {d1d_in, d1d_out, q1d}};
 
@@ -4100,8 +4187,8 @@ void DomainBilinearFormIntegrator<T>::ApplyScalarTensorGeneric(const mfem::Vecto
       static_cast<std::size_t>(workspace_reals) * sizeof(mfem::real_t);
   const int block_limit = (elements + element_batch - 1) / element_batch;
   if (element_batch * max_stage_size <= threads) {
-    TensorApplyFunctor<true, FixedD1DIn, FixedD1DOut, FixedQ1D> direct_apply{
-        basis, basis_transpose, input, qdata, output, apply_scale,
+    TensorApplyFunctor<true, FixedD1DIn, FixedD1DOut, FixedQ1D, Absolute>
+        direct_apply{basis,       basis_transpose, input, qdata, output, apply_scale,
         {d1d_in, d1d_out, q1d}};
     Launch(direct_apply, threads, workspace_bytes, block_limit, elements);
   } else {
@@ -4111,8 +4198,10 @@ void DomainBilinearFormIntegrator<T>::ApplyScalarTensorGeneric(const mfem::Vecto
 
 template <class T>
 template <bool Transpose, int FixedD1DIn, int FixedD1DOut,
-            int FixedQ1D>
-void DomainBilinearFormIntegrator<T>::ApplyTensorGeneric(const mfem::Vector &x, mfem::Vector &y, mfem::real_t apply_scale) const {
+            int FixedQ1D,
+          bool Absolute>
+void DomainBilinearFormIntegrator<T>::ApplyTensorGeneric(
+    const mfem::Vector &x, mfem::Vector &y, mfem::real_t apply_scale) const {
   if constexpr (blf_traits::HasComponentFields &&
                 blf_traits::trial_operator == BlfFieldOperator::Value &&
                 blf_traits::test_operator == BlfFieldOperator::Value &&
@@ -4123,7 +4212,7 @@ void DomainBilinearFormIntegrator<T>::ApplyTensorGeneric(const mfem::Vector &x, 
                 (blf_traits::Dims < 3 ||
                  (FixedD1DIn == 3 && FixedD1DOut == 3 && FixedQ1D == 4))) {
     return ApplyScalarTensorGeneric<Transpose, FixedD1DIn, FixedD1DOut,
-                                    FixedQ1D>(x, y, apply_scale);
+                                    FixedQ1D, Absolute>(x, y, apply_scale);
   } else if constexpr (blf_traits::Dims == 3 &&
                 internal::IsScalarMap(blf_traits::trial_type) &&
                 internal::IsScalarMap(blf_traits::test_type) &&
@@ -4139,8 +4228,10 @@ void DomainBilinearFormIntegrator<T>::ApplyTensorGeneric(const mfem::Vector &x, 
         input_d1d, output_d1d, q1d);
     WithPALayout([&]<BlfPAStorage Storage, int SpaceDimensions>() {
       internal::ScalarTensorFieldApplyFunctor<blf_traits, Transpose,
-          FixedD1DIn, FixedD1DOut, FixedQ1D, Storage> apply{
-          input_map.B.Read(), input_map.G.Read(), output_map.B.Read(),
+          FixedD1DIn, FixedD1DOut, FixedQ1D, Storage,
+                                              Absolute>
+          apply{input_map.B.Read(),
+                input_map.G.Read(), output_map.B.Read(),
           output_map.G.Read(), qdata_.Read(), x.Read(), y.ReadWrite(),
           apply_scale, {input_d1d, output_d1d, q1d}};
       Launch(apply, std::min(256, sizes.element_batch *
@@ -4157,10 +4248,10 @@ void DomainBilinearFormIntegrator<T>::ApplyTensorGeneric(const mfem::Vector &x, 
                   internal::IsVectorTensorMap(blf_traits::test_type)) &&
                  (blf_traits::Dims == 2 || blf_traits::Dims == 3))) {
     return ApplyVectorTensorGeneric<Transpose, FixedD1DIn, FixedD1DOut,
-                                    FixedQ1D>(x, y, apply_scale);
+                                    FixedQ1D, Absolute>(x, y, apply_scale);
   } else {
     return ApplyScalarTensorGeneric<Transpose, FixedD1DIn, FixedD1DOut,
-                                    FixedQ1D>(x, y, apply_scale);
+                                    FixedQ1D, Absolute>(x, y, apply_scale);
   }
 }
 
@@ -4193,7 +4284,7 @@ void DomainBilinearFormIntegrator<T>::AssembleCompactPA(const mfem::FiniteElemen
 }
 
 template <class T>
-template <bool Transpose>
+template <bool Transpose, bool Absolute>
 void DomainBilinearFormIntegrator<T>::Apply(const mfem::Vector &x, mfem::Vector &y, mfem::real_t apply_scale) const {
   MFEM_VERIFY(kernel_ != Kernel::Unassembled,
               "AssemblePA must be called before applying the operator");
@@ -4204,7 +4295,13 @@ void DomainBilinearFormIntegrator<T>::Apply(const mfem::Vector &x, mfem::Vector 
               "partial-assembly element vector has the wrong size");
   if (elements_ == 0) { return; }
   if (kernel_ == Kernel::Tensor && !tensor_uses_full_basis_) {
-    ApplyTensor<Transpose>(x, y, apply_scale);
+    ApplyTensor<Transpose, Absolute>(x, y, apply_scale);
+  } else if constexpr (Absolute && Transpose) {
+    ApplyAbsFullTransposeKernels::Run(
+        input_dofs, output_dofs, quadrature_points_, *this, x, y, apply_scale);
+  } else if constexpr (Absolute) {
+    ApplyAbsFullKernels::Run(input_dofs, output_dofs, quadrature_points_, *this,
+                             x, y, apply_scale);
   } else if constexpr (Transpose) {
     ApplyFullTransposeKernels::Run(input_dofs, output_dofs,
                                    quadrature_points_, *this, x, y, apply_scale);
@@ -4387,6 +4484,28 @@ BLF_DIAGONAL_REGISTRY(DiagonalFullKernels, DiagonalFull, false)
 BLF_DIAGONAL_REGISTRY(DiagonalADAtFullKernels, DiagonalFull, true)
 
 #undef BLF_DIAGONAL_REGISTRY
+
+#define BLF_ABS_APPLY_REGISTRY(Registry, Method, Transpose)                    \
+  template <class T>                                                          \
+  template <int InputDofs, int OutputDofs, int NQ>                             \
+  typename DomainBilinearFormIntegrator<T>::ApplyTensorKernelType              \
+  DomainBilinearFormIntegrator<T>::Registry::Kernel() {                        \
+    return &DomainBilinearFormIntegrator<T>::template Method<                  \
+        Transpose, InputDofs, OutputDofs, NQ, true>;                           \
+  }                                                                          \
+  template <class T>                                                          \
+  typename DomainBilinearFormIntegrator<T>::ApplyTensorKernelType              \
+  DomainBilinearFormIntegrator<T>::Registry::Fallback(int, int, int) {         \
+    return &DomainBilinearFormIntegrator<T>::template Method<                  \
+        Transpose, 0, 0, 0, true>;                                            \
+  }
+
+BLF_ABS_APPLY_REGISTRY(ApplyAbsTensorKernels, ApplyTensorGeneric, false)
+BLF_ABS_APPLY_REGISTRY(ApplyAbsTensorTransposeKernels, ApplyTensorGeneric, true)
+BLF_ABS_APPLY_REGISTRY(ApplyAbsFullKernels, ApplyFull, false)
+BLF_ABS_APPLY_REGISTRY(ApplyAbsFullTransposeKernels, ApplyFull, true)
+
+#undef BLF_ABS_APPLY_REGISTRY
 
 /// @tparam T Operation type of the enclosing PA adapter.
 /// @tparam D1DIn Trial closed-basis DOFs per axis.

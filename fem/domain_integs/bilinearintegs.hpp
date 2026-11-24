@@ -2,8 +2,8 @@
 #define BILINEARINTEGS_HPP
 
 /// @file
-/// Public volume bilinear-form operations and element/partial-assembly adapters.
-/// See bilinearintegs_components.md for examples.
+/// Public volume bilinear-form operations and element/partial-assembly
+/// adapters. See docs/partial_assembly_abs.md for absolute PA action semantics.
 
 #include <mfem.hpp>
 
@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <concepts>
 #include <limits>
 #include <memory>
@@ -132,7 +133,8 @@ constexpr bool BlfShareFullBasis =
     !Traits::Mixed && Traits::trial_operator == Traits::test_operator &&
     Traits::TrialComponents == Traits::TestComponents;
 
-template <BlfPAStorage Storage, class Traits, int SpaceDimensions>
+template <BlfPAStorage Storage, class Traits, int SpaceDimensions,
+          bool Absolute = false>
 struct BlfPAAction;
 template <class Traits> struct TensorEASizes;
 template <class Traits, class Prepared, class Entry,
@@ -147,25 +149,25 @@ struct FullEAEntryFunctor;
 template <class Traits, class Prepared, class Output,
           int FixedTrialDofs = 0, int FixedTestDofs = 0, int FixedNQ = 0>
 struct FullEAWorkFunctor;
-struct FullApplySingleFunctor;
+template <bool Absolute> struct FullApplySingleFunctor;
 template <class Traits, bool Transpose, bool Scalar, int FixedNQ>
 struct FullApplySizes;
 template <class Traits, bool Transpose> struct TensorOperatorSizes;
 template <class Traits> struct TensorApplySizes;
 template <class Traits, bool Transpose, int FixedInputDofs,
-          int FixedOutputDofs, int FixedNQ>
+          int FixedOutputDofs, int FixedNQ, bool Absolute>
 struct FullScalarApplyFunctor;
 template <class Traits, bool Transpose, BlfPAStorage Storage,
-          int SpaceDimensions, int FixedInputDofs, int FixedOutputDofs, int FixedNQ>
+          int SpaceDimensions, int FixedInputDofs, int FixedOutputDofs, int FixedNQ, bool Absolute>
 struct FullApplyFunctor;
 template <class Traits, bool Transpose, bool Direct, int FixedD1DIn,
-          int FixedD1DOut, int FixedQ1D, BlfPAStorage Storage, int SpaceDimensions>
+          int FixedD1DOut, int FixedQ1D, BlfPAStorage Storage, int SpaceDimensions, bool Absolute>
 struct TensorOperatorApplyFunctor;
 template <class Traits, bool Direct, int FixedD1DIn, int FixedD1DOut, int FixedQ1D,
-          int QDataVDim>
+          int QDataVDim, bool Absolute>
 struct TensorApplyFunctor;
 
-}
+} // namespace internal
 
 /// Device-accessible, full multidimensional basis table.  This is analogous to
 /// DofToQuad::FULL, but its component count follows BlfIntegratorTraits and so
@@ -315,7 +317,7 @@ public:
                 "T must provide PrepareQData(...) returning a trivially "
                 "copyable object with MFEM_HOST_DEVICE AssembleQData(...)");
 
-  /// Uniform scale used only by AddMultPA and AddMultTransposePA.
+  /// Uniform scale for PA multiplication; absolute actions use its absolute value.
   mfem::real_t multiplier = 1.0;
 
 private:
@@ -427,7 +429,8 @@ public:
   /// @param tensor_product_mode Tensor selection policy; Force rejects
   /// unsupported inputs.
   /// @param tensor_product_limits Auto-mode bounds; ignored by Force/Disable.
-  /// @param multiplier Uniform scale used only by AddMultPA and AddMultTransposePA.
+  /// @param multiplier Uniform scale for PA actions; absolute actions use its
+  /// absolute value.
   DomainBilinearFormIntegrator(
       T &integrator, const mfem::IntegrationRule &integration_rule,
       BlfTensorProductMode tensor_product_mode = BlfTensorProductMode::Auto,
@@ -610,8 +613,21 @@ public:
   MFEM_REGISTER_KERNELS(ApplyFullTransposeKernels, ApplyFullKernelType,
                         (int, int, int));
 
+  /// Absolute PA registries use the same size keys as ordinary PA registries.
+  /// Register absolute specializations separately; signed custom kernels are
+  /// never used for absolute application.
+  MFEM_REGISTER_KERNELS(ApplyAbsTensorKernels, ApplyTensorKernelType,
+                        (int, int, int));
+  MFEM_REGISTER_KERNELS(ApplyAbsTensorTransposeKernels, ApplyTensorKernelType,
+                        (int, int, int));
+  MFEM_REGISTER_KERNELS(ApplyAbsFullKernels, ApplyFullKernelType,
+                        (int, int, int));
+  MFEM_REGISTER_KERNELS(ApplyAbsFullTransposeKernels, ApplyFullKernelType,
+                        (int, int, int));
+
   using DiagonalKernelType =
-      void (DomainBilinearFormIntegrator::*)(const mfem::Vector &,
+      void (DomainBilinearFormIntegrator::*)(
+      const mfem::Vector &,
                                             mfem::Vector &) const;
   /// Tensor diagonal registries use closed trial/test axis sizes and Q1D.
   /// ADAt contracts complete columns inside a block before weighted squaring.
@@ -737,19 +753,20 @@ private:
   void Launch(F &kernel, int threads, std::size_t workspace_bytes,
               int block_limit, int elements = 0) const;
 
-  using FullApplySingleFunctor = internal::FullApplySingleFunctor;
+  template <bool Absolute>
+  using FullApplySingleFunctor = internal::FullApplySingleFunctor<Absolute>;
 
   template <bool Transpose, int FixedInputDofs = 0,
-            int FixedOutputDofs = 0, int FixedNQ = 0>
-  using FullScalarApplyFunctor = internal::FullScalarApplyFunctor<
-      blf_traits, Transpose, FixedInputDofs, FixedOutputDofs, FixedNQ>;
+            int FixedOutputDofs = 0, int FixedNQ = 0, bool Absolute = false>
+  using FullScalarApplyFunctor =
+      internal::FullScalarApplyFunctor<blf_traits, Transpose, FixedInputDofs, FixedOutputDofs, FixedNQ, Absolute>;
 
   template <bool Transpose, BlfPAStorage Storage = BlfPAStorage::Dense,
             int SpaceDimensions = blf_traits::Dims, int FixedInputDofs = 0,
-            int FixedOutputDofs = 0, int FixedNQ = 0>
-  using FullApplyFunctor = internal::FullApplyFunctor<
-      blf_traits, Transpose, Storage, SpaceDimensions, FixedInputDofs,
-      FixedOutputDofs, FixedNQ>;
+            int FixedOutputDofs = 0, int FixedNQ = 0, bool Absolute = false>
+  using FullApplyFunctor =
+      internal::FullApplyFunctor<blf_traits, Transpose, Storage, SpaceDimensions, FixedInputDofs,
+      FixedOutputDofs, FixedNQ, Absolute>;
 
   /// Dispatch full-basis PA application, adding to an element output vector.
   /// @tparam Transpose Swap trial/test and transpose the quadrature action.
@@ -757,12 +774,14 @@ private:
   /// @tparam FixedOutputDofs Output element DOFs, or zero for runtime sizing.
   /// @tparam FixedNQ Element quadrature count, or zero for runtime sizing.
   /// @tparam Storage Inlined coefficient action layout.
-  /// @tparam SpaceDimensions Cartesian space dimension for factored physical actions.
+  /// @tparam SpaceDimensions Cartesian space dimension for factored physical
+  /// actions.
+  /// @tparam Absolute Take absolute basis and reference-action entries.
   /// @param x Input E-vector.
   /// @param[in,out] y Output E-vector to accumulate into.
   template <bool Transpose, int FixedInputDofs = 0, int FixedOutputDofs = 0,
             int FixedNQ = 0, BlfPAStorage Storage = BlfPAStorage::Dense,
-            int SpaceDimensions = blf_traits::Dims>
+            int SpaceDimensions = blf_traits::Dims, bool Absolute = false>
   void ApplyFullImpl(const mfem::Vector &x, mfem::Vector &y, mfem::real_t apply_scale) const;
 
   /// Dispatch the coefficient layout once, outside all element/point loops.
@@ -773,24 +792,26 @@ private:
   /// @param x Input E-vector.
   /// @param[in,out] y Output E-vector.
   template <bool Transpose, int FixedInputDofs = 0, int FixedOutputDofs = 0,
-            int FixedNQ = 0>
+            int FixedNQ = 0, bool Absolute = false>
   void ApplyFull(const mfem::Vector &x, mfem::Vector &y, mfem::real_t apply_scale) const {
     WithPALayout([this, &x, &y, apply_scale]<BlfPAStorage Storage, int SpaceDimensions>() {
       this->template ApplyFullImpl<Transpose, FixedInputDofs, FixedOutputDofs, FixedNQ,
-                    Storage, SpaceDimensions>(x, y, apply_scale);
+                    Storage, SpaceDimensions, Absolute>(
+          x, y, apply_scale);
     });
   }
 
   template <bool Transpose, bool Direct, int FixedD1DIn = 0,
             int FixedD1DOut = 0, int FixedQ1D = 0,
             BlfPAStorage Storage = BlfPAStorage::Dense,
-            int SpaceDimensions = blf_traits::Dims>
-  using TensorOperatorApplyFunctor = internal::TensorOperatorApplyFunctor<
-      blf_traits, Transpose, Direct, FixedD1DIn, FixedD1DOut, FixedQ1D, Storage,
-      SpaceDimensions>;
+            int SpaceDimensions = blf_traits::Dims, bool Absolute = false>
+  using TensorOperatorApplyFunctor =
+      internal::TensorOperatorApplyFunctor<blf_traits, Transpose, Direct, FixedD1DIn, FixedD1DOut, FixedQ1D, Storage, SpaceDimensions, Absolute>;
 
-  /// Apply separable scalar/vector differential operators with open/closed maps.
+  /// Apply separable scalar/vector differential operators with open/closed
+  /// maps.
   /// @tparam Transpose Transpose the action and swap trial/test roles.
+  /// @tparam Absolute Use the factorwise absolute PA action.
   /// @tparam FixedD1DIn Input closed-basis size, or zero for runtime sizing.
   /// @tparam FixedD1DOut Output closed-basis size, or zero for runtime sizing.
   /// @tparam FixedQ1D Quadrature points per axis, or zero for runtime sizing.
@@ -799,7 +820,7 @@ private:
   /// @param[in,out] y Output E-vector to accumulate into.
   template <bool Transpose, int FixedD1DIn = 0, int FixedD1DOut = 0,
             int FixedQ1D = 0, BlfPAStorage Storage = BlfPAStorage::Dense,
-            int SpaceDimensions = blf_traits::Dims>
+            int SpaceDimensions = blf_traits::Dims, bool Absolute = false>
   void ApplyVectorTensorImpl(const mfem::Vector &x, mfem::Vector &y, mfem::real_t apply_scale) const;
 
   /// Select the coefficient action while sharing the separable basis kernel.
@@ -810,47 +831,54 @@ private:
   /// @param x Input E-vector.
   /// @param[in,out] y Output E-vector.
   template <bool Transpose, int FixedD1DIn = 0, int FixedD1DOut = 0,
-            int FixedQ1D = 0>
+            int FixedQ1D = 0, bool Absolute = false>
   void ApplyVectorTensorGeneric(const mfem::Vector &x, mfem::Vector &y, mfem::real_t apply_scale) const {
     WithPALayout([this, &x, &y, apply_scale]<BlfPAStorage Storage, int SpaceDimensions>() {
       this->template ApplyVectorTensorImpl<Transpose, FixedD1DIn, FixedD1DOut, FixedQ1D,
-                            Storage, SpaceDimensions>(x, y, apply_scale);
+                            Storage, SpaceDimensions,
+                                           Absolute>(x, y, apply_scale);
     });
   }
 
   template <bool Direct, int FixedD1DIn = 0, int FixedD1DOut = 0,
-            int FixedQ1D = 0>
+            int FixedQ1D = 0, bool Absolute = false>
   using TensorApplyFunctor = internal::TensorApplyFunctor<
       blf_traits, Direct, FixedD1DIn, FixedD1DOut, FixedQ1D,
       SelectedPAStorage<blf_traits::Dims> == BlfPAStorage::UniformDiagonal
-          ? blf_traits::TrialVDim : 1>;
+          ? blf_traits::TrialVDim : 1,
+      Absolute>;
 
   /// Apply scalar value/value tensor PA, adding to the output E-vector.
   /// @tparam Transpose Transpose the action and swap trial/test roles.
+  /// @tparam Absolute Use the factorwise absolute PA action.
   /// @tparam FixedD1DIn Input basis DOFs per axis, or zero for runtime sizing.
-  /// @tparam FixedD1DOut Output basis DOFs per axis, or zero for runtime sizing.
+  /// @tparam FixedD1DOut Output basis DOFs per axis, or zero for runtime
+  /// sizing.
   /// @tparam FixedQ1D Quadrature points per axis, or zero for runtime sizing.
   /// @param x Input E-vector.
   /// @param[in,out] y Output E-vector to accumulate into.
   template <bool Transpose, int FixedD1DIn = 0, int FixedD1DOut = 0,
-            int FixedQ1D = 0>
+            int FixedQ1D = 0, bool Absolute = false>
   void ApplyScalarTensorGeneric(const mfem::Vector &x, mfem::Vector &y, mfem::real_t apply_scale) const;
 
   /// Select the scalar value/value or general scalar/vector tensor PA kernel.
   /// @tparam Transpose Transpose the action and swap trial/test roles.
+  /// @tparam Absolute Use the factorwise absolute PA action.
   /// @tparam FixedD1DIn Input closed-basis size, or zero for runtime sizing.
   /// @tparam FixedD1DOut Output closed-basis size, or zero for runtime sizing.
   /// @tparam FixedQ1D Quadrature points per axis, or zero for runtime sizing.
   /// @param x Input E-vector.
   /// @param[in,out] y Output E-vector to accumulate into.
   template <bool Transpose, int FixedD1DIn, int FixedD1DOut,
-            int FixedQ1D>
+            int FixedQ1D,
+            bool Absolute = false>
   void ApplyTensorGeneric(const mfem::Vector &x, mfem::Vector &y, mfem::real_t apply_scale) const;
 
   /// Assemble the preferred packed/factored payload using a single layout-
   /// independent write loop. Quadrature weights are included exactly once.
   /// @tparam Storage Selected non-dense representation.
-  /// @tparam SpaceDimensions Cartesian space dimension determining payload size.
+  /// @tparam SpaceDimensions Cartesian space dimension determining payload
+  /// size.
   /// @param trial_space Trial space.
   /// @param test_space Test space on the same mesh.
   /// @param use_device Project and assemble on the configured device.
@@ -863,11 +891,18 @@ private:
   /// @tparam Transpose Use the transpose registry and swap input/output spaces.
   /// @param x Input E-vector.
   /// @param[in,out] y Output E-vector to accumulate into.
-  template <bool Transpose>
+  template <bool Transpose, bool Absolute = false>
   void ApplyTensor(const mfem::Vector &x, mfem::Vector &y, mfem::real_t apply_scale) const {
     const auto &input_map = Transpose ? *test_maps_ : *trial_maps_;
     const auto &output_map = Transpose ? *trial_maps_ : *test_maps_;
-    if constexpr (Transpose) {
+    if constexpr (Absolute && Transpose) {
+      ApplyAbsTensorTransposeKernels::Run(input_map.ndof, output_map.ndof,
+                                          input_map.nqpt, *this, x, y,
+                                          apply_scale);
+    } else if constexpr (Absolute) {
+      ApplyAbsTensorKernels::Run(input_map.ndof, output_map.ndof,
+                                 input_map.nqpt, *this, x, y, apply_scale);
+    } else if constexpr (Transpose) {
       ApplyTensorTransposeKernels::Run(input_map.ndof, output_map.ndof,
                                        input_map.nqpt, *this, x, y, apply_scale);
     } else {
@@ -880,12 +915,13 @@ private:
   /// @tparam Transpose Apply A^T rather than A.
   /// @param x Input E-vector.
   /// @param[in,out] y Output E-vector to accumulate into.
-  template <bool Transpose>
+  template <bool Transpose, bool Absolute = false>
   void Apply(const mfem::Vector &x, mfem::Vector &y, mfem::real_t apply_scale) const;
 
-  /// Rebuild the weighted quadrature cache assuming homogeneous element layouts.
-  /// Empty local spaces retain typical-FE metadata and clear all cached data;
-  /// applying their assembled operator to empty E-vectors is a no-op.
+  /// Rebuild the weighted quadrature cache assuming homogeneous element
+  /// layouts. Empty local spaces retain typical-FE metadata and clear all
+  /// cached data; applying their assembled operator to empty E-vectors is a
+  /// no-op.
   /// @param trial_space Trial space on the common mesh.
   /// @param test_space Test space on the common mesh.
   /// @param same_space_interface Whether invoked through MFEM's single-space
@@ -953,6 +989,29 @@ public:
   void AddMultTransposePA(const mfem::Vector &x,
                           mfem::Vector &y) const override {
     Apply<true>(x, y, multiplier);
+  }
+
+  /// Add |multiplier| |B_test|^T |D| |B_trial| x to y after AssemblePA().
+  /// D is the weighted reference quadrature action, including geometry and
+  /// coefficients. Abs is entrywise on each factor, not on the assembled
+  /// element matrix or on x. Tensor derivative/curl basis signs are made
+  /// positive on both sides. Compression does not change this definition:
+  /// diagonal, symmetric and Kronecker structure is preserved; Kelvin and
+  /// isotropic payloads reconstruct reference entries before taking Abs.
+  /// @param x Trial E-vector in the assembled restriction ordering.
+  /// @param[in,out] y Test E-vector; accumulate into its existing entries.
+  void AddAbsMultPA(const mfem::Vector &x, mfem::Vector &y) const override {
+    Apply<false, true>(x, y, std::abs(multiplier));
+  }
+
+  /// Add |multiplier| |B_trial|^T |D|^T |B_test| x to y.
+  /// Uses the same factorwise Abs definition as AddAbsMultPA(), with trial
+  /// and test roles swapped; x retains its signs and y is accumulated into.
+  /// @param x Test E-vector in the assembled restriction ordering.
+  /// @param[in,out] y Trial E-vector.
+  void AddAbsMultTransposePA(const mfem::Vector &x,
+                             mfem::Vector &y) const override {
+    Apply<true, true>(x, y, std::abs(multiplier));
   }
 
   void AssembleDiagonalPA(mfem::Vector &diag) override;
