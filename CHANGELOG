@@ -103,6 +103,9 @@ Miscellaneous
 - Removed the SidreDataCollection class from MFEM in favor of the
   MFEMSidreDataCollection class in the Axom library (https://github.com/llnl/axom).
 
+- Added DenseMatrixStack for storing stacks of dense matrices with
+  layer-specific dimensions, including rectangular local operators.
+
 - Added header-only PNG input and output as mfem::png in general/zpng.hpp,
   which is not included by mfem.hpp and must be included explicitly. Images
   are 8-bit RGB. Requires MFEM_USE_ZLIB to be set.
