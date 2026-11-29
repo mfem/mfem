@@ -5412,11 +5412,9 @@ public:
        @note Nonlinear boundary constraint integrators
        (AddBdrPotConstraintIntegrator() and AddBdrConstraintIntegrator() with
        a nonlinear integrator) are not counted. The residual and gradient read
-       those lists only beside a nonlinear interior constraint (the potential
-       or block slot of SetConstraintIntegrators()). Without one, a nonlinear
-       boundary constraint never enters the hybridized system, and this
-       predicate rightly reads false. Only the total-flux reconstruction reads
-       them either way. */
+       those lists only beside the matching nonlinear interior constraint,
+       which this predicate does count. Finalize() refuses a list that has no
+       such partner; see HasUnreadBdrConstraintIntegrators(). */
    bool IsNonlinear() const { return c_nlfi || c_nlfi_p || m_nlfi || m_nlfi_u || m_nlfi_p; }
 
    /** @brief Not available, use AddBdrFluxConstraintIntegrator()
@@ -5680,6 +5678,32 @@ public:
        question the same way, which is the point of lifting the accessor
        rather than copying it. */
    bool HasNCMasterFaces() const;
+
+   /** @brief Would a nonlinear boundary constraint integrator go unread?
+
+       The residual and the gradient read each list of nonlinear boundary
+       constraint integrators only beside the matching nonlinear INTERIOR
+       constraint integrator:
+
+       - AddBdrPotConstraintIntegrator() with a NonlinearFormIntegrator, only
+         beside SetConstraintIntegrators() with a NonlinearFormIntegrator for
+         the potential;
+       - AddBdrConstraintIntegrator() with a BlockNonlinearFormIntegrator, only
+         beside SetConstraintIntegrators() with a
+         BlockNonlinearFormIntegrator.
+
+       True when a list holds an integrator and its interior partner is
+       absent. Such an integrator would never enter the hybridized system,
+       although the total-flux reconstruction would still read it. So
+       Finalize() refuses the configuration. The predicate is public so that
+       a caller, or a test, can ask without tripping that refusal.
+       DarcyForm::EnableHybridization() refuses the same thing on its own
+       route; this covers integrators added to the hybridization directly. */
+   bool HasUnreadBdrConstraintIntegrators() const
+   {
+      return (!boundary_constraint_pot_nonlin_integs.empty() && !c_nlfi_p)
+             || (!boundary_constraint_nonlin_integs.empty() && !c_nlfi);
+   }
 
    /// Finalize the construction of the hybridized matrix.
    void Finalize() override;
