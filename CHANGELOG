@@ -41,6 +41,16 @@ Discretization improvements
 - Added class VectorQuadratureSpace that represents a vector (multi-component)
   version of the scalar (single-component) class QuadratureSpaceBase.
 
+- Added BlockNonlinearForm::GetGradient(x, mask) and its parallel version, which
+  assemble only the gradient blocks selected by a 2D mask. The integrators
+  receive the request through BlockNonlinearFormIntegrator::
+  SetGradientBlockMask() and may declare the blocks they contribute to with
+  GetGradientBlockPattern(), so that the form can skip them. A block returned by
+  an earlier call remains valid until it is requested again.
+
+- Fixed a null pointer dereference on boundary faces in the gradient assembly
+  of BlockNonlinearForm with interior face integrators.
+
 Meshing improvements
 --------------------
 - Improved uniform refinement of meshes containing pyramids by supporting
