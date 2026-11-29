@@ -1848,3 +1848,105 @@ TEST_CASE("The same mesh with a LINEAR face constraint is admitted",
    darcy.FormLinearSystem(ess, x, A, X, RHS, true);
    REQUIRE(A->Width() > 0);
 }
+
+TEST_CASE("IsNonlinear() sees a nonlinear integrator however it arrived",
+          "[DarcyHybridization][NonlinearDarcy]")
+{
+   // A caller relying on "one Newton step from zero is exact" needs to refuse
+   // a nonlinear form. The DarcyForm's nonlinear-form accessors see only what
+   // came through the form; an integrator installed on the hybridization
+   // directly is visible to IsNonlinear() alone.
+   Mesh mesh = Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL);
+   const int dim = mesh.Dimension();
+   const int order = 1;
+
+   L2_FECollection q_coll(order, dim);
+   L2_FECollection p_coll(order, dim);
+   DG_Interface_FECollection trace_coll(order, dim);
+   FiniteElementSpace fes_q(&mesh, &q_coll, dim);
+   FiniteElementSpace fes_p(&mesh, &p_coll);
+   FiniteElementSpace fes_t(&mesh, &trace_coll);
+   ConstantCoefficient one(1.0);
+   Array<int> ess;
+
+   enum class Arm { Linear, FormMass, FormConstraint, DirectFluxMass,
+                    DirectPotMass, DirectConstraint, BdrOnly
+                  };
+   auto arm = GENERATE(Arm::Linear, Arm::FormMass, Arm::FormConstraint,
+                       Arm::DirectFluxMass, Arm::DirectPotMass,
+                       Arm::DirectConstraint, Arm::BdrOnly);
+
+   DarcyForm darcy(&fes_q, &fes_p);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   if (arm == Arm::FormConstraint)
+   {
+      darcy.GetPotentialMassNonlinearForm()->AddInteriorFaceIntegrator(
+         new HDGDiffusionIntegrator(one, 0.5));
+   }
+   else if (arm != Arm::FormMass && arm != Arm::DirectPotMass)
+   {
+      // A nonlinear potential mass refuses a LINEAR potential constraint
+      // beside it (SetPotMassNonlinearIntegrator()), so those arms have none.
+      darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+         new HDGDiffusionIntegrator(one, 0.5));
+   }
+   if (arm == Arm::FormMass)
+   {
+      darcy.GetPotentialMassNonlinearForm()->AddDomainIntegrator(
+         new MassIntegrator(one));
+   }
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   DarcyHybridization *dh = darcy.GetHybridization();
+
+   if (arm == Arm::DirectFluxMass)
+   {
+      dh->SetFluxMassNonlinearIntegrator(new VectorMassIntegrator(one));
+   }
+   if (arm == Arm::DirectPotMass)
+   {
+      dh->SetPotMassNonlinearIntegrator(new MassIntegrator(one));
+   }
+   if (arm == Arm::DirectConstraint)
+   {
+      NonlinearFormIntegrator *c_pot = new HDGDiffusionIntegrator(one, 0.5);
+      dh->SetConstraintIntegrators(new NormalTraceJumpIntegrator(), c_pot);
+   }
+   if (arm == Arm::BdrOnly)
+   {
+      // Documented as not counted.
+      NonlinearFormIntegrator *c_bdr = new HDGDiffusionIntegrator(one, 0.5);
+      dh->AddBdrPotConstraintIntegrator(c_bdr);
+   }
+
+   // gffp's substitute check. Through a const reference: the non-const
+   // accessors CONSTRUCT the form they are asked for.
+   const DarcyForm &cdarcy = darcy;
+   const bool through_form = cdarcy.GetFluxMassNonlinearForm()
+                             || cdarcy.GetPotentialMassNonlinearForm()
+                             || cdarcy.GetBlockNonlinearForm();
+   const DarcyHybridization &cdh = *dh; // the predicate is const
+   switch (arm)
+   {
+      case Arm::Linear:
+      case Arm::BdrOnly:
+         REQUIRE_FALSE(cdh.IsNonlinear());
+         REQUIRE_FALSE(through_form);
+         break;
+      case Arm::FormMass:
+      case Arm::FormConstraint:
+         REQUIRE(cdh.IsNonlinear());
+         REQUIRE(through_form);
+         break;
+      case Arm::DirectFluxMass:
+      case Arm::DirectPotMass:
+      case Arm::DirectConstraint:
+         // The form's accessors cannot see these.
+         REQUIRE(cdh.IsNonlinear());
+         REQUIRE_FALSE(through_form);
+         break;
+   }
+}

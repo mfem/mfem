@@ -1057,12 +1057,6 @@ private:
       }
    };
 
-   bool IsNonlinear() const { return c_nlfi || c_nlfi_p || m_nlfi || m_nlfi_u || m_nlfi_p; }
-   /** @brief True when the element-local blocks and the element-wise H
-       must be kept, which is what NPC reads and what a nonlinear form
-       needs anyway. IsNonlinear() alone was the test, and it is the
-       wrong one for NPC: a linear form needs exactly the same data. */
-   bool NPCEnabled() const { return bnpc || IsNonlinear(); }
 #ifdef MFEM_USE_MPI
    bool ParallelU() const { return pfes != NULL; }
    bool ParallelP() const { return pfes_p != NULL; }
@@ -4100,6 +4094,24 @@ public:
        open question lives. */
    void SetGradientMode(GradientMode mode);
 
+   /** @brief Register a load assembled on the skeleton, in L-dofs of the
+       constraint space, or null to clear it.
+
+       Callers do not normally reach for this: DarcyForm::Assemble() registers
+       DarcyForm::GetTraceRHS() here. It is public because a caller driving
+       this class without a DarcyForm has no other way in.
+
+       The vector is BORROWED and must outlive the next ReduceRHS() or
+       NPCResidual(). */
+   void SetTraceRHS(const Vector *b_tr_load) { trace_rhs = b_tr_load; }
+
+   /// The registered skeleton load, or null.
+   const Vector *GetTraceRHS() const { return trace_rhs; }
+
+   /** @brief Add @f$P^T b_\lambda@f$ of the registered skeleton load into a
+       reduced (true-dof) trace vector. Does nothing if none is registered. */
+   void AddTraceRHS(Vector &b_tr, real_t a = 1.0) const;
+
    /** @brief Keep what NPC reads, on a form that carries no nonlinear
        integrator at all.
 
@@ -4131,25 +4143,23 @@ public:
        @note This forecloses the reduced route on the same assembly:
        DarcyForm::FormLinearSystem() has no reduced H to hand back and aborts.
        They are different methods; comparing them needs two assemblies. */
-   /** @brief Register a load assembled on the skeleton, in L-dofs of the
-       constraint space, or null to clear it.
-
-       Callers do not normally reach for this: DarcyForm::Assemble() registers
-       DarcyForm::GetTraceRHS() here. It is public because a caller driving
-       this class without a DarcyForm has no other way in.
-
-       The vector is BORROWED and must outlive the next ReduceRHS() or
-       NPCResidual(). */
-   void SetTraceRHS(const Vector *b_tr_load) { trace_rhs = b_tr_load; }
-
-   /// The registered skeleton load, or null.
-   const Vector *GetTraceRHS() const { return trace_rhs; }
-
-   /** @brief Add @f$P^T b_\lambda@f$ of the registered skeleton load into a
-       reduced (true-dof) trace vector. Does nothing if none is registered. */
-   void AddTraceRHS(Vector &b_tr, real_t a = 1.0) const;
-
    void EnableNPC();
+
+   /** @brief Whether EnableNPC() has been called.
+
+       This reports the request only. A nonlinear form keeps what NPC reads
+       whether or not EnableNPC() was called; see NPCEnabled() for the
+       effective state and IsNonlinear() for the form. */
+   bool NPCRequested() const { return bnpc; }
+
+   /** @brief Whether the hybridization keeps what NPC reads: the
+       element-local blocks and the element-wise H.
+
+       This is `NPCRequested() || IsNonlinear()`, and it is what Init(),
+       Finalize() and the batched-route predicates consult. IsNonlinear()
+       alone would be the wrong test for NPC, since a linear form needs
+       exactly the same data. */
+   bool NPCEnabled() const { return bnpc || IsNonlinear(); }
 
    /** @name The NPC method: Newton on the full (q, u, lambda) system
 
@@ -5475,6 +5485,38 @@ public:
        offered. */
    NonlinearFormIntegrator* GetFluxMassNonlinearIntegrator() const { return m_nlfi_u; }
    NonlinearFormIntegrator* GetPotMassNonlinearIntegrator() const { return m_nlfi_p; }
+
+   /** @brief Whether a nonlinear integrator occupies any of the five
+       nonlinear slots.
+
+       The slots are the flux mass (SetFluxMassNonlinearIntegrator()), the
+       potential mass (SetPotMassNonlinearIntegrator()), the block
+       (SetBlockNonlinearIntegrator()), and the potential and block
+       constraints (SetConstraintIntegrators()). DarcyForm::EnableHybridization()
+       moves the form's nonlinear domain integrators into the same slots, so
+       one answer covers integrators installed either way. Asking the
+       DarcyForm's own nonlinear-form accessors misses the ones installed
+       directly here.
+
+       This is the test the class itself uses to choose between its linear
+       and nonlinear routes. Read it after the integrators are in place: for a
+       DarcyForm, that means after EnableHybridization().
+
+       The answer reflects what is INSTALLED, not whether the operator is
+       linear in fact. A nonlinear-form integrator whose action is linear
+       (a MassIntegrator on the nonlinear potential mass, say) reads true.
+       So false is the reliable direction: with false, the hybridized system
+       is affine in the state, and one Newton step from any state solves it.
+
+       @note Nonlinear boundary constraint integrators
+       (AddBdrPotConstraintIntegrator() and AddBdrConstraintIntegrator() with
+       a nonlinear integrator) are not counted. The residual and gradient read
+       those lists only beside a nonlinear interior constraint (the potential
+       or block slot of SetConstraintIntegrators()). Without one, a nonlinear
+       boundary constraint never enters the hybridized system, and this
+       predicate rightly reads false. Only the total-flux reconstruction reads
+       them either way. */
+   bool IsNonlinear() const { return c_nlfi || c_nlfi_p || m_nlfi || m_nlfi_u || m_nlfi_p; }
 
    /** @brief Not available, use AddBdrFluxConstraintIntegrator()
        or AddBdrPotConstraintIntegrator(). */
