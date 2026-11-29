@@ -999,11 +999,6 @@ private:
       }
    };
 
-   /** @brief True when the element-local blocks and the element-wise H
-       must be kept, which is what NPC reads and what a nonlinear form
-       needs anyway. IsNonlinear() alone was the test, and it is the
-       wrong one for NPC: a linear form needs exactly the same data. */
-   bool NPCEnabled() const { return bnpc || IsNonlinear(); }
 #ifdef MFEM_USE_MPI
    bool ParallelU() const { return pfes != NULL; }
    bool ParallelP() const { return pfes_p != NULL; }
@@ -4000,6 +3995,24 @@ public:
        open question lives. */
    void SetGradientMode(GradientMode mode);
 
+   /** @brief Register a load assembled on the skeleton, in L-dofs of the
+       constraint space, or null to clear it.
+
+       Callers do not normally reach for this: DarcyForm::Assemble() registers
+       DarcyForm::GetTraceRHS() here. It is public because a caller driving
+       this class without a DarcyForm has no other way in.
+
+       The vector is BORROWED and must outlive the next ReduceRHS() or
+       NPCResidual(). */
+   void SetTraceRHS(const Vector *b_tr_load) { trace_rhs = b_tr_load; }
+
+   /// The registered skeleton load, or null.
+   const Vector *GetTraceRHS() const { return trace_rhs; }
+
+   /** @brief Add @f$P^T b_\lambda@f$ of the registered skeleton load into a
+       reduced (true-dof) trace vector. Does nothing if none is registered. */
+   void AddTraceRHS(Vector &b_tr, real_t a = 1.0) const;
+
    /** @brief Keep what NPC reads, on a form that carries no nonlinear
        integrator at all.
 
@@ -4031,25 +4044,23 @@ public:
        @note This forecloses the reduced route on the same assembly:
        DarcyForm::FormLinearSystem() has no reduced H to hand back and aborts.
        They are different methods; comparing them needs two assemblies. */
-   /** @brief Register a load assembled on the skeleton, in L-dofs of the
-       constraint space, or null to clear it.
-
-       Callers do not normally reach for this: DarcyForm::Assemble() registers
-       DarcyForm::GetTraceRHS() here. It is public because a caller driving
-       this class without a DarcyForm has no other way in.
-
-       The vector is BORROWED and must outlive the next ReduceRHS() or
-       NPCResidual(). */
-   void SetTraceRHS(const Vector *b_tr_load) { trace_rhs = b_tr_load; }
-
-   /// The registered skeleton load, or null.
-   const Vector *GetTraceRHS() const { return trace_rhs; }
-
-   /** @brief Add @f$P^T b_\lambda@f$ of the registered skeleton load into a
-       reduced (true-dof) trace vector. Does nothing if none is registered. */
-   void AddTraceRHS(Vector &b_tr, real_t a = 1.0) const;
-
    void EnableNPC();
+
+   /** @brief Whether EnableNPC() has been called.
+
+       This reports the request only. A nonlinear form keeps what NPC reads
+       whether or not EnableNPC() was called; see NPCEnabled() for the
+       effective state and IsNonlinear() for the form. */
+   bool NPCRequested() const { return bnpc; }
+
+   /** @brief Whether the hybridization keeps what NPC reads: the
+       element-local blocks and the element-wise H.
+
+       This is `NPCRequested() || IsNonlinear()`, and it is what Init(),
+       Finalize() and the batched-route predicates consult. IsNonlinear()
+       alone would be the wrong test for NPC, since a linear form needs
+       exactly the same data. */
+   bool NPCEnabled() const { return bnpc || IsNonlinear(); }
 
    /** @name The NPC method: Newton on the full (q, u, lambda) system
 

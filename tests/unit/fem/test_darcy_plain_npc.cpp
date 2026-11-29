@@ -572,3 +572,50 @@ TEST_CASE("The caller's flux law reaches the residual and the Jacobian",
    REQUIRE(b.worst_r < 1e-10 * b.scale_r);
    REQUIRE(b.worst_y > 1e-3 * b.scale_y);
 }
+
+TEST_CASE("NPCRequested() and NPCEnabled() tell the request from the form",
+          "[DarcyHybridization][NPC]")
+{
+   // NPCEnabled() is the request OR the form's nonlinearity. A caller asking
+   // "did my EnableNPC() take" needs the request alone.
+   Mesh mesh = Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL);
+   const int dim = mesh.Dimension();
+   const int order = 1;
+
+   L2_FECollection q_coll(order, dim);
+   L2_FECollection p_coll(order, dim);
+   DG_Interface_FECollection trace_coll(order, dim);
+   FiniteElementSpace fes_q(&mesh, &q_coll, dim);
+   FiniteElementSpace fes_p(&mesh, &p_coll);
+   FiniteElementSpace fes_t(&mesh, &trace_coll);
+   ConstantCoefficient one(1.0);
+   Array<int> ess;
+
+   const bool nonlinear = GENERATE(false, true);
+   const bool request = GENERATE(false, true);
+
+   DarcyForm darcy(&fes_q, &fes_p);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   if (nonlinear)
+   {
+      darcy.GetPotentialMassNonlinearForm()->AddInteriorFaceIntegrator(
+         new HDGDiffusionIntegrator(one, 0.5));
+   }
+   else
+   {
+      darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+         new HDGDiffusionIntegrator(one, 0.5));
+   }
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   DarcyHybridization *dh = darcy.GetHybridization();
+   if (request) { dh->EnableNPC(); }
+
+   const DarcyHybridization &cdh = *dh; // the predicates are const
+   REQUIRE(cdh.IsNonlinear() == nonlinear);
+   REQUIRE(cdh.NPCRequested() == request);
+   REQUIRE(cdh.NPCEnabled() == (request || nonlinear));
+}
