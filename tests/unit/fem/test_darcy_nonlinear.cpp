@@ -1499,3 +1499,77 @@ TEST_CASE("IsNonlinear() sees a nonlinear integrator however it arrived",
          break;
    }
 }
+
+TEST_CASE("A nonlinear boundary constraint with no interior partner is refused",
+          "[DarcyHybridization][NonlinearDarcy]")
+{
+   // Finalize() refuses what HasUnreadBdrConstraintIntegrators() reports.
+   // MFEM_VERIFY aborts in a build without MFEM_USE_EXCEPTIONS, so the
+   // trigger is asserted here; the abort itself was checked by a probe.
+   Mesh mesh = Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL);
+   const int dim = mesh.Dimension();
+   const int order = 1;
+
+   L2_FECollection q_coll(order, dim);
+   L2_FECollection p_coll(order, dim);
+   DG_Interface_FECollection trace_coll(order, dim);
+   FiniteElementSpace fes_q(&mesh, &q_coll, dim);
+   FiniteElementSpace fes_p(&mesh, &p_coll);
+   FiniteElementSpace fes_t(&mesh, &trace_coll);
+   ConstantCoefficient one(1.0);
+   Array<int> ess;
+
+   enum class Arm { None, PotUnread, PotRead, BlockUnread };
+   auto arm = GENERATE(Arm::None, Arm::PotUnread, Arm::PotRead,
+                       Arm::BlockUnread);
+
+   DarcyForm darcy(&fes_q, &fes_p);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   const bool interior_nl = (arm == Arm::PotRead || arm == Arm::BlockUnread);
+   if (!interior_nl)
+   {
+      darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+         new HDGDiffusionIntegrator(one, 0.5));
+   }
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   DarcyHybridization *dh = darcy.GetHybridization();
+
+   if (interior_nl)
+   {
+      // The potential's nonlinear interior partner, set directly.
+      NonlinearFormIntegrator *c_pot = new HDGDiffusionIntegrator(one, 0.5);
+      dh->SetConstraintIntegrators(new NormalTraceJumpIntegrator(), c_pot);
+   }
+   if (arm == Arm::PotUnread || arm == Arm::PotRead)
+   {
+      NonlinearFormIntegrator *c_bdr = new HDGDiffusionIntegrator(one, 0.5);
+      dh->AddBdrPotConstraintIntegrator(c_bdr);
+   }
+   if (arm == Arm::BlockUnread)
+   {
+      // A potential partner is not a block partner.
+      dh->AddBdrConstraintIntegrator(new SumBlockNLFIntegrator());
+   }
+
+   const DarcyHybridization &cdh = *dh;
+   REQUIRE(cdh.HasUnreadBdrConstraintIntegrators()
+           == (arm == Arm::PotUnread || arm == Arm::BlockUnread));
+
+   if (arm == Arm::None)
+   {
+      // Finalize() is reached and passes.
+      darcy.Assemble();
+      BlockVector x(darcy.GetOffsets());
+      x = 0.0;
+      OperatorPtr A;
+      Vector X, RHS;
+      darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+      REQUIRE(A->Width() > 0);
+   }
+}
