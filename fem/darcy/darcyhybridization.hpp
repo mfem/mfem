@@ -999,7 +999,6 @@ private:
       }
    };
 
-   bool IsNonlinear() const { return c_nlfi || c_nlfi_p || m_nlfi || m_nlfi_u || m_nlfi_p; }
    /** @brief True when the element-local blocks and the element-wise H
        must be kept, which is what NPC reads and what a nonlinear form
        needs anyway. IsNonlinear() alone was the test, and it is the
@@ -5376,6 +5375,38 @@ public:
        offered. */
    NonlinearFormIntegrator* GetFluxMassNonlinearIntegrator() const { return m_nlfi_u; }
    NonlinearFormIntegrator* GetPotMassNonlinearIntegrator() const { return m_nlfi_p; }
+
+   /** @brief Whether a nonlinear integrator occupies any of the five
+       nonlinear slots.
+
+       The slots are the flux mass (SetFluxMassNonlinearIntegrator()), the
+       potential mass (SetPotMassNonlinearIntegrator()), the block
+       (SetBlockNonlinearIntegrator()), and the potential and block
+       constraints (SetConstraintIntegrators()). DarcyForm::EnableHybridization()
+       moves the form's nonlinear domain integrators into the same slots, so
+       one answer covers integrators installed either way. Asking the
+       DarcyForm's own nonlinear-form accessors misses the ones installed
+       directly here.
+
+       This is the test the class itself uses to choose between its linear
+       and nonlinear routes. Read it after the integrators are in place: for a
+       DarcyForm, that means after EnableHybridization().
+
+       The answer reflects what is INSTALLED, not whether the operator is
+       linear in fact. A nonlinear-form integrator whose action is linear
+       (a MassIntegrator on the nonlinear potential mass, say) reads true.
+       So false is the reliable direction: with false, the hybridized system
+       is affine in the state, and one Newton step from any state solves it.
+
+       @note Nonlinear boundary constraint integrators
+       (AddBdrPotConstraintIntegrator() and AddBdrConstraintIntegrator() with
+       a nonlinear integrator) are not counted. The residual and gradient read
+       those lists only beside a nonlinear interior constraint (the potential
+       or block slot of SetConstraintIntegrators()). Without one, a nonlinear
+       boundary constraint never enters the hybridized system, and this
+       predicate rightly reads false. Only the total-flux reconstruction reads
+       them either way. */
+   bool IsNonlinear() const { return c_nlfi || c_nlfi_p || m_nlfi || m_nlfi_u || m_nlfi_p; }
 
    /** @brief Not available, use AddBdrFluxConstraintIntegrator()
        or AddBdrPotConstraintIntegrator(). */
