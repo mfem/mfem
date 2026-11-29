@@ -2912,6 +2912,19 @@ void DarcyHybridization::Finalize()
 {
    if (bfin) { return; }
 
+   // Refused here, not when an integrator is added: the interior partner may
+   // still be on its way at that point. See
+   // HasUnreadBdrConstraintIntegrators().
+   MFEM_VERIFY(!HasUnreadBdrConstraintIntegrators(),
+               "A nonlinear boundary constraint integrator is read only beside "
+               "a nonlinear interior constraint integrator of the same kind: "
+               "a NonlinearFormIntegrator from AddBdrPotConstraintIntegrator() "
+               "needs a NonlinearFormIntegrator potential constraint from "
+               "SetConstraintIntegrators(), and a BlockNonlinearFormIntegrator "
+               "from AddBdrConstraintIntegrator() needs a "
+               "BlockNonlinearFormIntegrator one. Without it the boundary "
+               "integrator would be ignored.");
+
    /* **A nonlinear FACE constraint on a mesh with hanging nodes is refused,
       because the element-local loops cannot express one and SEGFAULT rather
       than say so.**
