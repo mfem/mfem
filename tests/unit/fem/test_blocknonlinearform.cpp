@@ -88,7 +88,309 @@ public:
    }
 };
 
+/// Gradient-only integrator on two scalar H1 fields (u,p) with state-dependent
+/// blocks: (0,0) = 3u^2, (0,1) = u, (1,0) = p, (1,1) = 1 (all times mass). It
+/// honors the block mask and counts how often each block was computed.
+class MaskedExample : public BlockNonlinearFormIntegrator
+{
+public:
+   Array2D<int> computed;
+
+   MaskedExample() : computed(2, 2) { computed = 0; }
+
+   void AssembleElementGrad(const Array<const FiniteElement *> &el,
+                            ElementTransformation &Tr,
+                            const Array<const Vector *> &elfun,
+                            const Array2D<DenseMatrix *> &elmats) override
+   {
+      Vector shape[2];
+      for (int i = 0; i < 2; i++)
+      {
+         shape[i].SetSize(el[i]->GetDof());
+         for (int j = 0; j < 2; j++)
+         {
+            if (!IsGradientBlockEnabled(i,j)) { continue; }
+            computed(i,j)++;
+            elmats(i,j)->SetSize(el[i]->GetDof(), el[j]->GetDof());
+            *elmats(i,j) = 0.0;
+         }
+      }
+
+      const int order = 2*(el[0]->GetOrder() + el[1]->GetOrder()) + 2;
+      const IntegrationRule &ir = IntRules.Get(el[0]->GetGeomType(), order);
+      for (int q = 0; q < ir.GetNPoints(); q++)
+      {
+         const IntegrationPoint &ip = ir.IntPoint(q);
+         Tr.SetIntPoint(&ip);
+         const real_t w = ip.weight * Tr.Weight();
+         el[0]->CalcPhysShape(Tr, shape[0]);
+         el[1]->CalcPhysShape(Tr, shape[1]);
+         const real_t u = shape[0] * (*elfun[0]);
+         const real_t pr = shape[1] * (*elfun[1]);
+         const real_t c[2][2] = {{3*u*u, u}, {pr, 1.0}};
+         for (int i = 0; i < 2; i++)
+         {
+            for (int j = 0; j < 2; j++)
+            {
+               if (!IsGradientBlockEnabled(i,j)) { continue; }
+               AddMult_a_VWt(w*c[i][j], shape[i], shape[j], *elmats(i,j));
+            }
+         }
+      }
+   }
+};
+
+/// Mask-unaware integrator contributing a mass matrix to block (1,1) only.
+class Block11Only : public BlockNonlinearFormIntegrator
+{
+public:
+   int calls = 0;
+
+   void GetGradientBlockPattern(Array2D<int> &pattern) const override
+   {
+      pattern = 0;
+      pattern(1,1) = 1;
+   }
+
+   void AssembleElementGrad(const Array<const FiniteElement *> &el,
+                            ElementTransformation &Tr,
+                            const Array<const Vector *> &elfun,
+                            const Array2D<DenseMatrix *> &elmats) override
+   {
+      calls++;
+      for (int i = 0; i < 2; i++)
+      {
+         for (int j = 0; j < 2; j++)
+         {
+            elmats(i,j)->SetSize(el[i]->GetDof(), el[j]->GetDof());
+            *elmats(i,j) = 0.0;
+         }
+      }
+      Vector shape(el[1]->GetDof());
+      const IntegrationRule &ir = IntRules.Get(el[1]->GetGeomType(),
+                                               2*el[1]->GetOrder());
+      for (int q = 0; q < ir.GetNPoints(); q++)
+      {
+         const IntegrationPoint &ip = ir.IntPoint(q);
+         Tr.SetIntPoint(&ip);
+         el[1]->CalcPhysShape(Tr, shape);
+         AddMult_a_VVt(ip.weight * Tr.Weight(), shape, *elmats(1,1));
+      }
+   }
+};
+
+const Operator &Block(const Operator &op, int i, int j)
+{
+   return dynamic_cast<const BlockOperator &>(op).GetBlock(i, j);
+}
+
+bool IsUnset(const Operator &op, int i, int j)
+{
+   return dynamic_cast<const BlockOperator &>(op).IsZeroBlock(i, j);
+}
+
+/// Action of the (i,j) block @a blk on a fixed pseudo-random vector.
+Vector BlockAction(const Operator &blk, int i, int j)
+{
+   Vector in(blk.Width()), out(blk.Height());
+   in.Randomize(100 + 2*i + j);
+   blk.Mult(in, out);
+   return out;
+}
+
+real_t Diff(const Vector &a, const Vector &b)
+{
+   Vector d(a);
+   d -= b;
+   return d.Normlinf();
+}
+
+/// Checks shared by the serial and parallel forms. FormT is constructed on
+/// @a fes; the essential dofs of the first space are constrained.
+template <typename FormT, typename FesT>
+void TestMaskedGradient(Array<FesT *> &fes)
+{
+   Array<int> ess_bdr(fes[0]->GetMesh()->bdr_attributes.Max());
+   ess_bdr = 1;
+   Array<int> no_bdr(ess_bdr.Size());
+   no_bdr = 0;
+   Array<Array<int> *> ess(2);
+   ess[0] = &ess_bdr;
+   ess[1] = &no_bdr;
+   Array<Vector *> rhs(2);
+   rhs = nullptr;
+
+   auto make_form = [&](MaskedExample *&main, Block11Only *&b11)
+   {
+      auto *nf = new FormT(fes);
+      nf->AddDomainIntegrator(main = new MaskedExample);
+      nf->AddDomainIntegrator(b11 = new Block11Only);
+      nf->SetEssentialBC(ess, rhs);
+      return std::unique_ptr<FormT>(nf);
+   };
+
+   MaskedExample *main = nullptr;
+   Block11Only *b11 = nullptr;
+   auto ref = make_form(main, b11);
+
+   Vector x1(ref->Width()), x2(ref->Width());
+   x1.Randomize(1);
+   x2.Randomize(2);
+
+   // Reference: full gradients at x1 and x2.
+   Vector J1[2][2], J2[2][2];
+   for (int pass = 0; pass < 2; pass++)
+   {
+      const Operator &J = ref->GetGradient(pass == 0 ? x1 : x2);
+      for (int i = 0; i < 2; i++)
+      {
+         for (int j = 0; j < 2; j++)
+         {
+            (pass == 0 ? J1 : J2)[i][j] = BlockAction(Block(J, i, j), i, j);
+         }
+      }
+   }
+   REQUIRE(Diff(J1[0][0], J2[0][0]) > 1e-6);
+   REQUIRE(Diff(J1[0][1], J2[0][1]) > 1e-6);
+
+   Array2D<int> mask(2, 2);
+
+   SECTION("Only requested blocks are assembled and returned")
+   {
+      auto nf = make_form(main, b11);
+      const Operator &full = nf->GetGradient(x1);
+      // Blocks of the full gradient at x1, held across the next calls.
+      const Operator *held[2][2];
+      for (int i = 0; i < 2; i++)
+      {
+         for (int j = 0; j < 2; j++) { held[i][j] = &Block(full, i, j); }
+      }
+      const int b11_calls = b11->calls;
+      Array2D<int> computed(main->computed);
+
+      mask = 0;
+      mask(0,0) = 1;
+      const Operator *part = &nf->GetGradient(x2, mask);
+
+      // Only block (0,0) is recomputed, and Block11Only is skipped.
+      REQUIRE(b11->calls == b11_calls);
+      REQUIRE(main->computed(0,0) > computed(0,0));
+      REQUIRE(main->computed(0,1) == computed(0,1));
+      REQUIRE(main->computed(1,0) == computed(1,0));
+      REQUIRE(main->computed(1,1) == computed(1,1));
+
+      // The returned operator holds the requested block only.
+      REQUIRE(!IsUnset(*part, 0, 0));
+      REQUIRE(IsUnset(*part, 0, 1));
+      REQUIRE(IsUnset(*part, 1, 0));
+      REQUIRE(IsUnset(*part, 1, 1));
+      REQUIRE(Diff(BlockAction(Block(*part, 0, 0), 0, 0), J2[0][0]) < 1e-12);
+
+      // Blocks that were not requested again are still valid, at x1.
+      REQUIRE(Diff(BlockAction(*held[0][1], 0, 1), J1[0][1]) < 1e-12);
+      REQUIRE(Diff(BlockAction(*held[1][0], 1, 0), J1[1][0]) < 1e-12);
+      REQUIRE(Diff(BlockAction(*held[1][1], 1, 1), J1[1][1]) < 1e-12);
+
+      // Off-diagonal blocks only; (1,1) from the first call is still valid.
+      mask = 0;
+      mask(0,1) = mask(1,0) = 1;
+      const Operator *block00 = &Block(*part, 0, 0);
+      part = &nf->GetGradient(x2, mask);
+      REQUIRE(b11->calls == b11_calls);
+      REQUIRE(IsUnset(*part, 0, 0));
+      REQUIRE(IsUnset(*part, 1, 1));
+      REQUIRE(Diff(BlockAction(Block(*part, 0, 1), 0, 1), J2[0][1]) < 1e-12);
+      REQUIRE(Diff(BlockAction(Block(*part, 1, 0), 1, 0), J2[1][0]) < 1e-12);
+      REQUIRE(Diff(BlockAction(*block00, 0, 0), J2[0][0]) < 1e-12);
+      REQUIRE(Diff(BlockAction(*held[1][1], 1, 1), J1[1][1]) < 1e-12);
+
+      // The mask is not left on the integrators: a full request, and a direct
+      // call of an integrator, assemble everything again.
+      const Operator &again = nf->GetGradient(x1);
+      REQUIRE(b11->calls > b11_calls);
+      for (int i = 0; i < 2; i++)
+      {
+         for (int j = 0; j < 2; j++)
+         {
+            REQUIRE(Diff(BlockAction(Block(again, i, j), i, j),
+                         J1[i][j]) < 1e-12);
+         }
+      }
+   }
+
+   SECTION("A first request may be partial")
+   {
+      auto nf = make_form(main, b11);
+      mask = 0;
+      mask(1,1) = 1;
+      const Operator &part = nf->GetGradient(x2, mask);
+      REQUIRE(IsUnset(part, 0, 0));
+      REQUIRE(IsUnset(part, 0, 1));
+      REQUIRE(IsUnset(part, 1, 0));
+      REQUIRE(!IsUnset(part, 1, 1));
+      REQUIRE(b11->calls > 0);
+      REQUIRE(main->computed(0,0) == 0);
+      REQUIRE(main->computed(1,1) > 0);
+      REQUIRE(Diff(BlockAction(Block(part, 1, 1), 1, 1), J2[1][1]) < 1e-12);
+
+      // The other blocks can still be assembled afterwards.
+      const Operator &full = nf->GetGradient(x1);
+      for (int i = 0; i < 2; i++)
+      {
+         for (int j = 0; j < 2; j++)
+         {
+            REQUIRE(Diff(BlockAction(Block(full, i, j), i, j),
+                         J1[i][j]) < 1e-12);
+         }
+      }
+   }
+}
+
+TEST_CASE("BlockNonlinearForm masked gradient",
+          "[BlockNonlinearForm], [GetGradient]")
+{
+   const bool nonconforming = GENERATE(false, true);
+   CAPTURE(nonconforming);
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   if (nonconforming)
+   {
+      mesh.EnsureNCMesh();
+      mesh.RandomRefinement(0.5);
+   }
+   H1_FECollection ufec(2, 2), pfec(1, 2);
+   FiniteElementSpace ufes(&mesh, &ufec), pfes(&mesh, &pfec);
+   Array<FiniteElementSpace *> fes(2);
+   fes[0] = &ufes;
+   fes[1] = &pfes;
+
+   TestMaskedGradient<BlockNonlinearForm, FiniteElementSpace>(fes);
+}
+
 #ifdef MFEM_USE_MPI
+TEST_CASE("ParBlockNonlinearForm masked gradient",
+          "[Parallel], [ParBlockNonlinearForm], [GetGradient]")
+{
+   Mesh mesh = Mesh::MakeCartesian2D(8, 8, Element::QUADRILATERAL);
+   ParMesh pmesh(MPI_COMM_WORLD, mesh);
+   mesh.Clear();
+   H1_FECollection ufec(2, 2), pfec(1, 2);
+   ParFiniteElementSpace ufes(&pmesh, &ufec), pfes(&pmesh, &pfec);
+   Array<ParFiniteElementSpace *> fes(2);
+   fes[0] = &ufes;
+   fes[1] = &pfes;
+
+   TestMaskedGradient<ParBlockNonlinearForm, ParFiniteElementSpace>(fes);
+
+   // Repeated full requests return the same operator object.
+   ParBlockNonlinearForm nf(fes);
+   nf.AddDomainIntegrator(new MaskedExample);
+   Vector x(nf.Width());
+   x.Randomize(3);
+   const Operator *full = &nf.GetGradient(x);
+   REQUIRE(full == &nf.GetGradient(x));
+}
+
 TEST_CASE("ParBlockNonlinearForm",
           "[Parallel], [ParBlockNonlinearForm], [GetEnergy]")
 {

@@ -1249,10 +1249,58 @@ void BlockNonlinearForm::Mult(const Vector &x, Vector &y) const
    }
 }
 
+int BlockNonlinearForm::MarkActiveGradientIntegrators(
+   const Array<BlockNonlinearFormIntegrator*> &integs,
+   const Array2D<int> &mask, Array<int> &active)
+{
+   const int n = mask.NumRows();
+   int num_active = 0;
+   Array2D<int> pattern(n, n);
+   active.SetSize(integs.Size());
+   for (int k = 0; k < integs.Size(); ++k)
+   {
+      pattern = 1;
+      integs[k]->GetGradientBlockPattern(pattern);
+      active[k] = 0;
+      for (int i = 0; i < n && !active[k]; ++i)
+      {
+         for (int j = 0; j < n; ++j)
+         {
+            if (mask(i,j) && pattern(i,j)) { active[k] = 1; break; }
+         }
+      }
+      num_active += active[k];
+   }
+   return num_active;
+}
+
+void BlockNonlinearForm::SetIntegratorGradientBlockMask(
+   const Array2D<int> &mask) const
+{
+   for (auto *integs : {&dnfi, &bnfi, &fnfi, &bfnfi})
+   {
+      for (auto *integ : *integs) { integ->SetGradientBlockMask(mask); }
+   }
+}
+
 void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
                                                 bool finalize) const
 {
+   Array2D<int> mask(fes.Size(), fes.Size());
+   mask = 1;
+   ComputeGradientBlocked(bx, mask, finalize);
+}
+
+void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
+                                                const Array2D<int> &mask,
+                                                bool finalize) const
+{
+   MFEM_VERIFY(mask.NumRows() == fes.Size() && mask.NumCols() == fes.Size(),
+               "Gradient block mask must match number of fields");
    const int skip_zeros = 0;
+   // Integrators with no contribution to the requested blocks are skipped.
+   Array<int> active;
+   SetIntegratorGradientBlockMask(mask);
    Array<Array<int> *> vdofs(fes.Size());
    Array<Array<int> *> vdofs2(fes.Size());
    Array<Vector *> el_x(fes.Size());
@@ -1279,6 +1327,7 @@ void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
    {
       for (int j=0; j<fes.Size(); ++j)
       {
+         if (!mask(i,j)) { continue; }
          if (Grads(i,j) != NULL)
          {
             *Grads(i,j) = 0.0;
@@ -1291,7 +1340,7 @@ void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
       }
    }
 
-   if (dnfi.Size())
+   if (MarkActiveGradientIntegrators(dnfi, mask, active))
    {
       // Which attributes need to be processed?
       Array<int> attr_marker(mesh->attributes.Size() ?
@@ -1299,6 +1348,7 @@ void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
       attr_marker = 0;
       for (int k = 0; k < dnfi.Size(); k++)
       {
+         if (!active[k]) { continue; }
          if (dnfi_marker[k] == NULL)
          {
             attr_marker = 1;
@@ -1330,6 +1380,7 @@ void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
 
          for (int k = 0; k < dnfi.Size(); ++k)
          {
+            if (!active[k]) { continue; }
             if (dnfi_marker[k] &&
                 (*dnfi_marker[k])[attr-1] == 0) { continue; }
 
@@ -1339,7 +1390,7 @@ void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
             {
                for (int l=0; l<fes.Size(); ++l)
                {
-                  if (elmats(j,l)->Height() == 0) { continue; }
+                  if (!mask(j,l) || elmats(j,l)->Height() == 0) { continue; }
                   TransformDual(doftrans[j], doftrans[l], *elmats(j,l));
                   Grads(j,l)->AddSubMatrix(*vdofs[j], *vdofs[l],
                                            *elmats(j,l), skip_zeros);
@@ -1349,7 +1400,7 @@ void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
       }
    }
 
-   if (bnfi.Size())
+   if (MarkActiveGradientIntegrators(bnfi, mask, active))
    {
       // Which boundary attributes need to be processed?
       Array<int> bdr_attr_marker(mesh->bdr_attributes.Size() ?
@@ -1357,6 +1408,7 @@ void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
       bdr_attr_marker = 0;
       for (int k = 0; k < bnfi.Size(); k++)
       {
+         if (!active[k]) { continue; }
          if (bnfi_marker[k] == NULL)
          {
             bdr_attr_marker = 1;
@@ -1388,6 +1440,7 @@ void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
 
          for (int k = 0; k < bnfi.Size(); k++)
          {
+            if (!active[k]) { continue; }
             if (bnfi_marker[k] &&
                 (*bnfi_marker[k])[bdr_attr-1] == 0) { continue; }
 
@@ -1397,7 +1450,7 @@ void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
             {
                for (int l=0; l<fes.Size(); ++l)
                {
-                  if (elmats(j,l)->Height() == 0) { continue; }
+                  if (!mask(j,l) || elmats(j,l)->Height() == 0) { continue; }
                   TransformDual(doftrans[j], doftrans[l], *elmats(j,l));
                   Grads(j,l)->AddSubMatrix(*vdofs[j], *vdofs[l],
                                            *elmats(j,l), skip_zeros);
@@ -1407,13 +1460,14 @@ void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
       }
    }
 
-   if (fnfi.Size())
+   if (MarkActiveGradientIntegrators(fnfi, mask, active))
    {
       FaceElementTransformations *tr;
 
       for (int i = 0; i < mesh->GetNumFaces(); ++i)
       {
          tr = mesh->GetInteriorFaceTransformations(i);
+         if (!tr) { continue; }
 
          for (int s=0; s < fes.Size(); ++s)
          {
@@ -1429,12 +1483,13 @@ void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
 
          for (int k = 0; k < fnfi.Size(); ++k)
          {
+            if (!active[k]) { continue; }
             fnfi[k]->AssembleFaceGrad(fe, fe2, *tr, el_x_const, elmats);
             for (int j=0; j<fes.Size(); ++j)
             {
                for (int l=0; l<fes.Size(); ++l)
                {
-                  if (elmats(j,l)->Height() == 0) { continue; }
+                  if (!mask(j,l) || elmats(j,l)->Height() == 0) { continue; }
                   Grads(j,l)->AddSubMatrix(*vdofs[j], *vdofs[l],
                                            *elmats(j,l), skip_zeros);
                }
@@ -1443,7 +1498,7 @@ void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
       }
    }
 
-   if (bfnfi.Size())
+   if (MarkActiveGradientIntegrators(bfnfi, mask, active))
    {
       FaceElementTransformations *tr;
 
@@ -1453,6 +1508,7 @@ void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
       bdr_attr_marker = 0;
       for (int k = 0; k < bfnfi.Size(); ++k)
       {
+         if (!active[k]) { continue; }
          if (bfnfi_marker[k] == NULL)
          {
             bdr_attr_marker = 1;
@@ -1487,6 +1543,7 @@ void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
 
             for (int k = 0; k < bfnfi.Size(); ++k)
             {
+               if (!active[k]) { continue; }
                if (bfnfi_marker[k] &&
                    (*bfnfi_marker[k])[bdr_attr-1] == 0) { continue; }
                bfnfi[k]->AssembleFaceGrad(fe, fe2, *tr, el_x_const, elmats);
@@ -1494,7 +1551,7 @@ void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
                {
                   for (int j=0; j<fes.Size(); ++j)
                   {
-                     if (elmats(j,l)->Height() == 0) { continue; }
+                     if (!mask(j,l) || elmats(j,l)->Height() == 0) { continue; }
                      Grads(j,l)->AddSubMatrix(*vdofs[j], *vdofs[l],
                                               *elmats(j,l), skip_zeros);
                   }
@@ -1504,13 +1561,16 @@ void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
       }
    }
 
-   if (finalize && !Grads(0,0)->Finalized())
+   SetIntegratorGradientBlockMask(Array2D<int>());
+
+   if (finalize)
    {
       for (int i=0; i<fes.Size(); ++i)
       {
          for (int j=0; j<fes.Size(); ++j)
          {
-            Grads(i,j)->Finalize(skip_zeros);
+            if (mask(i,j) && !Grads(i,j)->Finalized())
+            { Grads(i,j)->Finalize(skip_zeros); }
          }
       }
    }
@@ -1529,11 +1589,21 @@ void BlockNonlinearForm::ComputeGradientBlocked(const BlockVector &bx,
 
 Operator &BlockNonlinearForm::GetGradient(const Vector &x) const
 {
+   Array2D<int> mask(fes.Size(), fes.Size());
+   mask = 1;
+   return GetGradient(x, mask);
+}
+
+Operator &BlockNonlinearForm::GetGradient(const Vector &x,
+                                         const Array2D<int> &mask) const
+{
    BlockVector bx(const_cast<Vector&>(x), block_trueOffsets);
    const BlockVector &pbx = Prolongate(bx);
 
-   ComputeGradientBlocked(pbx);
+   ComputeGradientBlocked(pbx, mask);
 
+   // The matrices of blocks that are not requested are left untouched, so a
+   // block returned earlier stays valid until it is requested again.
    Array2D<SparseMatrix *> mGrads(fes.Size(), fes.Size());
    mGrads = Grads;
    if (needs_prolongation)
@@ -1542,6 +1612,7 @@ Operator &BlockNonlinearForm::GetGradient(const Vector &x) const
       {
          for (int s2 = 0; s2 < fes.Size(); ++s2)
          {
+            if (!mask(s1,s2)) { continue; }
             delete cGrads(s1, s2);
             if (cP[s1] && cP[s2])
             {
@@ -1571,15 +1642,15 @@ Operator &BlockNonlinearForm::GetGradient(const Vector &x) const
       {
          for (int j = 0; j < fes.Size(); ++j)
          {
-            if (s == j)
+            if (s == j && mask(s,s))
             {
                mGrads(s, s)->EliminateRowCol((*ess_tdofs[s])[i],
                                              Matrix::DIAG_ONE);
             }
-            else
+            else if (s != j)
             {
-               mGrads(s, j)->EliminateRow((*ess_tdofs[s])[i]);
-               mGrads(j, s)->EliminateCol((*ess_tdofs[s])[i]);
+               if (mask(s,j)) { mGrads(s, j)->EliminateRow((*ess_tdofs[s])[i]); }
+               if (mask(j,s)) { mGrads(j, s)->EliminateCol((*ess_tdofs[s])[i]); }
             }
          }
       }
@@ -1591,7 +1662,7 @@ Operator &BlockNonlinearForm::GetGradient(const Vector &x) const
    {
       for (int j = 0; j < fes.Size(); ++j)
       {
-         BlockGrad->SetBlock(i, j, mGrads(i, j));
+         if (mask(i,j)) { BlockGrad->SetBlock(i, j, mGrads(i, j)); }
       }
    }
    return *BlockGrad;
