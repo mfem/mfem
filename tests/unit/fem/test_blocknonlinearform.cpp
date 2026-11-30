@@ -106,6 +106,57 @@ public:
       elvec[1]->SetSize(elmat.Height());
       elmat.Mult(*elfun[0], *elvec[1]);
    }
+
+   void AssemblePA(const Array<const FiniteElementSpace*> &fes) override
+   {
+      grad.AssemblePA(*fes[0], *fes[1]);
+   }
+
+   void AddMultPA(const MultiVector &x, MultiVector &y) const override
+   {
+      if (x[0].Size() > 0 && y[1].Size() > 0) { grad.AddMultPA(x[0], y[1]); }
+   }
+};
+
+// DGTraceIntegrator implemented as a BlockNonlinearFormIntegrator on interior
+// or boundary faces: reads only space 0 and writes only space 2, where space 2
+// is the same as space 0
+class DGTraceExample : public BlockNonlinearFormIntegrator
+{
+private:
+   VectorConstantCoefficient velocity;
+   DGTraceIntegrator dg;
+   DenseMatrix elmat;
+public:
+   DGTraceExample(const Vector &v) : velocity(v), dg(velocity, 1.0, 0.5) {}
+
+   void AssembleFaceVector(const Array<const FiniteElement *> &el1,
+                           const Array<const FiniteElement *> &el2,
+                           FaceElementTransformations &Tr,
+                           const Array<const Vector *> &elfun,
+                           const Array<Vector *> &elvect) override
+   {
+      dg.AssembleFaceMatrix(*el1[0], *el2[0], Tr, elmat);
+      elvect[2]->SetSize(elmat.Height());
+      elmat.Mult(*elfun[0], *elvect[2]);
+   }
+
+   void AssemblePAInteriorFaces(
+      const Array<const FiniteElementSpace*> &fes) override
+   {
+      dg.AssemblePAInteriorFaces(*fes[0]);
+   }
+
+   void AssemblePABoundaryFaces(
+      const Array<const FiniteElementSpace*> &fes) override
+   {
+      dg.AssemblePABoundaryFaces(*fes[0]);
+   }
+
+   void AddMultPA(const MultiVector &x, MultiVector &y) const override
+   {
+      if (x[0].Size() > 0 && y[2].Size() > 0) { dg.AddMultPA(x[0], y[2]); }
+   }
 };
 
 TEST_CASE("BlockNonlinearForm MultMV",
@@ -177,6 +228,64 @@ TEST_CASE("BlockNonlinearForm MultMV",
    }
    r -= ref_y;
    REQUIRE(r.Normlinf() == MFEM_Approx(0.0));
+}
+
+TEST_CASE("BlockNonlinearForm PA Mult",
+          "[BlockNonlinearForm][PartialAssembly]")
+{
+   // Compare legacy against PA computation, with domain, interior face, and
+   // boundary face integrators in the same form
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL, true);
+   const int dim = mesh.Dimension();
+
+   L2_FECollection dfec(1, dim, BasisType::GaussLobatto);
+   H1_FECollection vfec(1, dim);
+   FiniteElementSpace dfes(&mesh, &dfec);
+   FiniteElementSpace vfes(&mesh, &vfec, dim);
+   Array<FiniteElementSpace *> fes({&dfes, &vfes, &dfes});
+
+   Vector velocity({1.0, 2.0});
+   Array<int> bdr_marker(mesh.bdr_attributes.Max());
+   bdr_marker = 0;
+   bdr_marker[0] = 1;
+
+   BlockNonlinearForm form_legacy(fes), form_pa(fes);
+   form_pa.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+   for (BlockNonlinearForm *form : {&form_legacy, &form_pa})
+   {
+      form->AddDomainIntegrator(new MixedExample);
+      form->AddInteriorFaceIntegrator(new DGTraceExample(velocity));
+      form->AddBdrFaceIntegrator(new DGTraceExample(velocity), bdr_marker);
+   }
+   form_pa.Setup();
+
+   const Array<int> &offsets = form_legacy.GetBlockTrueOffsets();
+   BlockVector x(offsets), y_legacy(offsets), y_pa(offsets);
+   x.Randomize();
+
+   // Full Mult
+   form_legacy.Mult(x, y_legacy);
+   form_pa.Mult(x, y_pa);
+   REQUIRE(y_legacy.Normlinf() > 0.0);
+   REQUIRE(y_pa.Normlinf() > 0.0);
+   y_pa -= y_legacy;
+   REQUIRE(y_pa.Normlinf() == MFEM_Approx(0.0));
+
+   // MultMV with only input block 0 given, and all output blocks requested
+   MultiVector x_mv(3), y_mv_legacy(3), y_mv_pa(3);
+   x_mv.MakeRef(0, static_cast<const Vector &>(x.GetBlock(0)));
+   for (int s = 0; s < 3; s++)
+   {
+      y_mv_legacy.MakeRef(s, y_legacy.GetBlock(s));
+      y_mv_pa.MakeRef(s, y_pa.GetBlock(s));
+   }
+   form_legacy.MultMV(x_mv, y_mv_legacy);
+   form_pa.MultMV(x_mv, y_mv_pa);
+   REQUIRE(y_legacy.Normlinf() > 0.0);
+   REQUIRE(y_pa.Normlinf() > 0.0);
+   y_pa -= y_legacy;
+   REQUIRE(y_pa.Normlinf() == MFEM_Approx(0.0));
 }
 
 #ifdef MFEM_USE_MPI
@@ -381,6 +490,66 @@ TEST_CASE("ParBlockNonlinearForm MultMV",
       r -= ref_y;
       REQUIRE(r.Normlinf() == MFEM_Approx(0.0));
    }
+}
+
+TEST_CASE("ParBlockNonlinearForm PA Mult",
+          "[Parallel], [ParBlockNonlinearForm], [PartialAssembly]")
+{
+   // Compare legacy against PA computation, with domain, interior face, and
+   // boundary face integrators in the same form
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL, true);
+   ParMesh pmesh(MPI_COMM_WORLD, mesh);
+   mesh.Clear();
+   const int dim = pmesh.Dimension();
+
+   L2_FECollection dfec(1, dim, BasisType::GaussLobatto);
+   H1_FECollection vfec(1, dim);
+   ParFiniteElementSpace dfes(&pmesh, &dfec);
+   ParFiniteElementSpace vfes(&pmesh, &vfec, dim);
+   Array<ParFiniteElementSpace *> fes({&dfes, &vfes, &dfes});
+
+   Vector velocity({1.0, 2.0});
+   Array<int> bdr_marker(pmesh.bdr_attributes.Max());
+   bdr_marker = 0;
+   bdr_marker[0] = 1;
+
+   ParBlockNonlinearForm form_legacy(fes), form_pa(fes);
+   form_pa.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+   for (ParBlockNonlinearForm *form : {&form_legacy, &form_pa})
+   {
+      form->AddDomainIntegrator(new MixedExample);
+      form->AddInteriorFaceIntegrator(new DGTraceExample(velocity));
+      form->AddBdrFaceIntegrator(new DGTraceExample(velocity), bdr_marker);
+   }
+   form_pa.Setup();
+
+   const Array<int> &offsets = form_legacy.GetBlockTrueOffsets();
+   BlockVector x(offsets), y_legacy(offsets), y_pa(offsets);
+   x.Randomize();
+
+   // Full Mult
+   form_legacy.Mult(x, y_legacy);
+   form_pa.Mult(x, y_pa);
+   REQUIRE(y_legacy.Normlinf() > 0.0);
+   REQUIRE(y_pa.Normlinf() > 0.0);
+   y_pa -= y_legacy;
+   REQUIRE(y_pa.Normlinf() == MFEM_Approx(0.0));
+
+   // MultMV with only input block 0 given, and all output blocks requested
+   MultiVector x_mv(3), y_mv_legacy(3), y_mv_pa(3);
+   x_mv.MakeRef(0, static_cast<const Vector &>(x.GetBlock(0)));
+   for (int s = 0; s < 3; s++)
+   {
+      y_mv_legacy.MakeRef(s, y_legacy.GetBlock(s));
+      y_mv_pa.MakeRef(s, y_pa.GetBlock(s));
+   }
+   form_legacy.MultMV(x_mv, y_mv_legacy);
+   form_pa.MultMV(x_mv, y_mv_pa);
+   REQUIRE(y_legacy.Normlinf() > 0.0);
+   REQUIRE(y_pa.Normlinf() > 0.0);
+   y_pa -= y_legacy;
+   REQUIRE(y_pa.Normlinf() == MFEM_Approx(0.0));
 }
 #endif
 
