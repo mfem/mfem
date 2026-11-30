@@ -113,7 +113,7 @@ static void VerifyJvpVjp(DifferentiableOperator &F,
            MFEM_Approx(InnerProduct(comm, dY_star, dY)));
 
    // The same derivatives sharing one state give the same results.
-   const auto [dGu, dGv] = F.GetDerivatives({ U, V }, state, true);
+   const auto dG = F.GetDerivatives({ U, V }, state, true);
    Vector y(tvsize);
    MultiVector my{ y };
    auto same = [&](const Vector &expected)
@@ -121,6 +121,9 @@ static void VerifyJvpVjp(DifferentiableOperator &F,
       y -= expected;
       REQUIRE(y.Normlinf() == MFEM_Approx(0.0));
    };
+
+   // Get the individual derivative operators from the array.
+   const auto &[dGu, dGv] = dG;
    dGu->Mult(dX, my);
    same(dU);
    dGv->Mult(dY, my);
@@ -128,6 +131,19 @@ static void VerifyJvpVjp(DifferentiableOperator &F,
    dGu->MultTranspose(mdZ_star, my);
    same(dX_star);
    dGv->MultTranspose(mdZ_star, my);
+   same(dY_star);
+
+   // Applied together, they give the same results.
+
+   Vector yv(tvsize);
+   MultiVector myv{ yv };
+   F.Mult(dG, { &dX, &dY }, { &my, &myv });
+   same(dU);
+   y = yv;
+   same(dV);
+   F.MultTranspose(dG, mdZ_star, { &my, &myv });
+   same(dX_star);
+   y = yv;
    same(dY_star);
 }
 
