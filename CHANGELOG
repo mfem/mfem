@@ -22,6 +22,9 @@ GPU computing
   HypreParVector wrapped the host data of hypre as debug host memory, so that
   a device access could protect unrelated data on the same host page.
 
+- Fixed the Umpire device memory types, which allocated on the device 0 when
+  the configured device was another one.
+
 Discretization improvements
 ---------------------------
 - Fixed H1 transfer in L2ProjectionGridTransfer on non-conforming meshes in
@@ -44,10 +47,19 @@ Discretization improvements
 
 Meshing improvements
 --------------------
+- Improved uniform refinement of meshes containing pyramids by supporting
+  children with different geometries. Updated finite element space and grid
+  transfer operations to handle the resulting pyramid and tetrahedron elements.
+
 - Fixed the essential DOFs on interior boundaries of 2D non-conforming meshes
   refined on one side only: on parallel meshes, the edges on the unrefined side
   of essential boundaries were not essential, and on serial meshes, those of
   all interior boundaries were.
+- Fixed deadlocks and corrupted face neighbor data in
+  ParMesh::ExchangeFaceNbrData on 3D parallel non-conforming meshes where only
+  some ranks have face neighbors with triangular faces. The face neighbor
+  orientations are now exchanged on all 3D non-conforming meshes, so, as for
+  conforming meshes, ExchangeFaceNbrData must be called on all ranks.
 
 - NURBS mesh HDF5 file I/O is now supported, by using mesh-explorer (option 'S')
   or Mesh::SaveNURBSHDF5 for writing and the usual Mesh constructors or loaders
@@ -93,12 +105,19 @@ Miscellaneous
   column so the inner loop vectorizes. This roughly doubles the speed of full
   assembly for DiffusionIntegrator at higher orders.
 
+- Fixed marked PA/EA diagonal assembly erasing earlier integrator contributions
+  and EA boundary assembly double-counting contributions from reused scratch
+  storage.
+
 - Fixed a bug in the Method of Moving Asymptotes (MMA) solver that would cause
   failure if an MPI rank had no design parameters (aka decision variables).
   Also plugged a MPI communicator leak that would cause memory leaks.
 
-- Removes the SidreDataCollection class from MFEM in favor of the
+- Removed the SidreDataCollection class from MFEM in favor of the
   MFEMSidreDataCollection class in the Axom library (https://github.com/llnl/axom).
+
+- Added DenseMatrixStack for storing stacks of dense matrices with
+  layer-specific dimensions, including rectangular local operators.
 
 
 Version 4.10, released on Sep 1, 2026
