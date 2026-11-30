@@ -427,6 +427,12 @@ Discretization improvements
   examples ex41 and ex41p demonstrating IMEX DG/CG discretizations of the
   convection–diffusion equation, with ex41p using DG LOR preconditioning.
 
+- Added LORBase::UseSubelementGaussQuadrature, which integrates the batched and
+  legacy LOR discretizations of ND spaces with the 2-point Gauss-Legendre rule
+  on each subelement instead of the vertex rule, so that variable coefficients
+  are sampled inside each subelement. Also available through the
+  LORSolver<HypreAMS> constructor.
+
 Meshing improvements
 --------------------
 - The TMOP kernel hierarchy has been restructured to reduce compilation time.
