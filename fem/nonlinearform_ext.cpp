@@ -391,8 +391,10 @@ void PABlockNonlinearFormExtension::SetupRestrictionOperators()
          int_face_restrict_lex[s] = fes[s]->GetFaceRestriction(
                                        ElementDofOrdering::LEXICOGRAPHIC,
                                        FaceType::Interior);
-         int_face_X[s].SetSize(int_face_restrict_lex[s]->Height(), Device::GetMemoryType());
-         int_face_Y[s].SetSize(int_face_restrict_lex[s]->Height(), Device::GetMemoryType());
+         int_face_X[s].SetSize(int_face_restrict_lex[s]->Height(),
+                               Device::GetMemoryType());
+         int_face_Y[s].SetSize(int_face_restrict_lex[s]->Height(),
+                               Device::GetMemoryType());
          int_face_Y[s].UseDevice(true); // ensure 'int_face_Y = 0.0' is on device
       }
 
@@ -401,8 +403,10 @@ void PABlockNonlinearFormExtension::SetupRestrictionOperators()
          bdr_face_restrict_lex[s] = fes[s]->GetFaceRestriction(
                                        ElementDofOrdering::LEXICOGRAPHIC,
                                        FaceType::Boundary);
-         bdr_face_X[s].SetSize(bdr_face_restrict_lex[s]->Height(), Device::GetMemoryType());
-         bdr_face_Y[s].SetSize(bdr_face_restrict_lex[s]->Height(), Device::GetMemoryType());
+         bdr_face_X[s].SetSize(bdr_face_restrict_lex[s]->Height(),
+                               Device::GetMemoryType());
+         bdr_face_Y[s].SetSize(bdr_face_restrict_lex[s]->Height(),
+                               Device::GetMemoryType());
          bdr_face_Y[s].UseDevice(true); // ensure 'bdr_face_Y = 0.0' is on device
 
          bdr_face_attributes = &fes[s]->GetMesh()->GetBdrFaceAttributes();
