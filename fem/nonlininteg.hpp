@@ -203,6 +203,41 @@ public:
                                  const Array<const Vector *> &elfun,
                                  const Array2D<DenseMatrix *> &elmats);
 
+   /// Method defining partial assembly.
+   /** The result of the partial assembly is stored internally so that it can be
+       used later in the methods AddMultPA(). The array @a fes contains one
+       FiniteElementSpace per block. */
+   virtual void AssemblePA(const Array<const FiniteElementSpace*> &fes);
+
+   /// Method defining partial assembly on the interior faces of @a fes.
+   /** The result of the partial assembly is stored internally so that it can be
+       used later in the methods AddMultPA(). The array @a fes contains one
+       FiniteElementSpace per block. */
+   virtual void AssemblePAInteriorFaces(
+      const Array<const FiniteElementSpace*> &fes);
+
+   /// Method defining partial assembly on the boundary faces of @a fes.
+   /** The result of the partial assembly is stored internally so that it can be
+       used later in the methods AddMultPA(). The array @a fes contains one
+       FiniteElementSpace per block. */
+   virtual void AssemblePABoundaryFaces(
+      const Array<const FiniteElementSpace*> &fes);
+
+   /// Method for partially assembled action.
+   /** Perform the action of integrator on the input @a x and add the result to
+       the output @a y. Both @a x and @a y are MultiVector%s with one block per
+       FiniteElementSpace, where each block is an E-vector (element or face,
+       depending on how the integrator was added to the form).
+
+       A block @a x[i] of size zero indicates that the i-th input block was not
+       provided. A block @a y[i] of size zero indicates that the i-th output
+       block was not requested and should not be computed.
+
+       This method can be called only after the method AssemblePA(),
+       AssemblePAInteriorFaces(), or AssemblePABoundaryFaces() has been
+       called. */
+   virtual void AddMultPA(const MultiVector &x, MultiVector &y) const;
+
    virtual ~BlockNonlinearFormIntegrator() { }
 };
 

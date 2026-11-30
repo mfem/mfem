@@ -178,6 +178,34 @@ real_t BlockNonlinearFormIntegrator::GetElementEnergy(
    return 0.0;
 }
 
+void BlockNonlinearFormIntegrator::AssemblePA(
+   const Array<const FiniteElementSpace*> &)
+{
+   mfem_error ("BlockNonlinearFormIntegrator::AssemblePA"
+               " is not overloaded!");
+}
+
+void BlockNonlinearFormIntegrator::AssemblePAInteriorFaces(
+   const Array<const FiniteElementSpace*> &)
+{
+   mfem_error ("BlockNonlinearFormIntegrator::AssemblePAInteriorFaces"
+               " is not overloaded!");
+}
+
+void BlockNonlinearFormIntegrator::AssemblePABoundaryFaces(
+   const Array<const FiniteElementSpace*> &)
+{
+   mfem_error ("BlockNonlinearFormIntegrator::AssemblePABoundaryFaces"
+               " is not overloaded!");
+}
+
+void BlockNonlinearFormIntegrator::AddMultPA(const MultiVector &,
+                                             MultiVector &) const
+{
+   mfem_error ("BlockNonlinearFormIntegrator::AddMultPA"
+               " is not overloaded!");
+}
+
 
 real_t InverseHarmonicModel::EvalW(const DenseMatrix &J) const
 {
