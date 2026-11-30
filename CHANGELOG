@@ -45,6 +45,9 @@ Discretization improvements
 - Added class VectorQuadratureSpace that represents a vector (multi-component)
   version of the scalar (single-component) class QuadratureSpaceBase.
 
+- Added nonlinear interior and boundary face integrator partial assembly
+  support for (Par)NonlinearForm::Mult.
+
 Meshing improvements
 --------------------
 - Improved uniform refinement of meshes containing pyramids by supporting
