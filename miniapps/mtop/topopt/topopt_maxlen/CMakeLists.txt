@@ -59,8 +59,7 @@ set(_topopt_maxlen_apps
   ElastTopOpt_std
   ElastTopOpt_pnorm
   ElastTopOpt_ctpnorm
-  ElastTopOpt_3d
-  DiffuTopOpt)
+  ElastTopOpt_3d)
 
 foreach(_app IN LISTS _topopt_maxlen_apps)
   add_executable(${_app} "${_app}.cpp")

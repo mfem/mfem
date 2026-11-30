@@ -310,10 +310,18 @@ public:
 //    P(T) = ( 1/|Ω| ∫ |T|^p dx )^{1/p}            P ≤ max|T|,   P → max|T| as p → ∞
 //    dP/dT_i = P^{1−p} / |Ω| ∫ |T|^{p−1} sgn(T) φ_i dx
 //
+// Evaluated with a fixed scale s > 0 (the driver passes s = T_max), which is
+// algebraically identical but keeps every power O(1) instead of O(T^p):
+//    P       = s ( 1/|Ω| ∫ |T/s|^p dx )^{1/p}
+//    dP/dT_i = (P/s)^{1−p} / |Ω| ∫ |T/s|^{p−1} sgn(T) φ_i dx
+//
 // T ≥ 0 by the maximum principle (q ≥ 0, T = 0 on the sink); |T| only guards
-// against small high-order undershoots.  |T|^p is a high-degree polynomial, so
-// both the value and the gradient use a rule of order ceil(p) * fe_order, unless
-// ir_order > 0 is given.
+// against small high-order undershoots.  |T|^p is a polynomial of degree
+// p * fe_order on each element.  By default (ir_order = 0) both the value and
+// the gradient use a rule of order ceil(p) * fe_order (exact on affine elements),
+// updated when p changes.  ir_order > 0 fixes the rule for all p: cost then no
+// longer grows with p, and P is the discrete aggregate over that fixed point set
+// (exact only for p * fe_order <= ir_order); value and gradient stay consistent.
 class TemperaturePNorm : public QuantityOfInterest
 {
 protected:
@@ -321,21 +329,23 @@ protected:
    ParFiniteElementSpace *fes;
    MPI_Comm comm;
    real_t p;
+   real_t s;                       // scale, P is evaluated through T/s
    int ir_order;
+   bool auto_ir_order;             // ir_order follows ceil(p) * fe_order
    real_t domain_volume;
 
-   // |T|^q sgn(T)^s  at a quadrature point
+   // |T/s|^q sgn(T)^signed  at a quadrature point
    class PowCoefficient : public Coefficient
    {
       GridFunction &T;
-      real_t q;
+      real_t q, s;
       bool signed_;
    public:
-      PowCoefficient(GridFunction &T_, real_t q_, bool signed__)
-         : T(T_), q(q_), signed_(signed__) { }
+      PowCoefficient(GridFunction &T_, real_t q_, real_t s_, bool signed__)
+         : T(T_), q(q_), s(s_), signed_(signed__) { }
       real_t Eval(ElementTransformation &Tr, const IntegrationPoint &ip) override
       {
-         const real_t t = T.GetValue(Tr, ip);
+         const real_t t = T.GetValue(Tr, ip) / s;
          const real_t v = std::pow(std::abs(t), q);
          return (signed_ && t < 0.0) ? -v : v;
       }
@@ -346,10 +356,10 @@ protected:
       return IntRules.Get(fes->GetFE(e)->GetGeomType(), ir_order);
    }
 
-   // global  ∫ |T|^p dx
+   // global  ∫ |T/s|^p dx
    real_t IntegratePow()
    {
-      PowCoefficient Tp(T, p, false);
+      PowCoefficient Tp(T, p, s, false);
       real_t loc = 0.0;
       for (int e = 0; e < fes->GetNE(); e++)
       {
@@ -368,12 +378,14 @@ protected:
    }
 
 public:
-   TemperaturePNorm(ParGridFunction &T_, real_t p_, int ir_order_ = 0)
-      : T(T_), fes(T_.ParFESpace()), comm(T_.ParFESpace()->GetComm()), p(p_)
+   TemperaturePNorm(ParGridFunction &T_, real_t p_, real_t scale = 1.0, int ir_order_ = 0)
+      : T(T_), fes(T_.ParFESpace()), comm(T_.ParFESpace()->GetComm()), p(p_), s(scale)
    {
       MFEM_VERIFY(p >= 1.0, "p-norm exponent must be >= 1");
-      ir_order = (ir_order_ > 0) ? ir_order_
-                 : (int)std::ceil(p) * fes->GetMaxElementOrder();
+      MFEM_VERIFY(s > 0.0, "p-norm scale must be > 0");
+      auto_ir_order = (ir_order_ <= 0);
+      ir_order = auto_ir_order ? (int)std::ceil(p) * fes->GetMaxElementOrder()
+                               : ir_order_;
 
       ConstantCoefficient one(1.0);
       ParLinearForm vol(fes);
@@ -386,14 +398,14 @@ public:
    // P(T) for the current T
    real_t Eval() override
    {
-      return std::pow(IntegratePow() / domain_volume, 1.0 / p);
+      return s * std::pow(IntegratePow() / domain_volume, 1.0 / p);
    }
 
    // dP/dT as a true-dof vector on T's space
    void GetGrad(Vector &dPdT) override
    {
       const real_t P = Eval();
-      PowCoefficient Tp1(T, p - 1.0, true);
+      PowCoefficient Tp1(T, p - 1.0, s, true);
 
       ParLinearForm lf(fes);
       // a single rule for all elements (one element type in this mesh)
@@ -403,9 +415,144 @@ public:
 
       dPdT.SetSize(fes->GetTrueVSize());
       dPdT = *v;
-      dPdT *= (P > 0.0) ? std::pow(P, 1.0 - p) / domain_volume : 0.0;
+      dPdT *= (P > 0.0) ? std::pow(P / s, 1.0 - p) / domain_volume : 0.0;
    }
 
    real_t GetDomainVolume() const { return domain_volume; }
    int GetIntRuleOrder() const { return ir_order; }
+   real_t GetExponent() const { return p; }
+
+   // change p (continuation); the default rule order follows ceil(p) * fe_order
+   void SetExponent(real_t p_)
+   {
+      MFEM_VERIFY(p_ >= 1.0, "p-norm exponent must be >= 1");
+      p = p_;
+      if (auto_ir_order) { ir_order = (int)std::ceil(p) * fes->GetMaxElementOrder(); }
+   }
+};
+
+// Kreisselmeier–Steinhauser (KS) aggregate of the temperature (volume-averaged):
+//
+//    KS(T) = T* + 1/β ln( 1/|Ω| ∫ exp(β (T − T*)) dx ),     β = β̂ / T_max
+//    dKS/dT_i = ∫ w φ_i dx,   w = exp(β (T − T*)) / ∫ exp(β (T − T*)) dx
+//
+// KS ≤ ess sup T and KS → ess sup T as β → ∞ (log-mean-exp, so it
+// underestimates the max, like the averaged p-norm).  β̂ is dimensionless: the
+// relative gap (max T − KS)/T_max scales like 1/β̂.  The shift T* (global max of
+// the true-dof values of T) cancels exactly; it only keeps exp() from
+// overflowing.  exp() is not a polynomial, so no rule is exact; by default
+// (ir_order = 0) a rule of order 4 * fe_order is used, ir_order > 0 sets it.
+// The rule does not depend on β̂.  SetBeta() changes β̂ (continuation).
+class TemperatureKS : public QuantityOfInterest
+{
+protected:
+   ParGridFunction &T;
+   ParFiniteElementSpace *fes;
+   MPI_Comm comm;
+   real_t beta;                    // dimensional, β = β̂ / T_max
+   real_t T_max;
+   int ir_order;                   // default 4 * fe_order
+   real_t domain_volume;
+
+   // exp(β (T − T*)) at a quadrature point
+   class ExpCoefficient : public Coefficient
+   {
+      GridFunction &T;
+      real_t beta, shift;
+   public:
+      ExpCoefficient(GridFunction &T_, real_t beta_, real_t shift_)
+         : T(T_), beta(beta_), shift(shift_) { }
+      real_t Eval(ElementTransformation &Tr, const IntegrationPoint &ip) override
+      {
+         return std::exp(beta * (T.GetValue(Tr, ip) - shift));
+      }
+   };
+
+   const IntegrationRule &GetRule(int e) const
+   {
+      return IntRules.Get(fes->GetFE(e)->GetGeomType(), ir_order);
+   }
+
+   // T* = global max of the true-dof values of T
+   real_t Shift() const
+   {
+      Vector T_tv;
+      T.GetTrueDofs(T_tv);
+      real_t loc = T_tv.Max(), glob;
+      MPI_Allreduce(&loc, &glob, 1, MPITypeMap<real_t>::mpi_type, MPI_MAX, comm);
+      return glob;
+   }
+
+   // global  ∫ exp(β (T − T*)) dx
+   real_t IntegrateExp(real_t shift)
+   {
+      ExpCoefficient E(T, beta, shift);
+      real_t loc = 0.0;
+      for (int e = 0; e < fes->GetNE(); e++)
+      {
+         ElementTransformation *Tr = fes->GetElementTransformation(e);
+         const IntegrationRule &ir = GetRule(e);
+         for (int k = 0; k < ir.GetNPoints(); k++)
+         {
+            const IntegrationPoint &ip = ir.IntPoint(k);
+            Tr->SetIntPoint(&ip);
+            loc += ip.weight * Tr->Weight() * E.Eval(*Tr, ip);
+         }
+      }
+      real_t glob;
+      MPI_Allreduce(&loc, &glob, 1, MPITypeMap<real_t>::mpi_type, MPI_SUM, comm);
+      return glob;
+   }
+
+public:
+   TemperatureKS(ParGridFunction &T_, real_t beta_hat, real_t T_max_, int ir_order_ = 0)
+      : T(T_), fes(T_.ParFESpace()), comm(T_.ParFESpace()->GetComm()),
+        beta(beta_hat / T_max_), T_max(T_max_)
+   {
+      MFEM_VERIFY(beta_hat > 0.0 && T_max > 0.0, "KS needs beta > 0 and T_max > 0");
+      ir_order = (ir_order_ > 0) ? ir_order_ : 4 * fes->GetMaxElementOrder();
+
+      ConstantCoefficient one(1.0);
+      ParLinearForm vol(fes);
+      vol.AddDomainIntegrator(new DomainLFIntegrator(one));
+      vol.Assemble();
+      ParGridFunction ones(fes);  ones = 1.0;
+      domain_volume = vol(ones);   // ParLinearForm::operator() is global
+   }
+
+   // KS(T) for the current T
+   real_t Eval() override
+   {
+      const real_t shift = Shift();
+      return shift + std::log(IntegrateExp(shift) / domain_volume) / beta;
+   }
+
+   // dKS/dT as a true-dof vector on T's space
+   void GetGrad(Vector &dKSdT) override
+   {
+      const real_t shift = Shift();
+      const real_t Z = IntegrateExp(shift);
+      ExpCoefficient E(T, beta, shift);
+
+      ParLinearForm lf(fes);
+      // a single rule for all elements (one element type in this mesh)
+      lf.AddDomainIntegrator(new DomainLFIntegrator(E, &GetRule(0)));
+      lf.Assemble();
+      std::unique_ptr<HypreParVector> v(lf.ParallelAssemble());
+
+      dKSdT.SetSize(fes->GetTrueVSize());
+      dKSdT = *v;
+      dKSdT /= Z;
+   }
+
+   real_t GetDomainVolume() const { return domain_volume; }
+   int GetIntRuleOrder() const { return ir_order; }
+   real_t GetBetaHat() const { return beta * T_max; }
+
+   // change β̂ (continuation)
+   void SetBeta(real_t beta_hat)
+   {
+      MFEM_VERIFY(beta_hat > 0.0, "KS needs beta > 0");
+      beta = beta_hat / T_max;
+   }
 };

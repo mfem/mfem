@@ -1,0 +1,8 @@
+DiffuTopOpt
+DiffuMaxTemp
+DiffuMaxTemp_pnorm
+DiffuMaxTemp_ks
+*.o
+convergence*.csv
+checkpoints*
+ParaView*

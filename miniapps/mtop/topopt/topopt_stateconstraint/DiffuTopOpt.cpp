@@ -5,7 +5,7 @@
 
 #include "mfem.hpp"
 #include "DiffuTopOpt.hpp"
-#include "qoi.hpp"
+#include "../topopt_maxlen/qoi.hpp"
 #include "../../mma/MMA_MFEM.hpp"
 #include "../../mtop_solvers.hpp"
 #include "../../diffusion_mass_solver.hpp"
@@ -122,7 +122,7 @@ int main(int argc, char *argv[])
 
     // 4. Define finite element collections and spaces
     H1_FECollection filter_fec(order, dim);
-    H1_FECollection control_fec(order-1, dim, BasisType::GaussLobatto);
+    L2_FECollection control_fec(order-1, dim, BasisType::GaussLobatto);
 
     ParFiniteElementSpace filter_fes(&pmesh, &filter_fec);
     ParFiniteElementSpace control_fes(&pmesh, &control_fec);
