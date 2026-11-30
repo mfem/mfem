@@ -3263,19 +3263,17 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
          tspec_fesv->GetElementVDofs(e_id, dofs);
          tspec.GetSubVector(dofs, tspec_vals);
 
-         DenseMatrix grad_e_c1(ndofs, dim),
-                     grad_e_c2(ndofs, dim),
-                     grad_e_c3(ndofs, dim);
-         Vector grad_ptr_c1(grad_e_c1.GetData(), ndofs*dim),
-                grad_ptr_c2(grad_e_c2.GetData(), ndofs*dim),
-                grad_ptr_c3(grad_e_c3.GetData(), ndofs*dim);
-
-         DenseMatrix grad_phys; // This will be (dof x dim, dof).
-         tspec_fe->ProjectGrad(*tspec_fe, Tpr, grad_phys);
+         DenseMatrix dshape_phys(ndofs, dim);
+         const NCMesh *ncmesh = tspec_fesv->GetMesh()->ncmesh;
+         const real_t size_reduction =
+            (sizeidx != -1 && ncmesh) ? ncmesh->GetElementSizeReduction(e_id) : 1.0;
 
          for (int i = 0; i < ir.GetNPoints(); i++)
          {
             const IntegrationPoint &ip = ir.IntPoint(i);
+            Tpr.SetIntPoint(&ip);
+            tspec_fe->CalcShape(ip, shape);
+            tspec_fe->CalcPhysDShape(Tpr, dshape_phys);
             DenseMatrix Jtrcomp_s(Jtrcomp.GetData(0 + 4*i), dim, dim); // size
             DenseMatrix Jtrcomp_d(Jtrcomp.GetData(1 + 4*i), dim, dim); // aspect-ratio
             DenseMatrix Jtrcomp_q(Jtrcomp.GetData(2 + 4*i), dim, dim); // skew
@@ -3286,16 +3284,19 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
             {
                par_vals.SetDataAndSize(tspec_vals.GetData()+sizeidx*ndofs, ndofs);
 
-               grad_phys.Mult(par_vals, grad_ptr_c1);
                Vector grad_q(dim);
-               tspec_fe->CalcShape(ip, shape);
-               grad_e_c1.MultTranspose(shape, grad_q);
+               dshape_phys.MultTranspose(par_vals, grad_q);
 
-               const real_t min_size = par_vals.Min();
+               real_t min_size = par_vals.Min();
+               if (lim_min_size > 0.) { min_size = lim_min_size; }
                MFEM_VERIFY(min_size > 0.0,
                            "Non-positive size propagated in the target definition.");
-               const real_t size = std::max(shape * par_vals, min_size);
-               real_t dz_dsize = (1./dim)*pow(size, 1./dim - 1.);
+               const real_t size_q = shape * par_vals;
+               const real_t size = std::max(size_q, min_size) / size_reduction;
+               // Size chain rule: dz/ds for z = (max(s,s_min)/r)^(1/dim),
+               // with s = size_q and r = size_reduction. Zero below the floor.
+               const real_t dz_dsize = (size_q > min_size) ?
+                                       (1./dim)*pow(size, 1./dim - 1.) / size_reduction : 0.0;
 
                Mult(Jtrcomp_q, Jtrcomp_d, work1); // Q*D
                Mult(Jtrcomp_r, work1, work2);     // R*Q*D
@@ -3317,10 +3318,8 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
                   par_vals.SetDataAndSize(tspec_vals.GetData()+
                                           aspectratioidx*ndofs, ndofs);
 
-                  grad_phys.Mult(par_vals, grad_ptr_c1);
                   Vector grad_q(dim);
-                  tspec_fe->CalcShape(ip, shape);
-                  grad_e_c1.MultTranspose(shape, grad_q);
+                  dshape_phys.MultTranspose(par_vals, grad_q);
 
                   const real_t aspectratio = shape * par_vals;
                   dD_rho = 0.;
@@ -3346,14 +3345,10 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
                   par_vals_c2.SetDataAndSize(par_vals.GetData()+ndofs, ndofs);
                   par_vals_c3.SetDataAndSize(par_vals.GetData()+2*ndofs, ndofs);
 
-                  grad_phys.Mult(par_vals_c1, grad_ptr_c1);
-                  grad_phys.Mult(par_vals_c2, grad_ptr_c2);
-                  grad_phys.Mult(par_vals_c3, grad_ptr_c3);
                   Vector grad_q1(dim), grad_q2(dim), grad_q3(dim);
-                  tspec_fe->CalcShape(ip, shape);
-                  grad_e_c1.MultTranspose(shape, grad_q1);
-                  grad_e_c2.MultTranspose(shape, grad_q2);
-                  grad_e_c3.MultTranspose(shape, grad_q3);
+                  dshape_phys.MultTranspose(par_vals_c1, grad_q1);
+                  dshape_phys.MultTranspose(par_vals_c2, grad_q2);
+                  dshape_phys.MultTranspose(par_vals_c3, grad_q3);
 
                   const real_t rho1 = shape * par_vals_c1;
                   const real_t rho2 = shape * par_vals_c2;
@@ -3387,10 +3382,8 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
                   par_vals.SetDataAndSize(tspec_vals.GetData()+
                                           skewidx*ndofs, ndofs);
 
-                  grad_phys.Mult(par_vals, grad_ptr_c1);
                   Vector grad_q(dim);
-                  tspec_fe->CalcShape(ip, shape);
-                  grad_e_c1.MultTranspose(shape, grad_q);
+                  dshape_phys.MultTranspose(par_vals, grad_q);
 
                   const real_t skew = shape * par_vals;
 
@@ -3417,14 +3410,10 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
                   par_vals_c2.SetDataAndSize(par_vals.GetData()+ndofs, ndofs);
                   par_vals_c3.SetDataAndSize(par_vals.GetData()+2*ndofs, ndofs);
 
-                  grad_phys.Mult(par_vals_c1, grad_ptr_c1);
-                  grad_phys.Mult(par_vals_c2, grad_ptr_c2);
-                  grad_phys.Mult(par_vals_c3, grad_ptr_c3);
                   Vector grad_q1(dim), grad_q2(dim), grad_q3(dim);
-                  tspec_fe->CalcShape(ip, shape);
-                  grad_e_c1.MultTranspose(shape, grad_q1);
-                  grad_e_c2.MultTranspose(shape, grad_q2);
-                  grad_e_c3.MultTranspose(shape, grad_q3);
+                  dshape_phys.MultTranspose(par_vals_c1, grad_q1);
+                  dshape_phys.MultTranspose(par_vals_c2, grad_q2);
+                  dshape_phys.MultTranspose(par_vals_c3, grad_q3);
 
                   const real_t phi12  = shape * par_vals_c1;
                   const real_t phi13  = shape * par_vals_c2;
@@ -3465,10 +3454,8 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
                   par_vals.SetDataAndSize(tspec_vals.GetData()+
                                           orientationidx*ndofs, ndofs);
 
-                  grad_phys.Mult(par_vals, grad_ptr_c1);
                   Vector grad_q(dim);
-                  tspec_fe->CalcShape(ip, shape);
-                  grad_e_c1.MultTranspose(shape, grad_q);
+                  dshape_phys.MultTranspose(par_vals, grad_q);
 
                   const real_t theta = shape * par_vals;
                   dR_theta(0,0) = -sin(theta);
@@ -3494,14 +3481,10 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
                   par_vals_c2.SetDataAndSize(par_vals.GetData()+ndofs, ndofs);
                   par_vals_c3.SetDataAndSize(par_vals.GetData()+2*ndofs, ndofs);
 
-                  grad_phys.Mult(par_vals_c1, grad_ptr_c1);
-                  grad_phys.Mult(par_vals_c2, grad_ptr_c2);
-                  grad_phys.Mult(par_vals_c3, grad_ptr_c3);
                   Vector grad_q1(dim), grad_q2(dim), grad_q3(dim);
-                  tspec_fe->CalcShape(ip, shape);
-                  grad_e_c1.MultTranspose(shape, grad_q1);
-                  grad_e_c2.MultTranspose(shape, grad_q2);
-                  grad_e_c3.MultTranspose(shape, grad_q3);
+                  dshape_phys.MultTranspose(par_vals_c1, grad_q1);
+                  dshape_phys.MultTranspose(par_vals_c2, grad_q2);
+                  dshape_phys.MultTranspose(par_vals_c3, grad_q3);
 
                   const real_t theta = shape * par_vals_c1;
                   const real_t psi   = shape * par_vals_c2;
@@ -4792,6 +4775,11 @@ void TMOP_Integrator::AssembleElementVectorExact(const FiniteElement &el,
    Vector d_detW_dx(dim);
    Vector d_Winv_dx(dim);
    Vector trace_Winv_dW_dx(dim);
+   DenseMatrix adapt_lim_grad_log_detW;
+   if (exact_action && integ_over_target && adapt_lim_gf.Size() > 0)
+   {
+      adapt_lim_grad_log_detW.SetSize(dim, nqp);
+   }
 
    for (int q = 0; q < nqp; q++)
    {
@@ -4825,6 +4813,10 @@ void TMOP_Integrator::AssembleElementVectorExact(const FiniteElement &el,
             d_detW_dx(d) = dwdx.Trace();
          }
          trace_Winv_dW_dx = d_detW_dx; // Tr[Winv*dW/dx], saved for limiting.
+         if (adapt_lim_grad_log_detW.Width() > 0)
+         {
+            adapt_lim_grad_log_detW.SetCol(q, trace_Winv_dW_dx);
+         }
          // The det(W) factor is present only when integrating over the target.
          if (integ_over_target) { d_detW_dx *= weight_m*metric->EvalW(Jpt); }
          else { d_detW_dx = 0.0; }
@@ -4883,7 +4875,12 @@ void TMOP_Integrator::AssembleElementVectorExact(const FiniteElement &el,
       }
    }
 
-   if (adapt_lim_gf.Size() > 0) { AssembleElemVecAdaptLim(el, *Tpr, ir, weights, PMatO); }
+   if (adapt_lim_gf.Size() > 0)
+   {
+      AssembleElemVecAdaptLim(el, *Tpr, ir, weights, PMatO,
+                              adapt_lim_grad_log_detW.Width() > 0 ?
+                              &adapt_lim_grad_log_detW : nullptr);
+   }
    if (surf_fit_gf || surf_fit_pos) { AssembleElemVecSurfFit(el, *Tpr, PMatO); }
 
    delete Tpr;
@@ -5023,7 +5020,8 @@ void TMOP_Integrator::AssembleElemVecAdaptLim(const FiniteElement &el,
                                               IsoparametricTransformation &Tpr,
                                               const IntegrationRule &ir,
                                               const Vector &weights,
-                                              DenseMatrix &mat)
+                                              DenseMatrix &mat,
+                                              const DenseMatrix *grad_log_detW)
 {
    const int dof = el.GetDof(), dim = el.GetDim(), nqp = weights.Size();
    const int nal = adapt_lim_coeff.Size();
@@ -5060,11 +5058,22 @@ void TMOP_Integrator::AssembleElemVecAdaptLim(const FiniteElement &el,
          el.CalcShape(ip, shape);
          el_f.CalcShape(ip, shape_f);
 
-         adapt_lim_gf_grad_e.MultTranspose(shape_f, adapt_lim_gf_grad_q);
-         adapt_lim_gf_grad_q *= 2.0 * (adapt_lim_gf_q(q) - adapt_lim_gf0_q(q)) /
-                                delta2;
-         adapt_lim_gf_grad_q *=
+         const real_t diff = adapt_lim_gf_q(q) - adapt_lim_gf0_q(q);
+         const real_t lim_w =
             weights(q) * lim_normal * adapt_lim_coeff[c]->Eval(Tpr, ip);
+         const real_t lim_factor = lim_w * diff / delta2;
+         // Field term: 2*lim_w*diff/delta2 * grad(z), z = adapt_lim_gf[c].
+         adapt_lim_gf_grad_e.MultTranspose(shape_f, adapt_lim_gf_grad_q);
+         adapt_lim_gf_grad_q *= 2.0 * lim_factor;
+         if (grad_log_detW)
+         {
+            // Target-weight term: lim_w*diff^2/delta2 * grad(log(det(W))).
+            const real_t energy_w = lim_factor * diff;
+            for (int d = 0; d < dim; d++)
+            {
+               adapt_lim_gf_grad_q(d) += energy_w * (*grad_log_detW)(d, q);
+            }
+         }
 
          AddMultVWt(shape, adapt_lim_gf_grad_q, mat);
       }

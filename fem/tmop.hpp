@@ -2179,10 +2179,13 @@ protected:
                               ElementTransformation &T,
                               const Vector &d_el, DenseMatrix &elmat);
 
+   // Optional grad_log_detW(d,q) supplies Tr[W^{-1} dW/dx_d] for exact action
+   // when integrating over the target.
    void AssembleElemVecAdaptLim(const FiniteElement &el,
                                 IsoparametricTransformation &Tpr,
                                 const IntegrationRule &ir,
-                                const Vector &weights, DenseMatrix &mat);
+                                const Vector &weights, DenseMatrix &mat,
+                                const DenseMatrix *grad_log_detW = nullptr);
    void AssembleElemGradAdaptLim(const FiniteElement &el,
                                  IsoparametricTransformation &Tpr,
                                  const IntegrationRule &ir,
