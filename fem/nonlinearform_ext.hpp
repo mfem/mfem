@@ -20,6 +20,8 @@ namespace mfem
 
 class NonlinearForm;
 class NonlinearFormIntegrator;
+class BlockNonlinearForm;
+class BlockNonlinearFormIntegrator;
 
 /** @brief Class extending the NonlinearForm class to support the different
     AssemblyLevel%s. */
@@ -169,6 +171,80 @@ public:
    }
 
    /// Called by NonlinearForm::Update() to reflect changes in the FE space.
+   void Update() override;
+};
+
+/** @brief Class extending the BlockNonlinearForm class to support the different
+    AssemblyLevel%s. */
+/** This class represents the action of the BlockNonlinearForm as an L-to-L
+    operator, i.e. both the input and output blocks are L-vectors
+    (GridFunction-size vectors), one per FiniteElementSpace. Essential boundary
+    conditions are NOT applied to the action of the operator. */
+class BlockNonlinearFormExtension : public Operator
+{
+protected:
+   const BlockNonlinearForm *nlf; ///< Not owned
+
+public:
+   BlockNonlinearFormExtension(const BlockNonlinearForm*);
+
+   /// Assemble at the AssemblyLevel of the subclass.
+   virtual void Assemble() = 0;
+
+   /** @brief Called by BlockNonlinearForm::SetSpaces() to reflect changes in
+       the FE spaces. */
+   virtual void Update() = 0;
+};
+
+/// Data and methods for partially-assembled block nonlinear forms
+class PABlockNonlinearFormExtension : public BlockNonlinearFormExtension
+{
+protected:
+   mutable MultiVector xe, ye;
+   Array<const FiniteElementSpace*> fes;
+   const Array<BlockNonlinearFormIntegrator*> &dnfi;
+   const Array<BlockNonlinearFormIntegrator*> &fnfi;
+   const Array<BlockNonlinearFormIntegrator*> &bfnfi;
+   const Array<Array<int>*> &bfnfi_marker;
+   Array<const Operator*> elemR; // not owned
+   Array<const FaceRestriction*> int_face_restrict_lex; // not owned
+   Array<const FaceRestriction*> bdr_face_restrict_lex; // not owned
+   /// Attributes of all boundary faces, not owned.
+   const Array<int> *bdr_face_attributes;
+   mutable MultiVector int_face_X, int_face_Y; ///< Interior face E-vectors
+   mutable MultiVector bdr_face_X, bdr_face_Y; ///< Boundary face E-vectors
+   mutable MultiVector tmp_evec; ///< Work array
+
+   void SetupRestrictionOperators();
+
+public:
+   PABlockNonlinearFormExtension(const BlockNonlinearForm *nlf);
+
+   /**
+    * @brief Prepare the PABlockNonlinearFormExtension for evaluation with
+    * MultMV().
+    * @details This method must be called before the first call to MultMV(),
+    * when the mesh coordinates are changed, or some coefficients in the
+    * integrators need to be re-evaluated (this is
+    * BlockNonlinearFormIntegrator-dependent).
+    */
+   void Assemble() override;
+
+   /**
+    * @brief Perform the action of the PABlockNonlinearFormExtension.
+    * @details Blocks of input @a x and output @a y, are L-vectors.
+    */
+   void Mult(const Vector &x, Vector &y) const override;
+
+   /**
+    * @brief Perform the action of the PABlockNonlinearFormExtension.
+    * @details Blocks of input @a x and output @a y, are L-vectors. Blocks may
+    * be of zero size.
+    */
+   void MultMV(const MultiVector &x, MultiVector &y) const override;
+
+   /** @brief Called by BlockNonlinearForm::SetSpaces() to reflect changes in
+       the FE spaces. */
    void Update() override;
 };
 

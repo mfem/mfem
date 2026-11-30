@@ -334,4 +334,234 @@ void MFNonlinearFormExtension::Update()
    }
 }
 
+BlockNonlinearFormExtension::BlockNonlinearFormExtension(
+   const BlockNonlinearForm *nlf)
+   : Operator(nlf->GetBlockOffsets().Last()), nlf(nlf)
+{
+
+}
+
+void PABlockNonlinearFormExtension::Mult(const Vector &x, Vector &y) const
+{
+   const Array<int> &offsets = nlf->GetBlockOffsets();
+   const int nb = offsets.Size() - 1;
+
+   MultiVector mx(nb), my(nb);
+   for (int s = 0; s < nb; ++s)
+   {
+      const int size = offsets[s+1] - offsets[s];
+      // x is not modified, so const_cast is okay
+      mx.MakeRef(s, const_cast<Vector &>(x), offsets[s], size);
+      my.MakeRef(s, y, offsets[s], size);
+   }
+
+   MultMV(mx, my);
+   for (int s = 0; s < nb; ++s) { my[s].SyncAliasMemory(y); }
+}
+
+PABlockNonlinearFormExtension::PABlockNonlinearFormExtension(
+   const BlockNonlinearForm *nlf):
+   BlockNonlinearFormExtension(nlf),
+   dnfi(*nlf->GetDNFI()),
+   fnfi(nlf->GetInteriorFaceIntegrators()),
+   bfnfi(nlf->GetBdrFaceIntegrators()),
+   bfnfi_marker(nlf->GetBdrFaceIntegratorMarkers()),
+   bdr_face_attributes(nullptr)
+{
+   Update();
+}
+
+void PABlockNonlinearFormExtension::SetupRestrictionOperators()
+{
+   for (int s = 0; s < fes.Size(); ++s)
+   {
+      ElementDofOrdering ordering = GetEVectorOrdering(*fes[s]);
+      elemR[s] = fes[s]->GetElementRestriction(ordering);
+      if (elemR[s])
+      {
+         xe[s].SetSize(elemR[s]->Height(), Device::GetMemoryType());
+         ye[s].SetSize(elemR[s]->Height(), Device::GetMemoryType());
+         ye[s].UseDevice(true);
+      }
+
+      // Construct the face restriction operators only if the block nonlinear
+      // form has interior or boundary face integrators.
+      if (int_face_restrict_lex[s] == nullptr && fnfi.Size() > 0)
+      {
+         int_face_restrict_lex[s] = fes[s]->GetFaceRestriction(
+                                       ElementDofOrdering::LEXICOGRAPHIC,
+                                       FaceType::Interior);
+         int_face_X[s].SetSize(int_face_restrict_lex[s]->Height(), Device::GetMemoryType());
+         int_face_Y[s].SetSize(int_face_restrict_lex[s]->Height(), Device::GetMemoryType());
+         int_face_Y[s].UseDevice(true); // ensure 'int_face_Y = 0.0' is on device
+      }
+
+      if (bdr_face_restrict_lex[s] == nullptr && bfnfi.Size() > 0)
+      {
+         bdr_face_restrict_lex[s] = fes[s]->GetFaceRestriction(
+                                       ElementDofOrdering::LEXICOGRAPHIC,
+                                       FaceType::Boundary);
+         bdr_face_X[s].SetSize(bdr_face_restrict_lex[s]->Height(), Device::GetMemoryType());
+         bdr_face_Y[s].SetSize(bdr_face_restrict_lex[s]->Height(), Device::GetMemoryType());
+         bdr_face_Y[s].UseDevice(true); // ensure 'bdr_face_Y = 0.0' is on device
+
+         bdr_face_attributes = &fes[s]->GetMesh()->GetBdrFaceAttributes();
+      }
+   }
+}
+
+void PABlockNonlinearFormExtension::Assemble()
+{
+   MFEM_VERIFY(!DeviceCanUseCeed(),
+               "PABlockNonlinearFormExtension does not support libCEED");
+
+   SetupRestrictionOperators();
+
+   for (int i = 0; i < dnfi.Size(); ++i) { dnfi[i]->AssemblePA(fes); }
+   for (int i = 0; i < fnfi.Size(); ++i)
+   {
+      fnfi[i]->AssemblePAInteriorFaces(fes);
+   }
+   for (int i = 0; i < bfnfi.Size(); ++i)
+   {
+      bfnfi[i]->AssemblePABoundaryFaces(fes);
+   }
+}
+
+void PABlockNonlinearFormExtension::MultMV(const MultiVector &x,
+                                           MultiVector &y) const
+{
+   const int nb = fes.Size();
+
+   // Element E-vector blocks are sized only if the corresponding input block is
+   // provided, or the corresponding output block is requested.
+   for (int s = 0; s < nb; ++s)
+   {
+      ye[s] = 0.0;
+      xe[s].SetSize(x[s].Size() > 0 ? elemR[s]->Height() : 0);
+      ye[s].SetSize(y[s].Size() > 0 ? elemR[s]->Height() : 0);
+      if (x[s].Size() > 0) { elemR[s]->Mult(x[s], xe[s]); }
+   }
+   for (int i = 0; i < dnfi.Size(); ++i) { dnfi[i]->AddMultPA(xe, ye); }
+   for (int s = 0; s < nb; ++s)
+   {
+      if (y[s].Size() > 0) { elemR[s]->MultTranspose(ye[s], y[s]); }
+   }
+
+   if (fnfi.Size() > 0)
+   {
+      bool has_faces = false; // to be true if there are faces on this rank
+      for (int s = 0; s < nb; ++s)
+      {
+         const FaceRestriction &R = *int_face_restrict_lex[s];
+         int_face_X[s].SetSize(x[s].Size() > 0 ? R.Height() : 0);
+         int_face_Y[s].SetSize(y[s].Size() > 0 ? R.Height() : 0);
+         if (x[s].Size() > 0)
+         {
+            // See PABilinearFormExtension::MultInternal
+            const Vector *x_dg = &x[s];
+#ifdef MFEM_USE_MPI
+            ParGridFunction x_pgf;
+            if (auto *pfes = dynamic_cast<ParFiniteElementSpace*>(
+                                const_cast<FiniteElementSpace*>(fes[s])))
+            {
+               x_pgf.MakeRef(pfes, const_cast<Vector&>(x[s]), 0);
+               x_dg = &x_pgf;
+            }
+#endif // MFEM_USE_MPI
+            R.Mult(*x_dg, int_face_X[s]);
+         }
+         int_face_Y[s] = 0.0;
+         has_faces = has_faces || int_face_X[s].Size() > 0 ||
+                     int_face_Y[s].Size() > 0;
+      }
+
+      if (has_faces)
+      {
+         for (int i = 0; i < fnfi.Size(); ++i)
+         {
+            fnfi[i]->AddMultPA(int_face_X, int_face_Y);
+         }
+         for (int s = 0; s < nb; ++s)
+         {
+            if (y[s].Size() == 0) { continue; }
+            int_face_restrict_lex[s]->AddMultTransposeInPlace(int_face_Y[s],
+                                                              y[s]);
+         }
+      }
+   }
+
+   if (bfnfi.Size() > 0)
+   {
+      bool has_faces = false;
+      for (int s = 0; s < nb; ++s)
+      {
+         const FaceRestriction &R = *bdr_face_restrict_lex[s];
+         bdr_face_X[s].SetSize(x[s].Size() > 0 ? R.Height() : 0);
+         bdr_face_Y[s].SetSize(y[s].Size() > 0 ? R.Height() : 0);
+         if (x[s].Size() > 0) { R.Mult(x[s], bdr_face_X[s]); }
+         bdr_face_Y[s] = 0.0;
+         has_faces = has_faces || bdr_face_X[s].Size() > 0 ||
+                     bdr_face_Y[s].Size() > 0;
+      }
+
+      if (has_faces)
+      {
+         for (int i = 0; i < bfnfi.Size(); ++i)
+         {
+            if (bfnfi_marker[i])
+            {
+               for (int s = 0; s < nb; ++s)
+               {
+                  tmp_evec[s].SetSize(bdr_face_Y[s].Size());
+                  tmp_evec[s] = 0.0;
+               }
+               bfnfi[i]->AddMultPA(bdr_face_X, tmp_evec);
+               const int ne = bdr_face_attributes->Size();
+               for (int s = 0; s < nb; ++s)
+               {
+                  if (bdr_face_Y[s].Size() == 0) { continue; }
+                  const int nd = bdr_face_Y[s].Size() / ne;
+                  AddWithMarkers_(ne, nd, tmp_evec[s], *bfnfi_marker[i],
+                                  *bdr_face_attributes, bdr_face_Y[s]);
+               }
+            }
+            else
+            {
+               bfnfi[i]->AddMultPA(bdr_face_X, bdr_face_Y);
+            }
+         }
+         for (int s = 0; s < nb; ++s)
+         {
+            if (y[s].Size() == 0) { continue; }
+            bdr_face_restrict_lex[s]->AddMultTransposeInPlace(bdr_face_Y[s],
+                                                              y[s]);
+         }
+      }
+   }
+}
+
+void PABlockNonlinearFormExtension::Update()
+{
+   const Array<int> &offsets = nlf->GetBlockOffsets();
+   const int nb = offsets.Size() - 1;
+   height = width = offsets.Last();
+
+   xe.SetNumBlocks(nb);
+   ye.SetNumBlocks(nb);
+   int_face_X.SetNumBlocks(nb);
+   int_face_Y.SetNumBlocks(nb);
+   bdr_face_X.SetNumBlocks(nb);
+   bdr_face_Y.SetNumBlocks(nb);
+   tmp_evec.SetNumBlocks(nb);
+
+   elemR.SetSize(nb);
+   elemR = nullptr;
+   int_face_restrict_lex.SetSize(nb);
+   int_face_restrict_lex = nullptr;
+   bdr_face_restrict_lex.SetSize(nb);
+   bdr_face_restrict_lex = nullptr;
+   bdr_face_attributes = nullptr;
+}
+
 } // namespace mfem
