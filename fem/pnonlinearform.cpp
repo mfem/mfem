@@ -363,7 +363,7 @@ void ParBlockNonlinearForm::Mult(const Vector &x, Vector &y) const
 
    BlockNonlinearForm::MultBlocked(xs, ys);
 
-   if (fnfi.Size() > 0)
+   if (!ext && fnfi.Size() > 0)
    {
       MultiVector lx(fes.Size()), ly(fes.Size());
       for (int s=0; s<fes.Size(); ++s)
@@ -415,7 +415,7 @@ void ParBlockNonlinearForm::MultMV(const MultiVector &x, MultiVector &y) const
 
    BlockNonlinearForm::MultBlocked(mv_aux1, mv_aux2);
 
-   if (fnfi.Size() > 0)
+   if (!ext && fnfi.Size() > 0)
    {
       MultSharedFaces(mv_aux1, mv_aux2);
    }
