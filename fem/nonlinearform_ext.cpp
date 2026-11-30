@@ -547,6 +547,9 @@ void PABlockNonlinearFormExtension::Update()
    const int nb = offsets.Size() - 1;
    height = width = offsets.Last();
 
+   fes.SetSize(nb);
+   for (int s = 0; s < nb; ++s) { fes[s] = nlf->FESpace(s); }
+
    xe.SetNumBlocks(nb);
    ye.SetNumBlocks(nb);
    int_face_X.SetNumBlocks(nb);
