@@ -441,9 +441,9 @@ void PABlockNonlinearFormExtension::MultMV(const MultiVector &x,
    // provided, or the corresponding output block is requested.
    for (int s = 0; s < nb; ++s)
    {
-      ye[s] = 0.0;
       xe[s].SetSize(x[s].Size() > 0 ? elemR[s]->Height() : 0);
       ye[s].SetSize(y[s].Size() > 0 ? elemR[s]->Height() : 0);
+      ye[s] = 0.0;
       if (x[s].Size() > 0) { elemR[s]->Mult(x[s], xe[s]); }
    }
    for (int i = 0; i < dnfi.Size(); ++i) { dnfi[i]->AddMultPA(xe, ye); }
