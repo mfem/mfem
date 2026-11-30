@@ -2717,21 +2717,6 @@ void NCMesh::InitRootState(int root_count)
    }
 }
 
-mfem::Element* NCMesh::NewMeshElement(int geom) const
-{
-   switch (geom)
-   {
-      case Geometry::CUBE: return new mfem::Hexahedron;
-      case Geometry::PRISM: return new mfem::Wedge;
-      case Geometry::PYRAMID: return new mfem::Pyramid;
-      case Geometry::TETRAHEDRON: return new mfem::Tetrahedron;
-      case Geometry::SQUARE: return new mfem::Quadrilateral;
-      case Geometry::TRIANGLE: return new mfem::Triangle;
-   }
-   MFEM_ABORT("invalid geometry");
-   return NULL;
-}
-
 const real_t* NCMesh::CalcVertexPos(int node) const
 {
    const Node &nd = nodes[node];
@@ -5310,6 +5295,32 @@ const CoarseFineTransformations& NCMesh::GetDerefinementTransforms() const
       }
    }
    return transforms;
+}
+
+void CoarseFineTransformations::GetParentGeometries(
+   Array<Geometry::Type> &parent_geometries, bool want_ghosts) const
+{
+   bool present[Geometry::NumGeom] = { false };
+   for (int i = 0; i < embeddings.Size(); i++)
+   {
+      const Embedding &emb = embeddings[i];
+      if ((emb.parent >= 0) && (!emb.ghost || want_ghosts))
+      {
+         MFEM_ASSERT(emb.geom < Geometry::NumGeom,
+                     "invalid parent geometry");
+         present[emb.geom] = true;
+      }
+   }
+
+   parent_geometries.SetSize(0);
+   parent_geometries.Reserve(Geometry::NumGeom);
+   for (int geom = 0; geom < Geometry::NumGeom; geom++)
+   {
+      if (present[geom])
+      {
+         parent_geometries.Append(Geometry::Type(geom));
+      }
+   }
 }
 
 void CoarseFineTransformations::MakeCoarseToFineTable(Table &coarse_to_fine,
