@@ -781,12 +781,41 @@ void BlockNonlinearForm::SetSpaces(Array<FiniteElementSpace *> &f)
 
       ess_tdofs[s] = new Array<int>;
    }
+
+   if (ext) { ext->Update(); }
 }
 
 BlockNonlinearForm::BlockNonlinearForm(Array<FiniteElementSpace *> &f) :
    fes(0), BlockGrad(NULL)
 {
    SetSpaces(f);
+}
+
+void BlockNonlinearForm::SetAssemblyLevel(AssemblyLevel assembly_level)
+{
+   if (ext)
+   {
+      MFEM_ABORT("the assembly level has already been set!");
+   }
+   MFEM_VERIFY(fes.Size() > 0,
+               "the FE spaces must be set before the assembly level!");
+   assembly = assembly_level;
+   switch (assembly)
+   {
+      case AssemblyLevel::PARTIAL:
+         ext = new PABlockNonlinearFormExtension(this);
+         break;
+      case AssemblyLevel::LEGACY:
+         // This is the default
+         break;
+      default:
+         mfem_error("Unknown assembly level for this form.");
+   }
+}
+
+void BlockNonlinearForm::Setup()
+{
+   if (ext) { ext->Assemble(); }
 }
 
 void BlockNonlinearForm::SetEssentialBC(
@@ -973,6 +1002,12 @@ void BlockNonlinearForm::MultBlocked(const BlockVector &bx,
 void BlockNonlinearForm::MultBlocked(const MultiVector &lx,
                                      MultiVector &ly) const
 {
+   if (ext)
+   {
+      ext->MultMV(lx, ly);
+      return;
+   }
+
    Array<Array<int> *>vdofs(fes.Size());
    Array<Array<int> *>vdofs2(fes.Size());
    Array<Vector *> el_x(fes.Size());
@@ -1712,6 +1747,7 @@ BlockNonlinearForm::~BlockNonlinearForm()
       delete bfnfi[i];
    }
 
+   delete ext;
 }
 
 }

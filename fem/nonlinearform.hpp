@@ -263,6 +263,12 @@ public:
 class BlockNonlinearForm : public Operator
 {
 protected:
+   /// The assembly level.
+   AssemblyLevel assembly = AssemblyLevel::LEGACY;
+
+   /// Extension for supporting different AssemblyLevel%s.
+   BlockNonlinearFormExtension *ext = nullptr; // owned
+
    /// FE spaces on which the form lives.
    Array<FiniteElementSpace*> fes;
 
@@ -336,6 +342,13 @@ public:
    /// Construct a BlockNonlinearForm on the given set of FiniteElementSpace%s.
    BlockNonlinearForm(Array<FiniteElementSpace *> &f);
 
+   /**
+    * @brief Set the desired assembly level. The default is
+    * AssemblyLevel::LEGACY.
+    * @details See NonlinearForm::SetAssemblyLevel().
+    */
+   void SetAssemblyLevel(AssemblyLevel assembly_level);
+
    /// Return the @a k-th FE space of the BlockNonlinearForm.
    FiniteElementSpace *FESpace(int k) { return fes[k]; }
    /// Return the @a k-th FE space of the BlockNonlinearForm (const version).
@@ -359,6 +372,10 @@ public:
                             Array<int> &elem_marker)
    { dnfi.Append(nlfi); dnfi_marker.Append(&elem_marker); }
 
+   /// Access all integrators added with AddDomainIntegrator().
+   Array<BlockNonlinearFormIntegrator*> *GetDNFI() { return &dnfi; }
+   const Array<BlockNonlinearFormIntegrator*> *GetDNFI() const { return &dnfi; }
+
    /// Adds new Boundary Integrator.
    void AddBoundaryIntegrator(BlockNonlinearFormIntegrator *nlfi)
    { bnfi.Append(nlfi); bnfi_marker.Append(NULL); }
@@ -372,6 +389,11 @@ public:
    void AddInteriorFaceIntegrator(BlockNonlinearFormIntegrator *nlfi)
    { fnfi.Append(nlfi); }
 
+   /** @brief Access all interior face integrators added with
+       AddInteriorFaceIntegrator(). */
+   const Array<BlockNonlinearFormIntegrator*> &GetInteriorFaceIntegrators() const
+   { return fnfi; }
+
    /// Adds new Boundary Face Integrator.
    void AddBdrFaceIntegrator(BlockNonlinearFormIntegrator *nlfi)
    { bfnfi.Append(nlfi); bfnfi_marker.Append(NULL); }
@@ -381,6 +403,17 @@ public:
    void AddBdrFaceIntegrator(BlockNonlinearFormIntegrator *nlfi,
                              Array<int> &bdr_marker)
    { bfnfi.Append(nlfi); bfnfi_marker.Append(&bdr_marker); }
+
+   /** @brief Access all boundary face integrators added with
+       AddBdrFaceIntegrator(). */
+   const Array<BlockNonlinearFormIntegrator*> &GetBdrFaceIntegrators() const
+   { return bfnfi; }
+
+   /** @brief Access all boundary markers added with AddBdrFaceIntegrator().
+       If no marker was specified when the integrator was added, the
+       corresponding pointer (to Array<int>) will be NULL. */
+   const Array<Array<int>*> &GetBdrFaceIntegratorMarkers() const
+   { return bfnfi_marker; }
 
    /** @brief Set essential boundary conditions to each finite element space
        using boundary attribute markers.
@@ -432,6 +465,14 @@ public:
    /// Method is only called in serial, the parallel version calls
    /// GetGradientBlocked directly.
    Operator &GetGradient(const Vector &x) const override;
+
+   /** @brief Setup the BlockNonlinearForm: based on the current AssemblyLevel
+       and the current mesh, optionally, precompute and store data that will be
+       reused in subsequent call to Mult(). */
+   /** Typically, this method has to be called before Mult() when using
+       AssemblyLevel::PARTIAL, after calling SetSpaces(), or after modifying the
+       mesh coordinates. */
+   virtual void Setup();
 
    /// Destructor.
    virtual ~BlockNonlinearForm();
