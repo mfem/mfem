@@ -53,7 +53,7 @@ else
 Usage: ./run-contact.sh [--site laptop|trike|lc] [--driver contact|contact_examples] [--ranks N] [--cores N] [--] [CONTACT_OPTIONS...]
 
 Default site: laptop (or CONTACT_SITE environment variable).
-Laptop: CPU/OpenMPI, default 1 rank; no Linux affinity tools required.
+Laptop: CPU/OpenMPI, default 4 ranks; no Linux affinity tools required.
 Trike: OpenMPI with CPU/CUDA, default 1 rank and 1 core per rank.
 CUDA ranks share device 0 in CUDA_VISIBLE_DEVICES (default physical GPU 0).
 LC: one allocated node, default 4 ranks; CPU uses Flux and HIP uses srun.
@@ -61,7 +61,7 @@ LC HIP runs use 1 to 4 ranks, one GPU per rank, default 4 cores per rank.
 --cores sets cores per rank for Trike/LC; laptop uses MPI's default mapping.
 --ranks N selects the number of MPI processes for every site.
 Driver defaults: zero refinements, CG+AMGF, automatic filtered backend, CPU,
-GLVis and ParaView enabled, print level 2.
+hexahedral meshes, GLVis and ParaView enabled, print level 2.
 Nonlinear geometry/material updates are enabled automatically, default limit 1.
 -load-steps sets the loading ramp length. contact also accepts -extra-load-steps
 for sliding (0/1) or continued pressure loading (2). The examples are loading-only.
@@ -70,39 +70,40 @@ contact accepts problems 0..2; contact_examples accepts 3..8.
 With no CONTACT_OPTIONS, the saved default case for the selected site is used.
 On LC, the HYPRE GPU-aware MPI option automatically enables MPICH GPU support.
 
-Sample runs (laptop defaults; change --ranks to set MPI processes):
+Mac CPU runs:
   # 0 - Two blocks: compression
-  ./run-contact.sh --ranks 1 --driver contact -- -prob 0 -load-steps 4 -extra-load-steps 0
+  ./run-contact.sh --ranks 4 --driver contact -- -prob 0 -load-steps 4 -paraview -output-log
 
   # 1 - Ironing
-  ./run-contact.sh --ranks 1 --driver contact -- -prob 1 -load-steps 4 -extra-load-steps 6
+  ./run-contact.sh --ranks 4 --driver contact -- -prob 1 -load-steps 4 -extra-load-steps 6 -paraview -output-log
 
-  # 2 - Beam/sphere: nonlinear elasticity
-  ./run-contact.sh --ranks 1 --driver contact -- -prob 2 -nonlin -load-steps 20 -contact-max-updates 1
+  # 2 - Beam/sphere: linear and nonlinear elasticity
+  ./run-contact.sh --ranks 4 --driver contact -- -prob 2 -hex -load-steps 8 -lin -paraview -output-log
+  ./run-contact.sh --ranks 4 --driver contact -- -prob 2 -hex -load-steps 8 -nonlin -paraview -output-log
 
   # 3 - Nested spherical shells
-  ./run-contact.sh --ranks 1 --driver contact_examples -- -prob 3 -load-steps 4
+  ./run-contact.sh --ranks 4 --driver contact_examples -- -prob 3 -load-steps 4 -paraview -output-log
 
   # 4 - Folded strip: pressure loading
-  ./run-contact.sh --ranks 1 --driver contact_examples -- -prob 4 -load-steps 20 -contact-max-updates 5
+  ./run-contact.sh --ranks 4 --driver contact_examples -- -prob 4 -load-steps 10 -contact-max-updates 5 -paraview -output-log
 
   # 5 - Compressed ring: pressure loading
-  ./run-contact.sh --ranks 1 --driver contact_examples -- -prob 5 -load-steps 20 -contact-max-updates 5
+  ./run-contact.sh --ranks 4 --driver contact_examples -- -prob 5 -load-steps 20 -contact-max-updates 5 -paraview -output-log
 
   # 6 - C-clip/elastic pin: insertion and elastic opening
-  ./run-contact.sh --ranks 1 --driver contact_examples -- -prob 6 -load-steps 32 -contact-max-updates 5
+  ./run-contact.sh --ranks 4 --driver contact_examples -- -prob 6 -hex -load-steps 32 -contact-max-updates 5 -paraview -output-log
 
   # 7 - Two initially touching elastic strips
-  ./run-contact.sh --ranks 1 --driver contact_examples -- -prob 7 -hex -strip-nx 24 -twist-angle 360 -load-steps 72 -contact-max-updates 5
+  ./run-contact.sh --ranks 4 --driver contact_examples -- -prob 7 -hex -strip-nx 24 -twist-angle 360 -load-steps 72 -contact-max-updates 5 -paraview -output-log
 
   # 8 - Rope tightening and squeezing an elastic cylinder
-  ./run-contact.sh --ranks 1 --driver contact_examples -- -prob 8 -tet -load-steps 48 -contact-max-updates 5
+  ./run-contact.sh --ranks 4 --driver contact_examples -- -prob 8 -hex -load-steps 48 -contact-max-updates 5 -paraview -output-log
 
 Other sites:
   # Trike (CUDA)
   ./run-contact.sh --site trike --ranks 1 -- -prob 0 -load-steps 4 -fa -d cuda
   # LC (HIP)
-  ./run-contact.sh --site lc --ranks 4 -- -prob 2 -load-steps 4 -amgf-fsolver strumpack -fa -d hip
+  ./run-contact.sh --site lc --ranks 4 -- -prob 2 -hex -load-steps 4 -amgf-fsolver strumpack -fa -d hip
   # LC (CPU)
   ./run-contact.sh --site lc --ranks 16 -- -prob 0 -pr 3 -d cpu
 
@@ -124,7 +125,7 @@ fi
 trike=0
 laptop=0
 case $site in
-  laptop) laptop=1; default_ranks=1 ;;
+  laptop) laptop=1; default_ranks=4 ;;
   trike) trike=1; default_ranks=1 ;;
   lc) default_ranks=4 ;;
   *) echo "--site must be laptop, trike, or lc" >&2; exit 2 ;;
@@ -136,10 +137,15 @@ case $driver in
 esac
 if (( $# == 0 )); then
   # Common solver/output defaults are defined in the drivers.
-  if [[ $driver == contact_examples ]]; then
-    set -- -prob 7 -strip-nx 4 -twist-angle 360 -load-steps 36 -contact-max-updates 5
-  elif (( laptop )); then
-    set -- -prob 0 -load-steps 4 -extra-load-steps 0
+  if (( laptop )); then
+    if [[ $driver == contact_examples ]]; then
+      set -- -prob 7 -hex -strip-nx 24 -twist-angle 360 -load-steps 72 \
+        -contact-max-updates 5 -paraview -output-log
+    else
+      set -- -prob 0 -load-steps 4 -paraview -output-log
+    fi
+  elif [[ $driver == contact_examples ]]; then
+    set -- -prob 7 -hex -strip-nx 4 -twist-angle 360 -load-steps 36 -contact-max-updates 5
   elif (( trike )); then
     set -- -prob 0 -tr 2 -load-steps 4 -extra-load-steps 0 \
       -amgf-fsolver mumps -fa -d cuda

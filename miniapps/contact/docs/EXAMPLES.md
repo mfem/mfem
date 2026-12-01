@@ -32,7 +32,7 @@ Newton system and can be much faster than CG for thin sheets.
 
 ```bash
 ./run-contact.sh --driver contact_examples -- \
-  -prob 7 -tet -strip-nx 4 \
+  -prob 7 -hex -strip-nx 4 \
   -twist-angle 360 -load-steps 36 -contact-max-updates 5
 ```
 
@@ -61,8 +61,8 @@ Interior nodes deform freely. Contact remains frictionless.
 | `-twist-length` | Reference length, default 3 |
 
 Separation below thickness is rejected. A larger separation adds clearance.
-There are two thickness cells and four width cells per strip. `-hex` switches
-from tetrahedra to hexahedra. A nonzero initial wrap is mapped at the selected
+There are two thickness cells and four width cells per strip. Use `-tet` to
+select tetrahedra. A nonzero initial wrap is mapped at the selected
 first-order geometry nodes before refinement.
 
 The material is an isotropic elastic sheet approximation. With E=6000,
@@ -103,7 +103,7 @@ a rope, without a fiber or braided constitutive model. These defaults aim for
 a modest visible indentation; its magnitude depends on the mesh and solve.
 
 ```bash
-./run-contact.sh --driver contact_examples -- -prob 8 -tet \
+./run-contact.sh --driver contact_examples -- -prob 8 -hex \
   -load-steps 48 -contact-max-updates 5
 ```
 
@@ -129,8 +129,8 @@ local indentation; it is not a volume-average compression measure.
 The rope has 48 cells along its centerline and a 4-by-4 filled cross-section.
 The cylinder has 12 axial and 6-by-6 cross-section cells. Together these give
 1,200 hexes or 7,200 tetrahedra. `-rope-nx`, `-cylinder-nx`, and `-cylinder-nc`
-control the resolutions independently. `-hex` selects hexahedra; tetrahedra are the
-default and share the same first-order geometry. Only the inward-facing half
+control the resolutions independently. The default hexahedra and optional
+tetrahedra share the same first-order geometry. Only the inward-facing half
 of the rope participates in rope/cylinder contact. There is no rope-to-rope
 self-contact; choose the radius and wrap so neighboring turns stay apart.
 
@@ -193,12 +193,12 @@ entry, and the clip recovers toward its seated shape as insertion finishes.
 The default total travel is 1.9. No closing pressure is applied.
 
 ```bash
-./run-contact.sh --driver contact_examples -- -prob 6 -tet \
+./run-contact.sh --driver contact_examples -- -prob 6 -hex \
   -clip-travel 1.9 -pin-young-modulus 500 \
   -load-steps 32 -contact-max-updates 5
 ```
 
-`-hex` selects hex elements; `-tet` is the default. Analytic geometry maps act
+Use `-tet` to select tetrahedra. Analytic geometry maps act
 on the chosen first-order nodes. The clip/pin have volume attributes 1/2.
 Boundary 1 is the grip, 2 clip contact, 5 pin contact, and 10 central pin
 support. Other extrusion/free patches enforce plane strain.
@@ -222,9 +222,10 @@ identify inner/outer surfaces; 21–23 identify symmetry planes.
 
 ## Output and convergence
 
-Open the `.pvd` in a timestamped directory such as
-`ParaView/strips_hex_20261123_153045Z/`. Run settings are saved in `run-info.txt`. See the [exterior visualization
-recipe](README.md#paraview); threshold bodies before cleaning duplicated points.
+Open `Paraview/strips_hex.pvd` inside a run directory such as
+`output/strips_hex_20261123_153045Z/`. The run directory also contains
+`run-info.txt` and, with `--output-log`, `convergence.log`. Threshold each body
+before cleaning duplicated points. See the [exterior visualization recipe](README.md#paraview).
 Do not apply another displacement warp.
 
 Nonlinear problems enable geometry/material updates automatically. The driver

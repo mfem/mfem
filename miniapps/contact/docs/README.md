@@ -23,7 +23,7 @@ make -j12 contact contact_examples
   -prob 0 -load-steps 4 -extra-load-steps 0
 ```
 
-The launcher defaults to laptop CPU execution with one MPI rank. Use
+The launcher defaults to laptop CPU execution with four MPI ranks. Use
 `--ranks N` to choose the number of MPI processes. Select `--site trike` or
 `--site lc` for those environments. Use `./run-contact.sh --help` for
 launcher options and sample runs, and `./contact -h` or `./contact_examples -h`
@@ -33,8 +33,8 @@ instructions.
 
 ## Meshes and loading
 
-Problems 0–2 generate their meshes. `-hex` and `-tet` select the cell type;
-problems 0/1 default to hexes and problem 2 to tets.
+All examples default to hexahedra. Use `-tet` to select tetrahedra for
+problems 0–2 and 6–8.
 Generated beam/sphere resolution is controlled by `-beam-nc`, `-beam-ny`,
 `-sphere-n`, and `-sphere-nr`. Beam/sphere contact uses two independent
 interfaces: the beam against the outer shell, and the insert against the
@@ -65,6 +65,7 @@ uses MUMPS when available on CPU. Use `-no-vis` for runs without GLVis.
 | `-d cpu`, `-d cuda`, `-d hip` | MFEM device backend |
 | `-vis`, `-no-vis` | Enable or disable GLVis; enabled by default |
 | `-paraview`, `-no-paraview` | Enable or disable saved visualization; enabled by default |
+| `--output-log`, `--no-output-log` | Save the solver log at the selected print level; disabled by default |
 | `-pl 0/1/2/3` | Silent / summary / solver tables / debug output |
 
 Every nonlinear problem enables geometry/material updates, including problem 2
@@ -76,13 +77,27 @@ A converged IP solution at the geometry-update limit is accepted and reported
 as `inexact`. Use `-require-converged-contact-updates` to require geometry
 convergence. Failed IP solves return exit code 2.
 
-## ParaView
+## Run output
 
-Output directories use `<geometry>_<hex|tet>_<UTC timestamp>`, for example
-`strips_hex_20261123_153045Z`, under `ParaView/`. Same-second runs receive a
-numeric suffix. Each directory contains `run-info.txt` with the arguments and
-resolved settings. Open the `.pvd` file to animate the saved configurations;
-the mesh is already deformed.
+Either `--output-log` or `--paraview` creates a run directory under `output/`,
+for example `output/strips_hex_20261123_153045Z/`. A numeric suffix distinguishes
+same-second runs. Each directory contains `run-info.txt` with the arguments
+and resolved settings.
+
+`--output-log` saves the rank-zero solver output to `convergence.log` at the
+selected print level. The default `-pl 2` includes the linear-solver tables
+and final IP summary. To save a log without mesh files, run:
+
+```bash
+./run-contact.sh --driver contact -- -prob 0 -no-vis -no-paraview --output-log
+```
+
+### ParaView
+
+`--paraview` saves the mesh files in `Paraview/` inside the run directory.
+After the run, open the problem's `.pvd` file, for example
+`Paraview/blocks_hex.pvd`, to animate the deformed meshes. Time 0 shows the
+initial configuration. Solver load step 0 produces ParaView time 1.
 
 To display exterior faces, process each body separately:
 **Threshold by cell attribute → Clean to Grid → Extract Surface**. Use an

@@ -20,13 +20,72 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <sstream>
+#include <streambuf>
 #include <utility>
 
 using namespace std;
 using namespace mfem;
 
 #include "driver_output.hpp"
+
+namespace
+{
+// Copy the driver's standard and MFEM output to the run log while preserving
+// the terminal destinations. Restore both streams before closing the file.
+class ContactLogBuffer : public std::streambuf
+{
+   std::ostream &terminal, &log;
+   mfem::OutStream &mfem_stream;
+   std::streambuf *terminal_buffer;
+   std::ostream saved_mfem_stream;
+
+public:
+   ContactLogBuffer(std::ostream &terminal, mfem::OutStream &mfem_stream,
+                    std::ostream &log)
+      : terminal(terminal), log(log), mfem_stream(mfem_stream),
+        terminal_buffer(terminal.rdbuf()), saved_mfem_stream(mfem_stream.rdbuf())
+   {
+      saved_mfem_stream.tie(mfem_stream.tie());
+      terminal.rdbuf(this);
+      mfem_stream.SetStream(terminal);
+   }
+
+   ~ContactLogBuffer() override
+   {
+      sync();
+      terminal.rdbuf(terminal_buffer);
+      const bool enabled = mfem_stream.IsEnabled();
+      mfem_stream.SetStream(saved_mfem_stream);
+      if (!enabled) { mfem_stream.Disable(); }
+   }
+
+protected:
+   std::streamsize xsputn(const char *data, std::streamsize size) override
+   {
+      log.write(data, size);
+      return terminal_buffer->sputn(data, size);
+   }
+
+   int_type overflow(int_type ch) override
+   {
+      if (traits_type::eq_int_type(ch, traits_type::eof()))
+      {
+         return traits_type::not_eof(ch);
+      }
+      const char c = traits_type::to_char_type(ch);
+      log.put(c);
+      return terminal_buffer->sputc(c);
+   }
+
+   int sync() override
+   {
+      log.flush();
+      return terminal_buffer->pubsync();
+   }
+};
+}
 
 bool mfem::ContactOptionSupplied(int argc, char *argv[],
                                  std::initializer_list<const char *> names)
@@ -65,6 +124,7 @@ int mfem::RunContactDriver(int argc, char *argv[],
    auto &allow_inexact_contact_updates = options.allow_inexact_contact_updates;
    auto &visualization = options.visualization;
    auto &paraview = options.paraview;
+   auto &output_log = options.output_log;
    auto &amgf = options.amgf;
    auto &amgf_fsolver = options.amgf_fsolver;
    auto &linear_solver = options.linear_solver;
@@ -140,7 +200,10 @@ int mfem::RunContactDriver(int argc, char *argv[],
                   "Enable or disable GLVis visualization.");
    args.AddOption(&paraview, "-paraview", "--paraview", "-no-paraview",
                   "--no-paraview",
-                  "Enable or disable ParaView visualization.");
+                  "Enable or disable ParaView output.");
+   args.AddOption(&output_log, "-output-log", "--output-log", "-no-output-log",
+                  "--no-output-log",
+                  "Save the solver log at the selected print level in the run directory.");
    args.AddOption(&device_config, "-d", "--device",
                   "Device configuration string, see Device::Configure().");
    args.AddOption(&tribol_ratio, "-tr", "--tribol-proximity-parameter",
@@ -176,6 +239,46 @@ int mfem::RunContactDriver(int argc, char *argv[],
       return 1;
    }
    const bool update_geometry = nonlinear;
+
+   const std::filesystem::path output_dir("output");
+   std::string run_name;
+   std::filesystem::path run_dir;
+   std::ofstream convergence_log;
+   std::optional<ContactLogBuffer> stdout_log, stderr_log;
+   if ((paraview || output_log) && myid == 0)
+   {
+      const auto now = std::chrono::system_clock::now();
+      const std::time_t run_time = std::chrono::system_clock::to_time_t(now);
+      std::ostringstream timestamped_name;
+      timestamped_name << scenario.OutputName() << '_'
+                       << std::put_time(std::gmtime(&run_time), "%Y%m%d_%H%M%S")
+                       << 'Z';
+      const std::string base_name = timestamped_name.str();
+      run_name = base_name;
+
+      // Reserve the directory atomically so simultaneous runs stay distinct.
+      std::error_code error;
+      std::filesystem::create_directories(output_dir, error);
+      MFEM_VERIFY(!error, "Cannot create output directory: " << error.message());
+      int suffix = 0;
+      run_dir = output_dir / run_name;
+      while (!std::filesystem::create_directory(run_dir, error))
+      {
+         MFEM_VERIFY(!error || error == std::errc::file_exists,
+                     "Cannot create run directory: " << error.message());
+         run_name = base_name + '_' + std::to_string(++suffix);
+         run_dir = output_dir / run_name;
+      }
+
+      if (output_log)
+      {
+         convergence_log.open(run_dir / "convergence.log");
+         MFEM_VERIFY(convergence_log, "Cannot create convergence.log in " << run_dir);
+         stdout_log.emplace(cout, mfem::out, convergence_log);
+         stderr_log.emplace(cerr, mfem::err, convergence_log);
+      }
+   }
+
    if (print_level < 2)
    {
       mfem::out.Disable();
@@ -279,58 +382,39 @@ int mfem::RunContactDriver(int argc, char *argv[],
    ParFiniteElementSpace fes_copy(*fes,pmesh_copy);
    ParGridFunction xcopy_gf(&fes_copy); xcopy_gf = x_gf;
 
+   if (!run_dir.empty())
+   {
+      std::ofstream run_info(run_dir / "run-info.txt");
+      MFEM_VERIFY(run_info, "Cannot create run-info.txt in " << run_dir);
+      run_info << "Executable: " << argv[0] << '\n'
+               << "Problem: " << scenario.Name() << '\n'
+               << "MPI ranks: " << num_procs << '\n'
+               << "Displacement order: 1\n"
+               << "Global elements: " << global_elements << '\n'
+               << "Global true DOFs: " << gndofs << '\n'
+               << "Arguments:";
+      for (int arg = 1; arg < argc; ++arg)
+      { run_info << ' ' << std::quoted(argv[arg]); }
+      run_info << "\n\n";
+      args.PrintOptions(run_info);
+      run_info.close();
+      MFEM_VERIFY(run_info, "Cannot write run-info.txt in " << run_dir);
+      if (print_level >= 2)
+      {
+         cout << "Run output directory: " << run_dir.string() << endl;
+      }
+   }
+
    // Optional ParaView data collection
    std::unique_ptr<ParaViewDataCollection> paraview_dc;
    if (paraview)
    {
-      std::string paraview_run_name;
-      if (myid == 0)
-      {
-         const auto now = std::chrono::system_clock::now();
-         const std::time_t run_time = std::chrono::system_clock::to_time_t(now);
-         std::ostringstream paraview_file_name;
-         paraview_file_name << scenario.OutputName() << '_'
-                            << std::put_time(std::gmtime(&run_time), "%Y%m%d_%H%M%S")
-                            << 'Z';
-         const std::string base_name = paraview_file_name.str();
-         paraview_run_name = base_name;
-
-         // Reserve the directory atomically so simultaneous runs stay distinct.
-         std::error_code error;
-         std::filesystem::create_directories("ParaView", error);
-         MFEM_VERIFY(!error, "Cannot create ParaView directory: " << error.message());
-         int suffix = 0;
-         while (!std::filesystem::create_directory("ParaView/" + paraview_run_name,
-                                                   error))
-         {
-            MFEM_VERIFY(!error || error == std::errc::file_exists,
-                        "Cannot create ParaView run directory: " << error.message());
-            paraview_run_name = base_name + '_' + std::to_string(++suffix);
-         }
-         // Keep the directory name concise and record the resolved run settings.
-         std::ofstream run_info("ParaView/" + paraview_run_name + "/run-info.txt");
-         MFEM_VERIFY(run_info, "Cannot create ParaView run-info.txt.");
-         run_info << "Executable: " << argv[0] << '\n'
-                  << "Problem: " << scenario.Name() << '\n'
-                  << "MPI ranks: " << num_procs << '\n'
-                  << "Displacement order: 1\n"
-                  << "Global elements: " << global_elements << '\n'
-                  << "Global true DOFs: " << gndofs << '\n'
-                  << "Arguments:";
-         for (int arg = 1; arg < argc; ++arg)
-         { run_info << ' ' << std::quoted(argv[arg]); }
-         run_info << "\n\n";
-         args.PrintOptions(run_info);
-         run_info.close();
-         MFEM_VERIFY(run_info, "Cannot write ParaView run-info.txt.");
-      }
-      int name_length = static_cast<int>(paraview_run_name.size());
+      int name_length = static_cast<int>(run_name.size());
       MPI_Bcast(&name_length, 1, MPI_INT, 0, MPI_COMM_WORLD);
-      paraview_run_name.resize(name_length);
-      MPI_Bcast(paraview_run_name.data(), name_length, MPI_CHAR, 0, MPI_COMM_WORLD);
-      paraview_dc = std::make_unique<ParaViewDataCollection>(
-                       paraview_run_name, &pmesh_copy);
-      paraview_dc->SetPrefixPath("ParaView");
+      run_name.resize(name_length);
+      MPI_Bcast(run_name.data(), name_length, MPI_CHAR, 0, MPI_COMM_WORLD);
+      paraview_dc = std::make_unique<ParaViewDataCollection>("Paraview", &pmesh_copy);
+      paraview_dc->SetPrefixPath((output_dir / run_name).string());
       paraview_dc->SetLevelsOfDetail(1);
       paraview_dc->SetDataFormat(VTKFormat::BINARY);
       paraview_dc->SetHighOrderOutput(false);
@@ -338,10 +422,6 @@ int mfem::RunContactDriver(int argc, char *argv[],
       paraview_dc->SetCycle(0);
       paraview_dc->SetTime(0.0);
       paraview_dc->Save();
-      if (myid == 0 && print_level >= 2)
-      {
-         cout << "ParaView output written to ParaView/" << paraview_run_name << endl;
-      }
    }
 
    // Optional GLVis connection.
@@ -392,6 +472,7 @@ int mfem::RunContactDriver(int argc, char *argv[],
    // 9. Time/load stepping loop.
    int total_steps = load_steps + extra_load_steps;
    std::vector<IPSolveSummary> solve_results;
+   int exit_code = 0;
    for (int i = 0; i<total_steps; i++)
    {
       if (Mpi::Root() && print_level >= 2)
@@ -585,9 +666,9 @@ int mfem::RunContactDriver(int argc, char *argv[],
                mfem::err << "Contact solve failed at load step " << i << "." << endl;
             }
             solve_results.push_back(result);
-            PrintIPSummary(solve_results, total_steps);
          }
-         return 2;
+         exit_code = 2;
+         break;
       }
 
       // Update bounds using the total load-step displacement, including all
@@ -675,5 +756,25 @@ int mfem::RunContactDriver(int argc, char *argv[],
    {
       PrintIPSummary(solve_results, total_steps);
    }
-   return 0;
+   if (paraview && myid == 0)
+   {
+      // Close the collection before renaming the index. Its mesh paths are
+      // relative to the containing directory.
+      paraview_dc.reset();
+      const auto paraview_dir = run_dir / "Paraview";
+      const auto pvd_file = paraview_dir / (scenario.OutputName() + ".pvd");
+      std::error_code error;
+      std::filesystem::rename(paraview_dir / "Paraview.pvd", pvd_file, error);
+      if (error)
+      {
+         MFEM_WARNING("Cannot rename ParaView index to " << pvd_file << ": "
+                      << error.message());
+      }
+   }
+   if (convergence_log.is_open())
+   {
+      convergence_log.flush();
+      MFEM_VERIFY(convergence_log, "Cannot write convergence.log in " << run_dir);
+   }
+   return exit_code;
 }

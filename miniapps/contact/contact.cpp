@@ -37,7 +37,7 @@ public:
                      "Extra load increments: lateral sliding for problems 0/1, "
                      "continued pressure loading beyond the initial ramp for problem 2 (default 0).");
       args.AddOption(&hex_mesh, "-hex", "--hexahedra", "-tet", "--tetrahedra",
-                     "Generated problem elements: default hexes for 0/1, tets for 2.");
+                     "Generated problem elements: hexahedra by default.");
       args.AddOption(&beam_cross_cells, "-beam-nc", "--beam-cross-cells",
                      "Generated beam cross-section cells per direction (-1: 8).");
       args.AddOption(&beam_axial_cells, "-beam-ny", "--beam-axial-cells",
@@ -47,16 +47,13 @@ public:
       args.AddOption(&sphere_radial_cells, "-sphere-nr", "--sphere-radial-cells",
                      "Generated sphere radial cells in each shell (-1: 2 outer / 1 inner).");
    }
-   bool ResolveOptions(int argc, char *argv[]) override
+   bool ResolveOptions(int, char *[]) override
    {
       if (id < 0 || id > 2)
       {
          if (Mpi::Root()) { mfem::err << "contact supports problems 0, 1, 2. Use contact_examples for 3..8.\n"; }
          return false;
       }
-      if (!ContactOptionSupplied(argc, argv,
-   {"-hex", "--hexahedra", "-tet", "--tetrahedra"}))
-      { hex_mesh = id != beamsphere; }
       if (opts.load_steps == -1) { opts.load_steps = 1; }
       if (opts.tribol_ratio == -1) { opts.tribol_ratio = 8; }
       for (int cells :

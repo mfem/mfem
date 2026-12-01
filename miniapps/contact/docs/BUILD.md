@@ -105,7 +105,7 @@ Use `--driver contact_examples` with the launcher for problems 3–8.
 
 | Site | Launcher/backend | Default ranks |
 |---|---|---|
-| `laptop` | OpenMPI/CPU; portable Bash timing and default MPI process mapping | 1 |
+| `laptop` | OpenMPI/CPU; portable Bash timing and default MPI process mapping | 4 |
 | `trike` | OpenMPI/CPU or CUDA, with core binding | 1 |
 | `lc` | Flux/CPU or srun/HIP, within an allocated node | 4 |
 

@@ -27,7 +27,7 @@ struct ContactDriverOptions
    real_t contact_update_tol = 1e-6, tribol_ratio = -1.0;
    bool nonlinear = false, elasticity_fa = false;
    bool allow_inexact_contact_updates = true;
-   bool visualization = true, paraview = true, amgf = true;
+   bool visualization = true, paraview = true, output_log = false, amgf = true;
    const char *amgf_fsolver = "auto", *linear_solver = "cg";
    int amg_coarsen_type = 8, amg_agg_levels = 0;
    int amg_interp_type = 6, amg_relax_type = 16;

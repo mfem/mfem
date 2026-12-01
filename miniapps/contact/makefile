@@ -105,7 +105,7 @@ clean-build:
 	rm -rf *.dSYM *.TVD.*breakpoints
 
 clean-exec:
-	@rm -rf ParaView 
+	@rm -rf ParaView output/*/Paraview
 
 # Generate an error message if the MFEM library is not built and exit
 $(MFEM_LIB_FILE):

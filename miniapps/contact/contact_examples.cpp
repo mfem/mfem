@@ -26,7 +26,7 @@ class ExampleProblem : public ContactDriverProblem
    int id = twistedstrips;
    real_t strip_pressure = 0.06, ring_pressure = 2.5;
    real_t clip_travel = snap_fit::offset, pin_young_modulus = 500;
-   bool hex_mesh = false;
+   bool hex_mesh = true;
    real_t twist_angle = 360, twist_shortening = 0, twist_length = 3;
    real_t strip_width = 0.6, strip_thickness = 0.02;
    real_t strip_young_modulus = 6000, strip_poisson_ratio = 0.3;
@@ -63,7 +63,7 @@ public:
       args.AddOption(&hex_mesh, "-hex", "--hexahedra", "-tet",
                      "--tetrahedra",
                      "Use hexahedra or tetrahedra for both contact bodies "
-                     "(problems 6–8; default: tetrahedra).");
+                     "(problems 6–8; default: hexahedra).");
       args.AddOption(&twist_angle, "-twist-angle", "--twist-angle",
                      "Relative end twist for problem 7 (default 360 degrees; signed). "
                      "The ends rotate by minus/plus half this angle.");
