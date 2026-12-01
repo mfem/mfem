@@ -489,8 +489,8 @@ tensor<decltype(S {} + T{}), n...>
  * @param[in] A The tensor to be scaled
  */
 template <typename S, typename T, int... n,
-          typename = typename std::enable_if<std::is_arithmetic<S>::value ||
-                                             is_dual_number<S>::value>::type>
+          typename = std::enable_if_t<std::is_arithmetic_v<S> ||
+                                      is_dual_number_v<S>, bool>>
 MFEM_HOST_DEVICE
 constexpr auto operator*(S scale, const tensor<T, n...>& A) ->
 tensor<decltype(S {} * T{}), n...>
@@ -513,8 +513,8 @@ tensor<decltype(S {} * T{}), n...>
  * @param[in] scale The scaling factor
  */
 template <typename S, typename T, int... n,
-          typename = typename std::enable_if<std::is_arithmetic<S>::value ||
-                                             is_dual_number<S>::value>::type>
+          typename = std::enable_if_t<std::is_arithmetic_v<S> ||
+                                      is_dual_number_v<S>, bool>>
 MFEM_HOST_DEVICE
 constexpr auto operator*(const tensor<T, n...>& A, S scale) ->
 tensor<decltype(T {} * S{}), n...>
@@ -537,8 +537,8 @@ tensor<decltype(T {} * S{}), n...>
  * @param[in] A The tensor of denominators
  */
 template <typename S, typename T, int... n,
-          typename = typename std::enable_if<std::is_arithmetic<S>::value ||
-                                             is_dual_number<S>::value>::type>
+          typename = std::enable_if_t<std::is_arithmetic_v<S> ||
+                                      is_dual_number_v<S>, bool>>
 MFEM_HOST_DEVICE
 constexpr auto operator/(S scale, const tensor<T, n...>& A) ->
 tensor<decltype(S {} * T{}), n...>
@@ -561,8 +561,8 @@ tensor<decltype(S {} * T{}), n...>
  * @param[in] scale The denominator
  */
 template <typename S, typename T, int... n,
-          typename = typename std::enable_if<std::is_arithmetic<S>::value ||
-                                             is_dual_number<S>::value>::type>
+          typename = std::enable_if_t<std::is_arithmetic_v<S> ||
+                                      is_dual_number_v<S>, bool>>
 MFEM_HOST_DEVICE
 constexpr auto operator/(const tensor<T, n...>& A, S scale) ->
 tensor<decltype(T {} * S{}), n...>
@@ -1565,8 +1565,7 @@ inline constexpr tensor<T, 3, 3> inv(const tensor<T, 3, 3>& A)
  * with partial pivoting
  */
 template <typename T, int n> MFEM_HOST_DEVICE
-typename std::enable_if<(n > 3), tensor<T, n, n>>::type
-                                               inv(const tensor<T, n, n>& A)
+std::enable_if_t<(n > 3), tensor<T, n, n>> inv(const tensor<T, n, n>& A)
 {
    auto abs  = [](T x) { return (x < 0) ? -x : x; };
    auto swap = [](tensor<T, n>& x, tensor<T, n>& y)
