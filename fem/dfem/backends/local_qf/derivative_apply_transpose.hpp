@@ -165,15 +165,12 @@ public:
 
    //////////////////////////////////////////////////////////////////
    void operator()(const std::vector<Vector *> & /*xe*/,
-                   const Vector *direction_l,
+                   const std::vector<Vector *> &direction_l,
                    std::vector<Vector *> &ye,
                    const std::vector<Vector> &qp_caches) const
    {
       const Vector &qp_cache = qp_caches[qp_cache_slot];
       if (ctx.marked_entities.Size() == 0) { return; }
-
-      MFEM_ASSERT(direction_l != nullptr,
-                  "LocalQF DerivativeApplyTranspose: direction vector is null");
 
       // Restrict output cotangent from L-vectors into element layout
       // (dir_out_e).
@@ -182,16 +179,8 @@ public:
       {
          const size_t outfd = out_data.idx[o];
          const auto &fd = ctx.outfds[outfd];
-         const int l_size = GetVSize(fd);
-         // direction_l is concatenated per output field, and several outputs
-         // may share a field (e.g. Value<U> and Gradient<U>).
-         int l_offset = 0;
-         for (size_t f = 0; f < outfd; f++)
-         {
-            l_offset += GetVSize(ctx.outfds[f]);
-         }
-         Vector dir_o_l(*const_cast<Vector *>(direction_l), l_offset, l_size);
-         dir_o_l.UseDevice(true);
+         // Several outputs may share a field (e.g. Value<U> and Gradient<U>).
+         const Vector &dir_o_l = *direction_l[outfd];
          const int elem_sz = out_elem_dof_size[o];
          Vector dir_o_e(dir_out_e, e_offset, elem_sz * ne);
          dir_o_e.UseDevice(true);

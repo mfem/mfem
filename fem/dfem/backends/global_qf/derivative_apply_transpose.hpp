@@ -153,15 +153,12 @@ struct DerivativeApplyTranspose
 
    void operator()(
       const std::vector<Vector *> & /*xe*/,
-      const Vector *direction_l,
+      const std::vector<Vector *> &direction_l,
       std::vector<Vector *> &ye,
       const std::vector<Vector> &qp_caches) const
    {
       const Vector &qp_cache = qp_caches[qp_cache_slot];
       if (ctx.marked_entities.Size() == 0) { return; }
-
-      MFEM_ASSERT(direction_l != nullptr,
-                  "Global DerivativeApplyTranspose: direction vector is null");
 
       InitBuffers();
 
@@ -247,7 +244,6 @@ private:
    mutable bool buffers_ready = false;
 
    // Pre-allocated owning storage for output cotangent temporaries
-   mutable std::array<Vector, n_outputs> dir_out_l_owned;
    mutable std::array<Vector, n_outputs> dir_out_e_owned;
    mutable std::array<RestrictionCache, n_outputs> out_rcaches =
       MakeRestrictionCaches<n_outputs>(EntityTraits<entity_t>::restriction);
@@ -257,27 +253,16 @@ private:
    int total_trial_op_dim = 0;
 
    /// Pull output cotangents from L-space into the pre-allocated Q BlockVector
-   void pull_output_cotangents_to_q(const Vector *direction_l,
+   void pull_output_cotangents_to_q(const std::vector<Vector *> &direction_l,
                                     BlockVector &dir_q) const
    {
       constexpr_for<0, n_outputs>([&](auto i)
       {
          const size_t outfd = output_to_outfd[i];
          const auto &fd = ctx.outfds[outfd];
-         const int l_size = GetVSize(fd);
-         // direction_l is concatenated per output field, and several outputs
-         // may share a field (e.g. Value<U> and Gradient<U>).
-         int l_offset = 0;
-         for (size_t f = 0; f < outfd; f++)
-         {
-            l_offset += GetVSize(ctx.outfds[f]);
-         }
-
-         dir_out_l_owned[i] =
-            Vector(*const_cast<Vector *>(direction_l), l_offset, l_size);
          dir_out_e_owned[i].UseDevice(true);
          // One E-vector per output, also when outputs share a field.
-         restriction(fd, out_rcaches[i], dir_out_l_owned[i],
+         restriction(fd, out_rcaches[i], *direction_l[outfd],
                      dir_out_e_owned[i], ElementDofOrdering::LEXICOGRAPHIC);
       });
 

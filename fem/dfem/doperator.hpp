@@ -118,6 +118,14 @@ struct derivative_action_t
    std::function<void *()> qfunc_shadow;
 };
 
+/// @brief Type alias for a function that applies the transpose of a
+/// derivative, with one direction L-vector per output field
+using derivative_transpose_t =
+   std::function<void(const std::vector<Vector *> &,
+                      const std::vector<Vector *> &,
+                      std::vector<Vector *> &,
+                      const std::vector<Vector> &)>;
+
 /// @brief Type alias for a function that adds the entity matrices of the row
 /// blocks of a derivative operator, see detail::EntityMatrices
 ///
@@ -156,6 +164,7 @@ using DerivativeMap = std::map<key_t, std::vector<entry_t>>;
 /// @name Derivative maps keyed by the ID of the field being differentiated.
 ///@{
 using DerivativeActionMap = DerivativeMap<size_t, derivative_action_t>;
+using DerivativeTransposeMap = DerivativeMap<size_t, derivative_transpose_t>;
 using DerivativeSetupMap = DerivativeMap<size_t, derivative_setup_t>;
 using DerivativeFieldMap = DerivativeMap<size_t, FieldDescriptor>;
 using SparseAssemblyMap =
@@ -167,6 +176,8 @@ using DiagonalAssemblyMap = DerivativeMap<size_t, assemble_diagonal_callback_t>;
 ///@{
 using SecondDerivativeActionMap =
    DerivativeMap<second_derivative_key_t, derivative_action_t>;
+using SecondDerivativeTransposeMap =
+   DerivativeMap<second_derivative_key_t, derivative_transpose_t>;
 using SecondDerivativeSetupMap =
    DerivativeMap<second_derivative_key_t, derivative_setup_t>;
 using SecondDerivativeFieldMap =
@@ -259,12 +270,12 @@ struct OperatorCallbacks
    DerivativeSetupMap derivative_setup;
    DerivativeActionMap derivative_action;
    DerivativeActionMap derivative_apply;
-   DerivativeActionMap derivative_transpose;
+   DerivativeTransposeMap derivative_transpose;
 
    SecondDerivativeSetupMap second_derivative_setup;
    SecondDerivativeActionMap second_derivative_action;
    SecondDerivativeActionMap second_derivative_apply;
-   SecondDerivativeActionMap second_derivative_transpose;
+   SecondDerivativeTransposeMap second_derivative_transpose;
 
    SparseAssemblyMap derivative_assemble_sparse;
    DiagonalAssemblyMap derivative_assemble_diagonal;
@@ -283,7 +294,7 @@ struct OperatorCallbacks
    const DerivativeSetupMap &Setup(size_t) const { return derivative_setup; }
    const DerivativeActionMap &Action(size_t) const { return derivative_action; }
    const DerivativeActionMap &Apply(size_t) const { return derivative_apply; }
-   const DerivativeActionMap &Transpose(size_t) const
+   const DerivativeTransposeMap &Transpose(size_t) const
    {
       return derivative_transpose;
    }
@@ -318,7 +329,7 @@ struct OperatorCallbacks
    {
       return second_derivative_apply;
    }
-   const SecondDerivativeActionMap &Transpose(
+   const SecondDerivativeTransposeMap &Transpose(
       const second_derivative_key_t &) const
    {
       return second_derivative_transpose;
@@ -341,7 +352,7 @@ struct DerivativeCallbacks
 {
    /// The direct derivative actions, or the cached apply if it was requested.
    std::vector<derivative_action_t> actions;
-   std::vector<derivative_action_t> transpose;
+   std::vector<derivative_transpose_t> transpose;
    std::vector<derivative_setup_t> setup;
    std::vector<assemble_entity_matrices_callback_t> assemble_sparse;
    /// The entity matrices that the assemble_sparse callbacks add to, kept
@@ -618,6 +629,7 @@ public:
       // Null-initialised: restriction_transpose / prepare_residual allocate on
       // first use and resize on subsequent calls.
       transpose_result_l.resize(infds.size(), nullptr);
+      transpose_direction_l.resize(outfds.size(), nullptr);
 
       // The transposes only write the result of the differentiated input.
       const size_t deriv_idx = FindIdx(direction.id, infds);
@@ -781,7 +793,7 @@ public:
          }
       }
       detail::DeleteOwnedEVectors(AllIntegrators(), infields_l, daction_l,
-                                  transpose_result_l);
+                                  transpose_result_l, transpose_direction_l);
    }
 
    DerivativeOperator(const DerivativeOperator &) = delete;
@@ -886,28 +898,21 @@ public:
       VerifyKernel(DerivativeKernels::ApplyTranspose);
       if (cached_transpose) { EnsureQpCache(); }
 
-      // Allocate the transpose workspace on the first call.
-      if (transpose_direction_l.Size() == 0)
+      // The direction of each output field as an L-vector, allocated on the
+      // first call and reused.
+      for (size_t i = 0; i < outfds.size(); i++)
       {
-         int total_out_l_size = 0;
-         for (size_t i = 0; i < outfds.size(); i++)
-         {
-            total_out_l_size += GetVSize(outfds[i]);
-         }
-         transpose_direction_l.SetSize(total_out_l_size);
-         transpose_direction_l.UseDevice(true);
-         transpose_direction_l.Write();
+         if (transpose_direction_l[i] != nullptr) { continue; }
+         transpose_direction_l[i] = new Vector(GetVSize(outfds[i]));
+         transpose_direction_l[i]->UseDevice(true);
       }
 
-      // Prolong each output field from T-space to L-space into the
-      // pre-allocated concat buffer.
+      // Prolong each output field from T-space to L-space.
       {
-         int offset = 0;
          for (size_t i = 0; i < outfds.size(); i++)
          {
-            const int l_size = GetVSize(outfds[i]);
-            Vector dir_l_i(transpose_direction_l, offset, l_size);
-            dir_l_i.UseDevice(true);
+            Vector &dir_l_i = *transpose_direction_l[i];
+            const int l_size = dir_l_i.Size();
             if constexpr (std::is_same_v<direction_t, MultiVector>)
             {
                if (lvector_mode)
@@ -935,7 +940,6 @@ public:
                   prolongation(outfds[i], bdir.GetBlock(i), dir_l_i);
                }
             }
-            offset += l_size;
          }
       }
 
@@ -945,8 +949,7 @@ public:
          k->ev.ZeroInputResults(infds);
          for (const auto &f : k->callbacks.transpose)
          {
-            f(k->ev.in_e, &transpose_direction_l, k->ev.in_result_e,
-              qp_caches);
+            f(k->ev.in_e, transpose_direction_l, k->ev.in_result_e, qp_caches);
          }
       }
       detail::TransposeInputResults(AllIntegrators(),
@@ -1238,7 +1241,7 @@ private:
    mutable Vector direction_l;
 
    // Workspace for MultTranspose, allocated on its first call and reused.
-   mutable Vector transpose_direction_l;
+   mutable std::vector<Vector *> transpose_direction_l;
    mutable std::vector<Vector *> transpose_result_l;
 
    bool lvector_mode = false;
@@ -2407,7 +2410,7 @@ void DifferentiableOperator::AddIntegrator(
                                      DerivativeKernels::ApplyTranspose))
          {
             transpose_callbacks[callback_key].push_back(
-               MakeSharedCallback<derivative_action_t>(
+               MakeSharedCallback<derivative_transpose_t>(
                   backend_t::template MakeDerivativeApplyTranspose<derivative_idx>(
                      callback_ctx, qf, inputs, outputs, cache_slot)));
          }
