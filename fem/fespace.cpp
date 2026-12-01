@@ -1879,6 +1879,7 @@ FiniteElementSpace::RefinementOperator::RefinementOperator(
    const FiniteElementSpace* fespace, Table* old_elem_dof, Table* old_elem_fos,
    int old_ndofs)
    : fespace(fespace),
+     coarse_fec(fespace->FEColl()),
      old_elem_dof(old_elem_dof),
      old_elem_fos(old_elem_fos)
 {
@@ -1907,7 +1908,8 @@ FiniteElementSpace::RefinementOperator::RefinementOperator(
 FiniteElementSpace::RefinementOperator::RefinementOperator(
    const FiniteElementSpace *fespace, const FiniteElementSpace *coarse_fes)
    : Operator(fespace->GetVSize(), coarse_fes->GetVSize()),
-     fespace(fespace), old_elem_dof(NULL), old_elem_fos(NULL)
+     fespace(fespace), coarse_fec(coarse_fes->FEColl()),
+     old_elem_dof(NULL), old_elem_fos(NULL)
 {
    if (!fespace->IsVariableOrder())
    {
@@ -1953,7 +1955,7 @@ void FiniteElementSpace::RefinementOperator::ConstructDoFTransArray()
       old_DoFTransArray[i] = NULL;
    }
 
-   const FiniteElementCollection *fec_ref = fespace->FEColl();
+   const FiniteElementCollection *fec_ref = coarse_fec;
    if (dynamic_cast<const ND_FECollection*>(fec_ref))
    {
       const FiniteElement *nd_tri =

@@ -491,6 +491,7 @@ protected:
    class RefinementOperator : public Operator
    {
       const FiniteElementSpace* fespace;
+      const FiniteElementCollection* coarse_fec;
       DenseMatrixStack localP[Geometry::NumGeom];
       Table* old_elem_dof; // Owned.
       Table* old_elem_fos; // Owned.
