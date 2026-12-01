@@ -157,8 +157,11 @@ inline void HypreParVector::_SetDataAndSize_()
 {
    hypre_Vector *x_loc = hypre_ParVectorLocalVector(x);
 #if !defined(HYPRE_USING_GPU)
-   SetDataAndSize(hypre_VectorData(x_loc),
-                  internal::to_int(hypre_VectorSize(x_loc)), true);
+   // Reuse an existing MFEM registration when present. Otherwise hypre or
+   // the caller allocated the data: wrap it as HOST, since HOST_DEBUG would
+   // let mprotect protect unrelated data sharing the allocation's pages.
+   size = internal::to_int(hypre_VectorSize(x_loc));
+   data.CheckedWrap(hypre_VectorData(x_loc), size, MemoryType::HOST, false);
 #else
    size = internal::to_int(hypre_VectorSize(x_loc));
    MemoryType mt = (hypre_VectorMemoryLocation(x_loc) == HYPRE_MEMORY_HOST

@@ -64,7 +64,7 @@ protected:
    bool owns_allocator = false;
 
 public:
-   UmpireAllocator(const char *name, const char *space)
+   UmpireAllocator(const char *name, const std::string &space)
       : rm(umpire::ResourceManager::getInstance())
    {
       if (!rm.isAllocator(name))
@@ -102,6 +102,21 @@ public:
       : UmpireAllocator(name, space), strat(allocator.getAllocationStrategy())
    {}
 };
+
+// The Umpire resource of the configured device, including Umpire < 4.1.
+static std::string UmpireDeviceResource(int id)
+{
+   if (id == 0) { return "DEVICE"; }
+#if UMPIRE_VERSION_MAJOR > 4 || \
+    (UMPIRE_VERSION_MAJOR == 4 && UMPIRE_VERSION_MINOR >= 1)
+   return "DEVICE::" + std::to_string(id);
+#elif defined(MFEM_USE_CUDA)
+   return "DEVICE_" + std::to_string(id);
+#else
+   // With HIP, Umpire < 5.0 allocates on the current device.
+   return "DEVICE";
+#endif
+}
 #endif
 
 struct StdAllocator : public Allocator
@@ -806,7 +821,8 @@ void MemoryManager::EnsureAlloc(MemoryType mt)
          if (!allocs_storage[11])
          {
             allocs_storage[11].reset(
-               new UmpireAllocator(d_umpire_name.c_str(), "DEVICE"));
+               new UmpireAllocator(d_umpire_name.c_str(),
+                                   UmpireDeviceResource(Device::GetId())));
             allocs[static_cast<int>(MemoryType::DEVICE_UMPIRE)] =
                allocs_storage[11].get();
          }
@@ -815,7 +831,8 @@ void MemoryManager::EnsureAlloc(MemoryType mt)
          if (!allocs_storage[12])
          {
             allocs_storage[12].reset(
-               new UmpireAllocator(d_umpire_2_name.c_str(), "DEVICE"));
+               new UmpireAllocator(d_umpire_2_name.c_str(),
+                                   UmpireDeviceResource(Device::GetId())));
             // DEVICE_UMPIRE_2 is the temp pool
             allocs[static_cast<int>(MemoryType::TEMP_DEVICE_UMPIRE)] =
                allocs_storage[12].get();
