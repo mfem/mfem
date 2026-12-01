@@ -14,7 +14,7 @@
 
 using namespace mfem;
 
-namespace darcy_functionals
+namespace mixed_system_functionals
 {
 
 real_t pExact(const Vector &x)
@@ -37,7 +37,7 @@ struct Solved
    std::unique_ptr<L2_FECollection> u_coll, p_coll;
    std::unique_ptr<DG_Interface_FECollection> t_coll;
    std::unique_ptr<FiniteElementSpace> fes_u, fes_p, fes_t;
-   std::unique_ptr<DarcyForm> darcy;
+   std::unique_ptr<MixedSystemForm> mixed_system;
    GridFunction ut;
 
    /// The assembled source over the marked elements.
@@ -58,7 +58,7 @@ struct Solved
          fes_p->GetElementDofs(e, dofs);
          for (int i = 0; i < dofs.Size(); i++) { ind(dofs[i]) = 1.0; }
       }
-      return (*darcy->GetPotentialRHS()) * ind;
+      return (*mixed_system->GetPotentialRHS()) * ind;
    }
 };
 
@@ -81,28 +81,29 @@ Solved Solve(int n, int order, int dim)
    FunctionCoefficient gcoeff(gExact);
    RatioCoefficient ik(1.0, one);
 
-   S.darcy.reset(new DarcyForm(S.fes_u.get(), S.fes_p.get()));
-   S.darcy->GetFluxMassForm()->AddDomainIntegrator(
+   S.mixed_system.reset(new MixedSystemForm(S.fes_u.get(), S.fes_p.get()));
+   S.mixed_system->GetFluxMassForm()->AddDomainIntegrator(
       new VectorMassIntegrator(one));
-   MixedBilinearForm *B = S.darcy->GetFluxDivForm();
+   MixedBilinearForm *B = S.mixed_system->GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    B->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
-   S.darcy->GetPotentialMassForm()->AddInteriorFaceIntegrator(
+   S.mixed_system->GetPotentialMassForm()->AddInteriorFaceIntegrator(
       new HDGDiffusionIntegrator(ik, 0.5));
-   S.darcy->GetPotentialRHS()->AddDomainIntegrator(
+   S.mixed_system->GetPotentialRHS()->AddDomainIntegrator(
       new DomainLFIntegrator(gcoeff, 6, 12));
 
    Array<int> ess;
-   S.darcy->EnableHybridization(S.fes_t.get(), new NormalTraceJumpIntegrator(),
-                                ess);
-   S.darcy->Assemble();
+   S.mixed_system->EnableHybridization(S.fes_t.get(),
+                                       new NormalTraceJumpIntegrator(),
+                                       ess);
+   S.mixed_system->Assemble();
 
-   BlockVector x(S.darcy->GetOffsets());
+   BlockVector x(S.mixed_system->GetOffsets());
    x = 0.0;
    OperatorPtr A;
    Vector X, RHS;
-   S.darcy->FormLinearSystem(ess, x, A, X, RHS, true);
+   S.mixed_system->FormLinearSystem(ess, x, A, X, RHS, true);
 
    GSSmoother prec;
    GMRESSolver lin;
@@ -114,9 +115,9 @@ Solved Solve(int n, int order, int dim)
    lin.SetOperator(*A);
    lin.Mult(RHS, X);
    REQUIRE(lin.GetConverged());
-   S.darcy->RecoverFEMSolution(X, x);
+   S.mixed_system->RecoverFEMSolution(X, x);
 
-   S.darcy->ReconstructTotalFlux(x, X, S.ut);
+   S.mixed_system->ReconstructTotalFlux(x, X, S.ut);
    return S;
 }
 
@@ -133,10 +134,10 @@ Array<int> Mark(Mesh &mesh, std::function<bool(const Vector &)> in)
    return m;
 }
 
-} // namespace darcy_functionals
+} // namespace mixed_system_functionals
 
 TEST_CASE("The flux through a surface balances the source inside it",
-          "[DarcyForm][Functional]")
+          "[MixedSystemForm][Functional]")
 {
    // For -div q = g the divergence theorem gives, over any union of elements,
    //
@@ -152,7 +153,7 @@ TEST_CASE("The flux through a surface balances the source inside it",
    // Note it holds on a *single element* too, which is local conservation, and
    // on a subdomain touching the mesh boundary, which is what fixes the
    // convention that outside the mesh counts as outside the subdomain.
-   using namespace darcy_functionals;
+   using namespace mixed_system_functionals;
 
    const int dim = GENERATE(2, 3);
    const int order = GENERATE(0, 1, 2);
@@ -198,14 +199,14 @@ TEST_CASE("The flux through a surface balances the source inside it",
 }
 
 TEST_CASE("The boundary functional agrees with the subdomain one",
-          "[DarcyForm][Functional]")
+          "[MixedSystemForm][Functional]")
 {
    // Two entry points, one quantity: the flux out of the whole mesh is both
    // the outward flux of the everything-subdomain and the flux through every
    // boundary attribute. They share no code path beyond the face integral, so
    // agreement checks the orientation conventions of each against the other --
    // a sign error in either would show here and nowhere else.
-   using namespace darcy_functionals;
+   using namespace mixed_system_functionals;
 
    Solved S = Solve(6, 2, 2);
    Array<int> all_elems(S.mesh->GetNE());

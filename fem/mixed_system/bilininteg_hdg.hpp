@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -321,9 +321,9 @@ protected:
        **And this IS on the element-local hot path, which is not obvious.**
        A BilinearFormIntegrator derives from NonlinearFormIntegrator, so one
        can be registered on the nonlinear potential form, and
-       DarcyForm::Assemble() collects that form's interior face integrators
+       MixedSystemForm::Assemble() collects that form's interior face integrators
        into a SumNLFIntegrator and hands it to SetConstraintIntegrators() as
-       c_nlfi_p. DarcyHybridization then calls AssembleHDGFaceGrad() and
+       c_nlfi_p. MixedSystemHybridization then calls AssembleHDGFaceGrad() and
        AssembleHDGFaceVector() on it once per element per evaluation, which is
        how every nonlinear HDG diffusion problem in this tree is posed. */
 #ifndef MFEM_THREAD_SAFE

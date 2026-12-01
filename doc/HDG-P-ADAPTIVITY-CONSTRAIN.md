@@ -37,9 +37,9 @@ norms in every cycle. **What is measured is the ceiling Shape B would remove,
 not Shape B itself.** Writing it means applying `E` at each of the twelve
 gather and scatter sites instead of once in the prolongation.
 
-**`DarcyForm::Reconstruct()` under a per-face trace. DONE**, and all three
+**`MixedSystemForm::Reconstruct()` under a per-face trace. DONE**, and all three
 reasons the refusal gave were wrong: the abort was in
-`DarcyHybridization::ReconstructTotalFlux` and not in `darcyform.cpp`; that
+`MixedSystemHybridization::ReconstructTotalFlux` and not in `mixed_system_form.cpp`; that
 routine never sees a per-face degree, `TraceFE()` being the ceiling's element
 for every face; and it fired with ZERO elements refined. The total flux space
 was built from the FLUX collection's order where it has to match the TRACE's.

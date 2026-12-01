@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -26,7 +26,7 @@
 //
 // Device sample runs:
 //
-// Description:  This miniapp solves asymptotic heat diffusion problem with
+// Description:  This miniapp solves an asymptotic heat diffusion problem with
 //               anisotropic conductivity in the mixed formulation corresponding
 //               to the system
 //
@@ -34,8 +34,8 @@
 //                                   ∇⋅q + a T = -f
 //
 //               with essential (RT) / natural (DG) Neumann boundary condition
-//               q⋅n = 0, where n is the outer normal, or Dirichlet b.c. T =
-//               = <given temperature>. The tensor k represents the heat
+//               q⋅n = 0, where n is the outward pointing normal, or Dirichlet
+//               b.c. T = <given temperature>. The tensor k represents the heat
 //               conductivity, where its symmetric and antisymmetric parts can
 //               be adjusted. The scalar a is the heat capacity, which can be
 //               zero, changing the problem to steady-state, indefinite,
@@ -74,14 +74,14 @@
 //               the mixed system is algebraically reduced or hybridized with
 //               DG interface elements or H1 trace elements.
 //
-//               The miniapp demonstrates the use of the DarcyForm class and
-//               the wrapping system operator DarcyOperator in an AMR loop with
-//               the HDG error estimator.
+//               The miniapp demonstrates the use of the ParMixedSystemForm
+//               class and the wrapping system operator MixedSystemOperator in
+//               an AMR loop with the HDG error estimator.
 //
 //               We recommend viewing examples 1-6 before viewing this miniapp.
 
 #include "mfem.hpp"
-#include "darcyop.hpp"
+#include "mixed_system_op.hpp"
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -330,8 +330,8 @@ int main(int argc, char *argv[])
    bool trace_ess_bc = false;
    bool nonlinear = false;
    bool nonlinear_diff = false;
-   int solver_type = (int)DarcyOperator::SolverType::LBFGS;
-   int isol_ctrl = (int)DarcyOperator::SolutionController::Type::Native;
+   int solver_type = (int)MixedSystemOperator::SolverType::LBFGS;
+   int isol_ctrl = (int)MixedSystemOperator::SolutionController::Type::Native;
    int amr_nrefs = 0;
    real_t theta = 0.7;
    bool doerfler = false;
@@ -489,7 +489,7 @@ int main(int argc, char *argv[])
                   "the default). Measured 25% cheaper in dofs at fixed error in\n\t\t"
                   "the hp loop, where the p-interface sits on the feature; a\n\t\t"
                   "wash at a prescribed one-degree interface. See\n\t\t"
-                  "DarcyHybridization::TraceOrderRule.");
+                  "MixedSystemHybridization::TraceOrderRule.");
    args.AddOption(&hp_shift, "-hps", "--hp-sensor-shift",
                   "Shift of the smoothness threshold s_0 = -4 log10(p). Positive\n\t\t"
                   "calls more elements smooth and so spends more on p.");
@@ -786,8 +786,9 @@ int main(int argc, char *argv[])
    // Temperature FE space
    auto W_space = make_unique<ParFiniteElementSpace>(&pmesh, W_coll.get());
 
-   // Darcy form
-   auto darcy = make_unique<ParDarcyForm>(V_space.get(), W_space.get());
+   // Mixed system form
+   auto mixed_system = make_unique<ParMixedSystemForm>(V_space.get(),
+                                                       W_space.get());
 
    // 11. Define the coefficients, analytical solution, and rhs of the PDE.
    pars.t_0 = 1.; // Base temperature
@@ -809,7 +810,7 @@ int main(int argc, char *argv[])
    VectorFunctionCoefficient qcoeff(dim, qFun); // Analytic heat flux
    ConstantCoefficient one;
 
-   // 12. Assemble the finite element matrices for the Darcy operator
+   // 12. Assemble the finite element matrices for the mixed system operator
    //
    //                     ┌        ┐
    //                     | Mq -Bᵀ |
@@ -837,7 +838,7 @@ int main(int argc, char *argv[])
       // Linear diffusion
       if (!nonlinear)
       {
-         ParBilinearForm *Mq = darcy->GetParFluxMassForm();
+         ParBilinearForm *Mq = mixed_system->GetParFluxMassForm();
          if (dg)
          {
             Mq->AddDomainIntegrator(new VectorMassIntegrator(ikcoeff));
@@ -849,7 +850,7 @@ int main(int argc, char *argv[])
       }
       else
       {
-         ParNonlinearForm *Mqnl = darcy->GetParFluxMassNonlinearForm();
+         ParNonlinearForm *Mqnl = mixed_system->GetParFluxMassNonlinearForm();
          if (dg)
          {
             Mqnl->AddDomainIntegrator(new VectorMassIntegrator(ikcoeff));
@@ -863,7 +864,7 @@ int main(int argc, char *argv[])
    else
    {
       // Nonlinear diffusion
-      ParBlockNonlinearForm *Mnl = darcy->GetParBlockNonlinearForm();
+      ParBlockNonlinearForm *Mnl = mixed_system->GetParBlockNonlinearForm();
       HeatFluxFun = GetHeatFluxFun(pars, dim);
       if (dg)
       {
@@ -895,7 +896,7 @@ int main(int argc, char *argv[])
       {
          if (!nonlinear)
          {
-            ParBilinearForm *Mt = darcy->GetParPotentialMassForm();
+            ParBilinearForm *Mt = mixed_system->GetParPotentialMassForm();
             Mt->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(kcoeff, td));
             Mt->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(kcoeff, td),
                                      bdr_is_neumann);
@@ -907,7 +908,7 @@ int main(int argc, char *argv[])
          }
          else
          {
-            ParNonlinearForm *Mtnl = darcy->GetParPotentialMassNonlinearForm();
+            ParNonlinearForm *Mtnl = mixed_system->GetParPotentialMassNonlinearForm();
             Mtnl->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(kcoeff, td));
             Mtnl->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(kcoeff, td),
                                        bdr_is_neumann);
@@ -917,7 +918,7 @@ int main(int argc, char *argv[])
 
    // Divergence/weak gradient
 
-   ParMixedBilinearForm *B = darcy->GetParFluxDivForm();
+   ParMixedBilinearForm *B = mixed_system->GetParFluxDivForm();
    if (dg)
    {
       B->AddDomainIntegrator(new VectorDivergenceIntegrator());
@@ -946,12 +947,12 @@ int main(int argc, char *argv[])
    {
       if (!nonlinear)
       {
-         ParBilinearForm *Mt = darcy->GetParPotentialMassForm();
+         ParBilinearForm *Mt = mixed_system->GetParPotentialMassForm();
          Mt->AddDomainIntegrator(new MassIntegrator(acoeff));
       }
       else
       {
-         ParNonlinearForm *Mtnl = darcy->GetParPotentialMassNonlinearForm();
+         ParNonlinearForm *Mtnl = mixed_system->GetParPotentialMassNonlinearForm();
          Mtnl->AddDomainIntegrator(new MassIntegrator(acoeff));
       }
    }
@@ -990,12 +991,12 @@ int main(int argc, char *argv[])
       }
 
       Array<int> face_order;
-      DarcyHybridization::FaceOrdersFromElementOrders(
+      MixedSystemHybridization::FaceOrdersFromElementOrders(
          pmesh, elem_order,
-         (pface_max != 0) ? DarcyHybridization::TraceOrderRule::Max
-         : DarcyHybridization::TraceOrderRule::Min,
+         (pface_max != 0) ? MixedSystemHybridization::TraceOrderRule::Max
+         : MixedSystemHybridization::TraceOrderRule::Min,
          p_max, face_order);
-      darcy->GetHybridization()->SetTraceOrders(face_order);
+      mixed_system->GetHybridization()->SetTraceOrders(face_order);
    };
 
    if (hybridization)
@@ -1017,14 +1018,14 @@ int main(int argc, char *argv[])
                                                              dim);
       }
       trace_space = make_unique<ParFiniteElementSpace>(&pmesh, trace_coll.get());
-      darcy->EnableHybridization(trace_space.get(),
-                                 new NormalTraceJumpIntegrator(),
-                                 ess_flux_tdofs_list);
+      mixed_system->EnableHybridization(trace_space.get(),
+                                        new NormalTraceJumpIntegrator(),
+                                        ess_flux_tdofs_list);
       set_trace_orders();
       // Set essential BC
       if (trace_ess_bc)
       {
-         darcy->GetHybridization()->SetEssentialBC(bdr_is_dirichlet);
+         mixed_system->GetHybridization()->SetEssentialBC(bdr_is_dirichlet);
       }
       chrono.Stop();
       if (root) { cout << "Hybridization init took " << chrono.RealTime() << "s.\n"; }
@@ -1037,11 +1038,11 @@ int main(int argc, char *argv[])
 
       if (dg || brt)
       {
-         darcy->EnableFluxReduction();
+         mixed_system->EnableFluxReduction();
       }
       else if (pars.a > 0.)
       {
-         darcy->EnablePotentialReduction(ess_flux_tdofs_list);
+         mixed_system->EnablePotentialReduction(ess_flux_tdofs_list);
       }
       else
       {
@@ -1053,12 +1054,12 @@ int main(int argc, char *argv[])
       if (root) { cout << "Reduction init took " << chrono.RealTime() << "s.\n"; }
    }
 
-   if (pa) { darcy->SetAssemblyLevel(AssemblyLevel::PARTIAL); }
+   if (pa) { mixed_system->SetAssemblyLevel(AssemblyLevel::PARTIAL); }
 
    // 13. Define the block structure of the problem, i.e. define the array of
    //     offsets for each variable. The last component of the Array is the sum
    //     of the dimensions of each block.
-   Array<int> block_offsets(DarcyOperator::ConstructOffsets(*darcy));
+   Array<int> block_offsets(MixedSystemOperator::ConstructOffsets(*mixed_system));
 
    if (root)
    {
@@ -1158,15 +1159,15 @@ int main(int argc, char *argv[])
 
    // 15. Construct the spatial operator
 
-   DarcyOperator op(ess_flux_tdofs_list, darcy.get(),
+   MixedSystemOperator op(ess_flux_tdofs_list, mixed_system.get(),
    {gform.get(), fform.get(), hform.get()},
    {&gcoeff, &fcoeff, &qcoeff},
-   (DarcyOperator::SolverType) solver_type);
+   (MixedSystemOperator::SolverType) solver_type);
 
    op.SetTolerance(1e-8);
 
    op.EnableSolutionController(
-      (DarcyOperator::SolutionController::Type) isol_ctrl);
+      (MixedSystemOperator::SolutionController::Type) isol_ctrl);
 
    if (vis_iters >= 0)
    {
@@ -1271,8 +1272,8 @@ int main(int argc, char *argv[])
       if (hybridization)
       {
          HYPRE_BigInt loc =
-            darcy->GetHybridization()->GetTraceTrueVSize()
-            - darcy->GetHybridization()->GetEssentialTrueDofs().Size();
+            mixed_system->GetHybridization()->GetTraceTrueVSize()
+            - mixed_system->GetHybridization()->GetEssentialTrueDofs().Size();
          MPI_Allreduce(MPI_IN_PLACE, &loc, 1, HYPRE_MPI_BIG_INT, MPI_SUM,
                        MPI_COMM_WORLD);
          ndof_m = loc;
@@ -1305,7 +1306,7 @@ int main(int argc, char *argv[])
 
       if (reconstruct)
       {
-         darcy->Reconstruct(x, x.GetBlock(2), qt_h, q_hs, t_hs, tr_hs);
+         mixed_system->Reconstruct(x, x.GetBlock(2), qt_h, q_hs, t_hs, tr_hs);
          real_t err_qt = qt_h.ComputeL2Error(qcoeff, irs);
          real_t norm_qt = ComputeGlobalLpNorm(2., qcoeff, pmesh, irs);
          real_t err_qs = q_hs.ComputeL2Error(qcoeff, irs);
@@ -1488,7 +1489,7 @@ int main(int argc, char *argv[])
          /* The per-face trace degrees live in the hybridization, so the
             estimator has to be told where to find them; the constraint space
             it would otherwise read is uniform at the ceiling. */
-         if (hp) { amr_err.SetHybridization(*darcy->GetHybridization()); }
+         if (hp) { amr_err.SetHybridization(*mixed_system->GetHybridization()); }
          if (!skip_edir) { amr_err.SetSkipEnrichedDirection(false); }
          if (!cap_tr) { amr_err.SetCapTraceAtElement(false); }
 
@@ -1528,7 +1529,7 @@ int main(int argc, char *argv[])
             amr_dir->SetAnisotropic();
             if (!trace_ess_bc)
             { amr_dir->SetExcludedBoundary(bdr_is_dirichlet); }
-            if (hp) { amr_dir->SetHybridization(*darcy->GetHybridization()); }
+            if (hp) { amr_dir->SetHybridization(*mixed_system->GetHybridization()); }
             if (!skip_edir) { amr_dir->SetSkipEnrichedDirection(false); }
             if (!cap_tr) { amr_dir->SetCapTraceAtElement(false); }
          }
@@ -1713,7 +1714,7 @@ int main(int argc, char *argv[])
          }
 
          // Update grid functions and linear forms
-         block_offsets = DarcyOperator::ConstructOffsets(*darcy);
+         block_offsets = MixedSystemOperator::ConstructOffsets(*mixed_system);
          x.Update(block_offsets, mt);
          rhs.Update(block_offsets, mt);
 
@@ -1750,23 +1751,24 @@ int main(int argc, char *argv[])
             tr_h.ProjectBdrCoefficient(tcoeff, bdr_is_dirichlet); // essential Dirichlet BC
          }
 
-         // Update Darcy form, where hybridization must be reinitialized to
-         // reintegrate the constraint and eliminate the essential b.c.
-         darcy->Update();
+         // Update the mixed system form, where hybridization must be
+         // reinitialized to reintegrate the constraint and eliminate the
+         // essential b.c.
+         mixed_system->Update();
          if (hybridization)
          {
-            darcy->EnableHybridization(trace_space.get(),
-                                       new NormalTraceJumpIntegrator(),
-                                       ess_flux_tdofs_list);
+            mixed_system->EnableHybridization(trace_space.get(),
+                                              new NormalTraceJumpIntegrator(),
+                                              ess_flux_tdofs_list);
             set_trace_orders();
             // Set essential b.c.
             if (trace_ess_bc)
             {
-               darcy->GetHybridization()->SetEssentialBC(bdr_is_dirichlet);
+               mixed_system->GetHybridization()->SetEssentialBC(bdr_is_dirichlet);
             }
          }
 
-         // Update Darcy operator
+         // Update the mixed system operator
          op.Update();
       }
    }
@@ -2393,6 +2395,12 @@ bool VisualizeField(socketstream &sout, const ParGridFunction &gf,
 {
    const char vishost[] = "localhost";
    const int visport = 19916;
+   static int visidx = 0; // index of the window
+   const int Ww = 400, Wh = 350; // window size
+   const int offx = Ww+10; // window offsets x
+   const int offy = Ww+100; // window offsets y
+   const int Wnx = 5; // number of windows in row
+
    if (!sout.is_open())
    {
       sout.open(vishost, visport);
@@ -2421,6 +2429,14 @@ bool VisualizeField(socketstream &sout, const ParGridFunction &gf,
       if (iter == 0)
       {
          sout << "window_title '" << name << "'\n";
+
+         const int Wx = (visidx % Wnx) * offx;
+         const int Wy = (visidx / Wnx) * offy;
+         visidx++;
+         sout << "window_geometry "
+              << Wx << " " << Wy << " "
+              << Ww << " " << Wh << "\n";
+
          if (gf.VectorDim() > 1)
          {
             sout << "keys Rljvvvvvmmc" << endl;

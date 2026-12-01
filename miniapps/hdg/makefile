@@ -1,4 +1,4 @@
-# Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+# Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 # at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 # LICENSE and NOTICE for details. LLNL-CODE-806117.
 #
@@ -44,7 +44,7 @@ endif
 all: $(MINIAPPS)
 
 # Rules for building the miniapps
-HDG_DEPS = darcyop
+HDG_DEPS = mixed_system_op
 
 %: $(SRC)%.cpp $(MFEM_LIB_FILE) $(CONFIG_MK) $(HDG_DEPS).o
 	$(MFEM_CXX) $(MFEM_FLAGS) -c $(<)
@@ -62,7 +62,7 @@ RUN_MPI = $(MFEM_MPIEXEC) $(MFEM_MPIEXEC_NP) $(MFEM_MPI_NP)
 # The hp demonstrator's acceptance, which is a relation between three runs
 # rather than one stored answer, so it cannot live in regress_test/. Serial
 # only: a shared face cannot be coarsened, see
-# DarcyHybridization::SetTraceOrders(). Takes about half a minute.
+# MixedSystemHybridization::SetTraceOrders(). Takes about half a minute.
 hp-acceptance: anisodiff
 	@python3 $(SRC)hp_acceptance.py ./anisodiff
 

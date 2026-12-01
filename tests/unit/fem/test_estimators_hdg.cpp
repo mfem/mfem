@@ -80,18 +80,20 @@ void Solve(Solution &s, int n, int order, real_t T = 1.0,
    });
    FunctionCoefficient gcoeff(gExact), natcoeff(pNatural), pcoeff(pExact);
 
-   DarcyForm darcy(s.fes_u.get(), s.fes_p.get());
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(k));
-   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   MixedSystemForm mixed_system(s.fes_u.get(), s.fes_p.get());
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                          k));
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    B->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.)));
-   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+   mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
       new HDGDiffusionIntegrator(ik, td));
 
-   LinearForm *fform = darcy.GetFluxRHS();
+   LinearForm *fform = mixed_system.GetFluxRHS();
    fform->AddDomainIntegrator(new VectorDomainLFIntegrator(fcoeff));
-   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(gcoeff));
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(
+                                                          gcoeff));
 
    Array<int> bdr_ess(s.mesh->bdr_attributes.Max());
    bdr_ess = 1;
@@ -103,7 +105,7 @@ void Solve(Solution &s, int n, int order, real_t T = 1.0,
       // convdiff's, and is there because only one side contributes.
       B->AddBdrFaceIntegrator(
          new TransposeIntegrator(new DGNormalTraceIntegrator(-2.)), bdr_ess);
-      darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      mixed_system.GetPotentialMassForm()->AddBdrFaceIntegrator(
          new HDGDiffusionIntegrator(ik, td), bdr_ess);
    }
    else
@@ -112,12 +114,12 @@ void Solve(Solution &s, int n, int order, real_t T = 1.0,
    }
 
    Array<int> ess;
-   darcy.EnableHybridization(s.fes_t.get(), new NormalTraceJumpIntegrator(),
-                             ess);
-   if (ess_trace) { darcy.GetHybridization()->SetEssentialBC(bdr_ess); }
-   darcy.Assemble();
+   mixed_system.EnableHybridization(s.fes_t.get(), new NormalTraceJumpIntegrator(),
+                                    ess);
+   if (ess_trace) { mixed_system.GetHybridization()->SetEssentialBC(bdr_ess); }
+   mixed_system.Assemble();
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
    OperatorPtr A;
    Vector X, Bv;
@@ -130,7 +132,7 @@ void Solve(Solution &s, int n, int order, real_t T = 1.0,
       tr0.ProjectBdrCoefficient(pcoeff, bdr_ess);
       X = tr0;
    }
-   darcy.FormLinearSystem(ess, x, A, X, Bv, true);
+   mixed_system.FormLinearSystem(ess, x, A, X, Bv, true);
 
    GSSmoother prec;
    GMRESSolver solver;
@@ -143,7 +145,7 @@ void Solve(Solution &s, int n, int order, real_t T = 1.0,
    solver.Mult(Bv, X);
    REQUIRE(solver.GetConverged());
 
-   darcy.RecoverFEMSolution(X, x);
+   mixed_system.RecoverFEMSolution(X, x);
 
    s.p_h.reset(new GridFunction(s.fes_p.get()));
    *s.p_h = x.GetBlock(1);

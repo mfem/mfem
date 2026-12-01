@@ -16,7 +16,7 @@ using namespace mfem;
 
 TEST_CASE("NonlinearForm integrator accessors", "[NonlinearForm]")
 {
-   // The accessors exist so that a wrapper -- DarcyForm among them -- can walk
+   // The accessors exist so that a wrapper -- MixedSystemForm among them -- can walk
    // the integrators a caller added. The contract worth pinning is the one the
    // documentation states and that is easy to get wrong: an integrator added
    // without a marker reports a null marker, not an all-ones array, and the

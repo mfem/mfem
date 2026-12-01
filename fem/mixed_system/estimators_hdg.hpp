@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -19,11 +19,12 @@
 namespace mfem
 {
 
-class DarcyHybridization;
+class MixedSystemHybridization;
 
-/// (Anisotropic) error estimator for hybridized Darcy-like mixed systems
+/// (Anisotropic) error estimator for hybridized mixed systems
 /** HDGErrorEstimator is an error estimator for mixed systems with
-    (anti)symmetric weak form hybridized as follows:
+    (anti)symmetric weak form structure hybridized as the following block system
+    (not necessarily symmetric):
     \verbatim
         ┌           ┐┌   ┐   ┌    ┐
         | Mu ±Bᵀ Cᵀ || u |   | bu |
@@ -31,7 +32,7 @@ class DarcyHybridization;
         | C   G  H  || λ |   | br |
         └           ┘└   ┘   └    ┘
     \endverbatim
-    where the notation follows DarcyHybridization.
+    where the notation follows MixedSystemHybridization.
 
     The idea behind HDGErrorEstimator is evaluation of the error |p̂-λ| between
     trace of the potential @a p̂ and the trace unknown @a λ, which is also used
@@ -98,7 +99,7 @@ private:
    Type type;
 
    Array<int> excl_bdr;
-   const DarcyHybridization *hyb {};
+   const MixedSystemHybridization *hyb {};
    bool skip_enriched_dir {false};
    bool cap_at_element {false};
    TraceComparison trcmp{TraceComparison::Literal};
@@ -305,7 +306,7 @@ public:
        carry and which two things below need: a face richer than its element
        is a real configuration, and both flags are about exactly that. Without
        the degrees a raised ceiling would make every face look enriched. */
-   void SetHybridization(const DarcyHybridization &hyb_)
+   void SetHybridization(const MixedSystemHybridization &hyb_)
    {
       hyb = &hyb_;
       /* Both of the below are wanted exactly when per-face trace degrees
@@ -332,7 +333,7 @@ public:
        better than it fits the one coarse element, so `p̂ - λ` on the coarse
        side genuinely grows -- and under `p`-adaptivity that is every hanging
        node, because a family has to run at the ceiling degree
-       (DarcyHybridization::SetTraceOrders()).
+       (MixedSystemHybridization::SetTraceOrders()).
 
        As a magnitude that is right: the coarse element IS the mismatched one.
        As a direction it is exactly wrong. Refining an element in `y` puts
@@ -562,7 +563,7 @@ public:
    /// Read the per-face trace degrees from @a hyb_; see
    /// HDGErrorEstimator::SetHybridization(), whose two implied options come
    /// with it.
-   void SetHybridization(const DarcyHybridization &hyb_)
+   void SetHybridization(const MixedSystemHybridization &hyb_)
    { Both([&](HDGErrorEstimator &e) { e.SetHybridization(hyb_); }); }
 
    /// See HDGErrorEstimator::SetTraceComparison().

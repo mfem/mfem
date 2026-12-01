@@ -14,7 +14,7 @@
 
 using namespace mfem;
 
-namespace darcy_degenerate
+namespace mixed_system_degenerate
 {
 
 // A diffusion coefficient that vanishes somewhere in the domain, solved in the
@@ -185,8 +185,8 @@ Result Solve(Mesh &mesh, int order, Form form = Form::RT, real_t td = 0.1,
    FunctionCoefficient gcoeff(gExact), natcoeff(pNatural), pcoeff(pExact);
    VectorFunctionCoefficient ucoeff(dim, uExact);
 
-   DarcyForm darcy(&fes_u, &fes_p);
-   LinearForm *fform = darcy.GetFluxRHS();
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
+   LinearForm *fform = mixed_system.GetFluxRHS();
 
    if (form == Form::DG)
    {
@@ -202,8 +202,8 @@ Result Solve(Mesh &mesh, int order, Form form = Form::RT, real_t td = 0.1,
 
       auto *vmi = new VectorMassIntegrator(ikcoeff);
       if (eir) { vmi->SetIntRule(eir); }
-      darcy.GetFluxMassForm()->AddDomainIntegrator(vmi);
-      MixedBilinearForm *B = darcy.GetFluxDivForm();
+      mixed_system.GetFluxMassForm()->AddDomainIntegrator(vmi);
+      MixedBilinearForm *B = mixed_system.GetFluxDivForm();
       B->AddDomainIntegrator(new VectorDivergenceIntegrator());
       B->AddInteriorFaceIntegrator(
          new TransposeIntegrator(new DGNormalTraceIntegrator(-1.)));
@@ -213,37 +213,37 @@ Result Solve(Mesh &mesh, int order, Form form = Form::RT, real_t td = 0.1,
       auto *hdi = new HDGDiffusionIntegrator(kcoeff, td);
       if (fir) { hdi->SetIntRule(fir); }
       if (stab) { hdi->SetStabilization(*stab); }
-      darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(hdi);
+      mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(hdi);
 
       fform->AddBdrFaceIntegrator(new VectorBoundaryFluxLFIntegrator(natcoeff));
    }
    else
    {
-      darcy.GetFluxMassForm()->AddDomainIntegrator(
+      mixed_system.GetFluxMassForm()->AddDomainIntegrator(
          new VectorFEMassIntegrator(ikcoeff));
-      darcy.GetFluxDivForm()->AddDomainIntegrator(
+      mixed_system.GetFluxDivForm()->AddDomainIntegrator(
          new VectorFEDivergenceIntegrator);
 
       fform->AddBoundaryIntegrator(
          new VectorFEBoundaryFluxLFIntegrator(natcoeff));
    }
-   darcy.GetPotentialRHS()->AddDomainIntegrator(
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(
       new DomainLFIntegrator(gcoeff, 6, 12));
 
    Array<int> ess_flux_tdofs;
    DG_Interface_FECollection trace_coll(order, dim);
    FiniteElementSpace fes_t(&mesh, &trace_coll);
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(),
-                             ess_flux_tdofs);
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(),
+                                    ess_flux_tdofs);
 
-   darcy.Assemble();
+   mixed_system.Assemble();
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
 
    OperatorPtr A;
    Vector X, B;
-   darcy.FormLinearSystem(ess_flux_tdofs, x, A, X, B, true);
+   mixed_system.FormLinearSystem(ess_flux_tdofs, x, A, X, B, true);
 
    GSSmoother prec;
    GMRESSolver solver;
@@ -256,7 +256,7 @@ Result Solve(Mesh &mesh, int order, Form form = Form::RT, real_t td = 0.1,
    solver.Mult(B, X);
    REQUIRE(solver.GetConverged());
 
-   darcy.RecoverFEMSolution(X, x);
+   mixed_system.RecoverFEMSolution(X, x);
 
    GridFunction u_h(&fes_u, x.GetBlock(0));
    GridFunction p_h(&fes_p, x.GetBlock(1));
@@ -326,12 +326,12 @@ void Rates(int order, Degeneracy d, real_t &rate_p, real_t &rate_u,
    active = Degeneracy::None;
 }
 
-} // namespace darcy_degenerate
+} // namespace mixed_system_degenerate
 
 TEST_CASE("Hybridized Darcy with a diffusion coefficient vanishing at a point",
-          "[DarcyForm][DarcyHybridization][Degenerate]")
+          "[MixedSystemForm][MixedSystemHybridization][Degenerate]")
 {
-   using namespace darcy_degenerate;
+   using namespace mixed_system_degenerate;
 
    // The quick check: k = |x - c| with c at a mesh vertex, so the coefficient
    // vanishes at one point of the domain and the inverse it is assembled
@@ -352,9 +352,9 @@ TEST_CASE("Hybridized Darcy with a diffusion coefficient vanishing at a point",
 }
 
 TEST_CASE("Hybridized Darcy with a diffusion coefficient vanishing on a line",
-          "[DarcyForm][DarcyHybridization][Degenerate]")
+          "[MixedSystemForm][MixedSystemHybridization][Degenerate]")
 {
-   using namespace darcy_degenerate;
+   using namespace mixed_system_degenerate;
 
    // The case the application actually has: k vanishing linearly along a whole
    // boundary edge. Here the inverse is not integrable, so this is really the
@@ -371,13 +371,13 @@ TEST_CASE("Hybridized Darcy with a diffusion coefficient vanishing on a line",
 }
 
 TEST_CASE("Degenerate diffusion on wedges",
-          "[DarcyForm][DarcyHybridization][Degenerate][Wedge]")
+          "[MixedSystemForm][MixedSystemHybridization][Degenerate][Wedge]")
 {
-   using namespace darcy_degenerate;
+   using namespace mixed_system_degenerate;
 
    // The combination the application actually has: a coefficient that vanishes
    // on part of the domain, on the extruded prism mesh. Both halves are known
-   // to work separately -- wedges in test_darcy_hybridization.cpp and the
+   // to work separately -- wedges in test_mixed_system_hybridization.cpp and the
    // degeneracies above in 2D -- so this is the check that they compose.
    //
    // The point case puts the zero at a single mesh vertex; the line case puts
@@ -399,9 +399,9 @@ TEST_CASE("Degenerate diffusion on wedges",
 }
 
 TEST_CASE("Degenerate diffusion on hexahedra",
-          "[DarcyForm][DarcyHybridization][Degenerate]")
+          "[MixedSystemForm][MixedSystemHybridization][Degenerate]")
 {
-   using namespace darcy_degenerate;
+   using namespace mixed_system_degenerate;
 
    // The same in 3D on hexahedra, so that a wedge-only failure above would be
    // attributable to the element rather than to the extra dimension.
@@ -419,7 +419,7 @@ TEST_CASE("Degenerate diffusion on hexahedra",
 
 // Section 3(d) asks for a tau that does not misbehave as the coefficient
 // vanishes. Measured with tau held fixed under refinement, which is the NPC
-// scaling (see the note in test_darcy_hybridization.cpp -- holding td fixed
+// scaling (see the note in test_mixed_system_hybridization.cpp -- holding td fixed
 // instead makes tau grow like 1/h and is a different method):
 //
 //   k  locus   rate_p at tau = 0.5, 1, 2, 4        rate_u
@@ -472,9 +472,9 @@ TEST_CASE("Degenerate diffusion on hexahedra",
 // HDGStabilization interface expresses in three lines.
 
 TEST_CASE("HDG: a clean coefficient converges at k+1 on these meshes",
-          "[DarcyForm][Degenerate][HDG]")
+          "[MixedSystemForm][Degenerate][HDG]")
 {
-   using namespace darcy_degenerate;
+   using namespace mixed_system_degenerate;
 
    // The control the degenerate cases are measured against.
    const int order = GENERATE(1, 2);
@@ -490,9 +490,9 @@ TEST_CASE("HDG: a clean coefficient converges at k+1 on these meshes",
 }
 
 TEST_CASE("HDG: a degenerate coefficient still converges",
-          "[DarcyForm][Degenerate][HDG]")
+          "[MixedSystemForm][Degenerate][HDG]")
 {
-   using namespace darcy_degenerate;
+   using namespace mixed_system_degenerate;
 
    // Weaker than the control on purpose: the rates above are what they are,
    // and asserting k+1 here would be asserting something false.
@@ -510,9 +510,9 @@ TEST_CASE("HDG: a degenerate coefficient still converges",
 }
 
 TEST_CASE("HDG: the degeneracy costs potential accuracy at k = 2",
-          "[DarcyForm][Degenerate][HDG]")
+          "[MixedSystemForm][Degenerate][HDG]")
 {
-   using namespace darcy_degenerate;
+   using namespace mixed_system_degenerate;
 
    // The loss itself, pinned against a control on the same meshes. If a change
    // to the stabilization recovered the order, this breaks and the table above
@@ -532,9 +532,9 @@ TEST_CASE("HDG: the degeneracy costs potential accuracy at k = 2",
 }
 
 TEST_CASE("HDG: degenerate diffusion on wedges",
-          "[DarcyForm][Degenerate][HDG][Wedge]")
+          "[MixedSystemForm][Degenerate][HDG][Wedge]")
 {
-   using namespace darcy_degenerate;
+   using namespace mixed_system_degenerate;
 
    const int order = GENERATE(0, 1, 2);
    const Degeneracy d = GENERATE(Degeneracy::Point, Degeneracy::Line);
@@ -548,9 +548,9 @@ TEST_CASE("HDG: degenerate diffusion on wedges",
 }
 
 TEST_CASE("HDG: a tau floor recovers the order a degeneracy costs",
-          "[DarcyForm][Degenerate][HDG][Stabilization]")
+          "[MixedSystemForm][Degenerate][HDG][Stabilization]")
 {
-   using namespace darcy_degenerate;
+   using namespace mixed_system_degenerate;
 
    // The finding above, as a test. Both halves matter: that the built-in
    // coefficient-scaled tau loses order, and that a floored tau does not.
@@ -573,9 +573,9 @@ TEST_CASE("HDG: a tau floor recovers the order a degeneracy costs",
 }
 
 TEST_CASE("HDG: the nodal basis is irrelevant to the degenerate case",
-          "[DarcyForm][Degenerate][HDG]")
+          "[MixedSystemForm][Degenerate][HDG]")
 {
-   using namespace darcy_degenerate;
+   using namespace mixed_system_degenerate;
 
    // Section 3(d) proposed moving nodes off the degenerate locus. It cannot
    // help: these bases span the same space and the quadrature does not depend

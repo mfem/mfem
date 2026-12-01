@@ -2,7 +2,7 @@
 
 **The element spaces are already `p`-adaptive and the trace space is the entire
 remaining job.** `FiniteElementSpace::SetElementOrder()` on the L2 flux and
-potential spaces, `Update()`, and `DarcyHybridization` runs untouched — every
+potential spaces, `Update()`, and `MixedSystemHybridization` runs untouched — every
 offset it builds is per entity already, and `CanBatchLocalFactor()` was written
 to notice when the blocks are *not* all the same size. The space has to sit on
 an NC mesh (`Construct()` refuses variable order otherwise, even for L2, which
@@ -44,17 +44,17 @@ that face ever looks at it.
 
 ## Already done
 
-* Element orders through `DarcyHybridization`: works untouched, measured.
+* Element orders through `MixedSystemHybridization`: works untouched, measured.
 * The HDG face quadrature takes the trace element's order into account, so a
   face may legally be richer than its elements (commit "The HDG face quadrature
   never saw the trace element").
-* `DarcyOperator` survives the NC mesh that variable order requires (commit
-  "DarcyOperator dereferenced a null prolongation…").
+* `MixedSystemOperator` survives the NC mesh that variable order requires (commit
+  "MixedSystemOperator dereferenced a null prolongation…").
 
 ## Steps
 
 **1. A per-face order map, behind two accessors.**
-`DarcyHybridization::SetTraceOrders(const Array<int> &face_order)`, stored and
+`MixedSystemHybridization::SetTraceOrders(const Array<int> &face_order)`, stored and
 not derived — the *caller* applies whatever rule it wants. Two private helpers,
 
 ```
@@ -74,14 +74,14 @@ trees, not a rebuild. Budget for it; a parameter cannot carry a persistent map.*
 *And on reconstruction.* **`-pref` no longer refuses `-rec`, and every reason
 this paragraph used to give for the refusal was wrong.** It said the local
 problem's shapes "assume one trace degree per element" and pointed at six
-direct reads of the trace space in `darcyform.cpp`. A backtrace puts the abort
-in `DarcyHybridization::ReconstructTotalFlux`, not in `DarcyForm` at all; that
+direct reads of the trace space in `mixed_system_form.cpp`. A backtrace puts the abort
+in `MixedSystemHybridization::ReconstructTotalFlux`, not in `MixedSystemForm` at all; that
 routine never sees a per-face degree, `TraceFE()` being the CEILING's element
 for every face by construction; and it fired with **zero** elements refined
 and again with every face at the ceiling, both uniform traces, so "per-face"
 was never the trigger.
 
-What it was: `DarcyForm::ReconstructTotalFlux()` built the total flux space
+What it was: `MixedSystemForm::ReconstructTotalFlux()` built the total flux space
 from the **flux** collection's order where it has to match the **trace**'s.
 The two agree in every configuration without `-pref` and differ the moment the
 constraint space is built a degree up. One line, and all three `-prefx` arms
@@ -98,7 +98,7 @@ uniform arm's 5.13312e-04, while `t_hs` goes 3.507e-05, 3.503e-05, 3.132e-05,
 2.363e-05 as the ceiling rises. **So a caller choosing a ceiling for the TRACE
 is also choosing the reconstruction's richness.** Pinned by "Reconstruction
 runs under a constrained trace and is the coarse one" in
-`tests/unit/fem/test_darcy_reconstruction.cpp`, whose first draft asserted the
+`tests/unit/fem/test_mixed_system_reconstruction.cpp`, whose first draft asserted the
 reconstructed fields MATCH the uniform arm and failed at 3.9e-03.
 
 Two smaller things the same chase turned up, both fixed: the contract
@@ -138,7 +138,7 @@ down to `p_f` would need it back.
 **3. A knob to drive it. DONE.**
 `convdiff -pref n [-prefx x] [-pmax|-pmin]` raises the element order on a
 region and derives the face degrees through
-`DarcyHybridization::FaceOrdersFromElementOrders()`; `-nc` puts the mesh in
+`MixedSystemHybridization::FaceOrdersFromElementOrders()`; `-nc` puts the mesh in
 nonconforming mode on its own. Three references, and they discriminate:
 stripping `-pref` fails, and so does swapping `-pmax` for `-pmin` -- so at a
 genuine `p`-interface the rule is **not** a no-op, unlike the uniform case
@@ -150,7 +150,7 @@ command from a fixed list rather than from the recorded line. Its parameter
 reader greps unanchored, so `--p-refine` also matches `--p-refine-x`; the new
 options use an anchored reader and the old ones are left exactly as they were.
 
-`-nc` is the flag that finally pins the `DarcyOperator` null-prolongation fix.
+`-nc` is the flag that finally pins the `MixedSystemOperator` null-prolongation fix.
 Its reference does not discriminate on the *answer* -- an NC mesh with no
 hanging nodes is bit-for-bit the conforming one, which is the whole point --
 but it is the configuration that used to segfault, so the reference catches a
@@ -315,7 +315,7 @@ of the face's own degree instead of a coarser basis's coefficients followed by
 zeros. A hanging-node family can sit below the ceiling, an essential datum can
 sit on a coarsened boundary face, and a shared face can be coarsened; the
 measurements that justified each refusal are turned round in
-`DarcyHybridization::SetTraceOrders()`'s doxygen, next to where the refusal
+`MixedSystemHybridization::SetTraceOrders()`'s doxygen, next to where the refusal
 used to be. `doc/HDG-P-ADAPTIVITY-CONSTRAIN.md` is what is left of the plan.
 
 ### Measurements not taken
@@ -583,7 +583,7 @@ evaluation, so a fourth site cannot be added the same way.
 
 ### What pins it
 
-Three cases in `tests/unit/fem/test_darcy_padapt.cpp`:
+Three cases in `tests/unit/fem/test_mixed_system_padapt.cpp`:
 
 * **"A nonlinear solve under a per-face trace is the coarse problem"** — the
   nonlinear counterpart of the linear equivalence above. A ceiling of
@@ -660,7 +660,7 @@ that have it. Not done here.
 **FIXED.** `convdiff -p 1 -dg -hb -nl -nls 3 -pref 1 -prefx 0.5` took **26**
 Newton iterations at order 2 where every uniform configuration takes 1, and
 diverged to 3.3e+112 at order 3. It now takes **one** at both, on the same
-answer. The defect is two lines in `DarcyHybridization::AssembleHDGGrad()`,
+answer. The defect is two lines in `MixedSystemHybridization::AssembleHDGGrad()`,
 both overloads: they strode E and G by **their own element's** potential dof
 count where `AllocEG()` sizes the face and `GetEFaceMatrix()` reads it by
 **element 1's**. The two are equal whenever the neighbours carry the same
@@ -668,7 +668,7 @@ degree, which is every configuration in this tree but a `p`-adaptive one.
 
 The account is on the routine. The pin is "The reduced nonlinear gradient and
 residual are in one numbering on MIXED ELEMENT DEGREES" in
-`tests/unit/fem/test_darcy_padapt.cpp`, which reports a relative Jacobian
+`tests/unit/fem/test_mixed_system_padapt.cpp`, which reports a relative Jacobian
 error of **0.152 at order 1 and 0.167 at order 2** without the fix and under
 1e-5 with it.
 
@@ -680,7 +680,7 @@ reasoning is the reusable part.
 on `gf-hdg-dev`, `gf-hdg-subdomains-dev` and `gf-interp-hdg-dev`, and
 `gf-hdg-linearise-first` inherits it a third time in `SeedLinearEG()`, whose
 comment says so ("Exactly AssembleHDGGrad()'s offset"). Checked with
-`git show <branch>:fem/darcy/darcyhybridization.cpp`, not reasoned about.
+`git show <branch>:fem/mixed_system/mixed_system_hybridization.cpp`, not reasoned about.
 This branch is merely the only one that can REACH it, mixed element degrees
 being what it exists to produce. The documented method was the one used:
 cherry-pick onto `gf-hdg-dev`, then merge out, never rebase.

@@ -10,7 +10,7 @@
 # are not.
 #
 # Serial only, and that is a limitation rather than an oversight: a shared face
-# cannot be coarsened, so DarcyHybridization::SetTraceOrders() refuses a
+# cannot be coarsened, so MixedSystemHybridization::SetTraceOrders() refuses a
 # partitioned run whose faces sit below the trace ceiling. See its note.
 #
 # Usage:  python3 hp_acceptance.py [path-to-anisodiff]

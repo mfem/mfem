@@ -9,8 +9,8 @@
 // terms of the BSD-3 license. We welcome feedback and contributions, see file
 // CONTRIBUTING.md for details.
 
-#ifndef MFEM_DARCY_FUNCTIONALS_HDG
-#define MFEM_DARCY_FUNCTIONALS_HDG
+#ifndef MFEM_MIXED_SYSTEM_FUNCTIONALS_HDG
+#define MFEM_MIXED_SYSTEM_FUNCTIONALS_HDG
 
 #include "../../config/config.hpp"
 #include "../gridfunc.hpp"
@@ -29,7 +29,7 @@ namespace mfem
     be the whole result.
 
     The total flux is the object to integrate instead. It is what
-    DarcyForm::ReconstructTotalFlux() produces, in a Raviart-Thomas space whose
+    MixedSystemForm::ReconstructTotalFlux() produces, in a Raviart-Thomas space whose
     face degrees of freedom are those of the trace, so its normal component is
     single valued by construction and the integral below is a pairing against
     the trace space rather than a pointwise evaluation.
@@ -48,7 +48,7 @@ namespace mfem
     subdomain marked by @a elem_marker.
 
     @a ut must be normally continuous -- the grid function
-    DarcyForm::ReconstructTotalFlux() fills. @a elem_marker is indexed by
+    MixedSystemForm::ReconstructTotalFlux() fills. @a elem_marker is indexed by
     element and is nonzero on the subdomain; the surface integrated over is the
     set of faces with the subdomain on exactly one side, oriented outward from
     it, and the mesh boundary counts as outside.

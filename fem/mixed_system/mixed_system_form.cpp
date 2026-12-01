@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -9,7 +9,7 @@
 // terms of the BSD-3 license. We welcome feedback and contributions, see file
 // CONTRIBUTING.md for details.
 
-#include "darcyform.hpp"
+#include "mixed_system_form.hpp"
 #include "bilininteg_hdg.hpp"
 #include "../hyperbolic.hpp"
 #include "../nonlininteg_mixed.hpp"
@@ -17,15 +17,16 @@
 namespace mfem
 {
 
-DarcyForm::DarcyForm(FiniteElementSpace *fes_u_, FiniteElementSpace *fes_p_,
-                     bool bsym_)
+MixedSystemForm::MixedSystemForm(FiniteElementSpace *fes_u_,
+                                 FiniteElementSpace *fes_p_,
+                                 bool bsym_)
    : fes_u(fes_u_), fes_p(fes_p_), bsym(bsym_)
 {
    sequence = fes_u->GetSequence();
    UpdateOffsetsAndSize();
 }
 
-void DarcyForm::UpdateOffsetsAndSize()
+void MixedSystemForm::UpdateOffsetsAndSize()
 {
    offsets.SetSize(3);
    offsets[0] = 0;
@@ -42,7 +43,7 @@ void DarcyForm::UpdateOffsetsAndSize()
    if (block_b) { block_b->Update(offsets); *block_b = 0.; }
 }
 
-void DarcyForm::UpdateTOffsetsAndSize()
+void MixedSystemForm::UpdateTOffsetsAndSize()
 {
    if (!toffsets.OwnsData()) { toffsets.DeleteAll(); }
    toffsets.SetSize(3);
@@ -57,7 +58,7 @@ void DarcyForm::UpdateTOffsetsAndSize()
    block_grad.reset();
 }
 
-BilinearForm* DarcyForm::GetFluxMassForm()
+BilinearForm* MixedSystemForm::GetFluxMassForm()
 {
    if (!M_u)
    {
@@ -67,7 +68,7 @@ BilinearForm* DarcyForm::GetFluxMassForm()
    return M_u.get();
 }
 
-BilinearForm* DarcyForm::GetPotentialMassForm()
+BilinearForm* MixedSystemForm::GetPotentialMassForm()
 {
    if (!M_p)
    {
@@ -77,19 +78,19 @@ BilinearForm* DarcyForm::GetPotentialMassForm()
    return M_p.get();
 }
 
-NonlinearForm *DarcyForm::GetFluxMassNonlinearForm()
+NonlinearForm *MixedSystemForm::GetFluxMassNonlinearForm()
 {
    if (!Mnl_u) { Mnl_u.reset(new NonlinearForm(fes_u)); }
    return Mnl_u.get();
 }
 
-NonlinearForm* DarcyForm::GetPotentialMassNonlinearForm()
+NonlinearForm* MixedSystemForm::GetPotentialMassNonlinearForm()
 {
    if (!Mnl_p) { Mnl_p.reset(new NonlinearForm(fes_p)); }
    return Mnl_p.get();
 }
 
-MixedBilinearForm* DarcyForm::GetFluxDivForm()
+MixedBilinearForm* MixedSystemForm::GetFluxDivForm()
 {
    if (!B)
    {
@@ -99,7 +100,7 @@ MixedBilinearForm* DarcyForm::GetFluxDivForm()
    return B.get();
 }
 
-BlockNonlinearForm *DarcyForm::GetBlockNonlinearForm()
+BlockNonlinearForm *MixedSystemForm::GetBlockNonlinearForm()
 {
    if (!Mnl)
    {
@@ -109,7 +110,7 @@ BlockNonlinearForm *DarcyForm::GetBlockNonlinearForm()
    return Mnl.get();
 }
 
-LinearForm *DarcyForm::GetFluxRHS()
+LinearForm *MixedSystemForm::GetFluxRHS()
 {
    if (!b_u)
    {
@@ -120,7 +121,7 @@ LinearForm *DarcyForm::GetFluxRHS()
    return b_u.get();
 }
 
-LinearForm *DarcyForm::GetPotentialRHS()
+LinearForm *MixedSystemForm::GetPotentialRHS()
 {
    if (!b_p)
    {
@@ -131,7 +132,7 @@ LinearForm *DarcyForm::GetPotentialRHS()
    return b_p.get();
 }
 
-void DarcyForm::SetAssemblyLevel(AssemblyLevel assembly_level)
+void MixedSystemForm::SetAssemblyLevel(AssemblyLevel assembly_level)
 {
    assembly = assembly_level;
 
@@ -142,8 +143,8 @@ void DarcyForm::SetAssemblyLevel(AssemblyLevel assembly_level)
    if (B) { B->SetAssemblyLevel(assembly); }
 }
 
-void DarcyForm::EnableReduction(const Array<int> &ess_flux_tdof_list,
-                                DarcyReduction *reduction_)
+void MixedSystemForm::EnableReduction(const Array<int> &ess_flux_tdof_list,
+                                      MixedSystemReduction *reduction_)
 {
    MFEM_ASSERT(!Mnl, "Reduction cannot be used with block nonlinear forms");
 
@@ -193,26 +194,29 @@ void DarcyForm::EnableReduction(const Array<int> &ess_flux_tdof_list,
    reduction->Init(ess_flux_tdof_list);
 }
 
-void DarcyForm::EnableFluxReduction()
+void MixedSystemForm::EnableFluxReduction()
 {
    MFEM_ASSERT(M_u || Mnl_u,
                "Mass forms for the fluxes must be set prior to this call!");
 
    Array<int> ess_flux_tdof_list; //empty
-   EnableReduction(ess_flux_tdof_list, new DarcyFluxReduction(fes_u, fes_p));
+   EnableReduction(ess_flux_tdof_list,
+                   new MixedSystemFluxReduction(fes_u, fes_p, bsym));
 }
 
-void DarcyForm::EnablePotentialReduction(const Array<int> &ess_flux_tdof_list)
+void MixedSystemForm::EnablePotentialReduction(
+   const Array<int> &ess_flux_tdof_list)
 {
    MFEM_ASSERT((M_u || Mnl_u) && (M_p || Mnl_p),
                "Mass forms for the fluxes and potentials must be set prior to this call!");
 
-   EnableReduction(ess_flux_tdof_list, new DarcyPotentialReduction(fes_u, fes_p));
+   EnableReduction(ess_flux_tdof_list,
+                   new MixedSystemPotentialReduction(fes_u, fes_p, bsym));
 }
 
-void DarcyForm::EnableHybridization(FiniteElementSpace *constr_space,
-                                    BilinearFormIntegrator *constr_flux_integ,
-                                    const Array<int> &ess_flux_tdof_list)
+void MixedSystemForm::EnableHybridization(FiniteElementSpace *constr_space,
+                                          BilinearFormIntegrator *constr_flux_integ,
+                                          const Array<int> &ess_flux_tdof_list)
 {
    MFEM_ASSERT(M_u || Mnl_u || Mnl,
                "Mass form for the fluxes must be set prior to this call!");
@@ -224,7 +228,8 @@ void DarcyForm::EnableHybridization(FiniteElementSpace *constr_space,
       MFEM_WARNING("Hybridization not supported for this assembly level");
       return;
    }
-   hybridization.reset(new DarcyHybridization(fes_u, fes_p, constr_space, bsym));
+   hybridization.reset(
+      new MixedSystemHybridization(fes_u, fes_p, constr_space, bsym));
 
    // Automatically load the potential constraint operator from the face integrators
    if (M_p)
@@ -405,7 +410,7 @@ void DarcyForm::EnableHybridization(FiniteElementSpace *constr_space,
    hybridization->Init(ess_flux_tdof_list);
 }
 
-void DarcyForm::Assemble(int skip_zeros)
+void MixedSystemForm::Assemble(int skip_zeros)
 {
    if (M_u)
    {
@@ -417,9 +422,9 @@ void DarcyForm::Assemble(int skip_zeros)
          for (int i = 0; i < fes_u -> GetNE(); i++)
          {
             M_u->ComputeElementMatrix(i, elmat);
-#ifndef MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
+#ifndef MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
             M_u->AssembleElementMatrix(i, elmat, skip_zeros);
-#endif //!MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
+#endif //!MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
             hybridization->AssembleFluxMassMatrix(i, elmat);
          }
 
@@ -433,9 +438,9 @@ void DarcyForm::Assemble(int skip_zeros)
          for (int i = 0; i < fes_u -> GetNE(); i++)
          {
             M_u->ComputeElementMatrix(i, elmat);
-#ifndef MFEM_DARCY_REDUCTION_ELIM_BCS
+#ifndef MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
             M_u->AssembleElementMatrix(i, elmat, skip_zeros);
-#endif //!MFEM_DARCY_REDUCTION_ELIM_BCS
+#endif //!MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
             reduction->AssembleFluxMassMatrix(i, elmat);
          }
       }
@@ -459,9 +464,9 @@ void DarcyForm::Assemble(int skip_zeros)
          for (int i = 0; i < fes_u -> GetNE(); i++)
          {
             B->ComputeElementMatrix(i, elmat);
-#ifndef MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
+#ifndef MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
             B->AssembleElementMatrix(i, elmat, skip_zeros);
-#endif //!MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
+#endif //!MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
             hybridization->AssembleDivMatrix(i, elmat);
          }
       }
@@ -473,9 +478,9 @@ void DarcyForm::Assemble(int skip_zeros)
          for (int i = 0; i < fes_u -> GetNE(); i++)
          {
             B->ComputeElementMatrix(i, elmat);
-#ifndef MFEM_DARCY_REDUCTION_ELIM_BCS
+#ifndef MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
             B->AssembleElementMatrix(i, elmat, skip_zeros);
-#endif //!MFEM_DARCY_REDUCTION_ELIM_BCS
+#endif //!MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
             reduction->AssembleDivMatrix(i, elmat);
          }
 
@@ -497,9 +502,9 @@ void DarcyForm::Assemble(int skip_zeros)
          for (int i = 0; i < fes_p -> GetNE(); i++)
          {
             M_p->ComputeElementMatrix(i, elmat);
-#ifndef MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
+#ifndef MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
             M_p->AssembleElementMatrix(i, elmat, skip_zeros);
-#endif //!MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
+#endif //!MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
             hybridization->AssemblePotMassMatrix(i, elmat);
          }
 
@@ -513,9 +518,9 @@ void DarcyForm::Assemble(int skip_zeros)
          for (int i = 0; i < fes_p -> GetNE(); i++)
          {
             M_p->ComputeElementMatrix(i, elmat);
-#ifndef MFEM_DARCY_REDUCTION_ELIM_BCS
+#ifndef MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
             M_p->AssembleElementMatrix(i, elmat, skip_zeros);
-#endif //!MFEM_DARCY_REDUCTION_ELIM_BCS
+#endif //!MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
             reduction->AssemblePotMassMatrix(i, elmat);
          }
 
@@ -556,7 +561,7 @@ void DarcyForm::Assemble(int skip_zeros)
    }
 }
 
-void DarcyForm::Finalize(int skip_zeros)
+void MixedSystemForm::Finalize(int skip_zeros)
 {
    AllocBlockOp();
 
@@ -603,9 +608,10 @@ void DarcyForm::Finalize(int skip_zeros)
    }
 }
 
-void DarcyForm::FormLinearSystem(const Array<int> &ess_flux_tdof_list,
-                                 BlockVector &x, BlockVector &b, OperatorHandle &A, Vector &X_, Vector &B_,
-                                 int copy_interior)
+void MixedSystemForm::FormLinearSystem(
+   const Array<int> &ess_flux_tdof_list,
+   BlockVector &x, BlockVector &b, OperatorHandle &A, Vector &X_, Vector &B_,
+   int copy_interior)
 {
    const SparseMatrix *P = fes_u->GetConformingProlongation();
 
@@ -839,17 +845,17 @@ void DarcyForm::FormLinearSystem(const Array<int> &ess_flux_tdof_list,
    }
 }
 
-void DarcyForm::FormLinearSystem(const Array<int> &ess_flux_tdof_list,
-                                 BlockVector &x, OperatorHandle &A,
-                                 Vector &X_, Vector &B_, int copy_interior)
+void MixedSystemForm::FormLinearSystem(const Array<int> &ess_flux_tdof_list,
+                                       BlockVector &x, OperatorHandle &A,
+                                       Vector &X_, Vector &B_, int copy_interior)
 {
    AllocRHS();
 
    FormLinearSystem(ess_flux_tdof_list, x, *block_b, A, X_, B_, copy_interior);
 }
 
-void DarcyForm::FormSystemMatrix(const Array<int> &ess_flux_tdof_list,
-                                 OperatorHandle &A)
+void MixedSystemForm::FormSystemMatrix(const Array<int> &ess_flux_tdof_list,
+                                       OperatorHandle &A)
 {
    AllocBlockOp(true);
 
@@ -929,8 +935,8 @@ void DarcyForm::FormSystemMatrix(const Array<int> &ess_flux_tdof_list,
    }
 }
 
-void DarcyForm::RecoverFEMSolution(const Vector &X, const BlockVector &b,
-                                   BlockVector &x)
+void MixedSystemForm::RecoverFEMSolution(const Vector &X, const BlockVector &b,
+                                         BlockVector &x)
 {
    const SparseMatrix *P = fes_u->GetConformingProlongation();
    if (!P) // conforming space
@@ -990,7 +996,7 @@ void DarcyForm::RecoverFEMSolution(const Vector &X, const BlockVector &b,
    }
 }
 
-void DarcyForm::RecoverFEMSolution(const Vector &X, BlockVector &x)
+void MixedSystemForm::RecoverFEMSolution(const Vector &X, BlockVector &x)
 {
    MFEM_ASSERT(block_b, "RHS does not exist");
 
@@ -1019,8 +1025,8 @@ static bool IsOrWraps(NonlinearFormIntegrator *integ)
    return false;
 }
 
-void DarcyForm::ReconstructTotalFlux(const BlockVector &sol,
-                                     const Vector &sol_r, GridFunction &ut) const
+void MixedSystemForm::ReconstructTotalFlux(const BlockVector &sol,
+                                           const Vector &sol_r, GridFunction &ut) const
 {
    // MFEM_VERIFY, not MFEM_ASSERT: an assert is compiled out of a release
    // build, and a system reaching here would then be silently postprocessed
@@ -1041,7 +1047,7 @@ void DarcyForm::ReconstructTotalFlux(const BlockVector &sol,
          in every configuration where the constraint space is built at the
          element order -- which was all of them until `p`-adaptivity built it
          one degree up as a ceiling. Then `Mf` in
-         DarcyHybridization::ReconstructTotalFlux() is
+         MixedSystemHybridization::ReconstructTotalFlux() is
          `nt(trace) x nt(ut)`, rectangular, and the run aborts in
          DenseMatrixInverse::Factor with "DenseMatrix is not square" -- which
          is what `convdiff -pref -rec` did, and was wrongly written up as the
@@ -1156,9 +1162,9 @@ void DarcyForm::ReconstructTotalFlux(const BlockVector &sol,
    }
 }
 
-void DarcyForm::ReconstructFluxAndPot(const BlockVector &sol,
-                                      const GridFunction &ut, GridFunction &u,
-                                      GridFunction &p, GridFunction &tr) const
+void MixedSystemForm::ReconstructFluxAndPot(const BlockVector &sol,
+                                            const GridFunction &ut, GridFunction &u,
+                                            GridFunction &p, GridFunction &tr) const
 {
    // MFEM_VERIFY, not MFEM_ASSERT: an assert is compiled out of a release
    // build, and a system reaching here would then be silently postprocessed
@@ -1278,16 +1284,16 @@ void DarcyForm::ReconstructFluxAndPot(const BlockVector &sol,
       }
    }
 
-   // define reconstructed DarcyForm
+   // define reconstructed MixedSystemForm
    if (frozen_flux || !reconstruction ||
        reconstruction->FluxFESpace() != u.FESpace() ||
        reconstruction->PotentialFESpace() != p.FESpace())
    {
-      reconstruction.reset(new DarcyForm(u.FESpace(), p.FESpace()));
+      reconstruction.reset(new MixedSystemForm(u.FESpace(), p.FESpace()));
 
       // Only the domain integrators of the flux mass are lifted, and that is
       // deliberate rather than an omission -- see the note above the class
-      // definition of the reconstruction in darcyform.hpp. The local problem
+      // definition of the reconstruction in mixed_system_form.hpp. The local problem
       // is not the assembled problem restricted to an element: its trace is
       // free on every face, boundary faces included, and the boundary
       // condition reaches it through the reconstructed total flux and the
@@ -1334,7 +1340,7 @@ void DarcyForm::ReconstructFluxAndPot(const BlockVector &sol,
                      "linearise.");
 
          // Linearise about the computed potential. Mu_s owns the integrator;
-         // the coefficient it points at is held by this DarcyForm, and is
+         // the coefficient it points at is held by this MixedSystemForm, and is
          // replaced only after the old form has been destroyed above.
          Mu_nl_coeff.reset(new FrozenDualFluxCoefficient(*flux_fun, pc));
          const FiniteElement *fe_u = u.FESpace()->GetFE(0);
@@ -1430,12 +1436,12 @@ void DarcyForm::ReconstructFluxAndPot(const BlockVector &sol,
                                          &Mp_nl_lift, frozen);
 }
 
-void DarcyForm::ReconstructFluxAndPot(const DarcyHybridization &h,
-                                      const GridFunction &pc,
-                                      const GridFunction &ut, GridFunction &u,
-                                      GridFunction &p, GridFunction &tr,
-                                      const Array<NonlinearFormIntegrator*> *Mp_nl,
-                                      const FrozenDualFluxCoefficient *frozen)
+void MixedSystemForm::ReconstructFluxAndPot(const MixedSystemHybridization &h,
+                                            const GridFunction &pc,
+                                            const GridFunction &ut, GridFunction &u,
+                                            GridFunction &p, GridFunction &tr,
+                                            const Array<NonlinearFormIntegrator*> *Mp_nl,
+                                            const FrozenDualFluxCoefficient *frozen)
 const
 {
    BilinearFormIntegrator *c_bfi = h.GetFluxConstraintIntegrator();
@@ -1484,7 +1490,7 @@ const
    Vector sol, sol_u, sol_p, sol_pc, sol_tr_f, elmat_e, rhs_e, mass_p;
    Array<int> vdofs_u, dofs_p, dofs_pc, vdofs_tr;
 
-   // DarcyHybridization::SetLocalRefinement() reaches the reconstruction too:
+   // MixedSystemHybridization::SetLocalRefinement() reaches the reconstruction too:
    // the local load is formed and HELD in double (rhs_d), the solve takes it
    // rounded, and one pass against the double load refines the result. The
    // load's rounding is what sets this route's floor in single precision --
@@ -1886,43 +1892,43 @@ const
    }
 }
 
-void DarcyForm::EliminateTrueDofsInRHS(const Array<int> &tdofs_flux,
-                                       const BlockVector &x, BlockVector &b)
+void MixedSystemForm::EliminateTrueDofsInRHS(const Array<int> &tdofs_flux,
+                                             const BlockVector &x, BlockVector &b)
 {
-#ifdef MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
+#ifdef MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
    if (hybridization)
    {
       hybridization->EliminateTrueDofsInRHS(tdofs_flux, x, b);
       return;
    }
-#endif //MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
-#ifdef MFEM_DARCY_REDUCTION_ELIM_BCS
+#endif //MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
+#ifdef MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
    if (reduction)
    {
       reduction->EliminateTrueDofsInRHS(tdofs_flux, x, b);
       return;
    }
-#endif //MFEM_DARCY_REDUCTION_ELIM_BCS
+#endif //MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
    EliminateVDofsInRHS(tdofs_flux, x, b);
 }
 
-void DarcyForm::EliminateVDofsInRHS(const Array<int> &vdofs_flux,
-                                    const BlockVector &x, BlockVector &b)
+void MixedSystemForm::EliminateVDofsInRHS(const Array<int> &vdofs_flux,
+                                          const BlockVector &x, BlockVector &b)
 {
-#ifdef MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
+#ifdef MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
    if (hybridization)
    {
       hybridization->EliminateVDofsInRHS(vdofs_flux, x, b);
       return;
    }
-#endif //MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
-#ifdef MFEM_DARCY_REDUCTION_ELIM_BCS
+#endif //MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
+#ifdef MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
    if (reduction)
    {
       reduction->EliminateVDofsInRHS(vdofs_flux, x, b);
       return;
    }
-#endif //MFEM_DARCY_REDUCTION_ELIM_BCS
+#endif //MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
    if (B)
    {
       if (bsym)
@@ -1948,7 +1954,7 @@ void DarcyForm::EliminateVDofsInRHS(const Array<int> &vdofs_flux,
    }
 }
 
-void DarcyForm::Mult(const Vector &x, Vector &y) const
+void MixedSystemForm::Mult(const Vector &x, Vector &y) const
 {
    if (!block_op)
    {
@@ -1974,7 +1980,7 @@ void DarcyForm::Mult(const Vector &x, Vector &y) const
    }
 }
 
-void DarcyForm::NonblockMult(const Vector &x, Vector &y) const
+void MixedSystemForm::NonblockMult(const Vector &x, Vector &y) const
 {
    const BlockVector xb(const_cast<Vector&>(x), offsets);
    BlockVector yb(y, offsets);
@@ -1996,13 +2002,13 @@ void DarcyForm::NonblockMult(const Vector &x, Vector &y) const
    }
 }
 
-Operator &DarcyForm::GetGradient(const Vector &x) const
+Operator &MixedSystemForm::GetGradient(const Vector &x) const
 {
    const BlockVector bx(const_cast<Vector&>(x), toffsets);
 
    if (!Mnl && !Mnl_u && !Mnl_p)
    {
-      MFEM_VERIFY(block_op, "DarcyForm must be finalized!");
+      MFEM_VERIFY(block_op, "MixedSystemForm must be finalized!");
       return *block_op;
    }
 
@@ -2058,7 +2064,7 @@ Operator &DarcyForm::GetGradient(const Vector &x) const
    return *opG.Ptr();
 }
 
-void DarcyForm::Gradient::Mult(const Vector &x, Vector &y) const
+void MixedSystemForm::Gradient::Mult(const Vector &x, Vector &y) const
 {
    if (p.block_grad)
    {
@@ -2082,7 +2088,7 @@ void DarcyForm::Gradient::Mult(const Vector &x, Vector &y) const
    }
 }
 
-const BlockOperator &DarcyForm::Gradient::BlockMatrices() const
+const BlockOperator &MixedSystemForm::Gradient::BlockMatrices() const
 {
    if (block_grad) { return *block_grad.get(); }
 
@@ -2132,7 +2138,7 @@ const BlockOperator &DarcyForm::Gradient::BlockMatrices() const
    return *block_grad;
 }
 
-void DarcyForm::Update()
+void MixedSystemForm::Update()
 {
    // Check for different size (e.g. assembled form on non-conforming space)
    // or different sequence number.
@@ -2167,14 +2173,14 @@ void DarcyForm::Update()
    reconstruction.reset();
 }
 
-void DarcyForm::AssembleDivLDGFaces(int skip_zeros)
+void MixedSystemForm::AssembleDivLDGFaces(int skip_zeros)
 {
    Mesh *mesh = fes_p->GetMesh();
    FaceElementTransformations *tr;
-#ifndef MFEM_DARCY_REDUCTION_ELIM_BCS
+#ifndef MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
    DenseMatrix elmat1, elmat2;
    Array<int> tr_vdofs1, te_vdofs1, tr_vdofs2, te_vdofs2;
-#endif //MFEM_DARCY_REDUCTION_ELIM_BCS
+#endif //MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
 
    auto &interior_face_integs = *B->GetFBFI();
 
@@ -2204,7 +2210,7 @@ void DarcyForm::AssembleDivLDGFaces(int skip_zeros)
 
          reduction->AssembleDivFaceMatrix(f, elmat);
 
-#ifndef MFEM_DARCY_REDUCTION_ELIM_BCS
+#ifndef MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
          fes_u->GetElementVDofs(tr->Elem1No, tr_vdofs1);
          fes_p->GetElementVDofs(tr->Elem1No, te_vdofs1);
          fes_u->GetElementVDofs(tr->Elem2No, tr_vdofs2);
@@ -2212,7 +2218,7 @@ void DarcyForm::AssembleDivLDGFaces(int skip_zeros)
          tr_vdofs1.Append(tr_vdofs2);
          te_vdofs1.Append(te_vdofs2);
          B->SpMat().AddSubMatrix(te_vdofs1, tr_vdofs1, elmat, skip_zeros);
-#endif //MFEM_DARCY_REDUCTION_ELIM_BCS
+#endif //MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
       }
    }
 
@@ -2273,24 +2279,24 @@ void DarcyForm::AssembleDivLDGFaces(int skip_zeros)
             const int face = mesh->GetBdrElementFaceIndex(be);
             reduction->AssembleDivFaceMatrix(face, elmat);
 
-#ifndef MFEM_DARCY_REDUCTION_ELIM_BCS
+#ifndef MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
             fes_u->GetElementVDofs(tr->Elem1No, tr_vdofs1);
             fes_p->GetElementVDofs(tr->Elem1No, te_vdofs1);
             B->SpMat().AddSubMatrix(te_vdofs1, tr_vdofs1, elmat, skip_zeros);
-#endif //MFEM_DARCY_REDUCTION_ELIM_BCS
+#endif //MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
          }
       }
    }
 }
 
-void DarcyForm::AssemblePotLDGFaces(int skip_zeros)
+void MixedSystemForm::AssemblePotLDGFaces(int skip_zeros)
 {
    Mesh *mesh = fes_p->GetMesh();
    FaceElementTransformations *tr;
-#ifndef MFEM_DARCY_REDUCTION_ELIM_BCS
+#ifndef MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
    DenseMatrix elmat1, elmat2;
    Array<int> vdofs1, vdofs2;
-#endif //MFEM_DARCY_REDUCTION_ELIM_BCS
+#endif //MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
 
    auto &interior_face_integs = *M_p->GetFBFI();
 
@@ -2316,7 +2322,7 @@ void DarcyForm::AssemblePotLDGFaces(int skip_zeros)
 
          reduction->AssemblePotFaceMatrix(f, elmat);
 
-#ifndef MFEM_DARCY_REDUCTION_ELIM_BCS
+#ifndef MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
          fes_p->GetElementVDofs(tr->Elem1No, vdofs1);
          const int ndof1 = vdofs1.Size();
          elmat1.CopyMN(elmat, ndof1, ndof1, 0, 0);
@@ -2326,7 +2332,7 @@ void DarcyForm::AssemblePotLDGFaces(int skip_zeros)
          const int ndof2 = vdofs2.Size();
          elmat2.CopyMN(elmat, ndof2, ndof2, ndof1, ndof1);
          M_p->SpMat().AddSubMatrix(vdofs2, vdofs2, elmat2, skip_zeros);
-#endif //MFEM_DARCY_REDUCTION_ELIM_BCS
+#endif //MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
       }
    }
 
@@ -2384,16 +2390,16 @@ void DarcyForm::AssemblePotLDGFaces(int skip_zeros)
             const int face = mesh->GetBdrElementFaceIndex(be);
             reduction->AssemblePotFaceMatrix(face, elmat);
 
-#ifndef MFEM_DARCY_REDUCTION_ELIM_BCS
+#ifndef MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
             fes_p->GetElementVDofs(tr->Elem1No, vdofs1);
             M_p->SpMat().AddSubMatrix(vdofs1, vdofs1, elmat, skip_zeros);
-#endif //MFEM_DARCY_REDUCTION_ELIM_BCS
+#endif //MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
          }
       }
    }
 }
 
-void DarcyForm::AssembleFluxMassBdrFaces(int skip_zeros)
+void MixedSystemForm::AssembleFluxMassBdrFaces(int skip_zeros)
 {
    Array<BilinearFormIntegrator*> &boundary_face_integs = *M_u->GetBFBFI();
    const int num_boundary_face_integs = boundary_face_integs.Size();
@@ -2449,16 +2455,16 @@ void DarcyForm::AssembleFluxMassBdrFaces(int skip_zeros)
                      "the flux mass boundary face integrator must return the "
                      "block of the adjacent element alone");
          hybridization->AssembleFluxMassMatrix(FTr->Elem1No, elmat);
-#ifndef MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
+#ifndef MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
          Array<int> vdofs;
          fes_u->GetElementVDofs(FTr->Elem1No, vdofs);
          M_u->SpMat().AddSubMatrix(vdofs, vdofs, elmat, skip_zeros);
-#endif //!MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
+#endif //!MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
       }
    }
 }
 
-void DarcyForm::AssemblePotHDGFaces(int skip_zeros)
+void MixedSystemForm::AssemblePotHDGFaces(int skip_zeros)
 {
    Mesh *mesh = fes_p->GetMesh();
    DenseMatrix elmat1, elmat2;
@@ -2473,10 +2479,10 @@ void DarcyForm::AssemblePotHDGFaces(int skip_zeros)
 
          hybridization->ComputeAndAssemblePotFaceMatrix(f, elmat1, elmat2, vdofs1,
                                                         vdofs2);
-#ifndef MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
+#ifndef MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
          M_p->SpMat().AddSubMatrix(vdofs1, vdofs1, elmat1, skip_zeros);
          M_p->SpMat().AddSubMatrix(vdofs2, vdofs2, elmat2, skip_zeros);
-#endif //MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
+#endif //MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
       }
    }
 
@@ -2522,29 +2528,29 @@ void DarcyForm::AssemblePotHDGFaces(int skip_zeros)
          // the integrator's own value. An identically-zero boundary
          // integrator was measured to move the recovered potential by 23%.
          // Every other boundary loop in this file and in
-         // DarcyHybridization::ConstructC drops these through
+         // MixedSystemHybridization::ConstructC drops these through
          // GetBdrFaceTransformations() returning null; this one has to as well.
          if (!mesh->GetBdrFaceTransformations(f)) { continue; }
 
          hybridization->ComputeAndAssemblePotBdrFaceMatrix(f, elmat1, vdofs1);
-#ifndef MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
+#ifndef MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
          M_p->SpMat().AddSubMatrix(vdofs1, vdofs1, elmat1, skip_zeros);
-#endif //MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
+#endif //MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
       }
    }
 }
 
-void DarcyForm::AllocBlockOp(bool nonconforming)
+void MixedSystemForm::AllocBlockOp(bool nonconforming)
 {
    if (nonconforming) { UpdateTOffsetsAndSize(); }
 
    bool noblock = false;
-#ifdef MFEM_DARCY_REDUCTION_ELIM_BCS
+#ifdef MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
    noblock = noblock || reduction;
-#endif //MFEM_DARCY_REDUCTION_ELIM_BCS
-#ifdef MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
+#endif //MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
+#ifdef MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
    noblock = noblock || hybridization;
-#endif //MFEM_DARCY_HYBRIDIZATION_ELIM_BCS
+#endif //MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
 
    if (!noblock)
    {
@@ -2552,14 +2558,14 @@ void DarcyForm::AllocBlockOp(bool nonconforming)
    }
 }
 
-void DarcyForm::AllocRHS()
+void MixedSystemForm::AllocRHS()
 {
    if (block_b) { return; }
    block_b.reset(new BlockVector(offsets));
    *block_b = 0.;
 }
 
-const Operator *DarcyForm::ConstructBT(const MixedBilinearForm *B_) const
+const Operator *MixedSystemForm::ConstructBT(const MixedBilinearForm *B_) const
 {
    if (B_->HasSpMat())
    {
@@ -2572,7 +2578,7 @@ const Operator *DarcyForm::ConstructBT(const MixedBilinearForm *B_) const
    return opBt.Ptr();
 }
 
-const Operator* DarcyForm::ConstructBT(const OperatorHandle &B_) const
+const Operator* MixedSystemForm::ConstructBT(const OperatorHandle &B_) const
 {
    if (B_.Type() == Operator::Type::MFEM_SPARSEMAT)
    {
@@ -2591,4 +2597,4 @@ const Operator* DarcyForm::ConstructBT(const OperatorHandle &B_) const
    return opBt.Ptr();
 }
 
-}
+} // namespace mfem

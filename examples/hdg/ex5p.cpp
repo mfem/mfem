@@ -28,12 +28,12 @@
 //               polynomials (pressure p). Alternatively, the piecewise
 //               discontinuous polynomials are used for both quantities.
 //
-//               The example demonstrates the use of the ParDarcyForm class, as
-//               well as algebraic reduction and hybridization of mixed systems
-//               and the collective saving of several grid functions in VisIt
-//               (visit.llnl.gov) and ParaView (paraview.org) formats. Optional
-//               saving with ADIOS2 (adios2.readthedocs.io) streams is also
-//               illustrated.
+//               The example demonstrates the use of the ParMixedSystemForm
+//               class, as well as algebraic reduction and hybridization of
+//               mixed systems and the collective saving of several grid
+//               functions in VisIt (visit.llnl.gov) and ParaView (paraview.org)
+//               formats. Optional saving with ADIOS2 (adios2.readthedocs.io)
+//               streams is also illustrated.
 //
 //               We recommend viewing the standard version of this example
 //               to understand the extension for the Local / Hybridizable
@@ -225,9 +225,9 @@ int main(int argc, char *argv[])
    //    block_trueOffsets is used for Vector based on true dof (HypreParVector
    //    for the rhs and solution of the linear system).  The offsets computed
    //    here are local to the processor.
-   auto darcy = make_unique<ParDarcyForm>(R_space.get(), W_space.get());
-   const Array<int> &block_offsets = darcy->GetOffsets();
-   const Array<int> &block_trueOffsets = darcy->GetTrueOffsets();
+   ParMixedSystemForm mixed_system(R_space.get(), W_space.get());
+   const Array<int> &block_offsets = mixed_system.GetOffsets();
+   const Array<int> &block_trueOffsets = mixed_system.GetTrueOffsets();
 
    // 9. Define the coefficients, analytical solution, and rhs of the PDE.
    const real_t k = 1.0;
@@ -246,7 +246,7 @@ int main(int argc, char *argv[])
    MemoryType mt = device.GetMemoryType();
    BlockVector x(block_offsets, mt);
 
-   ParLinearForm *fform = darcy->GetParFluxRHS();
+   ParLinearForm *fform = mixed_system.GetParFluxRHS();
    // Domain rhs
    if (dg)
    {
@@ -274,7 +274,7 @@ int main(int argc, char *argv[])
       }
    }
 
-   ParLinearForm *gform = darcy->GetParPotentialRHS();
+   ParLinearForm *gform = mixed_system.GetParPotentialRHS();
    gform->AddDomainIntegrator(new DomainLFIntegrator(gcoeff));
 
    // 11. Assemble the finite element matrices for the Darcy operator
@@ -285,9 +285,9 @@ int main(int argc, char *argv[])
    //
    //     M = \int_\Omega k u_h \cdot v_h d\Omega   u_h, v_h \in R_h
    //     B   = -\int_\Omega \div u_h q_h d\Omega   u_h \in R_h, q_h \in W_h
-   ParBilinearForm *mVarf = darcy->GetParFluxMassForm();
-   ParMixedBilinearForm *bVarf = darcy->GetParFluxDivForm();
-   ParBilinearForm *mpVarf = (dg)?(darcy->GetParPotentialMassForm()):(NULL);
+   ParBilinearForm *mVarf = mixed_system.GetParFluxMassForm();
+   ParMixedBilinearForm *bVarf = mixed_system.GetParFluxDivForm();
+   ParBilinearForm *mpVarf = (dg)?(mixed_system.GetParPotentialMassForm()):(NULL);
 
    if (dg)
    {
@@ -341,9 +341,9 @@ int main(int argc, char *argv[])
          trace_coll = make_unique<DG_Interface_FECollection>(order, dim);
       }
       trace_space = make_unique<ParFiniteElementSpace>(&pmesh, trace_coll.get());
-      darcy->EnableHybridization(trace_space.get(),
-                                 new NormalTraceJumpIntegrator(),
-                                 ess_flux_tdofs_list);
+      mixed_system.EnableHybridization(trace_space.get(),
+                                       new NormalTraceJumpIntegrator(),
+                                       ess_flux_tdofs_list);
       // Set essential BC
       if (trace_ess_bc && pmesh.bdr_attributes.Size() > 0)
       {
@@ -357,22 +357,22 @@ int main(int argc, char *argv[])
          phat.ProjectBdrCoefficient(pcoeff, bdr_is_ess);
          phat.SetTrueVector();
 
-         darcy->GetHybridization()->SetEssentialBC(bdr_is_ess);
+         mixed_system.GetHybridization()->SetEssentialBC(bdr_is_ess);
       }
    }
    else if (reduction && (dg || brt))
    {
-      darcy->EnableFluxReduction();
+      mixed_system.EnableFluxReduction();
    }
 
-   if (pa) { darcy->SetAssemblyLevel(AssemblyLevel::PARTIAL); }
+   if (pa) { mixed_system.SetAssemblyLevel(AssemblyLevel::PARTIAL); }
 
-   darcy->Assemble();
+   mixed_system.Assemble();
 
    OperatorPtr A;
    Vector B;
    x = 0.;
-   darcy->FormLinearSystem(ess_flux_tdofs_list, x, A, X, B, true);
+   mixed_system.FormLinearSystem(ess_flux_tdofs_list, x, A, X, B, true);
 
    chrono.Stop();
    if (verbose)
@@ -403,7 +403,7 @@ int main(int argc, char *argv[])
       solver.SetPrintLevel(1);
 
       solver.Mult(B, X);
-      darcy->RecoverFEMSolution(X, x);
+      mixed_system.RecoverFEMSolution(X, x);
 
       chrono.Stop();
 
@@ -431,11 +431,10 @@ int main(int argc, char *argv[])
       //                 P = [ diag(M)         0         ]
       //                     [  0       B diag(M)^-1 B^T ]
       //
-      //     Here we use Symmetric Gauss-Seidel to approximate the inverse of the
+      //     Here we use HypreBoomerAMG to approximate the inverse of the
       //     pressure Schur Complement
-      HypreParMatrix *MinvBt = NULL;
-      HypreParMatrix *S = NULL;
-      Solver *invM, *invS;
+      unique_ptr<HypreParMatrix> MinvBt, S;
+      unique_ptr<Solver> invM, invS;
 
       if (pa)
       {
@@ -448,13 +447,13 @@ int main(int argc, char *argv[])
             invMd(i) = 1.0 / Md_host[i];
          }
 
-         Vector BMBt_diag(W_space->GetTrueVSize());
-         bVarf->AssembleDiagonal_ADAt(invMd, BMBt_diag);
+         Vector Sd(W_space->GetTrueVSize());
+         bVarf->AssembleDiagonal_ADAt(invMd, Sd);
 
          Array<int> ess_tdof_list;  // empty
 
-         invM = new OperatorJacobiSmoother(Md, ess_tdof_list);
-         invS = new OperatorJacobiSmoother(BMBt_diag, ess_tdof_list);
+         invM = make_unique<OperatorJacobiSmoother>(Md, ess_tdof_list);
+         invS = make_unique<OperatorJacobiSmoother>(Sd, ess_tdof_list);
       }
       else
       {
@@ -463,28 +462,26 @@ int main(int argc, char *argv[])
          Mum.GetDiag(Md);
 
          HypreParMatrix &Bm = *bVarf->ParallelAssembleInternalMatrix();
-         MinvBt = Bm.Transpose();
+         MinvBt.reset(Bm.Transpose());
          MinvBt->InvScaleRows(Md);
-         S = ParMult(&Bm, MinvBt);
+         S.reset(ParMult(&Bm, MinvBt.get()));
 
          if (mpVarf)
          {
             HypreParMatrix &Mpm = *mpVarf->ParallelAssembleInternalMatrix();
-            HypreParMatrix *Snew = ParAdd(&Mpm, S);
-            delete S;
-            S = Snew;
+            S.reset(ParAdd(&Mpm, S.get()));
          }
 
-         invM = new HypreDiagScale(Mum);
-         invS = new HypreBoomerAMG(*S);
+         invM = make_unique<HypreDiagScale>(Mum);
+         invS = make_unique<HypreBoomerAMG>(*S);
       }
 
       invM->iterative_mode = false;
       invS->iterative_mode = false;
 
       BlockDiagonalPreconditioner darcyPrec(block_trueOffsets);
-      darcyPrec.SetDiagonalBlock(0, invM);
-      darcyPrec.SetDiagonalBlock(1, invS);
+      darcyPrec.SetDiagonalBlock(0, invM.get());
+      darcyPrec.SetDiagonalBlock(1, invS.get());
 
       // 13. Solve the linear system with MINRES.
       //     Check the norm of the unpreconditioned residual.
@@ -500,7 +497,7 @@ int main(int argc, char *argv[])
       solver.SetPrintLevel(1);
 
       solver.Mult(B, X);
-      darcy->RecoverFEMSolution(X, x);
+      mixed_system.RecoverFEMSolution(X, x);
 
       if (device.IsEnabled()) { x.HostRead(); }
       chrono.Stop();
@@ -521,11 +518,6 @@ int main(int argc, char *argv[])
          }
          std::cout << "MINRES solver took " << chrono.RealTime() << "s.\n";
       }
-
-      delete invM;
-      delete invS;
-      delete S;
-      delete MinvBt;
    }
 
    // 14. Extract the parallel grid function corresponding to the finite element
@@ -630,11 +622,17 @@ int main(int argc, char *argv[])
    {
       char vishost[] = "localhost";
       int  visport   = 19916;
+      int Wx = 0, Wy = 0; // window position
+      int Ww = 350, Wh = 350; // window size
+      int offx = Ww+10; // window offsets x
+      //int offy = Ww+100; // window offsets y
       socketstream u_sock(vishost, visport);
       u_sock << "parallel " << num_procs << " " << myid << "\n";
       u_sock.precision(8);
       u_sock << "solution\n" << pmesh << u << "window_title 'Velocity'"
+             << "window_geometry " << Wx << " " << Wy << " " << Ww << " " << Wh
              << endl;
+      Wx += offx;
       // Make sure all ranks have sent their 'u' solution before initiating
       // another set of GLVis connections (one from each rank):
       MPI_Barrier(pmesh.GetComm());
@@ -642,6 +640,7 @@ int main(int argc, char *argv[])
       p_sock << "parallel " << num_procs << " " << myid << "\n";
       p_sock.precision(8);
       p_sock << "solution\n" << pmesh << p << "window_title 'Pressure'"
+             << "window_geometry " << Wx << " " << Wy << " " << Ww << " " << Wh
              << endl;
    }
 

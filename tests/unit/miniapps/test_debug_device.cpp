@@ -159,7 +159,7 @@ TEST_CASE("Alias a per-field view out of its owner, never out of a raw wrap",
    // rather than chaos, and the last arm is why "make Wrap() claim HOST" is
    // not the fix.
    //
-   // The routine this came from is DarcyHybridization::ReconstructTotalFlux()
+   // The routine this came from is MixedSystemHybridization::ReconstructTotalFlux()
    // in its neq > 1 form, which is not on this branch; the pin that fails
    // without the fix lives beside it. What is pinned here is the idiom.
    const int n = 32, nsub = 8;

@@ -1,4 +1,4 @@
-# Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+# Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 # at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 # LICENSE and NOTICE for details. LLNL-CODE-806117.
 #
@@ -10,10 +10,10 @@
 # CONTRIBUTING.md for details.
 
 list(APPEND HDG_COMMON_SOURCES
-  darcyop.cpp)
+  mixed_system_op.cpp)
 
 list(APPEND HDG_COMMON_HEADERS
-  darcyop.hpp)
+  mixed_system_op.hpp)
 
 convert_filenames_to_full_paths(HDG_COMMON_SOURCES)
 convert_filenames_to_full_paths(HDG_COMMON_HEADERS)

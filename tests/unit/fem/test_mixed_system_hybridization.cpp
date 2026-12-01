@@ -14,7 +14,7 @@
 
 using namespace mfem;
 
-namespace darcy_hybridization
+namespace mixed_system_hybridization
 {
 
 // The mixed Darcy problem of examples/hdg/ex5.cpp,
@@ -129,20 +129,21 @@ Result Solve(Mesh &mesh, int order, bool hybridize, Form form = Form::RT,
 
    RatioCoefficient ik(1.0, k);
 
-   DarcyForm darcy(&fes_u, &fes_p);
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
 
-   LinearForm *fform = darcy.GetFluxRHS();
+   LinearForm *fform = mixed_system.GetFluxRHS();
    if (form == Form::DG)
    {
       // Both variables discontinuous. The normal trace term on the divergence
       // form and the stabilisation on the potential mass form are what replace
       // the H(div) conformity that RT supplies for free.
-      darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(k));
-      MixedBilinearForm *B = darcy.GetFluxDivForm();
+      mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                             k));
+      MixedBilinearForm *B = mixed_system.GetFluxDivForm();
       B->AddDomainIntegrator(new VectorDivergenceIntegrator());
       B->AddInteriorFaceIntegrator(
          new TransposeIntegrator(new DGNormalTraceIntegrator(-1.)));
-      darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
          new HDGDiffusionIntegrator(ik, td));
 
       fform->AddDomainIntegrator(new VectorDomainLFIntegrator(fcoeff));
@@ -150,8 +151,9 @@ Result Solve(Mesh &mesh, int order, bool hybridize, Form form = Form::RT,
    }
    else
    {
-      darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorFEMassIntegrator(k));
-      darcy.GetFluxDivForm()->AddDomainIntegrator(
+      mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorFEMassIntegrator(
+                                                             k));
+      mixed_system.GetFluxDivForm()->AddDomainIntegrator(
          new VectorFEDivergenceIntegrator);
 
       fform->AddDomainIntegrator(new VectorFEDomainLFIntegrator(fcoeff));
@@ -163,7 +165,7 @@ Result Solve(Mesh &mesh, int order, bool hybridize, Form form = Form::RT,
       else
       {
          // The boundary block of C is registered from the divergence form's
-         // boundary face *markers*: DarcyForm::Assemble() reads
+         // boundary face *markers*: MixedSystemForm::Assemble() reads
          // B->GetBFBFI_Marker() and installs constr_flux_integ on each marker
          // it finds. The integrator object itself is never assembled on the
          // hybridized path -- only AssembleDivLDGFaces(), which the reduction
@@ -171,16 +173,17 @@ Result Solve(Mesh &mesh, int order, bool hybridize, Form form = Form::RT,
          // marker and nothing else.
          Array<int> all(mesh.bdr_attributes.Max());
          all = 1;
-         darcy.GetFluxDivForm()->AddBdrFaceIntegrator(
+         mixed_system.GetFluxDivForm()->AddBdrFaceIntegrator(
             new TransposeIntegrator(new DGNormalTraceIntegrator(marker_scale)),
             all);
       }
    }
-   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(gcoeff));
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(
+                                                          gcoeff));
 
    for (real_t s : m_u_bdr)
    {
-      darcy.GetFluxMassForm()->AddBdrFaceIntegrator(
+      mixed_system.GetFluxMassForm()->AddBdrFaceIntegrator(
          new ScaledIdentityFaceIntegrator(s, fes_u.GetVDim()));
    }
 
@@ -188,7 +191,7 @@ Result Solve(Mesh &mesh, int order, bool hybridize, Form form = Form::RT,
    Array<int> ess_flux_tdofs;
 
    // The trace space is only built when it is used, but it must outlive the
-   // DarcyForm's hybridization, hence the scope of these two.
+   // MixedSystemForm's hybridization, hence the scope of these two.
    DG_Interface_FECollection trace_coll((trace_order < 0) ? order : trace_order,
                                         dim);
    FiniteElementSpace fes_t(&mesh, &trace_coll);
@@ -196,14 +199,14 @@ Result Solve(Mesh &mesh, int order, bool hybridize, Form form = Form::RT,
    bdr_all = 1;
    if (hybridize)
    {
-      darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(),
-                                ess_flux_tdofs);
-      if (ess_trace) { darcy.GetHybridization()->SetEssentialBC(bdr_all); }
+      mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(),
+                                       ess_flux_tdofs);
+      if (ess_trace) { mixed_system.GetHybridization()->SetEssentialBC(bdr_all); }
    }
 
-   darcy.Assemble();
+   mixed_system.Assemble();
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
 
    OperatorPtr A;
@@ -215,7 +218,7 @@ Result Solve(Mesh &mesh, int order, bool hybridize, Form form = Form::RT,
       tr0.ProjectBdrCoefficient(pcoeff, bdr_all);
       X = tr0;
    }
-   darcy.FormLinearSystem(ess_flux_tdofs, x, A, X, B, true);
+   mixed_system.FormLinearSystem(ess_flux_tdofs, x, A, X, B, true);
 
    Result res;
    res.solved_size = X.Size();
@@ -248,7 +251,7 @@ Result Solve(Mesh &mesh, int order, bool hybridize, Form form = Form::RT,
 
    if (hybridize) { res.t = X; }
 
-   darcy.RecoverFEMSolution(X, x);
+   mixed_system.RecoverFEMSolution(X, x);
 
    GridFunction u_h(&fes_u, x.GetBlock(0));
    GridFunction p_h(&fes_p, x.GetBlock(1));
@@ -267,17 +270,17 @@ Result Solve(Mesh &mesh, int order, bool hybridize, Form form = Form::RT,
    return res;
 }
 
-} // namespace darcy_hybridization
+} // namespace mixed_system_hybridization
 
 TEST_CASE("Hybridized Darcy reproduces the monolithic mixed solve",
-          "[DarcyForm][DarcyHybridization]")
+          "[MixedSystemForm][MixedSystemHybridization]")
 {
-   using namespace darcy_hybridization;
+   using namespace mixed_system_hybridization;
 
    // Hybridization of the mixed RT/L2 method is exact: eliminating the element
    // interiors in favour of a single trace unknown per face must return the
    // same discrete solution, not merely a comparable one. Anything above
-   // solver tolerance here is a defect in DarcyHybridization.
+   // solver tolerance here is a defect in MixedSystemHybridization.
    const int order = GENERATE(0, 1, 2);
    const Element::Type elem = GENERATE(Element::QUADRILATERAL,
                                        Element::TRIANGLE);
@@ -305,9 +308,9 @@ TEST_CASE("Hybridized Darcy reproduces the monolithic mixed solve",
 }
 
 TEST_CASE("Hybridized Darcy converges at the design order",
-          "[DarcyForm][DarcyHybridization]")
+          "[MixedSystemForm][MixedSystemHybridization]")
 {
-   using namespace darcy_hybridization;
+   using namespace mixed_system_hybridization;
 
    // A rate, not a value: this catches a scheme that solves a nearby problem,
    // which comparison against the monolithic path cannot, since both would be
@@ -336,12 +339,12 @@ TEST_CASE("Hybridized Darcy converges at the design order",
 }
 
 TEST_CASE("Hybridized Darcy in three dimensions on hexahedra",
-          "[DarcyForm][DarcyHybridization]")
+          "[MixedSystemForm][MixedSystemHybridization]")
 {
-   using namespace darcy_hybridization;
+   using namespace mixed_system_hybridization;
 
-   // Nothing in fem/darcy has ever run in 3D: every HDG miniapp and example
-   // builds a 2D mesh, so DarcyHybridization's three-dimensional face handling
+   // Nothing in fem/mixed_system has ever run in 3D: every HDG miniapp and example
+   // builds a 2D mesh, so MixedSystemHybridization's three-dimensional face handling
    // is unexercised. Establish that before blaming anything on element type.
    const int order = GENERATE(0, 1, 2);
 
@@ -364,9 +367,9 @@ TEST_CASE("Hybridized Darcy in three dimensions on hexahedra",
 }
 
 TEST_CASE("Hybridized Darcy on wedges",
-          "[DarcyForm][DarcyHybridization][Wedge]")
+          "[MixedSystemForm][MixedSystemHybridization][Wedge]")
 {
-   using namespace darcy_hybridization;
+   using namespace mixed_system_hybridization;
 
    // A wedge carries two triangular and three quadrilateral faces, so a single
    // element has mixed face geometry -- the structural difference from every
@@ -397,9 +400,9 @@ TEST_CASE("Hybridized Darcy on wedges",
 }
 
 TEST_CASE("Hybridized Darcy converges on wedges",
-          "[DarcyForm][DarcyHybridization][Wedge]")
+          "[MixedSystemForm][MixedSystemHybridization][Wedge]")
 {
-   using namespace darcy_hybridization;
+   using namespace mixed_system_hybridization;
 
    const int order = GENERATE(0, 1, 2);
 
@@ -443,7 +446,7 @@ TEST_CASE("Hybridized Darcy converges on wedges",
 // measured below and cross-checked against convdiff -p 2 -dg -hb, which
 // reproduces NPC-1 Table 1 to within 0.15 of an order when tau is held fixed.
 
-namespace darcy_hybridization
+namespace mixed_system_hybridization
 {
 
 struct DGRate { real_t p, u; };
@@ -477,12 +480,12 @@ DGRate DGRates(int order, real_t T, bool fixed_tau = true, int nref = 3,
    return out;
 }
 
-} // namespace darcy_hybridization
+} // namespace mixed_system_hybridization
 
 TEST_CASE("HDG converges at k+1 in both variables for a fixed tau",
-          "[DarcyForm][DarcyHybridization][HDG]")
+          "[MixedSystemForm][MixedSystemHybridization][HDG]")
 {
-   using namespace darcy_hybridization;
+   using namespace mixed_system_hybridization;
 
    // The Nguyen-Peraire-Cockburn result: with tau held fixed, both the scalar
    // and the flux converge at the design order.
@@ -504,9 +507,9 @@ TEST_CASE("HDG converges at k+1 in both variables for a fixed tau",
 }
 
 TEST_CASE("HDG: the 1/h scaling trades flux order for scalar superconvergence",
-          "[DarcyForm][HDG]")
+          "[MixedSystemForm][HDG]")
 {
-   using namespace darcy_hybridization;
+   using namespace mixed_system_hybridization;
 
    // Holding td fixed instead is a different method, and this pins what it
    // does rather than calling it a degradation: the flux drops to k while the
@@ -526,9 +529,9 @@ TEST_CASE("HDG: the 1/h scaling trades flux order for scalar superconvergence",
 }
 
 TEST_CASE("HDG: the discontinuous formulation on wedges",
-          "[DarcyForm][DarcyHybridization][HDG][Wedge]")
+          "[MixedSystemForm][MixedSystemHybridization][HDG][Wedge]")
 {
-   using namespace darcy_hybridization;
+   using namespace mixed_system_hybridization;
 
    // The element the application has chosen, in the formulation it will
    // actually use.
@@ -541,13 +544,13 @@ TEST_CASE("HDG: the discontinuous formulation on wedges",
 }
 
 TEST_CASE("A boundary face term on the flux mass reaches the hybridized solve",
-          "[DarcyForm][DarcyHybridization]")
+          "[MixedSystemForm][MixedSystemHybridization]")
 {
-   using namespace darcy_hybridization;
+   using namespace mixed_system_hybridization;
 
    // BilinearForm::ComputeElementMatrix(), which the hybridized assembly uses
    // to obtain each element's flux mass block, sums the domain integrators
-   // only. DarcyForm::AssembleFluxMassBdrFaces() is what carries a boundary
+   // only. MixedSystemForm::AssembleFluxMassBdrFaces() is what carries a boundary
    // face integrator of that form into the hybridization, and it does so by
    // calling AssembleFluxMassMatrix() a second time for the element owning the
    // face. So that routine has to accumulate. Assigning instead does not drop
@@ -593,12 +596,12 @@ TEST_CASE("A boundary face term on the flux mass reaches the hybridized solve",
 }
 
 TEST_CASE("Raviart-Thomas takes its Dirichlet datum on an essential trace",
-          "[DarcyForm][DarcyHybridization]")
+          "[MixedSystemForm][MixedSystemHybridization]")
 {
-   using namespace darcy_hybridization;
+   using namespace mixed_system_hybridization;
 
    // The boundary block of the constraint matrix C is registered from the
-   // *divergence form's* boundary face markers: DarcyForm::Assemble() reads
+   // *divergence form's* boundary face markers: MixedSystemForm::Assemble() reads
    // B->GetBFBFI_Marker() and installs constr_flux_integ wherever it finds
    // one. The RT harnesses add no B face integrators at all, so nothing
    // registers one, so lambda on a boundary face has no entry in C -- and the
@@ -672,9 +675,9 @@ TEST_CASE("Raviart-Thomas takes its Dirichlet datum on an essential trace",
 }
 
 TEST_CASE("A trace richer than both its elements is exactly redundant",
-          "[DarcyHybridization]")
+          "[MixedSystemHybridization]")
 {
-   using namespace darcy_hybridization;
+   using namespace mixed_system_hybridization;
 
    // Raising the trace degree above the element degree is what p-adaptivity's
    // usual rule -- p_F = max over the two neighbours -- produces on a face
@@ -694,7 +697,7 @@ TEST_CASE("A trace richer than both its elements is exactly redundant",
    // This could not be run at all until the HDG face quadrature took the trace
    // element's order into account -- before that the trace-trace block was
    // rank-deficient by one per face and the reduced system was singular. See
-   // the note at the top of fem/darcy/bilininteg_hdg.cpp.
+   // the note at the top of fem/mixed_system/bilininteg_hdg.cpp.
    const int order = GENERATE(0, 1, 2);
    const int nx = 4;
    CAPTURE(order);
@@ -723,47 +726,50 @@ TEST_CASE("A trace richer than both its elements is exactly redundant",
    REQUIRE(dp.Normlinf() < 1e-10 * std::max(base.p.Normlinf(), real_t(1.0)));
 }
 
-namespace darcy_reduce_rhs
+namespace mixed_system_reduce_rhs
 {
 
 real_t gLoad(const Vector &x) { return x(0) - 2.0 * x(1); }
 
-/// The DG problem of darcy_hybridization::Solve(), hybridized, with a load on
+/// The DG problem of mixed_system_hybridization::Solve(), hybridized, with a load on
 /// both blocks so that the reduced right-hand side is nonzero.
-void SetUp(DarcyForm &darcy, FiniteElementSpace &fes_t, Coefficient &k,
+void SetUp(MixedSystemForm &mixed_system, FiniteElementSpace &fes_t,
+           Coefficient &k,
            Coefficient &natcoeff, Coefficient &gcoeff)
 {
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(k));
-   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                          k));
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    B->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.)));
-   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+   mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
       new HDGDiffusionIntegrator(k, 0.5));
-   darcy.GetFluxRHS()->AddBdrFaceIntegrator(
+   mixed_system.GetFluxRHS()->AddBdrFaceIntegrator(
       new VectorBoundaryFluxLFIntegrator(natcoeff));
-   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(gcoeff));
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(
+                                                          gcoeff));
 
    Array<int> ess_flux_tdofs;
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(),
-                             ess_flux_tdofs);
-   darcy.Assemble();
-   darcy.GetFluxRHS()->Assemble();
-   darcy.GetPotentialRHS()->Assemble();
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(),
+                                    ess_flux_tdofs);
+   mixed_system.Assemble();
+   mixed_system.GetFluxRHS()->Assemble();
+   mixed_system.GetPotentialRHS()->Assemble();
 }
 
 /// The in/out contract of @a B on the hybridized FormLinearSystem(). Norms
 /// are per rank, which is enough: each rank's true dofs obey it on their own.
-void CheckPreloadedB(DarcyForm &darcy)
+void CheckPreloadedB(MixedSystemForm &mixed_system)
 {
    Array<int> ess_flux_tdofs;
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    OperatorPtr A;
    Vector X;
    auto form = [&](Vector &B)
    {
       x = 0.0;
-      darcy.FormLinearSystem(ess_flux_tdofs, x, A, X, B);
+      mixed_system.FormLinearSystem(ess_flux_tdofs, x, A, X, B);
       REQUIRE(B.CheckFinite() == 0);
    };
    auto dist = [](const Vector &a, const Vector &b)
@@ -781,7 +787,7 @@ void CheckPreloadedB(DarcyForm &darcy)
    REQUIRE(scale > 0.0);
 
    // A B that already has the reduced size is a load on the trace, and the
-   // reduction is ADDED to it. This is how DarcyOperator (miniapps/hdg)
+   // reduction is ADDED to it. This is how MixedSystemOperator (miniapps/hdg)
    // brings in a trace LinearForm -- convdiff's Neumann data -- so a
    // ReduceRHS() that overwrote B would drop every such load, silently.
    Vector h(B1.Size());
@@ -810,12 +816,12 @@ void CheckPreloadedB(DarcyForm &darcy)
    REQUIRE(dist(B3, B1) <= 1e-12 * scale);
 }
 
-} // namespace darcy_reduce_rhs
+} // namespace mixed_system_reduce_rhs
 
 TEST_CASE("Hybridized FormLinearSystem adds the reduction to a preloaded B",
-          "[DarcyForm][DarcyHybridization]")
+          "[MixedSystemForm][MixedSystemHybridization]")
 {
-   using namespace darcy_reduce_rhs;
+   using namespace mixed_system_reduce_rhs;
 
    // ReduceRHS() writes the reduction straight into B when the trace space
    // has no prolongation, and through AddMultTranspose() when it has one.
@@ -840,20 +846,20 @@ TEST_CASE("Hybridized FormLinearSystem adds the reduction to a preloaded B",
    REQUIRE((fes_t.GetConformingProlongation() != nullptr) == nc);
 
    ConstantCoefficient k(1.0);
-   FunctionCoefficient natcoeff(darcy_hybridization::pNatural);
+   FunctionCoefficient natcoeff(mixed_system_hybridization::pNatural);
    FunctionCoefficient gcoeff(gLoad);
-   DarcyForm darcy(&fes_u, &fes_p);
-   SetUp(darcy, fes_t, k, natcoeff, gcoeff);
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
+   SetUp(mixed_system, fes_t, k, natcoeff, gcoeff);
 
-   CheckPreloadedB(darcy);
+   CheckPreloadedB(mixed_system);
 }
 
 #ifdef MFEM_USE_MPI
 TEST_CASE("Hybridized FormLinearSystem adds the reduction to a preloaded B "
           "on more than one rank",
-          "[DarcyForm][DarcyHybridization][Parallel]")
+          "[MixedSystemForm][MixedSystemHybridization][Parallel]")
 {
-   using namespace darcy_reduce_rhs;
+   using namespace mixed_system_reduce_rhs;
 
    // In parallel B is in trace TRUE dofs and ReduceRHS() always goes through
    // the prolongation, so this is its third branch.
@@ -870,16 +876,16 @@ TEST_CASE("Hybridized FormLinearSystem adds the reduction to a preloaded B "
                          fes_t(&mesh, &t_coll);
 
    ConstantCoefficient k(1.0);
-   FunctionCoefficient natcoeff(darcy_hybridization::pNatural);
+   FunctionCoefficient natcoeff(mixed_system_hybridization::pNatural);
    FunctionCoefficient gcoeff(gLoad);
-   ParDarcyForm darcy(&fes_u, &fes_p);
-   SetUp(darcy, fes_t, k, natcoeff, gcoeff);
+   ParMixedSystemForm mixed_system(&fes_u, &fes_p);
+   SetUp(mixed_system, fes_t, k, natcoeff, gcoeff);
 
-   CheckPreloadedB(darcy);
+   CheckPreloadedB(mixed_system);
 }
 #endif // MFEM_USE_MPI
 
-namespace darcy_bdr_periodic
+namespace mixed_system_bdr_periodic
 {
 
 /// A constant stabilization, so the face blocks do not depend on the mesh.
@@ -921,7 +927,7 @@ struct PeriodicHDG
    Vector zerov;
    VectorConstantCoefficient zerovel;
    FixedTau tau;
-   DarcyForm darcy;
+   MixedSystemForm mixed_system;
    Array<int> all, ess_flux, offs;
    BlockVector sol, rhs;
    Vector X, RHS;
@@ -934,14 +940,15 @@ struct PeriodicHDG
         t_coll(order, 2),
         Vh(&mesh, &u_coll, 2), Wh(&mesh, &p_coll), Mh(&mesh, &t_coll),
         one(1.0), src(1.0), zerov(2), zerovel((zerov = 0.0, zerov)),
-        tau(1.0), darcy(&Vh, &Wh), offs(4)
+        tau(1.0), mixed_system(&Vh, &Wh), offs(4)
    {
-      darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+      mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                             one));
 
       all.SetSize(mesh.bdr_attributes.Size() ? mesh.bdr_attributes.Max() : 0);
       all = 1;
 
-      BilinearForm *M_p = darcy.GetPotentialMassForm();
+      BilinearForm *M_p = mixed_system.GetPotentialMassForm();
       auto *interior = new HDGDiffusionIntegrator(one, 1.0);
       interior->SetStabilization(tau);
       M_p->AddInteriorFaceIntegrator(interior);
@@ -954,15 +961,17 @@ struct PeriodicHDG
             new HDGConvectionUpwindedIntegrator(zerovel), all);
       }
 
-      MixedBilinearForm *B = darcy.GetFluxDivForm();
+      MixedBilinearForm *B = mixed_system.GetFluxDivForm();
       B->AddDomainIntegrator(new VectorDivergenceIntegrator());
       B->AddInteriorFaceIntegrator(
          new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
 
-      darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(src));
+      mixed_system.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(
+                                                             src));
 
-      darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
-      darcy.Assemble();
+      mixed_system.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(),
+                                       ess_flux);
+      mixed_system.Assemble();
 
       offs[0] = 0;
       offs[1] = Vh.GetVSize();
@@ -974,14 +983,15 @@ struct PeriodicHDG
       sol = 0.0;
       rhs = 0.0;
 
-      // DarcyForm does not fold the potential load in on the hybridized path.
-      darcy.GetPotentialRHS()->Assemble();
-      rhs.GetBlock(1) += *darcy.GetPotentialRHS();
+      // MixedSystemForm does not fold the potential load in on the hybridized path.
+      mixed_system.GetPotentialRHS()->Assemble();
+      rhs.GetBlock(1) += *mixed_system.GetPotentialRHS();
 
       X.MakeRef(sol, offs[2], Mh.GetVSize());
       RHS.MakeRef(rhs, offs[2], Mh.GetVSize());
-      BlockVector dsol(sol, darcy.GetOffsets()), drhs(rhs, darcy.GetOffsets());
-      darcy.FormLinearSystem(ess_flux, dsol, drhs, R, X, RHS, true);
+      BlockVector dsol(sol, mixed_system.GetOffsets()), drhs(rhs,
+                                                             mixed_system.GetOffsets());
+      mixed_system.FormLinearSystem(ess_flux, dsol, drhs, R, X, RHS, true);
    }
 
    void Solve(BlockVector &out)
@@ -990,12 +1000,12 @@ struct PeriodicHDG
       REQUIRE(Hm != nullptr);
       UMFPackSolver lin(*Hm);
       lin.Mult(RHS, X);
-      out.Update(sol, darcy.GetOffsets());
-      darcy.RecoverFEMSolution(X, out);
+      out.Update(sol, mixed_system.GetOffsets());
+      mixed_system.RecoverFEMSolution(X, out);
    }
 };
 
-} // namespace darcy_bdr_periodic
+} // namespace mixed_system_bdr_periodic
 
 /**
  * @brief A boundary face integrator on a PERIODIC mesh must not reach the
@@ -1004,7 +1014,7 @@ struct PeriodicHDG
  * Mesh::MakePeriodic identifies the two ends of the mesh, so the faces there
  * become interior -- but the boundary ELEMENTS that sat on them remain, and
  * Mesh::GetBdrElementFaceIndex() still hands back the now-interior face.
- * DarcyForm::AssemblePotHDGFaces() used to assemble a potential-mass boundary
+ * MixedSystemForm::AssemblePotHDGFaces() used to assemble a potential-mass boundary
  * face integrator on those faces. ComputeAndAssemblePotBdrFaceMatrix() writes
  * ONE element's E, G and H with DenseMatrix::CopyMN, which ASSIGNS, while an
  * interior face's slot holds TWO elements' blocks that the interior pass has
@@ -1026,9 +1036,9 @@ struct PeriodicHDG
  * NPC defect: the condensation route measured here is corrupted on its own.
  */
 TEST_CASE("An inert boundary face integrator on a periodic mesh changes nothing",
-          "[DarcyForm][DarcyHybridization]")
+          "[MixedSystemForm][MixedSystemHybridization]")
 {
-   using namespace darcy_bdr_periodic;
+   using namespace mixed_system_bdr_periodic;
 
    const int order = GENERATE(0, 1, 2);
    CAPTURE(order);
@@ -1052,7 +1062,7 @@ TEST_CASE("An inert boundary face integrator on a periodic mesh changes nothing"
    REQUIRE(dq.Norml2() < 1e-12 * a.GetBlock(0).Norml2());
 }
 
-namespace darcy_tangential_wall
+namespace mixed_system_tangential_wall
 {
 
 /** @brief A rectangle rotated by @a theta, with a velocity along its long
@@ -1067,7 +1077,7 @@ struct TangentialWallHDG
    ConstantCoefficient one, src;
    Vector vdir;
    VectorConstantCoefficient vel;
-   DarcyForm darcy;
+   MixedSystemForm mixed_system;
    Array<int> ends, ess_flux, offs;
    BlockVector sol, rhs;
    Vector X, RHS;
@@ -1098,11 +1108,12 @@ struct TangentialWallHDG
         Vh(&mesh, &u_coll, 2), Wh(&mesh, &p_coll), Mh(&mesh, &t_coll),
         one(1.0), src(1.0), vdir(2),
         vel((vdir(0) = std::cos(theta), vdir(1) = std::sin(theta), vdir)),
-        darcy(&Vh, &Wh), offs(4)
+        mixed_system(&Vh, &Wh), offs(4)
    {
-      darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+      mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                             one));
 
-      BilinearForm *M_p = darcy.GetPotentialMassForm();
+      BilinearForm *M_p = mixed_system.GetPotentialMassForm();
       M_p->AddDomainIntegrator(new ConservativeConvectionIntegrator(vel));
       M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 4.0));
       M_p->AddInteriorFaceIntegrator(new HDGConvectionUpwindedIntegrator(vel));
@@ -1113,15 +1124,17 @@ struct TangentialWallHDG
 
       // No boundary flux constraint anywhere: a wall's trace rows hold only
       // what the convection puts there, as on gffp's characteristic walls.
-      MixedBilinearForm *B = darcy.GetFluxDivForm();
+      MixedBilinearForm *B = mixed_system.GetFluxDivForm();
       B->AddDomainIntegrator(new VectorDivergenceIntegrator());
       B->AddInteriorFaceIntegrator(
          new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
 
-      darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(src));
+      mixed_system.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(
+                                                             src));
 
-      darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
-      darcy.Assemble();
+      mixed_system.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(),
+                                       ess_flux);
+      mixed_system.Assemble();
 
       offs[0] = 0;
       offs[1] = Vh.GetVSize();
@@ -1132,13 +1145,14 @@ struct TangentialWallHDG
       rhs.Update(offs);
       sol = 0.0;
       rhs = 0.0;
-      darcy.GetPotentialRHS()->Assemble();
-      rhs.GetBlock(1) += *darcy.GetPotentialRHS();
+      mixed_system.GetPotentialRHS()->Assemble();
+      rhs.GetBlock(1) += *mixed_system.GetPotentialRHS();
 
       X.MakeRef(sol, offs[2], Mh.GetVSize());
       RHS.MakeRef(rhs, offs[2], Mh.GetVSize());
-      BlockVector dsol(sol, darcy.GetOffsets()), drhs(rhs, darcy.GetOffsets());
-      darcy.FormLinearSystem(ess_flux, dsol, drhs, R, X, RHS, true);
+      BlockVector dsol(sol, mixed_system.GetOffsets()), drhs(rhs,
+                                                             mixed_system.GetOffsets());
+      mixed_system.FormLinearSystem(ess_flux, dsol, drhs, R, X, RHS, true);
    }
 
    SparseMatrix &Trace()
@@ -1172,13 +1186,13 @@ struct TangentialWallHDG
       UMFPackSolver lin(Trace());
       lin.Mult(RHS, X);
       REQUIRE(lin.Info[UMFPACK_STATUS] == UMFPACK_OK);
-      out.Update(sol, darcy.GetOffsets());
-      darcy.RecoverFEMSolution(X, out);
+      out.Update(sol, mixed_system.GetOffsets());
+      mixed_system.RecoverFEMSolution(X, out);
    }
 #endif
 };
 
-} // namespace darcy_tangential_wall
+} // namespace mixed_system_tangential_wall
 
 /**
  * @brief A convection integrator on a wall the velocity is tangential to
@@ -1204,9 +1218,9 @@ struct TangentialWallHDG
  * them.
  */
 TEST_CASE("A convection integrator on a tangential wall leaves its trace rows empty",
-          "[DarcyForm][DarcyHybridization]")
+          "[MixedSystemForm][MixedSystemHybridization]")
 {
-   using namespace darcy_tangential_wall;
+   using namespace mixed_system_tangential_wall;
 
    const real_t theta = GENERATE(0.3, 0.7, 1.1);
    const int order = GENERATE(0, 1, 2);
@@ -1244,7 +1258,7 @@ TEST_CASE("A convection integrator on a tangential wall leaves its trace rows em
 #endif
 }
 
-namespace darcy_local_refinement
+namespace mixed_system_local_refinement
 {
 
 real_t PExact(const Vector &x) { return 1.0 + 0.5 * x(0) - 0.25 * x(1); }
@@ -1273,9 +1287,10 @@ void Recover(Element::Type et, int order, bool bsym, real_t a, bool refine,
    // Without bsym the potential block enters unflipped; the stabilization
    // takes the other sign there, which keeps every local problem regular.
    ConstantCoefficient tau_q(bsym ? 1.0 : -1.0);
-   DarcyForm darcy(&fes_u, &fes_p, bsym);
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
-   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   MixedSystemForm mixed_system(&fes_u, &fes_p, bsym);
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                          one));
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    B->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
@@ -1283,36 +1298,36 @@ void Recover(Element::Type et, int order, bool bsym, real_t a, bool refine,
    // local problem, so each one sees its whole boundary datum.
    B->AddBdrFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)));
-   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+   mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
       new HDGDiffusionIntegrator(tau_q, a));
-   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+   mixed_system.GetPotentialMassForm()->AddBdrFaceIntegrator(
       new HDGDiffusionIntegrator(tau_q, a));
 
    Array<int> ess;
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
-   darcy.GetHybridization()->SetLocalRefinement(refine);
-   REQUIRE(darcy.GetHybridization()->GetLocalRefinement() == refine);
-   darcy.Assemble();
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   mixed_system.GetHybridization()->SetLocalRefinement(refine);
+   REQUIRE(mixed_system.GetHybridization()->GetLocalRefinement() == refine);
+   mixed_system.Assemble();
 
    // Only to form (and factor) the local systems: the trace is not solved
    // for but set to the exact one below.
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
    OperatorPtr A;
    Vector X, RHS;
-   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+   mixed_system.FormLinearSystem(ess, x, A, X, RHS, true);
 
-   BlockVector ex(darcy.GetOffsets());
+   BlockVector ex(mixed_system.GetOffsets());
    ex = 0.0;
    FunctionCoefficient pcoeff(PExact);
    GridFunction pg(&fes_p, ex.GetBlock(1), 0);
    pg.ProjectCoefficient(pcoeff);
-   darcy.GetHybridization()->ProjectSolution(ex, X);
+   mixed_system.GetHybridization()->ProjectSolution(ex, X);
 
-   BlockVector b(darcy.GetOffsets()), sol(darcy.GetOffsets());
+   BlockVector b(mixed_system.GetOffsets()), sol(mixed_system.GetOffsets());
    b = 0.0;
    sol = 0.0;
-   darcy.RecoverFEMSolution(X, b, sol);
+   mixed_system.RecoverFEMSolution(X, b, sol);
    p_h = sol.GetBlock(1);
    p_ex = ex.GetBlock(1);
 }
@@ -1329,7 +1344,7 @@ real_t RelDiff(const Vector &a, const Vector &b)
    return d / s;
 }
 
-} // namespace darcy_local_refinement
+} // namespace mixed_system_local_refinement
 
 /**
  * @brief SetLocalRefinement() takes back what the local solve's own
@@ -1349,9 +1364,9 @@ real_t RelDiff(const Vector &a, const Vector &b)
  * and one with the wrong sign moves it by O(1).
  */
 TEST_CASE("A refined local solve recovers the potential to round-off at a small tau",
-          "[DarcyForm]")
+          "[MixedSystemForm]")
 {
-   using namespace darcy_local_refinement;
+   using namespace mixed_system_local_refinement;
    const auto et = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
    const int order = GENERATE(1, 2, 3);
    CAPTURE(et, order);

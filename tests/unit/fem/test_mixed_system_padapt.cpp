@@ -14,7 +14,7 @@
 
 using namespace mfem;
 
-namespace darcy_padapt
+namespace mixed_system_padapt
 {
 
 // An HDG Darcy problem on the unit square, discontinuous throughout:
@@ -58,34 +58,35 @@ Result Solve(int order, int n, const Array<int> &trace_orders, bool set = true,
    ConstantCoefficient one(1.0);
    FunctionCoefficient gcoeff(gExact);
 
-   DarcyForm darcy(&fes_q, &fes_p);
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   MixedSystemForm mixed_system(&fes_q, &fes_p);
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                          one));
 
-   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    B->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
 
-   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+   mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
       new HDGDiffusionIntegrator(one, 0.5));
-   darcy.GetPotentialRHS()->AddDomainIntegrator(
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(
       new DomainLFIntegrator(gcoeff, 6, 12));
 
    Array<int> ess;
    DG_Interface_FECollection trace_coll(
       (trace_ceiling < 0) ? order : trace_ceiling, dim);
    FiniteElementSpace fes_t(&mesh, &trace_coll);
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
 
-   if (set) { darcy.GetHybridization()->SetTraceOrders(trace_orders); }
+   if (set) { mixed_system.GetHybridization()->SetTraceOrders(trace_orders); }
 
-   darcy.Assemble();
+   mixed_system.Assemble();
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
    OperatorPtr A;
    Vector X, RHS;
-   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+   mixed_system.FormLinearSystem(ess, x, A, X, RHS, true);
 
    GSSmoother prec;
    GMRESSolver lin;
@@ -98,24 +99,24 @@ Result Solve(int order, int n, const Array<int> &trace_orders, bool set = true,
    lin.Mult(RHS, X);
    REQUIRE(lin.GetConverged());
 
-   darcy.RecoverFEMSolution(X, x);
+   mixed_system.RecoverFEMSolution(X, x);
 
    Result res;
    res.size = X.Size();
-   res.ess = darcy.GetHybridization()->GetEssentialTrueDofs().Size();
+   res.ess = mixed_system.GetHybridization()->GetEssentialTrueDofs().Size();
    res.tr = X;
-   darcy.GetHybridization()->ProlongTrace(X, res.tr_v);
+   mixed_system.GetHybridization()->ProlongTrace(X, res.tr_v);
    res.q = x.GetBlock(0);
    res.p = x.GetBlock(1);
    return res;
 }
 
-} // namespace darcy_padapt
+} // namespace mixed_system_padapt
 
 TEST_CASE("Setting every trace order to the uniform one changes nothing",
-          "[DarcyHybridization][PAdapt]")
+          "[MixedSystemHybridization][PAdapt]")
 {
-   using namespace darcy_padapt;
+   using namespace mixed_system_padapt;
 
    // The null test of the per-face trace machinery, and the one that has to
    // hold before any of it is worth anything: asking for the degree the space
@@ -173,9 +174,9 @@ TEST_CASE("Setting every trace order to the uniform one changes nothing",
 }
 
 TEST_CASE("An empty trace order array is the uniform trace",
-          "[DarcyHybridization][PAdapt]")
+          "[MixedSystemHybridization][PAdapt]")
 {
-   using namespace darcy_padapt;
+   using namespace mixed_system_padapt;
 
    // SetTraceOrders({}) has to be a way back to the uniform space, not a way
    // to a zero-sized one -- the accessors read tr_order.Size() == 0 as "no
@@ -200,9 +201,9 @@ TEST_CASE("An empty trace order array is the uniform trace",
 }
 
 TEST_CASE("A raised ceiling with every face at the old degree solves the old problem",
-          "[DarcyHybridization][PAdapt]")
+          "[MixedSystemHybridization][PAdapt]")
 {
-   using namespace darcy_padapt;
+   using namespace mixed_system_padapt;
 
    /* The acceptance test for the ceiling, and the one that makes it usable at
       all. Build the constraint space one degree above the elements and put
@@ -261,9 +262,9 @@ TEST_CASE("A raised ceiling with every face at the old degree solves the old pro
 }
 
 TEST_CASE("A genuinely non-uniform trace solves, and its size is the sum of its faces",
-          "[DarcyHybridization][PAdapt]")
+          "[MixedSystemHybridization][PAdapt]")
 {
-   using namespace darcy_padapt;
+   using namespace mixed_system_padapt;
 
    // Degrees that actually differ face to face. The arithmetic is the check
    // worth having: with no essential boundary trace condition on this problem,
@@ -302,7 +303,7 @@ TEST_CASE("A genuinely non-uniform trace solves, and its size is the sum of its 
 }
 
 TEST_CASE("Postprocessing enriches a p-adapted potential element by element",
-          "[DarcyHybridization][PAdapt]")
+          "[MixedSystemHybridization][PAdapt]")
 {
    // The classic local postprocessing is the reconstruction a per-face trace
    // degree cannot disturb: it reads the flux and the potential on the element
@@ -379,7 +380,7 @@ TEST_CASE("Postprocessing enriches a p-adapted potential element by element",
 }
 
 TEST_CASE("The h-or-p junction is the ceiling first and the sensor second",
-          "[DarcyHybridization][PAdapt]")
+          "[MixedSystemHybridization][PAdapt]")
 {
    /* The rule joining the estimator to the sensor had no test: each had cases
       of its own and the thing that decides between another DEGREE and another
@@ -442,7 +443,7 @@ TEST_CASE("The h-or-p junction is the ceiling first and the sensor second",
 }
 
 TEST_CASE("The smoothness sensor reads the top degree's share of the energy",
-          "[DarcyHybridization][PAdapt]")
+          "[MixedSystemHybridization][PAdapt]")
 {
    // Persson & Peraire eq (7), which is the other half of an hp decision: an
    // error estimator says where to spend, this says whether to spend it on h
@@ -549,7 +550,7 @@ TEST_CASE("The smoothness sensor reads the top degree's share of the energy",
 }
 
 TEST_CASE("A hanging-node family takes ONE degree, and not the ceiling",
-          "[DarcyHybridization][PAdapt]")
+          "[MixedSystemHybridization][PAdapt]")
 {
    /* A family carries one trace unknown, on its master face, so it has one
       degree -- the rule taken over its members. The master's own entry says
@@ -576,8 +577,8 @@ TEST_CASE("A hanging-node family takes ONE degree, and not the ceiling",
    elem_order = 2;
 
    Array<int> face_order;
-   DarcyHybridization::FaceOrdersFromElementOrders(
-      mesh, elem_order, DarcyHybridization::TraceOrderRule::Min, cap,
+   MixedSystemHybridization::FaceOrdersFromElementOrders(
+      mesh, elem_order, MixedSystemHybridization::TraceOrderRule::Min, cap,
       face_order);
 
    REQUIRE(face_order.Size() == mesh.GetNumFaces());
@@ -630,7 +631,7 @@ TEST_CASE("A hanging-node family takes ONE degree, and not the ceiling",
    }
 }
 
-namespace darcy_padapt
+namespace mixed_system_padapt
 {
 
 /** @brief An HDG solve that keeps its spaces alive, so an estimator can be
@@ -642,7 +643,7 @@ struct Solved
    std::unique_ptr<L2_FECollection> q_coll, p_coll;
    std::unique_ptr<DG_Interface_FECollection> t_coll;
    std::unique_ptr<FiniteElementSpace> fes_q, fes_p, fes_t;
-   std::unique_ptr<DarcyForm> darcy;
+   std::unique_ptr<MixedSystemForm> mixed_system;
    OperatorPtr A;    ///< the reduced trace system
    BlockVector x;
    Vector X;         ///< the reduced trace solution
@@ -673,46 +674,47 @@ void SolveKeeping(int order, int n, int ceiling, Solved &s,
    static ConstantCoefficient one(1.0);
    static FunctionCoefficient gcoeff(gExact);
 
-   s.darcy.reset(new DarcyForm(s.fes_q.get(), s.fes_p.get()));
-   s.darcy->GetFluxMassForm()->AddDomainIntegrator(
+   s.mixed_system.reset(new MixedSystemForm(s.fes_q.get(), s.fes_p.get()));
+   s.mixed_system->GetFluxMassForm()->AddDomainIntegrator(
       new VectorMassIntegrator(one));
 
-   MixedBilinearForm *B = s.darcy->GetFluxDivForm();
+   MixedBilinearForm *B = s.mixed_system->GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    B->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
 
-   s.darcy->GetPotentialMassForm()->AddInteriorFaceIntegrator(
+   s.mixed_system->GetPotentialMassForm()->AddInteriorFaceIntegrator(
       new HDGDiffusionIntegrator(one, 0.5));
-   s.darcy->GetPotentialRHS()->AddDomainIntegrator(
+   s.mixed_system->GetPotentialRHS()->AddDomainIntegrator(
       new DomainLFIntegrator(gcoeff, 6, 12));
 
    Array<int> ess;
    s.t_coll.reset(new DG_Interface_FECollection(ceiling, dim));
    s.fes_t.reset(new FiniteElementSpace(s.mesh.get(), s.t_coll.get()));
-   s.darcy->EnableHybridization(s.fes_t.get(), new NormalTraceJumpIntegrator(),
-                                ess);
+   s.mixed_system->EnableHybridization(s.fes_t.get(),
+                                       new NormalTraceJumpIntegrator(),
+                                       ess);
 
    if (ceiling != order && set_orders)
    {
       Array<int> elem_order(s.mesh->GetNE());
       elem_order = order;
       Array<int> face_order;
-      DarcyHybridization::FaceOrdersFromElementOrders(
-         *s.mesh, elem_order, DarcyHybridization::TraceOrderRule::Min, ceiling,
+      MixedSystemHybridization::FaceOrdersFromElementOrders(
+         *s.mesh, elem_order, MixedSystemHybridization::TraceOrderRule::Min, ceiling,
          face_order);
       // Every face at the element degree, which is BELOW the ceiling: the
       // configuration whose answer must not depend on the ceiling.
       for (int f = 0; f < face_order.Size(); f++) { face_order[f] = order; }
-      s.darcy->GetHybridization()->SetTraceOrders(face_order);
+      s.mixed_system->GetHybridization()->SetTraceOrders(face_order);
    }
 
-   s.darcy->Assemble();
+   s.mixed_system->Assemble();
 
-   s.x.Update(s.darcy->GetOffsets());
+   s.x.Update(s.mixed_system->GetOffsets());
    s.x = 0.0;
    Vector RHS;
-   s.darcy->FormLinearSystem(ess, s.x, s.A, s.X, RHS, true);
+   s.mixed_system->FormLinearSystem(ess, s.x, s.A, s.X, RHS, true);
 
    GSSmoother prec;
    GMRESSolver lin;
@@ -725,33 +727,33 @@ void SolveKeeping(int order, int n, int ceiling, Solved &s,
    lin.Mult(RHS, s.X);
    REQUIRE(lin.GetConverged());
 
-   s.darcy->RecoverFEMSolution(s.X, s.x);
+   s.mixed_system->RecoverFEMSolution(s.X, s.x);
 
    s.q_h.MakeRef(s.fes_q.get(), s.x.GetBlock(0), 0);
    s.p_h.MakeRef(s.fes_p.get(), s.x.GetBlock(1), 0);
 
-   // DarcyForm::GetOffsets() is the two field blocks; the trace is the reduced
+   // MixedSystemForm::GetOffsets() is the two field blocks; the trace is the reduced
    // unknown and comes back in X. The mesh here is conforming, so its true
    // dofs and its vdofs are the same numbering and this is a copy rather than
    // a prolongation.
-   /* DarcyForm::GetOffsets() is the two field blocks; the trace is the
+   /* MixedSystemForm::GetOffsets() is the two field blocks; the trace is the
       reduced unknown and comes back in X. Through ProlongTrace() rather than
       by copying, because the reduced unknowns stop being the space's VDOFs
       the moment a face is constrained -- and what lands is then a genuine
       ceiling-basis representation, which is what lets an estimator read it. */
    Vector tv;
-   s.darcy->GetHybridization()->ProlongTrace(s.X, tv);
+   s.mixed_system->GetHybridization()->ProlongTrace(s.X, tv);
    REQUIRE(tv.Size() == s.fes_t->GetVSize());
    s.tr_h.SetSpace(s.fes_t.get());
    s.tr_h = tv;
 }
 
-} // namespace darcy_padapt
+} // namespace mixed_system_padapt
 
 TEST_CASE("A hanging-node family can sit below the trace ceiling",
-          "[DarcyHybridization][PAdapt]")
+          "[MixedSystemHybridization][PAdapt]")
 {
-   using namespace darcy_padapt;
+   using namespace mixed_system_padapt;
 
    /* The first of the three refusals turned round.
 
@@ -787,7 +789,7 @@ TEST_CASE("A hanging-node family can sit below the trace ceiling",
    // And the families really are below the ceiling in the raised run.
    {
       const Array<int> &ord =
-         raised.darcy->GetHybridization()->GetTraceOrders();
+         raised.mixed_system->GetHybridization()->GetTraceOrders();
       REQUIRE(ord.Size() == raised.mesh->GetNumFaces());
       const NCMesh::NCList &nc = raised.mesh->ncmesh->GetNCList(1);
       int below = 0;
@@ -814,14 +816,14 @@ TEST_CASE("A hanging-node family can sit below the trace ceiling",
 
    // And the reduced system is the size the degrees say, not the ceiling's.
    REQUIRE(raised.X.Size() ==
-           raised.darcy->GetHybridization()->GetTraceTrueVSize());
+           raised.mixed_system->GetHybridization()->GetTraceTrueVSize());
    REQUIRE(raised.X.Size() < raised.fes_t->GetTrueVSize());
 }
 
 TEST_CASE("The constrained ceiling system IS the coarse system",
-          "[DarcyHybridization][PAdapt]")
+          "[MixedSystemHybridization][PAdapt]")
 {
-   using namespace darcy_padapt;
+   using namespace mixed_system_padapt;
 
    /* The acceptance test for the whole "constrain rather than retire"
       redesign, and it is buildable before any of it is ported.
@@ -863,7 +865,7 @@ TEST_CASE("The constrained ceiling system IS the coarse system",
    SolveKeeping(order, n, order + gap, con, true);
 
    const SparseMatrix *P =
-      con.darcy->GetHybridization()->GetTraceProlongationMatrix();
+      con.mixed_system->GetHybridization()->GetTraceProlongationMatrix();
    REQUIRE(P != nullptr);
 
    const SparseMatrix *H_hi = hi.A.As<SparseMatrix>();
@@ -876,7 +878,7 @@ TEST_CASE("The constrained ceiling system IS the coarse system",
    REQUIRE(P->Height() == H_hi->Height());
    REQUIRE(P->Width() == H_lo->Height());
    REQUIRE(P->Width() ==
-           con.darcy->GetHybridization()->GetTraceTrueVSize());
+           con.mixed_system->GetHybridization()->GetTraceTrueVSize());
 
    std::unique_ptr<SparseMatrix> red(mfem::RAP(*P, *H_hi, *P));
    std::unique_ptr<DenseMatrix> A1(red->ToDenseMatrix());
@@ -994,7 +996,7 @@ TEST_CASE("The constrained ceiling system IS the coarse system",
 TEST_CASE("The error estimate does not depend on the trace ceiling",
           "[HDGErrorEstimator][PAdapt]")
 {
-   using namespace darcy_padapt;
+   using namespace mixed_system_padapt;
 
    /* The estimator reads the trace solution face by face, and it used to need
       telling about the hybridization to do it: the retired route stored a
@@ -1028,7 +1030,7 @@ TEST_CASE("The error estimate does not depend on the trace ceiling",
    HDGDiffusionIntegrator bfi_a(one, 0.5), bfi_b(one, 0.5), bfi_c(one, 0.5);
    HDGErrorEstimator est_plain(bfi_a, plain.tr_h, plain.p_h);
    HDGErrorEstimator est_raised(bfi_b, raised.tr_h, raised.p_h);
-   est_raised.SetHybridization(*raised.darcy->GetHybridization());
+   est_raised.SetHybridization(*raised.mixed_system->GetHybridization());
    HDGErrorEstimator est_bare(bfi_c, raised.tr_h, raised.p_h);
 
    const Vector &ea = est_plain.GetLocalErrors();
@@ -1052,7 +1054,7 @@ TEST_CASE("The error estimate does not depend on the trace ceiling",
 TEST_CASE("Projecting the trace comparison changes nothing at equal degrees",
           "[HDGErrorEstimator][PAdapt]")
 {
-   using namespace darcy_padapt;
+   using namespace mixed_system_padapt;
 
    // TraceComparison::Projected exists for the case where the potential
    // carries a higher degree than the trace. Where it does not, an element's
@@ -1087,7 +1089,7 @@ TEST_CASE("Projecting the trace comparison changes nothing at equal degrees",
 TEST_CASE("Excluding a boundary attribute removes its faces and nothing else",
           "[HDGErrorEstimator][PAdapt]")
 {
-   using namespace darcy_padapt;
+   using namespace mixed_system_padapt;
 
    // The exclusion exists because |p^ - lambda| is not an error on a face
    // whose Dirichlet datum is imposed weakly. What it must not do is reach any
@@ -1147,7 +1149,7 @@ TEST_CASE("Excluding a boundary attribute removes its faces and nothing else",
 #ifdef MFEM_USE_MPI
 
 TEST_CASE("The constrained trace size does not depend on the rank count",
-          "[DarcyHybridization][PAdapt][Parallel]")
+          "[MixedSystemHybridization][PAdapt][Parallel]")
 {
    /* The third refusal turned round, and the one that had no repair short of
       this redesign.
@@ -1184,12 +1186,12 @@ TEST_CASE("The constrained trace size does not depend on the rank count",
    ConstantCoefficient one(1.0);   // outlives every form built below
    auto constrained_size = [&](Mesh &m, FiniteElementSpace &fq,
                                FiniteElementSpace &fp, FiniteElementSpace &ft,
-                               DarcyForm &darcy)
+                               MixedSystemForm &mixed_system)
    {
-      darcy.GetFluxMassForm()->AddDomainIntegrator(
+      mixed_system.GetFluxMassForm()->AddDomainIntegrator(
          new VectorMassIntegrator(one));
       Array<int> ess;
-      darcy.EnableHybridization(&ft, new NormalTraceJumpIntegrator(), ess);
+      mixed_system.EnableHybridization(&ft, new NormalTraceJumpIntegrator(), ess);
 
       Array<int> elem_order(m.GetNE());
       for (int e = 0; e < m.GetNE(); e++)
@@ -1199,11 +1201,11 @@ TEST_CASE("The constrained trace size does not depend on the rank count",
          elem_order[e] = degree_at(c);
       }
       Array<int> face_order;
-      DarcyHybridization::FaceOrdersFromElementOrders(
-         m, elem_order, DarcyHybridization::TraceOrderRule::Min, cap,
+      MixedSystemHybridization::FaceOrdersFromElementOrders(
+         m, elem_order, MixedSystemHybridization::TraceOrderRule::Min, cap,
          face_order);
-      darcy.GetHybridization()->SetTraceOrders(face_order);
-      return darcy.GetHybridization()->GetTraceTrueVSize();
+      mixed_system.GetHybridization()->SetTraceOrders(face_order);
+      return mixed_system.GetHybridization()->GetTraceTrueVSize();
    };
 
    HYPRE_BigInt serial_size = 0;
@@ -1215,8 +1217,8 @@ TEST_CASE("The constrained trace size does not depend on the rank count",
       FiniteElementSpace fq(&m, &qc, dim), fp(&m, &pc);
       DG_Interface_FECollection tc(cap, dim);
       FiniteElementSpace ft(&m, &tc);
-      DarcyForm darcy(&fq, &fp);
-      serial_size = constrained_size(m, fq, fp, ft, darcy);
+      MixedSystemForm mixed_system(&fq, &fp);
+      serial_size = constrained_size(m, fq, fp, ft, mixed_system);
    }
 
    HYPRE_BigInt par_size = 0;
@@ -1230,8 +1232,8 @@ TEST_CASE("The constrained trace size does not depend on the rank count",
       ParFiniteElementSpace fq(&m, &qc, dim), fp(&m, &pc);
       DG_Interface_FECollection tc(cap, dim);
       ParFiniteElementSpace ft(&m, &tc);
-      ParDarcyForm darcy(&fq, &fp);
-      par_size = constrained_size(m, fq, fp, ft, darcy);
+      ParMixedSystemForm mixed_system(&fq, &fp);
+      par_size = constrained_size(m, fq, fp, ft, mixed_system);
    }
 
    MPI_Allreduce(MPI_IN_PLACE, &par_size, 1, HYPRE_MPI_BIG_INT, MPI_SUM,
@@ -1248,7 +1250,7 @@ TEST_CASE("The constrained trace size does not depend on the rank count",
 }
 
 TEST_CASE("A shared face gets both ranks' element degrees",
-          "[DarcyHybridization][PAdapt][Parallel]")
+          "[MixedSystemHybridization][PAdapt][Parallel]")
 {
    // The face rule needs the degree of the element on the far side of a
    // shared face, and the far side belongs to another rank. What is checked
@@ -1280,12 +1282,13 @@ TEST_CASE("A shared face gets both ranks' element degrees",
       elem_order[e] = degree_at(c);
    }
 
-   const auto rule = GENERATE(DarcyHybridization::TraceOrderRule::Min,
-                              DarcyHybridization::TraceOrderRule::Max);
+   const auto rule = GENERATE(MixedSystemHybridization::TraceOrderRule::Min,
+                              MixedSystemHybridization::TraceOrderRule::Max);
 
    Array<int> face_order;
-   DarcyHybridization::FaceOrdersFromElementOrders(mesh, elem_order, rule, cap,
-                                                   face_order);
+   MixedSystemHybridization::FaceOrdersFromElementOrders(mesh, elem_order, rule,
+                                                         cap,
+                                                         face_order);
    REQUIRE(face_order.Size() == mesh.GetNumFaces());
 
    // The shared faces are the ones that could not have been done locally.
@@ -1317,7 +1320,7 @@ TEST_CASE("A shared face gets both ranks' element degrees",
       const int p_here = elem_order[FTr->Elem1No];
       const int p_there = degree_at(c_nbr);
       const int want = std::min(cap,
-                                (rule == DarcyHybridization::TraceOrderRule::Min)
+                                (rule == MixedSystemHybridization::TraceOrderRule::Min)
                                 ? std::min(p_here, p_there)
                                 : std::max(p_here, p_there));
 
@@ -1336,7 +1339,7 @@ TEST_CASE("A shared face gets both ranks' element degrees",
 #endif // MFEM_USE_MPI
 
 TEST_CASE("A coarse trace basis is an exact combination of the ceiling's",
-          "[DarcyHybridization][PAdapt]")
+          "[MixedSystemHybridization][PAdapt]")
 {
    /* The identity the "constrain rather than retire" redesign rests on, and
       the reason that redesign cannot change any answer.
@@ -1568,7 +1571,7 @@ TEST_CASE("A coarse trace basis is an exact combination of the ceiling's",
    if (!(p_lo == 0 && p_hi == 1)) { REQUIRE(de.Normlinf() > 1e-8); }
 }
 
-namespace darcy_padapt
+namespace mixed_system_padapt
 {
 
 /** The fixture above with the linear flux mass replaced by a state-dependent
@@ -1640,11 +1643,11 @@ NLResult SolveNL(int order, int n, const Array<int> &trace_orders,
    auto dkinv = [](const Vector &, real_t s) { return s; };
    FunctionDiffusionFlux flux(dim, kinv, dkinv);
 
-   DarcyForm darcy(&fes_q, &fes_p);
-   darcy.GetBlockNonlinearForm()->AddDomainIntegrator(
+   MixedSystemForm mixed_system(&fes_q, &fes_p);
+   mixed_system.GetBlockNonlinearForm()->AddDomainIntegrator(
       new MixedConductionNLFIntegrator(flux));
 
-   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    B->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
@@ -1658,49 +1661,49 @@ NLResult SolveNL(int order, int n, const Array<int> &trace_orders,
       its OWN element's dof count instead of element 1's. */
    if (pot_nl)
    {
-      darcy.GetPotentialMassNonlinearForm()->AddInteriorFaceIntegrator(
+      mixed_system.GetPotentialMassNonlinearForm()->AddInteriorFaceIntegrator(
          new HDGDiffusionIntegrator(one, 0.5));
    }
    else
    {
-      darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
          new HDGDiffusionIntegrator(one, 0.5));
    }
-   darcy.GetPotentialRHS()->AddDomainIntegrator(
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(
       new DomainLFIntegrator(gcoeff, 6, 12));
 
    Array<int> ess;
    DG_Interface_FECollection trace_coll(
       (trace_ceiling < 0) ? order : trace_ceiling, dim);
    FiniteElementSpace fes_t(&mesh, &trace_coll);
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
 
    if (elem_hi)
    {
       Array<int> derived;
-      DarcyHybridization::FaceOrdersFromElementOrders(
-         mesh, elem_order, DarcyHybridization::TraceOrderRule::Min,
+      MixedSystemHybridization::FaceOrdersFromElementOrders(
+         mesh, elem_order, MixedSystemHybridization::TraceOrderRule::Min,
          (trace_ceiling < 0) ? order : trace_ceiling, derived);
-      darcy.GetHybridization()->SetTraceOrders(derived);
+      mixed_system.GetHybridization()->SetTraceOrders(derived);
    }
-   else if (set) { darcy.GetHybridization()->SetTraceOrders(trace_orders); }
+   else if (set) { mixed_system.GetHybridization()->SetTraceOrders(trace_orders); }
 
-   darcy.Assemble();
-   darcy.GetHybridization()->SetLocalNLSolver(
-      DarcyHybridization::LSsolveType::Newton, 100, 1e-13, 1e-15, -1);
+   mixed_system.Assemble();
+   mixed_system.GetHybridization()->SetLocalNLSolver(
+      MixedSystemHybridization::LSsolveType::Newton, 100, 1e-13, 1e-15, -1);
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
    OperatorPtr A;
    Vector X, RHS;
-   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+   mixed_system.FormLinearSystem(ess, x, A, X, RHS, true);
 
    NLResult res;
    res.size = X.Size();
 
    if (probe)
    {
-      probe(*A, darcy.GetHybridization()->GetEssentialTrueDofs().Size());
+      probe(*A, mixed_system.GetHybridization()->GetEssentialTrueDofs().Size());
       return res;
    }
 
@@ -1723,7 +1726,7 @@ NLResult SolveNL(int order, int n, const Array<int> &trace_orders,
    REQUIRE(newton.GetConverged());
    res.its = newton.GetNumIterations();
 
-   darcy.RecoverFEMSolution(X, x);
+   mixed_system.RecoverFEMSolution(X, x);
 
    res.tr = X;
    res.q = x.GetBlock(0);
@@ -1731,12 +1734,12 @@ NLResult SolveNL(int order, int n, const Array<int> &trace_orders,
    return res;
 }
 
-} // namespace darcy_padapt
+} // namespace mixed_system_padapt
 
 TEST_CASE("A nonlinear solve under a per-face trace is the coarse problem",
-          "[DarcyHybridization][PAdapt]")
+          "[MixedSystemHybridization][PAdapt]")
 {
-   using namespace darcy_padapt;
+   using namespace mixed_system_padapt;
 
    /* The nonlinear counterpart of "The constrained ceiling system IS the
       coarse system", and it exists because the nonlinear route reaches the
@@ -1805,9 +1808,9 @@ TEST_CASE("A nonlinear solve under a per-face trace is the coarse problem",
 }
 
 TEST_CASE("A genuinely non-uniform trace carries a nonlinear solve",
-          "[DarcyHybridization][PAdapt]")
+          "[MixedSystemHybridization][PAdapt]")
 {
-   using namespace darcy_padapt;
+   using namespace mixed_system_padapt;
 
    /* The case above is an equivalence between two discretisations and so
       cannot be run with a trace that has no uniform twin. This one is that
@@ -1856,9 +1859,9 @@ TEST_CASE("A genuinely non-uniform trace carries a nonlinear solve",
 
 TEST_CASE("The reduced nonlinear gradient and residual are in one numbering "
           "on MIXED ELEMENT DEGREES",
-          "[DarcyHybridization][PAdapt]")
+          "[MixedSystemHybridization][PAdapt]")
 {
-   using namespace darcy_padapt;
+   using namespace mixed_system_padapt;
 
    /* The case above varies the TRACE over uniform elements and passes. This
       one varies the ELEMENTS, which is `convdiff -pref`'s other half, and it
@@ -1941,9 +1944,9 @@ TEST_CASE("The reduced nonlinear gradient and residual are in one numbering "
 }
 
 TEST_CASE("The reduced nonlinear gradient and residual are in one numbering",
-          "[DarcyHybridization][PAdapt]")
+          "[MixedSystemHybridization][PAdapt]")
 {
-   using namespace darcy_padapt;
+   using namespace mixed_system_padapt;
 
    /* The sharp check, and the one a half-repair would fail. ComputeH()
       restricts the assembled gradient by the constrained prolongation and
