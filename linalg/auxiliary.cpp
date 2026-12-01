@@ -59,6 +59,7 @@ GeneralAMS::~GeneralAMS()
 void GeneralAMS::FormResidual(const Vector& rhs, const Vector& x,
                               Vector& residual) const
 {
+   MFEM_PERF_SCOPE("AMS::FormResidual");
    curlcurl_op.Mult(x, residual);
    subtract(rhs, residual, residual);
 }
@@ -84,9 +85,13 @@ void GeneralAMS::Mult(const Vector& x, Vector& y) const
    MFEM_ASSERT(x.Size() == y.Size(), "Sizes don't match!");
    MFEM_ASSERT(curlcurl_op.Height() == x.Size(), "Sizes don't match!");
 
+   MFEM_PERF_SCOPE("AMS::Mult");
    y.UseDevice(true);
    y = 0.0;
-   smoother.Mult(x, y);
+   {
+      MFEM_PERF_SCOPE("AMS::PreSmooth");
+      smoother.Mult(x, y);
+   }
 
    auto CorrectGradient = [&]()
    {
@@ -103,17 +108,29 @@ void GeneralAMS::Mult(const Vector& x, Vector& y) const
 
    FormResidual(x, y, residual);
    residual.SetSubVector(ess_tdof_list, 0.0);
-   pi.MultTranspose(residual, pispacetemp);
+   {
+      MFEM_PERF_SCOPE("AMS::PiTranspose");
+      pi.MultTranspose(residual, pispacetemp);
+   }
    pispacecorrection = 0.0;
-   pispacesolver.Mult(pispacetemp, pispacecorrection);
-   pi.Mult(pispacecorrection, residual);
+   {
+      MFEM_PERF_SCOPE("AMS::PiSolve");
+      pispacesolver.Mult(pispacetemp, pispacecorrection);
+   }
+   {
+      MFEM_PERF_SCOPE("AMS::PiForward");
+      pi.Mult(pispacecorrection, residual);
+   }
    residual.SetSubVector(ess_tdof_list, 0.0);
    y += residual;
 
    if (!singular) { CorrectGradient(); }
 
    FormResidual(x, y, residual);
-   smoother.Mult(residual, temp);
+   {
+      MFEM_PERF_SCOPE("AMS::PostSmooth");
+      smoother.Mult(residual, temp);
+   }
    y += temp;
    // Essential equations of the constrained operator are identity rows.
    const auto indices = ess_tdof_list.Read();
@@ -523,8 +540,11 @@ public:
       MFEM_VERIFY(BatchedLORAssembly::FormIsSupported(a),
                   "MatrixFreeAMS batched auxiliary assembly requires tensor elements, order <= 5");
       OperatorHandle A;
-      BatchedLORAssembly lor(fes);
-      lor.Assemble(a, ess_tdofs, A);
+      {
+         MFEM_PERF_SCOPE("AMS::AssembleAuxiliaryLOR");
+         BatchedLORAssembly lor(fes);
+         lor.Assemble(a, ess_tdofs, A);
+      }
       matrix.reset(A.As<HypreParMatrix>());
       A.SetOperatorOwner(false);
       amg.reset(new HypreBoomerAMG(*matrix));
@@ -577,9 +597,16 @@ MatrixFreeAMS::MatrixFreeAMS(
                "MatrixFreeAMS PA transfers require Lobatto H1 and Lobatto/Legendre ND bases");
    MFEM_VERIFY(damping > 0.0 && damping <= 1.0, "Invalid Jacobi damping");
 
-   smoother = new OperatorJacobiSmoother(aform, nd_ess_tdofs, damping);
-   h1_fespace_d = new ParFiniteElementSpace(mesh, h1_fespace->FEColl(),
-                                           dim, Ordering::byNODES);
+   MFEM_PERF_SCOPE("AMS::Setup");
+   {
+      MFEM_PERF_SCOPE("AMS::AssembleDiagonal");
+      smoother = new OperatorJacobiSmoother(aform, nd_ess_tdofs, damping);
+   }
+   {
+      MFEM_PERF_SCOPE("AMS::BuildVectorSpace");
+      h1_fespace_d = new ParFiniteElementSpace(mesh, h1_fespace->FEColl(),
+                                              dim, Ordering::byNODES);
+   }
    pa_grad = nullptr;
    if (!singular)
    {
@@ -589,11 +616,14 @@ MatrixFreeAMS::MatrixFreeAMS(
       pa_grad->Assemble();
       pa_grad->FormRectangularSystemMatrix(Gradient);
    }
-   pa_interp = new ParDiscreteLinearOperator(h1_fespace_d, &nd_fespace);
-   pa_interp->SetAssemblyLevel(AssemblyLevel::PARTIAL);
-   pa_interp->AddDomainInterpolator(new IdentityInterpolator);
-   pa_interp->Assemble();
-   pa_interp->FormRectangularSystemMatrix(Pi);
+   {
+      MFEM_PERF_SCOPE("AMS::BuildPi");
+      pa_interp = new ParDiscreteLinearOperator(h1_fespace_d, &nd_fespace);
+      pa_interp->SetAssemblyLevel(AssemblyLevel::PARTIAL);
+      pa_interp->AddDomainInterpolator(new IdentityInterpolator);
+      pa_interp->Assemble();
+      pa_interp->FormRectangularSystemMatrix(Pi);
+   }
 
    Gspacesolver = singular ? nullptr : new ComponentLORAMG(
       *h1_fespace, beta, nullptr, h1_ess_tdofs, 1);

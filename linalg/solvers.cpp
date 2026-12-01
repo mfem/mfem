@@ -1349,8 +1349,14 @@ void GMRESSolver::Mult(const Vector &b, Vector &x) const
          if (v.Size() == i+1) { v.Append(nullptr); }
          if (prec)
          {
-            oper->Mult(*v[i], r);
-            prec->Mult(r, w);        // w = M A v[i]
+            {
+               MFEM_PERF_SCOPE("GMRES::OperatorMult");
+               oper->Mult(*v[i], r);
+            }
+            {
+               MFEM_PERF_SCOPE("GMRES::PreconditionerMult");
+               prec->Mult(r, w);        // w = M A v[i]
+            }
          }
          else
          {

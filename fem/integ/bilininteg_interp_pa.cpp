@@ -1565,6 +1565,98 @@ static void PAHcurlVecH1IdentityApplyTranspose2D(const int c_dofs1D,
    });
 }
 
+// Q2 H1 uses the same closed nodes as ND. When the closed interpolation
+// is exactly identity, only the open direction needs a contraction.
+static bool UseQ2IdentityTransfer(const int closed, const int open,
+                                  const Array<real_t> &basis)
+{
+   if (closed != 3 || open != 2 || !Device::Allows(Backend::DEVICE_MASK))
+   {
+      return false;
+   }
+   const real_t *values = basis.HostRead();
+   for (int d = 0; d < 3; ++d)
+   {
+      for (int q = 0; q < 3; ++q)
+      {
+         if (values[q + 3*d] != (q == d ? 1.0 : 0.0)) { return false; }
+      }
+   }
+   return true;
+}
+
+static void PAHcurlVecH1IdentityApplyQ2(const int NE,
+                                       const Array<real_t> &Bopen,
+                                       const Vector &pa_data,
+                                       const Vector &input, Vector &output)
+{
+   const auto Bo = Reshape(Bopen.Read(), 2, 3);
+   const auto x = Reshape(input.Read(), 3, 3, 3, 3, NE);
+   const auto vk = Reshape(pa_data.Read(), 3, 54, NE);
+   auto y = Reshape(output.ReadWrite(), 54, NE);
+   mfem::forall(54 * NE, [=] MFEM_HOST_DEVICE (int index)
+   {
+      const int e = index / 54;
+      const int local = index % 54;
+      const int axis = local / 18;
+      const int offset = local % 18;
+      const int ex = offset % (axis == 0 ? 2 : 3);
+      const int ey = (offset / (axis == 0 ? 2 : 3)) % (axis == 1 ? 2 : 3);
+      const int ez = offset / (axis == 2 ? 9 : 6);
+      const int open = axis == 0 ? ex : (axis == 1 ? ey : ez);
+      real_t value = 0.0;
+      for (int j = 0; j < 3; ++j)
+      {
+         real_t component = 0.0;
+         for (int d = 0; d < 3; ++d)
+         {
+            component += Bo(open, d) *
+                         x(axis == 0 ? d : ex, axis == 1 ? d : ey,
+                           axis == 2 ? d : ez, j, e);
+         }
+         value += component * vk(j, local, e);
+      }
+      y(local, e) += value;
+   });
+}
+
+static void PAHcurlVecH1IdentityApplyTransposeQ2(const int NE,
+                                                const Array<real_t> &Bopen,
+                                                const Vector &pa_data,
+                                                const Vector &input, Vector &output)
+{
+   const auto Bo = Reshape(Bopen.Read(), 2, 3);
+   const auto x = Reshape(input.Read(), 54, NE);
+   const auto vk = Reshape(pa_data.Read(), 3, 54, NE);
+   auto y = Reshape(output.ReadWrite(), 3, 3, 3, 3, NE);
+   mfem::forall(81 * NE, [=] MFEM_HOST_DEVICE (int index)
+   {
+      const int e = index / 81;
+      const int local = index % 81;
+      const int dx = local % 3;
+      const int dy = (local / 3) % 3;
+      const int dz = (local / 9) % 3;
+      const int j = local / 27;
+      real_t value = 0.0;
+      for (int open = 0; open < 2; ++open)
+      {
+         const int nd = dz*6 + dy*2 + open;
+         value += (x(nd, e) * vk(j, nd, e)) * Bo(open, dx);
+      }
+      for (int open = 0; open < 2; ++open)
+      {
+         const int nd = 18 + dz*6 + open*3 + dx;
+         value += (x(nd, e) * vk(j, nd, e)) * Bo(open, dy);
+      }
+      for (int open = 0; open < 2; ++open)
+      {
+         const int nd = 36 + open*9 + dy*3 + dx;
+         value += (x(nd, e) * vk(j, nd, e)) * Bo(open, dz);
+      }
+      y(dx, dy, dz, j, e) += value;
+   });
+}
+
 static void PAHcurlVecH1IdentityApply3D(const int c_dofs1D,
                                         const int o_dofs1D,
                                         const int NE,
@@ -1574,6 +1666,12 @@ static void PAHcurlVecH1IdentityApply3D(const int c_dofs1D,
                                         const Vector &x_,
                                         Vector &y_)
 {
+   if (UseQ2IdentityTransfer(c_dofs1D, o_dofs1D, Bclosed))
+   {
+      PAHcurlVecH1IdentityApplyQ2(NE, Bopen, pa_data, x_, y_);
+      return;
+   }
+
    auto Bc = Reshape(Bclosed.Read(), c_dofs1D, c_dofs1D);
    auto Bo = Reshape(Bopen.Read(), o_dofs1D, c_dofs1D);
 
@@ -1788,6 +1886,12 @@ static void PAHcurlVecH1IdentityApplyTranspose3D(const int c_dofs1D,
                                                  const Vector &x_,
                                                  Vector &y_)
 {
+   if (UseQ2IdentityTransfer(c_dofs1D, o_dofs1D, Bclosed))
+   {
+      PAHcurlVecH1IdentityApplyTransposeQ2(NE, Bopen, pa_data, x_, y_);
+      return;
+   }
+
    auto Bc = Reshape(Bclosed.Read(), c_dofs1D, c_dofs1D);
    auto Bo = Reshape(Bopen.Read(), o_dofs1D, c_dofs1D);
 
