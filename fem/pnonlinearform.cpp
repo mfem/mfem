@@ -490,6 +490,8 @@ void ParBlockNonlinearForm::MultSharedFaces(const MultiVector &lx,
 
       for (int k = 0; k < fnfi.Size(); ++k)
       {
+         for (int s=0; s<fes.Size(); ++s) { el_y[s]->SetSize(0); }
+
          fnfi[k]->AssembleFaceVector(fe, fe2, *tr, el_x_const, el_y);
 
          for (int s=0; s<fes.Size(); ++s)
