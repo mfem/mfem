@@ -16,6 +16,7 @@
 #include "general/internal/reusable_storage.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <random>
 #include <set>
@@ -60,6 +61,7 @@ struct RBTreeFixture : RBTree<RBTreeFixture>
    using RBTree<RBTreeFixture>::Insert;
    using RBTree<RBTreeFixture>::Erase;
    using RBTree<RBTreeFixture>::First;
+   using RBTree<RBTreeFixture>::FindBounds;
    using RBTree<RBTreeFixture>::Visit;
    using RBTree<RBTreeFixture>::Next;
 
@@ -191,44 +193,14 @@ struct RBTreeFixture : RBTree<RBTreeFixture>
 
    size_t Find(ptrdiff_t value) const
    {
-      if (!root)
+      const auto bounds = FindBounds(root, [value](const Node &node)
       {
-         return 0;
-      }
-
-      size_t res = 0;
-      Visit(root,
-            [&](size_t idx)
-      {
-         auto &n = GetNode(idx);
-         if (value < n.offset)
-         {
-            return true;
-         }
-         if (n.offset == value)
-         {
-            // found node
-            res = idx;
-            return false;
-         }
-         return false;
-      }, [&](size_t idx)
-      {
-         auto &n = GetNode(idx);
-         if (value > n.offset)
-         {
-            return true;
-         }
-         if (n.offset == value)
-         {
-            // found node
-            res = idx;
-            return false;
-         }
-         return false;
-      }, [&](size_t idx) { return false; });
-      return res;
+         return value < node.offset;
+      });
+      return bounds.first && GetNode(bounds.first).offset == value ?
+             bounds.first : 0;
    }
+
 };
 
 TEST_CASE("RB Tree Next", "[RB Tree]")
@@ -440,4 +412,66 @@ TEST_CASE("RB Tree", "[RB Tree]")
       // ensure v is not in tree
       REQUIRE(tree.Find(v) == 0);
    }
+}
+
+TEST_CASE("RB Tree partition bounds", "[RB Tree]")
+{
+   RBTreeFixture tree;
+   std::vector<ptrdiff_t> values{-5, 0, 3, 20, 101};
+   for (auto value : {20, -5, 101, 3, 0}) { tree.AddNode(value); }
+   const RBTreeFixture &const_tree = tree;
+   for (ptrdiff_t value : {-100, -5, -4, 0, 1, 3, 4, 19, 20, 21, 101, 102})
+   {
+      for (bool inclusive : {false, true})
+      {
+         auto bounds = const_tree.FindBounds(
+                          tree.root, [&](const RBTreeFixture::Node &node)
+         {
+            auto key = node.offset;
+            return inclusive ? value < key : value <= key;
+         });
+         auto after = inclusive ?
+                      std::upper_bound(values.begin(), values.end(), value) :
+                      std::lower_bound(values.begin(), values.end(), value);
+         if (after == values.begin()) { REQUIRE(bounds.first == 0); }
+         else
+         {
+            REQUIRE(bounds.first != 0);
+            REQUIRE(const_tree.GetNode(bounds.first).offset ==
+                    *std::prev(after));
+         }
+         if (after == values.end()) { REQUIRE(bounds.second == 0); }
+         else
+         {
+            REQUIRE(bounds.second != 0);
+            REQUIRE(const_tree.GetNode(bounds.second).offset == *after);
+         }
+      }
+   }
+   auto empty = const_tree.FindBounds(0, [](const RBTreeFixture::Node &)
+   {
+      FAIL("Empty trees must not invoke the predicate");
+      return false;
+   });
+   REQUIRE(empty.first == 0);
+   REQUIRE(empty.second == 0);
+
+   // Searching a subtree must not return bounds from its ancestors.
+   auto root = tree.GetNode(tree.root).child[0];
+   std::vector<ptrdiff_t> subtree;
+   tree.Visit(root, [](size_t) { return true; }, [](size_t) { return true; },
+   [&](size_t idx)
+   {
+      subtree.push_back(tree.GetNode(idx).offset);
+      return false;
+   });
+   REQUIRE_FALSE(subtree.empty());
+   auto bounds = const_tree.FindBounds(root,
+                                       [](const RBTreeFixture::Node &)
+   {
+      return false;
+   });
+   REQUIRE(bounds.second == 0);
+   REQUIRE(const_tree.GetNode(bounds.first).offset ==
+           *std::max_element(subtree.begin(), subtree.end()));
 }

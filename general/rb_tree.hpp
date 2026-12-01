@@ -45,6 +45,15 @@ public:
    /// returns 0.
    size_t First(size_t root) const;
 
+   /// Find the boundary of a partition of the tree's in-order sequence.
+   /** @a is_after(node) must be false for an initial portion of the
+       sequence and true for the remainder. Returns the last node for which
+       it is false and the first node for which it is true. Either result is
+       zero when the corresponding portion is empty. The predicate receives
+       a const node reference; the results are node indices. */
+   template <class P>
+   std::pair<size_t, size_t> FindBounds(size_t root, P &&is_after) const;
+
    /// Depth-first visit the subtree starting at curr. Visits in NLR order
    /// @a visit_left(node_idx) -> bool: true to visit left child, false
    /// otherwise)

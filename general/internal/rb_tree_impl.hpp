@@ -560,6 +560,30 @@ bool RBTree<ChildType>::Visit(size_t curr, L &&visit_left, R &&visit_right,
    return false;
 }
 
+template <class ChildType>
+template <class P>
+std::pair<size_t, size_t> RBTree<ChildType>::FindBounds(size_t root,
+                                                        P &&is_after) const
+{
+   const ChildType &self = static_cast<const ChildType &>(*this);
+   size_t lower = 0, upper = 0;
+   while (root)
+   {
+      const auto &node = self.GetNode(root);
+      if (is_after(node))
+      {
+         upper = root;
+         root = node.child[0];
+      }
+      else
+      {
+         lower = root;
+         root = node.child[1];
+      }
+   }
+   return {lower, upper};
+}
+
 template <class ChildType> size_t RBTree<ChildType>::First(size_t root) const
 {
    if (root)

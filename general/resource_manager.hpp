@@ -119,6 +119,7 @@ private:
       using RBTree<RBase>::Insert;
       using RBTree<RBase>::Erase;
       using RBTree<RBase>::First;
+      using RBTree<RBase>::FindBounds;
       using RBTree<RBase>::Visit;
       using RBTree<RBase>::Next;
 

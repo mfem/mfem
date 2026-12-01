@@ -1259,44 +1259,14 @@ void MemoryManager::Erase(size_t segment)
 size_t MemoryManager::FindMarker(size_t segment, ptrdiff_t offset,
                                  bool on_device)
 {
-   auto &seg = storage.GetSegment(segment);
-
-   // mark valid
-   size_t start = seg.roots[on_device];
-   storage.Visit(seg.roots[on_device],
-                 [&](size_t idx)
+   const auto &seg = storage.GetSegment(segment);
+   const auto bounds = storage.FindBounds(seg.roots[on_device],
+                                          [offset](const RBase::Node &node)
    {
-      // if idx <= lower, then everything to the left is too small
-      return storage.GetNode(idx).offset > offset;
-   },
-   [&](size_t idx)
-   {
-      // if idx >= lower, then everything to the right is too large
-      return storage.GetNode(idx).offset < offset;
-   }, [&](size_t idx)
-   {
-      if (storage.GetNode(start).offset < offset)
-      {
-         // look for point larger than start
-         if (storage.GetNode(idx).offset <= offset)
-         {
-            if (storage.GetNode(start).offset < storage.GetNode(idx).offset)
-            {
-               start = idx;
-            }
-         }
-      }
-      else
-      {
-         // look for point smaller than curr
-         if (storage.GetNode(idx).offset < storage.GetNode(start).offset)
-         {
-            start = idx;
-         }
-      }
-      return storage.GetNode(start).offset == offset;
+      return offset < node.offset;
    });
-   return start;
+   // A range can start in the implicitly valid prefix before the first marker.
+   return bounds.first ? bounds.first : bounds.second;
 }
 
 int MemoryManager::PrintPtrs(std::ostream &os)

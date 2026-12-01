@@ -39,6 +39,34 @@ TEST_CASE("Empty resource memory preserves explicit host and device types",
    REQUIRE(mem.GetDeviceMemoryType() == d_mt);
 }
 
+TEST_CASE("Resource validity lookup handles interval boundaries",
+          "[Resource Manager][GPU]")
+{
+   Memory<char> mem(64, MemoryType::HOST, MemoryType::DEVICE_DEBUG);
+   mem.HostWrite();
+   mem.Write(true, 8, 16);
+   mem.Write(true, 32, 8);
+
+   for (int i = 0; i < 64; ++i)
+   {
+      auto entry = mem.CreateAlias(i, 1);
+      const bool on_device = (8 <= i && i < 24) || (32 <= i && i < 40);
+      REQUIRE(entry.HostIsValid() == !on_device);
+      REQUIRE(entry.DeviceIsValid() == on_device);
+      entry.Delete();
+   }
+
+   // A lookup before the first marker must still see an invalid interval
+   // when the requested range extends into it.
+   auto prefix = mem.CreateAlias(0, 8);
+   auto crossing = mem.CreateAlias(0, 9);
+   REQUIRE(prefix.HostIsValid());
+   REQUIRE_FALSE(crossing.HostIsValid());
+   prefix.Delete();
+   crossing.Delete();
+   mem.Delete();
+}
+
 TEST_CASE("Resource aliases reset offsets when detached or registered",
           "[Resource Manager][GPU]")
 {
