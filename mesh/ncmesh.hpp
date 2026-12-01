@@ -73,7 +73,7 @@ struct Embedding
    /** The (geom, matrix) pair determines the sub-element transformation for the
        fine element: CoarseFineTransformations::point_matrices[geom](matrix) is
        the point matrix of the region within the coarse element reference
-       domain.*/
+       domain. @a geom is the geometry of the coarse parent. */
    unsigned geom : 4;
    unsigned matrix : 27;
 
@@ -92,8 +92,14 @@ struct CoarseFineTransformations
    Array<Embedding> embeddings;
 
    /** A "dictionary" of matrices for IsoparametricTransformation. Use
-       Embedding::{geom,matrix} to access a fine element point matrix. */
-   DenseTensor point_matrices[Geometry::NumGeom];
+       Embedding::{geom,matrix} to access a fine element point matrix. Matrix
+       widths may differ when one parent produces multiple child geometries. */
+   DenseMatrixStack point_matrices[Geometry::NumGeom];
+
+   /** Return the distinct coarse-parent geometries referenced by embeddings.
+       If @a want_ghosts is false, parallel ghost fine elements are ignored. */
+   void GetParentGeometries(Array<Geometry::Type> &parent_geometries,
+                            bool want_ghosts = false) const;
 
    /** Invert the 'embeddings' array: create a Table with coarse elements as
        rows and fine elements as columns. If 'want_ghosts' is false, parallel
@@ -598,7 +604,7 @@ protected: // implementation
        off" its nodes by decrementing the ref counts. */
    struct Node : public Hashed2
    {
-      char vert_refc, edge_refc;
+      std::uint16_t vert_refc, edge_refc;
       int vert_index, edge_index;
 
       Node() : vert_refc(0), edge_refc(0), vert_index(-1), edge_index(-1),
@@ -914,8 +920,6 @@ protected:
                    int attr, int eattr0, int eattr1, int eattr2);
 
    int NewSegment(int n0, int n1, int attr, int vattr1, int vattr2);
-
-   mfem::Element* NewMeshElement(int geom) const;
 
    /**
     * @brief Given a quad face defined by four vertices, establish which edges
