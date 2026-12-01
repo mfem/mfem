@@ -14,9 +14,8 @@
 #include "derivative_action.hpp"
 #include "derivative_setup.hpp"
 
-#include "derivative_apply_transpose.hpp"
-
 #include "../local_qf/derivative_apply.hpp"
+#include "../local_qf/derivative_apply_transpose.hpp"
 #include "../local_qf/derivative_assemble.hpp"
 #include "../local_qf/derivative_assemble_diagonal.hpp"
 
@@ -292,14 +291,21 @@ struct GlobalQFBackend
       typename outputs_t>
    auto static MakeDerivativeApplyTranspose(
       const IntegratorContext<entity_t> &ctx,
-      const qfunc_t &qfunc,
+      const qfunc_t & /*qfunc*/,
       inputs_t inputs,
       outputs_t outputs,
       size_t qp_cache_slot)
    {
-      return GlobalQFImpl::DerivativeApplyTranspose<
-             derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>(
-                ctx, qfunc, inputs, outputs, qp_cache_slot);
+      return LocalQFImpl::DerivativeApplyTranspose<
+             derivative_id,
+             detail::LocalQFShapeFunctionFor<qfunc_t>,
+             inputs_t,
+             outputs_t,
+             entity_t>(ctx,
+                       detail::LocalQFShapeFunctionFor<qfunc_t> {},
+                       inputs,
+                       outputs,
+                       qp_cache_slot);
    }
 
    template<
