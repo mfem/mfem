@@ -21,6 +21,7 @@ void KDTreeNodalProjection<2>::Project(const Vector& coords,const Vector& src,
    const int dim=dest->FESpace()->GetMesh()->SpaceDimension();
    const int vd=dest->VectorDim(); // dimension of the vector field
    const int np=src.Size()/vd; // number of points
+   const int nd=dest->FESpace()->GetNDofs(); // number of destination nodes
    int ind;
    real_t dist;
    bool pt_inside_bbox;
@@ -48,14 +49,14 @@ void KDTreeNodalProjection<2>::Project(const Vector& coords,const Vector& src,
                {
                   for (int di=0; di<vd; di++)
                   {
-                     (*dest)[di*np+ind]=src[di*np+i];
+                     (*dest)[di*nd+ind]=src[di*np+i];
                   }
                }
                else
                {
                   for (int di=0; di<vd; di++)
                   {
-                     (*dest)[di*np+ind]=src[di+i*vd];
+                     (*dest)[di*nd+ind]=src[di+i*vd];
                   }
                }
             }
@@ -88,6 +89,7 @@ void KDTreeNodalProjection<3>::Project(const Vector& coords,const Vector& src,
    const int dim=dest->FESpace()->GetMesh()->SpaceDimension();
    const int vd=dest->VectorDim(); // dimension of the vector field
    const int np=src.Size()/vd; // number of points
+   const int nd=dest->FESpace()->GetNDofs(); // number of destination nodes
    int ind;
    real_t dist;
    bool pt_inside_bbox;
@@ -116,14 +118,14 @@ void KDTreeNodalProjection<3>::Project(const Vector& coords,const Vector& src,
                {
                   for (int di=0; di<vd; di++)
                   {
-                     (*dest)[di*np+ind]=src[di*np+i];
+                     (*dest)[di*nd+ind]=src[di*np+i];
                   }
                }
                else
                {
                   for (int di=0; di<vd; di++)
                   {
-                     (*dest)[di*np+ind]=src[di+i*vd];
+                     (*dest)[di*nd+ind]=src[di+i*vd];
                   }
                }
             }
@@ -157,6 +159,7 @@ void KDTreeNodalProjection<2>::Project(const GridFunction& gf, real_t lerr)
    int np=gf.FESpace()->GetVSize()/gf.FESpace()->GetVDim();
    coo.SetSize(np*2);
    int vd=dest->VectorDim();
+   int nd=dest->FESpace()->GetNDofs(); // number of destination nodes
    int ind;
    real_t dist;
 
@@ -241,14 +244,14 @@ void KDTreeNodalProjection<2>::Project(const GridFunction& gf, real_t lerr)
                {
                   for (int di=0; di<vd; di++)
                   {
-                     (*dest)[di*np+ind]=gf[di*np+i];
+                     (*dest)[di*nd+ind]=gf[di*np+i];
                   }
                }
                else
                {
                   for (int di=0; di<vd; di++)
                   {
-                     (*dest)[di*np+ind]=gf[di+i*vd];
+                     (*dest)[di*nd+ind]=gf[di+i*vd];
                   }
                }
             }
@@ -283,6 +286,7 @@ void KDTreeNodalProjection<3>::Project(const GridFunction& gf, real_t lerr)
    int np=gf.FESpace()->GetVSize()/gf.FESpace()->GetVDim();
    coo.SetSize(np*dim);
    int vd=dest->VectorDim();
+   int nd=dest->FESpace()->GetNDofs(); // number of destination nodes
    int ind;
    real_t dist;
 
@@ -368,14 +372,14 @@ void KDTreeNodalProjection<3>::Project(const GridFunction& gf, real_t lerr)
                {
                   for (int di=0; di<vd; di++)
                   {
-                     (*dest)[di*np+ind]=gf[di*np+i];
+                     (*dest)[di*nd+ind]=gf[di*np+i];
                   }
                }
                else
                {
                   for (int di=0; di<vd; di++)
                   {
-                     (*dest)[di*np+ind]=gf[di+i*vd];
+                     (*dest)[di*nd+ind]=gf[di+i*vd];
                   }
                }
             }
