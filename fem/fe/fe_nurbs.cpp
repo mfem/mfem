@@ -608,7 +608,7 @@ void NURBS_HDiv2DFiniteElement::SetOrder() const
 
    order = max(orders[0]+1, orders[1]+1);
    dof = (orders[0] + 2)*(orders[1] + 1)
-         + (orders[1] + 1)*(orders[1] + 2);
+         + (orders[0] + 1)*(orders[1] + 2);
    u.SetSize(dof);
    du.SetSize(dof);
    weights.SetSize(dof);
@@ -1080,7 +1080,7 @@ void NURBS_HCurl2DFiniteElement::SetOrder() const
 
    order = max(orders[0]+1, orders[1]+1);
    dof = (orders[0] + 1)*(orders[1] + 2)
-         + (orders[1] + 2)*(orders[1] + 1);
+         + (orders[0] + 2)*(orders[1] + 1);
    u.SetSize(dof);
    du.SetSize(dof);
    weights.SetSize(dof);
