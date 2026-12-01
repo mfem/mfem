@@ -41,7 +41,12 @@ int main(int argc, char *argv[])
    // test_pa_coeff.cpp) refuse any non-GPU backend by design. So sweep the
    // cases you own rather than the whole binary.
    const char *dev_spec = getenv("MFEM_TEST_DEVICE");
-   mfem::Device device(dev_spec ? dev_spec : "gpu");
+#ifdef MFEM_USE_RAJA
+   const char *default_spec = "raja-gpu";
+#else
+   const char *default_spec = "gpu";
+#endif
+   mfem::Device device(dev_spec ? dev_spec : default_spec);
 
    // Include only tests labeled with GPU. Exclude parallel tests.
    return RunCatchSession(argc, argv, {"[GPU]", "~[Parallel]"});
