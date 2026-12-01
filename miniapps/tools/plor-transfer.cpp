@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -41,6 +41,7 @@
 //               plor-transfer -lref 4 -o 4 -lo 0 -p 1
 //               plor-transfer -lref 4 -o 4 -lo 2 -p 2
 //               plor-transfer -lref 4 -o 4 -lo 0 -p 3
+//               plor-transfer -m ../../data/amr-quad.mesh -h1 -o 2 -lref 2 -p 0 -ea
 
 #include "mfem.hpp"
 #include <fstream>

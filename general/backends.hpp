@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -119,11 +119,14 @@ MFEM_HOST_DEVICE T AtomicAdd(T &add, const T val)
      (defined(MFEM_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)))
    return atomicAdd(&add,val);
 #else
-   T old = add;
+   T old;
 #ifdef MFEM_USE_OPENMP
-   #pragma omp atomic
+   #pragma omp atomic capture
 #endif
-   add += val;
+   {
+      old = add;
+      add += val;
+   }
    return old;
 #endif
 }

@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -1920,7 +1920,10 @@ struct ZeroDiagonalHypreKernel
    void MFEM_HOST_DEVICE operator()(int k) const
    {
       const int j = ess_tdof_list[k];
-      diag_data[diag_i[j]] = 0.0;
+      if (diag_i[j] < diag_i[j + 1])
+      {
+         diag_data[diag_i[j]] = 0.0;
+      }
    }
 };
 }

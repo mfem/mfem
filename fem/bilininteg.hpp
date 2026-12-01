@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -1760,11 +1760,13 @@ private:
    bool test_map_integral = false;
 };
 
-/** Class for integrating the bilinear form $a(u,v) := (\vec{V} \times u \hat{z}, v)$ in 2D and
-    where $\vec{V}$ is a vector coefficient $u$ is in $H^1$ or $L_2$ and $v$ is in $H(curl)$ or $H(div)$.
+/** @brief Class for integrating the bilinear form
+    $a(u,v) := (\vec{V} \times u \hat{z}, v)$ in 2D and where $\vec{V}$ is a
+    vector coefficient $u$ is in $H^1$ or $L_2$, $v$ is in $H(curl)$ or
+    $H(div)$, and $\hat{z}$ denotes the out-of-plane normal direction.
 
-    \todo Documentation what $\hat{z}$ is (also missing in https://mfem.org/bilininteg/).
-   */
+    @note The vector coefficient should be a 2D coefficient with implicit 0
+    third component. */
 class MixedScalarWeakCrossProductIntegrator : public MixedScalarVectorIntegrator
 {
 public:
@@ -2420,7 +2422,9 @@ public:
 
    bool SupportsCeed() const override { return DeviceCanUseCeed(); }
 
-   Coefficient *GetCoefficient() const { return Q; }
+   MFEM_DEPRECATED Coefficient *GetCoefficient() const { return Q; }
+
+   CoefficientBase *GetCoefficientBase() const { return CoefficientBase::Get(Q, VQ, MQ); }
 
    template <int DIM, int D1D, int Q1D>
    static void AddSpecialization()
@@ -2540,6 +2544,8 @@ public:
    bool SupportsCeed() const override { return DeviceCanUseCeed(); }
 
    const Coefficient *GetCoefficient() const { return Q; }
+
+   CoefficientBase *GetCoefficientBase() const { return Q; }
 
    template <int DIM, int D1D, int Q1D>
    static void AddSpecialization()
@@ -2974,7 +2980,9 @@ public:
    void AddAbsMultPA(const Vector &x, Vector &y) const override;
    void AssembleDiagonalPA(Vector& diag) override;
 
-   const Coefficient *GetCoefficient() const { return Q; }
+   MFEM_DEPRECATED const Coefficient *GetCoefficient() const { return Q; }
+
+   CoefficientBase *GetCoefficientBase() const { return CoefficientBase::Get(Q, DQ, MQ); }
 
    /// arguments: d1d, q1d, symmetric, NE, bo, bc, bot, bct, gc, gct, pa_data,
    /// x, y, useAbs
@@ -3123,7 +3131,9 @@ public:
    void AssembleEA(const FiniteElementSpace &fes, Vector &emat,
                    const bool add) override;
 
-   const Coefficient *GetCoefficient() const { return Q; }
+   MFEM_DEPRECATED const Coefficient *GetCoefficient() const { return Q; }
+
+   CoefficientBase *GetCoefficientBase() const { return CoefficientBase::Get(Q, DQ, MQ); }
 
    using ApplyKernelType =
       void (*)(const int NE, bool symmetric, const bool scalar_coeff,
@@ -3243,9 +3253,8 @@ private:
    int dim, ne, dofs1D, quad1D;
 
 public:
-   DivDivIntegrator() { Q = NULL; }
-   DivDivIntegrator(Coefficient &q, const IntegrationRule *ir = NULL) :
-      BilinearFormIntegrator(ir), Q(&q) { }
+   DivDivIntegrator();
+   DivDivIntegrator(Coefficient &q, const IntegrationRule *ir = NULL);
 
    void AssembleElementMatrix(const FiniteElement &el,
                               ElementTransformation &Trans,
@@ -3263,7 +3272,26 @@ public:
    void AssembleEA(const FiniteElementSpace &fes, Vector &emat,
                    const bool add) override;
 
-   const Coefficient *GetCoefficient() const { return Q; }
+   MFEM_DEPRECATED const Coefficient *GetCoefficient() const { return Q; }
+
+   CoefficientBase *GetCoefficientBase() const { return Q; }
+
+   /// arguments: d1d, q1d, NE, Bo, Gc, Bot, Gct, pa_data, x, y
+   using ApplyKernelType = void (*)(const int, const int, const int,
+                                    const Array<real_t> &,
+                                    const Array<real_t> &,
+                                    const Array<real_t> &,
+                                    const Array<real_t> &, const Vector &,
+                                    const Vector &, Vector &);
+
+   /// parameters: dim, d1d, q1d
+   MFEM_REGISTER_KERNELS(ApplyPAKernels, ApplyKernelType, (int, int, int));
+   struct Kernels { Kernels(); };
+
+   template <int DIM, int D1D, int Q1D> static void AddSpecialization()
+   {
+      ApplyPAKernels::Specialization<DIM, D1D, Q1D>::Add();
+   }
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (Q \nabla u, \nabla v)$,
