@@ -13,6 +13,7 @@
 #define MFEM_BILININTEG_MASS_KERNELS_HPP
 
 #include "../../config/config.hpp"
+#include "../../config/tconfig.hpp"
 #include "../../general/array.hpp"
 #include "../../general/forall.hpp"
 #include "../../linalg/dtensor.hpp"
@@ -1440,6 +1441,185 @@ inline void EAMassAssemble2D(const int NE,
    });
 }
 
+// Host loops keep the x-direction pairs contiguous for vectorization. Device
+// threads traverse the same work in a flattened order to fill each block.
+template<bool USE_DEVICE, int NX, int NY, int NZ, typename Body>
+MFEM_HOST_DEVICE MFEM_ALWAYS_INLINE inline
+void EAMassPairForall3D(const int nx, Body body)
+{
+   if constexpr (USE_DEVICE)
+   {
+      MFEM_FOREACH_THREAD(a, x, NX*NY*NZ)
+      {
+         const int sx = a % NX;
+         const int y = (a / NX) % NY;
+         const int z = a / (NX*NY);
+         if (sx < nx) { body(sx, y, z); }
+      }
+   }
+   else
+   {
+      for (int z = 0; z < NZ; ++z)
+      {
+         for (int y = 0; y < NY; ++y)
+         {
+            for (int sx = 0; sx < nx; ++sx) { body(sx, y, z); }
+         }
+      }
+   }
+}
+
+// Each coordinate pair contributes B(q,i)*B(q,j), which is symmetric in i
+// and j even for nonconstant quadrature data. Contract the unique pairs in
+// each direction, then expand their independent symmetries into the dense
+// element matrix. Host and device share the contractions; only pair-table
+// setup, tile width and iteration order differ. Device tiles write disjoint
+// entries, including their symmetric copies, so no atomics are needed.
+template<bool USE_DEVICE, int D1D, int Q1D>
+inline void EAMassAssemble3DSymmetric(const int NE,
+                                      const Array<real_t> &basis,
+                                      const Vector &padata,
+                                      Vector &eadata,
+                                      const bool add)
+{
+   // Number of unordered basis pairs and tensor-product element dofs.
+   constexpr int NPAIRS = D1D * (D1D + 1) / 2;
+   constexpr int NDOFS = D1D * D1D * D1D;
+   // The host processes all x pairs; devices split them into small tiles.
+   constexpr int PAIR_TILE = USE_DEVICE ? 4 : NPAIRS;
+   constexpr int NTILES = (NPAIRS + PAIR_TILE - 1) / PAIR_TILE;
+   const auto B = basis.Read();
+   const auto W = padata.Read();
+   auto M = add ? eadata.ReadWrite() : eadata.Write();
+
+   // Host backends reuse one pair table for all elements. Device blocks build
+   // their tables in shared memory, avoiding an additional allocation/copy.
+   real_t host_pairs[USE_DEVICE ? 1 : NPAIRS][Q1D];
+   int host_lo[USE_DEVICE ? 1 : NPAIRS], host_hi[USE_DEVICE ? 1 : NPAIRS];
+   if constexpr (!USE_DEVICE)
+   {
+      for (int j = 0, s = 0; j < D1D; ++j)
+      {
+         for (int i = 0; i <= j; ++i, ++s)
+         {
+            host_lo[s] = i;
+            host_hi[s] = j;
+            for (int q = 0; q < Q1D; ++q)
+            {
+               host_pairs[s][q] = B[q + Q1D*i] * B[q + Q1D*j];
+            }
+         }
+      }
+   }
+   const auto HP = &host_pairs[0][0];
+   const auto HL = host_lo;
+   const auto HH = host_hi;
+   mfem::forall_3D_grid(NE*NTILES, 128, 1, 1, 0, [=] MFEM_HOST_DEVICE (int tile)
+   {
+      const int e = tile / NTILES;
+      const int start = (tile % NTILES) * PAIR_TILE;
+      const int count = NPAIRS - start < PAIR_TILE ? NPAIRS - start : PAIR_TILE;
+      // Keep unused storage minimal: in particular, the device must not
+      // allocate the host-sized contraction buffers in shared memory.
+      MFEM_SHARED real_t device_pairs[USE_DEVICE ? NPAIRS : 1][Q1D];
+      MFEM_SHARED int device_lo[USE_DEVICE ? NPAIRS : 1];
+      MFEM_SHARED int device_hi[USE_DEVICE ? NPAIRS : 1];
+      MFEM_SHARED real_t device_T1[USE_DEVICE ? Q1D : 1][Q1D][PAIR_TILE];
+      MFEM_SHARED real_t device_T2[USE_DEVICE ? Q1D : 1][NPAIRS][PAIR_TILE];
+      real_t host_T1[USE_DEVICE ? 1 : Q1D][Q1D][PAIR_TILE];
+      real_t host_T2[USE_DEVICE ? 1 : Q1D][NPAIRS][PAIR_TILE];
+      real_t (*T1)[Q1D][PAIR_TILE];
+      real_t (*T2)[NPAIRS][PAIR_TILE];
+      const real_t *P;
+      const int *lo, *hi;
+      if constexpr (USE_DEVICE)
+      {
+         MFEM_FOREACH_THREAD(s, x, NPAIRS)
+         {
+            int j = 0;
+            while ((j + 1)*(j + 2)/2 <= s) { ++j; }
+            const int i = s - j*(j + 1)/2;
+            device_lo[s] = i;
+            device_hi[s] = j;
+            for (int q = 0; q < Q1D; ++q)
+            {
+               device_pairs[s][q] = B[q + Q1D*i] * B[q + Q1D*j];
+            }
+         }
+         P = &device_pairs[0][0];
+         lo = device_lo;
+         hi = device_hi;
+         T1 = device_T1;
+         T2 = device_T2;
+      }
+      else
+      {
+         P = HP;
+         lo = HL;
+         hi = HH;
+         T1 = host_T1;
+         T2 = host_T2;
+      }
+      MFEM_SYNC_THREAD;
+      // Contract x: T1[z][y][sx] retains the y and z quadrature indices.
+      EAMassPairForall3D<USE_DEVICE, PAIR_TILE, Q1D, Q1D>(
+         count, [&] MFEM_HOST_DEVICE (int sx, int y, int z) MFEM_ALWAYS_INLINE
+      {
+         real_t v = 0.0;
+         for (int x = 0; x < Q1D; ++x)
+         {
+            v += P[(start + sx)*Q1D + x] * W[x + Q1D*(y + Q1D*(z + Q1D*e))];
+         }
+         T1[z][y][sx] = v;
+      });
+      MFEM_SYNC_THREAD;
+      // Contract y: T2[z][sy][sx] retains only the z quadrature index.
+      EAMassPairForall3D<USE_DEVICE, PAIR_TILE, NPAIRS, Q1D>(
+         count, [&] MFEM_HOST_DEVICE (int sx, int sy, int z) MFEM_ALWAYS_INLINE
+      {
+         real_t v = 0.0;
+         for (int y = 0; y < Q1D; ++y)
+         {
+            v += P[sy*Q1D + y] * T1[z][y][sx];
+         }
+         T2[z][sy][sx] = v;
+      });
+      MFEM_SYNC_THREAD;
+      // Contract z, then write all independent coordinate-pair symmetries.
+      EAMassPairForall3D<USE_DEVICE, PAIR_TILE, NPAIRS, NPAIRS>(
+         count, [&] MFEM_HOST_DEVICE (int sx, int sy, int sz) MFEM_ALWAYS_INLINE
+      {
+         real_t v = 0.0;
+         for (int z = 0; z < Q1D; ++z)
+         {
+            v += P[sz*Q1D + z] * T2[z][sy][sx];
+         }
+         const int px = start + sx;
+         // Diagonal pairs have one orientation; off-diagonal pairs have two.
+         for (int az = 0; az < (lo[sz] == hi[sz] ? 1 : 2); ++az)
+         {
+            const int iz = az ? hi[sz] : lo[sz];
+            const int jz = az ? lo[sz] : hi[sz];
+            for (int ay = 0; ay < (lo[sy] == hi[sy] ? 1 : 2); ++ay)
+            {
+               const int iy = ay ? hi[sy] : lo[sy];
+               const int jy = ay ? lo[sy] : hi[sy];
+               for (int ax = 0; ax < (lo[px] == hi[px] ? 1 : 2); ++ax)
+               {
+                  const int ix = ax ? hi[px] : lo[px];
+                  const int jx = ax ? lo[px] : hi[px];
+                  const int row = ix + D1D*(iy + D1D*iz);
+                  const int col = jx + D1D*(jy + D1D*jz);
+                  const int idx = row + NDOFS*(col + NDOFS*e);
+                  if (add) { M[idx] += v; }
+                  else { M[idx] = v; }
+               }
+            }
+         }
+      });
+   });
+}
+
 template<int T_D1D = 0, int T_Q1D = 0>
 inline void EAMassAssemble3D(const int NE,
                              const Array<real_t> &basis,
@@ -1451,8 +1631,16 @@ inline void EAMassAssemble3D(const int NE,
 {
    if constexpr (T_D1D > 0 && T_Q1D > 0)
    {
-      EAMassAssembleTensorSumFactorized<3, T_D1D, T_Q1D>(
-         NE, basis, padata, eadata, add);
+      if (Device::Allows(Backend::DEVICE_MASK))
+      {
+         EAMassAssemble3DSymmetric<true, T_D1D, T_Q1D>(
+            NE, basis, padata, eadata, add);
+      }
+      else
+      {
+         EAMassAssemble3DSymmetric<false, T_D1D, T_Q1D>(
+            NE, basis, padata, eadata, add);
+      }
       return;
    }
 
