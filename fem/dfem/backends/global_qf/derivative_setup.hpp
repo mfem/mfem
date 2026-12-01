@@ -12,6 +12,7 @@
 
 #include "../../integrator_ctx.hpp"
 #include "../util.hpp"
+#include "../local_qf/derivative_setup.hpp"
 #include <utility>
 
 namespace mfem::future::GlobalQFImpl
@@ -72,6 +73,38 @@ static void store_cache_columns(const int gnqp_local,
    });
 }
 
+/// Whether the global q-function runs a pointwise one at every point, see
+/// detail::GlobalFromLocalQF.
+template <typename qfunc_t, typename = void>
+inline constexpr bool runs_local_qfunc_v = false;
+
+template <typename qfunc_t>
+inline constexpr bool runs_local_qfunc_v<
+qfunc_t, std::void_t<typename qfunc_t::local_qfunc_t>> = true;
+
+/// Fills @a cache for the pointwise @a qfunc, one thread per global point,
+/// see LocalQFImpl::forward_seeds_at().
+template <typename layout_t, typename qfunc_t, typename arrays_t>
+static void forward_seeds(const qfunc_t qfunc, const arrays_t a,
+                          const int gnqp, const int num_qp,
+                          const int *d_entities,
+                          const DeviceTensor<3, real_t> cache)
+{
+   mfem::forall(gnqp, [=] MFEM_HOST_DEVICE (int gq)
+   {
+      using params_t =
+         typename get_function_signature<qfunc_t>::type::parameter_ts;
+      decay_tuple<params_t> args {};
+      for_constexpr<layout_t::n_inputs>([&](auto ic)
+      {
+         get<ic.value>(args) = get<ic.value>(a)(gq);
+      });
+      qfunc_t qf = qfunc;
+      LocalQFImpl::forward_seeds_at<layout_t>(qf, args, cache, gq % num_qp,
+                                              d_entities[gq / num_qp]);
+   });
+}
+
 template<
    int derivative_id,
    typename qfunc_t,
@@ -82,6 +115,9 @@ template<
    size_t noutputs = tuple_size<outputs_t>::value>
 struct DerivativeSetup
 {
+   /// Whether the q-function is pointwise, so that one kernel runs all seeds,
+   /// see forward_seeds().
+   static constexpr bool pointwise = UseEnzyme && runs_local_qfunc_v<qfunc_t>;
 
    using qfunc_shadow_t = detail::qfunc_shadow_t<qfunc_t>;
 
@@ -170,10 +206,16 @@ struct DerivativeSetup
    {
       if (buffers_ready) { return; }
       InitBlockVector(xq, xq_offsets);
-      InitBlockVector(shadow_xq, shadow_xq_offsets);
-      InitBlockVector(yq, yq_offsets);
       fill_constant_inputs<inputs_t>(input_bases, xq);
-      InitFromBlocks(primal_output_storage, yq);
+
+      // The pointwise path seeds and stores the tangents in registers.
+      if constexpr (!pointwise)
+      {
+         InitBlockVector(shadow_xq, shadow_xq_offsets);
+         InitBlockVector(yq, yq_offsets);
+         InitFromBlocks(primal_output_storage, yq);
+      }
+
       buffers_ready = true;
    }
 
@@ -189,6 +231,19 @@ struct DerivativeSetup
       InitBuffers();
 
       interpolate(input_to_infd, input_bases, xe, xq, interpolated_inputs);
+
+      if constexpr (pointwise)
+      {
+         using layout_t = QpCacheLayout<derivative_id,
+               typename qfunc_t::local_qfunc_t, inputs_t, outputs_t>;
+         forward_seeds<layout_t>(
+            qfunc.qfunc, input_arrays(std::make_index_sequence<ninputs> {}),
+            gnqp, num_qp, ctx.marked_entities.Read(),
+            DeviceTensor<3, real_t>(qp_cache.Write(), num_qp,
+                                    residual_size_on_qp, ctx.nentities));
+         return;
+      }
+
       shadow_xq = 0.0;
       shadow_xq.SyncToBlocks();
 
@@ -265,6 +320,22 @@ struct DerivativeSetup
             c_offset += input_size_s;
          });
       }
+   }
+
+   /// The point arrays of the inputs of the global q-function, from xq.
+   template <std::size_t... Is>
+   auto input_arrays(std::index_sequence<Is...>)
+   {
+      using params_t =
+         typename get_function_signature<qfunc_t>::type::parameter_ts;
+      return tuple<
+             detail::qf_param_decay_t<typename tuple_element<Is, params_t>::type>...>
+      {
+         detail::make_qf_tensor_array<
+         detail::qf_param_decay_t<typename tuple_element<Is, params_t>::type>>(
+            xq.GetBlock(Is).Read(), &input_qlayouts[Is], gnqp,
+            xq.GetBlock(Is).Size())...
+      };
    }
 
    IntegratorContext<entity_t> ctx;

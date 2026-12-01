@@ -142,6 +142,8 @@ struct GlobalFromLocalQF;
 template <typename qfunc_t, typename... args_t>
 struct GlobalFromLocalQF<qfunc_t, tuple<args_t...>>
 {
+   using local_qfunc_t = qfunc_t;
+
    qfunc_t qfunc;
 
    GlobalFromLocalQF(const qfunc_t &f): qfunc(f) { }
