@@ -12,6 +12,7 @@
 #include "multigrid.hpp"
 
 #include <algorithm>
+#include <functional>
 
 namespace mfem
 {
@@ -45,6 +46,48 @@ void Residual(const Operator &A, const Array<Vector *> &X,
 {
    A.ArrayMult(Y, R);
    for (int j = 0; j < R.Size(); ++j) { subtract(*X[j], *R[j], *R[j]); }
+}
+
+/// Whether the data of @a a and @a b may overlap. Their ranges are compared
+/// in a memory space where both are valid, without transfers or changes of
+/// the validity flags; without such a space, they may overlap.
+bool MayOverlap(const Vector &a, const Vector &b)
+{
+   const int na = a.Size(), nb = b.Size();
+   if (na == 0 || nb == 0) { return false; }
+   const Memory<real_t> &ma = a.GetMemory(), &mb = b.GetMemory();
+   const real_t *pa, *pb;
+   if (ma.HostIsValid() && mb.HostIsValid())
+   {
+      pa = static_cast<const real_t *>(ma);
+      pb = static_cast<const real_t *>(mb);
+   }
+   else if (ma.DeviceIsValid() && mb.DeviceIsValid())
+   {
+      const MemoryClass mc = Device::GetDeviceMemoryClass();
+      pa = ma.Read(mc, na);
+      pb = mb.Read(mc, nb);
+   }
+   else { return true; }
+   const std::less<const real_t *> before;
+   return before(pa, pb + nb) && before(pb, pa + na);
+}
+
+/// Whether an output in @a Y may overlap an input in @a X or another output.
+bool MayOverlap(const Array<const Vector *> &X, const Array<Vector *> &Y)
+{
+   for (int j = 0; j < Y.Size(); ++j)
+   {
+      for (const Vector *x : X)
+      {
+         if (MayOverlap(*x, *Y[j])) { return true; }
+      }
+      for (int k = 0; k < j; ++k)
+      {
+         if (MayOverlap(*Y[k], *Y[j])) { return true; }
+      }
+   }
+   return false;
 }
 
 /// Saves the pointers of row @a i of @a V and restores them on destruction.
@@ -198,16 +241,22 @@ void MultigridBase::ArrayMult(const Array<const Vector*>& X_,
    nrhs = X_.Size();
    if (X.NumCols() < nrhs || X.NumRows() != NumLevels()) { InitVectors(); }
 
-   // Perform a single cycle. Unless X_[j] and Y_[j] share their data, the
-   // finest level works on them directly, without copies: X_[j] is only
-   // read. The guards restore the finest level vectors on return or throw.
-   const int M = NumLevels();
-   const RowGuard x_guard(X, M - 1, nrhs), y_guard(Y, M - 1, nrhs);
-   const bool writes_y = CycleWritesY(M - 1, cycleType, preSmoothingSteps);
+   // Perform a single cycle. Unless an output may overlap an input or another
+   // output, the finest level works on the caller's vectors directly, without
+   // copies: X_ is only read. The guards restore the finest level vectors on
+   // return or throw.
    for (int j = 0; j < nrhs; ++j)
    {
       MFEM_ASSERT(X_[j] && Y_[j], "Missing Vector in MultigridBase::Mult!");
-      if (X_[j]->Read() != Y_[j]->Read())
+      Y_[j]->SetSize(Height());
+   }
+   const int M = NumLevels();
+   const RowGuard x_guard(X, M - 1, nrhs), y_guard(Y, M - 1, nrhs);
+   const bool borrow = !MayOverlap(X_, Y_);
+   const bool writes_y = CycleWritesY(M - 1, cycleType, preSmoothingSteps);
+   for (int j = 0; j < nrhs; ++j)
+   {
+      if (borrow)
       {
          X(M - 1, j) = const_cast<Vector *>(X_[j]);
          Y(M - 1, j) = Y_[j];
@@ -216,10 +265,8 @@ void MultigridBase::ArrayMult(const Array<const Vector*>& X_,
       if (!writes_y) { *Y(M - 1, j) = 0.0; }
    }
    Cycle(M - 1);
-   for (int j = 0; j < nrhs; ++j)
-   {
-      if (Y(M - 1, j) != Y_[j]) { *Y_[j] = *Y(M - 1, j); }
-   }
+   if (borrow) { return; }
+   for (int j = 0; j < nrhs; ++j) { *Y_[j] = *Y(M - 1, j); }
 }
 
 void MultigridBase::SmoothingStep(int level, bool zero, bool transpose) const

@@ -13,7 +13,6 @@
 #include "mfem.hpp"
 #include "unit_tests.hpp"
 
-#include <array>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -66,14 +65,24 @@ Operator *Serial(const SparseMatrix &M)
 /// @a M distributed by contiguous blocks of rows and columns.
 Operator *Parallel(const SparseMatrix &M)
 {
-   auto block = [](int n) -> std::array<HYPRE_BigInt, 2>
+   // HYPRE takes the bounds of this rank with an assumed partition, and the
+   // bounds of all the ranks otherwise
+   const int r = Mpi::WorldRank(), np = Mpi::WorldSize();
+   const bool assumed = HYPRE_AssumedPartitionCheck();
+   const int first = assumed ? r : 0, last = assumed ? r + 1 : np;
+   auto partition = [=](int n)
    {
-      const HYPRE_BigInt r = Mpi::WorldRank(), np = Mpi::WorldSize();
-      return {n * r / np, n * (r + 1) / np};
+      std::vector<HYPRE_BigInt> p;
+      for (int k = first; k <= last; k++)
+      {
+         p.push_back(HYPRE_BigInt(n) * k / np);
+      }
+      return p;
    };
-   const auto rows = block(M.Height()), cols = block(M.Width());
-   const int n = int(rows[1] - rows[0]);
-   const int *I = M.GetI() + rows[0];
+   const auto rows = partition(M.Height()), cols = partition(M.Width());
+   const HYPRE_BigInt *bounds = rows.data() + r - first;
+   const int n = int(bounds[1] - bounds[0]);
+   const int *I = M.GetI() + bounds[0];
    Array<int> i_loc(n + 1);
    for (int i = 0; i <= n; i++) { i_loc[i] = I[i] - I[0]; }
    Array<HYPRE_BigInt> j_loc(i_loc[n]);
@@ -90,8 +99,10 @@ Operator *Parallel(const SparseMatrix &M)
 struct Hierarchy
 {
    std::vector<std::unique_ptr<Operator>> A, P;
+   const bool parallel;
 
-   explicit Hierarchy(Operator *(*make)(const SparseMatrix &))
+   Hierarchy(Operator *(*make)(const SparseMatrix &), bool parallel):
+      parallel(parallel)
    {
       const std::unique_ptr<SparseMatrix> P0(Interpolation1D(7)),
             P1(Interpolation1D(15)), A2(Laplacian1D(31)),
@@ -101,6 +112,23 @@ struct Hierarchy
          A.emplace_back(make(*M));
       }
       for (auto *M : {P0.get(), P1.get()}) { P.emplace_back(make(*M)); }
+   }
+
+   /// The difference of @a y and @a y_ref in the max norm over all the ranks,
+   /// relative to that of @a y_ref unless it is zero.
+   real_t Difference(const Vector &y, const Vector &y_ref) const
+   {
+      Vector d(y);
+      d -= y_ref;
+      real_t norm[2] = {d.Normlinf(), y_ref.Normlinf()};
+#ifdef MFEM_USE_MPI
+      if (parallel)
+      {
+         MPI_Allreduce(MPI_IN_PLACE, norm, 2, MPITypeMap<real_t>::mpi_type,
+                       MPI_MAX, MPI_COMM_WORLD);
+      }
+#endif
+      return norm[1] > 0.0 ? norm[0] / norm[1] : norm[0];
    }
 };
 
@@ -231,14 +259,6 @@ Vector Random(int n, int seed)
    return x;
 }
 
-/// The relative difference of @a y and @a y_ref, on this rank.
-real_t Difference(const Vector &y, const Vector &y_ref)
-{
-   Vector d(y);
-   d -= y_ref;
-   return d.Normlinf() / y_ref.Normlinf();
-}
-
 /// Checks the multigrid cycle on the levels of @a h against the Reference.
 void TestCycle(const Hierarchy &h)
 {
@@ -268,7 +288,7 @@ void TestCycle(const Hierarchy &h)
                      mg.Mult(x, y);
                      const Vector y_ref =
                         Reference{h, mg, wcycle, pre, post}(x);
-                     CHECK(Difference(y, y_ref) < 1e-12);
+                     CHECK(h.Difference(y, y_ref) < 1e-12);
                   }
                }
             }
@@ -286,8 +306,46 @@ void TestCycle(const Hierarchy &h)
          Vector y(n), xy(x);
          mg.Mult(x, y);
          mg.Mult(xy, xy); // x and y share their data
-         REQUIRE(Difference(xy, y) < 1e-12);
-         REQUIRE(Difference(y, Reference{h, mg}(x)) < 1e-12);
+         REQUIRE(h.Difference(xy, y) < 1e-12);
+         REQUIRE(h.Difference(y, Reference{h, mg}(x)) < 1e-12);
+      }
+   }
+
+   SECTION("Several columns, overlapping or not")
+   {
+      TestMultigrid mg(h, Guess::Ignored);
+      const Vector x0 = Random(n, 13), x1 = Random(n, 17);
+      const Vector y0 = Reference{h, mg}(x0), y1 = Reference{h, mg}(x1);
+      Vector a(x0), b(x1), c(n), d(n);
+      const Array<const Vector *> X({&a, &b});
+
+      Array<Vector *> Y({&c, &d}); // disjoint outputs
+      mg.ArrayMult(X, Y);
+      REQUIRE(h.Difference(c, y0) < 1e-12);
+      REQUIRE(h.Difference(d, y1) < 1e-12);
+
+      Y[1] = &a; // the second output is the first input
+      mg.ArrayMult(X, Y);
+      REQUIRE(h.Difference(c, y0) < 1e-12);
+      REQUIRE(h.Difference(a, y1) < 1e-12);
+
+      Vector xy(n + 1); // the output is the input shifted by one entry
+      Vector x(xy, 0, n), y(xy, 1, n);
+      x = x0;
+      mg.Mult(x, y);
+      REQUIRE(h.Difference(y, y0) < 1e-12);
+   }
+
+   SECTION("Output of another size")
+   {
+      TestMultigrid mg(h, Guess::Ignored);
+      const Vector x = Random(n, 19);
+      for (int size : {0, n / 2}) // unsized, then short
+      {
+         Vector y(size);
+         mg.Mult(x, y);
+         REQUIRE(y.Size() == n);
+         REQUIRE(h.Difference(y, Reference{h, mg}(x)) < 1e-12);
       }
    }
 
@@ -300,7 +358,7 @@ void TestCycle(const Hierarchy &h)
          const Vector x = Random(h.A[l]->Height(), 11 + l);
          Vector y(x.Size());
          mg.Mult(x, y);
-         REQUIRE(Difference(y, Reference{h, mg}(x)) < 1e-12);
+         REQUIRE(h.Difference(y, Reference{h, mg}(x)) < 1e-12);
       }
    }
 
@@ -320,7 +378,7 @@ void TestCycle(const Hierarchy &h)
       const Vector x = Random(n, 5);
       Vector y(n);
       mg.Mult(x, y);
-      REQUIRE(Difference(y, Reference{h, mg}(x)) < 1e-12);
+      REQUIRE(h.Difference(y, Reference{h, mg}(x)) < 1e-12);
    }
 }
 
@@ -328,12 +386,12 @@ void TestCycle(const Hierarchy &h)
 
 TEST_CASE("Multigrid cycle", "[Multigrid][GPU]")
 {
-   TestCycle(Hierarchy(Serial));
+   TestCycle(Hierarchy(Serial, false));
 }
 
 #ifdef MFEM_USE_MPI
 TEST_CASE("Parallel multigrid cycle", "[Multigrid][Parallel][GPU]")
 {
-   TestCycle(Hierarchy(Parallel));
+   TestCycle(Hierarchy(Parallel, true));
 }
 #endif
