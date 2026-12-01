@@ -892,55 +892,35 @@ public:
       MultTranspose(bdir, result_t);
    }
 
-   template <typename direction_t, typename result_t>
-   void MultTranspose(const direction_t &direction_mv, result_t &result_mv) const
+   /// MultTranspose() with the result in the single block of @a result_mv.
+   template <typename direction_t>
+   void MultTranspose(const direction_t &direction_mv,
+                      MultiVector &result_mv) const
+   {
+      MultTranspose(direction_mv, result_mv[0]);
+   }
+
+   template <typename direction_t>
+   void MultTranspose(const direction_t &direction_mv, Vector &result) const
    {
       VerifyKernel(DerivativeKernels::ApplyTranspose);
       if (cached_transpose) { EnsureQpCache(); }
 
-      // The direction of each output field as an L-vector, allocated on the
-      // first call and reused.
+      // The direction of each output field as an L-vector. Under LVECTOR it
+      // aliases the direction, which is read in place.
       for (size_t i = 0; i < outfds.size(); i++)
       {
          if (transpose_direction_l[i] != nullptr) { continue; }
-         transpose_direction_l[i] = new Vector(GetVSize(outfds[i]));
+         transpose_direction_l[i] =
+            new Vector(lvector_mode ? 0 : GetVSize(outfds[i]));
          transpose_direction_l[i]->UseDevice(true);
       }
-
-      // Prolong each output field from T-space to L-space.
+      prolongation(outfds, direction_mv, transpose_direction_l, lvector_mode);
+      for (size_t i = 0; i < outfds.size(); i++)
       {
-         for (size_t i = 0; i < outfds.size(); i++)
-         {
-            Vector &dir_l_i = *transpose_direction_l[i];
-            const int l_size = dir_l_i.Size();
-            if constexpr (std::is_same_v<direction_t, MultiVector>)
-            {
-               if (lvector_mode)
-               {
-                  MFEM_ASSERT(direction_mv[i].Size() == l_size,
-                              "direction needs L-vector sizes");
-                  dir_l_i = direction_mv[i];
-               }
-               else
-               {
-                  prolongation(outfds[i], direction_mv[i], dir_l_i);
-               }
-            }
-            else
-            {
-               const auto &bdir = static_cast<const BlockVector &>(direction_mv);
-               if (lvector_mode)
-               {
-                  MFEM_ASSERT(bdir.GetBlock(i).Size() == l_size,
-                              "direction needs L-vector sizes");
-                  dir_l_i = bdir.GetBlock(i);
-               }
-               else
-               {
-                  prolongation(outfds[i], bdir.GetBlock(i), dir_l_i);
-               }
-            }
-         }
+         MFEM_ASSERT(!lvector_mode ||
+                     transpose_direction_l[i]->Size() == GetVSize(outfds[i]),
+                     "direction needs L-vector sizes");
       }
 
       for (auto *k : AllIntegrators())
@@ -952,20 +932,25 @@ public:
             f(k->ev.in_e, transpose_direction_l, k->ev.in_result_e, qp_caches);
          }
       }
-      detail::TransposeInputResults(AllIntegrators(),
-                                    &detail::DerivativeCallbacks::transpose,
-                                    infds, transpose_result_l);
 
       const size_t deriv_idx = FindIdx(direction.id, infds);
-      if constexpr (std::is_same_v<result_t, MultiVector>)
+      if (lvector_mode)
       {
-         prolongation_transpose(direction, *transpose_result_l[deriv_idx],
-                                result_mv[0], lvector_mode);
+         // Apply transposed restriction straight into the result.
+         MultiVector result_l(static_cast<int>(infds.size()));
+         result_l.MakeRef(static_cast<int>(deriv_idx), result);
+         detail::TransposeInputResults(AllIntegrators(),
+                                       &detail::DerivativeCallbacks::transpose,
+                                       infds, result_l);
+         detail::SyncLVectorAliasMemory(direction_mv, transpose_direction_l);
       }
       else
       {
+         detail::TransposeInputResults(AllIntegrators(),
+                                       &detail::DerivativeCallbacks::transpose,
+                                       infds, transpose_result_l);
          prolongation_transpose(direction, *transpose_result_l[deriv_idx],
-                                result_mv, lvector_mode);
+                                result);
       }
    }
 
