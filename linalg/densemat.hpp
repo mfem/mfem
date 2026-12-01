@@ -353,9 +353,11 @@ public:
 
    void GetColumnReference(int c, Vector &col)
    {
+      auto use_dev = col.UseDevice();
       /// make an alias of our data
       col.NewMemoryAndSize(Memory<real_t>(data.GetMemory(), c * height, height),
                            height, false);
+      col.UseDevice(use_dev);
    }
 
    void SetRow(int r, const real_t* row);
