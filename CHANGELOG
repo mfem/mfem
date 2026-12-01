@@ -45,6 +45,9 @@ Discretization improvements
 - Added class VectorQuadratureSpace that represents a vector (multi-component)
   version of the scalar (single-component) class QuadratureSpaceBase.
 
+- Fixed ParGridFunction::Update() with a cached true vector when some ranks have
+  no true DOFs: an MPI error or a hang after a conforming refinement.
+
 Meshing improvements
 --------------------
 - Improved uniform refinement of meshes containing pyramids by supporting
