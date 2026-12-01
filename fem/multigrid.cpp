@@ -11,8 +11,58 @@
 
 #include "multigrid.hpp"
 
+#include <algorithm>
+
 namespace mfem
 {
+
+namespace
+{
+
+/// Y = S X, or Y = S^T X, from a zero initial guess. Y is zeroed first,
+/// since a smoother may read it even with iterative_mode off, e.g. a
+/// wrapper of an iterative solver.
+void Smooth(const Solver &S, const Array<Vector *> &X, Array<Vector *> &Y,
+            bool transpose)
+{
+   for (Vector *y : Y) { *y = 0.0; }
+   if (transpose) { S.ArrayMultTranspose(X, Y); }
+   else { S.ArrayMult(X, Y); }
+}
+
+/// Whether the cycle at @a level starts with a smoothing step from a zero
+/// initial guess, which zeroes Y itself.
+bool CycleWritesY(int level, MultigridBase::CycleType type, int preSteps)
+{
+   return level == 0 ||
+          (type == MultigridBase::CycleType::VCYCLE && preSteps > 0);
+}
+
+/// Residual R = X - A Y, computed as R = A Y, then R = X - R: unlike
+/// ArrayAddMult, this needs neither a copy of X nor a temporary vector.
+void Residual(const Operator &A, const Array<Vector *> &X,
+              const Array<Vector *> &Y, Array<Vector *> &R)
+{
+   A.ArrayMult(Y, R);
+   for (int j = 0; j < R.Size(); ++j) { subtract(*X[j], *R[j], *R[j]); }
+}
+
+/// Saves the pointers of row @a i of @a V and restores them on destruction.
+class RowGuard
+{
+   Array2D<Vector *> &V;
+   const int i;
+   Array<Vector *> saved;
+
+public:
+   RowGuard(Array2D<Vector *> &V_, int i_, int n) : V(V_), i(i_), saved(n)
+   {
+      std::copy_n(V[i], n, saved.begin());
+   }
+   ~RowGuard() { std::copy(saved.begin(), saved.end(), V[i]); }
+};
+
+} // namespace
 
 MultigridBase::MultigridBase()
    : cycleType(CycleType::VCYCLE), preSmoothingSteps(1), postSmoothingSteps(1),
@@ -57,6 +107,18 @@ void MultigridBase::InitVectors() const
    Y.SetSize(M, nrhs);
    R.SetSize(M, nrhs);
    Z.SetSize(M, nrhs);
+   int nmax = 0;
+   for (int i = 0; i < M; ++i)
+   {
+      nmax = std::max(nmax, operators[i]->Height());
+   }
+   R_data.SetSize(nrhs);
+   Z_data.SetSize(nrhs);
+   for (int j = 0; j < nrhs; ++j)
+   {
+      R_data[j] = new Vector(nmax);
+      Z_data[j] = new Vector(nmax);
+   }
    for (int i = 0; i < X.NumRows(); ++i)
    {
       const int n = operators[i]->Height();
@@ -64,8 +126,11 @@ void MultigridBase::InitVectors() const
       {
          X(i, j) = new Vector(n);
          Y(i, j) = new Vector(n);
-         R(i, j) = new Vector(n);
-         Z(i, j) = new Vector(n);
+         // R and Z of a level are only used while that level is smoothed
+         // or transferred, never across the recursion, so all the levels
+         // can share the storage of R_data and Z_data.
+         R(i, j) = new Vector(*R_data[j], 0, n);
+         Z(i, j) = new Vector(*Z_data[j], 0, n);
       }
    }
 }
@@ -82,6 +147,10 @@ void MultigridBase::EraseVectors() const
          delete Z(i, j);
       }
    }
+   for (Vector *v : R_data) { delete v; }
+   for (Vector *v : Z_data) { delete v; }
+   R_data.SetSize(0);
+   Z_data.SetSize(0);
 }
 
 void MultigridBase::AddLevel(Operator* op, Solver* smoother,
@@ -127,53 +196,43 @@ void MultigridBase::ArrayMult(const Array<const Vector*>& X_,
 
    // Add capacity as necessary
    nrhs = X_.Size();
-   if (X.NumCols() < nrhs) { InitVectors(); }
+   if (X.NumCols() < nrhs || X.NumRows() != NumLevels()) { InitVectors(); }
 
-   // Perform a single cycle
+   // Perform a single cycle. Unless X_[j] and Y_[j] share their data, the
+   // finest level works on them directly, without copies: X_[j] is only
+   // read. The guards restore the finest level vectors on return or throw.
    const int M = NumLevels();
+   const RowGuard x_guard(X, M - 1, nrhs), y_guard(Y, M - 1, nrhs);
+   const bool writes_y = CycleWritesY(M - 1, cycleType, preSmoothingSteps);
    for (int j = 0; j < nrhs; ++j)
    {
       MFEM_ASSERT(X_[j] && Y_[j], "Missing Vector in MultigridBase::Mult!");
-      *X(M - 1, j) = *X_[j];
-      *Y(M - 1, j) = 0.0;
+      if (X_[j]->Read() != Y_[j]->Read())
+      {
+         X(M - 1, j) = const_cast<Vector *>(X_[j]);
+         Y(M - 1, j) = Y_[j];
+      }
+      else { *X(M - 1, j) = *X_[j]; }
+      if (!writes_y) { *Y(M - 1, j) = 0.0; }
    }
    Cycle(M - 1);
    for (int j = 0; j < nrhs; ++j)
    {
-      *Y_[j] = *Y(M - 1, j);
+      if (Y(M - 1, j) != Y_[j]) { *Y_[j] = *Y(M - 1, j); }
    }
 }
 
 void MultigridBase::SmoothingStep(int level, bool zero, bool transpose) const
 {
-   // y = y + S (x - A y) or y = y + S^T (x - A y)
-   if (zero)
-   {
-      Array<Vector *> X_(X[level], nrhs), Y_(Y[level], nrhs);
-      GetSmootherAtLevel(level)->ArrayMult(X_, Y_);
-   }
-   else
-   {
-      Array<Vector *> Y_(Y[level], nrhs), R_(R[level], nrhs),
-            Z_(Z[level], nrhs);
-      for (int j = 0; j < nrhs; ++j)
-      {
-         *R_[j] = *X(level, j);
-      }
-      GetOperatorAtLevel(level)->ArrayAddMult(Y_, R_, -1.0);
-      if (transpose)
-      {
-         GetSmootherAtLevel(level)->ArrayMultTranspose(R_, Z_);
-      }
-      else
-      {
-         GetSmootherAtLevel(level)->ArrayMult(R_, Z_);
-      }
-      for (int j = 0; j < nrhs; ++j)
-      {
-         *Y_[j] += *Z_[j];
-      }
-   }
+   // y = S x, or y = y + S (x - A y) or y = y + S^T (x - A y)
+   const Solver &S = *GetSmootherAtLevel(level);
+   Array<Vector *> X_(X[level], nrhs), Y_(Y[level], nrhs);
+   if (zero) { Smooth(S, X_, Y_, transpose); return; }
+
+   Array<Vector *> R_(R[level], nrhs), Z_(Z[level], nrhs);
+   Residual(*GetOperatorAtLevel(level), X_, Y_, R_);
+   Smooth(S, R_, Z_, transpose);
+   for (int j = 0; j < nrhs; ++j) { *Y_[j] += *Z_[j]; }
 }
 
 void MultigridBase::Cycle(int level) const
@@ -193,17 +252,13 @@ void MultigridBase::Cycle(int level) const
 
    // Compute residual and restrict
    {
-      Array<Vector *> Y_(Y[level], nrhs), R_(R[level], nrhs),
-            X_(X[level - 1], nrhs);
-      for (int j = 0; j < nrhs; ++j)
+      Array<Vector *> X_(X[level], nrhs), Y_(Y[level], nrhs),
+            R_(R[level], nrhs), Xc(X[level - 1], nrhs);
+      Residual(*GetOperatorAtLevel(level), X_, Y_, R_);
+      GetProlongationAtLevel(level - 1)->ArrayMultTranspose(R_, Xc);
+      if (!CycleWritesY(level - 1, cycleType, preSmoothingSteps))
       {
-         *R_[j] = *X(level, j);
-      }
-      GetOperatorAtLevel(level)->ArrayAddMult(Y_, R_, -1.0);
-      GetProlongationAtLevel(level - 1)->ArrayMultTranspose(R_, X_);
-      for (int j = 0; j < nrhs; ++j)
-      {
-         *Y(level - 1, j) = 0.0;
+         for (int j = 0; j < nrhs; ++j) { *Y(level - 1, j) = 0.0; }
       }
    }
 

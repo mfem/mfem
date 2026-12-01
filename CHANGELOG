@@ -90,6 +90,12 @@ Linear and nonlinear solvers
   which all the process layers hold since SuperLU_DIST 9.0, are now freed on all
   of them.
 
+- Reduced the vector copies and temporaries of the MultigridBase cycle: the
+  finest level works on the input and output vectors, the residuals need no
+  temporary, and the levels share their residual and correction vectors.
+  Levels added after the first application are now supported, and each
+  application of a smoother starts from a zero initial guess.
+
 New and updated examples and miniapps
 -------------------------------------
 - Added a new example for solving the biharmonic equation (examples/ex42) based

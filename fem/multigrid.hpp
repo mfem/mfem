@@ -42,6 +42,8 @@ protected:
    int postSmoothingSteps;
 
    mutable Array2D<Vector*> X, Y, R, Z;
+   /// Storage of R and Z per column, shared by all the levels
+   mutable Array<Vector*> R_data, Z_data;
    mutable int nrhs;
 
 public:
