@@ -16,6 +16,8 @@
 
 #include "bilininteg_hcurlhdiv_kernels.hpp"
 
+#include "../quadinterpolator.hpp"
+
 namespace mfem
 {
 
@@ -2056,71 +2058,61 @@ void IdentityInterpolator::AssemblePA(const FiniteElementSpace &trial_fes,
    const IntegrationRule & Nodes = test_el->GetNodes();
 
    pa_data.SetSize(dim * ndof_test * ne, Device::GetMemoryType());
-   auto op = Reshape(pa_data.HostWrite(), dim, ndof_test, ne);
-
-   const Array<int> &dofmap = test_el->GetDofMap();
-
-   if (dim == 3)
+   // Preserve the high-order path beyond the full interpolation kernel limits.
+   const int max_points = dim == 3 ? QuadratureInterpolator::MAX_NQ3D
+                          : QuadratureInterpolator::MAX_NQ2D;
+   const int max_dofs = dim == 3 ? QuadratureInterpolator::MAX_ND3D
+                        : QuadratureInterpolator::MAX_ND2D;
+   const bool large_geometry = mesh->GetNodes() &&
+      mesh->GetNodes()->FESpace()->GetTypicalFE()->GetDof() > max_dofs;
+   if (ndof_test > max_points || large_geometry)
    {
-      // Note that ND_HexahedronElement uses 6 vectors in tk rather than 3, with
-      // the last 3 having negative signs. Here the signs are all positive, as
-      // signs are applied in ElementRestriction.
-
-      const real_t tk[9] = { 1.,0.,0.,  0.,1.,0.,  0.,0.,1. };
-
-      for (int c=0; c<3; ++c)
+      auto op = Reshape(pa_data.HostWrite(), dim, ndof_test, ne);
+      const auto &dofmap = test_el->GetDofMap();
+      for (int e = 0; e < ne; ++e)
       {
-         for (int i=0; i<ndof_test/3; ++i)
+         auto *transformation = mesh->GetElementTransformation(e);
+         for (int d = 0; d < ndof_test; ++d)
          {
-            const int d = (c*ndof_test/3) + i;
-            // ND_HexahedronElement sets dof2tk = (dofmap < 0) ? 3+c : c, but here
-            // no signs should be applied due to ElementRestriction.
-            const int dof2tk = c;
-            const int id = (dofmap[d] >= 0) ? dofmap[d] : -1 - dofmap[d];
-
-            for (int e=0; e<ne; ++e)
-            {
-               real_t v[3];
-               ElementTransformation *tr = mesh->GetElementTransformation(e);
-               tr->SetIntPoint(&Nodes.IntPoint(id));
-               tr->Jacobian().Mult(tk + dof2tk*dim, v);
-
-               for (int j=0; j<3; ++j)
-               {
-                  op(j,d,e) = v[j];
-               }
-            }
+            const int id = dofmap[d] >= 0 ? dofmap[d] : -1 - dofmap[d];
+            transformation->SetIntPoint(&Nodes.IntPoint(id));
+            const DenseMatrix &J = transformation->Jacobian();
+            const int component = d / (ndof_test / dim);
+            for (int j = 0; j < dim; ++j) { op(j, d, e) = J(j, component); }
          }
       }
+      return;
    }
-   else // 2D case
+   // The ND nodes are not one tensor-product quadrature rule. Evaluate all
+   // Jacobians in one device operation using the full nodal interpolation map.
+   mesh->EnsureNodes();
+   const GridFunction &nodes = *mesh->GetNodes();
+   const FiniteElementSpace &node_fes = *nodes.FESpace();
+   const Operator *restriction = node_fes.GetElementRestriction(
+      ElementDofOrdering::NATIVE);
+   Vector element_nodes(restriction->Height());
+   Vector jacobians(ndof_test * dim * dim * ne);
+   restriction->Mult(nodes, element_nodes);
+   QuadratureInterpolator interpolator(node_fes, Nodes);
+   interpolator.DisableTensorProducts();
+   interpolator.SetOutputLayout(QVectorLayout::byNODES);
+   interpolator.Derivatives(element_nodes, jacobians);
+
+   auto op = Reshape(pa_data.Write(), dim, ndof_test, ne);
+   auto J = Reshape(jacobians.Read(), ndof_test, dim, dim, ne);
+   const auto dofmap = test_el->GetDofMap().Read();
+   const int dimension = dim;
+   const int dofs_per_component = ndof_test / dim;
+   mfem::forall(ndof_test * ne, [=] MFEM_HOST_DEVICE (int i)
    {
-      const real_t tk[4] = { 1.,0.,  0.,1. };
-      for (int c=0; c<2; ++c)
-      {
-         for (int i=0; i<ndof_test/2; ++i)
-         {
-            const int d = (c*ndof_test/2) + i;
-            // ND_QuadrilateralElement sets dof2tk = (dofmap < 0) ? 2+c : c, but here
-            // no signs should be applied due to ElementRestriction.
-            const int dof2tk = c;
-            const int id = (dofmap[d] >= 0) ? dofmap[d] : -1 - dofmap[d];
-
-            for (int e=0; e<ne; ++e)
-            {
-               real_t v[2];
-               ElementTransformation *tr = mesh->GetElementTransformation(e);
-               tr->SetIntPoint(&Nodes.IntPoint(id));
-               tr->Jacobian().Mult(tk + dof2tk*dim, v);
-
-               for (int j=0; j<2; ++j)
-               {
-                  op(j,d,e) = v[j];
-               }
-            }
-         }
-      }
-   }
+      const int d = i % ndof_test;
+      const int e = i / ndof_test;
+      const int c = d / dofs_per_component;
+      const int id = dofmap[d] >= 0 ? dofmap[d] : -1 - dofmap[d];
+      // ElementRestriction applies the orientation sign, so use positive
+      // reference tangents here, as in the assembled interpolation operator.
+      for (int j = 0; j < dimension; ++j) { op(j, d, e) = J(id, j, c, e); }
+   });
 }
 
 void IdentityInterpolator::AddMultPA(const Vector &x, Vector &y) const
