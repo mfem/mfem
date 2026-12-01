@@ -14,7 +14,7 @@
 
 using namespace mfem;
 
-namespace darcy_postprocess
+namespace mixed_system_postprocess
 {
 
 /// Equation e gets its own frequency, so the blocks cannot be confused.
@@ -36,7 +36,7 @@ struct Solved
    std::unique_ptr<L2_FECollection> u_coll, p_coll;
    std::unique_ptr<DG_Interface_FECollection> t_coll;
    std::unique_ptr<FiniteElementSpace> fes_u, fes_p, fes_t;
-   std::unique_ptr<DarcyForm> darcy;
+   std::unique_ptr<MixedSystemForm> mixed_system;
    std::unique_ptr<GridFunction> q_h, p_h;
    BlockVector x;
    Vector X;
@@ -90,33 +90,33 @@ std::unique_ptr<Solved> Solve(int n, int order, int neq, int dim = 2)
       for (int e = 0; e < neq; e++) { v(e) = gEx(e, x); }
    });
 
-   S->darcy.reset(new DarcyForm(S->fes_u.get(), S->fes_p.get()));
-   S->darcy->GetFluxMassForm()->AddDomainIntegrator(
+   S->mixed_system.reset(new MixedSystemForm(S->fes_u.get(), S->fes_p.get()));
+   S->mixed_system->GetFluxMassForm()->AddDomainIntegrator(
       new VectorBlockDiagonalIntegrator(neq, new VectorMassIntegrator(one)));
-   MixedBilinearForm *B = S->darcy->GetFluxDivForm();
+   MixedBilinearForm *B = S->mixed_system->GetFluxDivForm();
    B->AddDomainIntegrator(
       new VectorBlockDiagonalIntegrator(neq, new VectorDivergenceIntegrator()));
    B->AddInteriorFaceIntegrator(new VectorBlockDiagonalIntegrator(
                                    neq,
                                    new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0))));
-   S->darcy->GetPotentialMassForm()->AddInteriorFaceIntegrator(
+   S->mixed_system->GetPotentialMassForm()->AddInteriorFaceIntegrator(
       new VectorBlockDiagonalIntegrator(
          neq, new HDGDiffusionIntegrator(ik, 0.5)));
-   S->darcy->GetPotentialRHS()->AddDomainIntegrator(
+   S->mixed_system->GetPotentialRHS()->AddDomainIntegrator(
       new VectorDomainLFIntegrator(gcoeff));
 
    Array<int> ess;
-   S->darcy->EnableHybridization(
+   S->mixed_system->EnableHybridization(
       S->fes_t.get(),
       new VectorBlockDiagonalIntegrator(neq, new NormalTraceJumpIntegrator()),
       ess);
-   S->darcy->Assemble();
+   S->mixed_system->Assemble();
 
-   S->x.Update(S->darcy->GetOffsets());
+   S->x.Update(S->mixed_system->GetOffsets());
    S->x = 0.0;
    OperatorPtr A;
    Vector RHS;
-   S->darcy->FormLinearSystem(ess, S->x, A, S->X, RHS, true);
+   S->mixed_system->FormLinearSystem(ess, S->x, A, S->X, RHS, true);
 
    GSSmoother prec;
    GMRESSolver lin;
@@ -128,24 +128,24 @@ std::unique_ptr<Solved> Solve(int n, int order, int neq, int dim = 2)
    lin.SetOperator(*A);
    lin.Mult(RHS, S->X);
    REQUIRE(lin.GetConverged());
-   S->darcy->RecoverFEMSolution(S->X, S->x);
+   S->mixed_system->RecoverFEMSolution(S->X, S->x);
 
    S->q_h.reset(new GridFunction(S->fes_u.get(), S->x.GetBlock(0)));
    S->p_h.reset(new GridFunction(S->fes_p.get(), S->x.GetBlock(1)));
    return S;
 }
 
-} // namespace darcy_postprocess
+} // namespace mixed_system_postprocess
 
 TEST_CASE("Local postprocessing improves the potential, one field or many",
-          "[DarcyForm][Postprocess]")
+          "[MixedSystemForm][Postprocess]")
 {
    // The classic HDG postprocessing -- NPC eq (25) -- one Neumann problem per
    // element per equation, closed by the element average. Unlike the branch's
    // mixed reconstruction it needs neither the trace space nor the
    // hybridization, only the computed flux and potential, which is what lets
    // it be general in vdim cheaply.
-   using namespace darcy_postprocess;
+   using namespace mixed_system_postprocess;
 
    const int neq = GENERATE(1, 2, 3);
    const int order = GENERATE(1, 2);
@@ -177,7 +177,7 @@ TEST_CASE("Local postprocessing improves the potential, one field or many",
 }
 
 TEST_CASE("Local postprocessing treats the equations independently",
-          "[DarcyForm][Postprocess]")
+          "[MixedSystemForm][Postprocess]")
 {
    // The system above is block diagonal, so equation 0 of a many-equation
    // solve is the same discrete problem as a one-equation solve. Its
@@ -185,7 +185,7 @@ TEST_CASE("Local postprocessing treats the equations independently",
    // the sharp test of the block indexing: a coefficient read from the wrong
    // block, or a right-hand side accumulated across blocks, moves this far
    // above round-off while every convergence rate still looks plausible.
-   using namespace darcy_postprocess;
+   using namespace mixed_system_postprocess;
 
    ConstantCoefficient one(1.0);
    RatioCoefficient ik(1.0, one);
@@ -211,14 +211,14 @@ TEST_CASE("Local postprocessing treats the equations independently",
 }
 
 TEST_CASE("Local postprocessing reads an H(div) flux",
-          "[DarcyForm][Postprocess]")
+          "[MixedSystemForm][Postprocess]")
 {
    // The other flux layout. An H(div) space carries the vector in the element,
    // so neq equations need vdim == neq and a block is one component -- the
    // opposite of the L2 case. The constructor checks which it has been given
    // rather than assuming, and mismatching the two is how a block would be
    // read past its end.
-   using namespace darcy_postprocess;
+   using namespace mixed_system_postprocess;
 
    Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
    const int dim = 2, order = 2, neq = 2;

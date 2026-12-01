@@ -14,10 +14,10 @@
 
 using namespace mfem;
 
-namespace darcy_reconstruction
+namespace mixed_system_reconstruction
 {
 
-// What DarcyForm::Reconstruct() does to the local problem it builds, and the
+// What MixedSystemForm::Reconstruct() does to the local problem it builds, and the
 // two ways it used to build the wrong one.
 //
 // The post-processing solves an element-local problem on spaces one order
@@ -143,46 +143,47 @@ Post Solve(Mesh &mesh, int order, PotForm pot, real_t td,
    FunctionCoefficient gcoeff(gExact), pcoeff(pExact);
    VectorFunctionCoefficient ucoeff(dim, uExact);
 
-   DarcyForm darcy(&fes_u, &fes_p);
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
 
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                          one));
    if (bdr_flux_mass != 0.0)
    {
-      darcy.GetFluxMassForm()->AddBdrFaceIntegrator(
+      mixed_system.GetFluxMassForm()->AddBdrFaceIntegrator(
          new BdrFluxMass(bdr_flux_mass));
    }
 
-   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    B->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
 
    if (pot == PotForm::Linear)
    {
-      darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
          new HDGDiffusionIntegrator(one, td));
    }
    else
    {
-      darcy.GetPotentialMassNonlinearForm()->AddInteriorFaceIntegrator(
+      mixed_system.GetPotentialMassNonlinearForm()->AddInteriorFaceIntegrator(
          new HDGDiffusionIntegrator(one, td));
    }
 
-   darcy.GetPotentialRHS()->AddDomainIntegrator(
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(
       new DomainLFIntegrator(gcoeff, 6, 12));
 
    Array<int> ess;
    DG_Interface_FECollection trace_coll(order, dim);
    FiniteElementSpace fes_t(&mesh, &trace_coll);
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
-   darcy.Assemble();
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   mixed_system.Assemble();
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
 
    OperatorPtr A;
    Vector X, RHS;
-   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+   mixed_system.FormLinearSystem(ess, x, A, X, RHS, true);
 
    GSSmoother prec;
    GMRESSolver lin;
@@ -204,8 +205,8 @@ Post Solve(Mesh &mesh, int order, PotForm pot, real_t td,
       // nonlinear machinery: every integrator on it is bilinear, so Newton
       // lands on the same answer the linear path does, and that is exactly
       // what makes the two comparable below.
-      darcy.GetHybridization()->SetLocalNLSolver(
-         DarcyHybridization::LSsolveType::Newton, 100, 1e-14, 1e-16, -1);
+      mixed_system.GetHybridization()->SetLocalNLSolver(
+         MixedSystemHybridization::LSsolveType::Newton, 100, 1e-14, 1e-16, -1);
 
       NewtonSolver newton;
       newton.SetSolver(lin);
@@ -218,12 +219,12 @@ Post Solve(Mesh &mesh, int order, PotForm pot, real_t td,
       REQUIRE(newton.GetConverged());
    }
 
-   darcy.RecoverFEMSolution(X, x);
-   darcy.GetHybridization()->SetLocalRefinement(refine_local);
+   mixed_system.RecoverFEMSolution(X, x);
+   mixed_system.GetHybridization()->SetLocalRefinement(refine_local);
 
    Post res;
    GridFunction ut, u_s, p_s, tr_s;
-   darcy.Reconstruct(x, X, ut, u_s, p_s, tr_s);
+   mixed_system.Reconstruct(x, X, ut, u_s, p_s, tr_s);
 
    GridFunction p_h(&fes_p, x.GetBlock(1));
 
@@ -296,36 +297,37 @@ Post SolveWithNullTerm(Mesh &mesh, int order, bool null_term)
    });
    RatioCoefficient ik(1.0, one);
 
-   DarcyForm darcy(&fes_u, &fes_p);
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
-   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                          one));
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    B->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
 
    // The constraint is on the non-linear form either way, so the only
    // difference between the two runs is the domain term below.
-   darcy.GetPotentialMassNonlinearForm()->AddInteriorFaceIntegrator(
+   mixed_system.GetPotentialMassNonlinearForm()->AddInteriorFaceIntegrator(
       new HDGDiffusionIntegrator(one, 0.5));
    if (null_term)
    {
-      darcy.GetPotentialMassNonlinearForm()->AddDomainIntegrator(
+      mixed_system.GetPotentialMassNonlinearForm()->AddDomainIntegrator(
          new NullPotentialNL());
    }
-   darcy.GetPotentialRHS()->AddDomainIntegrator(
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(
       new DomainLFIntegrator(gcoeff, 6, 12));
 
    Array<int> ess;
    DG_Interface_FECollection trace_coll(order, dim);
    FiniteElementSpace fes_t(&mesh, &trace_coll);
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
-   darcy.Assemble();
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   mixed_system.Assemble();
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
    OperatorPtr A;
    Vector X, RHS;
-   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+   mixed_system.FormLinearSystem(ess, x, A, X, RHS, true);
 
    GSSmoother prec;
    GMRESSolver lin;
@@ -334,8 +336,8 @@ Post SolveWithNullTerm(Mesh &mesh, int order, bool null_term)
    lin.SetRelTol(1e-14);
    lin.SetAbsTol(1e-16);
    lin.SetPreconditioner(prec);
-   darcy.GetHybridization()->SetLocalNLSolver(
-      DarcyHybridization::LSsolveType::Newton, 100, 1e-14, 1e-16, -1);
+   mixed_system.GetHybridization()->SetLocalNLSolver(
+      MixedSystemHybridization::LSsolveType::Newton, 100, 1e-14, 1e-16, -1);
 
    NewtonSolver newton;
    newton.SetSolver(lin);
@@ -347,11 +349,11 @@ Post SolveWithNullTerm(Mesh &mesh, int order, bool null_term)
    newton.Mult(RHS, X);
    REQUIRE(newton.GetConverged());
 
-   darcy.RecoverFEMSolution(X, x);
+   mixed_system.RecoverFEMSolution(X, x);
 
    Post res;
    GridFunction ut, u_s, p_s, tr_s;
-   darcy.Reconstruct(x, X, ut, u_s, p_s, tr_s);
+   mixed_system.Reconstruct(x, X, ut, u_s, p_s, tr_s);
 
    GridFunction p_h(&fes_p, x.GetBlock(1));
    const int quad_order = 2 * order + 6;
@@ -368,12 +370,12 @@ Post SolveWithNullTerm(Mesh &mesh, int order, bool null_term)
    return res;
 }
 
-} // namespace darcy_reconstruction
+} // namespace mixed_system_reconstruction
 
 TEST_CASE("Reconstruction reads the potential mass off either form",
-          "[DarcyForm][Reconstruction]")
+          "[MixedSystemForm][Reconstruction]")
 {
-   using namespace darcy_reconstruction;
+   using namespace mixed_system_reconstruction;
 
    // The defect: the lift had an `if (M_p)` and no `else if (Mnl_p)`, so a
    // potential block living entirely on the nonlinear form gave an enriched
@@ -422,9 +424,9 @@ TEST_CASE("Reconstruction reads the potential mass off either form",
 }
 
 TEST_CASE("Reconstruction does not lift a boundary-face term on the flux mass",
-          "[DarcyForm][Reconstruction]")
+          "[MixedSystemForm][Reconstruction]")
 {
-   using namespace darcy_reconstruction;
+   using namespace mixed_system_reconstruction;
 
    // Reported from outside as a defect -- the lift copies the flux mass's
    // domain integrators and nothing else, so a term installed with
@@ -474,31 +476,32 @@ TEST_CASE("Reconstruction does not lift a boundary-face term on the flux mass",
    ConstantCoefficient one(1.0);
    FunctionCoefficient gcoeff(gExact);
 
-   DarcyForm darcy(&fes_u, &fes_p);
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                          one));
 
-   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    B->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
 
-   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+   mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
       new HDGDiffusionIntegrator(one, 0.5));
-   darcy.GetPotentialRHS()->AddDomainIntegrator(
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(
       new DomainLFIntegrator(gcoeff, 6, 12));
 
    Array<int> ess;
    DG_Interface_FECollection trace_coll(order, dim);
    FiniteElementSpace fes_t(&mesh, &trace_coll);
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
-   darcy.Assemble();
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   mixed_system.Assemble();
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
 
    OperatorPtr A;
    Vector X, RHS;
-   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+   mixed_system.FormLinearSystem(ess, x, A, X, RHS, true);
 
    GSSmoother prec;
    GMRESSolver lin;
@@ -510,19 +513,19 @@ TEST_CASE("Reconstruction does not lift a boundary-face term on the flux mass",
    lin.SetOperator(*A);
    lin.Mult(RHS, X);
    REQUIRE(lin.GetConverged());
-   darcy.RecoverFEMSolution(X, x);
+   mixed_system.RecoverFEMSolution(X, x);
 
    GridFunction ut0, u0, p0, tr0;
-   darcy.Reconstruct(x, X, ut0, u0, p0, tr0);
+   mixed_system.Reconstruct(x, X, ut0, u0, p0, tr0);
 
    // Now the term, and the same reconstruction again. The output functions
    // are fresh, which is what makes the enriched form be rebuilt rather than
    // reused -- the lift is cached against the spaces it was built for -- so a
    // lift that took boundary faces would show here.
-   darcy.GetFluxMassForm()->AddBdrFaceIntegrator(new BdrFluxMass(3.0));
+   mixed_system.GetFluxMassForm()->AddBdrFaceIntegrator(new BdrFluxMass(3.0));
 
    GridFunction ut1, u1, p1, tr1;
-   darcy.Reconstruct(x, X, ut1, u1, p1, tr1);
+   mixed_system.Reconstruct(x, X, ut1, u1, p1, tr1);
 
    INFO("adding a boundary-face term to the flux mass moved u_s by "
         << MaxDiff(u0, u1) << " and p_s by " << MaxDiff(p0, p1));
@@ -534,11 +537,11 @@ TEST_CASE("Reconstruction does not lift a boundary-face term on the flux mass",
 }
 
 TEST_CASE("Reconstruction leaves the hybridization as it found it",
-          "[DarcyForm][Reconstruction]")
+          "[MixedSystemForm][Reconstruction]")
 {
-   using namespace darcy_reconstruction;
+   using namespace mixed_system_reconstruction;
 
-   // DarcyHybridization::ReconstructTotalFlux() walked the faces with one
+   // MixedSystemHybridization::ReconstructTotalFlux() walked the faces with one
    // DenseMatrix for the constraint block. On an interior face
    // GetCtFaceMatrix() *resets* that matrix onto the stored Ct_data; on a
    // boundary face the constraint integrator assembled into it -- and a
@@ -567,29 +570,30 @@ TEST_CASE("Reconstruction leaves the hybridization as it found it",
    ConstantCoefficient one(1.0);
    FunctionCoefficient gcoeff(gExact);
 
-   DarcyForm darcy(&fes_u, &fes_p);
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
-   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                          one));
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    B->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
-   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+   mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
       new HDGDiffusionIntegrator(one, 0.5));
-   darcy.GetPotentialRHS()->AddDomainIntegrator(
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(
       new DomainLFIntegrator(gcoeff, 6, 12));
 
    Array<int> ess;
    DG_Interface_FECollection trace_coll(order, dim);
    FiniteElementSpace fes_t(&mesh, &trace_coll);
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
-   darcy.Assemble();
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   mixed_system.Assemble();
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
 
    OperatorPtr A;
    Vector X, RHS;
-   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+   mixed_system.FormLinearSystem(ess, x, A, X, RHS, true);
 
    GSSmoother prec;
    GMRESSolver lin;
@@ -601,21 +605,21 @@ TEST_CASE("Reconstruction leaves the hybridization as it found it",
    lin.SetOperator(*A);
    lin.Mult(RHS, X);
    REQUIRE(lin.GetConverged());
-   darcy.RecoverFEMSolution(X, x);
+   mixed_system.RecoverFEMSolution(X, x);
 
    // Recovering the flux and potential from the trace is what reads the
    // stored constraint blocks after the system has been formed -- the reduced
    // operator itself is a SparseMatrix by then and would not notice. So this
    // is the sharp statement: the same trace must give the same solution.
-   BlockVector before(darcy.GetOffsets());
+   BlockVector before(mixed_system.GetOffsets());
    before = x;
 
    GridFunction ut0, u0, p0, tr0;
-   darcy.Reconstruct(x, X, ut0, u0, p0, tr0);
+   mixed_system.Reconstruct(x, X, ut0, u0, p0, tr0);
 
-   BlockVector after(darcy.GetOffsets());
+   BlockVector after(mixed_system.GetOffsets());
    after = 0.0;
-   darcy.RecoverFEMSolution(X, after);
+   mixed_system.RecoverFEMSolution(X, after);
 
    INFO("recovering the solution again moved it by " << MaxDiff(before, after)
         << " on a solution of size " << before.Normlinf());
@@ -624,7 +628,7 @@ TEST_CASE("Reconstruction leaves the hybridization as it found it",
    // And the consequence a caller sees: reconstructing twice must give the
    // same answer. It differed by half the field.
    GridFunction ut1, u1, p1, tr1;
-   darcy.Reconstruct(x, X, ut1, u1, p1, tr1);
+   mixed_system.Reconstruct(x, X, ut1, u1, p1, tr1);
 
    INFO("second reconstruction moved ut by " << MaxDiff(ut0, ut1)
         << " and u_s by " << MaxDiff(u0, u1));
@@ -635,7 +639,7 @@ TEST_CASE("Reconstruction leaves the hybridization as it found it",
 }
 
 TEST_CASE("A potential term that contributes nothing changes nothing",
-          "[DarcyForm][Reconstruction]")
+          "[MixedSystemForm][Reconstruction]")
 {
    // The local problem the reconstruction solves is a pure Neumann one: the
    // total flux driving it is normally continuous, so the potential is
@@ -650,7 +654,7 @@ TEST_CASE("A potential term that contributes nothing changes nothing",
    // complained. Measured before the fix, at order 2 on 4x4 through 32x32:
    // the postprocessed potential went from 2.19e-04 to 1.07e+00, and by the
    // finest mesh to 4.5e+12, while the traces went with it.
-   using namespace darcy_reconstruction;
+   using namespace mixed_system_reconstruction;
 
    const int order = GENERATE(1, 2);
    Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
@@ -674,7 +678,7 @@ TEST_CASE("A potential term that contributes nothing changes nothing",
    REQUIRE(with.err_ps < 0.5 * with.err_p);
 }
 
-namespace darcy_reconstruction
+namespace mixed_system_reconstruction
 {
 
 /** The dual flux D(p) (u + c), with D(p) = 1/(1 + p^2) and a constant vector
@@ -765,7 +769,7 @@ Post CopyPost(const GridFunction &ut, const GridFunction &u_s,
     boundary-face term on the flux mass form after the solve -- which CREATES
     that form -- and reconstructs again into LawPost::post_bdr. */
 LawPost SolveLaw(Mesh &mesh, int order, bool rt, const Vector &c,
-                 DarcyHybridization::LPrecType lprec,
+                 MixedSystemHybridization::LPrecType lprec,
                  bool bdr_mass_after = false)
 {
    const int dim = mesh.Dimension();
@@ -786,15 +790,15 @@ LawPost SolveLaw(Mesh &mesh, int order, bool rt, const Vector &c,
    Array<int> bdr(mesh.bdr_attributes.Max());
    bdr = 1;
 
-   DarcyForm darcy(&fes_u, &fes_p);
-   darcy.GetBlockNonlinearForm()->AddDomainIntegrator(
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
+   mixed_system.GetBlockNonlinearForm()->AddDomainIntegrator(
       new MixedConductionNLFIntegrator(law));
 
-   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
    if (rt)
    {
       B->AddDomainIntegrator(new VectorFEDivergenceIntegrator);
-      darcy.GetFluxRHS()->AddBoundaryIntegrator(
+      mixed_system.GetFluxRHS()->AddBoundaryIntegrator(
          new VectorFEBoundaryFluxLFIntegrator(natural));
    }
    else
@@ -805,22 +809,23 @@ LawPost SolveLaw(Mesh &mesh, int order, bool rt, const Vector &c,
          new TransposeIntegrator(new DGNormalTraceIntegrator(-1.)));
       B->AddBdrFaceIntegrator(
          new TransposeIntegrator(new DGNormalTraceIntegrator(-2.)), bdr);
-      darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
          new HDGDiffusionIntegrator(one, td));
-      darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      mixed_system.GetPotentialMassForm()->AddBdrFaceIntegrator(
          new HDGDiffusionIntegrator(one, td), bdr);
    }
-   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(source));
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(
+                                                          source));
 
    Array<int> ess;
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator, ess);
-   if (!rt) { darcy.GetHybridization()->SetEssentialBC(bdr); }
-   darcy.Assemble();
-   darcy.GetHybridization()->SetLocalNLSolver(
-      DarcyHybridization::LSsolveType::Newton, 100, 1e-14, 1e-16, -1);
-   darcy.GetHybridization()->SetLocalNLPreconditioner(lprec);
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator, ess);
+   if (!rt) { mixed_system.GetHybridization()->SetEssentialBC(bdr); }
+   mixed_system.Assemble();
+   mixed_system.GetHybridization()->SetLocalNLSolver(
+      MixedSystemHybridization::LSsolveType::Newton, 100, 1e-14, 1e-16, -1);
+   mixed_system.GetHybridization()->SetLocalNLPreconditioner(lprec);
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
    OperatorPtr op;
    Vector X, RHS;
@@ -831,7 +836,7 @@ LawPost SolveLaw(Mesh &mesh, int order, bool rt, const Vector &c,
       tr0.ProjectBdrCoefficient(datum, bdr);
       X = tr0;
    }
-   darcy.FormLinearSystem(ess, x, op, X, RHS, true);
+   mixed_system.FormLinearSystem(ess, x, op, X, RHS, true);
 
    GSSmoother prec;
    GMRESSolver lin;
@@ -851,7 +856,7 @@ LawPost SolveLaw(Mesh &mesh, int order, bool rt, const Vector &c,
    newton.Mult(RHS, X);
    REQUIRE(newton.GetConverged());
 
-   darcy.RecoverFEMSolution(X, x);
+   mixed_system.RecoverFEMSolution(X, x);
 
    LawPost res;
    res.X = X;
@@ -860,23 +865,23 @@ LawPost SolveLaw(Mesh &mesh, int order, bool rt, const Vector &c,
    res.newton_its = newton.GetNumIterations();
 
    GridFunction ut, u_s, p_s, tr_s;
-   darcy.Reconstruct(x, X, ut, u_s, p_s, tr_s);
+   mixed_system.Reconstruct(x, X, ut, u_s, p_s, tr_s);
    res.post = CopyPost(ut, u_s, p_s, tr_s);
 
    if (bdr_mass_after)
    {
-      darcy.GetFluxMassForm()->AddBdrFaceIntegrator(new BdrFluxMass(3.0));
+      mixed_system.GetFluxMassForm()->AddBdrFaceIntegrator(new BdrFluxMass(3.0));
       GridFunction ut1, u1, p1, tr1;
-      darcy.Reconstruct(x, X, ut1, u1, p1, tr1);
+      mixed_system.Reconstruct(x, X, ut1, u1, p1, tr1);
       res.post_bdr = CopyPost(ut1, u1, p1, tr1);
    }
    return res;
 }
 
-} // namespace darcy_reconstruction
+} // namespace mixed_system_reconstruction
 
 TEST_CASE("Reconstruction carries a flux law's value at zero flux",
-          "[DarcyForm][Reconstruction]")
+          "[MixedSystemForm][Reconstruction]")
 {
    // Reported from outside, read rather than run: a law affine in the flux,
    // dual flux D(p) u + g(p), was frozen into the local problem as the
@@ -888,7 +893,7 @@ TEST_CASE("Reconstruction carries a flux law's value at zero flux",
    //
    // The twin is ShiftedFlux at c = 0 and at c != 0; see there for why the
    // two must reconstruct the same potential and trace.
-   using namespace darcy_reconstruction;
+   using namespace mixed_system_reconstruction;
 
    const bool rt = GENERATE(false, true);
    const int order = GENERATE(1, 2);
@@ -900,7 +905,7 @@ TEST_CASE("Reconstruction carries a flux law's value at zero flux",
    c(0) = 0.3;
    c(1) = -0.2;
 
-   const auto lp = DarcyHybridization::LPrecType::GMRES;
+   const auto lp = MixedSystemHybridization::LPrecType::GMRES;
    const LawPost a = SolveLaw(mesh, order, rt, zero, lp);
    const LawPost b = SolveLaw(mesh, order, rt, c, lp);
 
@@ -935,7 +940,7 @@ TEST_CASE("Reconstruction carries a flux law's value at zero flux",
 }
 
 TEST_CASE("A flux law beside a flux mass form of boundary-face terms alone",
-          "[DarcyForm][Reconstruction]")
+          "[MixedSystemForm][Reconstruction]")
 {
    // Reported from outside, read rather than run. The law is the whole flux
    // mass, and the flux mass FORM holds only a boundary-face term -- an
@@ -946,7 +951,7 @@ TEST_CASE("A flux law beside a flux mass form of boundary-face terms alone",
    // the law was never consulted. Boundary-face terms are deliberately not
    // lifted (see "Reconstruction does not lift a boundary-face term on the
    // flux mass"), so such a form must reconstruct exactly as no form does.
-   using namespace darcy_reconstruction;
+   using namespace mixed_system_reconstruction;
 
    const int order = GENERATE(1, 2);
    CAPTURE(order);
@@ -957,7 +962,7 @@ TEST_CASE("A flux law beside a flux mass form of boundary-face terms alone",
    c(1) = -0.2;
 
    const LawPost r = SolveLaw(mesh, order, false, c,
-                              DarcyHybridization::LPrecType::GMRES, true);
+                              MixedSystemHybridization::LPrecType::GMRES, true);
 
    INFO("the boundary-face term moved p* by "
         << MaxDiff(r.post.p_s, r.post_bdr.p_s));
@@ -970,7 +975,7 @@ TEST_CASE("A flux law beside a flux mass form of boundary-face terms alone",
 }
 
 TEST_CASE("The LU local preconditioner takes a flux law's block gradient",
-          "[DarcyForm][Reconstruction]")
+          "[MixedSystemForm][Reconstruction]")
 {
    // A flux law on the block nonlinear form makes the local operator FullNL,
    // whose gradient is a BlockOperator; DenseMatrixLUSolver took only a
@@ -978,7 +983,7 @@ TEST_CASE("The LU local preconditioner takes a flux law's block gradient",
    // local Newton step. Reported from outside, where differencing the
    // condensed Jacobian hit it. The two local preconditioners must agree
    // wherever both converge.
-   using namespace darcy_reconstruction;
+   using namespace mixed_system_reconstruction;
 
    const bool rt = GENERATE(false, true);
    const int order = GENERATE(1, 2);
@@ -990,9 +995,9 @@ TEST_CASE("The LU local preconditioner takes a flux law's block gradient",
    c(1) = -0.2;
 
    const LawPost g = SolveLaw(mesh, order, rt, c,
-                              DarcyHybridization::LPrecType::GMRES);
+                              MixedSystemHybridization::LPrecType::GMRES);
    const LawPost l = SolveLaw(mesh, order, rt, c,
-                              DarcyHybridization::LPrecType::LU);
+                              MixedSystemHybridization::LPrecType::LU);
 
    const real_t scale = std::max(g.X.Normlinf(), real_t(1.0));
    INFO("Newton iterations: GMRES " << g.newton_its << ", LU " << l.newton_its
@@ -1003,7 +1008,7 @@ TEST_CASE("The LU local preconditioner takes a flux law's block gradient",
 }
 
 TEST_CASE("A frozen flux law evaluates the same from every thread",
-          "[DarcyForm][Reconstruction][Threaded]")
+          "[MixedSystemForm][Reconstruction][Threaded]")
 {
    // FrozenDualFluxCoefficient is one instance per Reconstruct(), shared by
    // every thread of the threaded element loop. Its Eval() wrote mutable
@@ -1015,7 +1020,7 @@ TEST_CASE("A frozen flux law evaluates the same from every thread",
 #if !defined(MFEM_USE_OPENMP) || !defined(MFEM_THREAD_SAFE)
    WARN("needs MFEM_USE_OPENMP and MFEM_THREAD_SAFE; skipped");
 #else
-   using namespace darcy_reconstruction;
+   using namespace mixed_system_reconstruction;
 
    Mesh mesh = Mesh::MakeCartesian2D(16, 16, Element::QUADRILATERAL);
    const int NE = mesh.GetNE();
@@ -1106,9 +1111,9 @@ TEST_CASE("A frozen flux law evaluates the same from every thread",
  * itself in single at a meq box problem), which this suite cannot run.
  */
 TEST_CASE("A refined reconstruction agrees with the default to round-off",
-          "[DarcyForm][Reconstruction]")
+          "[MixedSystemForm][Reconstruction]")
 {
-   using namespace darcy_reconstruction;
+   using namespace mixed_system_reconstruction;
    const int dim = GENERATE(2, 3);
    const bool simplex = GENERATE(false, true);
    const int order = GENERATE(0, 1, 2);

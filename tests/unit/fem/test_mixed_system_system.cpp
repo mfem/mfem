@@ -14,7 +14,7 @@
 
 using namespace mfem;
 
-namespace darcy_system
+namespace mixed_system_system
 {
 
 // Several Darcy-like problems solved as one system, in the arrangement
@@ -64,7 +64,7 @@ const real_t QQ[NEQ][NEQ] = {{0.7, 0.3}, {-0.2, 0.5}};
 bool coupled = false;
 
 // The sign with which the potential mass block enters the assembled system.
-// DarcyForm's default is bsym = true, whose second row is -B u - Mp p. The
+// MixedSystemForm's default is bsym = true, whose second row is -B u - Mp p. The
 // value was fixed by measurement rather than read off the convention: with the
 // opposite sign the order study collapses to rate 0.53 instead of 2, which is
 // also the control showing this test is not vacuous. Note the hybridization
@@ -157,7 +157,7 @@ Result Solve(Mesh &mesh, int order, int neq, bool hybridize, int only = -1,
                             Ordering::byNODES);
    FiniteElementSpace fes_p(&mesh, &p_coll, neq, Ordering::byNODES);
 
-   DarcyForm darcy(&fes_u, &fes_p);
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
 
    std::vector<BilinearFormIntegrator *> mass(neq);
    std::vector<Coefficient *> ik(neq), kc(neq);
@@ -169,10 +169,10 @@ Result Solve(Mesh &mesh, int order, int neq, bool hybridize, int only = -1,
       mass[i] = dg ? (BilinearFormIntegrator *) new VectorMassIntegrator(*ik[i])
                 : (BilinearFormIntegrator *) new VectorFEMassIntegrator(*ik[i]);
    }
-   darcy.GetFluxMassForm()->AddDomainIntegrator(
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(
       new VectorBlockDiagonalIntegrator(mass));
 
-   MixedBilinearForm *Bform = darcy.GetFluxDivForm();
+   MixedBilinearForm *Bform = mixed_system.GetFluxDivForm();
    if (dg)
    {
       Bform->AddDomainIntegrator(
@@ -190,7 +190,7 @@ Result Solve(Mesh &mesh, int order, int neq, bool hybridize, int only = -1,
       {
          stab[i] = new HDGDiffusionIntegrator(*kc[i], td);
       }
-      darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
          new VectorBlockDiagonalIntegrator(stab));
    }
    else
@@ -216,7 +216,7 @@ Result Solve(Mesh &mesh, int order, int neq, bool hybridize, int only = -1,
    MatrixConstantCoefficient Qcoeff(Qm);
    if (coupled && only < 0)
    {
-      darcy.GetPotentialMassForm()->AddDomainIntegrator(
+      mixed_system.GetPotentialMassForm()->AddDomainIntegrator(
          new VectorMassIntegrator(Qcoeff));
    }
 
@@ -263,12 +263,12 @@ Result Solve(Mesh &mesh, int order, int neq, bool hybridize, int only = -1,
       // equation-outermost layout, so no block wrapper is needed here.
       if (dg)
       {
-         darcy.GetFluxRHS()->AddBdrFaceIntegrator(
+         mixed_system.GetFluxRHS()->AddBdrFaceIntegrator(
             new VectorBoundaryFluxLFIntegrator(natcoeff));
       }
       else
       {
-         darcy.GetFluxRHS()->AddBoundaryIntegrator(
+         mixed_system.GetFluxRHS()->AddBoundaryIntegrator(
             new VectorFEBoundaryFluxLFIntegrator(natcoeff));
       }
    }
@@ -286,10 +286,10 @@ Result Solve(Mesh &mesh, int order, int neq, bool hybridize, int only = -1,
       {
          bstab[i] = new HDGDiffusionIntegrator(*kc[i], td);
       }
-      darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      mixed_system.GetPotentialMassForm()->AddBdrFaceIntegrator(
          new VectorBlockDiagonalIntegrator(bstab), bdr_ess);
    }
-   darcy.GetPotentialRHS()->AddDomainIntegrator(
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(
       new VectorDomainLFIntegrator(gcoeff));
 
    Array<int> ess_flux_tdofs;
@@ -297,16 +297,16 @@ Result Solve(Mesh &mesh, int order, int neq, bool hybridize, int only = -1,
    FiniteElementSpace fes_t(&mesh, &trace_coll, neq, Ordering::byNODES);
    if (hybridize)
    {
-      darcy.EnableHybridization(
+      mixed_system.EnableHybridization(
          &fes_t,
          new VectorBlockDiagonalIntegrator(neq, new NormalTraceJumpIntegrator),
          ess_flux_tdofs);
-      if (ess_trace) { darcy.GetHybridization()->SetEssentialBC(bdr_ess); }
+      if (ess_trace) { mixed_system.GetHybridization()->SetEssentialBC(bdr_ess); }
    }
 
-   darcy.Assemble();
+   mixed_system.Assemble();
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
 
    OperatorPtr A;
@@ -328,7 +328,7 @@ Result Solve(Mesh &mesh, int order, int neq, bool hybridize, int only = -1,
       tr0.ProjectBdrCoefficient(pc, bdr_ess);
       X = tr0;
    }
-   darcy.FormLinearSystem(ess_flux_tdofs, x, A, X, B, true);
+   mixed_system.FormLinearSystem(ess_flux_tdofs, x, A, X, B, true);
 
    Result res;
    res.solved_size = X.Size();
@@ -357,7 +357,7 @@ Result Solve(Mesh &mesh, int order, int neq, bool hybridize, int only = -1,
       REQUIRE(solver.GetConverged());
    }
 
-   darcy.RecoverFEMSolution(X, x);
+   mixed_system.RecoverFEMSolution(X, x);
 
    GridFunction u_h(&fes_u, x.GetBlock(0));
    GridFunction p_h(&fes_p, x.GetBlock(1));
@@ -397,10 +397,10 @@ Result Solve(Mesh &mesh, int order, int neq, bool hybridize, int only = -1,
    return res;
 }
 
-} // namespace darcy_system
+} // namespace mixed_system_system
 
 TEST_CASE("An off-diagonal block integrator places exactly one block",
-          "[DarcyForm][System]")
+          "[MixedSystemForm][System]")
 {
    // VectorBlockDiagonalIntegrator can only replicate down the diagonal, so it
    // cannot express a coupling between different fields of a system.
@@ -465,7 +465,7 @@ TEST_CASE("An off-diagonal block integrator places exactly one block",
 }
 
 TEST_CASE("An HDG face block wrapper handles unequal field counts",
-          "[DarcyForm][DarcyHybridization][System][HDG]")
+          "[MixedSystemForm][MixedSystemHybridization][System][HDG]")
 {
    // VectorBlockDiagonalIntegrator infers one multiplicity for every space, so
    // it cannot describe a potential space with more fields than the trace
@@ -473,7 +473,7 @@ TEST_CASE("An HDG face block wrapper handles unequal field counts",
    // stabilization. VectorBlockDiagonalHDGIntegrator is told both counts.
    //
    // What is checked is that each stabilized field's block lands where
-   // DarcyHybridization will look for it -- element 1's fields, then element
+   // MixedSystemHybridization will look for it -- element 1's fields, then element
    // 2's, then the trace's -- and that the unstabilized potential field is
    // left untouched.
    const int order = GENERATE(0, 1, 2);
@@ -522,7 +522,7 @@ TEST_CASE("An HDG face block wrapper handles unequal field counts",
    REQUIRE(elmat.Height() == tot);
    REQUIRE(elmat.Width() == tot);
 
-   // Group offsets, in the order DarcyHybridization slices them.
+   // Group offsets, in the order MixedSystemHybridization slices them.
    const int gdof[3] = {n1, n2, nt};
    const int gmul[3] = {n_pot, n_pot, n_tr};
    int goff[3] = {0, 0, 0}, soff[3] = {0, 0, 0};
@@ -570,9 +570,9 @@ TEST_CASE("An HDG face block wrapper handles unequal field counts",
 }
 
 TEST_CASE("A block-diagonal Darcy system reproduces its equations one by one",
-          "[DarcyForm][DarcyHybridization][System]")
+          "[MixedSystemForm][MixedSystemHybridization][System]")
 {
-   using namespace darcy_system;
+   using namespace mixed_system_system;
 
    // The first question about "systems of equations": does the vdim > 1 path
    // solve each equation as it would be solved alone? The conductivities and
@@ -611,11 +611,11 @@ TEST_CASE("A block-diagonal Darcy system reproduces its equations one by one",
 }
 
 TEST_CASE("A Darcy system hybridizes to the same solution as the block solve",
-          "[DarcyForm][DarcyHybridization][System]")
+          "[MixedSystemForm][MixedSystemHybridization][System]")
 {
-   using namespace darcy_system;
+   using namespace mixed_system_system;
 
-   // RT only. DarcyForm::Assemble assembles the potential faces through
+   // RT only. MixedSystemForm::Assemble assembles the potential faces through
    // AssemblePotHDGFaces when hybridization is on and AssemblePotLDGFaces
    // when it is off, so for a DG flux the two are not the same operator and
    // there is nothing here to compare. The equivalence is a property of the
@@ -639,9 +639,9 @@ TEST_CASE("A Darcy system hybridizes to the same solution as the block solve",
 }
 
 TEST_CASE("A Darcy system converges at the design order",
-          "[DarcyForm][DarcyHybridization][System]")
+          "[MixedSystemForm][MixedSystemHybridization][System]")
 {
-   using namespace darcy_system;
+   using namespace mixed_system_system;
 
    const int order = GENERATE(0, 1, 2);
    const Form form = GENERATE(Form::RT, Form::DG);
@@ -670,9 +670,9 @@ TEST_CASE("A Darcy system converges at the design order",
 }
 
 TEST_CASE("A Darcy system with cross-equation coupling",
-          "[DarcyForm][DarcyHybridization][System]")
+          "[MixedSystemForm][MixedSystemHybridization][System]")
 {
-   using namespace darcy_system;
+   using namespace mixed_system_system;
 
    // Block-diagonal replication is not a system in any interesting sense: the
    // equations never speak to each other. This adds a dense neq x neq

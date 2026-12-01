@@ -118,7 +118,7 @@ class MixedConductionNLFIntegrator : public BlockNonlinearFormIntegrator
 
        This integrator is on the element-local hot path: MultNL() and
        NPCResidual()/NPCGradient() reach it through
-       DarcyHybridization::ConstructGrad() and LocalResidual(), once per
+       MixedSystemHybridization::ConstructGrad() and LocalResidual(), once per
        element per residual or Jacobian evaluation. Threading that loop
        therefore needs these to be per-thread, and MFEM's convention for that
        is to hold them as members only when MFEM_THREAD_SAFE is off and to
@@ -269,7 +269,7 @@ public:
     whose two-argument FiniteElementSpace::GetElementDofs() writes the space's
     shared one. So one instance can serve every thread of a threaded element
     loop, and what a caller promises with
-    DarcyHybridization::SetIntegratorsThreadSafe() about it is only that
+    MixedSystemHybridization::SetIntegratorsThreadSafe() about it is only that
     @a fun's own callbacks are reentrant. The value is GetValue()'s (one
     field) or GetVectorValue()'s (several) to the bit.
 
@@ -309,7 +309,7 @@ public:
     vanishes with the flux -- LinearDiffusionFlux, FunctionDiffusionFlux -- it
     is identically zero.
 
-    DarcyForm::Reconstruct() takes it as the local problem's flux right-hand
+    MixedSystemForm::Reconstruct() takes it as the local problem's flux right-hand
     side, negated, beside the frozen mass: the flux row of the residual is
     `(dual flux, v)` added like a mass, so moving g across gives `-(g, v)`.
 

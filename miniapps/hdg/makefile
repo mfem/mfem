@@ -1,4 +1,4 @@
-# Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+# Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 # at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 # LICENSE and NOTICE for details. LLNL-CODE-806117.
 #
@@ -44,7 +44,7 @@ endif
 all: $(MINIAPPS)
 
 # Rules for building the miniapps
-HDG_DEPS = darcyop
+HDG_DEPS = mixed_system_op
 
 %: $(SRC)%.cpp $(MFEM_LIB_FILE) $(CONFIG_MK) $(HDG_DEPS).o
 	$(MFEM_CXX) $(MFEM_FLAGS) -c $(<)

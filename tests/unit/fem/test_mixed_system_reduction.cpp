@@ -14,10 +14,10 @@
 
 using namespace mfem;
 
-namespace darcy_reduction
+namespace mixed_system_reduction
 {
 
-// Same mixed Darcy problem as test_darcy_hybridization.cpp:
+// Same mixed Darcy problem as test_mixed_system_hybridization.cpp:
 //
 //    k u + grad p = f
 //      - div u    = g
@@ -34,7 +34,7 @@ namespace darcy_reduction
 // What is checked is an algebraic identity that holds for any right-hand side:
 // eliminating one block of unknowns locally must not change the discrete
 // solution of the other. So no exact solution is compared against here; that
-// is test_darcy_hybridization.cpp's job.
+// is test_mixed_system_hybridization.cpp's job.
 
 real_t pExact(const Vector &x)
 {
@@ -76,30 +76,33 @@ Result SolveRT(Mesh &mesh, int order, Reduction red)
    });
    FunctionCoefficient gcoeff(gExact), natcoeff(pNatural);
 
-   DarcyForm darcy(&fes_u, &fes_p);
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorFEMassIntegrator(k));
-   darcy.GetFluxDivForm()->AddDomainIntegrator(new VectorFEDivergenceIntegrator);
-   darcy.GetPotentialMassForm()->AddDomainIntegrator(new MassIntegrator(a));
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorFEMassIntegrator(
+                                                          k));
+   mixed_system.GetFluxDivForm()->AddDomainIntegrator(new
+                                                      VectorFEDivergenceIntegrator);
+   mixed_system.GetPotentialMassForm()->AddDomainIntegrator(new MassIntegrator(a));
 
-   LinearForm *fform = darcy.GetFluxRHS();
+   LinearForm *fform = mixed_system.GetFluxRHS();
    fform->AddDomainIntegrator(new VectorFEDomainLFIntegrator(fcoeff));
    fform->AddBoundaryIntegrator(new VectorFEBoundaryFluxLFIntegrator(natcoeff));
-   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(gcoeff));
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(
+                                                          gcoeff));
 
    Array<int> ess_flux_tdofs;
    if (red == Reduction::Potential)
    {
-      darcy.EnablePotentialReduction(ess_flux_tdofs);
+      mixed_system.EnablePotentialReduction(ess_flux_tdofs);
    }
 
-   darcy.Assemble();
+   mixed_system.Assemble();
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
 
    OperatorPtr A;
    Vector X, B;
-   darcy.FormLinearSystem(ess_flux_tdofs, x, A, X, B, true);
+   mixed_system.FormLinearSystem(ess_flux_tdofs, x, A, X, B, true);
 
    Result res;
    res.solved_size = X.Size();
@@ -112,7 +115,7 @@ Result SolveRT(Mesh &mesh, int order, Reduction red)
    solver.Mult(B, X);
    REQUIRE(solver.GetConverged());
 
-   darcy.RecoverFEMSolution(X, x);
+   mixed_system.RecoverFEMSolution(X, x);
 
    res.u = x.GetBlock(0);
    res.p = x.GetBlock(1);
@@ -139,30 +142,32 @@ Result SolveBRT(Mesh &mesh, int order, bool reduce_flux)
    });
    FunctionCoefficient gcoeff(gExact), natcoeff(pNatural);
 
-   DarcyForm darcy(&fes_u, &fes_p);
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorFEMassIntegrator(k));
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorFEMassIntegrator(
+                                                          k));
 
-   MixedBilinearForm *bVarf = darcy.GetFluxDivForm();
+   MixedBilinearForm *bVarf = mixed_system.GetFluxDivForm();
    bVarf->AddDomainIntegrator(new VectorFEDivergenceIntegrator);
    bVarf->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.)));
 
-   LinearForm *fform = darcy.GetFluxRHS();
+   LinearForm *fform = mixed_system.GetFluxRHS();
    fform->AddDomainIntegrator(new VectorFEDomainLFIntegrator(fcoeff));
    fform->AddBdrFaceIntegrator(new VectorFEBoundaryFluxLFIntegrator(natcoeff));
-   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(gcoeff));
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(
+                                                          gcoeff));
 
    Array<int> ess_flux_tdofs;
-   if (reduce_flux) { darcy.EnableFluxReduction(); }
+   if (reduce_flux) { mixed_system.EnableFluxReduction(); }
 
-   darcy.Assemble();
+   mixed_system.Assemble();
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
 
    OperatorPtr A;
    Vector X, B;
-   darcy.FormLinearSystem(ess_flux_tdofs, x, A, X, B, true);
+   mixed_system.FormLinearSystem(ess_flux_tdofs, x, A, X, B, true);
 
    Result res;
    res.solved_size = X.Size();
@@ -176,19 +181,19 @@ Result SolveBRT(Mesh &mesh, int order, bool reduce_flux)
    solver.Mult(B, X);
    REQUIRE(solver.GetConverged());
 
-   darcy.RecoverFEMSolution(X, x);
+   mixed_system.RecoverFEMSolution(X, x);
 
    res.u = x.GetBlock(0);
    res.p = x.GetBlock(1);
    return res;
 }
 
-} // namespace darcy_reduction
+} // namespace mixed_system_reduction
 
 TEST_CASE("Potential reduction reproduces the monolithic mixed solve",
-          "[DarcyForm][DarcyReduction]")
+          "[MixedSystemForm][MixedSystemReduction]")
 {
-   using namespace darcy_reduction;
+   using namespace mixed_system_reduction;
 
    // Eliminating the block-diagonal potential mass block element by element is
    // exact arithmetic, so the recovered solution must agree with the unreduced
@@ -215,9 +220,9 @@ TEST_CASE("Potential reduction reproduces the monolithic mixed solve",
 }
 
 TEST_CASE("Flux reduction reproduces the monolithic broken-RT solve",
-          "[DarcyForm][DarcyReduction][BrokenRT]")
+          "[MixedSystemForm][MixedSystemReduction][BrokenRT]")
 {
-   using namespace darcy_reduction;
+   using namespace mixed_system_reduction;
 
    // The mirror image of the potential reduction: with a broken flux space the
    // flux mass block is block-diagonal, so it is the flux that can be

@@ -216,7 +216,7 @@ void HDGPotentialPostprocessor::Compute(GridFunction &p_s) const
       //
       // At neq == 1 this is the identical call the loop made. Above it, it is
       // one dgetrs of neq columns instead of neq of one -- the same reason
-      // DarcyHybridization blocks its condensation solves over an element's
+      // MixedSystemHybridization blocks its condensation solves over an element's
       // faces.
       for (int e = 0; e < neq; e++)
       {

@@ -14,7 +14,7 @@
 
 using namespace mfem;
 
-namespace darcy_nullmode
+namespace mixed_system_nullmode
 {
 
 // A pure-Neumann Darcy problem on the unit square:
@@ -150,21 +150,26 @@ NullResult SolveNeumann(int order, int n, Pin pin, real_t eps = 1e-6,
    FunctionCoefficient gcoeff(gExact), pcoeff(pExact);
    VectorFunctionCoefficient ucoeff(dim, uExact);
 
-   DarcyForm darcy(&fes_u, &fes_p);
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorFEMassIntegrator(one));
-   darcy.GetFluxDivForm()->AddDomainIntegrator(new VectorFEDivergenceIntegrator);
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorFEMassIntegrator(
+                                                          one));
+   mixed_system.GetFluxDivForm()->AddDomainIntegrator(new
+                                                      VectorFEDivergenceIntegrator);
    if (pin == Pin::Mass)
    {
-      darcy.GetPotentialMassForm()->AddDomainIntegrator(new MassIntegrator(epsc));
+      mixed_system.GetPotentialMassForm()->AddDomainIntegrator(new MassIntegrator(
+                                                                  epsc));
    }
-   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(gcoeff));
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(
+                                                          gcoeff));
    ConstantCoefficient bad(incompat);
    if (incompat != 0.0)
    {
       // int g must vanish for a pure-Neumann problem to have a solution at
       // all. Adding a constant to g breaks that, and the trace system becomes
       // singular *and inconsistent* rather than singular and consistent.
-      darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(bad));
+      mixed_system.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(
+                                                             bad));
    }
 
    // Pure Neumann: every boundary flux dof is essential, and du/dn = 0 makes
@@ -176,15 +181,15 @@ NullResult SolveNeumann(int order, int n, Pin pin, real_t eps = 1e-6,
 
    DG_Interface_FECollection trace_coll(order, dim);
    FiniteElementSpace fes_t(&mesh, &trace_coll);
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(),
-                             ess_flux_tdofs);
-   darcy.Assemble();
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(),
+                                    ess_flux_tdofs);
+   mixed_system.Assemble();
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
    OperatorPtr A;
    Vector X, B;
-   darcy.FormLinearSystem(ess_flux_tdofs, x, A, X, B, true);
+   mixed_system.FormLinearSystem(ess_flux_tdofs, x, A, X, B, true);
 
    NullResult res;
    res.size = X.Size();
@@ -234,7 +239,7 @@ NullResult SolveNeumann(int order, int n, Pin pin, real_t eps = 1e-6,
    res.converged = gmres.GetConverged();
    res.resid = gmres.GetFinalNorm();
 
-   darcy.RecoverFEMSolution(X, x);
+   mixed_system.RecoverFEMSolution(X, x);
 
    GridFunction u_h(&fes_u, x.GetBlock(0));
    GridFunction p_h(&fes_p, x.GetBlock(1));
@@ -259,16 +264,16 @@ NullResult SolveNeumann(int order, int n, Pin pin, real_t eps = 1e-6,
    return res;
 }
 
-} // namespace darcy_nullmode
+} // namespace mixed_system_nullmode
 
 
 
 
 
 TEST_CASE("A compatible pure-Neumann problem does not need its constant pinned",
-          "[DarcyForm][DarcyHybridization]")
+          "[MixedSystemForm][MixedSystemHybridization]")
 {
-   using namespace darcy_nullmode;
+   using namespace mixed_system_nullmode;
 
    // The trace system really is singular, and the constant really is its null
    // vector -- so this is not a case that avoids the question by accident.
@@ -317,9 +322,9 @@ TEST_CASE("A compatible pure-Neumann problem does not need its constant pinned",
 }
 
 TEST_CASE("Pinning the constant with a mass costs accuracy, not iterations",
-          "[DarcyForm][DarcyHybridization]")
+          "[MixedSystemForm][MixedSystemHybridization]")
 {
-   using namespace darcy_nullmode;
+   using namespace mixed_system_nullmode;
 
    // What the small mass does is perturb the operator by eps, so the error
    // floors at O(eps) and the rate collapses once that floor rises above the
@@ -359,9 +364,9 @@ TEST_CASE("Pinning the constant with a mass costs accuracy, not iterations",
 }
 
 TEST_CASE("Incompatible data, not the null mode, is what breaks the solve",
-          "[DarcyForm][DarcyHybridization]")
+          "[MixedSystemForm][MixedSystemHybridization]")
 {
-   using namespace darcy_nullmode;
+   using namespace mixed_system_nullmode;
 
    // int g must vanish for a pure-Neumann problem to have a solution. Break
    // that and the trace system goes from singular-and-consistent to

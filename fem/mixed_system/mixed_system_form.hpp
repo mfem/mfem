@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -9,23 +9,24 @@
 // terms of the BSD-3 license. We welcome feedback and contributions, see file
 // CONTRIBUTING.md for details.
 
-#ifndef MFEM_DARCYFORM
-#define MFEM_DARCYFORM
+#ifndef MFEM_MIXED_SYSTEM_FORM
+#define MFEM_MIXED_SYSTEM_FORM
 
 #include "../../config/config.hpp"
 #include "../bilinearform.hpp"
 #include "../nonlinearform.hpp"
-#include "darcyreduction.hpp"
-#include "darcyhybridization.hpp"
+#include "mixed_system_reduction.hpp"
+#include "mixed_system_hybridization.hpp"
 
 namespace mfem
 {
 
 class FrozenDualFluxCoefficient;
 
-/// Block bilinear form for Darcy-like mixed systems
-/** Class DarcyForm represents mixed systems with (anti)symmetric weak form
-    common for parabolic and elliptic problems. They can be written as:
+/// Block bilinear form for mixed systems
+/** Class MixedSystemForm represents a mixed system with (anti)symmetric weak
+    form structure common for parabolic and elliptic problems. It can be written
+    as the following block system (not necessarily symmetric):
     \verbatim
         ┌        ┐┌   ┐   ┌    ┐
         | Mu ±Bᵀ || u | _ | bu |
@@ -40,10 +41,10 @@ class FrozenDualFluxCoefficient;
     respectively. The r.h.s terms can be constructed internally or
     provided externally (see FormLinearSystem()).
 
-    The sign convention of the system is chosen in the constructor DarcyForm().
-    Given the set of the forms (Mu, B, Mp), either a symmetric system without
-    a sign change (#bsym == false) or with a flipped sign (#bsym == true) is
-    formed respectively:
+    The sign convention of the system is chosen in the constructor
+    MixedSystemForm(). Given the set of the forms (Mu, B, Mp), either a
+    symmetric system without a sign change (#bsym == false) or with a flipped
+    sign (#bsym == true) is formed respectively:
     \verbatim
         ┌       ┐        ┌        ┐
         | Mu Bᵀ |        | Mu -Bᵀ |
@@ -61,14 +62,14 @@ class FrozenDualFluxCoefficient;
     variables and the r.h.s terms are packed together in BlockVector%s
     (with offsets obtained through GetOffsets()).
 
-    A notable feature of DarcyForm is the capability to perform algebraic
+    A notable feature of MixedSystemForm is the capability to perform algebraic
     reduction or hybridization of the system. To reduce the system by
     elimination of discontinuous fluxes, use EnableFluxReduction(). Similarly,
     elimination of potentials (without face integrators) is triggered by
     EnablePotentialReduction() before the assembling process. Alternatively,
     the system can be hybridized in terms of the total flux by
     EnableHybridization(), reducing the system to the trace unknowns through
-    DarcyHybridization. In any case, the reductions are performed in
+    MixedSystemHybridization. In any case, the reductions are performed in
     FormSystemMatrix() or FormLinearSystem(), where the original set of the
     quantities (flux and potential) is recovered though RecoverFEMSolution().
 
@@ -96,9 +97,9 @@ class FrozenDualFluxCoefficient;
     ReconstructTotalFlux(). The second step is reconstruction of the fluxes
     and potentials with the increased polynomial order through
     ReconstructFluxAndPot(). Both steps are combined in Reconstruct(). Refer
-    to DarcyHybridization for more detailed explanation of the process.
+    to MixedSystemHybridization for more detailed explanation of the process.
  */
-class DarcyForm : public Operator
+class MixedSystemForm : public Operator
 {
 protected:
    Array<int> offsets;      ///< block offsets (VDOFs)
@@ -107,7 +108,7 @@ protected:
    FiniteElementSpace *fes_u;   ///< flux FE space
    FiniteElementSpace *fes_p;   ///< potential FE space
 
-   bool bsym;   ///< sign convention, see DarcyForm()
+   bool bsym;   ///< sign convention, see MixedSystemForm()
 
    std::unique_ptr<BilinearForm> M_u;       ///< flux mass form
    std::unique_ptr<BilinearForm> M_p;       ///< potential mass form
@@ -131,8 +132,8 @@ protected:
    std::unique_ptr<BlockVector> block_b;    ///< block r.h.s.
    mutable std::unique_ptr<BlockOperator> block_grad;
 
-   std::unique_ptr<DarcyReduction> reduction;           ///< reduction
-   std::unique_ptr<DarcyHybridization> hybridization;   ///< hybridization
+   std::unique_ptr<MixedSystemReduction> reduction;           ///< reduction
+   std::unique_ptr<MixedSystemHybridization> hybridization;   ///< hybridization
 
    /// Indicates the Mesh::sequence corresponding to the current state
    long sequence = -1;
@@ -144,8 +145,8 @@ protected:
        integrator refers to it. */
    mutable std::unique_ptr<MatrixCoefficient> Mu_nl_coeff;
 
-   /// The DarcyForm of the reconstructed super-convergent system
-   mutable std::unique_ptr<DarcyForm> reconstruction;
+   /// The MixedSystemForm of the reconstructed super-convergent system
+   mutable std::unique_ptr<MixedSystemForm> reconstruction;
 
    /** @brief The potential mass integrators of a non-linear form, to be frozen
        at the computed potential by the reconstruction below.
@@ -158,7 +159,7 @@ protected:
    void UpdateOffsetsAndSize();
    void UpdateTOffsetsAndSize();
    void EnableReduction(const Array<int> &ess_flux_tdof_list,
-                        DarcyReduction *reduction);
+                        MixedSystemReduction *reduction);
 
    /** @brief Assemble the boundary face integrators of the flux mass form into
        the hybridized element blocks.
@@ -189,9 +190,9 @@ protected:
    /** The local problems, on this, the enriched form. @a frozen is the law the
        flux mass was frozen from, if it was: its value at zero flux is the
        flux right-hand side (see FrozenDualFluxOffsetCoefficient). */
-   void ReconstructFluxAndPot(const DarcyHybridization &h, const GridFunction &pc,
-                              const GridFunction &ut, GridFunction &u, GridFunction &p,
-                              GridFunction &tr,
+   void ReconstructFluxAndPot(const MixedSystemHybridization &h,
+                              const GridFunction &pc, const GridFunction &ut,
+                              GridFunction &u, GridFunction &p, GridFunction &tr,
                               const Array<NonlinearFormIntegrator*> *Mp_nl = NULL,
                               const FrozenDualFluxCoefficient *frozen = NULL) const;
 
@@ -199,13 +200,13 @@ public:
    friend class Gradient;
    class Gradient : public Operator
    {
-      const DarcyForm &p;
+      const MixedSystemForm &p;
       const Operator &G;
       mutable std::unique_ptr<BlockOperator> block_grad;
       mutable std::array<std::array<std::unique_ptr<SparseMatrix>,2>,2> smats;
 
    public:
-      Gradient(const DarcyForm &p, const Vector &x)
+      Gradient(const MixedSystemForm &p, const Vector &x)
          : Operator(p.Width()), p(p), G(p.Mnl->GetGradient(x)) { }
 
       void Mult(const Vector &x, Vector &y) const override;
@@ -220,8 +221,8 @@ public:
                             flips the sign of B and Mp to obtain a symmetric
                             system with -Bᵀ in the flux equation
     */
-   DarcyForm(FiniteElementSpace *fes_u, FiniteElementSpace *fes_p,
-             bool bsymmetrize = true);
+   MixedSystemForm(FiniteElementSpace *fes_u, FiniteElementSpace *fes_p,
+                   bool bsymmetrize = true);
 
    /// Get VDOF block offsets
    inline const Array<int>& GetOffsets() const { return offsets; }
@@ -263,11 +264,11 @@ public:
        gradient, and every size and norm still looks right.
 
        The route afterwards is
-       DarcyHybridization::SetPotMassNonlinearIntegrator(), which is public
+       MixedSystemHybridization::SetPotMassNonlinearIntegrator(), which is public
        and which Reset() does NOT clear, so it survives the
        Update() / Assemble() / Finalize() cycle a re-assembling caller needs.
        NPC callers are the whole affected population, because NPC lives on the
-       hybridization: a DAE operator wrapping a DarcyForm is handed one that
+       hybridization: a DAE operator wrapping a MixedSystemForm is handed one that
        is already hybridized and cannot go back. */
    NonlinearForm *GetPotentialMassNonlinearForm();
    const NonlinearForm *GetPotentialMassNonlinearForm() const { return Mnl_p.get(); }
@@ -312,7 +313,7 @@ public:
        OWN BlockVector MUST SyncAliasMemory() AFTERWARDS. The hybridized
        routines are host loops over raw pointers, and
 
-           rhs.GetBlock(1) += *darcy.GetPotentialRHS();
+           rhs.GetBlock(1) += *mixed_system.GetPotentialRHS();
 
        is a DEVICE operation on an alias of @a rhs: it leaves the result in
        that alias's device buffer, and the second view a caller builds to pass
@@ -324,7 +325,7 @@ public:
        `hostvalid=1 devvalid=0` on the very block whose host buffer is zeros,
        so neither a HostRead() nor a guard can catch it.
 
-           rhs.GetBlock(1) += *darcy.GetPotentialRHS();
+           rhs.GetBlock(1) += *mixed_system.GetPotentialRHS();
            rhs.GetBlock(1).SyncAliasMemory(rhs);      // <-- and this
 
        Assemble() already does exactly this for the form's own b_u and b_p.
@@ -352,28 +353,28 @@ public:
    AssemblyLevel GetAssemblyLevel() const { return assembly; }
 
    /// Enable flux reduction
-   /** For details see the description for class DarcyFluxReduction. This
+   /** For details see the description for class MixedSystemFluxReduction. This
        method should be called before assembly. */
    void EnableFluxReduction();
 
    /// Enable potential reduction
-   /** For details see the description for class DarcyPotentialReduction. This
-       method should be called before assembly. */
+   /** For details see the description for class MixedSystemPotentialReduction.
+       This method should be called before assembly. */
    void EnablePotentialReduction(const Array<int> &ess_flux_tdof_list);
 
    /// Get the applied reduction
    /** @see EnableFluxReduction() and EnablePotentialReduction() */
-   DarcyReduction *GetReduction() const { return reduction.get(); }
+   MixedSystemReduction *GetReduction() const { return reduction.get(); }
 
    /// Enable hybridization
-   /** For details see the description for class DarcyHybridization. This
+   /** For details see the description for class MixedSystemHybridization. This
        method should be called before assembly. */
    void EnableHybridization(FiniteElementSpace *constr_space,
                             BilinearFormIntegrator *constr_flux_integ,
                             const Array<int> &ess_flux_tdof_list);
 
    /// Get the applied hybridization
-   DarcyHybridization *GetHybridization() const { return hybridization.get(); }
+   MixedSystemHybridization *GetHybridization() const { return hybridization.get(); }
 
    /// Assembles the form i.e. sums over all integrators
    /** All bilinear forms are assembled internally, including the right-hand-
@@ -412,12 +413,12 @@ public:
        load on the trace (in trace true dofs) and the reduction of @a b is
        ADDED to them; otherwise it is resized and zeroed first. That is how a
        trace-space LinearForm, such as a Neumann condition, enters the system:
-       miniapps/hdg/darcyop.cpp assembles one into @a B before calling. The
+       miniapps/hdg/mixed_system_op.cpp assembles one into @a B before calling. The
        consequence is that a second call on the same @a B returns the sum of
        both reductions, so a caller re-forming the system for a new load
        passes @a B empty or zeroed. On the nonlinear route the reduction adds
        nothing and @a B is left as passed. See
-       DarcyHybridization::ReduceRHS(). With reduction, or with no
+       MixedSystemHybridization::ReduceRHS(). With reduction, or with no
        transformation, @a B is overwritten.
 
        After solving the linear system, the finite element solution @a x can be
@@ -614,9 +615,9 @@ public:
    virtual void Update();
 
    /// Destroys the form.
-   virtual ~DarcyForm() = default;
+   virtual ~MixedSystemForm() = default;
 };
 
-}
+} // namespace mfem
 
-#endif
+#endif // MFEM_MIXED_SYSTEM_FORM

@@ -14,7 +14,7 @@
 
 using namespace mfem;
 
-namespace darcy_nl_mms
+namespace mixed_system_nl_mms
 {
 
 // A manufactured solution for a *coupled nonlinear* Darcy system, and the
@@ -32,7 +32,7 @@ namespace darcy_nl_mms
 //
 //     D(p) u + grad p = 0,      -div u_e = g_e,
 //
-// which is what DarcyForm assembles: MixedFluxFunction::ComputeDualFlux
+// which is what MixedSystemForm assembles: MixedFluxFunction::ComputeDualFlux
 // returns D(p) u, and D is a *resistivity*. Writing the manufactured solution
 // against D directly would need u = -D(p)^{-1} grad p and the divergence of
 // that, so instead the conductivity K is the thing chosen -- a nonlinear,
@@ -46,7 +46,7 @@ namespace darcy_nl_mms
 
 constexpr int NEQ = 2;
 
-/// Which mixed space the flux lives in, as in test_darcy_system.cpp. RT is
+/// Which mixed space the flux lives in, as in test_mixed_system_system.cpp. RT is
 /// the hybridized mixed method, with no face stabilization; DG is the fully
 /// discontinuous one, where the faces carry an explicit tau.
 enum class Form { RT, DG };
@@ -69,7 +69,7 @@ enum class Form { RT, DG };
 /// So tau of the size of kappa, and the flux is what pays for getting it
 /// wrong in either direction: too small and it never reaches its order, too
 /// large and k=0 starts to lock, which is the same trade the linear study in
-/// test_darcy_system.cpp found. A per-variable tau tracking each equation's
+/// test_mixed_system_system.cpp found. A per-variable tau tracking each equation's
 /// own conductivity, (1, 2) against the scalar 1, moved nothing measurably --
 /// the magnitude is what matters here, not the ratio.
 ///
@@ -308,7 +308,7 @@ struct Result
 
 /// Everything one solve needs, kept alive together so that a test can reach
 /// the reduced operator and not only the errors. The arrangement is the one
-/// test_darcy_system.cpp uses for the linear problem, with the linear flux
+/// test_mixed_system_system.cpp uses for the linear problem, with the linear flux
 /// mass and face stabilization replaced by MixedConductionNLFIntegrator; the
 /// boundary treatment -- Dirichlet data entering weakly through the flux
 /// equation's natural term, no boundary stabilization -- is unchanged from
@@ -333,7 +333,7 @@ class System
    FiniteElementSpace fes_u, fes_p, fes_t;
    MMSFlux flux;
    VectorFunctionCoefficient natcoeff, gcoeff;
-   DarcyForm darcy;
+   MixedSystemForm mixed_system;
    Array<int> ess;
    BlockVector x;
 
@@ -351,13 +351,13 @@ public:
         ess_trace(dg), bdr_ess(mesh.bdr_attributes.Max()),
         flux(dim),
         natcoeff(neq, pNatural), gcoeff(neq, gExact),
-        darcy(&fes_u, &fes_p)
+        mixed_system(&fes_u, &fes_p)
    {
       bdr_ess = 1;
-      BlockNonlinearForm *Mnl = darcy.GetBlockNonlinearForm();
+      BlockNonlinearForm *Mnl = mixed_system.GetBlockNonlinearForm();
       Mnl->AddDomainIntegrator(new MixedConductionNLFIntegrator(flux));
 
-      MixedBilinearForm *Bform = darcy.GetFluxDivForm();
+      MixedBilinearForm *Bform = mixed_system.GetFluxDivForm();
       if (dg)
       {
          // tau enters as beta times TauVar(e): one scalar per variable, all
@@ -382,7 +382,7 @@ public:
 
       if (!ess_trace)
       {
-         darcy.GetFluxRHS()->AddBoundaryIntegrator(
+         mixed_system.GetFluxRHS()->AddBoundaryIntegrator(
             new VectorFEBoundaryFluxLFIntegrator(natcoeff));
       }
       else
@@ -400,22 +400,22 @@ public:
          bface->SetVariableStabilization(btaus);
          Mnl->AddBdrFaceIntegrator(bface, bdr_ess);
       }
-      darcy.GetPotentialRHS()->AddDomainIntegrator(
+      mixed_system.GetPotentialRHS()->AddDomainIntegrator(
          new VectorDomainLFIntegrator(gcoeff));
 
-      darcy.EnableHybridization(
+      mixed_system.EnableHybridization(
          &fes_t,
          new VectorBlockDiagonalIntegrator(neq, new NormalTraceJumpIntegrator),
          ess);
-      if (ess_trace) { darcy.GetHybridization()->SetEssentialBC(bdr_ess); }
+      if (ess_trace) { mixed_system.GetHybridization()->SetEssentialBC(bdr_ess); }
 
-      darcy.Assemble();
+      mixed_system.Assemble();
 
       // The element-local solves are nonlinear too, and get their own Newton.
-      darcy.GetHybridization()->SetLocalNLSolver(
-         DarcyHybridization::LSsolveType::Newton, 100, 1e-13, 1e-15, -1);
+      mixed_system.GetHybridization()->SetLocalNLSolver(
+         MixedSystemHybridization::LSsolveType::Newton, 100, 1e-13, 1e-15, -1);
 
-      x.Update(darcy.GetOffsets());
+      x.Update(mixed_system.GetOffsets());
       x = 0.0;
       if (ess_trace)
       {
@@ -425,7 +425,7 @@ public:
          tr0.ProjectBdrCoefficient(pc, bdr_ess);
          X = tr0;
       }
-      darcy.FormLinearSystem(ess, x, op, X, RHS, true);
+      mixed_system.FormLinearSystem(ess, x, op, X, RHS, true);
    }
 
    /// Newton to convergence, then the L2 errors against the exact fields.
@@ -449,7 +449,7 @@ public:
       newton.Mult(RHS, X);
       REQUIRE(newton.GetConverged());
 
-      darcy.RecoverFEMSolution(X, x);
+      mixed_system.RecoverFEMSolution(X, x);
 
       GridFunction u_h(&fes_u, x.GetBlock(0));
       GridFunction p_h(&fes_p, x.GetBlock(1));
@@ -478,9 +478,9 @@ Result Solve(Mesh &mesh, int order, Form form)
    return sys.Solve();
 }
 
-} // namespace darcy_nl_mms
+} // namespace mixed_system_nl_mms
 
-namespace darcy_nl_mms
+namespace mixed_system_nl_mms
 {
 
 // Superconvergent postprocessing.
@@ -490,7 +490,7 @@ namespace darcy_nl_mms
 // method.
 //
 // Two postprocessings now exist and they differ in what they generalise to.
-// DarcyForm::Reconstruct() is the richer one -- an enriched flux, potential
+// MixedSystemForm::Reconstruct() is the richer one -- an enriched flux, potential
 // and traces from one mixed local problem -- and it is still *scalar* only:
 // it asserts fes_p->GetVDim() == 1, and the kernel under it indexes the
 // potential and trace spaces without vdim and builds those enriched spaces
@@ -499,7 +499,7 @@ namespace darcy_nl_mms
 // general in vdim, because its local problems do not couple the equations and
 // it needs neither the trace space nor the hybridization -- only the computed
 // flux and potential. A system is postprocessed by that one; see
-// tests/unit/fem/test_darcy_postprocess.cpp.
+// tests/unit/fem/test_mixed_system_postprocess.cpp.
 //
 // What follows measures the richer reconstruction, so it is the same
 // manufactured problem reduced to one field.
@@ -560,7 +560,7 @@ PostResult SolvePost(Mesh &mesh, int order, Form form)
    FiniteElementSpace fes_p(&mesh, &p_coll);
    FiniteElementSpace fes_t(&mesh, &t_coll);
 
-   DarcyForm darcy(&fes_u, &fes_p);
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
 
    auto kinv  = [](const Vector &, real_t s) { return 1.0 / Kone(s); };
    auto dkinv = [](const Vector &, real_t s)
@@ -569,10 +569,10 @@ PostResult SolvePost(Mesh &mesh, int order, Form form)
    };
    FunctionDiffusionFlux flux(dim, kinv, dkinv);
 
-   darcy.GetBlockNonlinearForm()->AddDomainIntegrator(
+   mixed_system.GetBlockNonlinearForm()->AddDomainIntegrator(
       new MixedConductionNLFIntegrator(flux));
 
-   MixedBilinearForm *Bform = darcy.GetFluxDivForm();
+   MixedBilinearForm *Bform = mixed_system.GetFluxDivForm();
    ConstantCoefficient one(1.0);
    if (dg)
    {
@@ -582,7 +582,7 @@ PostResult SolvePost(Mesh &mesh, int order, Form form)
       // tau = td kappa / h with the coefficient one, so td = TAU h is a fixed
       // tau of TAU, as in the linear study.
       const real_t td = TAU * mesh.GetElementSize(0);
-      darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
          new HDGDiffusionIntegrator(one, td));
    }
    else
@@ -596,26 +596,27 @@ PostResult SolvePost(Mesh &mesh, int order, Form form)
 
    if (!ess_trace)
    {
-      darcy.GetFluxRHS()->AddBoundaryIntegrator(
+      mixed_system.GetFluxRHS()->AddBoundaryIntegrator(
          new VectorFEBoundaryFluxLFIntegrator(natcoeff));
    }
    else
    {
       Bform->AddBdrFaceIntegrator(
          new TransposeIntegrator(new DGNormalTraceIntegrator(-2.)), bdr_ess);
-      darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      mixed_system.GetPotentialMassForm()->AddBdrFaceIntegrator(
          new HDGDiffusionIntegrator(one, TAU * mesh.GetElementSize(0)), bdr_ess);
    }
-   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(gcoeff));
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(
+                                                          gcoeff));
 
    Array<int> ess;
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator, ess);
-   if (ess_trace) { darcy.GetHybridization()->SetEssentialBC(bdr_ess); }
-   darcy.Assemble();
-   darcy.GetHybridization()->SetLocalNLSolver(
-      DarcyHybridization::LSsolveType::Newton, 100, 1e-13, 1e-15, -1);
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator, ess);
+   if (ess_trace) { mixed_system.GetHybridization()->SetEssentialBC(bdr_ess); }
+   mixed_system.Assemble();
+   mixed_system.GetHybridization()->SetLocalNLSolver(
+      MixedSystemHybridization::LSsolveType::Newton, 100, 1e-13, 1e-15, -1);
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
 
    OperatorPtr op;
@@ -627,7 +628,7 @@ PostResult SolvePost(Mesh &mesh, int order, Form form)
       tr0.ProjectBdrCoefficient(pcoeff, bdr_ess);
       X = tr0;
    }
-   darcy.FormLinearSystem(ess, x, op, X, RHS, true);
+   mixed_system.FormLinearSystem(ess, x, op, X, RHS, true);
 
    GSSmoother prec;
    GMRESSolver lin;
@@ -650,7 +651,7 @@ PostResult SolvePost(Mesh &mesh, int order, Form form)
    if (ess_trace)
    {
       // The essential trace values must come out of Newton exactly as they
-      // went in. DarcyHybridization ignored SetEssentialBC entirely on the
+      // went in. MixedSystemHybridization ignored SetEssentialBC entirely on the
       // nonlinear path until the boundary treatment sweep -- see section 7 of
       // the roadmap -- so this is the check that the constraint is carried.
       GridFunction tr1(&fes_t);
@@ -670,11 +671,11 @@ PostResult SolvePost(Mesh &mesh, int order, Form form)
       REQUIRE(drift == 0.0);        // and Newton did not move it
    }
 
-   darcy.RecoverFEMSolution(X, x);
+   mixed_system.RecoverFEMSolution(X, x);
 
    // Postprocess. The spaces are built by the reconstruction itself.
    GridFunction ut, u_s, p_s, tr_s;
-   darcy.Reconstruct(x, X, ut, u_s, p_s, tr_s);
+   mixed_system.Reconstruct(x, X, ut, u_s, p_s, tr_s);
 
    GridFunction u_h(&fes_u, x.GetBlock(0));
    GridFunction p_h(&fes_p, x.GetBlock(1));
@@ -698,12 +699,12 @@ PostResult SolvePost(Mesh &mesh, int order, Form form)
    return res;
 }
 
-} // namespace darcy_nl_mms
+} // namespace mixed_system_nl_mms
 
 TEST_CASE("The manufactured coupled nonlinear solution is self-consistent",
-          "[DarcyForm][NonlinearDarcy][System]")
+          "[MixedSystemForm][NonlinearMixedSystem][System]")
 {
-   using namespace darcy_nl_mms;
+   using namespace mixed_system_nl_mms;
 
    // A convergence study is only as good as the solution it measures
    // against, and a manufactured source is the easiest thing in it to get
@@ -832,11 +833,11 @@ TEST_CASE("The manufactured coupled nonlinear solution is self-consistent",
 }
 
 TEST_CASE("The hybridized gradient does not depend on being asked twice",
-          "[DarcyForm][DarcyHybridization][NonlinearDarcy][System][HDG]")
+          "[MixedSystemForm][MixedSystemHybridization][NonlinearMixedSystem][System][HDG]")
 {
-   using namespace darcy_nl_mms;
+   using namespace mixed_system_nl_mms;
 
-   // DarcyHybridization keeps E, G and H in arrays that outlive one gradient
+   // MixedSystemHybridization keeps E, G and H in arrays that outlive one gradient
    // evaluation. H is reset at the top of GetGradient because it takes a
    // contribution from each side of a face and has to be accumulated; E and G
    // are not, because every writer in that file overwrites its own block --
@@ -884,9 +885,9 @@ TEST_CASE("The hybridized gradient does not depend on being asked twice",
 }
 
 TEST_CASE("A coupled nonlinear Darcy system converges at the design order",
-          "[DarcyForm][DarcyHybridization][NonlinearDarcy][System][HDG]")
+          "[MixedSystemForm][MixedSystemHybridization][NonlinearMixedSystem][System][HDG]")
 {
-   using namespace darcy_nl_mms;
+   using namespace mixed_system_nl_mms;
 
    const int order = GENERATE(0, 1, 2);
    const Form form = GENERATE(Form::RT, Form::DG);
@@ -896,7 +897,7 @@ TEST_CASE("A coupled nonlinear Darcy system converges at the design order",
                                      1.0, 1.0);
 
    // Four meshes, 2x2 to 16x16, with the rate taken between the two finest.
-   // The linear study in test_darcy_system.cpp found the coarsest pair still
+   // The linear study in test_mixed_system_system.cpp found the coarsest pair still
    // pre-asymptotic for the DG form, reading about 1.6 where 2 is wanted.
    std::vector<real_t> ep, eu;
    int its = 0;
@@ -918,9 +919,9 @@ TEST_CASE("A coupled nonlinear Darcy system converges at the design order",
 }
 
 TEST_CASE("Postprocessing lifts the potential a further order",
-          "[DarcyForm][DarcyHybridization][NonlinearDarcy][HDG]")
+          "[MixedSystemForm][MixedSystemHybridization][NonlinearMixedSystem][HDG]")
 {
-   using namespace darcy_nl_mms;
+   using namespace mixed_system_nl_mms;
 
    // The postprocessed potential is the quantity HDG is advertised for: it
    // should converge at k+2 where the solved one converges at k+1. Measured
@@ -1014,9 +1015,9 @@ TEST_CASE("Postprocessing lifts the potential a further order",
 }
 
 TEST_CASE("A source that ignores the conductivity's variation does not",
-          "[DarcyForm][DarcyHybridization][NonlinearDarcy][System][HDG]")
+          "[MixedSystemForm][MixedSystemHybridization][NonlinearMixedSystem][System][HDG]")
 {
-   using namespace darcy_nl_mms;
+   using namespace mixed_system_nl_mms;
 
    // The control. Drop the terms in g that exist only because K depends on
    // p -- differentiate as though the conductivity were locally frozen --
@@ -1046,7 +1047,7 @@ TEST_CASE("A source that ignores the conductivity's variation does not",
    REQUIRE(rate_p < 0.5);
 }
 
-namespace darcy_nl_mms
+namespace mixed_system_nl_mms
 {
 
 /** A hybridized nonlinear DG Darcy problem on a NONCONFORMING mesh, which is
@@ -1100,39 +1101,39 @@ NCNonlinearResult SolveNCNonlinear(int order)
    auto dkinv = [](const Vector &, real_t s) { return s; };
    FunctionDiffusionFlux flux(dim, kinv, dkinv);
 
-   DarcyForm darcy(&fes_q, &fes_p);
-   darcy.GetBlockNonlinearForm()->AddDomainIntegrator(
+   MixedSystemForm mixed_system(&fes_q, &fes_p);
+   mixed_system.GetBlockNonlinearForm()->AddDomainIntegrator(
       new MixedConductionNLFIntegrator(flux));
 
-   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    B->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
 
-   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+   mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
       new HDGDiffusionIntegrator(one, 0.5));
-   darcy.GetPotentialRHS()->AddDomainIntegrator(
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(
       new DomainLFIntegrator(gcoeff, 6, 12));
 
    Array<int> ess;
    DG_Interface_FECollection trace_coll(order, dim);
    FiniteElementSpace fes_t(&mesh, &trace_coll);
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
 
-   darcy.Assemble();
-   darcy.GetHybridization()->SetLocalNLSolver(
-      DarcyHybridization::LSsolveType::Newton, 100, 1e-13, 1e-15, -1);
+   mixed_system.Assemble();
+   mixed_system.GetHybridization()->SetLocalNLSolver(
+      MixedSystemHybridization::LSsolveType::Newton, 100, 1e-13, 1e-15, -1);
 
    NCNonlinearResult res;
    res.vsize = fes_t.GetVSize();
    res.tsize = fes_t.GetTrueVSize();
    res.has_prolongation = (fes_t.GetConformingProlongation() != nullptr);
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
    OperatorPtr A;
    Vector X, RHS;
-   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+   mixed_system.FormLinearSystem(ess, x, A, X, RHS, true);
 
    GSSmoother prec;
    GMRESSolver lin;
@@ -1155,17 +1156,17 @@ NCNonlinearResult SolveNCNonlinear(int order)
    res.its = newton.GetNumIterations();
    res.final_norm = newton.GetFinalNorm();
 
-   darcy.RecoverFEMSolution(X, x);
+   mixed_system.RecoverFEMSolution(X, x);
    res.max_p = x.GetBlock(1).Normlinf();
    return res;
 }
 
-} // namespace darcy_nl_mms
+} // namespace mixed_system_nl_mms
 
 TEST_CASE("A hybridized nonlinear solve on a nonconforming mesh",
-          "[DarcyHybridization][NonlinearDarcy]")
+          "[MixedSystemHybridization][NonlinearMixedSystem]")
 {
-   using namespace darcy_nl_mms;
+   using namespace mixed_system_nl_mms;
 
    const int order = GENERATE(1, 2);
    CAPTURE(order);

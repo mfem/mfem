@@ -14,12 +14,12 @@
 
 using namespace mfem;
 
-namespace darcy_nonlinear
+namespace mixed_system_nonlinear
 {
 
 // A nonlinear Darcy problem: the conductivity depends on the potential, wired
 // the way miniapps/hdg/convdiff.cpp does it -- a MixedConductionNLFIntegrator
-// on DarcyForm's block nonlinear form.
+// on MixedSystemForm's block nonlinear form.
 //
 // What is checked is the Jacobian, against a central difference of the
 // residual the same object produces. That comparison is the only thing that
@@ -120,30 +120,30 @@ real_t CoupledJacobianError(int dim, int order, MixedFluxFunction &flux)
    FiniteElementSpace fes_u(&mesh, &u_coll, neq, Ordering::byNODES);
    FiniteElementSpace fes_p(&mesh, &p_coll, neq, Ordering::byNODES);
 
-   DarcyForm darcy(&fes_u, &fes_p);
-   darcy.GetBlockNonlinearForm()->AddDomainIntegrator(
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
+   mixed_system.GetBlockNonlinearForm()->AddDomainIntegrator(
       new MixedConductionNLFIntegrator(flux));
-   darcy.GetFluxDivForm()->AddDomainIntegrator(
+   mixed_system.GetFluxDivForm()->AddDomainIntegrator(
       new VectorBlockDiagonalIntegrator(neq, new VectorFEDivergenceIntegrator));
 
-   darcy.Assemble();
-   darcy.Finalize();
+   mixed_system.Assemble();
+   mixed_system.Finalize();
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    FillVarying(x, 0.0, 0.3);
 
    Vector dy(x.Size());
    FillVarying(dy, 2.4, 0.5);
 
    Vector Jdy(x.Size());
-   darcy.GetGradient(x).Mult(dy, Jdy);
+   mixed_system.GetGradient(x).Mult(dy, Jdy);
 
    const real_t h = std::cbrt(std::numeric_limits<real_t>::epsilon());
    Vector xp(x), xm(x), rp(x.Size()), rm(x.Size());
    xp.Add(h, dy);
    xm.Add(-h, dy);
-   darcy.Mult(xp, rp);
-   darcy.Mult(xm, rm);
+   mixed_system.Mult(xp, rp);
+   mixed_system.Mult(xm, rm);
 
    Vector fd(rp);
    fd -= rm;
@@ -154,12 +154,12 @@ real_t CoupledJacobianError(int dim, int order, MixedFluxFunction &flux)
    return diff.Normlinf() / std::max(fd.Normlinf(), real_t(1.0));
 }
 
-} // namespace darcy_nonlinear
+} // namespace mixed_system_nonlinear
 
 TEST_CASE("Nonlinear Darcy: the analytic Jacobian matches a differenced residual",
-          "[DarcyForm][NonlinearDarcy]")
+          "[MixedSystemForm][NonlinearMixedSystem]")
 {
-   using namespace darcy_nonlinear;
+   using namespace mixed_system_nonlinear;
 
    const int dim = GENERATE(2, 3);
    const int order = GENERATE(0, 1, 2);
@@ -182,24 +182,25 @@ TEST_CASE("Nonlinear Darcy: the analytic Jacobian matches a differenced residual
    auto dkinv = [](const Vector &, real_t s) { return s; };
    FunctionDiffusionFlux flux(dim, kinv, dkinv);
 
-   DarcyForm darcy(&fes_u, &fes_p);
-   darcy.GetBlockNonlinearForm()->AddDomainIntegrator(
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
+   mixed_system.GetBlockNonlinearForm()->AddDomainIntegrator(
       new MixedConductionNLFIntegrator(flux));
-   darcy.GetFluxDivForm()->AddDomainIntegrator(new VectorFEDivergenceIntegrator);
+   mixed_system.GetFluxDivForm()->AddDomainIntegrator(new
+                                                      VectorFEDivergenceIntegrator);
 
-   darcy.Assemble();
-   darcy.Finalize();
+   mixed_system.Assemble();
+   mixed_system.Finalize();
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    FillVarying(x, 0.0, 0.3);
 
    Vector r0(x.Size());
-   darcy.Mult(x, r0);
+   mixed_system.Mult(x, r0);
 
    Vector dy(x.Size());
    FillVarying(dy, 2.4, 0.5);
 
-   Operator &J = darcy.GetGradient(x);
+   Operator &J = mixed_system.GetGradient(x);
    REQUIRE(J.Height() == x.Size());
    REQUIRE(J.Width() == x.Size());
 
@@ -213,8 +214,8 @@ TEST_CASE("Nonlinear Darcy: the analytic Jacobian matches a differenced residual
    Vector xp(x), xm(x), rp(x.Size()), rm(x.Size());
    xp.Add(h, dy);
    xm.Add(-h, dy);
-   darcy.Mult(xp, rp);
-   darcy.Mult(xm, rm);
+   mixed_system.Mult(xp, rp);
+   mixed_system.Mult(xm, rm);
 
    Vector fd(rp);
    fd -= rm;
@@ -230,9 +231,9 @@ TEST_CASE("Nonlinear Darcy: the analytic Jacobian matches a differenced residual
 }
 
 TEST_CASE("Nonlinear Darcy: a wrong state derivative is visible",
-          "[DarcyForm][NonlinearDarcy]")
+          "[MixedSystemForm][NonlinearMixedSystem]")
 {
-   using namespace darcy_nonlinear;
+   using namespace mixed_system_nonlinear;
 
    // The control for the test above. If the analytic state derivative is
    // wrong, the comparison must fail -- otherwise the check is measuring
@@ -252,28 +253,29 @@ TEST_CASE("Nonlinear Darcy: a wrong state derivative is visible",
    auto dkinv_bad  = [](const Vector &, real_t s) { return 2.0 * s; };
    FunctionDiffusionFlux flux(dim, kinv, dkinv_bad);
 
-   DarcyForm darcy(&fes_u, &fes_p);
-   darcy.GetBlockNonlinearForm()->AddDomainIntegrator(
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
+   mixed_system.GetBlockNonlinearForm()->AddDomainIntegrator(
       new MixedConductionNLFIntegrator(flux));
-   darcy.GetFluxDivForm()->AddDomainIntegrator(new VectorFEDivergenceIntegrator);
-   darcy.Assemble();
-   darcy.Finalize();
+   mixed_system.GetFluxDivForm()->AddDomainIntegrator(new
+                                                      VectorFEDivergenceIntegrator);
+   mixed_system.Assemble();
+   mixed_system.Finalize();
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    FillVarying(x, 0.0, 0.3);
 
    Vector dy(x.Size());
    FillVarying(dy, 2.4, 0.5);
 
    Vector Jdy(x.Size());
-   darcy.GetGradient(x).Mult(dy, Jdy);
+   mixed_system.GetGradient(x).Mult(dy, Jdy);
 
    const real_t h = std::cbrt(std::numeric_limits<real_t>::epsilon());
    Vector xp(x), xm(x), rp(x.Size()), rm(x.Size());
    xp.Add(h, dy);
    xm.Add(-h, dy);
-   darcy.Mult(xp, rp);
-   darcy.Mult(xm, rm);
+   mixed_system.Mult(xp, rp);
+   mixed_system.Mult(xm, rm);
 
    Vector fd(rp);
    fd -= rm;
@@ -287,9 +289,9 @@ TEST_CASE("Nonlinear Darcy: a wrong state derivative is visible",
 }
 
 TEST_CASE("A coupled two-equation nonlinear Darcy Jacobian",
-          "[DarcyForm][NonlinearDarcy][System]")
+          "[MixedSystemForm][NonlinearMixedSystem][System]")
 {
-   using namespace darcy_nonlinear;
+   using namespace mixed_system_nonlinear;
 
    // MixedConductionNLFIntegrator carried a scalar potential -- Vector p(1) --
    // in every assembly path, so a nonlinear constitutive law could not couple
@@ -309,9 +311,9 @@ TEST_CASE("A coupled two-equation nonlinear Darcy Jacobian",
 }
 
 TEST_CASE("A coupled nonlinear Jacobian with a broken cross term is caught",
-          "[DarcyForm][NonlinearDarcy][System]")
+          "[MixedSystemForm][NonlinearMixedSystem][System]")
 {
-   using namespace darcy_nonlinear;
+   using namespace mixed_system_nonlinear;
 
    // The control. Dropping the off-diagonal block of J_F -- exactly the term
    // that a block-diagonal implementation would omit -- must be visible.
@@ -340,7 +342,7 @@ TEST_CASE("A coupled nonlinear Jacobian with a broken cross term is caught",
    REQUIRE(err > 1e-3);
 }
 
-namespace darcy_nonlinear
+namespace mixed_system_nonlinear
 {
 
 /// A face and the two elements meeting at it, with everything the HDG face
@@ -405,12 +407,12 @@ void HDGFaceResidual(MixedConductionNLFIntegrator &integ, FaceFixture &fx,
    for (int i = 0; i < vt.Size(); i++) { r(vp.Size() + i) = vt(i); }
 }
 
-} // namespace darcy_nonlinear
+} // namespace mixed_system_nonlinear
 
 TEST_CASE("HDG face terms of a system: the Jacobian matches a difference",
-          "[DarcyForm][NonlinearDarcy][System][HDG]")
+          "[MixedSystemForm][NonlinearMixedSystem][System][HDG]")
 {
-   using namespace darcy_nonlinear;
+   using namespace mixed_system_nonlinear;
 
    // The face terms of MixedConductionNLFIntegrator were single-equation.
    // What blocked generalizing them was not the indexing but a question about
@@ -500,9 +502,9 @@ TEST_CASE("HDG face terms of a system: the Jacobian matches a difference",
 }
 
 TEST_CASE("HDG face terms of a system are block diagonal in the variable",
-          "[DarcyForm][NonlinearDarcy][System][HDG]")
+          "[MixedSystemForm][NonlinearMixedSystem][System][HDG]")
 {
-   using namespace darcy_nonlinear;
+   using namespace mixed_system_nonlinear;
 
    // The claim that makes a per-variable scalar tau sufficient: with one, no
    // face block couples different variables. If any of these off-diagonal
@@ -578,9 +580,9 @@ TEST_CASE("HDG face terms of a system are block diagonal in the variable",
 }
 
 TEST_CASE("A per-variable tau does not disturb the single-equation path",
-          "[DarcyForm][NonlinearDarcy][System][HDG]")
+          "[MixedSystemForm][NonlinearMixedSystem][System][HDG]")
 {
-   using namespace darcy_nonlinear;
+   using namespace mixed_system_nonlinear;
 
    // One scalar equation has to keep going down exactly the route it went
    // down before: the stabilization derived from the inverse flux Jacobian,
@@ -619,9 +621,9 @@ TEST_CASE("A per-variable tau does not disturb the single-equation path",
 }
 
 TEST_CASE("HDG face terms with a velocity: the Jacobian matches its residual",
-          "[DarcyForm][NonlinearDarcy][HDG]")
+          "[MixedSystemForm][NonlinearMixedSystem][HDG]")
 {
-   using namespace darcy_nonlinear;
+   using namespace mixed_system_nonlinear;
 
    // AssembleHDGFaceGrad had a live upwinding branch whose counterpart in
    // AssembleHDGFaceVector is commented out, so with a velocity coefficient
@@ -698,7 +700,7 @@ TEST_CASE("HDG face terms with a velocity: the Jacobian matches its residual",
    REQUIRE(rel < 1e-8);
 }
 
-namespace darcy_nonlinear
+namespace mixed_system_nonlinear
 {
 
 int g_neq = 2;
@@ -809,9 +811,9 @@ void OneNewtonStep(Mesh &mesh, int order, MixedFluxFunction &flux,
    FiniteElementSpace fes_p(&mesh, &p_coll, neq, Ordering::byNODES);
    FiniteElementSpace fes_t(&mesh, &t_coll, neq, Ordering::byNODES);
 
-   DarcyForm darcy(&fes_u, &fes_p);
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
 
-   BlockNonlinearForm *Mnl = darcy.GetBlockNonlinearForm();
+   BlockNonlinearForm *Mnl = mixed_system.GetBlockNonlinearForm();
    Mnl->AddDomainIntegrator(new MixedConductionNLFIntegrator(flux));
 
    // tau = 1 for every variable, which is where the NPC papers say to start
@@ -825,7 +827,7 @@ void OneNewtonStep(Mesh &mesh, int order, MixedFluxFunction &flux,
       Mnl->AddInteriorFaceIntegrator(face);
    }
 
-   MixedBilinearForm *Bform = darcy.GetFluxDivForm();
+   MixedBilinearForm *Bform = mixed_system.GetFluxDivForm();
    Bform->AddDomainIntegrator(
       new VectorBlockDiagonalIntegrator(neq, new VectorDivergenceIntegrator));
    Bform->AddInteriorFaceIntegrator(
@@ -834,27 +836,27 @@ void OneNewtonStep(Mesh &mesh, int order, MixedFluxFunction &flux,
 
    g_neq = neq;
    VectorFunctionCoefficient gcoeff(neq, gCoupled);
-   darcy.GetPotentialRHS()->AddDomainIntegrator(
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(
       new VectorDomainLFIntegrator(gcoeff));
 
    Array<int> ess;
-   darcy.EnableHybridization(
+   mixed_system.EnableHybridization(
       &fes_t,
       new VectorBlockDiagonalIntegrator(neq, new NormalTraceJumpIntegrator),
       ess);
 
-   darcy.Assemble();
+   mixed_system.Assemble();
 
    // The element-local solves are nonlinear too, and get their own Newton.
-   darcy.GetHybridization()->SetLocalNLSolver(
-      DarcyHybridization::LSsolveType::Newton, 100, 1e-13, 1e-15, -1);
+   mixed_system.GetHybridization()->SetLocalNLSolver(
+      MixedSystemHybridization::LSsolveType::Newton, 100, 1e-13, 1e-15, -1);
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
 
    OperatorPtr op;
    Vector X, RHS;
-   darcy.FormLinearSystem(ess, x, op, X, RHS, true);
+   mixed_system.FormLinearSystem(ess, x, op, X, RHS, true);
 
    if (sizes)
    {
@@ -896,17 +898,17 @@ void OneNewtonStep(Mesh &mesh, int order, MixedFluxFunction &flux,
 
    if (p_out)
    {
-      darcy.RecoverFEMSolution(X, x);
+      mixed_system.RecoverFEMSolution(X, x);
       *p_out = x.GetBlock(1);
    }
 }
 
-} // namespace darcy_nonlinear
+} // namespace mixed_system_nonlinear
 
 TEST_CASE("A nonlinear DG system assembles and solves under hybridization",
-          "[DarcyForm][NonlinearDarcy][System][HDG]")
+          "[MixedSystemForm][NonlinearMixedSystem][System][HDG]")
 {
-   using namespace darcy_nonlinear;
+   using namespace mixed_system_nonlinear;
 
    // A two-equation nonlinear system, fully discontinuous, hybridized, with
    // the per-variable stabilization at its default of one. With the state
@@ -931,12 +933,12 @@ TEST_CASE("A nonlinear DG system assembles and solves under hybridization",
 }
 
 TEST_CASE("The reduced trace operator is sized in the trace's TRUE dofs",
-          "[DarcyForm][NonlinearDarcy][HDG]")
+          "[MixedSystemForm][NonlinearMixedSystem][HDG]")
 {
-   using namespace darcy_nonlinear;
+   using namespace mixed_system_nonlinear;
 
    /* Hybridization's constructor announces c_fes.GetVSize() and every entry
-      point of DarcyHybridization works in the trace's TRUE unknowns. On a
+      point of MixedSystemHybridization works in the trace's TRUE unknowns. On a
       conforming trace space those are the same number, which is why this
       went unnoticed -- and a DG trace on a NONCONFORMING mesh is not the
       conforming case, because DG_Interface_FECollection derives from
@@ -962,7 +964,7 @@ TEST_CASE("The reduced trace operator is sized in the trace's TRUE dofs",
    mesh.UniformRefinement();
 
    /* The flux law is LINEAR and the integrator is a nonlinear one, which is
-      the combination this case needs: IsNonlinear() is what makes DarcyForm
+      the combination this case needs: IsNonlinear() is what makes MixedSystemForm
       hand out the hybridization ITSELF instead of an assembled SparseMatrix,
       and the SparseMatrix was always sized correctly -- so a genuinely
       linear problem cannot see this at all.
@@ -977,7 +979,7 @@ TEST_CASE("The reduced trace operator is sized in the trace's TRUE dofs",
       the master's coupling. That is a defect of those loops and not of the
       size, and it is out of this case's scope. The element law stays
       nonlinear, which is what the size question turns on -- IsNonlinear() is
-      what makes DarcyForm hand out the hybridization itself rather than an
+      what makes MixedSystemForm hand out the hybridization itself rather than an
       assembled SparseMatrix, and it reads m_nlfi as well as c_nlfi.
 
       What that costs this case is the behaviour half. It is covered
@@ -1009,11 +1011,11 @@ TEST_CASE("The reduced trace operator is sized in the trace's TRUE dofs",
 }
 
 TEST_CASE("The hybridized Jacobian carries d(flux residual)/dp",
-          "[DarcyForm][NonlinearDarcy][HDG]")
+          "[MixedSystemForm][NonlinearMixedSystem][HDG]")
 {
-   using namespace darcy_nonlinear;
+   using namespace mixed_system_nonlinear;
 
-   // DarcyHybridization::ConstructGrad and LocalNLOperator::GetGradient both
+   // MixedSystemHybridization::ConstructGrad and LocalNLOperator::GetGradient both
    // used to set the local Jacobian's (0,1) block to +/-B^T, the transpose of
    // the linear divergence form, and never ask the integrator for
    // d(flux residual)/dp. For a flux law q = D(p) u that term is the J_u the
@@ -1047,12 +1049,12 @@ TEST_CASE("The hybridized Jacobian carries d(flux residual)/dp",
    FiniteElementSpace fes_p(&mesh, &p_coll, neq, Ordering::byNODES);
    FiniteElementSpace fes_t(&mesh, &t_coll, neq, Ordering::byNODES);
 
-   DarcyForm darcy(&fes_u, &fes_p);
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
 
    Vector taus(neq);
    taus = 1.0;
 
-   BlockNonlinearForm *Mnl = darcy.GetBlockNonlinearForm();
+   BlockNonlinearForm *Mnl = mixed_system.GetBlockNonlinearForm();
    Mnl->AddDomainIntegrator(new MixedConductionNLFIntegrator(flux));
 
    auto *face = new MixedConductionNLFIntegrator(flux);
@@ -1065,7 +1067,7 @@ TEST_CASE("The hybridized Jacobian carries d(flux residual)/dp",
    bface->SetVariableStabilization(taus);
    Mnl->AddBdrFaceIntegrator(bface);
 
-   MixedBilinearForm *Bform = darcy.GetFluxDivForm();
+   MixedBilinearForm *Bform = mixed_system.GetFluxDivForm();
    Bform->AddDomainIntegrator(
       new VectorBlockDiagonalIntegrator(neq, new VectorDivergenceIntegrator));
    Bform->AddInteriorFaceIntegrator(
@@ -1074,23 +1076,23 @@ TEST_CASE("The hybridized Jacobian carries d(flux residual)/dp",
 
    g_neq = neq;
    VectorFunctionCoefficient gcoeff(neq, gCoupled);
-   darcy.GetPotentialRHS()->AddDomainIntegrator(
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(
       new VectorDomainLFIntegrator(gcoeff));
 
    Array<int> ess;
-   darcy.EnableHybridization(
+   mixed_system.EnableHybridization(
       &fes_t,
       new VectorBlockDiagonalIntegrator(neq, new NormalTraceJumpIntegrator),
       ess);
-   darcy.Assemble();
-   darcy.GetHybridization()->SetLocalNLSolver(
-      DarcyHybridization::LSsolveType::Newton, 100, 1e-14, 1e-16, -1);
+   mixed_system.Assemble();
+   mixed_system.GetHybridization()->SetLocalNLSolver(
+      MixedSystemHybridization::LSsolveType::Newton, 100, 1e-14, 1e-16, -1);
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
    OperatorPtr op;
    Vector X, RHS;
-   darcy.FormLinearSystem(ess, x, op, X, RHS, true);
+   mixed_system.FormLinearSystem(ess, x, op, X, RHS, true);
 
    Vector X0(X.Size()), dy(X.Size());
    for (int i = 0; i < X0.Size(); i++)
@@ -1133,9 +1135,9 @@ TEST_CASE("The hybridized Jacobian carries d(flux residual)/dp",
 }
 
 TEST_CASE("The hybridized gradient is in one numbering on mixed element degrees",
-          "[DarcyHybridization][NonlinearDarcy]")
+          "[MixedSystemHybridization][NonlinearMixedSystem]")
 {
-   /* Both overloads of DarcyHybridization::AssembleHDGGrad() strode E and G
+   /* Both overloads of MixedSystemHybridization::AssembleHDGGrad() strode E and G
       by THEIR OWN element's potential dof count. The second element's block
       starts after the FIRST element's: AllocEG() sizes a face at
       c_size * (d_size(el1) + d_size(el2)) and GetEFaceMatrix() reads the
@@ -1186,22 +1188,23 @@ TEST_CASE("The hybridized gradient is in one numbering on mixed element degrees"
 
    ConstantCoefficient one(1.0);
 
-   DarcyForm darcy(&fes_q, &fes_p);
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   MixedSystemForm mixed_system(&fes_q, &fes_p);
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                          one));
 
-   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    B->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
 
-   darcy.GetPotentialMassNonlinearForm()->AddInteriorFaceIntegrator(
+   mixed_system.GetPotentialMassNonlinearForm()->AddInteriorFaceIntegrator(
       new HDGDiffusionIntegrator(one, 0.5));
 
    Array<int> ess;
    DG_Interface_FECollection trace_coll(order, dim);
    FiniteElementSpace fes_t(&mesh, &trace_coll);
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
-   darcy.Assemble();
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   mixed_system.Assemble();
 
    /* **The local solve's tolerance is the noise floor of the difference
       below, and the default is nowhere near tight enough.** A central
@@ -1209,18 +1212,18 @@ TEST_CASE("The hybridized gradient is in one numbering on mixed element degrees"
       Newton stopping at its default leaves far more than that, and the first
       run of this case reported 2.7e-05 and 3.0e-03 WITH the fix in place --
       which reads exactly like a surviving defect and is not one. */
-   darcy.GetHybridization()->SetLocalNLSolver(
-      DarcyHybridization::LSsolveType::Newton, 100, 1e-13, 1e-15, -1);
+   mixed_system.GetHybridization()->SetLocalNLSolver(
+      MixedSystemHybridization::LSsolveType::Newton, 100, 1e-13, 1e-15, -1);
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
    OperatorPtr A;
    Vector X, RHS;
-   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+   mixed_system.FormLinearSystem(ess, x, A, X, RHS, true);
 
    const int width = A->Width();
    REQUIRE(A->Height() == width);
-   REQUIRE(darcy.GetHybridization()->GetEssentialTrueDofs().Size() == 0);
+   REQUIRE(mixed_system.GetHybridization()->GetEssentialTrueDofs().Size() == 0);
 
    auto fill = [](Vector &v, real_t shift, real_t scale)
    {
@@ -1279,9 +1282,9 @@ TEST_CASE("The hybridized gradient is in one numbering on mixed element degrees"
 }
 
 TEST_CASE("A nonlinear face constraint on hanging nodes is refused, not a crash",
-          "[DarcyHybridization][NonlinearDarcy]")
+          "[MixedSystemHybridization][NonlinearMixedSystem]")
 {
-   /* It used to SEGFAULT. Every element-major face loop in DarcyHybridization
+   /* It used to SEGFAULT. Every element-major face loop in MixedSystemHybridization
       calls a face with no second element a BOUNDARY face, which is right on a
       conforming mesh; on a nonconforming one a MASTER face -- the coarse side
       of a hanging node -- has none either, and GetFaceToBdrElMap() maps it to
@@ -1324,20 +1327,21 @@ TEST_CASE("A nonlinear face constraint on hanging nodes is refused, not a crash"
    FiniteElementSpace fes_p(&mesh, &p_coll);
    ConstantCoefficient one(1.0);
 
-   DarcyForm darcy(&fes_q, &fes_p);
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
-   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   MixedSystemForm mixed_system(&fes_q, &fes_p);
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                          one));
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    B->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
-   darcy.GetPotentialMassNonlinearForm()->AddInteriorFaceIntegrator(
+   mixed_system.GetPotentialMassNonlinearForm()->AddInteriorFaceIntegrator(
       new HDGDiffusionIntegrator(one, 0.5));
 
    Array<int> ess;
    DG_Interface_FECollection trace_coll(order, dim);
    FiniteElementSpace fes_t(&mesh, &trace_coll);
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
-   darcy.Assemble();
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   mixed_system.Assemble();
 
    /* **What is asserted is the refusal's TRIGGER, not the abort**, and the
       reason is a build option rather than a choice: `MFEM_VERIFY` calls
@@ -1351,13 +1355,13 @@ TEST_CASE("A nonlinear face constraint on hanging nodes is refused, not a crash"
       case below -- same mesh, same integrator, the LINEAR form -- which is
       admitted and solves, the two together say the refusal is aimed at the
       nonlinear face route and not at hanging nodes. */
-   REQUIRE(darcy.GetHybridization()->HasNCMasterFaces());
+   REQUIRE(mixed_system.GetHybridization()->HasNCMasterFaces());
 }
 
 /** The LINEAR face route on the same mesh is untouched, which is what says the
     refusal is aimed at the nonlinear one and not at hanging nodes. */
 TEST_CASE("The same mesh with a LINEAR face constraint is admitted",
-          "[DarcyHybridization][NonlinearDarcy]")
+          "[MixedSystemHybridization][NonlinearMixedSystem]")
 {
    Mesh mesh("../../data/amr-quad.mesh", 1, 1);
    mesh.UniformRefinement();
@@ -1370,39 +1374,40 @@ TEST_CASE("The same mesh with a LINEAR face constraint is admitted",
    FiniteElementSpace fes_p(&mesh, &p_coll);
    ConstantCoefficient one(1.0);
 
-   DarcyForm darcy(&fes_q, &fes_p);
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
-   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   MixedSystemForm mixed_system(&fes_q, &fes_p);
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                          one));
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    B->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
    // The same integrator, on the LINEAR form.
-   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+   mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
       new HDGDiffusionIntegrator(one, 0.5));
 
    Array<int> ess;
    DG_Interface_FECollection trace_coll(order, dim);
    FiniteElementSpace fes_t(&mesh, &trace_coll);
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
-   darcy.Assemble();
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   mixed_system.Assemble();
 
    // The trigger is TRUE here too -- same mesh -- so what exempts this arm is
    // the route and nothing else.
-   REQUIRE(darcy.GetHybridization()->HasNCMasterFaces());
+   REQUIRE(mixed_system.GetHybridization()->HasNCMasterFaces());
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
    OperatorPtr A;
    Vector X, RHS;
-   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+   mixed_system.FormLinearSystem(ess, x, A, X, RHS, true);
    REQUIRE(A->Width() > 0);
 }
 
 TEST_CASE("IsNonlinear() sees a nonlinear integrator however it arrived",
-          "[DarcyHybridization][NonlinearDarcy]")
+          "[MixedSystemHybridization][NonlinearMixedSystem]")
 {
    // A caller relying on "one Newton step from zero is exact" needs to refuse
-   // a nonlinear form. The DarcyForm's nonlinear-form accessors see only what
+   // a nonlinear form. The MixedSystemForm's nonlinear-form accessors see only what
    // came through the form; an integrator installed on the hybridization
    // directly is visible to IsNonlinear() alone.
    Mesh mesh = Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL);
@@ -1425,31 +1430,32 @@ TEST_CASE("IsNonlinear() sees a nonlinear integrator however it arrived",
                        Arm::DirectFluxMass, Arm::DirectPotMass,
                        Arm::DirectConstraint, Arm::BdrOnly);
 
-   DarcyForm darcy(&fes_q, &fes_p);
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
-   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   MixedSystemForm mixed_system(&fes_q, &fes_p);
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                          one));
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    B->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
    if (arm == Arm::FormConstraint)
    {
-      darcy.GetPotentialMassNonlinearForm()->AddInteriorFaceIntegrator(
+      mixed_system.GetPotentialMassNonlinearForm()->AddInteriorFaceIntegrator(
          new HDGDiffusionIntegrator(one, 0.5));
    }
    else if (arm != Arm::FormMass && arm != Arm::DirectPotMass)
    {
       // A nonlinear potential mass refuses a LINEAR potential constraint
       // beside it (SetPotMassNonlinearIntegrator()), so those arms have none.
-      darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
          new HDGDiffusionIntegrator(one, 0.5));
    }
    if (arm == Arm::FormMass)
    {
-      darcy.GetPotentialMassNonlinearForm()->AddDomainIntegrator(
+      mixed_system.GetPotentialMassNonlinearForm()->AddDomainIntegrator(
          new MassIntegrator(one));
    }
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
-   DarcyHybridization *dh = darcy.GetHybridization();
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   MixedSystemHybridization *dh = mixed_system.GetHybridization();
 
    if (arm == Arm::DirectFluxMass)
    {
@@ -1473,11 +1479,11 @@ TEST_CASE("IsNonlinear() sees a nonlinear integrator however it arrived",
 
    // gffp's substitute check. Through a const reference: the non-const
    // accessors CONSTRUCT the form they are asked for.
-   const DarcyForm &cdarcy = darcy;
-   const bool through_form = cdarcy.GetFluxMassNonlinearForm()
-                             || cdarcy.GetPotentialMassNonlinearForm()
-                             || cdarcy.GetBlockNonlinearForm();
-   const DarcyHybridization &cdh = *dh; // the predicate is const
+   const MixedSystemForm &cmixed_system = mixed_system;
+   const bool through_form = cmixed_system.GetFluxMassNonlinearForm()
+                             || cmixed_system.GetPotentialMassNonlinearForm()
+                             || cmixed_system.GetBlockNonlinearForm();
+   const MixedSystemHybridization &cdh = *dh; // the predicate is const
    switch (arm)
    {
       case Arm::Linear:
@@ -1501,7 +1507,7 @@ TEST_CASE("IsNonlinear() sees a nonlinear integrator however it arrived",
 }
 
 TEST_CASE("A nonlinear boundary constraint with no interior partner is refused",
-          "[DarcyHybridization][NonlinearDarcy]")
+          "[MixedSystemHybridization][NonlinearMixedSystem]")
 {
    // Finalize() refuses what HasUnreadBdrConstraintIntegrators() reports.
    // MFEM_VERIFY aborts in a build without MFEM_USE_EXCEPTIONS, so the
@@ -1523,9 +1529,10 @@ TEST_CASE("A nonlinear boundary constraint with no interior partner is refused",
    auto arm = GENERATE(Arm::None, Arm::PotUnread, Arm::PotRead,
                        Arm::BlockUnread);
 
-   DarcyForm darcy(&fes_q, &fes_p);
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
-   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   MixedSystemForm mixed_system(&fes_q, &fes_p);
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                          one));
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    B->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
@@ -1534,11 +1541,11 @@ TEST_CASE("A nonlinear boundary constraint with no interior partner is refused",
    const bool interior_nl = (arm == Arm::PotRead || arm == Arm::BlockUnread);
    if (!interior_nl)
    {
-      darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
          new HDGDiffusionIntegrator(one, 0.5));
    }
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
-   DarcyHybridization *dh = darcy.GetHybridization();
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   MixedSystemHybridization *dh = mixed_system.GetHybridization();
 
    if (interior_nl)
    {
@@ -1557,19 +1564,19 @@ TEST_CASE("A nonlinear boundary constraint with no interior partner is refused",
       dh->AddBdrConstraintIntegrator(new SumBlockNLFIntegrator());
    }
 
-   const DarcyHybridization &cdh = *dh;
+   const MixedSystemHybridization &cdh = *dh;
    REQUIRE(cdh.HasUnreadBdrConstraintIntegrators()
            == (arm == Arm::PotUnread || arm == Arm::BlockUnread));
 
    if (arm == Arm::None)
    {
       // Finalize() is reached and passes.
-      darcy.Assemble();
-      BlockVector x(darcy.GetOffsets());
+      mixed_system.Assemble();
+      BlockVector x(mixed_system.GetOffsets());
       x = 0.0;
       OperatorPtr A;
       Vector X, RHS;
-      darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+      mixed_system.FormLinearSystem(ess, x, A, X, RHS, true);
       REQUIRE(A->Width() > 0);
    }
 }

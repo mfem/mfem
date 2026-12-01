@@ -9,8 +9,8 @@
 // terms of the BSD-3 license. We welcome feedback and contributions, see file
 // CONTRIBUTING.md for details.
 
-#ifndef MFEM_DARCY_POSTPROCESS_HDG
-#define MFEM_DARCY_POSTPROCESS_HDG
+#ifndef MFEM_MIXED_SYSTEM_POSTPROCESS_HDG
+#define MFEM_MIXED_SYSTEM_POSTPROCESS_HDG
 
 #include "../../config/config.hpp"
 #include "../gridfunc.hpp"
@@ -45,7 +45,7 @@ namespace mfem
     `e` is component `e`.
 
     **What this is not.** It postprocesses the potential only. The branch also
-    carries a richer reconstruction -- DarcyForm::Reconstruct() -- which solves
+    carries a richer reconstruction -- MixedSystemForm::Reconstruct() -- which solves
     a mixed local problem for an enriched flux and traces as well, and is
     scalar-only. The two answer different questions and this one is deliberately
     the smaller: where the quantity wanted is a superconvergent potential per

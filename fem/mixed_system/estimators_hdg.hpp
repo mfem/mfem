@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -17,9 +17,10 @@
 namespace mfem
 {
 
-/// (Anisotropic) error estimator for hybridized Darcy-like mixed systems
+/// (Anisotropic) error estimator for hybridized mixed systems
 /** HDGErrorEstimator is an error estimator for mixed systems with
-    (anti)symmetric weak form hybridized as follows:
+    (anti)symmetric weak form structure hybridized as the following block system
+    (not necessarily symmetric):
     \verbatim
         ┌           ┐┌   ┐   ┌    ┐
         | Mu ±Bᵀ Cᵀ || u |   | bu |
@@ -27,7 +28,7 @@ namespace mfem
         | C   G  H  || λ |   | br |
         └           ┘└   ┘   └    ┘
     \endverbatim
-    where the notation follows DarcyHybridization.
+    where the notation follows MixedSystemHybridization.
 
     The idea behind HDGErrorEstimator is evaluation of the error |p̂-λ| between
     trace of the potential @a p̂ and the trace unknown @a λ, which is also used

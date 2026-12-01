@@ -1,4 +1,4 @@
-# HDG capabilities still wanted in `fem/darcy`
+# HDG capabilities still wanted in `fem/mixed_system`
 
 **This file, and every other `.md` here, is scratch.** It is a to-do list and
 nothing else, and it is expected to be deleted before this branch becomes a PR.
@@ -67,7 +67,7 @@ Integration for `meq` happens in `/home/ian/projects/mfem/mfem-src` on
 
 ## 1. Extension and lifting — solving on a subdomain of the true domain
 
-**Built, on `gf-hdg-subdomains-dev`, not here.** `fem/darcy/extension_hdg.{hpp,cpp}`,
+**Built, on `gf-hdg-subdomains-dev`, not here.** `fem/mixed_system/extension_hdg.{hpp,cpp}`,
 `miniapps/hdg/extension.cpp`, and 29 unit cases. Cockburn & Solano's method:
 a Dirichlet datum on the true boundary is transferred to the computational one
 along paths, so the design order survives `dist(Γ_h, Γ) = O(h)`.
@@ -112,7 +112,7 @@ why §3 reads DONE there and not here.
 **(d) — whether the degenerate order loss is asymptotic — is the one piece
 still open**, and it is a measurement rather than a build. The practical answer
 is known: floor the stabilisation. `Rates()` in
-`tests/unit/fem/test_darcy_degenerate.cpp` runs n = 4 to 16 and overwrites its
+`tests/unit/fem/test_mixed_system_degenerate.cpp` runs n = 4 to 16 and overwrites its
 rate at each refinement, so it reports the last of two; settling the question
 needs a deeper sweep that keeps the whole sequence. `HDGFloorStabilization` is
 `gf-hdg-subdomains-dev`'s, so the repair is pinned there.
@@ -126,7 +126,7 @@ the hyperbolic integrator. That, and the exact-Jacobian work under it, is in
 the doxygen of the integrators concerned.
 
 **The rich reconstruction is scalar on this branch** —
-`MFEM_VERIFY(fes_p->GetVDim() == 1)` in `darcyform.cpp` — and making it general
+`MFEM_VERIFY(fes_p->GetVDim() == 1)` in `mixed_system_form.cpp` — and making it general
 in `vdim`, along with the per-field flux functionals, is done on
 `gf-hdg-linearise-first`. It is an inherited pathway either way; see the scope
 note. The hyperbolic closure question that work turned up is recorded at the
@@ -148,7 +148,7 @@ to `gf-hdg-subdomains-dev`.
 
 ## 6. Functionals of the solution
 
-**Built here**, `fem/darcy/functionals_hdg.hpp`, which carries what it does and
+**Built here**, `fem/mixed_system/functionals_hdg.hpp`, which carries what it does and
 does not. The per-field (`vdim > 1`) read is `gf-hdg-linearise-first`'s.
 
 ## 7. Adaptive refinement
@@ -156,7 +156,7 @@ does not. The per-field (`vdim > 1`) read is `gf-hdg-linearise-first`'s.
 **`h` is done and tested here. `p` is `gf-hdg-p-adaptivity`'s**, where the plan
 and its five completed steps live; read it there. Two prerequisites for it were
 paid for on this branch and are why it could start at all: the HDG face
-quadrature now sees the trace element's order, and `DarcyOperator` survives a
+quadrature now sees the trace element's order, and `MixedSystemOperator` survives a
 hanging-node-free NC mesh.
 
 The finding that made `p` a branch rather than a patch: the element spaces are
@@ -171,7 +171,7 @@ an integrator rather than a coefficient; and the datum it would be built from is
 ## 8. Time integration of the DAE
 
 **The integrators work and the miniapp side is verified — that happened on this
-branch.** `DarcyOperator` is a `TimeDependentOperator(IMPLICIT)` with
+branch.** `MixedSystemOperator` is a `TimeDependentOperator(IMPLICIT)` with
 `ImplicitSolve`; `convdiff` and `pconvdiff` reach four ODE solvers through
 `-tf`, `-nt` and `-ode`. Two defects were fixed on the way: the error was taken
 against the exact solution at the last STAGE time rather than the end of the
@@ -195,7 +195,7 @@ What is left:
   reference.** Problem 5 is not a temporal study and never was: `GetQFun`
   returns zero for `KovasznayFlow`.
 * **ARKODE is present and not usable here.** Its implicit path drives `RHS1`,
-  an explicit `f(t, y)`, and `DarcyOperator` defines no `Mult` at all and cannot
+  an explicit `f(t, y)`, and `MixedSystemOperator` defines no `Mult` at all and cannot
   meaningfully define one, the trace block having no time derivative.
 
 **An `IDASolver` now exists, on `sundials-ida-integration`** — off
@@ -221,7 +221,7 @@ Nothing left. The same warning about `§10` applies.
 (`doc/HDG-INTERPOLATORY-CCSZ.md`) and all seven of its stages live. Chen,
 Cockburn, Singler & Zhang, *J. Sci. Comput.* **81** (2019) 2188–2212.
 
-Nothing in `fem/darcy` on THIS branch interpolates a coefficient or holds a
+Nothing in `fem/mixed_system` on THIS branch interpolates a coefficient or holds a
 `QuadratureFunction`; that sentence is false on `gf-interp-hdg-dev` and is a
 statement about this branch, not about the family.
 
