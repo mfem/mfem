@@ -207,7 +207,7 @@ public:
        making a PROMISE about the others, and a caller may act on it: a
        hybridization can keep a block that no integrator writes linear and
        factored once, instead of rebuilding and refactoring it at every
-       Newton step. See DarcyHybridization::Finalize(), which selects
+       Newton step. See MixedSystemHybridization::Finalize(), which selects
        LocalOpType::PotNL on this promise.
 
        @warning A mask narrower than the implementation honours is a silent
@@ -619,7 +619,7 @@ private:
    /** Scratch for the second and later integrators of the sum. It is shared
        across calls, so in a thread-safe build it becomes a local instead --
        MFEM's usual convention, and here it is load-bearing rather than
-       cosmetic: DarcyHybridization wraps a potential mass form's face
+       cosmetic: MixedSystemHybridization wraps a potential mass form's face
        integrators in one of these and calls it from a threaded element loop
        (AssemblyMode::Threaded), where a shared accumulator is resized by one
        thread while another reads it. The symptom was a DenseMatrix::CopyMN
@@ -641,7 +641,7 @@ public:
 
    /** @brief The number of integrators added, so a caller can look inside.
 
-       Same reason SumIntegrator has one: DarcyForm::EnableHybridization()
+       Same reason SumIntegrator has one: MixedSystemForm::EnableHybridization()
        wraps a form's face integrators in a sum UNCONDITIONALLY, even when
        there is exactly one, so a consumer doing dynamic_cast on the result
        never matches whatever is inside. That made AssemblyMode::Batched dead

@@ -59,7 +59,7 @@ protected:
        local there is a fresh DenseMatrix per element per RESIDUAL
        evaluation. It is reached whenever a bilinear integrator is summed
        into a nonlinear form -- SumNLFIntegrator::AssembleElementVector()
-       forwards to it -- which is what DarcyHybridization's element-local
+       forwards to it -- which is what MixedSystemHybridization's element-local
        residual does for a linear mass beside a nonlinear law. Measured with
        DHAT on `convdiff -p 6 -nl -o 2 -dg -hb -npc -nls 3` at 256 elements:
        **768 malloc/free pairs**, the largest site left on that loop after
@@ -715,7 +715,7 @@ class VectorBlockDiagonalIntegrator : public BilinearFormIntegrator
    /** One block matrix per replicated integrator, shared across calls. In a
        thread-safe build it becomes a local instead -- MFEM's usual convention,
        and load-bearing here rather than cosmetic: a SYSTEM installs one of
-       these per term, and DarcyHybridization calls them from a threaded
+       these per term, and MixedSystemHybridization calls them from a threaded
        element loop (AssemblyMode::Threaded), where sharing this silently
        corrupts the assembly. The symptom is not an abort but a wrong answer
        that grows with the thread count -- 1.4e-1, 2.3e-1, 4.0e-1 relative at
@@ -931,14 +931,14 @@ public:
       else
       {
          // A boundary face has no second element, so the block is the two-way
-         // {el1, trace} square rather than the interior's {el1, el2, trace}.
-         // This used to route through AssembleFaceMat as {el1,el1} x
-         // {trace,trace}, which is neither square nor the right shape: the
-         // caller checks the size, finds it wrong, and silently drops the
-         // contribution, so a boundary HDG face integrator wrapped in this
-         // class did nothing at all.
-         AssembleMat<face_fx, 2, 2>(fx, {&el1, &trace_el}, {&el1, &trace_el},
-                                    elmat, trace_el, el1, el2, Trans);
+         // square trial {el1, trace} x test {el1, trace} rather than the
+         // interior's {el1, el2, trace}. The arguments were once in the order
+         // that made it {el1, el1} x {trace, trace}, which is neither square
+         // nor the right shape: the caller found the size wrong and silently
+         // dropped the contribution, so a boundary HDG face integrator wrapped
+         // in this class did nothing at all.
+         AssembleFaceMat<>(fx, el1, el1, trace_el, trace_el,
+                           elmat, trace_el, el1, el2, Trans);
       }
    }
 
@@ -961,7 +961,7 @@ public:
 
     The use it was written for is a first-order coupling between two fields of
     a Darcy-like system -- one field's flux appearing in another field's
-    potential equation, and, through the transpose DarcyForm forms
+    potential equation, and, through the transpose MixedSystemForm forms
     automatically, that field's potential appearing in the first's flux
     equation. Stokes needs exactly that pair: the incompressibility constraint
     and the pressure gradient. */
@@ -1075,7 +1075,7 @@ private:
     told both counts, and takes one integrator per *trace* field -- a null
     entry leaves that field alone.
 
-    The layout produced is the one DarcyHybridization slices into D, E, G and
+    The layout produced is the one MixedSystemHybridization slices into D, E, G and
     H: element 1's fields, then element 2's, then the trace's, each group
     contiguous in its own field index. A boundary face is the same with the
     second group empty, which this gets right by construction. */

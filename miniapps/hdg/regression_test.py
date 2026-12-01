@@ -324,7 +324,7 @@ for i, filename in enumerate(filenames):
 	#
 	# The recorded preconditioner is the LAST '+'-separated field of the part
 	# before any '/': the string is built as
-	# solver[+prec][+lin_prec][/inner_solver] (darcyop.cpp). Matching 'GS'
+	# solver[+prec][+lin_prec][/inner_solver] (mixed_system_op.cpp). Matching 'GS'
 	# anywhere in it instead matches the GS inside **LBFGS**, which is how
 	# every LBFGS reference came to be re-run with a spurious `-prec 1`. That
 	# happened to be inert -- checked, serial and parallel, with and without,

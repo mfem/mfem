@@ -28,7 +28,7 @@
 //               *A hybridizable discontinuous Galerkin method for the
 //               compressible Euler and Navier-Stokes equations*, AIAA
 //               2010-363, on the mixed (flux/potential/trace) interface that
-//               DarcyForm and DarcyHybridization provide.
+//               MixedSystemForm and MixedSystemHybridization provide.
 //
 //               The equations are put in the first-order form that paper's
 //               Eq. (13) uses,
@@ -146,9 +146,9 @@
 //
 //               **The solve is NPC**, Newton on the full (q, u, u_hat)
 //               system with the Jacobian solved by hybridized elimination --
-//               DarcyNPCOperator and DarcyNPCSolver, see
-//               DarcyHybridization::NPCResidual(). It used to go through
-//               DarcyOperator, whose unknown is the TRACE alone and which
+//               MixedSystemNPCOperator and MixedSystemNPCSolver, see
+//               MixedSystemHybridization::NPCResidual(). It used to go through
+//               MixedSystemOperator, whose unknown is the TRACE alone and which
 //               rebuilds the fields from it afterwards; NPC keeps them as
 //               Newton state, so there is nothing to recover and the
 //               pseudo-time step a steady problem never wanted is gone.
@@ -215,7 +215,7 @@
 //               We recommend viewing the convdiff miniapp before this one.
 
 #include "mfem.hpp"
-#include "darcyop.hpp"
+#include "mixed_system_op.hpp"
 #include "nsflux.hpp"
 
 #ifndef MFEM_USE_SUNDIALS
@@ -454,7 +454,7 @@ int main(int argc, char *argv[])
    bool stokes = false;
    bool frozen_stab = false;
    bool hybridization = true;
-   int solver_type = (int) DarcyOperator::SolverType::Newton;
+   int solver_type = (int) MixedSystemOperator::SolverType::Newton;
    real_t newton_rtol = -1.;
    real_t newton_atol = 0.;
    int newton_iters = 1000;
@@ -589,7 +589,7 @@ int main(int argc, char *argv[])
    args.AddOption(&threaded_assembly, "-thr", "--threaded-assembly",
                   "-no-thr", "--no-threaded-assembly",
                   "Run the element-local half of the hybridized assembly on "
-                  "several threads: DarcyHybridization::AssemblyMode::"
+                  "several threads: MixedSystemHybridization::AssemblyMode::"
                   "Threaded. The scatter into the trace matrix stays serial "
                   "and ordered, so the answer is identical to the serial run "
                   "whatever OMP_NUM_THREADS says. Needs an MFEM_USE_OPENMP "
@@ -600,7 +600,7 @@ int main(int argc, char *argv[])
    args.AddOption(&batched_factor, "-batch", "--batched-factor",
                   "-no-batch", "--no-batched-factor",
                   "Factor the element-local blocks through BatchedLinAlg in "
-                  "one call: DarcyHybridization::LocalFactorMode::Batched. "
+                  "one call: MixedSystemHybridization::LocalFactorMode::Batched. "
                   "Requires every element's block to be the same size, which "
                   "a structured mesh at uniform order satisfies; the class "
                   "falls back to the serial loop when it is not. The NATIVE "
@@ -713,7 +713,7 @@ int main(int argc, char *argv[])
                   "condition that needs NO exact solution, which is what "
                   "separates it from -bcflux. It REPLACES the trace row: the "
                   "viscous q^.n leaves it (through "
-                  "DarcyHybridization::SetTraceBCAttributes()), the diffusive "
+                  "MixedSystemHybridization::SetTraceBCAttributes()), the diffusive "
                   "stabilization is not added there, and the prescribed-flux "
                   "datum is masked off it -- so the OUTFLOW needs no exact "
                   "solution, while the wall and inlet PRESSURE rows, which it "
@@ -839,7 +839,7 @@ int main(int argc, char *argv[])
    //    HyperbolicFormIntegrator reinterprets the element dof vector as a
    //    DenseMatrix(data, ndof, neq), which is column-major, so it reads the
    //    equation index as the *outer* one. MixedConductionNLFIntegrator and
-   //    DarcyHybridization::ProjectSolution assume the same.
+   //    MixedSystemHybridization::ProjectSolution assume the same.
 
    L2_FECollection q_coll(order, dim, BasisType::GaussLobatto);
    L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
@@ -853,7 +853,7 @@ int main(int argc, char *argv[])
    FiniteElementSpace fes_s(&mesh, &u_coll, 1);
    FiniteElementSpace fes_v(&mesh, &u_coll, dim, Ordering::byNODES);
 
-   DarcyForm darcy(&fes_q, &fes_u);
+   MixedSystemForm mixed_system(&fes_q, &fes_u);
 
    cout << "dim(q) = " << fes_q.GetVSize()
         << ", dim(u) = " << fes_u.GetVSize()
@@ -899,13 +899,13 @@ int main(int argc, char *argv[])
       {
          mass[e] = new VectorMassIntegrator(inu_coeff);
       }
-      darcy.GetFluxMassForm()->AddDomainIntegrator(
+      mixed_system.GetFluxMassForm()->AddDomainIntegrator(
          new VectorBlockDiagonalIntegrator(mass));
    }
 
    // 6. The flux divergence, `(div q, w)`, zero on the pressure row.
 
-   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
    {
       std::vector<BilinearFormIntegrator *> div(neq);
       div[0] = pgrad ? new VectorDivergenceIntegrator()
@@ -919,7 +919,7 @@ int main(int argc, char *argv[])
       // The hybridized path never *evaluates* B's face integrators -- only
       // AssembleDivLDGFaces(), which the reduction branch calls, ever does.
       // What a boundary face integrator on B does supply is a **marker**:
-      // DarcyForm::Assemble() reads B->GetBFBFI_Marker() and installs the
+      // MixedSystemForm::Assemble() reads B->GetBFBFI_Marker() and installs the
       // hybridization's constraint integrator on exactly those attributes.
       //
       // Without it the constraint <lambda, v.n> is assembled on interior
@@ -946,7 +946,7 @@ int main(int argc, char *argv[])
    // 6b. Which boundary attributes prescribe what.
    //
    //     This lives here, ahead of the forms, for one mechanical reason:
-   //     DarcyForm::EnableHybridization() reads the potential mass form's
+   //     MixedSystemForm::EnableHybridization() reads the potential mass form's
    //     face integrators AT CALL TIME and hands them to the hybridization,
    //     so a boundary face integrator added after it is never seen. The
    //     boundary numerical flux below is chosen per attribute from these
@@ -1052,13 +1052,13 @@ int main(int argc, char *argv[])
 
    // 7. The potential mass, carrying both halves of the stabilization and the
    //    whole of the inviscid flux. Everything goes on the *nonlinear* form:
-   //    DarcyForm keeps one potential mass form, and the convective term is
+   //    MixedSystemForm keeps one potential mass form, and the convective term is
    //    nonlinear, so the diffusive stabilization has to join it there.
    //    HDGDiffusionIntegrator is a BilinearFormIntegrator and therefore also
    //    a NonlinearFormIntegrator, so that is legal and is what convdiff does
    //    in its own nonlinear branch.
 
-   NonlinearForm *Mtnl = darcy.GetPotentialMassNonlinearForm();
+   NonlinearForm *Mtnl = mixed_system.GetPotentialMassNonlinearForm();
 
    //    (a) the diffusive half, s_diff = td*nu/h, per NPC-1 section 3.6.
    //        Zero on the pressure row: there is no diffusion in the continuity
@@ -1164,25 +1164,25 @@ int main(int argc, char *argv[])
       {
          constr[e] = new NormalTraceJumpIntegrator();
       }
-      darcy.EnableHybridization(&fes_t,
-                                new VectorBlockDiagonalIntegrator(constr),
-                                ess_flux_tdofs);
+      mixed_system.EnableHybridization(&fes_t,
+                                       new VectorBlockDiagonalIntegrator(constr),
+                                       ess_flux_tdofs);
    }
 
-   DarcyHybridization *hyb = darcy.GetHybridization();
+   MixedSystemHybridization *hyb = mixed_system.GetHybridization();
    if (gradient_mode >= 0)
    {
       hyb->SetGradientMode((gradient_mode == 2)
-                           ? DarcyHybridization::GradientMode::MatrixFree
-                           : DarcyHybridization::GradientMode::Assembled);
+                           ? MixedSystemHybridization::GradientMode::MatrixFree
+                           : MixedSystemHybridization::GradientMode::Assembled);
    }
    if (threaded_assembly)
    {
-      hyb->SetAssemblyMode(DarcyHybridization::AssemblyMode::Threaded);
+      hyb->SetAssemblyMode(MixedSystemHybridization::AssemblyMode::Threaded);
    }
    if (batched_factor)
    {
-      hyb->SetLocalFactorMode(DarcyHybridization::LocalFactorMode::Batched);
+      hyb->SetLocalFactorMode(MixedSystemHybridization::LocalFactorMode::Batched);
    }
 
    // 9. Boundary conditions, imposed essentially on the trace, per component.
@@ -1191,13 +1191,13 @@ int main(int argc, char *argv[])
    //    Eq. (8) -- is not available here. It would go through
    //    BdrHyperbolicDirichletIntegrator, and that integrator reads its
    //    prescribed state only when bit 0 of `type` is set, which
-   //    DarcyHybridization never sets on a boundary face: every `type |= 1`
+   //    MixedSystemHybridization never sets on a boundary face: every `type |= 1`
    //    site sits inside an interior-face branch. Registered on the hybridized
    //    form it degrades to an ordinary HyperbolicFormIntegrator with no
    //    warning and no abort -- the interior state is used and the boundary
    //    datum is silently dropped. So the datum is put on the trace instead.
    //
-   //    DarcyHybridization::SetEssentialBC marks *every* component of a marked
+   //    MixedSystemHybridization::SetEssentialBC marks *every* component of a marked
    //    attribute, which is wrong for flow: a wall fixes the velocity and says
    //    nothing about the pressure. The per-component lists are built here and
    //    handed to SetEssentialTrueDofs, which is purely index-based and so is
@@ -1228,11 +1228,11 @@ int main(int argc, char *argv[])
    //    this row; it REPLACES the row, and the row is a sum of contributions
    //    from two different forms -- the inviscid part from the potential mass
    //    nonlinear form and the viscous q^.n from the constraint block C, which
-   //    DarcyForm installs from B's boundary marker. A boundary integrator on
+   //    MixedSystemForm installs from B's boundary marker. A boundary integrator on
    //    the potential mass form can add to that row but cannot cancel C's
    //    contribution to it, because C is in q and that form is not. So the
    //    characteristic condition is not expressible here without new machinery
-   //    in DarcyHybridization, while the datum is a linear form the interface
+   //    in MixedSystemHybridization, while the datum is a linear form the interface
    //    already has. That, and not its accuracy, is the reason for the choice.
    //
    //    **What the datum costs, and it is a FAMILY of roots rather than a
@@ -1365,16 +1365,16 @@ int main(int argc, char *argv[])
    //     express: the viscous q^.n leaves the trace row on those attributes.
    //     Without this the row would read B^ + q^.n = 0, which is a different
    //     and wrong condition that nothing would report -- see
-   //     DarcyHybridization::SetTraceBCAttributes() and
+   //     MixedSystemHybridization::SetTraceBCAttributes() and
    //     HDGCharacteristicBdrFlux. Passing an empty-marker array when -bcchar
    //     is off is a no-op, so this is unconditional.
    if (n_char > 0) { hyb->SetTraceBCAttributes(bdr_char); }
 
-   darcy.Assemble();
+   mixed_system.Assemble();
 
    // 10. State vectors. The trace block carries the boundary data.
 
-   Array<int> offsets = DarcyOperator::ConstructOffsets(darcy);
+   Array<int> offsets = MixedSystemOperator::ConstructOffsets(mixed_system);
    BlockVector x(offsets), rhs(offsets);
    x = 0.;
    rhs = 0.;
@@ -1418,16 +1418,16 @@ int main(int argc, char *argv[])
       q_h.ProjectCoefficient(flux_coeff);
       u_h.ProjectCoefficient(state_coeff);
       // The trace space is face-based, so an element projection is not
-      // available; DarcyHybridization averages the two element traces, which
+      // available; MixedSystemHybridization averages the two element traces, which
       // for a solution continuous across the face is that solution's trace.
-      BlockVector sol2(x.GetData(), darcy.GetOffsets());
+      BlockVector sol2(x.GetData(), mixed_system.GetOffsets());
       hyb->ProjectSolution(sol2, x.GetBlock(2));
    }
 
    // 11. Right-hand sides. Both problems have zero source, so all three forms
    //     are empty -- but they still have to exist and, crucially, they have
    //     to be Update()d onto the blocks of `rhs` rather than allocated on
-   //     their own. DarcyOperator does `rhs.Update(g->GetData(), offsets)`,
+   //     their own. MixedSystemOperator does `rhs.Update(g->GetData(), offsets)`,
    //     which reads the *first* form's data pointer as the base of the whole
    //     block vector; a form owning its own storage segfaults there.
    //
@@ -1462,9 +1462,9 @@ int main(int argc, char *argv[])
 
    // 12. Solve, by NPC: Newton on the FULL (q, u, u_hat) system with the
    //     Jacobian solved by hybridized elimination. See
-   //     DarcyHybridization::NPCResidual().
+   //     MixedSystemHybridization::NPCResidual().
    //
-   //     This miniapp used to go through DarcyOperator and a single
+   //     This miniapp used to go through MixedSystemOperator and a single
    //     backward-Euler step, which drives an unknown that is the TRACE alone
    //     and then rebuilds the fields from it with RecoverFEMSolution(). NPC
    //     does not want that back-substitution: q and u are Newton state, so
@@ -1478,13 +1478,13 @@ int main(int argc, char *argv[])
    //     solve against one factorisation, and GetNumLocalNLIterations() stays
    //     at zero, which is the acceptance signal that it really is NPC.
 
-   darcy.Finalize();
+   mixed_system.Finalize();
 
    //     The load is the (flux, potential) pair; the trace form rides in the
    //     right-hand side of Newton's own Mult(), because the trace row of the
    //     residual carries no load of its own.
-   BlockVector load(rhs, darcy.GetOffsets());
-   DarcyNPCOperator npc(*hyb, offsets, load);
+   BlockVector load(rhs, mixed_system.GetOffsets());
+   MixedSystemNPCOperator npc(*hyb, offsets, load);
 
    BlockVector b(offsets);
    b = 0.;
@@ -1561,7 +1561,7 @@ int main(int argc, char *argv[])
          trace_solver = std::move(gmres);
       }
    }
-   DarcyNPCSolver lin(*trace_solver);
+   MixedSystemNPCSolver lin(*trace_solver);
 
    //     NPC needs a Jacobian solve, so a gradient-free outer solver has
    //     nothing to do with the elimination. LBFGS and LBB never call
@@ -1570,8 +1570,8 @@ int main(int argc, char *argv[])
    //     matrix-free Krylov method over the Jacobian is refused outright,
    //     because the handle is solve-only. Refuse both here rather than let a
    //     flag combination fail obscurely.
-   MFEM_VERIFY(solver_type == (int) DarcyOperator::SolverType::Newton ||
-               solver_type == (int) DarcyOperator::SolverType::KINSol,
+   MFEM_VERIFY(solver_type == (int) MixedSystemOperator::SolverType::Newton ||
+               solver_type == (int) MixedSystemOperator::SolverType::KINSol,
                "This miniapp is driven by NPC, which needs a Jacobian solve. "
                "Use -nls 3 (Newton) or -nls 4 (KINSol); LBFGS and LBB cannot "
                "drive it.");
@@ -1591,7 +1591,7 @@ int main(int argc, char *argv[])
    // merit rescues the case that motivated it.
    unique_ptr<NewtonSolver> newton;
    KINSolver *kin = nullptr;
-   if (line_search || solver_type == (int) DarcyOperator::SolverType::KINSol)
+   if (line_search || solver_type == (int) MixedSystemOperator::SolverType::KINSol)
    {
       kin = new KINSolver(line_search ? KIN_LINESEARCH : KIN_NONE);
       newton.reset(kin);
@@ -1766,7 +1766,7 @@ int main(int argc, char *argv[])
 //     div v, and the energy row sees both the stress and the heat flux -- so
 //     the constant VectorBlockDiagonalIntegrator pair has to become a
 //     MixedFluxFunction driven by MixedConductionNLFIntegrator on
-//     DarcyForm::GetBlockNonlinearForm(). That integrator's element terms are
+//     MixedSystemForm::GetBlockNonlinearForm(). That integrator's element terms are
 //     already generic in the number of equations; its *LDG* face terms are
 //     not (nonlininteg_mixed.cpp:299 refuses more than one equation), but the
 //     hybridized path never calls those.

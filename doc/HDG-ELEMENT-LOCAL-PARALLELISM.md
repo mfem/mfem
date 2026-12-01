@@ -4,7 +4,7 @@ Scratch. **This file was 308 lines and was mostly a record of finished work** �
 three numbered sections each marked DONE, a §0 that existed only to withdraw an
 earlier miscasting, and an acceptance list whose criteria are all met.
 
-**Every element-local loop in `DarcyHybridization` is threaded**, and the
+**Every element-local loop in `MixedSystemHybridization` is threaded**, and the
 findings are in the code rather than here: `SetAssemblyMode()` carries why
 `ComputeH()`'s scatter cannot be threaded and why element colouring does not
 make it safe; `SetLocalFactorMode()` / `CanBatchLocalFactor()` carry the two
@@ -13,7 +13,7 @@ thread scaling and the fact that they are the **cold** path;
 `CanThreadFieldLoop()` carries the field-dof loops. That is `ComputeH`,
 `InvertA`, `InvertD`, `MultNL`, `ComputeSolution`, `EliminateVDofsInRHS`,
 `EliminateTrueDofsInRHS`, `ReduceRHS`, **`NPCReduce` and `NPCRecover`** — ten,
-and `DarcyForm::ReconstructFluxAndPot()` outside the class makes eleven.
+and `MixedSystemForm::ReconstructFluxAndPot()` outside the class makes eleven.
 
 **Two corrections to the sentence above, both of which meq relied on and
 neither of which it supported.**
@@ -45,17 +45,17 @@ condensation *is*.
 
 ## What is left
 
-* ~~**`DarcyForm::ReconstructFluxAndPot()` is the largest unthreaded item a
+* ~~**`MixedSystemForm::ReconstructFluxAndPot()` is the largest unthreaded item a
   consumer has left, and it is OURS.**~~ — **DONE.** Threaded, bit for bit
   against serial, and the findings are on the routine's own doxygen in
-  `fem/darcy/darcyform.hpp` rather than here: what the enriched trace's
+  `fem/mixed_system/mixed_system_form.hpp` rather than here: what the enriched trace's
   order dependence is and why it forces parallel-solve-then-serial-replay,
   what the caller is promising, and the 1/2/4/8-thread table. The widened
   reach of that promise is on
-  `DarcyHybridization::SetIntegratorsThreadSafe()`, which used to name this
+  `MixedSystemHybridization::SetIntegratorsThreadSafe()`, which used to name this
   routine as the un-audited gap and now names what it covers. The pin is
   "The threaded rich reconstruction is bit-for-bit the serial one" in
-  `tests/unit/fem/test_darcy_threaded_assembly.cpp`.
+  `tests/unit/fem/test_mixed_system_threaded_assembly.cpp`.
 
   **The promise audit was re-taken against this loop, as the entry that stood
   here demanded, and it found one thing the integrator list could not.**
@@ -69,9 +69,9 @@ condensation *is*.
   from one space can allocate and free that shared member's buffer at once —
   heap corruption rather than a wrong answer. The three-argument overload with
   per-thread storage is what the loop takes, and the reason is on the
-  workspace member in `darcyform.cpp`.
+  workspace member in `mixed_system_form.cpp`.
 
-* ~~**`DarcyHybridization::ReconstructTotalFlux()` is the half that is still
+* ~~**`MixedSystemHybridization::ReconstructTotalFlux()` is the half that is still
   serial.**~~ — **DONE.** Threaded, and the findings are on the routine
   itself rather than here.
 
@@ -127,10 +127,10 @@ condensation *is*.
   the traversal was.
 
 * **A mixed-element Jacobian defect, and `gf-hdg-p-adaptivity` owns the
-  repair.** `DarcyHybridization`'s Jacobian is wrong on a mixed-element mesh at
+  repair.** `MixedSystemHybridization`'s Jacobian is wrong on a mixed-element mesh at
   order >= 1 — residual right, gradient wrong, correlating exactly with unequal
   per-element dof counts. The measurement and the reasoning are in
-  `tests/unit/fem/test_darcy_batched_factor.cpp`, on the mixed-mesh section
+  `tests/unit/fem/test_mixed_system_batched_factor.cpp`, on the mixed-mesh section
   that reproduces it. That branch wants mixed meshes, variable order and `hp`
   on simplices and in 3-D, so the fix arrives with it.
 
@@ -146,7 +146,7 @@ condensation *is*.
 `doc/HDG-DEVICE-OFFLOAD.md`, which is its own file because it is a body of work
 rather than a to-do. Three things worth knowing from here:
 
-* **Not one loop in `fem/darcy` was an `mfem::forall`** when that plan was
+* **Not one loop in `fem/mixed_system` was an `mfem::forall`** when that plan was
   written — plain serial loops over `DenseMatrix`/`LUFactors` *objects*, so
   nothing ran on a device by flipping `mfem::Device`.
 * **The kernels are portable when written**: `mfem::forall` plus `forall_2D/3D`

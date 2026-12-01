@@ -7,7 +7,7 @@ system's HDG face blocks use, and how to extend to the compressible equations
 are all in `miniapps/hdg/navierstokes.cpp`'s header comment, its `-tau` and
 `-b` help strings, `ArtificialCompressibilityFlux`'s doxygen in `nsflux.hpp`,
 and `HyperbolicFormIntegrator::AssembleHDGFaceGrad` in `fem/hyperbolic.cpp`.
-The solve is **NPC**; `DarcyOperator` is not involved.
+The solve is **NPC**; `MixedSystemOperator` is not involved.
 
 ## What is left
 
@@ -16,7 +16,7 @@ The solve is **NPC**; `DarcyOperator` is not involved.
   condition step of `navierstokes.cpp` has the measurements and
   `HDGPrescribedFluxLFIntegrator`'s doxygen the short version. What is left is
   the cure: the paper's `B^ = A+_n(u - u^) - A-_n(u_inf - u^)`, which is not
-  expressible without new machinery in `DarcyHybridization`, for the reason
+  expressible without new machinery in `MixedSystemHybridization`, for the reason
   recorded there. Dropping the essential outlet pressure instead has been
   measured and makes the system singular.
 * **A two-directional exact solution.** Neither plane Poiseuille nor Kovasznay
@@ -26,7 +26,7 @@ The solve is **NPC**; `DarcyOperator` is not involved.
 * **Postprocessing — and this is NOT ours**, by the scope note at the top of
   `HDG-ROADMAP.md`: the rich `ReconstructFluxAndPot()` is an inherited Darcy
   pathway. Its closure condition is measured and written up at the closure
-  itself in `darcyform.cpp`. Two earlier versions of this entry were wrong —
+  itself in `mixed_system_form.cpp`. Two earlier versions of this entry were wrong —
   first that a `vdim` refusal blocked it, then that a hyperbolic Jacobian did —
   and the second named the wrong integrator set anyway; it is the conservative
   form, not hyperbolicity.

@@ -25,7 +25,7 @@ Both are fixed. `ConstructGrad`'s six go to `TransWorkspace` as `cg_*`; the
 adapter's goes to `BilinearFormIntegrator::hdg_elem_vector_elmat`, beside
 `hdg_face_grad_elmat` and under the same naming rule. The second is a
 LAYOUT change to a widely derived class, so it is a `make clean` in every
-tree, and it is out-of-darcy -- its own commit, per `doc/UPSTREAM-SPLIT.md`.
+tree, and it is out-of-mixed_system -- its own commit, per `doc/UPSTREAM-SPLIT.md`.
 
 **The hoist re-armed round two's trap and it had to be handled again.**
 `ConstructGrad` reads `grad_A.Height() != 0` to mean "the integrator wrote
@@ -40,7 +40,7 @@ the clear is free and the hoist still holds.
 | 2,195 | `Init` -> `BuildFaceToDofTable` -> `FiniteElementSpace::GetFaceDofs` | **ONE-OFF, upstream, and deliberately not fixed.** |
 
 Four `Array<int>` locals in `FiniteElementSpace::GetFaceDofs`, one
-allocation each per face, reached once from `DarcyHybridization::Init()`.
+allocation each per face, reached once from `MixedSystemHybridization::Init()`.
 **Per element per Newton step it is zero** -- it does not scale with the
 solve -- and it is the cost that bought 46,089.
 

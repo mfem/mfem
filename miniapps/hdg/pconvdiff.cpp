@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -25,6 +25,8 @@
 //               mpirun -np 2 pconvdiff -m ../../data/inline-tri.mesh -rs 2 -p 10 -o 1 -dg -hb -nls 3 -rtol 1e-11 -tau0 1 -pp
 //             * mpirun -np 4 pconvdiff -nx 120 -ny 30 -sx 10 -sy 2.5 -p 5 -k 1e-2 -tf 10 -nt 100 -ode 3 -o 2 -dg -hb
 //
+// (* marks larger runs not executed within autotests)
+//
 // Device sample runs:
 //
 // Description:  This miniapp solves a convection-diffusion problem in the mixed
@@ -35,12 +37,12 @@
 //
 //               with natural Dirichlet boundary condition T = <given
 //               temperature> and/or Neumann boundary condition (q + Tc)⋅n =
-//               = <given total flux>, where n is the outer normal. The scalar k
-//               is the heat conductivity and c the given velocity field.
-//               Multiple problems are offered based on the paper: N.C. Nguyen
-//               et al., Journal of Computational Physics 228 (2009) 3232–3254.
-//               In particular, they are (corresponding to the subsections of
-//               section 5):
+//               = <given total flux>, where n is the outward pointing normal.
+//               The scalar k is the heat conductivity and c the given velocity
+//               field. Multiple problems are offered based on the paper: N.C.
+//               Nguyen et al., Journal of Computational Physics 228 (2009)
+//               3232–3254. In particular, they are (corresponding to the
+//               subsections of section 5):
 //               1) steady diffusion - sine profile steady diffusion with zero
 //                                     Dirichlet temperature BCs
 //               2) steady advection-diffusion - sine profile steady advection-
@@ -63,7 +65,7 @@
 //               The error was taken against the exact solution at the LAST
 //               STAGE TIME of the step rather than at the end of it. Nothing
 //               called SetTime() on qcoeff or tcoeff; they moved only as a
-//               side effect of DarcyOperator setting the time on what it was
+//               side effect of MixedSystemOperator setting the time on what it was
 //               handed, and what it sets is t + c_i*dt for the stage it is
 //               solving. Backward Euler escapes exactly (c = 1); -ode 2, 3
 //               and 4 land at c = 0.707, 0.211 and 1 - a < 0. Measured on
@@ -181,15 +183,16 @@
 //               also upwinded along the velocity field in both, diffusion and
 //               convection parts, or centered (default).
 //
-//               The miniapp demonstrates the use of the DarcyForm class and
-//               time evolution of the system operator provided by DarcyOperator
-//               with different boundary conditions and discretizations.
+//               The miniapp demonstrates the use of the ParMixedSystemForm
+//               class and time evolution of the system operator provided by
+//               MixedSystemOperator with different boundary conditions and
+//               discretizations.
 //
 //               We recommend viewing examples 1-5, 9 and 41 before viewing this
 //               miniapp.
 
 #include "mfem.hpp"
-#include "darcyop.hpp"
+#include "mixed_system_op.hpp"
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -402,8 +405,8 @@ int main(int argc, char *argv[])
    real_t newton_rtol = -1.;
    bool nonlinear_diff = false;
    int hdg_scheme = 1;
-   int solver_type = (int)DarcyOperator::SolverType::Default;
-   int prec_type = (int)DarcyOperator::PrecType::Default;
+   int solver_type = (int)MixedSystemOperator::SolverType::Default;
+   int prec_type = (int)MixedSystemOperator::PrecType::Default;
    bool pa = false;
    const char *device_config = "cpu";
    bool reconstruct = false;
@@ -506,7 +509,7 @@ int main(int argc, char *argv[])
                   " convective one alone, which reads uhat = u_h -- and WRONG"
                   " when it does. A second-order operator has no free"
                   " boundary; if the flux reaches the outflow the datum there"
-                  " is the numerical flux, on DarcyForm::GetTraceRHS().");
+                  " is the numerical flux, on MixedSystemForm::GetTraceRHS().");
    args.AddOption(&tf, "-tf", "--time-final",
                   "Final time.");
    args.AddOption(&nt, "-nt", "--ntimesteps",
@@ -657,7 +660,7 @@ int main(int argc, char *argv[])
       cerr << "-fc needs -dg -hb: a restricted flux is a SCALAR-range space "
            "(an H(div) element's components are intrinsic) and reaches the "
            "constraint only through the hybridization -- "
-           "DarcyHybridization::CheckRestrictedFluxConfiguration() refuses "
+           "MixedSystemHybridization::CheckRestrictedFluxConfiguration() refuses "
            "the rest. It no longer needs -npc: the condensation route was "
            "refused on the grounds that nothing had run it, and running it "
            "reproduces the NPC route to every printed digit, including on "
@@ -935,8 +938,9 @@ int main(int argc, char *argv[])
    // Temperature FE space
    auto W_space = make_unique<ParFiniteElementSpace>(&pmesh, W_coll.get());
 
-   // Darcy form
-   auto darcy = make_unique<ParDarcyForm>(V_space.get(), W_space.get());
+   // Mixed system form
+   auto mixed_system = make_unique<ParMixedSystemForm>(V_space.get(),
+                                                       W_space.get());
 
    // 10. Define the coefficients, analytical solution, and rhs of the PDE.
    pars.t_0 = 1.; // Base temperature
@@ -977,7 +981,7 @@ int main(int argc, char *argv[])
    VectorCoefficient &qtcoeff = (bconv)?((VectorCoefficient&)qtcoeff_)
                                 :((VectorCoefficient&)qcoeff); //<-- velocity is undefined
 
-   // 11. Assemble the finite element matrices for the Darcy operator
+   // 11. Assemble the finite element matrices for the mixed system operator
    //
    //                     ┌        ┐
    //                     | Mq -Bᵀ |
@@ -1006,7 +1010,7 @@ int main(int argc, char *argv[])
       // Linear diffusion
       if (!nonlinear_flux)
       {
-         ParBilinearForm *Mq = darcy->GetParFluxMassForm();
+         ParBilinearForm *Mq = mixed_system->GetParFluxMassForm();
          if (dg)
          {
             // SetVDim() and not the default, which is the SPACE dimension.
@@ -1031,7 +1035,7 @@ int main(int argc, char *argv[])
       }
       else
       {
-         ParNonlinearForm *Mqnl = darcy->GetParFluxMassNonlinearForm();
+         ParNonlinearForm *Mqnl = mixed_system->GetParFluxMassNonlinearForm();
          if (dg)
          {
             // SetVDim() and not the default, which is the SPACE dimension.
@@ -1058,7 +1062,7 @@ int main(int argc, char *argv[])
    else
    {
       // Nonlinear diffusion
-      ParBlockNonlinearForm *Mnl = darcy->GetParBlockNonlinearForm();
+      ParBlockNonlinearForm *Mnl = mixed_system->GetParBlockNonlinearForm();
       HeatFluxFun = GetHeatFluxFun(pars, dim);
       if (dg)
       {
@@ -1091,7 +1095,7 @@ int main(int argc, char *argv[])
    // Diffusion stabilization
 
    // One hook object for every face integrator below. It outlives them: the
-   // forms hold raw pointers to it and are destroyed with `darcy`, which is
+   // forms hold raw pointers to it and are destroyed with `mixed_system`, which is
    // declared above this.
    unique_ptr<ConstStabilization> const_stab;
    if (tau0 > 0.) { const_stab = make_unique<ConstStabilization>(tau0); }
@@ -1109,7 +1113,7 @@ int main(int argc, char *argv[])
    {
       if (!nonlinear_pot)
       {
-         ParBilinearForm *Mt = darcy->GetParPotentialMassForm();
+         ParBilinearForm *Mt = mixed_system->GetParPotentialMassForm();
          if (upwinded && hybridization)
          {
             Mt->AddInteriorFaceIntegrator(with_stab(new HDGDiffusionIntegrator(ccoeff,
@@ -1139,7 +1143,7 @@ int main(int argc, char *argv[])
       }
       else
       {
-         ParNonlinearForm *Mtnl = darcy->GetParPotentialMassNonlinearForm();
+         ParNonlinearForm *Mtnl = mixed_system->GetParPotentialMassNonlinearForm();
          if (upwinded && hybridization)
          {
             Mtnl->AddInteriorFaceIntegrator(with_stab(new HDGDiffusionIntegrator(ccoeff,
@@ -1160,7 +1164,7 @@ int main(int argc, char *argv[])
 
    // Divergence/weak gradient
 
-   ParMixedBilinearForm *B = darcy->GetParFluxDivForm();
+   ParMixedBilinearForm *B = mixed_system->GetParFluxDivForm();
    if (dg)
    {
       if (restricted)
@@ -1211,7 +1215,7 @@ int main(int argc, char *argv[])
    {
       if (!nonlinear_pot)
       {
-         ParBilinearForm *Mt = darcy->GetParPotentialMassForm();
+         ParBilinearForm *Mt = mixed_system->GetParPotentialMassForm();
          Mt->AddDomainIntegrator(new ConservativeConvectionIntegrator(ccoeff));
          if (upwinded)
          {
@@ -1249,7 +1253,7 @@ int main(int argc, char *argv[])
       }
       else
       {
-         ParNonlinearForm *Mtnl = darcy->GetParPotentialMassNonlinearForm();
+         ParNonlinearForm *Mtnl = mixed_system->GetParPotentialMassNonlinearForm();
          Mtnl->AddDomainIntegrator(new ConservativeConvectionIntegrator(ccoeff));
          if (upwinded)
          {
@@ -1296,7 +1300,7 @@ int main(int argc, char *argv[])
             cerr << "Unknown HDG scheme" << endl;
             exit(1);
       }
-      ParNonlinearForm *Mtnl = darcy->GetParPotentialMassNonlinearForm();
+      ParNonlinearForm *Mtnl = mixed_system->GetParPotentialMassNonlinearForm();
       Mtnl->AddDomainIntegrator(new HyperbolicFormIntegrator(*FluxSolver, 0, -1.));
       Mtnl->AddInteriorFaceIntegrator(new HyperbolicFormIntegrator(
                                          *FluxSolver, 0, -1.));
@@ -1305,18 +1309,18 @@ int main(int argc, char *argv[])
    }
 
    // Inertial term
-   // Note the mass integrator is added in DarcyOperator, but we must construct
-   // the corresponding bilinear form here
+   // Note the mass integrator is added in MixedSystemOperator, but we must
+   // construct the corresponding bilinear form here
    if (btime)
    {
-      if (!nonlinear_pot) { darcy->GetParPotentialMassForm(); }
-      else { darcy->GetParPotentialMassNonlinearForm(); }
+      if (!nonlinear_pot) { mixed_system->GetParPotentialMassForm(); }
+      else { mixed_system->GetParPotentialMassNonlinearForm(); }
    }
 
    // Reaction term (problem 10)
    //
    // **Everything here has to be in place BEFORE EnableHybridization().**
-   // DarcyForm reads the forms at that call: which blocks exist, which face
+   // MixedSystemForm reads the forms at that call: which blocks exist, which face
    // integrators are linear, and -- through GetBlockRowMask() -- whether the
    // flux mass can stay factored once. An integrator added afterwards is
    // silently never seen. Same trap as the boundary flux term in
@@ -1358,7 +1362,7 @@ int main(int argc, char *argv[])
          : (HDGReactionIntegratorBase*)
          new HDGQuadratureReactionIntegrator(Freact, *pp_blocks);
       react->Assemble();
-      darcy->GetBlockNonlinearForm()->AddDomainIntegrator(react);
+      mixed_system->GetBlockNonlinearForm()->AddDomainIntegrator(react);
    }
 
    // Set hybridization / reduction / assembly level
@@ -1387,7 +1391,7 @@ int main(int argc, char *argv[])
          trace_coll = make_unique<DG_Interface_FECollection>(order, dim);
       }
       trace_space = make_unique<ParFiniteElementSpace>(&pmesh, trace_coll.get());
-      darcy->EnableHybridization(
+      mixed_system->EnableHybridization(
          trace_space.get(),
          (restricted)?((BilinearFormIntegrator*)
                        new RestrictedNormalTraceJumpIntegrator(fcomps))
@@ -1396,14 +1400,14 @@ int main(int argc, char *argv[])
       // Set essential BC
       if (trace_ess_bc)
       {
-         darcy->GetHybridization()->SetEssentialBC(bdr_is_dirichlet);
+         mixed_system->GetHybridization()->SetEssentialBC(bdr_is_dirichlet);
       }
       if (gradient_mode >= 0)
       {
-         darcy->GetHybridization()->SetGradientMode(
+         mixed_system->GetHybridization()->SetGradientMode(
             (gradient_mode == 2)
-            ? DarcyHybridization::GradientMode::MatrixFree
-            : DarcyHybridization::GradientMode::Assembled);
+            ? MixedSystemHybridization::GradientMode::MatrixFree
+            : MixedSystemHybridization::GradientMode::Assembled);
       }
       chrono.Stop();
       if (root) { cout << "Hybridization init took " << chrono.RealTime() << "s.\n"; }
@@ -1416,14 +1420,14 @@ int main(int argc, char *argv[])
 
       if (dg || brt)
       {
-         darcy->EnableFluxReduction();
+         mixed_system->EnableFluxReduction();
       }
       // UNREACHABLE, exactly as in convdiff.cpp -- see the note there. No
       // problem in this miniapp is transient without also being convective
       // or nonlinearly diffusive, so -rd never reaches potential reduction.
       else if (!bconv && !bnlconv && btime)
       {
-         darcy->EnablePotentialReduction(ess_flux_tdofs_list);
+         mixed_system->EnablePotentialReduction(ess_flux_tdofs_list);
       }
       else
       {
@@ -1435,12 +1439,13 @@ int main(int argc, char *argv[])
       if (root) { cout << "Reduction init took " << chrono.RealTime() << "s.\n"; }
    }
 
-   if (pa) { darcy->SetAssemblyLevel(AssemblyLevel::PARTIAL); }
+   if (pa) { mixed_system->SetAssemblyLevel(AssemblyLevel::PARTIAL); }
 
    // 12. Define the block structure of the problem, i.e. define the array of
    //     offsets for each variable. The last component of the Array is the sum
    //     of the dimensions of each block.
-   const Array<int> block_offsets(DarcyOperator::ConstructOffsets(*darcy));
+   const Array<int> block_offsets(MixedSystemOperator::ConstructOffsets(
+                                     *mixed_system));
 
    if (root)
    {
@@ -1598,12 +1603,12 @@ int main(int argc, char *argv[])
 
    // 14. Construct the spatial operator
 
-   DarcyOperator op(ess_flux_tdofs_list, darcy.get(),
+   MixedSystemOperator op(ess_flux_tdofs_list, mixed_system.get(),
    {gform.get(), fform.get(), hform.get()},
    {&gcoeff, &fcoeff, &qtcoeff},
-   (DarcyOperator::SolverType) solver_type, false, btime);
+   (MixedSystemOperator::SolverType) solver_type, false, btime);
    op.SetTraceSolveLevel(gradient_mode);
-   op.SetPrecType((DarcyOperator::PrecType) prec_type);
+   op.SetPrecType((MixedSystemOperator::PrecType) prec_type);
    if (use_npc) { op.SetNPC(); }
    if (newton_rtol > 0.) { op.SetTolerance(newton_rtol); }
 
@@ -1669,10 +1674,10 @@ int main(int argc, char *argv[])
       // The exact solution has to be evaluated at the time the numerical one
       // has REACHED, and it was not. Nothing here ever called SetTime() on
       // qcoeff or tcoeff. They were advanced only as a side effect of
-      // DarcyOperator setting the time on the three coefficients it IS handed
+      // MixedSystemOperator setting the time on the three coefficients it IS handed
       // -- gcoeff is a ProductCoefficient over tcoeff and propagates to it,
       // and with no convection qtcoeff is qcoeff itself -- and what
-      // DarcyOperator sets is the STAGE time of the solve it is performing,
+      // MixedSystemOperator sets is the STAGE time of the solve it is performing,
       // t + c_i*dt, not the end of the step.
       //
       // So every transient error this miniapp has printed was taken against
@@ -1748,7 +1753,7 @@ int main(int argc, char *argv[])
 
       if (reconstruct)
       {
-         darcy->Reconstruct(x, x.GetBlock(2), qt_h, q_hs, t_hs, tr_hs);
+         mixed_system->Reconstruct(x, x.GetBlock(2), qt_h, q_hs, t_hs, tr_hs);
          real_t err_qt = qt_h.ComputeL2Error(qtcoeff, irs);
          real_t norm_qt = ComputeGlobalLpNorm(2., qtcoeff, pmesh, irs);
          real_t err_qs = q_hs.ComputeL2Error(qcoeff, irs);
@@ -2506,6 +2511,12 @@ bool VisualizeField(socketstream &sout, const ParGridFunction &gf,
 {
    const char vishost[] = "localhost";
    const int visport = 19916;
+   static int visidx = 0; // index of the window
+   const int Ww = 400, Wh = 350; // window size
+   const int offx = Ww+10; // window offsets x
+   const int offy = Ww+100; // window offsets y
+   const int Wnx = 5; // number of windows in row
+
    if (!sout.is_open())
    {
       sout.open(vishost, visport);
@@ -2534,6 +2545,14 @@ bool VisualizeField(socketstream &sout, const ParGridFunction &gf,
       if (iter == 0)
       {
          sout << "window_title '" << name << "'\n";
+
+         const int Wx = (visidx % Wnx) * offx;
+         const int Wy = (visidx / Wnx) * offy;
+         visidx++;
+         sout << "window_geometry "
+              << Wx << " " << Wy << " "
+              << Ww << " " << Wh << "\n";
+
          if (gf.VectorDim() > 1)
          {
             sout << "keys Rljvvvvvmmc" << endl;

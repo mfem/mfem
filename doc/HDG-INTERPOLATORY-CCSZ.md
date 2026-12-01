@@ -12,7 +12,7 @@ markdown is a to-do list:
 |---|---|
 | `HDGPostprocessBlocks`, the classic postprocessing split into per-element blocks that can be APPLIED rather than re-solved | `postprocess_hdg.hpp` doxygen |
 | `HDGInterpolatoryReactionIntegrator` and `HDGQuadratureReactionIntegrator`, the second existing to measure the first against | `reaction_hdg.hpp` doxygen |
-| the Jacobian's (1,0) block, which a term evaluated at the postprocessed potential needs | `DarcyHybridization`'s gradient doxygen |
+| the Jacobian's (1,0) block, which a term evaluated at the postprocessed potential needs | `MixedSystemHybridization`'s gradient doxygen |
 | `BlockNonlinearFormIntegrator::GetBlockRowMask()`, so a term writing one block row keeps the flux mass factored once | `nonlininteg.hpp` doxygen |
 | `convdiff`/`pconvdiff` problem 10 with `-rx`, `-tau0`, `-pp`, and its references (five serial, three parallel) | **`convdiff.cpp`'s header comment**, which carries the formulation, the flag meanings and the `k+1/k+1/k+2` ladder |
 
@@ -130,7 +130,7 @@ established here" (p. 2204); Figures 1–3 are pattern plots with no rates.
 
 This tree supports `vdim > 1` throughout — the postprocessing
 (`postprocess_hdg.hpp:37-45`), `Reconstruct()`
-(`darcyform.hpp:556-564`) and the flux layouts are all `neq`-general. So the
+(`mixed_system_form.hpp:556-564`) and the flux layouts are all `neq`-general. So the
 *implementation* extends naturally; the **theory does not.** Two concrete
 consequences for the design:
 

@@ -346,7 +346,7 @@ TEST_CASE("The HDG face gradient and the HDG face residual share one ordering",
    // all num_equations fields of the element dofs, then all num_equations
    // fields of the trace dofs. That is what AssembleHDGFaceVector writes (its
    // trvect_mat is based at dof_dual_el*num_equations), and what
-   // DarcyHybridization::ConstructGrad() slices D, E, G and H out of.
+   // MixedSystemHybridization::ConstructGrad() slices D, E, G and H out of.
    // Indexing by a running offset inside each equation instead interleaves the
    // two groups, and the two layouts coincide whenever num_equations == 1 or
    // only one group is asked for -- so only a multi-equation flux assembled

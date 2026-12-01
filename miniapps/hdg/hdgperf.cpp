@@ -62,9 +62,9 @@
 // with it. The default is not merely slower, it is LESS ACCURATE -- err_t
 // 2.09e-07 against 3.86e-08 -- and the two facts have one cause.
 //
-// DarcyOperator::ImplicitSolve builds a preconditioner for the hybridized
+// MixedSystemOperator::ImplicitSolve builds a preconditioner for the hybridized
 // nonlinear trace solve, names it in the reported solver string, and then
-// never attaches it: darcyop.cpp says so in a comment, and says the
+// never attaches it: mixed_system_op.cpp says so in a comment, and says the
 // correction is left alone because it would move the recorded iteration
 // counts of the -nlc -nls regressions. SetTraceSolveLevel() is the only
 // thing that attaches one, and no default path calls it. So the string
@@ -85,8 +85,8 @@
 // because each is the first thing a reader will reach for.
 //
 // **Partial and element assembly are not available to a hybridized HDG
-// solve at all.** DarcyForm::EnableHybridization() refuses any assembly
-// level but LEGACY (darcyform.cpp, "Hybridization not supported for this
+// solve at all.** MixedSystemForm::EnableHybridization() refuses any assembly
+// level but LEGACY (mixed_system_form.cpp, "Hybridization not supported for this
 // assembly level"), and EnableReduction() refuses likewise. -pa on convdiff
 // therefore silently turns the hybridization OFF rather than accelerating
 // it. There is nothing to measure.
@@ -116,13 +116,13 @@
 // samples inside libgomp. **Set MKL_NUM_THREADS=1 for every run of this
 // harness that is not deliberately measuring MKL.** The same cliff is
 // recorded independently in meq's MEASUREMENTS.md as M-58 and M-59;
-// DarcyHybridization::AssemblyMode::Threaded is immune to it, because MKL
+// MixedSystemHybridization::AssemblyMode::Threaded is immune to it, because MKL
 // suppresses itself inside an active OpenMP region.
 //
 // **AND -thr IS REFUSED ON THIS PROBLEM, WHICH IS WHY -lin EXISTS.** It used
 // to return NaN deterministically at two threads and above -- nine runs out
 // of nine, and from convdiff as well as from here, so it was never this
-// file's doing; DarcyHybridization::MultNL() now ABORTS instead of
+// file's doing; MixedSystemHybridization::MultNL() now ABORTS instead of
 // corrupting, naming SetAssemblyMode(). So no threaded figure can be taken in
 // the default arm at all. `-lin` drops the Burgers term from the operator AND
 // the source, which restores the linear-gradient cache and makes the element
@@ -224,7 +224,7 @@
 // elements sharing a face are never in one pass and ordinary face conflict
 // is excluded.
 //
-// WHAT THE LEDGER IS FOR. Every batched route in DarcyHybridization falls
+// WHAT THE LEDGER IS FOR. Every batched route in MixedSystemHybridization falls
 // back SILENTLY when its preconditions are not met, and a route that fell
 // back and a route that ran are indistinguishable from the wall clock. So the
 // ledger asks the library -- CanBatchLocalFactor(), CanBatchTraceAssembly()
@@ -233,7 +233,7 @@
 // not repeat that.
 
 #include "mfem.hpp"
-#include "darcyop.hpp"
+#include "mixed_system_op.hpp"
 
 #include <fstream>
 #include <iostream>
@@ -285,7 +285,7 @@ real_t kappa = 1.0;   ///< set from -k before any of the three are called
 
     **The harness needs this to be able to measure threading at all**, and
     that is the whole reason it exists rather than being a convenience. The
-    Burgers face constraint makes DarcyHybridization::CopyLinearGradBlocks()
+    Burgers face constraint makes MixedSystemHybridization::CopyLinearGradBlocks()
     decline, and without that cache ConstructGrad() evaluates the shared
     integrators once per element -- which MultNL() now refuses to do on
     several threads, because MFEM's stock integrators are not uniformly
@@ -362,7 +362,7 @@ void cZero(const Vector &x, Vector &v) { v.SetSize(x.Size()); v = 0.; }
 /// Two questions, not one, and conflating them is how a ledger lies. @a asked
 /// is the mode the caller set; @a able is what the library's own predicate
 /// says about this problem. A route RUNS only when both hold -- every batched
-/// mode in DarcyHybridization falls back silently -- and a predicate that
+/// mode in MixedSystemHybridization falls back silently -- and a predicate that
 /// returns true while the mode is left Serial means "this would work", not
 /// "this happened". The first draft of this printed @a able alone and
 /// reported the local factorisation as batched on a run that never asked for
@@ -395,7 +395,7 @@ int main(int argc, char *argv[])
    int local_factor_mode = -1;
    int trace_asm_mode = -1;
    int gradient_mode = -1;
-   int prec_type = (int)DarcyOperator::PrecType::Default;
+   int prec_type = (int)MixedSystemOperator::PrecType::Default;
    real_t rtol = -1.;
    int reps = 1;
    bool compare = false;
@@ -419,20 +419,20 @@ int main(int argc, char *argv[])
    args.AddOption(&td, "-td", "--stab-diff", "Diffusion stabilization.");
    args.AddOption(&rtol, "-rtol", "--newton-rtol",
                   "Relative tolerance of the outer Newton. Negative keeps "
-                  "DarcyOperator's default.");
+                  "MixedSystemOperator's default.");
    args.AddOption(&reps, "-rep", "--repeats",
                   "Solve this many times and report the best and the mean. "
                   "One run is a noisy measurement; this is how to see how "
                   "noisy without leaving the process.");
    args.AddOption(&threaded, "-thr", "--threaded", "-no-thr", "--no-threaded",
-                  "DarcyHybridization::AssemblyMode::Threaded -- run the "
+                  "MixedSystemHybridization::AssemblyMode::Threaded -- run the "
                   "element-local loops (assembly, residual, Jacobian) on "
                   "several OpenMP threads. The scatter into the trace matrix "
                   "stays serial and ordered. Needs an MFEM_USE_OPENMP and "
                   "MFEM_THREAD_SAFE build and aborts without one.");
    args.AddOption(&batched_asm, "-bam", "--batched-assembly",
                   "-no-bam", "--no-batched-assembly",
-                  "DarcyHybridization::AssemblyMode::Batched -- the element "
+                  "MixedSystemHybridization::AssemblyMode::Batched -- the element "
                   "and face blocks through device kernels where one exists. "
                   "Mutually exclusive with -thr, the mode being one key. The "
                   "loops no kernel covers still run on OpenMP threads under "
@@ -474,7 +474,7 @@ int main(int argc, char *argv[])
                   "many right-hand sides against the one factorisation, which "
                   "is what a BORDERED Newton does (meq's free-boundary "
                   "Grad-Shafranov queues N+4 columns through "
-                  "DarcyNPCSolver::ArrayMult). 0 disables. The single-vector "
+                  "MixedSystemNPCSolver::ArrayMult). 0 disables. The single-vector "
                   "legs are O(elements) per step but these are O(elements x "
                   "columns), so this is the axis on which the traversal "
                   "becomes the largest leg of a step.");
@@ -503,7 +503,7 @@ int main(int argc, char *argv[])
    args.PrintOptions(cout);
 
    MFEM_VERIFY(!(threaded && batched_asm),
-               "-thr and -bam both set DarcyHybridization::AssemblyMode, "
+               "-thr and -bam both set MixedSystemHybridization::AssemblyMode, "
                "which is one key; pick one.");
 
    kappa = k;
@@ -582,13 +582,13 @@ int main(int argc, char *argv[])
       // the default; passing false here flipped it, and the symptom was not a
       // wrong answer but an inner GMRES that would not converge at all while
       // the assembly timing stayed identical to the miniapp's.
-      DarcyForm darcy(&V_space, &W_space);
+      MixedSystemForm mixed_system(&V_space, &W_space);
 
       // convdiff's boundary markers for this problem. Every attribute is
       // FREE -- problem 6 takes the zero-Dirichlet "free BC" -- so both
       // arrays are all-zero and every integrator registered against them is
       // inactive. They are registered anyway, because the registration is not
-      // inert: DarcyForm::Assemble() walks B->GetBFBFI_Marker() and installs
+      // inert: MixedSystemForm::Assemble() walks B->GetBFBFI_Marker() and installs
       // one boundary flux constraint integrator PER ENTRY, so a B with no
       // boundary face integrator at all is a different code path from a B
       // with one carrying an empty marker.
@@ -615,16 +615,16 @@ int main(int argc, char *argv[])
       // threadable in fact and not just in intent.
       if (linear_problem)
       {
-         darcy.GetFluxMassForm()->AddDomainIntegrator(
+         mixed_system.GetFluxMassForm()->AddDomainIntegrator(
             new VectorMassIntegrator(ikcoeff));
       }
       else
       {
-         NonlinearForm *Mqnl = darcy.GetFluxMassNonlinearForm();
+         NonlinearForm *Mqnl = mixed_system.GetFluxMassNonlinearForm();
          Mqnl->AddDomainIntegrator(new VectorMassIntegrator(ikcoeff));
       }
 
-      NonlinearForm *Mtnl = darcy.GetPotentialMassNonlinearForm();
+      NonlinearForm *Mtnl = mixed_system.GetPotentialMassNonlinearForm();
       // Diffusion stabilization, centered (convdiff's default is -ce).
       // convdiff guards this whole block on td > 0, so -td 0 drops it -- and
       // that makes -td 0 the control that isolates the OTHER face
@@ -654,7 +654,7 @@ int main(int argc, char *argv[])
             new HyperbolicFormIntegrator(*FluxSolver, 0, -1.));
       }
 
-      MixedBilinearForm *B = darcy.GetFluxDivForm();
+      MixedBilinearForm *B = mixed_system.GetFluxDivForm();
       B->AddDomainIntegrator(new VectorDivergenceIntegrator());
       B->AddInteriorFaceIntegrator(
          new TransposeIntegrator(new DGNormalTraceIntegrator(-1.)));
@@ -664,11 +664,11 @@ int main(int argc, char *argv[])
 
       // ---- hybridization --------------------------------------------------
       Array<int> ess_flux_tdofs_list;   // empty: no essential flux dofs here
-      darcy.EnableHybridization(&trace_space,
-                                new NormalTraceJumpIntegrator(),
-                                ess_flux_tdofs_list);
+      mixed_system.EnableHybridization(&trace_space,
+                                       new NormalTraceJumpIntegrator(),
+                                       ess_flux_tdofs_list);
 
-      DarcyHybridization *dh = darcy.GetHybridization();
+      MixedSystemHybridization *dh = mixed_system.GetHybridization();
 
       // Every mode is set here, BEFORE Assemble(), which is the contract for
       // all of them.
@@ -683,7 +683,7 @@ int main(int argc, char *argv[])
          //
          // **This used to say the first one "does not count because that loop
          // never evaluates it", and that reasoning is withdrawn.** It was true
-         // of MultNL() and false of DarcyForm::Assemble(), whose element loops
+         // of MultNL() and false of MixedSystemForm::Assemble(), whose element loops
          // take this same flag and exist to evaluate exactly those linear
          // domain integrators -- so the argument would have gone on reading
          // correctly while the thing it licensed changed underneath it. The
@@ -700,7 +700,7 @@ int main(int argc, char *argv[])
          // flux mass, one of the three classes MFEM leaves unguarded -- which
          // is why the Burgers arm is refused and must stay refused.
          if (linear_problem) { dh->SetIntegratorsThreadSafe(true); }
-         dh->SetAssemblyMode(DarcyHybridization::AssemblyMode::Threaded);
+         dh->SetAssemblyMode(MixedSystemHybridization::AssemblyMode::Threaded);
       }
       if (batched_asm)
       {
@@ -710,29 +710,30 @@ int main(int argc, char *argv[])
          // rather than an obligation -- without it those loops run serially
          // and nothing aborts, which is Batched's convention throughout.
          if (linear_problem) { dh->SetIntegratorsThreadSafe(true); }
-         dh->SetAssemblyMode(DarcyHybridization::AssemblyMode::Batched);
+         dh->SetAssemblyMode(MixedSystemHybridization::AssemblyMode::Batched);
       }
       if (local_factor_mode >= 0)
       {
          dh->SetLocalFactorMode(local_factor_mode == 1
-                                ? DarcyHybridization::LocalFactorMode::Batched
-                                : DarcyHybridization::LocalFactorMode::Serial);
+                                ? MixedSystemHybridization::LocalFactorMode::Batched
+                                : MixedSystemHybridization::LocalFactorMode::Serial);
       }
       if (trace_asm_mode >= 0)
       {
          dh->SetTraceAssemblyMode(trace_asm_mode == 1
-                                  ? DarcyHybridization::TraceAssemblyMode::Batched
-                                  : DarcyHybridization::TraceAssemblyMode::Serial);
+                                  ? MixedSystemHybridization::TraceAssemblyMode::Batched
+                                  : MixedSystemHybridization::TraceAssemblyMode::Serial);
       }
       if (gradient_mode >= 0)
       {
          dh->SetGradientMode(gradient_mode == 2
-                             ? DarcyHybridization::GradientMode::MatrixFree
-                             : DarcyHybridization::GradientMode::Assembled);
+                             ? MixedSystemHybridization::GradientMode::MatrixFree
+                             : MixedSystemHybridization::GradientMode::Assembled);
       }
 
       // ---- state and right-hand sides -------------------------------------
-      const Array<int> block_offsets(DarcyOperator::ConstructOffsets(darcy));
+      const Array<int> block_offsets(MixedSystemOperator::ConstructOffsets(
+                                        mixed_system));
       BlockVector x(block_offsets), rhs(block_offsets);
       x = 0.;
       rhs = 0.;
@@ -746,7 +747,7 @@ int main(int argc, char *argv[])
       tr_h = 0.;
 
       // All three forms must exist and must be Update()d onto the rhs blocks:
-      // DarcyOperator dereferences its coeffs without a null check and does
+      // MixedSystemOperator dereferences its coeffs without a null check and does
       // rhs.Update(g->GetData(), offsets), so a LinearForm owning its own
       // storage segfaults. g and h carry no integrator for this problem --
       // every boundary attribute is free -- but they are still built.
@@ -767,15 +768,15 @@ int main(int argc, char *argv[])
       setup_sw.Stop();
 
       // ---- solve ----------------------------------------------------------
-      DarcyHybridization::ResetComputeHTime();
-      DarcyHybridization::ResetNPCTraversalTime();
+      MixedSystemHybridization::ResetComputeHTime();
+      MixedSystemHybridization::ResetNPCTraversalTime();
 
-      DarcyOperator op(ess_flux_tdofs_list, &darcy,
+      MixedSystemOperator op(ess_flux_tdofs_list, &mixed_system,
       {gform.get(), fform.get(), hform.get()},
       {&gcoeff, &fcoeff, (VectorCoefficient*)&qcoeff},
-      DarcyOperator::SolverType::Newton, false, false);
+      MixedSystemOperator::SolverType::Newton, false, false);
       op.SetTraceSolveLevel(gradient_mode);
-      op.SetPrecType((DarcyOperator::PrecType) prec_type);
+      op.SetPrecType((MixedSystemOperator::PrecType) prec_type);
       if (use_npc) { op.SetNPC(); }
       if (rtol > 0.) { op.SetTolerance(rtol); }
 
@@ -792,10 +793,10 @@ int main(int argc, char *argv[])
       if (rep == 0 || secs < best) { best = secs; }
       sum += secs;
 
-      t_computeH = DarcyHybridization::GetComputeHTime();
-      computeH_calls = DarcyHybridization::GetComputeHCalls();
-      t_npctrav = DarcyHybridization::GetNPCTraversalTime();
-      npctrav_calls = DarcyHybridization::GetNPCTraversalCalls();
+      t_computeH = MixedSystemHybridization::GetComputeHTime();
+      computeH_calls = MixedSystemHybridization::GetComputeHCalls();
+      t_npctrav = MixedSystemHybridization::GetNPCTraversalTime();
+      npctrav_calls = MixedSystemHybridization::GetNPCTraversalCalls();
       t_assembly = setup_sw.RealTime();
 
       // ---- the answer -----------------------------------------------------
@@ -818,11 +819,12 @@ int main(int argc, char *argv[])
       // on that line where they look negligible.
       if (ncols > 0)
       {
-         BlockVector bb(rhs, darcy.GetOffsets()), xf(x, darcy.GetOffsets());
+         BlockVector bb(rhs, mixed_system.GetOffsets()), xf(x,
+                                                            mixed_system.GetOffsets());
          Vector &x_tr = x.GetBlock(2);
 
          // A real residual and a factored Jacobian for the legs to read.
-         BlockVector r0(darcy.GetOffsets());
+         BlockVector r0(mixed_system.GetOffsets());
          Vector r_tr0;
          dh->NPCResidual(bb, xf, x_tr, r0, r_tr0);
          dh->NPCGradient(xf, x_tr);
@@ -835,7 +837,7 @@ int main(int argc, char *argv[])
          Array<BlockVector *> dx_ptr(ncols);
          for (int j = 0; j < ncols; j++)
          {
-            rc[j].Update(darcy.GetOffsets());
+            rc[j].Update(mixed_system.GetOffsets());
             for (int blk = 0; blk < 2; blk++)
             {
                Vector &rb = rc[j].GetBlock(blk);
@@ -847,7 +849,7 @@ int main(int argc, char *argv[])
             }
             rc[j].SyncFromBlocks();
             rtc[j] = r_tr0;
-            dxc[j].Update(darcy.GetOffsets());
+            dxc[j].Update(mixed_system.GetOffsets());
             // Touched before the timer, as a Newton's reused columns are.
             // Fresh, the recover paid every page's first-touch fault, which
             // serialises in the kernel: 7-12% of the recover at one thread
@@ -861,7 +863,7 @@ int main(int argc, char *argv[])
 
          // Timed through the library's own accumulator, so this is the same
          // quantity the npctrav column reports and the two are comparable.
-         DarcyHybridization::ResetNPCTraversalTime();
+         MixedSystemHybridization::ResetNPCTraversalTime();
          dh->NPCReduce(r_ptr, rt_ptr, bt_ptr);
          for (int j = 0; j < ncols; j++)
          {
@@ -873,24 +875,24 @@ int main(int argc, char *argv[])
             dt_ptr[j] = &dtc[j];
          }
          dh->NPCRecover(r_ptr, dt_ptr, dx_ptr);
-         t_bordered = DarcyHybridization::GetNPCTraversalTime();
+         t_bordered = MixedSystemHybridization::GetNPCTraversalTime();
          // The two halves are threaded differently -- the reduce runs one
          // region per colour, the recover one static loop -- so the split and
          // the colour count are what say which half a flat total comes from.
-         t_bord_reduce = DarcyHybridization::GetNPCReduceTime();
-         t_bord_recover = DarcyHybridization::GetNPCRecoverTime();
+         t_bord_reduce = MixedSystemHybridization::GetNPCReduceTime();
+         t_bord_recover = MixedSystemHybridization::GetNPCRecoverTime();
          ncolours = dh->GetNumElementColours();
 
 #ifdef MFEM_USE_SUITESPARSE
-         // The same column count through DarcyNPCSolver::ArrayMult(), the
+         // The same column count through MixedSystemNPCSolver::ArrayMult(), the
          // entry point a bordered Newton actually calls. It adds the
          // per-column staging (into the local layout, out of it, the sign)
          // and the trace solve around the two halves above. arr_total less
          // arr_halves less arr_staging is the trace solve.
-         DarcyNPCOperator npc(*dh, block_offsets, bb);
+         MixedSystemNPCOperator npc(*dh, block_offsets, bb);
          Operator &J = npc.GetGradient(x);
          UMFPackSolver umf;
-         DarcyNPCSolver lin(umf);
+         MixedSystemNPCSolver lin(umf);
          lin.SetOperator(J);
          std::vector<Vector> Bc(ncols), Xc(ncols);
          Array<const Vector *> B_ptr(ncols);
@@ -907,15 +909,15 @@ int main(int argc, char *argv[])
             B_ptr[j] = &Bc[j];
             X_ptr[j] = &Xc[j];
          }
-         DarcyHybridization::ResetNPCTraversalTime();
-         DarcyNPCSolver::ResetStagingTime();
+         MixedSystemHybridization::ResetNPCTraversalTime();
+         MixedSystemNPCSolver::ResetStagingTime();
          StopWatch arr_sw;
          arr_sw.Start();
          lin.ArrayMult(B_ptr, X_ptr);
          arr_sw.Stop();
          t_arr_total = arr_sw.RealTime();
-         t_arr_halves = DarcyHybridization::GetNPCTraversalTime();
-         t_arr_staging = DarcyNPCSolver::GetStagingTime();
+         t_arr_halves = MixedSystemHybridization::GetNPCTraversalTime();
+         t_arr_staging = MixedSystemNPCSolver::GetStagingTime();
 #endif
       }
 

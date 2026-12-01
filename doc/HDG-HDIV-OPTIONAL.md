@@ -6,7 +6,7 @@ and every item below concerns a flux space that is not that: `RT_FECollection`
 (H(div), `GetContType() == NORMAL`) or `BrokenRT_FECollection`. Nobody on this
 side is asking for any of it.
 
-It is collected here because the `fem/darcy` maintainer may want some of it and
+It is collected here because the `fem/mixed_system` maintainer may want some of it and
 should not have to find it by reading the branch. It is a **menu, not a to-do
 list**, and it carries no priorities. Where something is a defect it says so,
 where it is a documented refusal it says so, and where nobody knows it says
@@ -25,15 +25,15 @@ time any reference is added, and a total written into prose is the thing this
 branch keeps having to correct, including a flux-nonlinear one;
 the total-flux reconstruction reads a vector-range flux; the classic potential
 postprocessing reads both flux layouts (contract in
-`fem/darcy/postprocess_hdg.hpp`); threaded assembly is tested on RT; and RT is
+`fem/mixed_system/postprocess_hdg.hpp`); threaded assembly is tested on RT; and RT is
 what pins the flux-mass boundary-face term, because hybridizing the mixed
 method is algebraically exact so the monolithic reference is right by
 construction. Why broken-RT exists at all is in the class doxygen at
-`fem/darcy/darcyhybridization.hpp:113-127`.
+`fem/mixed_system/mixed_system_hybridization.hpp:113-127`.
 
 ## 1. NPC refuses a flux space that is not discontinuous
 
-`DarcyHybridization::NPCCheck()`, called from `NPCResidual()` and
+`MixedSystemHybridization::NPCCheck()`, called from `NPCResidual()` and
 `NPCGradient()` so both entry points are covered.
 
 **No longer unknown, and the entry that stood here was wrong about what the
@@ -59,7 +59,7 @@ H(div), so it is the one `-nlu` case NPC can never take;
 **Broken-RT is admitted and works** — settled, measured, and the measurement
 now lives in the `-npc` help string of both `convdiff` and `pconvdiff`, which
 used to claim the opposite, and in "An H(div) element reaches NPC through a
-broken space" in `tests/unit/fem/test_darcy_npc.cpp`.
+broken space" in `tests/unit/fem/test_mixed_system_npc.cpp`.
 `BrokenRT_FECollection::GetContType()` returns `DISCONTINUOUS`, and its element
 dof counts sum to its space size, which is the property the guard is really
 about.
@@ -69,21 +69,21 @@ about.
 The cheapest items here, and both are a reference set rather than new code.
 
 * **No reference in either arm uses `--broken-RT`**, and
-  the unit coverage is no longer quite zero at the `DarcyForm` level — the NPC
+  the unit coverage is no longer quite zero at the `MixedSystemForm` level — the NPC
   case above hybridizes a broken-RT flux and checks it against a conforming-RT
   reduced solve — but no *reference* exercises it.
   What exercises it at all: `tests/unit/fem/test_brokenrt.cpp` (four cases, all
-  collection-level, no `DarcyForm` anywhere), one solve in
-  `tests/unit/fem/test_darcy_reduction.cpp` (`SolveBRT()`), and
+  collection-level, no `MixedSystemForm` anywhere), one solve in
+  `tests/unit/fem/test_mixed_system_reduction.cpp` (`SolveBRT()`), and
   `miniapps/hdg/mfem-logo` through `make test`, which `config/test.mk` checks by
   **exit code alone**. So whether hybridized broken-RT produces the right
   numbers is **unknown** — not suspected wrong, never compared with anything.
   One `-brt` reference, with and without `-npc`, would close it.
 * **Zero references use `--reduction` without `--discontinuous`**, so the
-  H(div) reduction route is pinned only by `test_darcy_reduction.cpp`'s
-  `SolveRT()`. `DarcyPotentialReduction` requires only the *potential* space to
+  H(div) reduction route is pinned only by `test_mixed_system_reduction.cpp`'s
+  `SolveRT()`. `MixedSystemPotentialReduction` requires only the *potential* space to
   be discontinuous, which is what lets it take an H(div) flux;
-  `DarcyFluxReduction` requires the flux space to be and additionally refuses
+  `MixedSystemFluxReduction` requires the flux space to be and additionally refuses
   essential flux dofs. Both refuse the nonlinear regime in `ComputeS()`.
 
 A `-chk` tolerance, as `navierstokes-test-seq` uses, turns an exit-code smoke
@@ -91,13 +91,13 @@ run into a real check without a reference file.
 
 ## 3. The H(div) flux time mass refuses `vdim > 1`
 
-`miniapps/hdg/darcyop.cpp:370` and `:396`, both `MFEM_VERIFY(vdim == 1)` and
+`miniapps/hdg/mixed_system_op.cpp:370` and `:396`, both `MFEM_VERIFY(vdim == 1)` and
 both inside `if (btime_u)`. The discontinuous branch above each builds a
 `VectorMassIntegrator` and calls `SetVDim(vdim)`; the H(div) branch builds a
 `VectorFEMassIntegrator`, which has no `vdim` to set. So a *system* with an
 H(div) flux and a time derivative is refused while the same system with a DG
 flux runs. **A miniapp limitation, not a library one** — nothing in
-`fem/darcy` refuses it. Roadmap §8's.
+`fem/mixed_system` refuses it. Roadmap §8's.
 
 ## 4. The essential-trace guard in seven drivers, and why it is over-broad
 
@@ -109,8 +109,8 @@ refusing with "Essential trace BC does not work with continuous elements".
 It was measured that the essential-trace route **does** work for RT and gives
 the *identical* discrete solution to the natural route. The mechanism: on the
 hybridized path `B->AddBdrFaceIntegrator()` supplies a **marker only** —
-`DarcyForm::Assemble()` reads `B->GetBFBFI_Marker()` and installs
-`constr_flux_integ` on those attributes (`darcyform.cpp:324-341`) — and only
+`MixedSystemForm::Assemble()` reads `B->GetBFBFI_Marker()` and installs
+`constr_flux_integ` on those attributes (`mixed_system_form.cpp:324-341`) — and only
 `AssembleDivLDGFaces()`, which the *reduction* branch calls, ever evaluates
 `B`'s face integrators. So an RT discretisation can carry a boundary trace
 constraint at no cost to itself.
@@ -122,7 +122,7 @@ references. Recorded so the decision is available rather than lost.
 
 ## 5. `AssembleFluxMassBdrFaces()` serves a section that is not on this branch
 
-`fem/darcy/darcyform.hpp:175`, definition at `darcyform.cpp:2183`, called from
+`fem/mixed_system/mixed_system_form.hpp:175`, definition at `mixed_system_form.cpp:2183`, called from
 `:426`. Its doxygen refers the reader to `extension_hdg.hpp`, which is on
 `gf-hdg-subdomains-dev` and not here, and the routine exists to serve roadmap
 §1's extension-from-subdomains boundary treatment. It is **not**
@@ -152,7 +152,7 @@ EDG's, so it never belonged in this file.**
 
 ### 7. `ProjectSolution()` refuses a continuous trace collection outright
 
-`darcyhybridization.cpp:3523`: `MFEM_VERIFY(c_fes.FEColl()->GetContType() !=
+`mixed_system_hybridization.cpp:3523`: `MFEM_VERIFY(c_fes.FEColl()->GetContType() !=
 CONTINUOUS, ...)`. `H1_Trace_FECollection` derives from `H1_FECollection`,
 whose `GetContType()` returns `CONTINUOUS`, so EDG cannot use that entry point.
 Documented by the message; whether the projection could be defined there is
@@ -160,10 +160,10 @@ unknown.
 
 ## Two negative facts, so nobody looks again
 
-`tests/unit/fem/test_darcy_brokenrt.cpp` **does not exist** — the broken-RT
-tests are `test_brokenrt.cpp` and one case in `test_darcy_reduction.cpp`. And
-**no `MFEM_VERIFY`, `MFEM_ABORT` or comment anywhere in `fem/darcy/` refuses an
+`tests/unit/fem/test_mixed_system_brokenrt.cpp` **does not exist** — the broken-RT
+tests are `test_brokenrt.cpp` and one case in `test_mixed_system_reduction.cpp`. And
+**no `MFEM_VERIFY`, `MFEM_ABORT` or comment anywhere in `fem/mixed_system/` refuses an
 H(div) flux other than `NPCCheck()`**; the other continuity checks in the
 directory are the two reductions' constructors and `ProjectSolution`'s, and the
-"No flux diagonal!" aborts in `miniapps/hdg/darcyop.cpp` are about the block
+"No flux diagonal!" aborts in `miniapps/hdg/mixed_system_op.cpp` are about the block
 preconditioner.
