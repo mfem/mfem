@@ -1076,6 +1076,8 @@ void BlockNonlinearForm::MultBlocked(const MultiVector &lx,
             if (dnfi_marker[k] &&
                 (*dnfi_marker[k])[attr-1] == 0) { continue; }
 
+            for (int s=0; s<fes.Size(); ++s) { el_y[s]->SetSize(0); }
+
             dnfi[k]->AssembleElementVector(fe, *T,
                                            el_x_const, el_y);
 
@@ -1137,6 +1139,8 @@ void BlockNonlinearForm::MultBlocked(const MultiVector &lx,
             if (bnfi_marker[k] &&
                 (*bnfi_marker[k])[bdr_attr-1] == 0) { continue; }
 
+            for (int s=0; s<fes.Size(); ++s) { el_y[s]->SetSize(0); }
+
             bnfi[k]->AssembleElementVector(fe, *T, el_x_const, el_y);
 
             for (int s=0; s<fes.Size(); ++s)
@@ -1178,6 +1182,7 @@ void BlockNonlinearForm::MultBlocked(const MultiVector &lx,
 
             for (int k = 0; k < fnfi.Size(); ++k)
             {
+               for (int s=0; s<fes.Size(); ++s) { el_y[s]->SetSize(0); }
 
                fnfi[k]->AssembleFaceVector(fe, fe2, *tr, el_x_const, el_y);
 
@@ -1242,6 +1247,8 @@ void BlockNonlinearForm::MultBlocked(const MultiVector &lx,
             {
                if (bfnfi_marker[k] &&
                    (*bfnfi_marker[k])[bdr_attr-1] == 0) { continue; }
+
+               for (int s=0; s<fes.Size(); ++s) { el_y[s]->SetSize(0); }
 
                bfnfi[k]->AssembleFaceVector(fe, fe2, *tr, el_x_const, el_y);
 
