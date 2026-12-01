@@ -5283,7 +5283,7 @@ void NCMesh::GetRootTransforms(CoarseFineTransformations &root_transforms) const
    {
       if (path_map[g].empty()) { continue; }
       const Geometry::Type geom = Geometry::Type(g);
-      DenseTensor &point_matrices = root_transforms.point_matrices[g];
+      DenseMatrixStack &point_matrices = root_transforms.point_matrices[g];
       point_matrices.SetSize(Dim, GetGeomIdentity(geom).np,
                              static_cast<int>(path_map[g].size()));
       point_matrices = 0.0;
