@@ -1033,7 +1033,7 @@ install(EXPORT ${PROJECT_NAME_UC}Targets
 
 # Install the data directory if present, i.e. if the copy_data target is built
 install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/data
-  DESTINATION ${MFEM_INSTALL_DIR} OPTIONAL)
+  DESTINATION . OPTIONAL)
 
 #-------------------------------------------------------------------------------
 # Create 'config.mk' from 'config.mk.in' for the build and install locations and
