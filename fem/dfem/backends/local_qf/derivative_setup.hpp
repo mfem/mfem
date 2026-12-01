@@ -94,7 +94,10 @@ forward_seeds_at(qfunc_t &qfunc, args_t &args,
             args_t shadow_args {};
             qf_set_flat_value(get<s>(shadow_args), c, 1.0);
 
-            call_enzyme_fwddiff(qfunc, args, shadow_args);
+            call_fwddiff<Layout::input_activity>(
+               qfunc, args, shadow_args,
+               std::make_index_sequence<Layout::n_inputs +
+                                        Layout::n_outputs> {});
 
             store_cache_column<Layout>(cache, q, e, c_offset_s + c,
                                        [&](auto oc, int i, int k)

@@ -84,29 +84,6 @@ class DerivativeAction
    std::make_index_sequence<n_inputs + n_outputs> {}));
 #endif
 
-#ifdef MFEM_USE_ENZYME
-   /// Forward-mode call with the activity of every q-function parameter fixed
-   /// at compile time. Outputs are always active; inputs follow
-   /// `input_activity`, so an inactive input (the mesh nodes and the quadrature
-   /// weight, for a derivative w.r.t. the trial field) is marked `enzyme_const`
-   /// rather than dup'd with a zero tangent. Without this Enzyme differentiates
-   /// everything those inputs feed - for a diffusion q-function the whole
-   /// inv(J) / det(J) chain - to produce a tangent that is structurally zero.
-   // `qf_t` is deduced because the kernel captures the q-function by value into
-   // a const lambda, so it arrives here as `const qfunc_t`.
-   template <typename qf_t, std::size_t... Is>
-   MFEM_FORCE_INLINE
-   MFEM_HOST_DEVICE static void call_fwddiff(qf_t &qfunc,
-                                             args_tuple_t &primal_args,
-                                             shadow_args_t &shadow_args,
-                                             std::index_sequence<Is...>)
-   {
-      mfem::future::call_enzyme_fwddiff_active <
-      (Is < n_inputs ? input_activity[Is] : true)... > (
-         qfunc, primal_args, shadow_args);
-   }
-#endif
-
    qfunc_t qfunc;
    const inputs_t inputs;
    const outputs_t outputs;
@@ -354,8 +331,9 @@ public:
                // enzyme_const, so their shadow slots are never read and are
                // deliberately left unset above.
                // --------------------------------------
-               call_fwddiff(qfunc, primal_args, shadow_args,
-                            std::make_index_sequence<n_inputs + n_outputs> {});
+               call_fwddiff<input_activity>(
+                  qfunc, primal_args, shadow_args,
+                  std::make_index_sequence<n_inputs + n_outputs> {});
 
                // --------------------------------------
                // Pushing arguments from enzyme_shadow tuple to registers

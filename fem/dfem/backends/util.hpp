@@ -1700,4 +1700,33 @@ MFEM_HOST_DEVICE static void call_enzyme_fwddiff(
 #endif
 }
 
+/// Forward-mode call with the activity of every q-function parameter fixed
+/// at compile time. Outputs are always active; inputs follow
+/// @a input_activity, a static constexpr std::array<bool, n_inputs>, so an
+/// inactive input (the mesh nodes and the quadrature weight, for a derivative
+/// w.r.t. the trial field) is marked `enzyme_const` rather than dup'd with a
+/// zero tangent. Without this Enzyme differentiates everything those inputs
+/// feed - for a diffusion q-function the whole inv(J) / det(J) chain - to
+/// produce a tangent that is structurally zero. @a Is runs over all
+/// q-function parameters.
+template <const auto &input_activity, typename qfunc_t, typename primal_t,
+          typename shadow_t, std::size_t... Is>
+MFEM_FORCE_INLINE
+MFEM_HOST_DEVICE static void call_fwddiff(qfunc_t &qfunc,
+                                          primal_t &primal_args,
+                                          shadow_t &shadow_args,
+                                          std::index_sequence<Is...>)
+{
+#ifdef MFEM_USE_ENZYME
+   constexpr std::size_t n_inputs = input_activity.size();
+   call_enzyme_fwddiff_active<(Is < n_inputs ? input_activity[Is] : true)...>(
+      qfunc, primal_args, shadow_args);
+#else
+   MFEM_CONTRACT_VAR(qfunc);
+   MFEM_CONTRACT_VAR(primal_args);
+   MFEM_CONTRACT_VAR(shadow_args);
+   MFEM_ABORT("Enzyme not available");
+#endif
+}
+
 } // namespace mfem::future
