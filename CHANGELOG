@@ -90,6 +90,9 @@ Linear and nonlinear solvers
   which all the process layers hold since SuperLU_DIST 9.0, are now freed on all
   of them.
 
+- Fixed the multigrid correction smoothing, which could pass stale data as the
+  initial guess to smoothers that use it.
+
 New and updated examples and miniapps
 -------------------------------------
 - Added a new example for solving the biharmonic equation (examples/ex42) based
