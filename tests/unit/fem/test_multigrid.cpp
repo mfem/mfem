@@ -47,6 +47,37 @@ SparseMatrix *Interpolation1D(int nc)
    return P;
 }
 
+#ifdef MFEM_USE_MPI
+/// @a M distributed by contiguous blocks of rows and columns.
+/// Empty ranks are allowed: a level of size n may leave ranks idle when
+/// n < np, as with sizes 7, 15, 31 at np = 8.
+Operator *Distribute(const SparseMatrix &M)
+{
+   const int r = Mpi::WorldRank(), np = Mpi::WorldSize();
+   const bool assumed = HYPRE_AssumedPartitionCheck();
+   const int first = assumed ? r : 0, last = assumed ? r + 1 : np;
+   auto starts = [&](int n)
+   {
+      Array<HYPRE_BigInt> p(last - first + 1);
+      for (int k = first, i = 0; k <= last; k++, i++)
+      {
+         p[i] = HYPRE_BigInt(n) * k / np;
+      }
+      return p;
+   };
+   auto rows = starts(M.Height()), cols = starts(M.Width());
+   const HYPRE_BigInt *lo = rows.GetData() + (r - first);
+   const int n = int(lo[1] - lo[0]);
+   const int *I = M.GetI() + lo[0];
+   Array<int> I_loc(n + 1);
+   for (int i = 0; i <= n; i++) { I_loc[i] = I[i] - I[0]; }
+   Array<HYPRE_BigInt> J_loc(I_loc[n]);
+   for (int k = 0; k < I_loc[n]; k++) { J_loc[k] = M.GetJ()[I[0] + k]; }
+   return new HypreParMatrix(MPI_COMM_WORLD, n, M.Height(), M.Width(),
+                             I_loc, J_loc, M.GetData() + I[0], rows, cols);
+}
+#endif
+
 /// How a smoother treats the initial content of its output y.
 enum class Guess
 {
@@ -85,12 +116,27 @@ struct AddSmoother : public Solver
 /// Three levels of the 1D Laplacian, coarsest first: sizes 7, 15 and 31.
 struct Hierarchy
 {
-   std::unique_ptr<SparseMatrix> P0, P1, A2, A1, A0;
+   std::unique_ptr<Operator> A0, A1, A2, P0, P1;
+   const bool parallel;
 
-   Hierarchy()
-      : P0(Interpolation1D(7)), P1(Interpolation1D(15)), A2(Laplacian1D(31)),
-        A1(RAP(*P1, *A2, *P1)), A0(RAP(*P0, *A1, *P0))
-   { }
+   Hierarchy(bool parallel = false): parallel(parallel)
+   {
+      const std::unique_ptr<SparseMatrix> p0(Interpolation1D(7)),
+            p1(Interpolation1D(15)), a2(Laplacian1D(31)),
+            a1(RAP(*p1, *a2, *p1)), a0(RAP(*p0, *a1, *p0));
+      auto wrap = [&](const SparseMatrix &M) -> Operator*
+      {
+#ifdef MFEM_USE_MPI
+         if (parallel) { return Distribute(M); }
+#endif
+         return new SparseMatrix(M);
+      };
+      A0.reset(wrap(*a0));
+      A1.reset(wrap(*a1));
+      A2.reset(wrap(*a2));
+      P0.reset(wrap(*p0));
+      P1.reset(wrap(*p1));
+   }
 
    Multigrid *Make(Guess guess) const
    {
@@ -123,31 +169,41 @@ Vector Apply(Multigrid &mg)
    return y;
 }
 
-real_t Diff(const Vector &y, const Vector &y_ref)
+/// Max-norm difference, after requiring that both vectors are finite.
+real_t Diff(const Vector &y, const Vector &y_ref, bool parallel = false)
 {
+   int bad = y.CheckFinite() + y_ref.CheckFinite();
+#ifdef MFEM_USE_MPI
+   if (parallel)
+   {
+      MPI_Allreduce(MPI_IN_PLACE, &bad, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+   }
+#endif
+   REQUIRE(bad == 0);
    Vector d(y);
    d -= y_ref;
+#ifdef MFEM_USE_MPI
+   if (parallel) { return ParNormlp(d, infinity(), MPI_COMM_WORLD); }
+#endif
    return d.Normlinf();
 }
 
-} // namespace
-
-void CheckCorrectionStartsFromZero()
+void CheckCorrectionStartsFromZero(bool parallel = false)
 {
-   const Hierarchy h;
+   const Hierarchy h(parallel);
    const std::unique_ptr<Multigrid> mg_ref(h.Make(Guess::Ignored));
    const Vector y_ref = Apply(*mg_ref);
 
    SECTION("Iterative-mode smoother")
    {
       const std::unique_ptr<Multigrid> mg(h.Make(Guess::Used));
-      REQUIRE(Diff(Apply(*mg), y_ref) == MFEM_Approx(0.0));
+      REQUIRE(Diff(Apply(*mg), y_ref, parallel) == MFEM_Approx(0.0));
    }
 
    SECTION("Wrapper that reads y with iterative_mode off")
    {
       const std::unique_ptr<Multigrid> mg(h.Make(Guess::AlwaysUsed));
-      REQUIRE(Diff(Apply(*mg), y_ref) == MFEM_Approx(0.0));
+      REQUIRE(Diff(Apply(*mg), y_ref, parallel) == MFEM_Approx(0.0));
    }
 
    SECTION("Second cycle with a used workspace")
@@ -155,10 +211,12 @@ void CheckCorrectionStartsFromZero()
       const std::unique_ptr<Multigrid> mg(h.Make(Guess::Used));
       const Vector y0 = Apply(*mg);
       const Vector y1 = Apply(*mg);
-      REQUIRE(Diff(y0, y_ref) == MFEM_Approx(0.0));
-      REQUIRE(Diff(y1, y_ref) == MFEM_Approx(0.0));
+      REQUIRE(Diff(y0, y_ref, parallel) == MFEM_Approx(0.0));
+      REQUIRE(Diff(y1, y_ref, parallel) == MFEM_Approx(0.0));
    }
 }
+
+} // namespace
 
 TEST_CASE("Multigrid correction starts from zero", "[Multigrid]")
 {
@@ -166,9 +224,9 @@ TEST_CASE("Multigrid correction starts from zero", "[Multigrid]")
 }
 
 #ifdef MFEM_USE_MPI
-TEST_CASE("Multigrid correction starts from zero in parallel",
+TEST_CASE("Multigrid correction starts from zero on a distributed hierarchy",
           "[Multigrid][Parallel]")
 {
-   CheckCorrectionStartsFromZero();
+   CheckCorrectionStartsFromZero(true);
 }
 #endif
