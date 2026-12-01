@@ -618,6 +618,10 @@ public:
       // Null-initialised: restriction_transpose / prepare_residual allocate on
       // first use and resize on subsequent calls.
       transpose_result_l.resize(infds.size(), nullptr);
+
+      // The transposes only write the result of the differentiated input.
+      const size_t deriv_idx = FindIdx(direction.id, infds);
+      for (auto *k : AllIntegrators()) { k->ev.MarkResult(deriv_idx); }
    }
 
    /// Stateful constructor: like the one above, for the derivative at the
