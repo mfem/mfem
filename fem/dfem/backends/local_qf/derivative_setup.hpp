@@ -20,6 +20,93 @@
 namespace mfem::future::LocalQFImpl
 {
 
+/// Zeroes the q-function *output* slots of an argument tuple.
+///
+/// The argument tuple is built once per quadrature point and reused for
+/// every trial seed. The q-function writes through its output parameters,
+/// so those slots have to be restored before each call to give every seed
+/// the same starting state a freshly value-initialized tuple would.
+template <typename Layout, typename args_t>
+MFEM_HOST_DEVICE inline void reset_output_args(args_t &args)
+{
+   for_constexpr<Layout::n_outputs>([&](auto oc)
+   {
+      constexpr size_t ao = Layout::n_inputs + oc.value;
+      auto &oarg = get<ao>(args);
+      oarg = std::remove_reference_t<decltype(oarg)> {};
+   });
+}
+
+/// Stores the tangent of every output component, @a tangent(o, i, k), in
+/// cache column @a col, with the row layout DerivativeApply reads.
+template <typename Layout, typename tangent_t>
+MFEM_HOST_DEVICE inline MFEM_FORCE_INLINE void
+store_cache_column(const DeviceTensor<3, real_t> &cache, const int q,
+                   const int e, const int col, tangent_t &&tangent)
+{
+   for_constexpr<Layout::n_outputs>([&](auto oc)
+   {
+      constexpr size_t o = oc.value;
+      constexpr int tv = Layout::template StaticOutputVDim<o>();
+      constexpr int to = Layout::template StaticOutputOpDim<o>();
+      constexpr int offset_o = Layout::template StaticOutputOffset<o>();
+      MFEM_UNROLL(tv)
+      for (int i = 0; i < tv; i++)
+      {
+         MFEM_UNROLL(to)
+         for (int k = 0; k < to; k++)
+         {
+            const int row = offset_o + i * to + k;
+            cache(q, row * Layout::StaticCacheColumns() + col, e) =
+               tangent(oc, i, k);
+         }
+      }
+   });
+}
+
+/// Differentiates @a qfunc at one point, with the primal arguments @a args,
+/// for a unit seed on every input component that depends on the derivative,
+/// and stores the tangents in the cache columns of (@a q, @a e), see
+/// QpCacheLayout. One seed per cache column, with compile-time extents, so
+/// the seed and the tangents stay in registers.
+template <typename Layout, typename qfunc_t, typename args_t>
+MFEM_HOST_DEVICE inline MFEM_FORCE_INLINE void
+forward_seeds_at(qfunc_t &qfunc, args_t &args,
+                 const DeviceTensor<3, real_t> &cache, const int q,
+                 const int e)
+{
+   for_constexpr<Layout::n_inputs>([&](auto sc)
+   {
+      constexpr size_t s = sc.value;
+      if constexpr (Layout::template StaticInputDep<s>())
+      {
+         constexpr int ncomp_s = Layout::template StaticInputComponents<s>();
+         constexpr int c_offset_s =
+            Layout::template StaticInputCacheOffset<s>();
+
+         MFEM_UNROLL(ncomp_s)
+         for (int c = 0; c < ncomp_s; c++)
+         {
+            // Enzyme writes through the output slots of the primal tuple, so
+            // they are reset per seed.
+            reset_output_args<Layout>(args);
+
+            args_t shadow_args {};
+            qf_set_flat_value(get<s>(shadow_args), c, 1.0);
+
+            call_enzyme_fwddiff(qfunc, args, shadow_args);
+
+            store_cache_column<Layout>(cache, q, e, c_offset_s + c,
+                                       [&](auto oc, int i, int k)
+            {
+               constexpr size_t ao = Layout::n_inputs + oc.value;
+               return qf_value_at(get<ao>(shadow_args), i, k);
+            });
+         }
+      }
+   });
+}
+
 template<int derivative_id,
          typename qfunc_t,
          typename inputs_t,
@@ -148,50 +235,6 @@ public:
    }
 
    //////////////////////////////////////////////////////////////////
-   /// Zeroes the q-function *output* slots of an argument tuple.
-   ///
-   /// The argument tuple is built once per quadrature point and reused for
-   /// every trial seed. The q-function writes through its output parameters,
-   /// so those slots have to be restored before each call to give every seed
-   /// the same starting state a freshly value-initialized tuple would.
-   static MFEM_HOST_DEVICE inline void reset_output_args(args_tuple_t &args)
-   {
-      for_constexpr<n_outputs>([&](auto oc)
-      {
-         constexpr size_t ao = n_inputs + oc.value;
-         auto &oarg = get<ao>(args);
-         oarg = std::remove_reference_t<decltype(oarg)> {};
-      });
-   }
-
-   /// Stores the tangent of every output component, @a tangent(o, i, k), in
-   /// cache column @a col, with the row layout DerivativeApply reads.
-   template <typename tangent_t>
-   static MFEM_HOST_DEVICE inline MFEM_FORCE_INLINE void
-   store_cache_column(const DeviceTensor<3, real_t> &cache, const int q,
-                      const int e, const int col, tangent_t &&tangent)
-   {
-      for_constexpr<n_outputs>([&](auto oc)
-      {
-         constexpr size_t o = oc.value;
-         constexpr int tv = Layout::template StaticOutputVDim<o>();
-         constexpr int to = Layout::template StaticOutputOpDim<o>();
-         constexpr int offset_o = Layout::template StaticOutputOffset<o>();
-         MFEM_UNROLL(tv)
-         for (int i = 0; i < tv; i++)
-         {
-            MFEM_UNROLL(to)
-            for (int k = 0; k < to; k++)
-            {
-               const int row = offset_o + i * to + k;
-               cache(q, row * Layout::StaticCacheColumns() + col, e) =
-                  tangent(oc, i, k);
-            }
-         }
-      });
-   }
-
-   //////////////////////////////////////////////////////////////////
    template<typename backend_t = LocalQFLOBackend<3>, int T_Q1D = 0>
    static void
    derivative_setup_callback(const IntegratorContext<entity_t> &ctx,
@@ -301,39 +344,8 @@ public:
                      }
                   });
 
-                  // One seed per cache column, with compile-time extents, so
-                  // the seed and the tangents stay in registers.
-                  for_constexpr<n_inputs>([&](auto sc)
-                  {
-                     constexpr size_t s = sc.value;
-                     if constexpr (Layout::template StaticInputDep<s>())
-                     {
-                        constexpr int ncomp_s =
-                           Layout::template StaticInputComponents<s>();
-                        constexpr int c_offset_s =
-                           Layout::template StaticInputCacheOffset<s>();
-
-                        MFEM_UNROLL(ncomp_s)
-                        for (int c = 0; c < ncomp_s; c++)
-                        {
-                           // Enzyme writes through the output slots of the
-                           // primal tuple, so they are reset per seed.
-                           reset_output_args(primal_args);
-
-                           args_tuple_t shadow_args {};
-                           qf_set_flat_value(get<s>(shadow_args), c, 1.0);
-
-                           call_enzyme_fwddiff(qfunc, primal_args, shadow_args);
-
-                           store_cache_column(cache_tensor, q, e, c_offset_s + c,
-                                              [&](auto oc, int i, int k)
-                           {
-                              constexpr size_t ao = n_inputs + oc.value;
-                              return qf_value_at(get<ao>(shadow_args), i, k);
-                           });
-                        }
-                     }
-                  });
+                  forward_seeds_at<Layout>(qfunc, primal_args, cache_tensor,
+                                           q, e);
 #else  // MFEM_USE_ENZYME
                   args_tuple_t qargs {};
                   for_constexpr<n_inputs>([&](auto ic)
@@ -393,14 +405,15 @@ public:
                         {
                            // The q-function writes through the output slots,
                            // so they are reset per seed.
-                           reset_output_args(qargs);
+                           reset_output_args<Layout>(qargs);
 
                            qf_set_flat_gradient(get<s>(qargs), c, 1.0);
 
                            call_qfunc_no_move(qfunc, qargs);
 
-                           store_cache_column(cache_tensor, q, e, c_offset_s + c,
-                                              [&](auto oc, int i, int k)
+                           store_cache_column<Layout>(cache_tensor, q, e,
+                                                      c_offset_s + c,
+                                                      [&](auto oc, int i, int k)
                            {
                               constexpr size_t ao = n_inputs + oc.value;
                               return qf_gradient_at(get<ao>(qargs), i, k);
