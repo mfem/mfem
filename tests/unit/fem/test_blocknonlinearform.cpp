@@ -248,7 +248,7 @@ TEST_CASE("BlockNonlinearForm PA Mult",
    Vector velocity({1.0, 2.0});
    Array<int> bdr_marker(mesh.bdr_attributes.Max());
    bdr_marker = 0;
-   bdr_marker[0] = 1;
+   bdr_marker[1] = 1; // bdr ensures nonzero contribution for DGTraceExample
 
    BlockNonlinearForm form_legacy(fes), form_pa(fes);
    form_pa.SetAssemblyLevel(AssemblyLevel::PARTIAL);
@@ -512,7 +512,7 @@ TEST_CASE("ParBlockNonlinearForm PA Mult",
    Vector velocity({1.0, 2.0});
    Array<int> bdr_marker(pmesh.bdr_attributes.Max());
    bdr_marker = 0;
-   bdr_marker[0] = 1;
+   bdr_marker[1] = 1; // bdr ensures nonzero contribution for DGTraceExample
 
    ParBlockNonlinearForm form_legacy(fes), form_pa(fes);
    form_pa.SetAssemblyLevel(AssemblyLevel::PARTIAL);
