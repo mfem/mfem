@@ -49,30 +49,44 @@ bool HasIntegrators(BilinearForm &a)
    return false;
 }
 
+template <typename LOR_KERNEL>
+static bool HasLORKernel(const FiniteElementSpace &fes)
+{
+   const auto &kernels = internal::BatchedLORAssemblyKernels<LOR_KERNEL>::Get();
+   const auto &table = kernels.GetDispatchTable();
+   const int dim = fes.GetMesh()->Dimension();
+   const int order = fes.GetMaxElementOrder();
+   if (table.find(std::make_tuple(dim, order)) != table.end()) { return true; }
+   KernelReporter::ReportFallback(kernels.kernel_name, dim, order);
+   return false;
+}
+
 bool BatchedLORAssembly::FormIsSupported(BilinearForm &a)
 {
    const FiniteElementCollection *fec = a.FESpace()->FEColl();
-   // Batched LOR kernels are instantiated only up to order 5. Higher-order
-   // spaces are handled by the (order-independent) legacy assembly path in
-   // LORBase::LegacyAssembleSystem, so functionality is preserved while the
-   // CUDA compilation time is kept bounded.
-   if (a.FESpace()->GetMaxElementOrder() > 5) { return false; }
 
    // Batched LOR requires all tensor elements
    if (!UsesTensorBasis(*a.FESpace())) { return false; }
 
-   if (dynamic_cast<const H1_FECollection*>(fec) ||
-       dynamic_cast<const DG_FECollection*>(fec))
+   if (dynamic_cast<const DG_FECollection*>(fec))
    {
-      return HasIntegrators<DiffusionIntegrator, MassIntegrator>(a);
+      return HasIntegrators<DiffusionIntegrator, MassIntegrator>(a) &&
+             HasLORKernel<BatchedLOR_DG>(*a.FESpace());
+   }
+   else if (dynamic_cast<const H1_FECollection*>(fec))
+   {
+      return HasIntegrators<DiffusionIntegrator, MassIntegrator>(a) &&
+             HasLORKernel<BatchedLOR_H1>(*a.FESpace());
    }
    else if (dynamic_cast<const ND_FECollection*>(fec))
    {
-      return HasIntegrators<CurlCurlIntegrator, VectorFEMassIntegrator>(a);
+      return HasIntegrators<CurlCurlIntegrator, VectorFEMassIntegrator>(a) &&
+             HasLORKernel<BatchedLOR_ND>(*a.FESpace());
    }
    else if (dynamic_cast<const RT_FECollection*>(fec))
    {
-      return HasIntegrators<DivDivIntegrator, VectorFEMassIntegrator>(a);
+      return HasIntegrators<DivDivIntegrator, VectorFEMassIntegrator>(a) &&
+             HasLORKernel<BatchedLOR_RT>(*a.FESpace());
    }
    return false;
 }
@@ -575,9 +589,8 @@ void BatchedLORAssembly::AssemblyKernel(BilinearForm &a)
    const int sdim = fes_ho.GetMesh()->SpaceDimension();
    const int order = fes_ho.GetMaxElementOrder();
 
-   static internal::BatchedLORAssemblyKernels<LOR_KERNEL> kernels;
-   internal::BatchedLORAssemblyKernels<LOR_KERNEL>::AssembleKernels::Run(
-      order, kernel, dim, sdim);
+   internal::BatchedLORAssemblyKernels<LOR_KERNEL>::Get().Run(
+      dim, order, kernel, sdim);
 }
 
 void BatchedLORAssembly::AssembleWithoutBC(BilinearForm &a, OperatorHandle &A)

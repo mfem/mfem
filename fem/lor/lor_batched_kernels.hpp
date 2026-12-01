@@ -27,53 +27,68 @@ namespace mfem
 namespace internal
 {
 
-template <int ORDER, int SDIM, typename LOR_KERNEL>
-void Assemble_(LOR_KERNEL &kernel, int dim)
+template <int DIM, int ORDER, typename LOR_KERNEL>
+void Assemble_(LOR_KERNEL &kernel, int sdim)
 {
-   if (dim == 2) { kernel.template Assemble2D<ORDER,SDIM>(); }
-   else if (dim == 3) { kernel.template Assemble3D<ORDER>(); }
-   else { MFEM_ABORT("Unsupported dimension"); }
-}
-
-template <int ORDER, typename LOR_KERNEL>
-void Assemble_(LOR_KERNEL &kernel, int dim, int sdim)
-{
-   if (sdim == 2) { Assemble_<ORDER,2>(kernel, dim); }
-   else if (sdim == 3) { Assemble_<ORDER,3>(kernel, dim); }
-   else { MFEM_ABORT("Unsupported space dimension."); }
+   if constexpr (DIM == 2)
+   {
+      if (sdim == 2) { kernel.template Assemble2D<ORDER,2>(); }
+      else if (sdim == 3) { kernel.template Assemble2D<ORDER,3>(); }
+      else { MFEM_ABORT("Unsupported space dimension."); }
+   }
+   else if constexpr (DIM == 3)
+   {
+      MFEM_VERIFY(sdim == 3, "Unsupported space dimension.");
+      kernel.template Assemble3D<ORDER>();
+   }
+   else { MFEM_ABORT("Unsupported dimension."); }
 }
 
 template <typename LOR_KERNEL>
 struct BatchedLORAssemblyKernels
 {
-   using KernelType = void (*)(LOR_KERNEL &, int, int);
+   using KernelType = void (*)(LOR_KERNEL &, int);
    MFEM_REGISTER_KERNELS(AssembleKernels,
                          KernelType,
-                         (int));
+                         (int, int));
 
    BatchedLORAssemblyKernels()
    {
-      AssembleKernels::template Specialization<1>::Add();
-      AssembleKernels::template Specialization<2>::Add();
-      AssembleKernels::template Specialization<3>::Add();
-      AssembleKernels::template Specialization<4>::Add();
-      AssembleKernels::template Specialization<5>::Add();
+      AssembleKernels::template Specialization<2,1>::Add();
+      AssembleKernels::template Specialization<2,2>::Add();
+      AssembleKernels::template Specialization<2,3>::Add();
+      AssembleKernels::template Specialization<2,4>::Add();
+      AssembleKernels::template Specialization<2,5>::Add();
+      AssembleKernels::template Specialization<3,1>::Add();
+      AssembleKernels::template Specialization<3,2>::Add();
+      AssembleKernels::template Specialization<3,3>::Add();
+      AssembleKernels::template Specialization<3,4>::Add();
+      AssembleKernels::template Specialization<3,5>::Add();
+   }
+
+   /// Return the dispatch table after registering the built-in kernels.
+   static AssembleKernels &Get()
+   {
+      static BatchedLORAssemblyKernels kernels;
+      return AssembleKernels::Get();
    }
 };
 
 template <typename LOR_KERNEL>
-template <int ORDER>
+template <int DIM, int ORDER>
 typename BatchedLORAssemblyKernels<LOR_KERNEL>::KernelType
 BatchedLORAssemblyKernels<LOR_KERNEL>::AssembleKernels::Kernel()
 {
-   return Assemble_<ORDER, LOR_KERNEL>;
+   return Assemble_<DIM, ORDER, LOR_KERNEL>;
 }
 
 template <typename LOR_KERNEL>
 typename BatchedLORAssemblyKernels<LOR_KERNEL>::KernelType
-BatchedLORAssemblyKernels<LOR_KERNEL>::AssembleKernels::Fallback(int order)
+BatchedLORAssemblyKernels<LOR_KERNEL>::AssembleKernels::Fallback(int dim,
+                                                                 int order)
 {
-   MFEM_ABORT("No kernel order " << order << "!");
+   MFEM_ABORT("No batched LOR kernel for dimension " << dim
+              << " and order " << order << "!");
 }
 
 } // namespace internal
