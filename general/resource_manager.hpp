@@ -75,7 +75,7 @@ class MemoryManager
 {
 private:
    // used to only track when invalid
-   struct RBase : RBTree<RBase>
+   struct RBase : internal::RBTree<RBase>
    {
       struct Node
       {
@@ -116,12 +116,12 @@ private:
       internal::ReusableStorage<Node> nodes;
       internal::ReusableStorage<Segment> segments;
 
-      using RBTree<RBase>::Insert;
-      using RBTree<RBase>::Erase;
-      using RBTree<RBase>::First;
-      using RBTree<RBase>::FindBounds;
-      using RBTree<RBase>::Visit;
-      using RBTree<RBase>::Next;
+      using internal::RBTree<RBase>::Insert;
+      using internal::RBTree<RBase>::Erase;
+      using internal::RBTree<RBase>::First;
+      using internal::RBTree<RBase>::FindBounds;
+      using internal::RBTree<RBase>::Visit;
+      using internal::RBTree<RBase>::Next;
 
       Node &GetNode(size_t curr) { return nodes.Get(curr); }
       const Node &GetNode(size_t curr) const { return nodes.Get(curr); }

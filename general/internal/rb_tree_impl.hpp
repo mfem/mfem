@@ -14,6 +14,8 @@
 
 namespace mfem
 {
+namespace internal
+{
 
 template <class ChildType> size_t RBTree<ChildType>::Next(size_t idx)
 {
@@ -599,6 +601,7 @@ template <class ChildType> size_t RBTree<ChildType>::First(size_t root) const
    }
    return 0;
 }
+} // namespace internal
 } // namespace mfem
 
 #endif

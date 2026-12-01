@@ -25,7 +25,7 @@
 using namespace mfem;
 
 /// test fixture for RBTree
-struct RBTreeFixture : RBTree<RBTreeFixture>
+struct RBTreeFixture : internal::RBTree<RBTreeFixture>
 {
    struct Node
    {
@@ -58,12 +58,12 @@ struct RBTreeFixture : RBTree<RBTreeFixture>
    internal::ReusableStorage<Node> nodes;
    size_t root = 0;
 
-   using RBTree<RBTreeFixture>::Insert;
-   using RBTree<RBTreeFixture>::Erase;
-   using RBTree<RBTreeFixture>::First;
-   using RBTree<RBTreeFixture>::FindBounds;
-   using RBTree<RBTreeFixture>::Visit;
-   using RBTree<RBTreeFixture>::Next;
+   using internal::RBTree<RBTreeFixture>::Insert;
+   using internal::RBTree<RBTreeFixture>::Erase;
+   using internal::RBTree<RBTreeFixture>::First;
+   using internal::RBTree<RBTreeFixture>::FindBounds;
+   using internal::RBTree<RBTreeFixture>::Visit;
+   using internal::RBTree<RBTreeFixture>::Next;
 
    Node &GetNode(size_t curr) { return nodes.Get(curr); }
    const Node &GetNode(size_t curr) const { return nodes.Get(curr); }

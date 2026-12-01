@@ -19,6 +19,8 @@
 
 namespace mfem
 {
+namespace internal
+{
 
 /// Red-black tree
 template <class ChildType> class RBTree
@@ -64,6 +66,7 @@ public:
    template <class L, class R, class F>
    bool Visit(size_t curr, L &&visit_left, R &&visit_right, F &&func) const;
 };
+} // namespace internal
 } // namespace mfem
 
 #include "internal/rb_tree_impl.hpp"
