@@ -1,0 +1,1401 @@
+// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// at the Lawrence Livermore National Laboratory. All Rights reserved. See files
+// LICENSE and NOTICE for details. LLNL-CODE-806117.
+//
+// This file is part of the MFEM library. For more information and source code
+// availability visit https://mfem.org.
+//
+// MFEM is free software; you can redistribute it and/or modify it under the
+// terms of the BSD-3 license. We welcome feedback and contributions, see file
+// CONTRIBUTING.md for details.
+
+#include "mfem.hpp"
+#include "unit_tests.hpp"
+
+using namespace mfem;
+
+namespace mixed_system_hybridization
+{
+
+// The mixed Darcy problem of examples/hdg/ex5.cpp,
+//
+//    k u + grad p = f
+//      - div u    = g
+//
+// with the natural boundary condition -p = <given pressure>, k = 1, and the
+// exact solution below -- for which f vanishes identically.
+
+real_t pExact(const Vector &x)
+{
+   const real_t z = (x.Size() == 3) ? x(2) : 0.0;
+   return exp(x(0)) * sin(x(1)) * cos(z);
+}
+
+void uExact(const Vector &x, Vector &u)
+{
+   const real_t z = (x.Size() == 3) ? x(2) : 0.0;
+   u(0) = -exp(x(0)) * sin(x(1)) * cos(z);
+   u(1) = -exp(x(0)) * cos(x(1)) * cos(z);
+   if (x.Size() == 3) { u(2) = exp(x(0)) * sin(x(1)) * sin(z); }
+}
+
+// g = -div u = laplace p, which is -p in 3D and zero in 2D.
+real_t gExact(const Vector &x)
+{
+   return (x.Size() == 3) ? -pExact(x) : 0.0;
+}
+
+real_t pNatural(const Vector &x) { return -pExact(x); }
+
+/** A flux-mass boundary face integrator whose only property is that it is
+    symmetric positive definite on the block of the element adjacent to the
+    face: @a s times the identity. It discretises nothing. What is under test
+    is the plumbing -- that the block reaches the element it belongs to, and
+    that it is *added* to what the domain integrators have already put there
+    rather than replacing it. */
+class ScaledIdentityFaceIntegrator : public BilinearFormIntegrator
+{
+   const real_t s;
+   const int vdim;
+
+public:
+   ScaledIdentityFaceIntegrator(real_t s_, int vdim_) : s(s_), vdim(vdim_) { }
+
+   void AssembleFaceMatrix(const FiniteElement &el1, const FiniteElement &el2,
+                           FaceElementTransformations &Trans,
+                           DenseMatrix &elmat) override
+   {
+      const int n = el1.GetDof() * vdim;
+      elmat.SetSize(n);
+      elmat = 0.0;
+      for (int i = 0; i < n; i++) { elmat(i, i) = s; }
+   }
+};
+
+/// Which discretisation of the flux. DG is the Nguyen-Peraire-Cockburn
+/// setting -- both variables discontinuous, coupled only through the trace and
+/// a stabilisation tau. RT is the hybridized mixed method, kept as a control
+/// because hybridization of it is algebraically exact and carries no tau at
+/// all, which makes it a reference with nothing to tune.
+enum class Form { RT, DG };
+
+struct Result
+{
+   Vector u, p;         ///< the recovered flux and potential
+   Vector t;            ///< the trace, as solved for (empty if not hybridized)
+   real_t err_u, err_p; ///< L2 errors against the exact solution
+   int    solved_size;  ///< size of the system actually solved
+};
+
+/// Solve the problem above with RT fluxes and L2 potentials, either as the
+/// full block system or hybridized down to the traces. Everything except the
+/// call to EnableHybridization() is shared, so a difference between the two
+/// results is a property of the hybridization and of nothing else.
+/** @a m_u_bdr installs one flux-mass boundary face integrator per entry, of
+    the given scale. Empty for every caller but the boundary-face assembly
+    test below. */
+/** @a trace_order is the degree of the trace space; negative means @a order,
+    which is what every caller but the redundant-trace test below wants. */
+Result Solve(Mesh &mesh, int order, bool hybridize, Form form = Form::RT,
+             real_t td = 0.5, const std::vector<real_t> &m_u_bdr = {},
+             bool ess_trace = false, real_t marker_scale = -2.0,
+             int trace_order = -1)
+{
+   const int dim = mesh.Dimension();
+
+   std::unique_ptr<FiniteElementCollection> u_coll;
+   if (form == Form::DG)
+   {
+      u_coll.reset(new L2_FECollection(order, dim, BasisType::GaussLobatto));
+   }
+   else
+   {
+      u_coll.reset(new RT_FECollection(order, dim));
+   }
+   L2_FECollection p_coll(order, dim);
+   FiniteElementSpace fes_u(&mesh, u_coll.get(),
+                            (form == Form::DG) ? dim : 1);
+   FiniteElementSpace fes_p(&mesh, &p_coll);
+
+   ConstantCoefficient k(1.0);
+   VectorFunctionCoefficient fcoeff(dim, [](const Vector &, Vector &f)
+   {
+      f = 0.0;
+   });
+   FunctionCoefficient gcoeff(gExact);
+   FunctionCoefficient natcoeff(pNatural);
+   FunctionCoefficient pcoeff(pExact);
+   VectorFunctionCoefficient ucoeff(dim, uExact);
+
+   RatioCoefficient ik(1.0, k);
+
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
+
+   LinearForm *fform = mixed_system.GetFluxRHS();
+   if (form == Form::DG)
+   {
+      // Both variables discontinuous. The normal trace term on the divergence
+      // form and the stabilisation on the potential mass form are what replace
+      // the H(div) conformity that RT supplies for free.
+      mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                             k));
+      MixedBilinearForm *B = mixed_system.GetFluxDivForm();
+      B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+      B->AddInteriorFaceIntegrator(
+         new TransposeIntegrator(new DGNormalTraceIntegrator(-1.)));
+      mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+         new HDGDiffusionIntegrator(ik, td));
+
+      fform->AddDomainIntegrator(new VectorDomainLFIntegrator(fcoeff));
+      fform->AddBdrFaceIntegrator(new VectorBoundaryFluxLFIntegrator(natcoeff));
+   }
+   else
+   {
+      mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorFEMassIntegrator(
+                                                             k));
+      mixed_system.GetFluxDivForm()->AddDomainIntegrator(
+         new VectorFEDivergenceIntegrator);
+
+      fform->AddDomainIntegrator(new VectorFEDomainLFIntegrator(fcoeff));
+      if (!ess_trace)
+      {
+         fform->AddBoundaryIntegrator(
+            new VectorFEBoundaryFluxLFIntegrator(natcoeff));
+      }
+      else
+      {
+         // The boundary block of C is registered from the divergence form's
+         // boundary face *markers*: MixedSystemForm::Assemble() reads
+         // B->GetBFBFI_Marker() and installs constr_flux_integ on each marker
+         // it finds. The integrator object itself is never assembled on the
+         // hybridized path -- only AssembleDivLDGFaces(), which the reduction
+         // branch calls, touches it -- so what this line supplies is the
+         // marker and nothing else.
+         Array<int> all(mesh.bdr_attributes.Max());
+         all = 1;
+         mixed_system.GetFluxDivForm()->AddBdrFaceIntegrator(
+            new TransposeIntegrator(new DGNormalTraceIntegrator(marker_scale)),
+            all);
+      }
+   }
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(
+                                                          gcoeff));
+
+   for (real_t s : m_u_bdr)
+   {
+      mixed_system.GetFluxMassForm()->AddBdrFaceIntegrator(
+         new ScaledIdentityFaceIntegrator(s, fes_u.GetVDim()));
+   }
+
+   // The pressure enters naturally, so none of the flux dofs are essential.
+   Array<int> ess_flux_tdofs;
+
+   // The trace space is only built when it is used, but it must outlive the
+   // MixedSystemForm's hybridization, hence the scope of these two.
+   DG_Interface_FECollection trace_coll((trace_order < 0) ? order : trace_order,
+                                        dim);
+   FiniteElementSpace fes_t(&mesh, &trace_coll);
+   Array<int> bdr_all(mesh.bdr_attributes.Max());
+   bdr_all = 1;
+   if (hybridize)
+   {
+      mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(),
+                                       ess_flux_tdofs);
+      if (ess_trace) { mixed_system.GetHybridization()->SetEssentialBC(bdr_all); }
+   }
+
+   mixed_system.Assemble();
+
+   BlockVector x(mixed_system.GetOffsets());
+   x = 0.0;
+
+   OperatorPtr A;
+   Vector X, B;
+   if (ess_trace)
+   {
+      GridFunction tr0(&fes_t);
+      tr0 = 0.0;
+      tr0.ProjectBdrCoefficient(pcoeff, bdr_all);
+      X = tr0;
+   }
+   mixed_system.FormLinearSystem(ess_flux_tdofs, x, A, X, B, true);
+
+   Result res;
+   res.solved_size = X.Size();
+
+   if (hybridize)
+   {
+      GSSmoother prec;
+      GMRESSolver solver;
+      solver.SetKDim(1000);
+      solver.SetMaxIter(2000);
+      solver.SetRelTol(0.0);
+      solver.SetAbsTol(1e-14);
+      solver.SetPreconditioner(prec);
+      solver.SetOperator(*A);
+      solver.Mult(B, X);
+      REQUIRE(solver.GetConverged());
+   }
+   else
+   {
+      // Symmetric indefinite saddle-point system; the meshes here are small
+      // enough that unpreconditioned MINRES is both adequate and boring.
+      MINRESSolver solver;
+      solver.SetMaxIter(20000);
+      solver.SetRelTol(0.0);
+      solver.SetAbsTol(1e-14);
+      solver.SetOperator(*A);
+      solver.Mult(B, X);
+      REQUIRE(solver.GetConverged());
+   }
+
+   if (hybridize) { res.t = X; }
+
+   mixed_system.RecoverFEMSolution(X, x);
+
+   GridFunction u_h(&fes_u, x.GetBlock(0));
+   GridFunction p_h(&fes_p, x.GetBlock(1));
+
+   const int quad_order = 2 * order + 3;
+   const IntegrationRule *irs[Geometry::NumGeom];
+   for (int i = 0; i < Geometry::NumGeom; i++)
+   {
+      irs[i] = &(IntRules.Get(i, quad_order));
+   }
+
+   res.err_u = u_h.ComputeL2Error(ucoeff, irs);
+   res.err_p = p_h.ComputeL2Error(pcoeff, irs);
+   res.u = x.GetBlock(0);
+   res.p = x.GetBlock(1);
+   return res;
+}
+
+} // namespace mixed_system_hybridization
+
+TEST_CASE("Hybridized Darcy reproduces the monolithic mixed solve",
+          "[MixedSystemForm][MixedSystemHybridization]")
+{
+   using namespace mixed_system_hybridization;
+
+   // Hybridization of the mixed RT/L2 method is exact: eliminating the element
+   // interiors in favour of a single trace unknown per face must return the
+   // same discrete solution, not merely a comparable one. Anything above
+   // solver tolerance here is a defect in MixedSystemHybridization.
+   const int order = GENERATE(0, 1, 2);
+   const Element::Type elem = GENERATE(Element::QUADRILATERAL,
+                                       Element::TRIANGLE);
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, elem, false, 1.0, 1.0);
+
+   const Result mono = Solve(mesh, order, false);
+   const Result hyb  = Solve(mesh, order, true);
+
+   CAPTURE(order, int(elem), mono.solved_size, hyb.solved_size);
+
+   // Hybridization must actually reduce the system it solves.
+   REQUIRE(hyb.solved_size < mono.solved_size);
+
+   Vector du(hyb.u), dp(hyb.p);
+   du -= mono.u;
+   dp -= mono.p;
+
+   REQUIRE(du.Normlinf() < 1e-8 * std::max(mono.u.Normlinf(), real_t(1.0)));
+   REQUIRE(dp.Normlinf() < 1e-8 * std::max(mono.p.Normlinf(), real_t(1.0)));
+
+   // ... and the two must agree on the errors as well, to the same tolerance.
+   REQUIRE(hyb.err_u == MFEM_Approx(mono.err_u, 1e-12, 1e-8));
+   REQUIRE(hyb.err_p == MFEM_Approx(mono.err_p, 1e-12, 1e-8));
+}
+
+TEST_CASE("Hybridized Darcy converges at the design order",
+          "[MixedSystemForm][MixedSystemHybridization]")
+{
+   using namespace mixed_system_hybridization;
+
+   // A rate, not a value: this catches a scheme that solves a nearby problem,
+   // which comparison against the monolithic path cannot, since both would be
+   // wrong together.
+   const int order = GENERATE(0, 1, 2);
+
+   Mesh mesh = Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL, false,
+                                     1.0, 1.0);
+
+   real_t prev_p = -1.0, prev_u = -1.0;
+   for (int ref = 0; ref < 3; ref++)
+   {
+      const Result r = Solve(mesh, order, true);
+      if (prev_p > 0.0)
+      {
+         const real_t rate_p = std::log2(prev_p / r.err_p);
+         const real_t rate_u = std::log2(prev_u / r.err_u);
+         CAPTURE(order, ref, rate_p, rate_u, r.err_p, r.err_u);
+         REQUIRE(rate_p > order + 0.7);
+         REQUIRE(rate_u > order + 0.7);
+      }
+      prev_p = r.err_p;
+      prev_u = r.err_u;
+      mesh.UniformRefinement();
+   }
+}
+
+TEST_CASE("Hybridized Darcy in three dimensions on hexahedra",
+          "[MixedSystemForm][MixedSystemHybridization]")
+{
+   using namespace mixed_system_hybridization;
+
+   // Nothing in fem/mixed_system has ever run in 3D: every HDG miniapp and example
+   // builds a 2D mesh, so MixedSystemHybridization's three-dimensional face handling
+   // is unexercised. Establish that before blaming anything on element type.
+   const int order = GENERATE(0, 1, 2);
+
+   Mesh mesh = Mesh::MakeCartesian3D(2, 2, 2, Element::HEXAHEDRON,
+                                     1.0, 1.0, 1.0);
+
+   const Result mono = Solve(mesh, order, false);
+   const Result hyb  = Solve(mesh, order, true);
+
+   CAPTURE(order, mono.solved_size, hyb.solved_size);
+
+   REQUIRE(hyb.solved_size < mono.solved_size);
+
+   Vector du(hyb.u), dp(hyb.p);
+   du -= mono.u;
+   dp -= mono.p;
+
+   REQUIRE(du.Normlinf() < 1e-8 * std::max(mono.u.Normlinf(), real_t(1.0)));
+   REQUIRE(dp.Normlinf() < 1e-8 * std::max(mono.p.Normlinf(), real_t(1.0)));
+}
+
+TEST_CASE("Hybridized Darcy on wedges",
+          "[MixedSystemForm][MixedSystemHybridization][Wedge]")
+{
+   using namespace mixed_system_hybridization;
+
+   // A wedge carries two triangular and three quadrilateral faces, so a single
+   // element has mixed face geometry -- the structural difference from every
+   // element this code has been run on, and the element the extruded velocity
+   // mesh of the application is made of.
+   //
+   // Order 2 in 3D is minutes rather than seconds, which is more than MFEM's
+   // suite budgets for, so it runs only under --all.
+   const int order = launch_all_non_regression_tests ? GENERATE(0, 1, 2)
+                     : GENERATE(0, 1);
+
+   Mesh mesh = Mesh::MakeCartesian3D(2, 2, 2, Element::WEDGE, 1.0, 1.0, 1.0);
+   REQUIRE(mesh.GetElementType(0) == Element::WEDGE);
+
+   const Result mono = Solve(mesh, order, false);
+   const Result hyb  = Solve(mesh, order, true);
+
+   CAPTURE(order, mono.solved_size, hyb.solved_size);
+
+   REQUIRE(hyb.solved_size < mono.solved_size);
+
+   Vector du(hyb.u), dp(hyb.p);
+   du -= mono.u;
+   dp -= mono.p;
+
+   REQUIRE(du.Normlinf() < 1e-8 * std::max(mono.u.Normlinf(), real_t(1.0)));
+   REQUIRE(dp.Normlinf() < 1e-8 * std::max(mono.p.Normlinf(), real_t(1.0)));
+}
+
+TEST_CASE("Hybridized Darcy converges on wedges",
+          "[MixedSystemForm][MixedSystemHybridization][Wedge]")
+{
+   using namespace mixed_system_hybridization;
+
+   const int order = GENERATE(0, 1, 2);
+
+   Mesh mesh = Mesh::MakeCartesian3D(1, 1, 1, Element::WEDGE, 1.0, 1.0, 1.0);
+
+   real_t prev_p = -1.0, prev_u = -1.0;
+   for (int ref = 0; ref < 3; ref++)
+   {
+      const Result r = Solve(mesh, order, true);
+      if (prev_p > 0.0)
+      {
+         const real_t rate_p = std::log2(prev_p / r.err_p);
+         const real_t rate_u = std::log2(prev_u / r.err_u);
+         CAPTURE(order, ref, rate_p, rate_u, r.err_p, r.err_u);
+         REQUIRE(rate_p > order + 0.7);
+         REQUIRE(rate_u > order + 0.7);
+      }
+      prev_p = r.err_p;
+      prev_u = r.err_u;
+      mesh.UniformRefinement();
+   }
+}
+
+// HDGDiffusionIntegrator does not take tau. Its parameter enters as
+//
+//     tau = td * kappa / h,     1/h = |nor|/det(J)
+//
+// which the integrator's own source comment states. So holding td fixed while
+// refining makes tau grow like 1/h, and a sweep over td at fixed mesh sequence
+// measures the coefficient of a 1/h-scaled stabilization rather than tau.
+//
+// Nguyen, Peraire and Cockburn take eta_d = kappa/ell with ell a fixed length
+// of the problem (NPC-1 section 3.6.3), so their tau is O(1). To hold tau at T
+// here, pass td = T*h; the meshes are uniform on the unit square, so h = 1/n.
+//
+// The two scalings are different methods, both legitimate:
+//
+//     tau fixed (NPC)   flux k+1, scalar k+1
+//     td fixed          flux k,   scalar about k+1.5   (scalar superconverges)
+//
+// measured below and cross-checked against convdiff -p 2 -dg -hb, which
+// reproduces NPC-1 Table 1 to within 0.15 of an order when tau is held fixed.
+
+namespace mixed_system_hybridization
+{
+
+struct DGRate { real_t p, u; };
+
+/// Solve on a sequence of meshes and return the rates between the two finest.
+/// With @a fixed_tau the stabilization is held at T under refinement, which is
+/// the NPC scaling; otherwise td is held at T and tau grows like 1/h.
+DGRate DGRates(int order, real_t T, bool fixed_tau = true, int nref = 3,
+               int n0 = 2, Element::Type elem = Element::QUADRILATERAL)
+{
+   Mesh mesh = (elem == Element::WEDGE)
+               ? Mesh::MakeCartesian3D(n0, n0, n0, elem, 1.0, 1.0, 1.0)
+               : Mesh::MakeCartesian2D(n0, n0, elem, false, 1.0, 1.0);
+
+   real_t prev_p = -1.0, prev_u = -1.0;
+   DGRate out{0.0, 0.0};
+   int n = n0;
+   for (int r = 0; r <= nref; r++)
+   {
+      const real_t td = fixed_tau ? (T / n) : T;
+      const Result res = Solve(mesh, order, true, Form::DG, td);
+      if (prev_p > 0.0)
+      {
+         out.p = std::log2(prev_p / res.err_p);
+         out.u = std::log2(prev_u / res.err_u);
+      }
+      prev_p = res.err_p;
+      prev_u = res.err_u;
+      if (r < nref) { mesh.UniformRefinement(); n *= 2; }
+   }
+   return out;
+}
+
+} // namespace mixed_system_hybridization
+
+TEST_CASE("HDG converges at k+1 in both variables for a fixed tau",
+          "[MixedSystemForm][MixedSystemHybridization][HDG]")
+{
+   using namespace mixed_system_hybridization;
+
+   // The Nguyen-Peraire-Cockburn result: with tau held fixed, both the scalar
+   // and the flux converge at the design order.
+   //
+   // At k = 0 the flux needs tau to be large enough -- measured rates 0.49,
+   // 0.67, 0.89, 1.10 at tau = 0.5, 1, 2, 4 -- so the sweep starts at 2 there.
+   // That is the opposite of a degradation with large tau, and it is consistent
+   // with NPC-1 Example 1, whose stabilization is |c.n| + kappa/ell and so is
+   // itself of order 2 for that problem. At k >= 1 the whole range is optimal.
+   const int order = GENERATE(0, 1, 2);
+   const real_t T = (order == 0) ? GENERATE(2.0, 4.0)
+                    : GENERATE(0.5, 1.0, 2.0, 4.0);
+
+   const DGRate r = DGRates(order, T, true);
+   CAPTURE(order, T, r.p, r.u);
+
+   REQUIRE(r.p > order + 0.7);
+   REQUIRE(r.u > order + 0.7);
+}
+
+TEST_CASE("HDG: the 1/h scaling trades flux order for scalar superconvergence",
+          "[MixedSystemForm][HDG]")
+{
+   using namespace mixed_system_hybridization;
+
+   // Holding td fixed instead is a different method, and this pins what it
+   // does rather than calling it a degradation: the flux drops to k while the
+   // scalar gains about half an order over k+1. Both are real, and confusing
+   // this with the NPC scaling is what produced a wrong entry in
+   // HDG-REQUIREMENTS section 5, since at a single resolution the two are
+   // indistinguishable.
+   const int order = GENERATE(1, 2);
+
+   const DGRate fixed_tau = DGRates(order, 1.0, true);
+   const DGRate fixed_td  = DGRates(order, 1.0, false);
+   CAPTURE(order, fixed_tau.p, fixed_tau.u, fixed_td.p, fixed_td.u);
+
+   REQUIRE(fixed_tau.u > order + 0.7);        // optimal
+   REQUIRE(fixed_td.u  < fixed_tau.u - 0.5);  // and the 1/h flux is lower
+   REQUIRE(fixed_td.p  > fixed_tau.p);        // while its scalar is higher
+}
+
+TEST_CASE("HDG: the discontinuous formulation on wedges",
+          "[MixedSystemForm][MixedSystemHybridization][HDG][Wedge]")
+{
+   using namespace mixed_system_hybridization;
+
+   // The element the application has chosen, in the formulation it will
+   // actually use.
+   const int order = GENERATE(0, 1, 2);
+
+   const DGRate r = DGRates(order, 1.0, true, 2, 2, Element::WEDGE);
+   CAPTURE(order, r.p, r.u);
+
+   REQUIRE(r.p > order + 0.7);
+}
+
+TEST_CASE("A boundary face term on the flux mass reaches the hybridized solve",
+          "[MixedSystemForm][MixedSystemHybridization]")
+{
+   using namespace mixed_system_hybridization;
+
+   // BilinearForm::ComputeElementMatrix(), which the hybridized assembly uses
+   // to obtain each element's flux mass block, sums the domain integrators
+   // only. MixedSystemForm::AssembleFluxMassBdrFaces() is what carries a boundary
+   // face integrator of that form into the hybridization, and it does so by
+   // calling AssembleFluxMassMatrix() a second time for the element owning the
+   // face. So that routine has to accumulate. Assigning instead does not drop
+   // the term -- it drops everything else, replacing the element's whole
+   // block with the boundary contribution, silently and only on the elements
+   // that touch the boundary.
+   //
+   // RT is the form to test it in, because hybridizing the mixed method is
+   // algebraically exact: the monolithic solve assembles the same integrator
+   // through BilinearForm::Assemble()'s own boundary face loop, which uses the
+   // identical fe2 = fe1 convention, so the two must agree to solver
+   // tolerance and the reference is right by construction rather than by
+   // measurement.
+   const int order = GENERATE(0, 1, 2);
+   const Element::Type elem = GENERATE(Element::QUADRILATERAL,
+                                       Element::TRIANGLE);
+   CAPTURE(order, int(elem));
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, elem, false, 1.0, 1.0);
+
+   const Result mono = Solve(mesh, order, false, Form::RT, 0.5, {0.7});
+   const Result hyb  = Solve(mesh, order, true,  Form::RT, 0.5, {0.7});
+
+   Vector du(hyb.u), dp(hyb.p);
+   du -= mono.u;
+   dp -= mono.p;
+   REQUIRE(du.Normlinf() < 1e-8 * std::max(mono.u.Normlinf(), real_t(1.0)));
+   REQUIRE(dp.Normlinf() < 1e-8 * std::max(mono.p.Normlinf(), real_t(1.0)));
+
+   // The term has to have done something, or the agreement above is vacuous.
+   const Result plain = Solve(mesh, order, true, Form::RT);
+   Vector d0(hyb.u);
+   d0 -= plain.u;
+   REQUIRE(d0.Normlinf() > 1e-3 * plain.u.Normlinf());
+
+   // And the contributions accumulate across integrators as well as with the
+   // domain block: two of scale s must equal one of scale 2s. A corner element
+   // carries two boundary faces and so makes the same demand of the face loop.
+   const Result twice = Solve(mesh, order, true, Form::RT, 0.5, {0.35, 0.35});
+   Vector d2(twice.u);
+   d2 -= hyb.u;
+   REQUIRE(d2.Normlinf() < 1e-8 * std::max(hyb.u.Normlinf(), real_t(1.0)));
+}
+
+TEST_CASE("Raviart-Thomas takes its Dirichlet datum on an essential trace",
+          "[MixedSystemForm][MixedSystemHybridization]")
+{
+   using namespace mixed_system_hybridization;
+
+   // The boundary block of the constraint matrix C is registered from the
+   // *divergence form's* boundary face markers: MixedSystemForm::Assemble() reads
+   // B->GetBFBFI_Marker() and installs constr_flux_integ wherever it finds
+   // one. The RT harnesses add no B face integrators at all, so nothing
+   // registers one, so lambda on a boundary face has no entry in C -- and the
+   // solve, being otherwise well posed through the natural boundary term on
+   // the flux right-hand side, returns zero there without complaint.
+   //
+   // That is the whole of the gap. Supplying the marker closes it, and it
+   // costs the discretisation nothing, which is the second half of this case:
+   // on the hybridized path the marker's integrator is never assembled. Only
+   // AssembleDivLDGFaces(), which the *reduction* branch calls, evaluates
+   // B's face integrators; the hybridized branch takes the element matrices
+   // alone and gets its face coupling from C. So the object handed to
+   // AddBdrFaceIntegrator() here is read for its marker and for nothing else.
+   const int order = GENERATE(0, 1, 2);
+   const int n = GENERATE(4, 8);
+   CAPTURE(order, n);
+
+   Mesh mesh = Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL, false, 1., 1.);
+
+   const Result nat = Solve(mesh, order, true, Form::RT);
+   const Result ess = Solve(mesh, order, true, Form::RT, 0.5, {}, true);
+
+   DG_Interface_FECollection trace_coll(order, 2);
+   FiniteElementSpace fes_t(&mesh, &trace_coll);
+   REQUIRE(fes_t.GetVSize() == nat.t.Size());
+
+   // Without the marker, every boundary trace dof is exactly zero; with it,
+   // they carry the datum they were given, to round-off.
+   Array<int> bdr_all(mesh.bdr_attributes.Max());
+   bdr_all = 1;
+   GridFunction tr(&fes_t);
+   tr = 0.0;
+   FunctionCoefficient pcoeff(pExact);
+   tr.ProjectBdrCoefficient(pcoeff, bdr_all);
+
+   Array<int> bdr_dofs;
+   fes_t.GetEssentialTrueDofs(bdr_all, bdr_dofs);
+   REQUIRE(bdr_dofs.Size() > 0);
+
+   real_t nat_bdr = 0.0, ess_drift = 0.0, datum = 0.0;
+   for (int i = 0; i < bdr_dofs.Size(); i++)
+   {
+      const int d = bdr_dofs[i];
+      nat_bdr   = std::max(nat_bdr, std::abs(nat.t(d)));
+      ess_drift = std::max(ess_drift, std::abs(ess.t(d) - tr(d)));
+      datum     = std::max(datum, std::abs(tr(d)));
+   }
+   INFO("boundary trace dofs " << bdr_dofs.Size() << " of " << nat.t.Size()
+        << ", datum magnitude " << datum);
+   REQUIRE(datum > 0.1);
+   REQUIRE(nat_bdr == 0.0);
+   REQUIRE(ess_drift < 1e-12 * datum);
+
+   // And the two routes are the same discrete method, not merely comparable
+   // ones: for RT_k the normal trace on a face is a polynomial of degree k and
+   // the trace space is of that degree, so eliminating the essential trace
+   // reproduces the natural term <p_D, v.n> exactly.
+   Vector du(ess.u), dp(ess.p);
+   du -= nat.u;
+   dp -= nat.p;
+   REQUIRE(du.Normlinf() < 1e-10 * std::max(nat.u.Normlinf(), real_t(1.0)));
+   REQUIRE(dp.Normlinf() < 1e-10 * std::max(nat.p.Normlinf(), real_t(1.0)));
+   REQUIRE(ess.err_u == MFEM_Approx(nat.err_u, 1e-12, 1e-10));
+   REQUIRE(ess.err_p == MFEM_Approx(nat.err_p, 1e-12, 1e-10));
+
+   // The marker's integrator is not assembled: changing it changes nothing.
+   const Result other = Solve(mesh, order, true, Form::RT, 0.5, {}, true, 7.0);
+   Vector d2(other.u);
+   d2 -= ess.u;
+   REQUIRE(d2.Normlinf() < 1e-12 * std::max(ess.u.Normlinf(), real_t(1.0)));
+}
+
+TEST_CASE("A trace richer than both its elements is exactly redundant",
+          "[MixedSystemHybridization]")
+{
+   using namespace mixed_system_hybridization;
+
+   // Raising the trace degree above the element degree is what p-adaptivity's
+   // usual rule -- p_F = max over the two neighbours -- produces on a face
+   // between elements of different degree. On a face whose two neighbours are
+   // the SAME degree the extra trace modes buy nothing, and this says so
+   // exactly rather than approximately: the trace equation for a mode that is
+   // L2-orthogonal to everything the elements can put on the face reads
+   // -(tau_1 + tau_2) <uhat, mu> = 0, so that mode is annihilated, and the
+   // remaining discrete problem is the equal-order one unchanged.
+   //
+   // That is the measurement behind choosing p_F = min for a p-adaptive trace:
+   // max costs dofs and, wherever the two neighbours agree, returns nothing.
+   // It is not an argument against max at a genuine p-interface, where the
+   // richer element does reach the extra modes; only against paying for it
+   // where the degrees already match.
+   //
+   // This could not be run at all until the HDG face quadrature took the trace
+   // element's order into account -- before that the trace-trace block was
+   // rank-deficient by one per face and the reduced system was singular. See
+   // the note at the top of fem/mixed_system/bilininteg_hdg.cpp.
+   const int order = GENERATE(0, 1, 2);
+   const int nx = 4;
+   CAPTURE(order);
+
+   Mesh mesh = Mesh::MakeCartesian2D(nx, nx, Element::QUADRILATERAL, false,
+                                     1.0, 1.0);
+
+   const Result base = Solve(mesh, order, true, Form::DG);
+   const Result rich = Solve(mesh, order, true, Form::DG, 0.5, {}, false, -2.0,
+                             order + 1);
+
+   // The richer space really is bigger, or the comparison below is vacuous.
+   REQUIRE(rich.solved_size > base.solved_size);
+
+   INFO("errors " << base.err_u << " / " << base.err_p << " against "
+        << rich.err_u << " / " << rich.err_p);
+   REQUIRE(rich.err_u == Approx(base.err_u).margin(1e-12).epsilon(1e-10));
+   REQUIRE(rich.err_p == Approx(base.err_p).margin(1e-12).epsilon(1e-10));
+
+   // and the recovered fields agree, not merely their error norms
+   Vector du(rich.u);
+   du -= base.u;
+   Vector dp(rich.p);
+   dp -= base.p;
+   REQUIRE(du.Normlinf() < 1e-10 * std::max(base.u.Normlinf(), real_t(1.0)));
+   REQUIRE(dp.Normlinf() < 1e-10 * std::max(base.p.Normlinf(), real_t(1.0)));
+}
+
+namespace mixed_system_reduce_rhs
+{
+
+real_t gLoad(const Vector &x) { return x(0) - 2.0 * x(1); }
+
+/// The DG problem of mixed_system_hybridization::Solve(), hybridized, with a load on
+/// both blocks so that the reduced right-hand side is nonzero.
+void SetUp(MixedSystemForm &mixed_system, FiniteElementSpace &fes_t,
+           Coefficient &k,
+           Coefficient &natcoeff, Coefficient &gcoeff)
+{
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                          k));
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.)));
+   mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(k, 0.5));
+   mixed_system.GetFluxRHS()->AddBdrFaceIntegrator(
+      new VectorBoundaryFluxLFIntegrator(natcoeff));
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(
+                                                          gcoeff));
+
+   Array<int> ess_flux_tdofs;
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(),
+                                    ess_flux_tdofs);
+   mixed_system.Assemble();
+   mixed_system.GetFluxRHS()->Assemble();
+   mixed_system.GetPotentialRHS()->Assemble();
+}
+
+/// The in/out contract of @a B on the hybridized FormLinearSystem(). Norms
+/// are per rank, which is enough: each rank's true dofs obey it on their own.
+void CheckPreloadedB(MixedSystemForm &mixed_system)
+{
+   Array<int> ess_flux_tdofs;
+   BlockVector x(mixed_system.GetOffsets());
+   OperatorPtr A;
+   Vector X;
+   auto form = [&](Vector &B)
+   {
+      x = 0.0;
+      mixed_system.FormLinearSystem(ess_flux_tdofs, x, A, X, B);
+      REQUIRE(B.CheckFinite() == 0);
+   };
+   auto dist = [](const Vector &a, const Vector &b)
+   {
+      Vector d(a);
+      d -= b;
+      return d.Normlinf();
+   };
+
+   // An empty B is sized and zeroed, so what comes back is the reduction of
+   // the mixed right-hand side alone.
+   Vector B1;
+   form(B1);
+   const real_t scale = B1.Normlinf();
+   REQUIRE(scale > 0.0);
+
+   // A B that already has the reduced size is a load on the trace, and the
+   // reduction is ADDED to it. This is how MixedSystemOperator (miniapps/hdg)
+   // brings in a trace LinearForm -- convdiff's Neumann data -- so a
+   // ReduceRHS() that overwrote B would drop every such load, silently.
+   Vector h(B1.Size());
+   for (int i = 0; i < h.Size(); i++) { h(i) = 1.0 + 0.01 * i; }
+   Vector B2(h);
+   form(B2);
+   Vector h_B1(h);
+   h_B1 += B1;
+   REQUIRE(dist(B2, h_B1) <= 1e-12 * (scale + h.Normlinf()));
+
+   // Hence a second call on the same B returns a running sum (reported as a
+   // defect by a consumer reusing one form for several loads), and a fresh
+   // right-hand side needs B emptied or zeroed first.
+   Vector B3(B1);
+   form(B3);
+   Vector twice(B1);
+   twice *= 2.0;
+   REQUIRE(dist(B3, twice) <= 1e-12 * scale);
+
+   B3 = 0.0;
+   form(B3);
+   REQUIRE(dist(B3, B1) <= 1e-12 * scale);
+
+   B3.Destroy();
+   form(B3);
+   REQUIRE(dist(B3, B1) <= 1e-12 * scale);
+}
+
+} // namespace mixed_system_reduce_rhs
+
+TEST_CASE("Hybridized FormLinearSystem adds the reduction to a preloaded B",
+          "[MixedSystemForm][MixedSystemHybridization]")
+{
+   using namespace mixed_system_reduce_rhs;
+
+   // ReduceRHS() writes the reduction straight into B when the trace space
+   // has no prolongation, and through AddMultTranspose() when it has one.
+   // The hanging node is what gives it one.
+   const bool nc = GENERATE(false, true);
+   CAPTURE(nc);
+
+   const int order = 1, dim = 2;
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   if (nc)
+   {
+      mesh.EnsureNCMesh();
+      Array<int> refs({0});
+      mesh.GeneralRefinement(refs);
+   }
+
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   FiniteElementSpace fes_u(&mesh, &u_coll, dim), fes_p(&mesh, &p_coll),
+                      fes_t(&mesh, &t_coll);
+   REQUIRE((fes_t.GetConformingProlongation() != nullptr) == nc);
+
+   ConstantCoefficient k(1.0);
+   FunctionCoefficient natcoeff(mixed_system_hybridization::pNatural);
+   FunctionCoefficient gcoeff(gLoad);
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
+   SetUp(mixed_system, fes_t, k, natcoeff, gcoeff);
+
+   CheckPreloadedB(mixed_system);
+}
+
+#ifdef MFEM_USE_MPI
+TEST_CASE("Hybridized FormLinearSystem adds the reduction to a preloaded B "
+          "on more than one rank",
+          "[MixedSystemForm][MixedSystemHybridization][Parallel]")
+{
+   using namespace mixed_system_reduce_rhs;
+
+   // In parallel B is in trace TRUE dofs and ReduceRHS() always goes through
+   // the prolongation, so this is its third branch.
+   CAPTURE(Mpi::WorldSize());
+
+   const int order = 1, dim = 2;
+   Mesh serial_mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   ParMesh mesh(MPI_COMM_WORLD, serial_mesh);
+
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   ParFiniteElementSpace fes_u(&mesh, &u_coll, dim), fes_p(&mesh, &p_coll),
+                         fes_t(&mesh, &t_coll);
+
+   ConstantCoefficient k(1.0);
+   FunctionCoefficient natcoeff(mixed_system_hybridization::pNatural);
+   FunctionCoefficient gcoeff(gLoad);
+   ParMixedSystemForm mixed_system(&fes_u, &fes_p);
+   SetUp(mixed_system, fes_t, k, natcoeff, gcoeff);
+
+   CheckPreloadedB(mixed_system);
+}
+#endif // MFEM_USE_MPI
+
+namespace mixed_system_bdr_periodic
+{
+
+/// A constant stabilization, so the face blocks do not depend on the mesh.
+class FixedTau : public HDGStabilization
+{
+public:
+   explicit FixedTau(real_t t) : tau(t) { }
+   bool IsConstant() const override { return true; }
+   real_t Eval(real_t, real_t, real_t, real_t,
+               ElementTransformation &) const override { return tau; }
+private:
+   real_t tau;
+};
+
+/// A 2-D triangle mesh made periodic in y. The identification turns the y
+/// faces INTERIOR while leaving in the mesh the boundary elements that sat on
+/// them, which is the whole point of the case below.
+Mesh PeriodicTriMesh(int n)
+{
+   Mesh m = Mesh::MakeCartesian2D(n, n, Element::TRIANGLE, false, 2.0, 2.0);
+   std::vector<Vector> tr;
+   Vector t(2);
+   t = 0.0;
+   t(1) = 2.0;
+   tr.push_back(t);
+   return Mesh::MakePeriodic(m, m.CreatePeriodicVertexMapping(tr));
+}
+
+/** @brief The same hybridized Darcy problem every time, with one optional
+    extra: a boundary face integrator on the potential mass form whose
+    velocity is ZERO, so every block it assembles is identically zero. */
+struct PeriodicHDG
+{
+   Mesh mesh;
+   L2_FECollection u_coll, p_coll;
+   DG_Interface_FECollection t_coll;
+   FiniteElementSpace Vh, Wh, Mh;
+   ConstantCoefficient one, src;
+   Vector zerov;
+   VectorConstantCoefficient zerovel;
+   FixedTau tau;
+   MixedSystemForm mixed_system;
+   Array<int> all, ess_flux, offs;
+   BlockVector sol, rhs;
+   Vector X, RHS;
+   OperatorPtr R;
+
+   PeriodicHDG(int n, int order, bool inert_bdr_integ)
+      : mesh(PeriodicTriMesh(n)),
+        u_coll(order, 2, BasisType::GaussLobatto),
+        p_coll(order, 2, BasisType::GaussLobatto),
+        t_coll(order, 2),
+        Vh(&mesh, &u_coll, 2), Wh(&mesh, &p_coll), Mh(&mesh, &t_coll),
+        one(1.0), src(1.0), zerov(2), zerovel((zerov = 0.0, zerov)),
+        tau(1.0), mixed_system(&Vh, &Wh), offs(4)
+   {
+      mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                             one));
+
+      all.SetSize(mesh.bdr_attributes.Size() ? mesh.bdr_attributes.Max() : 0);
+      all = 1;
+
+      BilinearForm *M_p = mixed_system.GetPotentialMassForm();
+      auto *interior = new HDGDiffusionIntegrator(one, 1.0);
+      interior->SetStabilization(tau);
+      M_p->AddInteriorFaceIntegrator(interior);
+
+      if (inert_bdr_integ && all.Size())
+      {
+         // Zero velocity: a = b = 0, so every block this writes is exactly
+         // zero and it cannot change the discrete problem by arithmetic.
+         M_p->AddBdrFaceIntegrator(
+            new HDGConvectionUpwindedIntegrator(zerovel), all);
+      }
+
+      MixedBilinearForm *B = mixed_system.GetFluxDivForm();
+      B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+      B->AddInteriorFaceIntegrator(
+         new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+
+      mixed_system.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(
+                                                             src));
+
+      mixed_system.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(),
+                                       ess_flux);
+      mixed_system.Assemble();
+
+      offs[0] = 0;
+      offs[1] = Vh.GetVSize();
+      offs[2] = Wh.GetVSize();
+      offs[3] = Mh.GetVSize();
+      offs.PartialSum();
+      sol.Update(offs);
+      rhs.Update(offs);
+      sol = 0.0;
+      rhs = 0.0;
+
+      // MixedSystemForm does not fold the potential load in on the hybridized path.
+      mixed_system.GetPotentialRHS()->Assemble();
+      rhs.GetBlock(1) += *mixed_system.GetPotentialRHS();
+
+      X.MakeRef(sol, offs[2], Mh.GetVSize());
+      RHS.MakeRef(rhs, offs[2], Mh.GetVSize());
+      BlockVector dsol(sol, mixed_system.GetOffsets()), drhs(rhs,
+                                                             mixed_system.GetOffsets());
+      mixed_system.FormLinearSystem(ess_flux, dsol, drhs, R, X, RHS, true);
+   }
+
+   void Solve(BlockVector &out)
+   {
+      SparseMatrix *Hm = dynamic_cast<SparseMatrix*>(R.Ptr());
+      REQUIRE(Hm != nullptr);
+      UMFPackSolver lin(*Hm);
+      lin.Mult(RHS, X);
+      out.Update(sol, mixed_system.GetOffsets());
+      mixed_system.RecoverFEMSolution(X, out);
+   }
+};
+
+} // namespace mixed_system_bdr_periodic
+
+/**
+ * @brief A boundary face integrator on a PERIODIC mesh must not reach the
+ * interior faces the periodic identification created.
+ *
+ * Mesh::MakePeriodic identifies the two ends of the mesh, so the faces there
+ * become interior -- but the boundary ELEMENTS that sat on them remain, and
+ * Mesh::GetBdrElementFaceIndex() still hands back the now-interior face.
+ * MixedSystemForm::AssemblePotHDGFaces() used to assemble a potential-mass boundary
+ * face integrator on those faces. ComputeAndAssemblePotBdrFaceMatrix() writes
+ * ONE element's E, G and H with DenseMatrix::CopyMN, which ASSIGNS, while an
+ * interior face's slot holds TWO elements' blocks that the interior pass has
+ * already filled -- so the boundary write destroyed element 1's half of E and
+ * G and overwrote H, on every periodic-identified face.
+ *
+ * The integrator's VALUE is irrelevant, because the damage is an assignment
+ * rather than an accumulation. That is what this pins, and it is the sharp
+ * form: the boundary integrator here has a ZERO velocity, so every block it
+ * assembles is exactly zero and adding it must change nothing at all. Before
+ * the fix it moved the recovered potential by 23%.
+ *
+ * This is the potential-mass twin of "A boundary face term on the flux mass
+ * reaches the hybridized solve" above -- both are a boundary pass ASSIGNING
+ * where it had to accumulate or stay away.
+ *
+ * Reported by gffp against the NPC pathway, where it also makes the two
+ * routes disagree because H has a different destination there. It is not an
+ * NPC defect: the condensation route measured here is corrupted on its own.
+ */
+TEST_CASE("An inert boundary face integrator on a periodic mesh changes nothing",
+          "[MixedSystemForm][MixedSystemHybridization]")
+{
+   using namespace mixed_system_bdr_periodic;
+
+   const int order = GENERATE(0, 1, 2);
+   CAPTURE(order);
+
+   PeriodicHDG without(4, order, false);
+   PeriodicHDG with(4, order, true);
+
+   BlockVector a, b;
+   without.Solve(a);
+   with.Solve(b);
+
+   // There is something to get wrong.
+   REQUIRE(a.GetBlock(1).Norml2() > 1e-3);
+
+   Vector dp(b.GetBlock(1));
+   dp -= a.GetBlock(1);
+   Vector dq(b.GetBlock(0));
+   dq -= a.GetBlock(0);
+   CAPTURE(dp.Norml2(), dq.Norml2(), a.GetBlock(1).Norml2());
+   REQUIRE(dp.Norml2() < 1e-12 * a.GetBlock(1).Norml2());
+   REQUIRE(dq.Norml2() < 1e-12 * a.GetBlock(0).Norml2());
+}
+
+namespace mixed_system_tangential_wall
+{
+
+/** @brief A rectangle rotated by @a theta, with a velocity along its long
+    side: tangential to the walls (boundary attributes 1 and 3) in exact
+    arithmetic, and a few ulp off tangential in the computed face normals. */
+struct TangentialWallHDG
+{
+   Mesh mesh;
+   L2_FECollection u_coll, p_coll;
+   DG_Interface_FECollection t_coll;
+   FiniteElementSpace Vh, Wh, Mh;
+   ConstantCoefficient one, src;
+   Vector vdir;
+   VectorConstantCoefficient vel;
+   MixedSystemForm mixed_system;
+   Array<int> ends, ess_flux, offs;
+   BlockVector sol, rhs;
+   Vector X, RHS;
+   OperatorPtr R;
+
+   static Mesh RotatedRectangle(real_t theta)
+   {
+      Mesh m = Mesh::MakeCartesian2D(8, 4, Element::QUADRILATERAL, false,
+                                     1.0, 0.5);
+      for (int v = 0; v < m.GetNV(); v++)
+      {
+         real_t *x = m.GetVertex(v);
+         const real_t a = x[0], b = x[1];
+         x[0] = std::cos(theta) * a - std::sin(theta) * b;
+         x[1] = std::sin(theta) * a + std::cos(theta) * b;
+      }
+      m.NodesUpdated();
+      return m;
+   }
+
+   /// @a on_walls puts the boundary convection on the walls as well as on
+   /// the two ends. On the walls it is zero in exact arithmetic.
+   TangentialWallHDG(real_t theta, int order, bool on_walls)
+      : mesh(RotatedRectangle(theta)),
+        u_coll(order, 2, BasisType::GaussLobatto),
+        p_coll(order, 2, BasisType::GaussLobatto),
+        t_coll(order, 2),
+        Vh(&mesh, &u_coll, 2), Wh(&mesh, &p_coll), Mh(&mesh, &t_coll),
+        one(1.0), src(1.0), vdir(2),
+        vel((vdir(0) = std::cos(theta), vdir(1) = std::sin(theta), vdir)),
+        mixed_system(&Vh, &Wh), offs(4)
+   {
+      mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                             one));
+
+      BilinearForm *M_p = mixed_system.GetPotentialMassForm();
+      M_p->AddDomainIntegrator(new ConservativeConvectionIntegrator(vel));
+      M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 4.0));
+      M_p->AddInteriorFaceIntegrator(new HDGConvectionUpwindedIntegrator(vel));
+      ends.SetSize(mesh.bdr_attributes.Max());
+      ends = 1;
+      if (!on_walls) { ends[0] = 0; ends[2] = 0; }
+      M_p->AddBdrFaceIntegrator(new HDGConvectionUpwindedIntegrator(vel), ends);
+
+      // No boundary flux constraint anywhere: a wall's trace rows hold only
+      // what the convection puts there, as on gffp's characteristic walls.
+      MixedBilinearForm *B = mixed_system.GetFluxDivForm();
+      B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+      B->AddInteriorFaceIntegrator(
+         new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+
+      mixed_system.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(
+                                                             src));
+
+      mixed_system.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(),
+                                       ess_flux);
+      mixed_system.Assemble();
+
+      offs[0] = 0;
+      offs[1] = Vh.GetVSize();
+      offs[2] = Wh.GetVSize();
+      offs[3] = Mh.GetVSize();
+      offs.PartialSum();
+      sol.Update(offs);
+      rhs.Update(offs);
+      sol = 0.0;
+      rhs = 0.0;
+      mixed_system.GetPotentialRHS()->Assemble();
+      rhs.GetBlock(1) += *mixed_system.GetPotentialRHS();
+
+      X.MakeRef(sol, offs[2], Mh.GetVSize());
+      RHS.MakeRef(rhs, offs[2], Mh.GetVSize());
+      BlockVector dsol(sol, mixed_system.GetOffsets()), drhs(rhs,
+                                                             mixed_system.GetOffsets());
+      mixed_system.FormLinearSystem(ess_flux, dsol, drhs, R, X, RHS, true);
+   }
+
+   SparseMatrix &Trace()
+   {
+      SparseMatrix *Hm = dynamic_cast<SparseMatrix*>(R.Ptr());
+      REQUIRE(Hm != nullptr);
+      return *Hm;
+   }
+
+   /// Rows that are not a unit row and whose every entry is below 1e-16:
+   /// rows of round-off, which no test for an empty row recognises.
+   int RoundOffRows()
+   {
+      SparseMatrix &H = Trace();
+      const int *I = H.GetI();
+      const real_t *A = H.GetData();
+      int count = 0;
+      for (int i = 0; i < H.Height(); i++)
+      {
+         real_t m = 0.0;
+         for (int k = I[i]; k < I[i+1]; k++) { m = std::max(m, std::fabs(A[k])); }
+         const bool unit = (I[i+1] == I[i] + 1 && A[I[i]] == 1.0);
+         if (!unit && m < 1e-16) { count++; }
+      }
+      return count;
+   }
+
+#ifdef MFEM_USE_SUITESPARSE
+   void Solve(BlockVector &out)
+   {
+      UMFPackSolver lin(Trace());
+      lin.Mult(RHS, X);
+      REQUIRE(lin.Info[UMFPACK_STATUS] == UMFPACK_OK);
+      out.Update(sol, mixed_system.GetOffsets());
+      mixed_system.RecoverFEMSolution(X, out);
+   }
+#endif
+};
+
+} // namespace mixed_system_tangential_wall
+
+/**
+ * @brief A convection integrator on a wall the velocity is tangential to
+ * leaves that wall's trace rows EMPTY, as exact arithmetic does.
+ *
+ * With no flux constraint on a boundary face, its trace rows hold only what
+ * the potential's boundary integrators put there; for
+ * HDGConvectionUpwindedIntegrator that is proportional to v.n, which is zero
+ * on a characteristic wall. The trace matrix gives an empty row a unit
+ * diagonal, and that test is exact. The computed normal is a few ulp off, so
+ * v.n came out as 1e-17 -- or exactly 0, depending on the arithmetic path --
+ * and the wall rows filled with 1e-18 entries: a singular trace matrix that
+ * UMFPack factors with a warning only. gffp met it as NaN on its periodic
+ * prism mesh under `MKL_CBWR=COMPATIBLE`, where the same binary is clean on
+ * MKL's default path; here a rotation makes the round-off deterministic.
+ * HDGSnapNormalVelocity() is the fix.
+ *
+ * Two forms that are one problem in exact arithmetic: the boundary
+ * convection on every boundary face, or on the two ends only. Their trace
+ * matrices must be the same matrix, and their solutions the same solution.
+ * Before the fix the first has round-off rows (18 of 32 wall rows at
+ * theta = 0.3, order 1) and its wall trace dofs are whatever UMFPack makes of
+ * them.
+ */
+TEST_CASE("A convection integrator on a tangential wall leaves its trace rows empty",
+          "[MixedSystemForm][MixedSystemHybridization]")
+{
+   using namespace mixed_system_tangential_wall;
+
+   const real_t theta = GENERATE(0.3, 0.7, 1.1);
+   const int order = GENERATE(0, 1, 2);
+   CAPTURE(theta, order);
+
+   TangentialWallHDG walls(theta, order, true);
+   TangentialWallHDG ends(theta, order, false);
+
+   REQUIRE(walls.RoundOffRows() == 0);
+   REQUIRE(ends.RoundOffRows() == 0);
+
+   SparseMatrix &Hw = walls.Trace(), &He = ends.Trace();
+   REQUIRE(Hw.Height() == He.Height());
+   REQUIRE(Hw.NumNonZeroElems() == He.NumNonZeroElems());
+   SparseMatrix *D = Add(1.0, Hw, -1.0, He);
+   const real_t dmax = D->MaxNorm();
+   delete D;
+   CAPTURE(dmax, He.MaxNorm());
+   REQUIRE(dmax <= 1e-14 * He.MaxNorm());
+
+#ifdef MFEM_USE_SUITESPARSE
+   BlockVector a, b;
+   walls.Solve(a);
+   ends.Solve(b);
+   REQUIRE(a.CheckFinite() == 0);
+   REQUIRE(b.CheckFinite() == 0);
+   REQUIRE(b.GetBlock(1).Norml2() > 1e-3);
+
+   Vector dp(a.GetBlock(1)), dt(walls.X);
+   dp -= b.GetBlock(1);
+   dt -= ends.X;
+   CAPTURE(dp.Normlinf(), dt.Normlinf(), ends.X.Normlinf());
+   REQUIRE(dp.Normlinf() <= 1e-12 * b.GetBlock(1).Normlinf());
+   REQUIRE(dt.Normlinf() <= 1e-12 * ends.X.Normlinf());
+#endif
+}
+
+namespace mixed_system_local_refinement
+{
+
+real_t PExact(const Vector &x) { return 1.0 + 0.5 * x(0) - 0.25 * x(1); }
+
+/** @brief The potential the linear recovery returns from the EXACT trace of
+    a linear potential (@a p_ex, its projection, is returned beside it), with
+    the stabilization at @a a times HDGDiffusionIntegrator's default, so tau h
+    ~ @a a, and SetLocalRefinement(@a refine).
+
+    With #bsym the local problem reproduces a linear potential exactly, so
+    every bit of the difference is the local solve's own arithmetic. Without
+    it the same forms pose a different problem (nothing in the tree uses that
+    convention with a hybridization), and only the comparison of the two
+    recoveries means anything. */
+void Recover(Element::Type et, int order, bool bsym, real_t a, bool refine,
+             Vector &p_h, Vector &p_ex)
+{
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, et, true);
+   L2_FECollection u_coll(order, 2, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, 2, BasisType::GaussLobatto);
+   DG_Interface_FECollection t_coll(order, 2);
+   FiniteElementSpace fes_u(&mesh, &u_coll, 2), fes_p(&mesh, &p_coll),
+                      fes_t(&mesh, &t_coll);
+
+   ConstantCoefficient one(1.0);
+   // Without bsym the potential block enters unflipped; the stabilization
+   // takes the other sign there, which keeps every local problem regular.
+   ConstantCoefficient tau_q(bsym ? 1.0 : -1.0);
+   MixedSystemForm mixed_system(&fes_u, &fes_p, bsym);
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                          one));
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   // A boundary integrator on B puts the trace into every boundary element's
+   // local problem, so each one sees its whole boundary datum.
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)));
+   mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(tau_q, a));
+   mixed_system.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(tau_q, a));
+
+   Array<int> ess;
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   mixed_system.GetHybridization()->SetLocalRefinement(refine);
+   REQUIRE(mixed_system.GetHybridization()->GetLocalRefinement() == refine);
+   mixed_system.Assemble();
+
+   // Only to form (and factor) the local systems: the trace is not solved
+   // for but set to the exact one below.
+   BlockVector x(mixed_system.GetOffsets());
+   x = 0.0;
+   OperatorPtr A;
+   Vector X, RHS;
+   mixed_system.FormLinearSystem(ess, x, A, X, RHS, true);
+
+   BlockVector ex(mixed_system.GetOffsets());
+   ex = 0.0;
+   FunctionCoefficient pcoeff(PExact);
+   GridFunction pg(&fes_p, ex.GetBlock(1), 0);
+   pg.ProjectCoefficient(pcoeff);
+   mixed_system.GetHybridization()->ProjectSolution(ex, X);
+
+   BlockVector b(mixed_system.GetOffsets()), sol(mixed_system.GetOffsets());
+   b = 0.0;
+   sol = 0.0;
+   mixed_system.RecoverFEMSolution(X, b, sol);
+   p_h = sol.GetBlock(1);
+   p_ex = ex.GetBlock(1);
+}
+
+real_t RelDiff(const Vector &a, const Vector &b)
+{
+   REQUIRE(a.Size() == b.Size());
+   real_t d = 0.0, s = 0.0;
+   for (int i = 0; i < a.Size(); i++)
+   {
+      d = std::max(d, std::abs(a(i) - b(i)));
+      s = std::max(s, std::abs(b(i)));
+   }
+   return d / s;
+}
+
+} // namespace mixed_system_local_refinement
+
+/**
+ * @brief SetLocalRefinement() takes back what the local solve's own
+ * arithmetic loses at a small tau h.
+ *
+ * With L2 flux and potential of one degree the Schur complement is held up
+ * on the potential's top-degree modes by the stabilization alone, so the
+ * recovered potential carries about eps / (tau h) of itself. Here tau h is
+ * pushed to 1e-4 and 1e-8 so that double shows it (3e-11 and 1e-6 of the
+ * potential); in single precision it shows at meq's tau = 1. One pass gains
+ * a fixed factor (about 250 to 2000 here; a second pass gains nothing), which
+ * takes the 1e-4 arm to a few 1e-13.
+ *
+ * The bsym arm has an exact answer, the linear potential. The other
+ * convention checks the residual's sign: at tau h = 1 the plain solve is
+ * accurate, so a refinement with the right residual moves it by round-off
+ * and one with the wrong sign moves it by O(1).
+ */
+TEST_CASE("A refined local solve recovers the potential to round-off at a small tau",
+          "[MixedSystemForm]")
+{
+   using namespace mixed_system_local_refinement;
+   const auto et = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+   const int order = GENERATE(1, 2, 3);
+   CAPTURE(et, order);
+
+   Vector plain, refined, p_ex;
+
+   SECTION("bsym: the exact potential")
+   {
+      for (real_t a : {1e-4, 1e-8})
+      {
+         CAPTURE(a);
+         Recover(et, order, true, a, false, plain, p_ex);
+         Recover(et, order, true, a, true, refined, p_ex);
+         const real_t e_plain = RelDiff(plain, p_ex);
+         const real_t e_refined = RelDiff(refined, p_ex);
+         // The control: the configuration does reach the loss, ~ eps / a.
+         CHECK(e_plain > 5e-16 / a);
+         CHECK(e_refined < e_plain / 50);
+         if (a == 1e-4) { CHECK(e_refined < 1e-12); }
+      }
+      // At the default tau h it costs nothing.
+      Recover(et, order, true, 1.0, true, refined, p_ex);
+      CHECK(RelDiff(refined, p_ex) < 1e-14);
+   }
+
+   SECTION("not bsym: the residual's sign")
+   {
+      Recover(et, order, false, 1.0, false, plain, p_ex);
+      Recover(et, order, false, 1.0, true, refined, p_ex);
+      CHECK(RelDiff(refined, plain) < 1e-12);
+   }
+}

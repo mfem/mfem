@@ -541,7 +541,7 @@ void HyperbolicFormIntegrator::AssembleHDGFaceGrad(
    // num_equations fields of the element dofs, then all num_equations fields
    // of the trace dofs. That is the layout AssembleHDGFaceVector writes (its
    // elvect_mat and trvect_mat are separate views, the second based at
-   // dof_dual_el*num_equations), and the layout DarcyHybridization slices D,
+   // dof_dual_el*num_equations), and the layout MixedSystemHybridization slices D,
    // E, G and H out of. Indexing by a running offset inside each equation
    // instead interleaves the two groups. The two agree when num_equations
    // is 1, and when only one group is requested; they differ otherwise, and
@@ -871,7 +871,7 @@ void BdrHyperbolicDirichletIntegrator::AssembleHDGFaceVector(
 {
    // Refuse rather than silently drop the prescribed state. The boundary datum
    // is read only under `type & 1`, which marks element 2's pass, and a
-   // boundary face has no element 2 -- DarcyHybridization sets that bit only
+   // boundary face has no element 2 -- MixedSystemHybridization sets that bit only
    // inside its interior-face branches. Registered on a hybridized form's
    // BOUNDARY faces this integrator would take `state_out` from the interior
    // element instead, degrading in silence to a plain HyperbolicFormIntegrator
@@ -1000,7 +1000,7 @@ void BdrHyperbolicDirichletIntegrator::AssembleHDGFaceGrad(
 {
    // Refuse rather than silently drop the prescribed state. The boundary datum
    // is read only under `type & 1`, which marks element 2's pass, and a
-   // boundary face has no element 2 -- DarcyHybridization sets that bit only
+   // boundary face has no element 2 -- MixedSystemHybridization sets that bit only
    // inside its interior-face branches. Registered on a hybridized form's
    // BOUNDARY faces this integrator would take `state_out` from the interior
    // element instead, degrading in silence to a plain HyperbolicFormIntegrator

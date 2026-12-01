@@ -1,4 +1,4 @@
-# HDG capabilities still wanted in `fem/darcy` — the subdomains branch
+# HDG capabilities still wanted in `fem/mixed_system` — the subdomains branch
 
 **This file, and every other `.md` here, is scratch.** It is a to-do list and
 nothing else, and it is expected to be deleted before this branch becomes a PR.
@@ -78,9 +78,9 @@ pending. The two trunk commits this entry used to name as outstanding, and the
 
 ## 1. Extension and lifting — solving on a subdomain of the true domain
 
-**Built, and this branch is where it lives.** `fem/darcy/extension_hdg.{hpp,cpp}`
+**Built, and this branch is where it lives.** `fem/mixed_system/extension_hdg.{hpp,cpp}`
 (nine classes), `miniapps/hdg/extension.cpp`, and 30 unit cases in
-`tests/unit/fem/test_darcy_extension.cpp`. The method is Cockburn & Solano's:
+`tests/unit/fem/test_mixed_system_extension.cpp`. The method is Cockburn & Solano's:
 a Dirichlet datum given on the true boundary `Γ` is transferred to the
 computational boundary `Γ_h` by line integrals along a family of paths, so the
 design order survives a distance `dist(Γ_h, Γ) = O(h)` where earlier techniques
@@ -264,9 +264,9 @@ second one.** The criterion for a singular reaction coefficient is whether the
 a non-integrable `γ/x²` against a boundary attains the best-approximation rate
 while an integrable `γ/r` at a vertex loses two orders, and the same `γ/r` is
 harmless once the solution vanishes on it. The report, the table and what to
-do about it are doxygen on `DarcyForm::GetPotentialMassForm()`, where a caller
+do about it are doxygen on `MixedSystemForm::GetPotentialMassForm()`, where a caller
 installs such a term; the four rows are pinned by
-`tests/unit/fem/test_darcy_singular.cpp`. The change of variable the entry
+`tests/unit/fem/test_mixed_system_singular.cpp`. The change of variable the entry
 recommended is confirmed as advice and its stated justification withdrawn: it
 is worth an order because it makes the *solution* smooth, not because the
 discretisation finds the singular chart harder — it is optimal in both.
@@ -284,7 +284,7 @@ the doxygen of the integrators concerned.
 What is left here is **not this branch's**, and both halves say so:
 
 * The **rich reconstruction is still scalar on this branch** —
-  `MFEM_VERIFY(fes_p->GetVDim() == 1)` at `darcyform.cpp:1016` and `:1140` —
+  `MFEM_VERIFY(fes_p->GetVDim() == 1)` at `mixed_system_form.cpp:1016` and `:1140` —
   and making it general in `vdim` is done on `gf-hdg-linearise-first`, along
   with the per-field flux functionals and the coupled nonlinear system case.
   It is an inherited pathway either way; see the scope note.
@@ -319,7 +319,7 @@ prescribes the plain split.
 
 ## 6. Functionals of the solution — DONE
 
-`fem/darcy/functionals_hdg.hpp` carries what it does and does not, for one
+`fem/mixed_system/functionals_hdg.hpp` carries what it does and does not, for one
 field, which is what this branch's callers run.
 
 **One claim here was wrong and is withdrawn.** This entry said the scalar entry
@@ -363,9 +363,9 @@ this section, and it has been carried back -- see above.
 
 **`h` is done and tested. `p` is `gf-hdg-p-adaptivity`'s.**
 
-**`η₅` is built.** `HDGDatumErrorEstimator` in `fem/darcy/estimators_hdg.hpp`,
+**`η₅` is built.** `HDGDatumErrorEstimator` in `fem/mixed_system/estimators_hdg.hpp`,
 pinned by "the estimator's boundary-datum term" in
-`tests/unit/fem/test_darcy_extension.cpp`. It is a class of its own rather than
+`tests/unit/fem/test_mixed_system_extension.cpp`. It is a class of its own rather than
 a third `Type` because the other two are built from an HDG face integrator and
 this compares a field against a *coefficient*; why it matters, and the two
 ordering constraints the transferred datum imposes on any caller, are on the
@@ -377,7 +377,7 @@ with it is an application's business, not the library's.
 
 ## 8. Time integration of the DAE
 
-**The integrators work.** `DarcyOperator` is a `TimeDependentOperator(IMPLICIT)`
+**The integrators work.** `MixedSystemOperator` is a `TimeDependentOperator(IMPLICIT)`
 with four ODE solvers behind `-ode` and observed temporal orders 1 to 4; the
 table is in `miniapps/hdg/convdiff.cpp`'s header comment.
 
@@ -398,7 +398,7 @@ real work on the sibling branches and the scope note does not assume either way.
 
 **ARKODE is present and not usable here**, which is worth knowing before anyone
 tries to wire it: its implicit path drives an explicit `f(t, y)` and
-`DarcyOperator` defines no `Mult` at all, the trace block having no time
+`MixedSystemOperator` defines no `Mult` at all, the trace block having no time
 derivative.
 
 ## 9. A driver, attempted and withdrawn — DONE
@@ -411,7 +411,7 @@ by `anisodiff -p 11` instead. The number is kept for commit messages.
 The flux-mass boundary pass, the essential-trace route for RT, and the constant
 null mode. All three settled, and two of them said something other than the
 entry claimed. The findings are in the code and in
-`tests/unit/fem/test_darcy_nullmode.cpp`; the number is kept for commit
+`tests/unit/fem/test_mixed_system_nullmode.cpp`; the number is kept for commit
 messages.
 
 ## Optional A. Interpolatory evaluation of the nonlinear coefficient — WITHDRAWN
@@ -440,7 +440,7 @@ somewhere.
 ## Optional B. Superconvergence at `k = 0` — the HHO-inspired methods
 
 Optional. Cheaper than it reads: two of the three ingredients are already here.
-`τ ~ 1/h` is the built-in default scaling, and nothing in `fem/darcy` ties the
+`τ ~ 1/h` is the built-in default scaling, and nothing in `fem/mixed_system` ties the
 flux, potential and trace orders together, so flux in `[P^k]^d`, potential in
 `P^{k+1}`, trace in `P^k` is constructible today. Missing is the third: a
 stabilisation acting on the **L2 projection of the potential onto the trace

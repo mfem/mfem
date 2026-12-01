@@ -581,12 +581,12 @@ TEST_CASE("HDGExtensionIntegrator assembles the same face blocks on many "
    // some other element's polynomial. There is no abort in that; the reference
    // point comes back, the shape functions evaluate, and the block is wrong.
    //
-   // Why this integrator rather than any other in fem/darcy: meq constructs
+   // Why this integrator rather than any other in fem/mixed_system: meq constructs
    // it more often than any MFEM stock integrator, it sits on the flux mass
    // form, and the flux mass form is assembled inside the element loops the
    // sibling branch threads. The guard is therefore not reachable from this
    // branch at all -- there is no `#pragma omp parallel` anywhere under
-   // fem/darcy here -- and is reachable on the tree that merges both. That is
+   // fem/mixed_system here -- and is reachable on the tree that merges both. That is
    // also why it has to be tested here, against the integrator directly:
    // waiting for a threaded caller to exist on this branch would mean never
    // testing it.

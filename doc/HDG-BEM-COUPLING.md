@@ -58,7 +58,7 @@ None of those is in front of us. **Build nothing here until one is.**
 
 ## The shape of the coupling, in this branch's terms
 
-The interior problem is what `DarcyForm` with `EnableHybridization` already
+The interior problem is what `MixedSystemForm` with `EnableHybridization` already
 solves, on a polygonal `D_h` inside a smooth artificial boundary `Γ`, with the
 Dirichlet datum on `Γ_h` transferred along the paths of §1. In a coupled
 problem the datum `g` is an **unknown**, expanded in a small basis on `Γ` (`N`
@@ -79,7 +79,7 @@ on a circle or a sphere it is diagonal and the caller writes it in a few lines.
 This is expressible because most of Cockburn, Sayas & Solano, *Coupling at a
 Distance HDG and BEM*, SIAM J. Sci. Comput. **34** (2012) A28–A47 is already
 here: that paper's reference [5] is Cockburn & Solano, which is
-`fem/darcy/extension_hdg.*` on this branch, and its `Σ_h`, `E_h(q_h)` and
+`fem/mixed_system/extension_hdg.*` on this branch, and its `Σ_h`, `E_h(q_h)` and
 `L_h(g)` are `TransferPath`, `ElementExtension` and
 `TransferredDatumCoefficient` term for term.
 
@@ -91,7 +91,7 @@ end of the paths — paired with the basis over the induced measure there: the
 on `Γ` and the normal `ν` there rather than on `Γ_h`.
 
 **meq wrote it and sent it back, and it is merged**:
-`ExtensionBoundaryQuadrature()` in `fem/darcy/extension_hdg.{hpp,cpp}` on this
+`ExtensionBoundaryQuadrature()` in `fem/mixed_system/extension_hdg.{hpp,cpp}` on this
 branch. It arrived with the finding that an unsigned weight integrates a swept
 image *with multiplicity*, so a backtracking foot map overcounts `|Γ|` by
 `O(h)` — and the region sweep beside it had the same defect, which is how the
@@ -104,7 +104,7 @@ rule.
 
 ## 2. Auxiliary globally-coupled unknowns — the only unbuilt piece
 
-`DarcyHybridization` has no concept of a global unknown that is not a trace
+`MixedSystemHybridization` has no concept of a global unknown that is not a trace
 dof, so `B`'s column cannot be carried through the element-local elimination
 the way `C` and `E` are. What would be asked for:
 
@@ -138,7 +138,7 @@ at all. Perturbing the parameter by `9e−6` moved the recovered maximum from
 caller's half, and the entry points it asked for by name — an application of the
 local elimination in each direction — already exist as `NPCReduce()` and
 `NPCRecover()`, both public, and both now have blocked forms taking several
-right-hand sides at once (`gf-hdg-linearise-first`, `DarcyNPCSolver::ArrayMult`).
+right-hand sides at once (`gf-hdg-linearise-first`, `MixedSystemNPCSolver::ArrayMult`).
 So the caller can already drive the elimination it needs, and the differenced
 border is `K` applications of a routine that now blocks them.
 

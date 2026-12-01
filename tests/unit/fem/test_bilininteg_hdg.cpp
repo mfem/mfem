@@ -297,7 +297,7 @@ TEST_CASE("HDG face integrators are consistent on the trace",
       }
 
       // The face matrix is symmetric only up to the sign convention that
-      // DarcyForm applies to the second block row (see DarcyForm's bsym): the
+      // MixedSystemForm applies to the second block row (see MixedSystemForm's bsym): the
       // element block and the face block are each symmetric, while the
       // constraint block is the *negative* transpose of the trace-flux block.
       // Asserting plain symmetry here would be wrong, and asserting nothing

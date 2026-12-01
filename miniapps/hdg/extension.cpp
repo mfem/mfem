@@ -593,9 +593,10 @@ Result Solve(int n, int order, real_t tau, real_t offset,
    Coefficient &datum = extend ? static_cast<Coefficient &>(datum_there)
                         : static_cast<Coefficient &>(datum_here);
 
-   DarcyForm darcy(&fes_u, &fes_p);
+   MixedSystemForm mixed_system(&fes_u, &fes_p);
 
-   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(C));
+   mixed_system.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(
+                                                          C));
    HDGExtensionIntegrator *ext = nullptr;
    if (extend)
    {
@@ -603,10 +604,10 @@ Result Solve(int n, int order, real_t tau, real_t offset,
       // the element owning the face, so it goes into that element's own flux
       // mass block and the hybridization never sees it.
       ext = new HDGExtensionIntegrator(*path, C, +1.0, line_order);
-      darcy.GetFluxMassForm()->AddBdrFaceIntegrator(ext, bdr_gamma_h);
+      mixed_system.GetFluxMassForm()->AddBdrFaceIntegrator(ext, bdr_gamma_h);
    }
 
-   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   MixedBilinearForm *B = mixed_system.GetFluxDivForm();
    B->AddDomainIntegrator(new VectorDivergenceIntegrator());
    B->AddInteriorFaceIntegrator(
       new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
@@ -616,10 +617,10 @@ Result Solve(int n, int order, real_t tau, real_t offset,
    // stabilization fixed under refinement, which is the scaling the reference
    // uses. Holding the parameter itself fixed is a different method: it makes
    // tau grow like 1/h and costs the flux an order.
-   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+   mixed_system.GetPotentialMassForm()->AddInteriorFaceIntegrator(
       new HDGDiffusionIntegrator(C, tau / n));
 
-   LinearForm *fform = darcy.GetFluxRHS();
+   LinearForm *fform = mixed_system.GetFluxRHS();
    fform->AddDomainIntegrator(new VectorDomainLFIntegrator(zero));
    // The datum half goes through ExtensionDatumLFIntegrator so that it is
    // integrated with the extension's own face rule; the two halves must
@@ -639,22 +640,23 @@ Result Solve(int n, int order, real_t tau, real_t offset,
       fform->AddBdrFaceIntegrator(
          new VectorBoundaryFluxLFIntegrator(datum_here), bdr_fitted);
    }
-   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(gcoeff));
+   mixed_system.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(
+                                                          gcoeff));
 
    Array<int> ess_flux_tdofs;
    DG_Interface_FECollection trace_coll(order, dim);
    FiniteElementSpace fes_t(D_h.get(), &trace_coll);
-   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(),
-                             ess_flux_tdofs);
+   mixed_system.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(),
+                                    ess_flux_tdofs);
 
-   darcy.Assemble();
+   mixed_system.Assemble();
 
-   BlockVector x(darcy.GetOffsets());
+   BlockVector x(mixed_system.GetOffsets());
    x = 0.0;
 
    OperatorPtr A;
    Vector X, RHS;
-   darcy.FormLinearSystem(ess_flux_tdofs, x, A, X, RHS, true);
+   mixed_system.FormLinearSystem(ess_flux_tdofs, x, A, X, RHS, true);
 
    res.dofs = X.Size();
    res.elements = D_h->GetNE();
@@ -718,7 +720,7 @@ Result Solve(int n, int order, real_t tau, real_t offset,
    res.converged = solver->GetConverged() && (X.CheckFinite() == 0);
    res.iters = solver->GetNumIterations();
 
-   darcy.RecoverFEMSolution(X, x);
+   mixed_system.RecoverFEMSolution(X, x);
 
    GridFunction u_h, p_h;
    u_h.MakeRef(&fes_u, x.GetBlock(0), 0);
@@ -736,7 +738,7 @@ Result Solve(int n, int order, real_t tau, real_t offset,
    GridFunction ut, u_s, p_s, tr_s;
    if (postprocess)
    {
-      darcy.Reconstruct(x, X, ut, u_s, p_s, tr_s);
+      mixed_system.Reconstruct(x, X, ut, u_s, p_s, tr_s);
       res.err_ut = ut.ComputeL2Error(ucoeff);
       res.err_us = u_s.ComputeL2Error(ucoeff);
       res.err_ps = p_s.ComputeL2Error(pcoeff);
