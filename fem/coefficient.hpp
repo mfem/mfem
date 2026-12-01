@@ -985,7 +985,7 @@ public:
     `vdim = neq*dim` and block `e` is the component range above. An H(div)
     space carries it in the element, so `vdim = neq` and block `e` is one
     scalar component -- which is the layout of the total flux that
-    DarcyForm::ReconstructTotalFlux() produces. The constructor checks the
+    MixedSystemForm::ReconstructTotalFlux() produces. The constructor checks the
     vdim against the space's range type rather than assuming one. */
 class VectorDivergenceGridFunctionCoefficient : public VectorCoefficient
 {

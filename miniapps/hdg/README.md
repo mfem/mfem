@@ -1,6 +1,6 @@
 # Miniapp: Hybridizable Discontinuous Galerkin
 
-Drivers for `fem/darcy` — `DarcyForm`, `DarcyHybridization` and the two
+Drivers for `fem/mixed_system` — `MixedSystemForm`, `MixedSystemHybridization` and the two
 reductions — on mixed problems in a flux `q`, a potential `u` and, where the
 system is hybridized, a trace `λ` on the mesh skeleton.
 
@@ -16,7 +16,7 @@ repeated from there.
 | `convdiff` / `pconvdiff` | convection-diffusion, and the workhorse. Ten problems (`-p 1`..`9` and `11`; `10` belongs to a sibling branch), linear and nonlinear, steady and transient. Everything the regression suite covers is one of these two. |
 | `anisodiff` / `panisodiff` | asymptotic heat diffusion with an anisotropic conductivity whose symmetric and antisymmetric parts are separately adjustable, plus `h`-adaptivity (`-amr`) driven by `HDGErrorEstimator` through a `ThresholdRefiner`. |
 | `anisodiff-hr` | `anisodiff` plus **`r`-adaptivity**: the mesh nodes are moved by a TMOP solve between refinements (`-ts` scales it). Serial only. Its header is otherwise a copy of `anisodiff`'s. |
-| `navierstokes` / `pnavierstokes` | steady incompressible Navier-Stokes by the HDG method of Peraire, Nguyen & Cockburn in artificial-compressibility variables. NPC-driven; does not use `DarcyOperator`. |
+| `navierstokes` / `pnavierstokes` | steady incompressible Navier-Stokes by the HDG method of Peraire, Nguyen & Cockburn in artificial-compressibility variables. NPC-driven; does not use `MixedSystemOperator`. |
 | `mfem-logo` | convection-diffusion on a logo-shaped coefficient. A smoke test with pictures. |
 | `hdgperf` | host performance harness: one hard problem, every host performance axis, and a ledger of which route each stage took. |
 | `hdgdevice` | the device counterpart: which stages of the hybridized solve actually run on the device, and where the data still comes back. |
@@ -84,7 +84,7 @@ the build's own and the default.
 
 ## Where the rest of it is written
 
-* the library's contracts and measurements — doxygen in `fem/darcy`
+* the library's contracts and measurements — doxygen in `fem/mixed_system`
 * a finding about one piece of code — a comment in that file
 * how a miniapp is used, or how it works — the miniapp's own header comment,
   and this file for the map between them

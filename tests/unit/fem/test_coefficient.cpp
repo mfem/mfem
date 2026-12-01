@@ -571,7 +571,7 @@ TEST_CASE("Block-vector divergence coefficient on an H(div) space",
    // one scalar component -- the opposite of the L2 case, where a block is dim
    // components. Getting this backwards is how a systems total flux would read
    // past the end of a block, and this is the total flux's own layout: it is
-   // what DarcyForm::ReconstructTotalFlux() builds.
+   // what MixedSystemForm::ReconstructTotalFlux() builds.
    const int neq = 2, order = 2, dim = 2;
    Mesh mesh = Mesh::MakeCartesian2D(3, 3, Element::QUADRILATERAL);
    RT_FECollection coll(order, dim);

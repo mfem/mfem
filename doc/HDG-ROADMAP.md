@@ -1,4 +1,4 @@
-# HDG capabilities still wanted in `fem/darcy`
+# HDG capabilities still wanted in `fem/mixed_system`
 
 **This file, and every other `.md` here, is scratch.** It is a to-do list and
 nothing else, and it is expected to be deleted before this branch becomes a PR.
@@ -48,7 +48,7 @@ belongs in a comment on that pathway, and the entry here shrinks to a pointer.
 nothing here assumes it either way.
 
 Two consequences worth stating once. A section marked "not ours" is not
-thereby *wrong* or unimportant -- it is a note for whoever owns `fem/darcy`,
+thereby *wrong* or unimportant -- it is a note for whoever owns `fem/mixed_system`,
 which is why the measurement goes into the code where they will meet it. And
 directed work still overrides this: when the caller asks for one of them, it
 gets done, as §4's first two pieces were.
@@ -76,10 +76,10 @@ four branches plus upstream master and is what `meq` builds against.
 
 ## 1. Extension and lifting — solving on a subdomain of the true domain
 
-**Built, on `gf-hdg-subdomains-dev`, not here.** `fem/darcy/extension_hdg.{hpp,cpp}`
+**Built, on `gf-hdg-subdomains-dev`, not here.** `fem/mixed_system/extension_hdg.{hpp,cpp}`
 (nine classes, including `HDGExtensionIntegrator` and
 `TransferredDatumCoefficient`), `miniapps/hdg/extension.cpp`, and 27 unit test
-cases in `tests/unit/fem/test_darcy_extension.cpp`.
+cases in `tests/unit/fem/test_mixed_system_extension.cpp`.
 
 Not a merge task — see the topology above. What follows for the sections that
 want §1's machinery (§3's `τ` floor, §5's `anisodiff -p 11`, §7's `η₅`) is that
@@ -87,7 +87,7 @@ they cannot be done **on this branch**, and are actionable on `meq-integration`,
 which has everything.
 
 Two artefacts of §1 sit here either way: the doxygen at
-`fem/darcy/darcyform.hpp:174` refers the reader to `extension_hdg.hpp`, which
+`fem/mixed_system/mixed_system_form.hpp:174` refers the reader to `extension_hdg.hpp`, which
 does not exist here, and `AssembleFluxMassBdrFaces()` exists solely to serve
 §1.
 
@@ -121,7 +121,7 @@ is asymptotic or pre-asymptotic was never settled, and two things stand in the
 way.
 
 * **The measurement cannot answer it as written.** `Rates()` in
-  `tests/unit/fem/test_darcy_degenerate.cpp` runs three meshes from n = 4 to
+  `tests/unit/fem/test_mixed_system_degenerate.cpp` runs three meshes from n = 4 to
   n = 16 and overwrites `rate_p` at each refinement, so it computes two rates
   and reports the last. Settling the question needs a deeper sweep (n → 64 or
   128) that keeps the whole rate sequence.
@@ -134,10 +134,10 @@ The loss itself and the floor's repair are already pinned by regressions there.
 ## 4. Postprocessing for a system
 
 **Done for the linear diffusion path.** Both reconstructions are general in
-`vdim` — `DarcyForm::Reconstruct` and the `ReconstructTotalFlux` under it —
+`vdim` — `MixedSystemForm::Reconstruct` and the `ReconstructTotalFlux` under it —
 alongside the classic `HDGPotentialPostprocessor`, which always was. The
 measurement, the closure-row argument and the ordering argument are in the
-doxygen on those two methods and in `tests/unit/fem/test_darcy_reconstruction.cpp`,
+doxygen on those two methods and in `tests/unit/fem/test_mixed_system_reconstruction.cpp`,
 whose four `[System]` cases are the pins.
 
 One piece is left, and two are done:
@@ -148,7 +148,7 @@ One piece is left, and two are done:
   the reason they always did: one number cannot answer for several fields. The
   per-field read is on `AddFaceNormalFlux()`; the conservation identity is
   pinned field by field, under both `Ordering`s, in
-  `tests/unit/fem/test_darcy_functionals.cpp`.
+  `tests/unit/fem/test_mixed_system_functionals.cpp`.
 * ~~The nonlinear branches of the rich reconstruction are unexercised at
   `neq > 1`~~ — **done, and running them found a gap.** The coupled nonlinear
   manufactured problem now goes through `Reconstruct()` at two fields and gets
@@ -163,7 +163,7 @@ One piece is left, and two are done:
   is NOT ours.** The closure is unconditional and is correct only while the
   lifted local operator keeps the per-field constant in its null space; the
   conservative form does not, which is measured and written up at the closure
-  itself in `darcyform.cpp`, along with the two reasons it is not yet shown to
+  itself in `mixed_system_form.cpp`, along with the two reasons it is not yet shown to
   break anything. `ReconstructFluxAndPot()` is an original Darcy pathway, so
   this is recorded rather than owned. See the scope note at the top of this
   file.
@@ -178,7 +178,7 @@ One piece is left, and two are done:
   `q = -K grad p` assumption suits the Navier-Stokes viscous flux is unchecked.
 
 Separately and smaller, and it is §8's rather than §4's:
-`miniapps/hdg/darcyop.cpp:370` and `:396` refuse `vdim > 1` for the H(div) flux
+`miniapps/hdg/mixed_system_op.cpp:370` and `:396` refuse `vdim > 1` for the H(div) flux
 time mass. The DG path handles `vdim` already.
 
 ## 5. `τ` for problems that are convection- and diffusion-dominated at once
@@ -208,7 +208,7 @@ caller meets it.
 
 ## 6. Functionals of the solution — DONE
 
-Nothing left. `fem/darcy/functionals_hdg.hpp` carries what it does and does
+Nothing left. `fem/mixed_system/functionals_hdg.hpp` carries what it does and does
 not. The number is kept only so commit messages citing "§6" land somewhere.
 
 ## 7. Adaptive refinement: `hp`, and the estimator's fifth term
@@ -222,7 +222,7 @@ so read it there.
 
 What the scoping established, since it is why that is a separate branch at all:
 the element spaces are **already** `p`-adaptive and need no library change —
-every offset in `DarcyHybridization` is built per entity — but it buys nothing
+every offset in `MixedSystemHybridization` is built per entity — but it buys nothing
 on its own, because **the trace order sets the rate.** Rates over
 `nx` = 4, 8, 16, 32 on `convdiff -p 1 -dg -hb`:
 
@@ -236,7 +236,7 @@ on its own, because **the trace order sets the rate.** Rates over
 Raising the element order above the trace order changes the constant and not
 the rate; the global system is `dim M` and never moves. Two prerequisites were
 paid for here and are on the trunk: the HDG face quadrature now sees the trace
-element's order, and `DarcyOperator` survives a hanging-node-free NC mesh.
+element's order, and `MixedSystemOperator` survives a hanging-node-free NC mesh.
 
 **`η₅` of the SSC estimator is open, and blocked twice over.**
 `HDGErrorEstimator` has exactly two terms (`Type::{Residual, Energy}`) and
@@ -246,7 +246,7 @@ built from, is §1's and not on this branch.
 
 ## 8. Time integration of the DAE
 
-**The integrators work and problem 4 is verified.** `DarcyOperator` is a
+**The integrators work and problem 4 is verified.** `MixedSystemOperator` is a
 `TimeDependentOperator(IMPLICIT)` with `ImplicitSolve`; `convdiff` has four ODE
 solvers behind `-ode` (backward Euler and three SDIRK, formally orders 1–4) and
 four transient problems. Observed temporal orders 1, 2.00, 3 and 4, and order
@@ -261,7 +261,7 @@ requires `2σ² + 4kt`, so it solved no equation the miniapp poses.
 was not compared against `t = 0`. `gcoeff` is built unconditionally as
 `ProductCoefficient(-1., tcoeff)` and `ProductCoefficient::SetTime` propagates
 to its operands, so `tcoeff` was always being advanced — to the time
-`DarcyOperator` last set, which is the **stage** time `t + c_i·dt`. That
+`MixedSystemOperator` last set, which is the **stage** time `t + c_i·dt`. That
 distinction is the content of the defect, because it says which solvers are
 hit: backward Euler's one stage is at `c = 1` and is exactly unaffected, while
 `-ode 2`, `3` and `4` land at `c = 0.707`, `0.211` and `1 - a < 0`. And
@@ -293,7 +293,7 @@ What is left:
 anyone tries to wire it. `ARKStepSolver` offers `IMPLICIT` and `IMEX` DIRK
 methods, but its implicit path drives `RHS1` — the operator's `Mult`, i.e. an
 explicit `f(t, y)` — plus `LinSysSetup`/`LinSysSolve`, and runs its own Newton.
-`DarcyOperator` defines **no `Mult` at all**, only `ImplicitSolve`, and cannot
+`MixedSystemOperator` defines **no `Mult` at all**, only `ImplicitSolve`, and cannot
 meaningfully define one, the trace block having no time derivative. Reaching
 ARKODE means either its mass-matrix/DAE facilities or a reformulation — the DAE
 questions above, not a wiring job. MFEM's own SDIRK methods already give orders
@@ -303,7 +303,7 @@ questions above, not a wiring job. MFEM's own SDIRK methods already give orders
 
 Optional. Cheaper than it reads: two of the three ingredients are already
 available. `τ ~ 1/h` is the built-in default scaling, and unequal
-flux/potential/trace orders are unconstrained — nothing in `fem/darcy` ties the
+flux/potential/trace orders are unconstrained — nothing in `fem/mixed_system` ties the
 spaces' orders together, so flux in `[P^k]^d`, potential in `P^{k+1}`, trace in
 `P^k` is constructible today. Missing is the third: a stabilisation acting on
 the **L2 projection of the potential onto the trace space** rather than on the
@@ -319,7 +319,7 @@ Singler & Zhang, *J. Sci. Comput.* **81** (2019) 2188–2212.
 
 What is there: `HDGPostprocessBlocks` splitting the classic postprocessing
 into per-element blocks that can be applied rather than re-solved;
-`fem/darcy/reaction_hdg.{hpp,cpp}` with an interpolatory reaction integrator
+`fem/mixed_system/reaction_hdg.{hpp,cpp}` with an interpolatory reaction integrator
 and a quadrature one to measure it against; the Jacobian's (1,0) block, which
 this branch's hybridization did not have and which a term evaluated at the
 postprocessed potential needs; and
@@ -329,21 +329,21 @@ row keeps the flux mass factored once.
 Two things to know before merging any of it back this way. The mask adds a
 **virtual to `BlockNonlinearFormIntegrator`**, which is a layout change to
 every integrator deriving from it — `make clean`, both trees. And the entry
-below, that "nothing in `fem/darcy` interpolates a coefficient", is true HERE
+below, that "nothing in `fem/mixed_system` interpolates a coefficient", is true HERE
 and false there; it is a statement about this branch, not about the family.
 
 Optional, and *purely* so — the secondary payoff this entry used to claim, that
 it is what makes the classic local postprocessing general in `vdim`, has been
-overtaken, that postprocessing already being general. Nothing in `fem/darcy`
+overtaken, that postprocessing already being general. Nothing in `fem/mixed_system`
 interpolates a coefficient or holds a `QuadratureFunction`.
 
 ## 11. NPC — Newton on the full system
 
-**Built**: `DarcyHybridization::NPCResidual/NPCGradient/NPCReduce/NPCRecover`,
-wrapped as `DarcyNPCOperator` + `DarcyNPCSolver`, serial and parallel, with
-`[NPC]` cases in `tests/unit/fem/test_darcy_npc.cpp` — including this tree's
+**Built**: `MixedSystemHybridization::NPCResidual/NPCGradient/NPCReduce/NPCRecover`,
+wrapped as `MixedSystemNPCOperator` + `MixedSystemNPCSolver`, serial and parallel, with
+`[NPC]` cases in `tests/unit/fem/test_mixed_system_npc.cpp` — including this tree's
 first `[Parallel]` Darcy test. `NPCReduce()` and `NPCRecover()` have blocked
-forms taking one column per right-hand side, and `DarcyNPCSolver::ArrayMult()`
+forms taking one column per right-hand side, and `MixedSystemNPCSolver::ArrayMult()`
 composes them, for a bordered or adjoint solve applying one factored Jacobian
 to several right-hand sides known at once; `doc/HDG-ORDERING-API.md` §3.2a is
 the contract. `miniapps/hdg/navierstokes.cpp` is driven by it,
@@ -362,10 +362,10 @@ identically zero and the check fails loudly if the flag stops taking effect.
 
 **Nothing is left of this section, and it is kept only so commit messages
 citing "§11" land somewhere.** Everything that stood under "what is left" is
-built and pinned: the trace-assembled load (`DarcyForm::GetTraceRHS()`, third
+built and pinned: the trace-assembled load (`MixedSystemForm::GetTraceRHS()`, third
 beside the flux and potential loads, carried by BOTH routes with no caller
 wiring), the regression case (`55465de4e9`), and the live face constraint
-(`DarcyForm::SetFaceConstraintMode(Live)`). The H(div) refusal is settled
+(`MixedSystemForm::SetFaceConstraintMode(Live)`). The H(div) refusal is settled
 rather than open -- measured, with `BrokenRT_FECollection` as the H(div)-shaped
 space that does work, and not ours by the scope note; the numbers are on
 `NPCCheck()`.
@@ -388,8 +388,8 @@ element-major loops now expand a nonconforming master face onto its slaves;
 ## 12. A flux that carries fewer directions than the mesh has
 
 **Built**, on the NPC path only: `RestrictedVectorDivergenceIntegrator` and
-`RestrictedNormalTraceJumpIntegrator` in `fem/darcy/bilininteg_hdg.hpp`, with
-`tests/unit/fem/test_darcy_restricted_flux.cpp` serial and parallel. Asked for
+`RestrictedNormalTraceJumpIntegrator` in `fem/mixed_system/bilininteg_hdg.hpp`, with
+`tests/unit/fem/test_mixed_system_restricted_flux.cpp` serial and parallel. Asked for
 by gffp, whose collision operator diffuses in the velocity coordinates only, so
 the parallel direction has a structural zero diffusion at every point and
 permanently — `VectorMassIntegrator(1/kappa)` asks for an infinite coefficient
@@ -422,7 +422,7 @@ What is left:
   dimension while the space owns `|S|*dof`, and `Vector::AddElementVector()`
   reads the first `|S|*dof` entries and returns, so the load landed in the
   wrong direction with nothing to notice — 9.3e-01 where the restricted class
-  gives 2.1e-15. `DarcyForm::Assemble()` now refuses the stock class by name
+  gives 2.1e-15. `MixedSystemForm::Assemble()` now refuses the stock class by name
   when the flux space carries fewer components than the mesh. This is the
   same `dim`-versus-`vdim` confusion the constraint had, in a third place.
 * ~~The reduced route refuses it~~ — **measured, and the refusal was POLICY.
@@ -452,10 +452,10 @@ What is left:
   outflow, for free. `-fc y -ofl` is bit-identical to `-fc y`, because a datum
   there contributes nothing anyway. A flux that DOES reach the outflow has no
   such luck — `-fc xy -ofl` is 1.6 and does not converge with the mesh — and
-  the repair is the prescribed numerical flux on `DarcyForm::GetTraceRHS()`,
+  the repair is the prescribed numerical flux on `MixedSystemForm::GetTraceRHS()`,
   which already exists and is measured exact. Pinned by "A non-essential
   boundary trace with no datum imposes zero flux" in
-  `tests/unit/fem/test_darcy_npc.cpp`, which is a SCALAR problem and so
+  `tests/unit/fem/test_mixed_system_npc.cpp`, which is a SCALAR problem and so
   answers the question `pnavierstokes.cpp`'s note left open: that note is
   about the hybridization and not about the artificial-compressibility system.
 
@@ -463,12 +463,12 @@ What is left:
 
 **BUILT in serial, and what is left is parallel, the batched kernels, and the
 lift to the trunk.** The eight element-major face loops in
-`DarcyHybridization` now expand a nonconforming MASTER face onto its slave
+`MixedSystemHybridization` now expand a nonconforming MASTER face onto its slave
 sub-faces. The mechanism, the attribution that decided it, the rejected
 one-sided repair and the three falsifications are on
-`DarcyHybridization::Finalize()` and on `AssembleHDGGrad()`; the acceptance is
+`MixedSystemHybridization::Finalize()` and on `AssembleHDGGrad()`; the acceptance is
 **"Frozen and Live agree at a hanging node"** in
-`tests/unit/fem/test_darcy_nonlinear.cpp` and the reference is
+`tests/unit/fem/test_mixed_system_nonlinear.cpp` and the reference is
 `p6_o2_dg_nc_hb_nl_newton.txt` in both arms. Read those, not this section.
 
 ### What is left
@@ -499,7 +499,7 @@ one-sided repair and the three falsifications are on
   2026-09-25, so a lift reaches it by way of the merge here.
 * **`c_nlfi` has no acceptance of its own.** The Frozen-against-Live
   comparison goes through `c_nlfi_p`, and nothing in the tree fills `c_nlfi`
-  through `DarcyForm`. What covers the `c_nlfi` half of the expansion is the
+  through `MixedSystemForm`. What covers the `c_nlfi` half of the expansion is the
   section "and a nonlinear face constraint on such a mesh now builds", which
   asserts that a system is produced and is the right size, and the
   `MixedConductionNLFIntegrator` face term in `OneNewtonStep()` that reaches
@@ -507,7 +507,7 @@ one-sided repair and the three falsifications are on
 
 ### Who wanted it
 
-`c_nlfi_p` is reachable through `DarcyForm::SetFaceConstraintMode(Live)`,
+`c_nlfi_p` is reachable through `MixedSystemForm::SetFaceConstraintMode(Live)`,
 which is gffp's, and through `convdiff -p 6 -nl` (problem 6 puts a
 `HyperbolicFormIntegrator` on the potential mass nonlinear form). **§7's
 estimator work was on the other side of this** and no longer is.

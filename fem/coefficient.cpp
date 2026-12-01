@@ -684,7 +684,7 @@ void VectorDivergenceGridFunctionCoefficient::Eval(
 
    if (fe->GetRangeType() == FiniteElement::VECTOR)
    {
-      // An H(div) space -- what DarcyForm::ReconstructTotalFlux() builds the
+      // An H(div) space -- what MixedSystemForm::ReconstructTotalFlux() builds the
       // total flux in. Here one equation is one *scalar* block of vdim, its
       // vector-valuedness coming from the element rather than from vdim, so
       // the blocks are ndof apart and the divergence is a contraction with

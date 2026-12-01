@@ -1,15 +1,15 @@
 # What of the device work belongs upstream, and how it has to be shaped
 
 Scratch, like every `.md` here. This one is about a CONSTRAINT rather than a
-task: everything the HDG branches touch outside `fem/darcy/` and
+task: everything the HDG branches touch outside `fem/mixed_system/` and
 `miniapps/hdg/` has to become its own PR off `origin/master` eventually, and a
 PR that cannot be cherry-picked cleanly is a PR nobody merges.
 
 **The mechanical rule, and it costs nothing if applied from the start: an
-out-of-darcy change goes in its own COMMIT that touches no `fem/darcy` file.**
+out-of-mixed_system change goes in its own COMMIT that touches no `fem/mixed_system` file.**
 Then `git cherry-pick <sha>` onto a branch off master is clean and the PR is
 the commit. A commit that mixes `fem/bilininteg.hpp` with
-`fem/darcy/darcyhybridization.cpp` has to be split by hand later, against a
+`fem/mixed_system/mixed_system_hybridization.cpp` has to be split by hand later, against a
 master that has moved.
 
 ## The design question, and the measurement that settles it
@@ -45,7 +45,7 @@ Two further mismatches, either of which would be enough on its own:
   `vdim = dim` — cannot go through it at all.
 * **EA folds FACE terms into the element matrices for a DG space**
   (`factorize_face_terms` is set whenever `fes->IsDGSpace()`), which is exactly
-  the work `DarcyForm` routes into the constraint blocks itself. It would
+  the work `MixedSystemForm` routes into the constraint blocks itself. It would
   double-count.
 
 **So the divergence block does not need `VectorDivergenceIntegrator` extended
@@ -71,7 +71,7 @@ critical path for HDG and should not be built for HDG's sake.
 
 ## What DOES belong upstream, and it is one small PR
 
-Everything currently outside `fem/darcy` is additive and behaviour-preserving.
+Everything currently outside `fem/mixed_system` is additive and behaviour-preserving.
 It is "expose what is already computed", and it exists because a batched
 assembly has to ask an integrator what it would do rather than reconstruct it:
 
@@ -90,7 +90,7 @@ that `AssembleElementMatrix` calls. Nothing else changes.
 been done all along.** The four additions above are `3bd5e80d60` "Ask an
 integrator what it does instead of reconstructing it", which touches
 `fem/bilininteg.cpp` and `fem/bilininteg.hpp` and **nothing else** —
-`git show --name-only` over it returns zero `fem/darcy/` paths. So the rule at
+`git show --name-only` over it returns zero `fem/mixed_system/` paths. So the rule at
 the top of this file was in fact applied when the work was written, and the
 housekeeping step is not owed.
 
@@ -145,18 +145,18 @@ It is worth knowing it is unclaimed if anyone wants it on its own merits.
 
 ## The sequencing constraint, which is sharper than the cherry-pick one
 
-**`fem/darcy/` itself is being upstreamed right now, by someone else.**
-PR #5384, "Framework for mixed systems - phase 1 [darcy-hdg-phase1]", Jan Nikl,
+**`fem/mixed_system/` itself is being upstreamed right now, by someone else.**
+PR #5384, "Framework for mixed systems - phase 1 [mixed_system-hdg-phase1]", Jan Nikl,
 open, **+26,602 across 68 files, last updated 2026-09-07** — the day this was
-written. It carries `fem/darcy/{bilininteg_hdg,darcyform,darcyhybridization,
-darcyreduction,estimators_hdg,pdarcyform}`, the `miniapps/hdg` codes, and eight
+written. It carries `fem/mixed_system/{bilininteg_hdg,mixed_system_form,mixed_system_hybridization,
+mixed_system_reduction,estimators_hdg,pmixed_system_form}`, the `miniapps/hdg` codes, and eight
 new `examples/hdg/`. Its parent, PR #4350, is where the `HDGStabilization` and
 ordering conversations already happen.
 
-Upstream's `fem/darcy/` is entirely host code — no `mfem::forall`, no
+Upstream's `fem/mixed_system/` is entirely host code — no `mfem::forall`, no
 `Read()`/`Write()`, no `BatchedLinAlg` anywhere in it. So **nobody is doing HDG
 on device and that half is ours**, but our device work sits on top of 26k lines
-in review. Landing device changes into `fem/darcy/` upstream before phase 1
+in review. Landing device changes into `fem/mixed_system/` upstream before phase 1
 merges would conflict with it directly.
 
 The sequencing that follows: let phase 1 land, then offer device support as

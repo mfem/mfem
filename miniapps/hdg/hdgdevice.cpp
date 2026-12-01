@@ -28,7 +28,7 @@
 // back to the host until the outer driver writes output, and its gate is that
 // no step of it can be landed alone and show a gain -- a device kernel whose
 // neighbours are on the host pays more in transfer than it saves. Every
-// device-shaped setting in DarcyHybridization is therefore off by default,
+// device-shaped setting in MixedSystemHybridization is therefore off by default,
 // and the honest question a caller can ask today is not "how much faster" but
 // "which stages have somewhere to run, and where does the data still have to
 // come back". That question was previously answerable only by a scratch probe
@@ -150,7 +150,7 @@ int main(int argc, char *argv[])
       FiniteElementSpace Wh(&mesh, &p_coll);
       FiniteElementSpace Mh(&mesh, &t_coll);
 
-      DarcyForm darcy(&Vh, &Wh);
+      MixedSystemForm mixed_system(&Vh, &Wh);
       ConstantCoefficient one(1.0);
       VectorFunctionCoefficient vel(dim, [](const Vector &X, Vector &v)
       {
@@ -162,15 +162,16 @@ int main(int argc, char *argv[])
          return std::sin(M_PI * X(0)) * std::sin(M_PI * X(1));
       });
 
-      darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(src));
-      darcy.GetFluxMassForm()->AddDomainIntegrator(
+      mixed_system.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(
+                                                             src));
+      mixed_system.GetFluxMassForm()->AddDomainIntegrator(
          new VectorMassIntegrator(one));
-      darcy.GetFluxDivForm()->AddDomainIntegrator(
+      mixed_system.GetFluxDivForm()->AddDomainIntegrator(
          new VectorDivergenceIntegrator());
-      darcy.GetFluxDivForm()->AddBdrFaceIntegrator(
+      mixed_system.GetFluxDivForm()->AddBdrFaceIntegrator(
          new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
 
-      BilinearForm *M_p = darcy.GetPotentialMassForm();
+      BilinearForm *M_p = mixed_system.GetPotentialMassForm();
       M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 1.0));
       if (convection)
       {
@@ -183,25 +184,26 @@ int main(int argc, char *argv[])
       // The flux constraint C is assembled inside EnableHybridization(), by
       // Init(), before this code holds the hybridization -- so the only way
       // to have it batched is the process-wide default, set first.
-      DarcyHybridization::SetDefaultAssemblyMode(
-         on ? DarcyHybridization::AssemblyMode::Batched
-         : DarcyHybridization::AssemblyMode::Serial);
+      MixedSystemHybridization::SetDefaultAssemblyMode(
+         on ? MixedSystemHybridization::AssemblyMode::Batched
+         : MixedSystemHybridization::AssemblyMode::Serial);
       StopWatch sw_c;
       sw_c.Start();
-      darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+      mixed_system.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(),
+                                       ess_flux);
       sw_c.Stop();
 
-      DarcyHybridization *dh = darcy.GetHybridization();
+      MixedSystemHybridization *dh = mixed_system.GetHybridization();
       Stage s_c{"flux constraint C (in Enable)",
                 dh->CanBatchConstraintAssembly() ? "device kernel"
                 : "host per-face", sw_c.RealTime()};
       if (on)
       {
-         dh->SetAssemblyMode(DarcyHybridization::AssemblyMode::Batched);
+         dh->SetAssemblyMode(MixedSystemHybridization::AssemblyMode::Batched);
          dh->SetLocalFactorMode(
-            DarcyHybridization::LocalFactorMode::Batched);
+            MixedSystemHybridization::LocalFactorMode::Batched);
          dh->SetTraceAssemblyMode(
-            DarcyHybridization::TraceAssemblyMode::Batched);
+            MixedSystemHybridization::TraceAssemblyMode::Batched);
       }
       dh->EnableNPC();
       Array<int> ess_bdr(mesh.bdr_attributes.Max());
@@ -212,16 +214,16 @@ int main(int argc, char *argv[])
       total.Start();
 
       sw.Start();
-      darcy.Assemble();
-      darcy.Finalize();
+      mixed_system.Assemble();
+      mixed_system.Finalize();
       sw.Stop();
       // EVERY line is queried. This one used to read a literal "host" and went
       // on reading it after the element kernels landed -- the exact staleness
       // this harness exists to prevent, in the harness itself.
-      const DarcyForm *cdarcy = &darcy;
-      auto *fm = const_cast<BilinearForm*>(cdarcy->GetFluxMassForm());
-      auto *pm = const_cast<BilinearForm*>(cdarcy->GetPotentialMassForm());
-      auto *bb = const_cast<MixedBilinearForm*>(cdarcy->GetFluxDivForm());
+      const MixedSystemForm *cmixed_system = &mixed_system;
+      auto *fm = const_cast<BilinearForm*>(cmixed_system->GetFluxMassForm());
+      auto *pm = const_cast<BilinearForm*>(cmixed_system->GetPotentialMassForm());
+      auto *bb = const_cast<MixedBilinearForm*>(cmixed_system->GetFluxDivForm());
       const bool el_dev = dh->CanBatchFluxMass(fm) && dh->CanBatchDiv(bb);
       Stage s_asm{"assembly, total", "mixed", sw.RealTime()};
       Stage s_mass{"  flux mass + divergence",
@@ -250,22 +252,22 @@ int main(int argc, char *argv[])
                    : (dh->CanBatchFluxMassBdrFaces(fm) ? "device scatter"
                       : "host per-face"), 0.};
 
-      BlockVector b(darcy.GetOffsets()), x(darcy.GetOffsets());
+      BlockVector b(mixed_system.GetOffsets()), x(mixed_system.GetOffsets());
       b = 0.0;
       x = 0.0;
-      darcy.GetPotentialRHS()->Assemble();
-      b.GetBlock(1) += *darcy.GetPotentialRHS();
+      mixed_system.GetPotentialRHS()->Assemble();
+      b.GetBlock(1) += *mixed_system.GetPotentialRHS();
       // The caller contract: a BlockVector's blocks are aliases into its own
       // storage, so a device write made THROUGH a block lands in that alias's
       // buffer and a second view over the same range comes back marked
       // host-valid whatever the underlying state. Sync or read stale zeros.
-      // DarcyHybridization::ComputeSolution() ends with the same call and
+      // MixedSystemHybridization::ComputeSolution() ends with the same call and
       // says why at length.
       b.GetBlock(1).SyncAliasMemory(b);
 
       Vector x_tr(Mh.GetVSize());
       x_tr = 0.0;
-      BlockVector r(darcy.GetOffsets());
+      BlockVector r(mixed_system.GetOffsets());
       Vector r_tr, b_tr, dtr;
 
       sw.Clear();
@@ -280,7 +282,7 @@ int main(int argc, char *argv[])
       // residual integrator, so "host integrators" would name calls that
       // never happen. The const accessor is the one to ask: the non-const
       // overload CREATES the form.
-      const bool res_any = cdarcy->GetBlockNonlinearForm() != NULL;
+      const bool res_any = cmixed_system->GetBlockNonlinearForm() != NULL;
       // **FOUR states, and the first one is new.** This line read
       // "host, linear" for this problem, correctly, until
       // LinearResidualBatched() replaced the WHOLE element loop rather than
@@ -380,7 +382,7 @@ int main(int argc, char *argv[])
       sw.Stop();
       Stage s_tr{"trace solve", tr_where, sw.RealTime()};
 
-      BlockVector dx(darcy.GetOffsets());
+      BlockVector dx(mixed_system.GetOffsets());
       dx = 0.0;
       sw.Clear();
       sw.Start();
@@ -397,14 +399,14 @@ int main(int argc, char *argv[])
       // nothing else -- and the solve's own comparison is void on this
       // problem; see the note where it is printed. Only the RESULTS are read
       // back, below, after the total.
-      BlockVector sol(darcy.GetOffsets());
+      BlockVector sol(mixed_system.GetOffsets());
       sol.Randomize(7);
       Vector sol_tr(Mh.GetVSize());
       sol_tr.Randomize(8);
       GridFunction rut, ru, rp, rtr;
       sw.Clear();
       sw.Start();
-      darcy.ReconstructTotalFlux(sol, sol_tr, rut);
+      mixed_system.ReconstructTotalFlux(sol, sol_tr, rut);
       MFEM_DEVICE_SYNC;
       sw.Stop();
       Stage s_rtf{"reconstruct: total flux",
@@ -412,11 +414,11 @@ int main(int argc, char *argv[])
                   ? "device kernels" : "host loops", sw.RealTime()};
       sw.Clear();
       sw.Start();
-      darcy.ReconstructFluxAndPot(sol, rut, ru, rp, rtr);
+      mixed_system.ReconstructFluxAndPot(sol, rut, ru, rp, rtr);
       MFEM_DEVICE_SYNC;
       sw.Stop();
       Stage s_rfp{"reconstruct: flux + potential",
-                  darcy.CanBatchReconstruction(rut, ru, rp, rtr)
+                  mixed_system.CanBatchReconstruction(rut, ru, rp, rtr)
                   ? "device kernels" : "host loop", sw.RealTime()};
 
       total.Stop();
@@ -540,7 +542,7 @@ int main(int argc, char *argv[])
         << "    host wherever a host loop is still the consumer, and it is\n"
         << "    the loops that have to go, not the syncs.\n";
 
-   DarcyHybridization::SetDefaultAssemblyMode(
-      DarcyHybridization::AssemblyMode::Serial);
+   MixedSystemHybridization::SetDefaultAssemblyMode(
+      MixedSystemHybridization::AssemblyMode::Serial);
    return 0;
 }

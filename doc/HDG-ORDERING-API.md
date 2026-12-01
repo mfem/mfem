@@ -1,11 +1,11 @@
-# Nonlinear `DarcyHybridization`: the reduced operator, and NPC
+# Nonlinear `MixedSystemHybridization`: the reduced operator, and NPC
 
 A technical reference for the two ways this class solves a nonlinear
 hybridized system: the **reduced trace operator**, which condenses first and
 linearises second and hands the outer solver an `Operator` on the **trace**,
 and **NPC**
 (`NPCResidual`/`NPCGradient`/`NPCReduce`/`NPCRecover`, wrapped as
-`DarcyNPCOperator` + `DarcyNPCSolver`), which runs Newton on the **full**
+`MixedSystemNPCOperator` + `MixedSystemNPCSolver`), which runs Newton on the **full**
 `(q, u, λ)` system with the Jacobian solved by hybridized elimination.
 
 **A third thing used to be here and is deleted.**
@@ -22,7 +22,7 @@ doxygen of the things that replaced it.
 
 **Citations are stale and are being kept only as landmarks.** The `file:line`
 references below were read at commit `50c5d75def` and much has moved since —
-the deletion alone removed some 290 lines from `darcyhybridization.cpp`. Treat
+the deletion alone removed some 290 lines from `mixed_system_hybridization.cpp`. Treat
 them as "look near here for this", not as coordinates. The names are accurate;
 the numbers are not.
 
@@ -30,10 +30,10 @@ the numbers are not.
 
 ## 1. The setup
 
-`DarcyHybridization` hybridizes a mixed system in a flux `u` (called `q` in the
+`MixedSystemHybridization` hybridizes a mixed system in a flux `u` (called `q` in the
 HDG literature and in the miniapps), a potential `p`, and a trace `λ` living on
 the mesh skeleton. The full system is
-(`fem/darcy/darcyhybridization.hpp:63-69`):
+(`fem/mixed_system/mixed_system_hybridization.hpp:63-69`):
 
 ```
 | Mu  ±Bᵀ  Cᵀ | | u |   | bu |
@@ -44,12 +44,12 @@ the mesh skeleton. The full system is
 `Mu` is the flux mass, `B` the (generalised) divergence, `D`/`E`/`G`/`H` the
 potential mass and the HDG stabilization contributions, `C` the flux
 constraint. `bsym` (set in the constructor,
-`fem/darcy/darcyhybridization.hpp:690-696`) chooses the sign convention, and
+`fem/mixed_system/mixed_system_hybridization.hpp:690-696`) chooses the sign convention, and
 `±Bᵀ`/`∓B` follow from it.
 
 Static condensation eliminates `u` and `p` **element by element** — the (0,0)
 and (1,1) blocks are block diagonal once the spaces are broken — leaving a
-system in `λ` alone (`fem/darcy/darcyhybridization.hpp:78-92`):
+system in `λ` alone (`fem/mixed_system/mixed_system_hybridization.hpp:78-92`):
 
 ```
                  | Mu ±Bᵀ |-1 | Cᵀ |
@@ -63,7 +63,7 @@ Schur complement `H − [C G] M⁻¹ [Cᵀ; E]`.
 
 **Where the nonlinearity sits.** Any of five integrator slots can be
 nonlinear, and `IsNonlinear()` is their disjunction
-(`fem/darcy/darcyhybridization.hpp:557`):
+(`fem/mixed_system/mixed_system_hybridization.hpp:557`):
 
 | slot | member | set by |
 |---|---|---|
@@ -75,21 +75,21 @@ nonlinear, and `IsNonlinear()` is their disjunction
 
 `B` is always linear — it is the divergence form — so the (1,0) block of the
 local Jacobian is always `Bf_data`
-(`fem/darcy/darcyhybridization.cpp:3183-3185`). The (0,1) block is **not**
+(`fem/mixed_system/mixed_system_hybridization.cpp:3183-3185`). The (0,1) block is **not**
 always `±Bᵀ`: for a flux law `q = D(p) u` the flux residual depends on the
 potential, and the extra term `d(flux residual)/dp` is assembled into
-`Bnl_data` (`fem/darcy/darcyhybridization.hpp:319-338`). That block is the
+`Bnl_data` (`fem/mixed_system/mixed_system_hybridization.hpp:319-338`). That block is the
 subject of §5.4.
 
 If nothing is nonlinear, `Finalize()` assembles `H` once
-(`fem/darcy/darcyhybridization.cpp:2333-2339`) and both `Mult()` and
+(`fem/mixed_system/mixed_system_hybridization.cpp:2333-2339`) and both `Mult()` and
 `GetGradient()` return it immediately
-(`fem/darcy/darcyhybridization.cpp:1757-1761`, `1779`). **The ordering is inert
+(`fem/mixed_system/mixed_system_hybridization.cpp:1757-1761`, `1779`). **The ordering is inert
 on a linear problem.**
 
 `Finalize()` also classifies the local problem into a `LocalOpType`
-(`fem/darcy/darcyhybridization.hpp:455-456`,
-`fem/darcy/darcyhybridization.cpp:2340-2374`): `PotNL` when only the potential
+(`fem/mixed_system/mixed_system_hybridization.hpp:455-456`,
+`fem/mixed_system/mixed_system_hybridization.cpp:2340-2374`): `PotNL` when only the potential
 is nonlinear (`A` is inverted up front), `FluxNL` when only the flux mass is
 (`D` is inverted up front), `FullNL` otherwise. §7 records a hole in the
 `FluxNL` case.
@@ -104,40 +104,40 @@ an element means solving that element's nonlinear equations.
 
 ### One call to `Mult(x, y)`
 
-`DarcyHybridization::Mult` (`fem/darcy/darcyhybridization.cpp:1753-1772`)
-delegates to `MultNL(MultNlMode::Mult, darcy_rhs, x, y)` and then zeroes the
+`MixedSystemHybridization::Mult` (`fem/mixed_system/mixed_system_hybridization.cpp:1753-1772`)
+delegates to `MultNL(MultNlMode::Mult, mixed_system_rhs, x, y)` and then zeroes the
 essential trace rows. Per element, `MultNL`
-(`fem/darcy/darcyhybridization.cpp:1819-2214`):
+(`fem/mixed_system/mixed_system_hybridization.cpp:1819-2214`):
 
-1. loads `bu_l`, `bp_l` from the stored right-hand side `darcy_rhs`, negating
+1. loads `bu_l`, `bp_l` from the stored right-hand side `mixed_system_rhs`, negating
    `bp_l` when `bsym` (`:1896-1918`);
 2. gathers the element's trace block `x_l` face by face (`:1940-1946`);
 3. forms `bu_l − Cᵀ x_l` and `bp_l − E x_l` (`:1947-1968`);
 4. **runs a local nonlinear solve**: `MultInvNL(el, bu_l, bp_l, x_l, u_l, p_l)`
-   (`:2034`), starting from `darcy_u`/`darcy_p` if those were filled by the
+   (`:2034`), starting from `mixed_system_u`/`mixed_system_p` if those were filled by the
    essential-BC elimination, otherwise from zero (`:2004-2029`);
 5. accumulates the trace row `Cᵀᵀ u_l + G p_l + H x_l` plus any nonlinear face
    contribution into `y` (`:2070-2196`).
 
-`MultInvNL` (`fem/darcy/darcyhybridization.cpp:2621-2785`) builds a
+`MultInvNL` (`fem/mixed_system/mixed_system_hybridization.cpp:2621-2785`) builds a
 `LocalNLOperator` (or `LocalFluxNLOperator` / `LocalPotNLOperator` depending on
 `lop_type`), builds an `LBFGSSolver`, `LBBSolver` or `NewtonSolver` per
 `SetLocalNLSolver()`, solves, and adds the iteration count to
 `num_local_nl_iters` (`:2764`). **This happens once per element per residual
 evaluation of the outer solver.** The local operator reads the *linear* form
 data `Af_lin_data` / `Df_lin_data`, not the Jacobian storage
-(`fem/darcy/darcyhybridization.cpp:4448`, `:4465`), which is why a residual
+(`fem/mixed_system/mixed_system_hybridization.cpp:4448`, `:4465`), which is why a residual
 evaluation is unaffected by whatever the last `GetGradient()` wrote.
 
 ### One call to `GetGradient(x)`
 
-`GetGradient` (`fem/darcy/darcyhybridization.cpp:1775-1817`) allocates
+`GetGradient` (`fem/mixed_system/mixed_system_hybridization.cpp:1775-1817`) allocates
 `D`/`E`/`G`/`H` if needed, runs `MultNL(MultNlMode::Grad, ...)` — which repeats
 steps 1–4 above (another local nonlinear solve) and then calls
 `ConstructGrad(el, faces, x_l, u_l, p_l)` (`:2055`) to assemble the local
 Jacobian at the converged local fields — and then `ComputeH(Gradient)` to
 factor `A`, form and factor the Schur complement, and assemble the reduced
-matrix (`fem/darcy/darcyhybridization.cpp:1485-1613`). Essential trace rows get
+matrix (`fem/mixed_system/mixed_system_hybridization.cpp:1485-1613`). Essential trace rows get
 a unit diagonal via `EliminateRow` (`:1802-1805`).
 
 So the reduced operator really is `F(λ)` with `F` a nonlinear function of the
@@ -175,11 +175,11 @@ offs[2] = Wh.GetVSize();               // potential, likewise
 offs[3] = Mh.GetTrueVSize();           // trace: TRUE dofs, serial or parallel
 offs.PartialSum();
 
-BlockVector load(rhs, darcy.GetOffsets());   // (flux, potential) only
-DarcyNPCOperator npc(*darcy.GetHybridization(), offs, load);
+BlockVector load(rhs, mixed_system.GetOffsets());   // (flux, potential) only
+MixedSystemNPCOperator npc(*mixed_system.GetHybridization(), offs, load);
 
 UMFPackSolver    trace;                // or CG/GMRES+AMG, or matrix-free
-DarcyNPCSolver   lin(trace);
+MixedSystemNPCSolver   lin(trace);
 
 NewtonSolver newton;
 newton.SetOperator(npc);
@@ -191,7 +191,7 @@ newton.Mult(zero, x);                  // x is the full (q, u, λ) vector
 `npc.LocalOffsets()` gives `{0, flux, potential}` for a caller splitting the
 local half back out.
 
-`DarcyNPCSolver` takes **any** `Solver` for the reduced trace system and
+`MixedSystemNPCSolver` takes **any** `Solver` for the reduced trace system and
 re-points it at the new `S` on every Newton step. Nothing else is needed:
 `NewtonSolver` and `KINSolver` both drive this with no special support,
 because the fields are in `x` where every outer solver already keeps its
@@ -266,7 +266,7 @@ void NPCRecover(const Array<const BlockVector *> &r,
 and the whole step is one call on the wrapper:
 
 ```cpp
-void DarcyNPCSolver::ArrayMult(const Array<const Vector *> &X,
+void MixedSystemNPCSolver::ArrayMult(const Array<const Vector *> &X,
                                Array<Vector *> &Y) const;   // Operator's
 ```
 
@@ -301,13 +301,13 @@ the single-right-hand-side path changes.
 ### 3.2b A correction to one element's local Jacobian
 
 ```cpp
-void DarcyHybridization::AddNextGradientCorrection(int el, const DenseMatrix &dD);
+void MixedSystemHybridization::AddNextGradientCorrection(int el, const DenseMatrix &dD);
 ```
 
 This adds `dD` to element `el`'s potential-potential block, after the block
 is assembled and before it is factored, for the **next `NPCGradient()`
 only**. It works on the element loop and on the caller-integrand batched
-route alike, and through `DarcyNPCOperator::GetGradient()`. `NPCReduce()` and
+route alike, and through `MixedSystemNPCOperator::GetGradient()`. `NPCReduce()` and
 `NPCRecover()` then use the corrected factors. `dD` means what the same
 matrix added to the potential mass integrator's `AssembleElementGrad()`
 elmat would mean.
@@ -333,14 +333,14 @@ matrix is declined. The two agree at every iterate above round-off.
 **The returned handle is solve-only and its `Mult()` aborts.** After
 `ComputeH()` the local arrays hold the *factored* blocks, so `J` cannot be
 applied out of them without unfactored copies of every block.
-`DarcyNPCSolver::SetOperator` dynamic-casts for it, so a plain Krylov method
+`MixedSystemNPCSolver::SetOperator` dynamic-casts for it, so a plain Krylov method
 over `GetGradient()` fails loudly rather than silently — and **JFNK is
 therefore unavailable**, since it needs exactly that action.
 
 **A gradient-free outer solve is a different case and the answer is
 measured, not inferred.** `LBFGSSolver` and `LBBSolver` never call
 `GetGradient()` — they read `oper->Mult` only — so nothing stops a caller
-handing them `DarcyNPCOperator`; `DarcyNPCSolver` is then simply unused and
+handing them `MixedSystemNPCOperator`; `MixedSystemNPCSolver` is then simply unused and
 the hybridized elimination never runs. Tried on a case `NewtonSolver` solves
 in four steps, LBFGS **diverges to NaN**. Whether that is L-BFGS wanting a
 gradient field the full residual does not provide, or a scaling between the
@@ -355,7 +355,7 @@ on the skeleton and is the only thing shared, so it is prolonged on the way in
 and assembled on the way out. Size the trace block with `GetTrueVSize()` as
 above and everything else follows.
 
-Pinned by `[NPC][Parallel]` in `tests/unit/fem/test_darcy_npc.cpp`, the first
+Pinned by `[NPC][Parallel]` in `tests/unit/fem/test_mixed_system_npc.cpp`, the first
 `[Parallel]` Darcy case in this tree: on a problem whose full system is linear
 one NPC step is exact on two ranks, to below 1e-13. That is the sharp check —
 get any one of the four prolongation or assembly steps wrong and the second
@@ -374,7 +374,7 @@ around it are on `NPCCheck()` and in the `@note` on the `NPCResidual` group;
 
 **`BrokenRT_FECollection` is the H(div)-shaped space NPC does take**, already
 admitted and now covered by "An H(div) element reaches NPC through a broken
-space" in `tests/unit/fem/test_darcy_npc.cpp`.
+space" in `tests/unit/fem/test_mixed_system_npc.cpp`.
 
 `LocalOpType::FluxNL` was refused here too and no longer is. The Schur
 complement had nowhere to live in that mode — `Df_data` holds the factored
@@ -386,15 +386,15 @@ Missing rather than refused — **and two of the three entries that stood here
 were stale, both overtaken by work that had already been done**:
 
 * ~~The trace right-hand side has no slot~~ — **built, and this entry told a
-  caller to work around something that exists.** `DarcyForm::GetTraceRHS()`
-  (`fem/darcy/darcyform.hpp:501`) is the third load beside `GetFluxRHS()` and
+  caller to work around something that exists.** `MixedSystemForm::GetTraceRHS()`
+  (`fem/mixed_system/mixed_system_form.hpp:501`) is the third load beside `GetFluxRHS()` and
   `GetPotentialRHS()`, and **both routes carry it with no caller wiring**:
   `ReduceRHS()` adds `P^T b_λ` to the reduced right-hand side and
   `NPCResidual()` subtracts it from the trace block, which is the same
   convention read off `r = A x - b`. The sign, the API and why the
   registration happens at construction rather than at `Assemble()` are on the
   accessor; the pin is "A load on the skeleton reaches both routes" in
-  `tests/unit/fem/test_darcy_npc.cpp`. The entry's own reasoning — that a real
+  `tests/unit/fem/test_mixed_system_npc.cpp`. The entry's own reasoning — that a real
   slot "would move the reduced route too, and nobody has asked" — was right
   about the first half and is why the slot serves both;
 * ~~No NPC regression reference exists~~ — **there are 23 serial and 23
@@ -429,7 +429,7 @@ difference `e_e = h_e − a_e` is what the eliminated blocks carry.
 |---|---|---|
 | monolithic mixed system | `(N_u + N_p) × (N_u + N_p)` | never assembled by this class |
 | reduced (trace) system `H` | `N_λ × N_λ`, sparse | `ComputeH()`, `cpp:1502` |
-| `Operator::Height()` of `DarcyHybridization` | `N_λ` | `fem/hybridization.cpp:33` |
+| `Operator::Height()` of `MixedSystemHybridization` | `N_λ` | `fem/hybridization.cpp:33` |
 | `Operator::Height()` of `ParOperator` | `c_fes.GetTrueVSize()` | `hpp:434` |
 | reduced RHS `b_r` | conforming/true trace size | `ReduceRHS()`, `cpp:3469-3494` |
 
@@ -442,7 +442,7 @@ doxygen says as much (`fem/hybridization.hpp:47-49`).
 
 Flat arrays, all `Array<real_t>`, indexed by prefix-sum offset arrays. Note
 that `Bnl_data` is indexed by `Bf_offsets` but read in the **transposed**
-orientation (`fem/darcy/darcyhybridization.hpp:329-331`), and that `G_data`
+orientation (`fem/mixed_system/mixed_system_hybridization.hpp:329-331`), and that `G_data`
 shares `E_data`'s offsets by reference (`hpp:356`).
 
 | data | offsets | block shape | count | note |
@@ -465,7 +465,7 @@ shares `E_data`'s offsets by reference (`hpp:356`).
 The local Jacobian `M` of §3 is therefore never a separate object: it is
 `Af_data` (0,0), `Bf_data` (1,0), `±Bf_dataᵀ + Bnl_data` (0,1) and `Df_data`
 (1,1), the last two folded into the Schur complement by `ComputeElementH()`
-(`fem/darcy/darcyhybridization.cpp:1292-1356`). Its per-element size is
+(`fem/mixed_system/mixed_system_hybridization.cpp:1292-1356`). Its per-element size is
 `(a_e + d_e)²` conceptually and `a_e² + a_e d_e + d_e²` in storage.
 
 An element's block of the reduced matrix is `T_e × T_e` with
@@ -509,7 +509,7 @@ gradient fix it read 9.1e-05 — bit identical when the tolerance was tightened
 four orders, so both were fully converged and the fixed points genuinely
 differed, at 1e-13 on two other meshes and 3e-06 on a third with no trend.
 That is a gate that was green for the wrong reason, not a regression. It is in
-`DarcyHybridization`'s doxygen too.
+`MixedSystemHybridization`'s doxygen too.
 
 ### 5.3 Consequences for solvers
 
@@ -535,12 +535,12 @@ per outer step.
 ### 5.4 `MultInv(..., with_bnl)` and the gradient modes
 
 `MultInv()` applies `M⁻¹` with the stored factors
-(`fem/darcy/darcyhybridization.cpp:3106-3161`). Its `with_bnl` argument decides
+(`fem/mixed_system/mixed_system_hybridization.cpp:3106-3161`). Its `with_bnl` argument decides
 whether the (0,1) block is the Jacobian's — `∓Bᵀ` **plus** `Bnl_data` — or the
-linear `∓Bᵀ` alone (`fem/darcy/darcyhybridization.hpp:664-672`). The Schur
+linear `∓Bᵀ` alone (`fem/mixed_system/mixed_system_hybridization.hpp:664-672`). The Schur
 complement in `Df_data` must have been built the same way, which is what
 `ComputeH(ComputeHMode::Gradient)` does
-(`fem/darcy/darcyhybridization.cpp:1319-1327`).
+(`fem/mixed_system/mixed_system_hybridization.cpp:1319-1327`).
 
 Current callers:
 
@@ -551,31 +551,31 @@ Current callers:
 | `ReduceRHS` (linear path), `cpp:3562` | default `false` — correct, `Bnl` is empty |
 | `ComputeSolution` (linear path), `cpp:3772` | default `false` — same |
 
-**`MFEM_DARCY_HYBRIDIZATION_GRAD_MAT` no longer exists.** It was unconditionally
+**`MFEM_MIXED_SYSTEM_HYBRIDIZATION_GRAD_MAT` no longer exists.** It was unconditionally
 defined, so its non-default path was never built; commit `c849adffd5` deleted
 it in favour of a run-time choice,
 `SetGradientMode(GradientMode::Assembled | MatrixFree)`, defaulting to
-`Assembled` (`fem/darcy/darcyhybridization.hpp:228-251`, `:823-837`). That
+`Assembled` (`fem/mixed_system/mixed_system_hybridization.hpp:228-251`, `:823-837`). That
 commit also closed the gap the plan document still describes:
 `ConstructGrad()` used to carry its own factorisation, reached only when the
 macro was off, built from the linear `∓Bᵀ` alone — so the two modes were
 different operators whenever the flux law depended on the potential. It is
-deleted (`fem/darcy/darcyhybridization.cpp:3322-3328`) and both modes now take
+deleted (`fem/mixed_system/mixed_system_hybridization.cpp:3322-3328`) and both modes now take
 `ComputeH()`'s first half. **So the gap is closed** — the tests sweep `GradientMode` over the reduced
-operator and over NPC alike (`tests/unit/fem/test_darcy_npc.cpp`).
+operator and over NPC alike (`tests/unit/fem/test_mixed_system_npc.cpp`).
 
 What `MatrixFree` costs, in exchange: `GetGradient()` returns an `Operator`
 with no matrix, so `GSSmoother`, `UMFPackSolver` and the algebraic
-preconditioners abort (`fem/darcy/darcyhybridization.hpp:827-831`). It used to
+preconditioners abort (`fem/mixed_system/mixed_system_hybridization.hpp:827-831`). It used to
 be **refused for `LocalOpType::FluxNL`**, for the storage reason above; since
 `Sf_data` exists it works in every mode. And two things the assembled
 matrix gets for free have to be applied by hand: the unit row on essential
 trace dofs, and `SetDiagIdentity()`'s regularisation of rows nothing
-contributed to (`fem/darcy/darcyhybridization.cpp:4180-4205`, and
+contributed to (`fem/mixed_system/mixed_system_hybridization.cpp:4180-4205`, and
 `MarkEmptyTraceRows()` at `:2787-2851`). Without the latter the two modes
 differed by **0.497 on 64 of 160 trace rows** on a problem whose constraint has
 no boundary face term (commit `c849adffd5`); the case is
-`tests/unit/fem/test_darcy_linearise_first.cpp:761-798`.
+`tests/unit/fem/test_mixed_system_linearise_first.cpp:761-798`.
 
 ### 5.5 Other places the default expectation is wrong
 
@@ -583,11 +583,11 @@ These apply to the nonlinear hybridized operator generally.
 
 1. **The reduced right-hand side is zero, and the load lives inside the
    operator.** For a nonlinear problem `ReduceRHS()` stores the mixed RHS in
-   `darcy_rhs` and returns a zeroed `b_r`
-   (`fem/darcy/darcyhybridization.cpp:3445-3495`); `Mult()` returns the full
+   `mixed_system_rhs` and returns a zeroed `b_r`
+   (`fem/mixed_system/mixed_system_hybridization.cpp:3445-3495`); `Mult()` returns the full
    residual, load included. `NewtonSolver::Mult(B, X)` then subtracts a zero
    `B`. `EliminateTraceTrueDofsInRHS()` for the nonlinear case only zeroes the
-   essential rows (`fem/darcy/darcyhybridization.cpp:2587-2599`). A caller
+   essential rows (`fem/mixed_system/mixed_system_hybridization.cpp:2587-2599`). A caller
    reasoning "`A x = b` with the `b` I was handed" will be surprised.
 2. **`Mult()` is `const` and mutates a great deal** — the local block
    storage above all. It is `const` because `Operator` requires it, not
@@ -604,14 +604,14 @@ These apply to the nonlinear hybridized operator generally.
 5. **Essential trace dofs are carried the `NonlinearForm` way, not the
    `BilinearForm` way**: the values ride in `x`, the residual is zeroed on those
    rows, the Jacobian gets a unit row, and only rows (not columns) are
-   eliminated (`fem/darcy/darcyhybridization.cpp:1766-1772`, `:1802-1805`).
+   eliminated (`fem/mixed_system/mixed_system_hybridization.cpp:1766-1772`, `:1802-1805`).
    Any finite-difference check of the gradient must mask them or it is
    meaningless — the accessor `GetEssentialTrueDofs()` exists for exactly that
-   and says so (`fem/darcy/darcyhybridization.hpp:1098-1104`).
+   and says so (`fem/mixed_system/mixed_system_hybridization.hpp:1098-1104`).
 6. ~~**`ComputeSolution()` has not been exercised against an NPC
    solution.**~~ — **stale, and §3.5 on this same page had already struck
    it.** "ComputeSolution reproduces the fields NPC already holds" in
-   `tests/unit/fem/test_darcy_npc.cpp` does exactly that. The standing
+   `tests/unit/fem/test_mixed_system_npc.cpp` does exactly that. The standing
    observation survives and is not a defect: under NPC the fields are
    already Newton state, so the back-substitution is redundant rather than
    wrong.
@@ -639,7 +639,7 @@ smaller vector, and the local problem is solved to a tolerance you control. Of t
 refuses it and potential reduction refuses nonlinear integrators. Read as an
 absolute statement it would be wrong: potential reduction and the unreduced
 monolithic solve both take an H(div) flux for a *linear* problem, and
-`tests/unit/fem/test_darcy_reduction.cpp` runs both. Reach for it when the local
+`tests/unit/fem/test_mixed_system_reduction.cpp` runs both. Reach for it when the local
 problems are mild — then the per-element Newton is cheap and solving it
 properly is worth more than avoiding it.
 
@@ -773,7 +773,7 @@ new solver written here.
 went into the code rather than into this file. Items 1, 2, 4, 5, 6 and 7 were
 about `NLOrdering::LineariseThenCondense` and are moot with the mode; what
 replaced item 7 in §6 is runnable as "The line search earns its place on the
-pedestal, and says which" in `tests/unit/fem/test_darcy_npc.cpp`. Item 8 is
+pedestal, and says which" in `tests/unit/fem/test_mixed_system_npc.cpp`. Item 8 is
 fixed — `GetFluxMassNonlinearIntegrator()` returned the *potential* integrator
 in two headers and returns `m_nlfi_u` now, latent because nothing called
 either accessor. Item 9 is moot with the mode's members. **Item 3 is fixed**
@@ -797,7 +797,7 @@ it. The wrapper now branches on `Grad`/`GradAtFields` before reaching that
 `MakeRef` and leaves `y` empty deliberately, which it has to, because
 `GetGradient()` and `ReducedGradient()` both reach it now. The sibling defect
 that came with the routing — `GradMult` dereferencing a default-constructed
-`darcy_rhs` — is `93c3687b84` and is on the trunk.
+`mixed_system_rhs` — is `93c3687b84` and is on the trunk.
 
 **Item 10 is fixed too, and nothing in §7 is open any more.** Three of its
 four sites were closed by the routing lift: `Mult()`, `GetGradient()` and
@@ -828,7 +828,7 @@ its Krylov vectors from the assembled gradient, so `Update()` ran off them --
 that all print the same answer to six digits (the same mesh linear, the same
 mesh under `-npc`, and the same nonlinear problem on a conforming mesh). The
 pin is "The reduced trace operator is sized in the trace's TRUE dofs" in
-`tests/unit/fem/test_darcy_nonlinear.cpp`; it asserts SIZES, because a defect
+`tests/unit/fem/test_mixed_system_nonlinear.cpp`; it asserts SIZES, because a defect
 that cannot move an answer cannot be caught by comparing answers.
 
 Nothing in either reference set covered the combination when this was
@@ -844,7 +844,7 @@ did the rest. Those loops now test for a master first and expand it onto its
 slave sub-faces, evaluating the integrator per slave and carrying the trace
 row back with `I^T` -- the same transfer the linear route uses, from the same
 `GetNCSlaveTransfer()`. The one-sided repair that looks cheapest was built
-and measured wrong by six percent; see `DarcyHybridization::Finalize()` for
+and measured wrong by six percent; see `MixedSystemHybridization::Finalize()` for
 that attribution, and roadmap §13 for what is still open (a partition
 cutting a hanging node, and the batched pair kernels, both refused by
 name).

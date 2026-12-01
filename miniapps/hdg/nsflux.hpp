@@ -126,7 +126,7 @@ public:
 
        Nothing caches the flux -- HyperbolicFormIntegrator asks for it afresh
        at every quadrature point of every residual and Jacobian -- so flipping
-       this between two solves of the same DarcyForm gives Stokes continuation
+       this between two solves of the same MixedSystemForm gives Stokes continuation
        for free: solve the linear problem, then continue onto the nonlinear one
        from its answer. On the Kovasznay problem at Re = 40 that is the
        difference between a cold Newton that diverges and one that does not. */
@@ -439,9 +439,9 @@ public:
     boundary-condition step of navierstokes.cpp used to name as the only cure.
     That form REPLACES the trace row rather than supplying a term of it, and
     the row also carries `q^.n` from the constraint block `C`, which
-    `DarcyForm` installs from `B`'s boundary marker and which is needed by the
+    `MixedSystemForm` installs from `B`'s boundary marker and which is needed by the
     FLUX row on the same face. Suppressing `C` in one row and not the other is
-    machinery `DarcyHybridization` does not have. **Linearising the flux
+    machinery `MixedSystemHybridization` does not have. **Linearising the flux
     reaches the same end -- a row linear in `uhat`, hence one root -- without
     it**, and keeps the viscous half, which a viscous outflow wants anyway.
 
@@ -542,7 +542,7 @@ public:
     boundary condition.
 
     **THIS ROW REPLACES THE CONSERVATIVITY CONDITION, it does not add to it**,
-    and that is why it needs DarcyHybridization::SetTraceBCAttributes(). An
+    and that is why it needs MixedSystemHybridization::SetTraceBCAttributes(). An
     ordinary boundary trace row reads `<(F^ + q^).n, mu> = 0`, whose `q^.n`
     half comes from the flux constraint C; this condition carries no viscous
     flux at all, so C has to leave the row. No integrator can do that -- the
@@ -778,7 +778,7 @@ public:
 
 /** @brief The element row keeps the physical numerical flux; the TRACE row is
     the characteristic condition. One integrator, because one integrator is
-    what DarcyHybridization asks for both.
+    what MixedSystemHybridization asks for both.
 
     **This exists because a NumericalFlux cannot express it.**
     HyperbolicFormIntegrator::AssembleHDGFaceVector() makes ONE
@@ -800,7 +800,7 @@ public:
     is a plain branch -- AssembleHDGFaceVector()'s own assertion says @a type
     is either the element pair or the trace pair, never both. For the
     GRADIENT both groups arrive in one call from
-    DarcyHybridization::ConstructGrad(), and the blocks are laid out group
+    MixedSystemHybridization::ConstructGrad(), and the blocks are laid out group
     first and equation second, so the element rows are the first
     `dof_el * neq` and the trace rows the rest: two calls and a row splice. */
 class HDGCharacteristicBdrIntegrator : public NonlinearFormIntegrator
