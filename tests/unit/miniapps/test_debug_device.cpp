@@ -26,6 +26,7 @@ struct NullBuf: public std::streambuf { int overflow(int c) override { return c;
 #include <iosfwd>
 #include <csetjmp>
 #include <csignal>
+#include <cstdlib>
 
 static void TestMemoryTypes(MemoryType mt, bool use_dev, int N = 1024)
 {
@@ -207,6 +208,26 @@ TEST_CASE("Alias a per-field view out of its owner, never out of a raw wrap",
    REQUIRE(base(0) == MFEM_Approx(6.0));
 }
 
+TEST_CASE("DenseMatrixStack data access preserves dimensions", "[DebugDevice]")
+{
+   Array<int> ni{2, 1};
+   Array<int> nj{1, 3};
+   DenseMatrixStack matrices(ni, nj, 2);
+
+   // Write() only exposes matrix entries; no device code writes metadata.
+   REQUIRE(matrices.Write() != nullptr);
+   const real_t *data = matrices.HostRead();
+
+   REQUIRE(matrices.SizeK() == 2);
+   REQUIRE(matrices.SizeI(0) == 2);
+   REQUIRE(matrices.SizeJ(0) == 1);
+   REQUIRE(matrices.SizeI(1) == 1);
+   REQUIRE(matrices.SizeJ(1) == 3);
+   REQUIRE(matrices.TotalSize() == 5);
+   const DenseMatrixStack &const_matrices = matrices;
+   REQUIRE(const_matrices.GetData(1) == data + 2);
+}
+
 TEST_CASE("MemoryManager/DebugDevice", "[DebugDevice]")
 {
    // If MFEM_MEMORY is set, we can start with some non-empty maps,
@@ -235,10 +256,42 @@ TEST_CASE("MemoryManager/DebugDevice", "[DebugDevice]")
    REQUIRE(mm.PrintAliases(dev_null) == n_alias);
 }
 
+#if defined(MFEM_USE_MPI) && !defined(HYPRE_USING_GPU)
+TEST_CASE("HypreParVector/DebugDevice", "[DebugDevice]")
+{
+   // The debug device must not protect the host memory of a HypreParVector,
+   // which MFEM did not allocate: mprotect would also protect the rest of its
+   // page.
+   const auto pagesize = sysconf(_SC_PAGE_SIZE);
+   REQUIRE(pagesize > 0);
+   void *mem = nullptr;
+   REQUIRE(posix_memalign(&mem, pagesize, pagesize) == 0);
+   real_t *page = static_cast<real_t*>(mem);
+   const int n = 8, m = pagesize/sizeof(real_t);
+   page[m-1] = 1.0; // other data on the page of the vector
+   HYPRE_BigInt col[2] = {0, n};
+   {
+      HypreParVector x(MPI_COMM_SELF, n, page, col);
+      x.UseDevice(true);
+      x = 0.0; // write to the device copy
+      REQUIRE(page[m-1] == 1.0); // read the host page
+   }
+   free(page);
+
+   // hypre allocates the data of this vector
+   HypreParVector y(MPI_COMM_SELF, n, col);
+   REQUIRE(y.GetMemory().GetHostMemoryType() == MemoryType::HOST);
+}
+#endif // MFEM_USE_MPI && !HYPRE_USING_GPU
+
 #endif // _WIN32
 
 int main(int argc, char *argv[])
 {
+#if defined(MFEM_USE_MPI) && !defined(HYPRE_USING_GPU) && !defined(_WIN32)
+   Mpi::Init();
+   Hypre::Init();
+#endif
    Device device("debug");
    return RunCatchSession(argc, argv, {"[DebugDevice]"});
 }

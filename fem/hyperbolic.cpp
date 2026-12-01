@@ -397,7 +397,7 @@ void HyperbolicFormIntegrator::AssembleFaceGrad(
             for (int dj = 0; dj < fluxFunction.num_equations; dj++)
             {
                // pre-multiply integration weight to Jacobian
-               const real_t w = +ip.weight * sign * JDotN(di,dj);
+               const real_t w = -ip.weight * sign * JDotN(di,dj);
                for (int j = 0; j < dof2; j++)
                {
                   // Test side 1
@@ -1371,6 +1371,7 @@ void RusanovFlux::Grad(int side, const Vector &state1, const Vector &state2,
    if (side == 1)
    {
       fluxFunction.ComputeFluxJacobianDotN(state1, nor, Tr, grad);
+      grad *= 0.5;
 
       for (int i = 0; i < fluxFunction.num_equations; i++)
       {
@@ -1380,6 +1381,7 @@ void RusanovFlux::Grad(int side, const Vector &state1, const Vector &state2,
    else
    {
       fluxFunction.ComputeFluxJacobianDotN(state2, nor, Tr, grad);
+      grad *= 0.5;
 
       for (int i = 0; i < fluxFunction.num_equations; i++)
       {
