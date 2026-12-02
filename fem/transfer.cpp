@@ -1318,7 +1318,6 @@ void L2ProjectionGridTransfer::L2ProjectionH1Space::EAL2ProjectionH1Space()
    Mesh &mesh_lor = *fes_lor.GetMesh();
    const int nel_ho = mesh_ho.GetNE();
    const int nel_lor = mesh_lor.GetNE();
-   const int ndof_ho = fes_ho.GetNDofs();
    const int ndof_lor = fes_lor.GetNDofs();
 
    // If the local mesh is empty, skip all computations
@@ -1340,12 +1339,6 @@ void L2ProjectionGridTransfer::L2ProjectionH1Space::EAL2ProjectionH1Space()
 
    BuildHo2Lor(nel_ho, nel_lor, cf_tr);
 
-   // lumped M_H and inv lumped M_L
-
-   // M_H contains the lumped (row sum) high order mass matrix. This is built for
-   // preconditioning the inverse needed to build the prolongation operator P
-   Vector M_H(ndof_ho);
-   M_H = 0.0;
    // ML_inv_ea contains the inverse lumped (row sum) mass matrix. Note that the
    // method will also work with a full (consistent) mass matrix, though this is
    // not implemented here. L refers to the low-order refined mesh
@@ -1358,10 +1351,10 @@ void L2ProjectionGridTransfer::L2ProjectionH1Space::EAL2ProjectionH1Space()
                            : new MassIntegrator);
    Mho.Assemble();
 
-   // Processor local lumped Mass
-   Vector ones_ho(Mho.Width()); ones_ho = 1.0;
-   M_H = 0.0;
-   Mho.Mult(ones_ho, M_H);
+   // Use the mass diagonal for preconditioning. Row sums can be negative
+   // for high-order H1 basis functions even with a positive coefficient.
+   Vector M_H_diag(fes_ho_scalar->GetTrueVSize());
+   Mho.AssembleDiagonal(M_H_diag);
 
    BilinearForm Mlor(fes_lor_scalar.get());
    Mlor.SetAssemblyLevel(AssemblyLevel::PARTIAL);
@@ -1411,9 +1404,7 @@ void L2ProjectionGridTransfer::L2ProjectionH1Space::EAL2ProjectionH1Space()
                                false));
 
    Array<int> ess_tdof_list;  // leave empty
-   Vector M_H_true(fes_ho_scalar->GetTrueVSize());
-   GetTDofsTranspose(*fes_ho_scalar, M_H, M_H_true);
-   precon.reset(new OperatorJacobiSmoother(M_H_true, ess_tdof_list));
+   precon.reset(new OperatorJacobiSmoother(M_H_diag, ess_tdof_list));
 
    TransposeOperator* RT = new TransposeOperator(R.get());
    RTxM_LH.reset(new ProductOperator(RT, M_LH.get(), true, false));
@@ -1429,7 +1420,6 @@ void L2ProjectionGridTransfer::L2ProjectionH1Space::EAL2ProjectionH1Space
    Mesh &mesh_lor = *pfes_lor.GetParMesh();
    int nel_ho = mesh_ho.GetNE();
    int nel_lor = mesh_lor.GetNE();
-   int ndof_ho = pfes_ho.GetNDofs();
    int ndof_lor = pfes_lor.GetNDofs();
 
    const CoarseFineTransformations& cf_tr = mesh_lor.GetRefinementTransforms();
@@ -1445,12 +1435,6 @@ void L2ProjectionGridTransfer::L2ProjectionH1Space::EAL2ProjectionH1Space
 
    BuildHo2Lor(nel_ho, nel_lor, cf_tr);
 
-   // lumped M_H and inv lumped M_L
-
-   // M_H contains the lumped (row sum) high order mass matrix. This is built for
-   // preconditioning the inverse needed to build the prolongation operator P
-   Vector M_H(ndof_ho);
-   M_H = 0.0;
    // ML_inv_ea contains the inverse lumped (row sum) mass matrix. Note that the
    // method will also work with a full (consistent) mass matrix, though this is
    // not implemented here. L refers to the low-order refined mesh
@@ -1463,10 +1447,10 @@ void L2ProjectionGridTransfer::L2ProjectionH1Space::EAL2ProjectionH1Space
                             : new MassIntegrator);
    pMho.Assemble();
 
-   // Processor local lumped Mass
-   Vector ones_ho(pMho.Width()); ones_ho = 1.0;
-   M_H = 0.0;
-   pMho.Mult(ones_ho, M_H);
+   // Use the mass diagonal for preconditioning. Row sums can be negative
+   // for high-order H1 basis functions even with a positive coefficient.
+   Vector M_H_diag(pfes_ho_scalar->GetTrueVSize());
+   pMho.AssembleDiagonal(M_H_diag);
 
    ParBilinearForm pMlor(pfes_lor_scalar.get());
    pMlor.SetAssemblyLevel(AssemblyLevel::PARTIAL);
@@ -1514,9 +1498,7 @@ void L2ProjectionGridTransfer::L2ProjectionH1Space::EAL2ProjectionH1Space
                                                   pfes_lor_scalar.get(),
                                                   ML_inv_ea));
    Array<int> ess_tdof_list;  // leave empty
-   Vector M_H_true(pfes_ho_scalar->GetTrueVSize());
-   GetTDofsTranspose(*pfes_ho_scalar, M_H, M_H_true);
-   precon.reset(new OperatorJacobiSmoother(M_H_true, ess_tdof_list));
+   precon.reset(new OperatorJacobiSmoother(M_H_diag, ess_tdof_list));
    R.reset(new ProductOperator(ML_inv_vea.get(), M_LH.get(), false,
                                false));
 
