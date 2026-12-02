@@ -45,6 +45,9 @@ Discretization improvements
 - Added class VectorQuadratureSpace that represents a vector (multi-component)
   version of the scalar (single-component) class QuadratureSpaceBase.
 
+- Fixed the assembly of vector delta coefficients in LinearForm with high order
+  Nedelec spaces.
+
 Meshing improvements
 --------------------
 - Improved uniform refinement of meshes containing pyramids by supporting
