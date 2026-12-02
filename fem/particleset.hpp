@@ -187,9 +187,6 @@ public:
 #ifdef MFEM_USE_MPI
 namespace CR
 {
-// Fix: the ParticleVector wrappers for CrystalRouter::Route() are here now.
-// Reason: the router in general/ must not depend on ParticleVector.
-
 /// Wrap a ParticleVector as one FieldGroup for CrystalRouter::Route().
 inline internal::FieldGroup ParticleVector(mfem::ParticleVector &pv)
 {
@@ -203,8 +200,8 @@ inline internal::FieldGroup ParticleVector(
    internal::FieldGroup g;
    for (const auto &p : pvs)
    {
-      g.cols.push_back(std::make_shared<internal::VectorField>(
-                          *p, p->GetVDim(), p->GetOrdering()));
+      g.fields.push_back(std::make_shared<internal::ContainerField<
+                         mfem::Vector>>(*p, p->GetVDim(), p->GetOrdering()));
    }
    return g;
 }
@@ -361,9 +358,6 @@ protected:
    MPI_Comm comm;
    CrystalRouter *crystal_router = nullptr; // used by Redistribute()
 #endif // MFEM_USE_MPI
-
-   // Fix: UpdateID() is removed. Reason: it has no caller after the removal
-   // of the old transfer code.
 
    /** @brief Create a Particle object with the same spatial dimension,
     *  number of fields and field vdims, and number of tags as this ParticleSet.

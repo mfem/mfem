@@ -25,8 +25,6 @@ using namespace mfem;
 template <typename T>
 static void MoveToDevice(Array<T> &a, T poison)
 {
-   // Fix: get the host pointer before the move. Reason: GetData() is not
-   // valid while only the device copy is valid.
    T *h = a.GetData();
    a.GetMemory().UseDevice(true);
    a.ReadWrite();
@@ -38,8 +36,6 @@ static void MoveToDevice(Array<T> &a, T poison)
 
 static void MoveToDevice(Vector &v)
 {
-   // Fix: get the host pointer before the move. Reason: GetData() is not
-   // valid while only the device copy is valid.
    real_t *h = v.GetData();
    v.UseDevice(true);
    v.ReadWrite();
@@ -93,8 +89,6 @@ TEST_CASE("CrystalRouter device-resident fields",
       CR::ParticleVector(pv)
    });
 
-   // Fix: read through host pointers and a const reference. Reason: non-const
-   // operator[] is not valid while a device copy is valid.
    const unsigned long long *h_keys = keys.HostRead();
    const int *h_ai = ai.HostRead();
    const real_t *h_v = v.HostRead();
@@ -133,11 +127,12 @@ TEST_CASE("CrystalRouter device-resident fields",
 // expect[p] >= 0: old particle id; expect[p] = -k-1: arrival row k
 struct CrFillCase { std::vector<int> leaving, dst, tail, expect; int n_arr; };
 
-static CR::internal::ArrayField<int> CrWrap(Array<int> &a, int vd,
-                                            Ordering::Type o)
-{ return CR::internal::ArrayField<int>(a, vd, o); }
-static CR::internal::VectorField CrWrap(Vector &v, int vd, Ordering::Type o)
-{ return CR::internal::VectorField(v, vd, o); }
+static CR::internal::ContainerField<Array<int>> CrWrap(Array<int> &a, int vd,
+                                                       Ordering::Type o)
+{ return CR::internal::ContainerField<Array<int>>(a, vd, o); }
+static CR::internal::ContainerField<Vector> CrWrap(Vector &v, int vd,
+                                                   Ordering::Type o)
+{ return CR::internal::ContainerField<Vector>(v, vd, o); }
 static void CrMove(Array<int> &a) { MoveToDevice(a, -1); }
 static void CrMove(Vector &v) { MoveToDevice(v); }
 
@@ -172,8 +167,6 @@ static void CrRunColumnCases(int vdim, Ordering::Type ord)
             col.HostWrite()[j] = T(10*i + c);
          }
       }
-      // Fix: get the host pointer before the move. Reason: GetData() is not
-      // valid while a device copy is valid.
       const T *data_before = col.GetData();
       CrMove(col);
       auto f = CrWrap(col, vdim, ord);
@@ -307,8 +300,6 @@ static void CrDev(Vector &v)
 }
 
 // HostRead, skipped for a column with 0 entries
-// Fix: return the host pointer. Reason: the tests read through it, non-const
-// operator[] is not valid while a device copy is valid.
 template <typename T>
 static const T *CrHost(const Array<T> &a)
 { return a.Size() > 0 ? a.HostRead() : nullptr; }
@@ -367,8 +358,6 @@ TEST_CASE("CrystalRouter equal swap keeps columns in place",
    {
       rank_list[i] = i % 3 == 0 ? (rank + 1) % size : rank;
    }
-   // Fix: get the host pointers before the move, compare with CrHost().
-   // Reason: GetData() is not valid while a device copy is valid.
    const auto *pk = keys.GetData();
    const auto *pa = ai.GetData();
    const auto *pv = v.GetData();
@@ -418,8 +407,6 @@ TEST_CASE("CrystalRouter all particles stay",
    MakeColumns(n, keys, ai, v);
    Array<unsigned int> rank_list(n);
    rank_list = static_cast<unsigned int>(rank);
-   // Fix: get the host pointers before the move, compare with CrHost().
-   // Reason: GetData() is not valid while a device copy is valid.
    const auto *pk = keys.GetData();
    const auto *pa = ai.GetData();
    const auto *pv = v.GetData();
@@ -478,7 +465,6 @@ TEST_CASE("CrystalRouter mixed element sizes",
    });
 
    CrHost(ai); CrHost(v);
-   // Fix: read keys and tag through host pointers. Reason: see CrHost().
    const unsigned long long *h_keys = CrHost(keys);
    const int *h_tag = CrHost(tag);
    const int wrong = CrSum(CountWrong(keys, ai, v));
@@ -598,8 +584,6 @@ static int CountMisplaced(const Array<unsigned long long> &keys)
    return misplaced;
 }
 
-// Fix: test the index list after a device pack. Reason: Route() read
-// leaving_idx with operator[] while only the device copy was usable.
 TEST_CASE("CrystalRouter host index list after device pack",
           "[CrystalRouter][Parallel][GPU]")
 {
@@ -646,8 +630,6 @@ TEST_CASE("CrystalRouter host index list after device pack",
    CHECK(global == total);
 }
 
-// Fix: test a small send with arrivals after a large arrival. Reason: with no
-// buffer reset in Route(), call 2 faults on the debug device (-d debug).
 TEST_CASE("CrystalRouter reuse after a large arrival",
           "[CrystalRouter][Parallel][GPU]")
 {
@@ -703,8 +685,6 @@ TEST_CASE("CrystalRouter reuse after a large arrival",
    }
 }
 
-// Fix: test columns with capacity 0 that own no data. Reason: the check for
-// data ownership must still permit an empty default container.
 TEST_CASE("CrystalRouter empty default columns",
           "[CrystalRouter][Parallel][GPU]")
 {
@@ -746,8 +726,6 @@ TEST_CASE("CrystalRouter empty default columns",
    CHECK(global == total);
 }
 
-// Fix: test the input checks of the router. Reason: bad input was accepted
-// with no error.
 TEST_CASE("CrystalRouter rejects bad input",
           "[CrystalRouter][Parallel][GPU]")
 {
@@ -774,8 +752,6 @@ TEST_CASE("CrystalRouter rejects bad input",
                      ErrorException);
 
    // a size that is not a multiple of vdim
-   // Fix: use size 9. Reason: 9/2 is 4, the size of rank_list, so only the
-   // new size check can reject this input.
    Array<int> a9(9);
    a9 = 0;
    REQUIRE_THROWS_AS(router.Route(rank_list, {CR::Array(a9, 2)}),

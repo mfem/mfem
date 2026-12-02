@@ -40,8 +40,6 @@ using namespace mfem::common;
 
 // Count, per rank, how many local particles carry a target-rank tag equal to
 // this rank ("owned") vs. destined elsewhere.
-// Fix: return the global count of particles that are not on their target
-// rank (same value on all ranks). Reason: main needs it for the exit code.
 long long PrintRankCounts(const ParticleSet &pset);
 
 int main (int argc, char *argv[])
@@ -129,8 +127,6 @@ int main (int argc, char *argv[])
    }
    PrintRankCounts(pset);
 
-   // Fix: keep the global count before Redistribute(). Reason: a router that
-   // loses particles has no particle on a wrong rank, so the check passed.
    const ParticleSet::IDType n_before = pset.GetGlobalNParticles();
 
    // Redistribute using the native CrystalRouter (no GSLIB)
@@ -140,8 +136,6 @@ int main (int argc, char *argv[])
    {
       mfem::out << "\nPost-Redistribute:\n";
    }
-   // Fix: check the result and return 1 on failure. Reason: the miniapp
-   // always returned 0, so its test could not fail.
    const long long misplaced = PrintRankCounts(pset);
    const ParticleSet::IDType n_after = pset.GetGlobalNParticles();
    const bool pass = (misplaced == 0 && n_after == n_before);

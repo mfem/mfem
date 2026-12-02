@@ -192,8 +192,6 @@ template <typename T>
 static void MoveToDevice(Array<T> &a, T poison)
 {
    a.GetMemory().UseDevice(true);
-   // Fix: take the host pointer before the move to the device. Reason:
-   // GetData() fails a debug check when the host copy is not valid.
    T *h = a.GetData();
    a.ReadWrite();
    if (Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK))
@@ -205,8 +203,6 @@ static void MoveToDevice(Array<T> &a, T poison)
 static void MoveToDevice(Vector &v)
 {
    v.UseDevice(true);
-   // Fix: take the host pointer before the move to the device. Reason:
-   // GetData() fails a debug check when the host copy is not valid.
    real_t *h = v.GetData();
    v.ReadWrite();
    if (Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK))
@@ -270,8 +266,6 @@ void TestRedistributeNative(Ordering::Type ordering)
 
       CHECK(static_cast<int>(pset.GetGlobalNParticles()) == N);
 
-      // Fix: no manual sync; read tags and ids by HostRead() pointers. Reason:
-      // GetParticle() syncs now, and non-const operator[] fails a debug check.
       const int *h_tag = pset.Tag(target_tag).HostRead();
       int wrong_proc_count = 0;
       for (int i = 0; i < pset.GetNParticles(); i++)
@@ -333,8 +327,6 @@ static void RedistributeOnDevice(ParticleSet &pset)
    pset.Redistribute(rank_list);
 }
 
-// Fix: test for the host syncs in GetParticle(), SetParticle() and
-// AddParticles(). Reason: no test used them on device-only columns.
 TEST_CASE("ParticleSet accessors after device Redistribute",
           "[ParticleSet][Parallel][GPU]")
 {
@@ -407,8 +399,6 @@ TEST_CASE("ParticleSet accessors after device Redistribute",
    CHECK(h_ids[np] == next_id);
 }
 
-// Fix: test for the host sync of ids and tags in PrintCSV(). Reason: no test
-// printed columns that are valid only on the device.
 TEST_CASE("ParticleSet PrintCSV after device Redistribute",
           "[ParticleSet][Parallel][GPU]")
 {
@@ -462,8 +452,6 @@ TEST_CASE("ParticleSet PrintCSV after device Redistribute",
    }
 }
 
-// Fix: test for the router check in Redistribute(). Reason: a serial
-// ParticleSet has no router, and the old code used a null pointer.
 TEST_CASE("ParticleSet Redistribute needs an MPI constructor",
           "[ParticleSet][Parallel][GPU]")
 {

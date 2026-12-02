@@ -41,12 +41,10 @@ void CrystalRouter::Route(
    std::vector<CR::internal::Field*> fields;
    for (const auto &g : field_groups)
    {
-      for (const auto &f : g.cols) { fields.push_back(f.get()); }
+      for (const auto &f : g.fields) { fields.push_back(f.get()); }
    }
    for (std::size_t i = 0; i < fields.size(); i++)
    {
-      // Fix: reject a container that does not own its data. Reason: Swap()
-      // in Unpack() detaches an alias from its base with no error.
       MFEM_VERIFY(fields[i]->OwnsData(),
                   "CrystalRouter: field " << i << " does not own its data, "
                   "an alias or a MakeRef() view cannot be routed");
@@ -56,11 +54,11 @@ void CrystalRouter::Route(
                   << rank_list.Size());
    }
 
-   // row layout: columns (aligned), destination rank, padding
+   // particle layout: fields (aligned), destination rank, padding
    auto align_up = [](std::size_t x, std::size_t a)
    { return (x + a - 1) / a * a; };
    std::vector<std::size_t> off(fields.size());
-   // starts at 8: a row must be a whole number of the 8-byte words of buf
+   // starts at 8: a particle must be a whole number of the 8-byte words of buf
    std::size_t pos = 0, max_align = sizeof(std::uint64_t);
    for (std::size_t k = 0; k < fields.size(); k++)
    {
@@ -79,8 +77,6 @@ void CrystalRouter::Route(
    Array<int> leaving_idx;
    for (int i = 0; i < n; i++)
    {
-      // Fix: check each destination rank. Reason: a rank >= nprocs moved to
-      // the last rank with no error.
       MFEM_VERIFY(h_ranks[i] < (unsigned int)nprocs,
                   "CrystalRouter: rank_list[" << i << "] = " << h_ranks[i]
                   << " is not a valid rank, the number of ranks is "
@@ -92,7 +88,7 @@ void CrystalRouter::Route(
    bool any_dev = false;
    for (const auto *f : fields) { any_dev = any_dev || f->OnDevice(); }
 
-   // pack the leaving rows
+   // pack the leaving particles
    buf.SetSize(0);
    const std::size_t words =
       (std::size_t)n_leave * stride / sizeof(std::uint64_t);
@@ -100,8 +96,6 @@ void CrystalRouter::Route(
                "CrystalRouter send buffer exceeds Array size limit");
    buf.SetSize((int)words);
 
-   // Fix: read leaving_idx through a host pointer after the packs. Reason: a
-   // device Pack() calls leaving_idx.Read(true), so operator[] is not valid.
    const int *h_leaving = nullptr;
    if (n_leave > 0)
    {
@@ -133,15 +127,13 @@ void CrystalRouter::Route(
       }
    }
 
-   // Fix: make the MPI row type directly before its use. Reason: an input
-   // check that fails before this point must not leak the type.
-   MPI_Datatype row_t;
-   MPI_Type_contiguous((int)stride, MPI_BYTE, &row_t);
-   MPI_Type_commit(&row_t);
+   MPI_Datatype particle_t;
+   MPI_Type_contiguous((int)stride, MPI_BYTE, &particle_t);
+   MPI_Type_commit(&particle_t);
 
    // route: afterwards buf holds the n_arr arrivals
-   const int n_arr = RouteInternal(n_leave, stride, hdr, row_t);
-   MPI_Type_free(&row_t);
+   const int n_arr = RouteInternal(n_leave, stride, hdr, particle_t);
+   MPI_Type_free(&particle_t);
 
    // nothing left or arrived: fields are already correct
    if (n_leave == 0 && n_arr == 0)
@@ -170,7 +162,7 @@ void CrystalRouter::Route(
    MFEM_ASSERT(dst.Size() == n_arr + tail.Size(),
                "CrystalRouter: bad fill list");
 
-   // unpack: host columns first, then device columns
+   // unpack: host containers first, then device containers
    const char *h =
       n_arr > 0 ? reinterpret_cast<const char*>(buf.HostRead()) : nullptr;
    for (std::size_t j = 0; j < fields.size(); j++)
@@ -198,8 +190,6 @@ void CrystalRouter::Route(
 
 // PRIVATE METHODS
 
-// Fix: reset buf at each exit of Route(). Reason: the debug device keeps the
-// host pages protected after Read(true), and the device copy stayed allocated.
 void CrystalRouter::ResetBuffer()
 {
    // while the size is that of the last device read: all pages become usable
@@ -215,16 +205,16 @@ void CrystalRouter::ResetBuffer()
 /** @details Recursive halving over the ranks. In each round:
     -# The group is split at @c bh = @c bl + ceil(n/2). Ranks below @c bh are
        the lower half.
-    -# Move() puts the rows whose destination is in the other half at the end
-       of #buf
+    -# Move() puts the particles whose destination is in the other half at the
+       end of #buf
     -# Exchange() sends them to the partner @c targ, the mirror rank in the
-       other half, and appends the rows it receives
+       other half, and appends the particles it receives
     -# Each rank continues in its own half
 
-    @c n here is the number of ranks in the group. The number of rows is
-    @a nrows. */
-int CrystalRouter::RouteInternal(int nrows, std::size_t stride,
-                                 std::size_t hdr, MPI_Datatype row_t)
+    @c n here is the number of ranks in the group. The number of particles is
+    @a nparticles. */
+int CrystalRouter::RouteInternal(int nparticles, std::size_t stride,
+                                 std::size_t hdr, MPI_Datatype particle_t)
 {
    uint32_t bl = 0, bh, nl;
    uint32_t id = rank, n = nprocs;
@@ -237,7 +227,7 @@ int CrystalRouter::RouteInternal(int nrows, std::size_t stride,
       nl = (n+1)/2;
       bh = bl + nl;
       send_hi = (id < bh);
-      const int nkeep = Move(nrows, stride, hdr, bh, send_hi);
+      const int nkeep = Move(nparticles, stride, hdr, bh, send_hi);
 
       recvn = 1, targ = n-1-(id-bl)+bl;
       if (id == targ)
@@ -250,8 +240,8 @@ int CrystalRouter::RouteInternal(int nrows, std::size_t stride,
          recvn = 2;
       }
 
-      nrows = Exchange(nkeep, nrows - nkeep, stride, row_t, targ, recvn,
-                       msg_tag);
+      nparticles = Exchange(nkeep, nparticles - nkeep, stride, particle_t,
+                            targ, recvn, msg_tag);
 
       if (id < bh)
       {
@@ -264,17 +254,17 @@ int CrystalRouter::RouteInternal(int nrows, std::size_t stride,
       }
       msg_tag += 2;
    }
-   return nrows;
+   return nparticles;
 }
 
-/** @details Two-pointer partition of the rows of #buf, on the host. Each
-    row ends with its destination rank at byte @a hdr. Rows that stay move to
-    the front, rows that leave move to the end. The order inside each part is
-    not kept. */
-int CrystalRouter::Move(int nrows, std::size_t stride, std::size_t hdr,
+/** @details Two-pointer partition of the packed particles of #buf, on the
+    host. Each packed particle ends with its destination rank at byte @a hdr.
+    Particles that stay move to the front, particles that leave move to the end.
+    The order inside each part is not kept. */
+int CrystalRouter::Move(int nparticles, std::size_t stride, std::size_t hdr,
                         unsigned int cutoff, bool send_hi)
 {
-   if (nrows == 0) { return 0; }
+   if (nparticles == 0) { return 0; }
    char *b = reinterpret_cast<char*>(buf.HostReadWrite());
    auto sends = [&](int i)
    {
@@ -282,7 +272,7 @@ int CrystalRouter::Move(int nrows, std::size_t stride, std::size_t hdr,
       std::memcpy(&r, b + (std::size_t)i * stride + hdr, sizeof r);
       return send_hi ? r >= cutoff : r < cutoff;
    };
-   int lo = 0, hi = nrows;   // [0,lo) keep, [hi,nrows) send
+   int lo = 0, hi = nparticles;   // [0,lo) keep, [hi,nparticles) send
    while (true)
    {
       while (lo < hi && !sends(lo)) { lo++; }
@@ -297,15 +287,17 @@ int CrystalRouter::Move(int nrows, std::size_t stride, std::size_t hdr,
 }
 
 /** @details
-    -# Exchange the row counts (tag @a msg_tag)
-    -# Resize #buf to hold the kept, sent and received rows
-    -# Exchange the rows (tag @a msg_tag + 1), second receive from rank - 1
-       when @a recvn is 2. The sent rows are read from the rows after the kept
-       rows, the received rows are written after the sent rows.
-    -# Move the last received rows over the sent rows, then shrink #buf to the
-       kept and received rows. The received rows now follow the kept rows. */
+    -# Exchange the particle counts (tag @a msg_tag)
+    -# Resize #buf to hold the kept, sent and received particles
+    -# Exchange the particles (tag @a msg_tag + 1), second receive from rank - 1
+       when @a recvn is 2. The sent particles are read from the particles after
+       the kept particles, the received particles are written after the sent
+       particles.
+    -# Move the last received particles over the sent particles, then shrink
+       #buf to the kept and received particles. The received particles now
+       follow the kept particles. */
 int CrystalRouter::Exchange(int nkeep, int nsend, std::size_t stride,
-                            MPI_Datatype row_t, int target, int recvn,
+                            MPI_Datatype particle_t, int target, int recvn,
                             int msg_tag)
 {
    // exchange counts
@@ -337,20 +329,20 @@ int CrystalRouter::Exchange(int nkeep, int nsend, std::size_t stride,
    char *send = b ? b + (std::size_t)nkeep * stride : nullptr;
    char *recv = b ? send + (std::size_t)nsend * stride : nullptr;
 
-   // exchange rows (counts are in rows of type row_t)
+   // exchange particles (counts are in particles of type particle_t)
    if (recvn >= 1)
    {
-      MPI_Irecv(recv, count[0], row_t, target, msg_tag+1, comm, &reqs[1]);
+      MPI_Irecv(recv, count[0], particle_t, target, msg_tag+1, comm, &reqs[1]);
    }
    if (recvn == 2)
    {
       MPI_Irecv(recv ? recv + (std::size_t)count[0] * stride : nullptr,
-                count[1], row_t, rank - 1, msg_tag+1, comm, &reqs[2]);
+                count[1], particle_t, rank - 1, msg_tag+1, comm, &reqs[2]);
    }
-   MPI_Isend(send, nsend, row_t, target, msg_tag+1, comm, &reqs[0]);
+   MPI_Isend(send, nsend, particle_t, target, msg_tag+1, comm, &reqs[0]);
    MPI_Waitall(recvn+1, reqs, MPI_STATUSES_IGNORE);
 
-   // move received rows over the sent rows
+   // move received particles over the sent particles
    const int m = std::min(nsend, nrecv);
    if (m > 0)
    {
