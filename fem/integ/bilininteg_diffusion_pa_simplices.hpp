@@ -464,8 +464,9 @@ inline void SmemPADiffusionApplyTriangle(const int NE,
       }
       MFEM_SYNC_THREAD;
 
-      // compute F2 from AAD algorithm and atomically accumulate into Y.
-      // Multiple (a1, a2) threads write to overlapping entries of Y.
+      // compute F2 from AAD algorithm. Multiple (a1, a2) threads contribute
+      // to the same entry of Y, so stage F2 in the now unused QQ0 and QQ1 and
+      // gather per dof below, which avoids atomics (fixed summation order).
       MFEM_FOREACH_THREAD_DIRECT(a1, x, D1D - 1)
       {
          MFEM_UNROLL(D1D == 1 ? 1 : D1D - 1)
@@ -480,10 +481,21 @@ inline void SmemPADiffusionApplyTriangle(const int NE,
                u += DQ0[a1][i2] * Gai;
                v += DQ1[a1][i2] * Gai;
             }
+            QQ0[a1][a2] = u;
+            QQ1[a1][a2] = v;
+         }
+      }
+      MFEM_SYNC_THREAD;
 
-            AtomicAdd(Y(ij_to_index(D1D, a2, a1 + 1), e), p2 * u);
-            AtomicAdd(Y(ij_to_index(D1D, a2 + 1, a1), e), p2 * v);
-            AtomicAdd(Y(ij_to_index(D1D, a2, a1), e), -p2 * (u + v));
+      MFEM_FOREACH_THREAD_DIRECT(a1, x, D1D)
+      {
+         for (int a2 = 0; a2 < D1D - a1; ++a2)
+         {
+            real_t s = 0.0;
+            if (a1 > 0) { s += QQ0[a1 - 1][a2]; }
+            if (a2 > 0) { s += QQ1[a1][a2 - 1]; }
+            if (a1 + a2 < D1D - 1) { s -= QQ0[a1][a2] + QQ1[a1][a2]; }
+            Y(ij_to_index(D1D, a2, a1), e) += p2 * s;
          }
       }
    });
@@ -1143,8 +1155,9 @@ inline void SmemPADiffusionApplyTetrahedron(const int NE,
       }
       MFEM_SYNC_THREAD;
 
-      // Step 6: contract in third index, atomically accumulate into Y.
-      // Read QDD into private registers, then atomically add to device Y.
+      // Step 6: contract in third index. Multiple threads contribute to the
+      // same entry of y, so stage the result in the thread's own, already
+      // consumed, QDD slots and gather per dof below (no atomics).
       {
          real_t us[Q1D], vs[Q1D], ws[Q1D];
          MFEM_FOREACH_THREAD_DIRECT(a1, y, D1D - 1)
@@ -1174,12 +1187,30 @@ inline void SmemPADiffusionApplyTetrahedron(const int NE,
                      w += ws[i3] * Gai;
                   }
 
-                  AtomicAdd(y(ijk_to_index(D1D, a1, a2, a3), e),
-                            -p2 * (u + v + w));
-                  AtomicAdd(y(ijk_to_index(D1D, a1 + 1, a2, a3), e), p2 * u);
-                  AtomicAdd(y(ijk_to_index(D1D, a1, a2 + 1, a3), e), p2 * v);
-                  AtomicAdd(y(ijk_to_index(D1D, a1, a2, a3 + 1), e), p2 * w);
+                  QDD0[a1][a2][a3] = u;
+                  QDD1[a1][a2][a3] = v;
+                  QDD2[a1][a2][a3] = w;
                }
+            }
+         }
+      }
+      MFEM_SYNC_THREAD;
+
+      MFEM_FOREACH_THREAD_DIRECT(a1, y, D1D)
+      {
+         MFEM_FOREACH_THREAD_DIRECT(a2, x, D1D - a1)
+         {
+            for (int a3 = 0; a3 < D1D - a1 - a2; ++a3)
+            {
+               real_t s = 0.0;
+               if (a1 > 0) { s += QDD0[a1 - 1][a2][a3]; }
+               if (a2 > 0) { s += QDD1[a1][a2 - 1][a3]; }
+               if (a3 > 0) { s += QDD2[a1][a2][a3 - 1]; }
+               if (a1 + a2 + a3 < D1D - 1)
+               {
+                  s -= QDD0[a1][a2][a3] + QDD1[a1][a2][a3] + QDD2[a1][a2][a3];
+               }
+               y(ijk_to_index(D1D, a1, a2, a3), e) += p2 * s;
             }
          }
       }
