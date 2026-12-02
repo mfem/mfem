@@ -30,17 +30,17 @@ static inline void seed_shadow_column(const int gnqp_local,
    });
 }
 
+// Stores the tangents of all outputs in the cache column col and zeroes the
+// seed of that column.
 // nvcc does not allow extended host/device lambdas inside generic lambdas.
-template<bool reset_shadow>
+template<size_t noutputs>
 static void store_cache_columns(const int gnqp_local,
                                 const int num_qp_local,
                                 const int trial_vdim_local,
                                 const int total_trial_op_dim_local,
                                 const int residual_size_local,
-                                const int test_vdim_o,
-                                const int test_op_dim_o,
-                                const int yq_out_size,
-                                const int out_offset_o,
+                                const std::array<int, noutputs> out_vdim,
+                                const std::array<int, noutputs> out_op_dim,
                                 const int col,
                                 const int *d_entities,
                                 const real_t *yq_d,
@@ -49,27 +49,30 @@ static void store_cache_columns(const int gnqp_local,
                                 const int c_shadow,
                                 const int input_size_s)
 {
-   // The cache is (q, cache_idx, e) with the quadrature index
-   // fastest, so gq is the fastest-varying thread index to keep
-   // the stores coalesced.
-   mfem::forall(gnqp_local * yq_out_size, [=] MFEM_HOST_DEVICE(int idx)
+   mfem::forall(gnqp_local, [=] MFEM_HOST_DEVICE(int gq)
    {
-      const int gq       = idx % gnqp_local;
-      const int c_out    = idx / gnqp_local;
+      // One thread per point gq, looping over the components of all outputs.
+      // The cache is (q, cache_idx, e), so adjacent threads store adjacent q.
       const int q        = gq % num_qp_local;
       const int entity   = d_entities[gq / num_qp_local];
-      const int out_comp = out_offset_o +
-                           (c_out % test_vdim_o) * test_op_dim_o +
-                           c_out / test_vdim_o;
-      const int cache_idx =
-         out_comp * trial_vdim_local * total_trial_op_dim_local + col;
-      cache_d[q + num_qp_local *
-                (cache_idx + residual_size_local * entity)] =
-                 yq_d[c_out + yq_out_size * gq];
-      if (reset_shadow && c_out == 0)
+      int out_offset = 0;
+      for (size_t o = 0; o < noutputs; o++)
       {
-         shadow_ptr[c_shadow + input_size_s * gq] = 0.0;
+         const int yq_out_size = out_vdim[o] * out_op_dim[o];
+         for (int c_out = 0; c_out < yq_out_size; c_out++)
+         {
+            const int out_comp = out_offset +
+                                 (c_out % out_vdim[o]) * out_op_dim[o] +
+                                 c_out / out_vdim[o];
+            const int cache_idx =
+               out_comp * trial_vdim_local * total_trial_op_dim_local + col;
+            cache_d[q + num_qp_local *
+                      (cache_idx + residual_size_local * entity)] =
+                       yq_d[gnqp_local * out_offset + c_out + yq_out_size * gq];
+         }
+         out_offset += yq_out_size;
       }
+      shadow_ptr[c_shadow + input_size_s * gq] = 0.0;
    });
 }
 
@@ -300,22 +303,14 @@ struct DerivativeSetup
 
                // Write yq into the cache column
                const int col = c_offset + c_shadow;
-               int out_offset = 0;
-               constexpr_for<0, noutputs>([&](auto o)
-               {
-                  const int test_vdim_o   = out_vdim[o];
-                  const int test_op_dim_o = out_op_dim[o];
-                  const int yq_out_size   = test_vdim_o * test_op_dim_o;
-                  const int out_offset_o  = out_offset;
-                  const real_t *yq_d      = yq.GetBlock(o.value).Read();
-
-                  store_cache_columns<o.value == 0>(
-                     gnqp_local, num_qp_local, trial_vdim_local,
-                     total_trial_op_dim_local, residual_size_local,
-                     test_vdim_o, test_op_dim_o, yq_out_size, out_offset_o,
-                     col, d_entities, yq_d, cache_d, shadow_ptr, c_shadow, input_size_s);
-                  out_offset += yq_out_size;
-               });
+               // The blocks of yq are contiguous so we can sync and
+               // pass the contiguous data to the cache writer.
+               yq.SyncFromBlocks();
+               store_cache_columns(
+                  gnqp_local, num_qp_local, trial_vdim_local,
+                  total_trial_op_dim_local, residual_size_local, out_vdim,
+                  out_op_dim, col, d_entities, yq.Read(), cache_d, shadow_ptr,
+                  c_shadow, input_size_s);
             }
             c_offset += input_size_s;
          });
