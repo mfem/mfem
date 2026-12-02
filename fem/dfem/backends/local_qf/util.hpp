@@ -17,6 +17,7 @@
 #include "../../integrator_ctx.hpp"
 #include "../../util.hpp"
 #include "../../entity_utils.hpp"
+#include "../util.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1297,6 +1298,11 @@ struct QpCacheLayout
          else { return ParamExtent<slot, 1>(); }
       }
    }
+
+   /// Which inputs depend on the derivative, see StaticInputDep().
+   static constexpr auto input_activity =
+      detail::make_activity_map<static_cast<std::size_t>(derivative_id)>(
+         inputs_t {});
 
    template <std::size_t input_slot>
    static constexpr bool StaticInputDep()

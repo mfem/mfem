@@ -41,7 +41,8 @@ using action_t =
 // of the qfunction and shadow qfunction pointers (to manage scratch variables) for the derivative action.
 struct derivative_setup_t
 {
-   using apply_t = std::function<void(const std::vector<Vector *> &)>;
+   using apply_t = std::function<void(const std::vector<Vector *> &,
+                                      std::vector<Vector> &)>;
 
    derivative_setup_t() = default;
 
@@ -50,7 +51,11 @@ struct derivative_setup_t
                                             std::decay_t<func_t>, derivative_setup_t>>>
                                          derivative_setup_t(func_t &&func) : apply(std::forward<func_t>(func)) { }
 
-   void operator()(const std::vector<Vector *> &xe) const { apply(xe); }
+   void operator()(const std::vector<Vector *> &xe,
+                   std::vector<Vector> &qp_caches) const
+   {
+      apply(xe, qp_caches);
+   }
 
    template <typename qfunc_t>
    qfunc_t *GetQFunction() const
@@ -77,7 +82,8 @@ struct derivative_action_t
 {
    using apply_t = std::function<void(const std::vector<Vector *> &,
                                       const Vector *,
-                                      std::vector<Vector *> &)>;
+                                      std::vector<Vector *> &,
+                                      const std::vector<Vector> &)>;
 
    derivative_action_t() = default;
 
@@ -88,9 +94,10 @@ struct derivative_action_t
 
    void operator()(const std::vector<Vector *> &xe,
                    const Vector *de,
-                   std::vector<Vector *> &ye) const
+                   std::vector<Vector *> &ye,
+                   const std::vector<Vector> &qp_caches) const
    {
-      apply(xe, de, ye);
+      apply(xe, de, ye, qp_caches);
    }
 
    template <typename qfunc_t>
@@ -111,6 +118,14 @@ struct derivative_action_t
    std::function<void *()> qfunc_shadow;
 };
 
+/// @brief Type alias for a function that applies the transpose of a
+/// derivative, with one direction L-vector per output field
+using derivative_transpose_t =
+   std::function<void(const std::vector<Vector *> &,
+                      const std::vector<Vector *> &,
+                      std::vector<Vector *> &,
+                      const std::vector<Vector> &)>;
+
 /// @brief Type alias for a function that adds the entity matrices of the row
 /// blocks of a derivative operator, see detail::EntityMatrices
 ///
@@ -118,14 +133,16 @@ struct derivative_action_t
 /// column, one row block per output field, so the callback adds to a vector
 /// indexed by position in the operator's output FieldDescriptors.
 using assemble_entity_matrices_callback_t =
-   std::function<void(std::vector<detail::EntityMatrices> &)>;
+   std::function<void(std::vector<detail::EntityMatrices> &,
+                      const std::vector<Vector> &)>;
 
 /// @brief Type alias for a function that assembles the diagonal of one row
 /// block of a derivative operator into an E-vector
 ///
 /// The first argument names the output (test) field whose row block is wanted;
 /// only a square block has a diagonal at all.
-using assemble_diagonal_callback_t = std::function<void(int, Vector &)>;
+using assemble_diagonal_callback_t =
+   std::function<void(int, Vector &, const std::vector<Vector> &)>;
 
 /// @brief Type alias for a function that applies the appropriate restriction to
 /// the solution and parameters
@@ -147,6 +164,7 @@ using DerivativeMap = std::map<key_t, std::vector<entry_t>>;
 /// @name Derivative maps keyed by the ID of the field being differentiated.
 ///@{
 using DerivativeActionMap = DerivativeMap<size_t, derivative_action_t>;
+using DerivativeTransposeMap = DerivativeMap<size_t, derivative_transpose_t>;
 using DerivativeSetupMap = DerivativeMap<size_t, derivative_setup_t>;
 using DerivativeFieldMap = DerivativeMap<size_t, FieldDescriptor>;
 using SparseAssemblyMap =
@@ -158,6 +176,8 @@ using DiagonalAssemblyMap = DerivativeMap<size_t, assemble_diagonal_callback_t>;
 ///@{
 using SecondDerivativeActionMap =
    DerivativeMap<second_derivative_key_t, derivative_action_t>;
+using SecondDerivativeTransposeMap =
+   DerivativeMap<second_derivative_key_t, derivative_transpose_t>;
 using SecondDerivativeSetupMap =
    DerivativeMap<second_derivative_key_t, derivative_setup_t>;
 using SecondDerivativeFieldMap =
@@ -239,15 +259,23 @@ struct OperatorCallbacks
    second_derivative_kernels;
    ///@}
 
+   /// @name Quadrature point cache slots
+   /// The QpCachePool slot of each integrator whose derivative uses a cache.
+   ///@{
+   DerivativeMap<size_t, size_t> derivative_cache_slots;
+   DerivativeMap<second_derivative_key_t, size_t>
+   second_derivative_cache_slots;
+   ///@}
+
    DerivativeSetupMap derivative_setup;
    DerivativeActionMap derivative_action;
    DerivativeActionMap derivative_apply;
-   DerivativeActionMap derivative_transpose;
+   DerivativeTransposeMap derivative_transpose;
 
    SecondDerivativeSetupMap second_derivative_setup;
    SecondDerivativeActionMap second_derivative_action;
    SecondDerivativeActionMap second_derivative_apply;
-   SecondDerivativeActionMap second_derivative_transpose;
+   SecondDerivativeTransposeMap second_derivative_transpose;
 
    SparseAssemblyMap derivative_assemble_sparse;
    DiagonalAssemblyMap derivative_assemble_diagonal;
@@ -259,10 +287,14 @@ struct OperatorCallbacks
    {
       return derivative_kernels;
    }
+   const DerivativeMap<size_t, size_t> &CacheSlots(size_t) const
+   {
+      return derivative_cache_slots;
+   }
    const DerivativeSetupMap &Setup(size_t) const { return derivative_setup; }
    const DerivativeActionMap &Action(size_t) const { return derivative_action; }
    const DerivativeActionMap &Apply(size_t) const { return derivative_apply; }
-   const DerivativeActionMap &Transpose(size_t) const
+   const DerivativeTransposeMap &Transpose(size_t) const
    {
       return derivative_transpose;
    }
@@ -280,6 +312,11 @@ struct OperatorCallbacks
    {
       return second_derivative_kernels;
    }
+   const DerivativeMap<second_derivative_key_t, size_t> &CacheSlots(
+      const second_derivative_key_t &) const
+   {
+      return second_derivative_cache_slots;
+   }
    const SecondDerivativeSetupMap &Setup(const second_derivative_key_t &) const
    {
       return second_derivative_setup;
@@ -292,7 +329,7 @@ struct OperatorCallbacks
    {
       return second_derivative_apply;
    }
-   const SecondDerivativeActionMap &Transpose(
+   const SecondDerivativeTransposeMap &Transpose(
       const second_derivative_key_t &) const
    {
       return second_derivative_transpose;
@@ -315,7 +352,7 @@ struct DerivativeCallbacks
 {
    /// The direct derivative actions, or the cached apply if it was requested.
    std::vector<derivative_action_t> actions;
-   std::vector<derivative_action_t> transpose;
+   std::vector<derivative_transpose_t> transpose;
    std::vector<derivative_setup_t> setup;
    std::vector<assemble_entity_matrices_callback_t> assemble_sparse;
    /// The entity matrices that the assemble_sparse callbacks add to, kept
@@ -324,6 +361,8 @@ struct DerivativeCallbacks
    std::vector<assemble_diagonal_callback_t> assemble_diagonal;
    /// The DerivativeKernels of each integrator that registered the derivative.
    std::vector<DerivativeKernels> kernels;
+   /// The QpCachePool slots of the integrators whose derivative uses a cache.
+   std::vector<size_t> cache_slots;
 };
 
 template <typename map_t>
@@ -375,6 +414,7 @@ DerivativeIntegrators MakeDerivativeIntegrators(
    callbacks.actions =
       FindOrEmpty(cached_apply ? c.Apply(key) : c.Action(key), key);
    callbacks.kernels = FindOrEmpty(c.Kernels(key), key);
+   callbacks.cache_slots = FindOrEmpty(c.CacheSlots(key), key);
    callbacks.transpose = FindOrEmpty(c.Transpose(key), key);
    callbacks.assemble_sparse = FindOrEmpty(c.AssembleSparse(key), key);
    callbacks.assemble_diagonal = FindOrEmpty(c.AssembleDiagonal(key), key);
@@ -443,6 +483,72 @@ inline HypreParMatrix *ParallelAssembleBlock(
               trial_fes.Dof_TrueDof_Matrix());
 }
 
+/// @brief Pool of quadrature point caches for the derivatives
+/// of a DifferentiableOperator.
+///
+/// Motivation:
+/// - Derivatives with respect to the same field at different states must not
+///   share a cache, so each DerivativeOperator owns its caches.
+/// - Allocating them in every DerivativeOperator would allocate at every
+///   GetDerivative(), e.g. every Newton step; the pool reuses the caches of
+///   destroyed derivatives instead.
+///
+/// Mechanism:
+/// - One slot per integrator and registered derivative that uses a cache.
+/// - Each DerivativeOperator owns one cache per slot it uses.
+/// - Each slot keeps at most one spare: a cache no derivative holds.
+///
+///   cache <-- Take(slot)    at the first cached use
+///   cache --> Return(slot)  on destruction: kept as spare, or freed
+///
+/// Ownership: the DifferentiableOperator owns the pool through a
+/// std::shared_ptr, its derivatives observe it through a std::weak_ptr. A
+/// derivative destroyed after its operator frees its caches instead.
+class QpCachePool
+{
+public:
+
+   /// Add a vector to the pool and return its index.
+   size_t AddSlot()
+   {
+      pool.emplace_back();
+      return pool.size() - 1;
+   }
+
+   /// The number of slots.
+   size_t NumSlots() const { return pool.size(); }
+
+   /// Move spare in QpCachePool(slot) --> cache
+   /// @param slot The index of the slot to take the cache from.
+   /// @param cache The vector to fill with the spare from the pool. It must be empty.
+   void Take(size_t slot, Vector &cache)
+   {
+      MFEM_ASSERT(slot < pool.size(), "invalid qp cache slot " << slot);
+      MFEM_ASSERT(cache.Size() == 0, "the qp cache to fill is not empty");
+      cache.Swap(pool[slot]);
+   }
+
+   /// Return vector pool <--- cache
+   /// @param slot The index of the slot to return the cache to.
+   /// @param cache The vector to return to the pool. It will be emptied.
+   /// @note If the slot already has a spare, the cache will be destroyed.
+   void Return(size_t slot, Vector &cache)
+   {
+      MFEM_ASSERT(slot < pool.size(), "invalid qp cache slot " << slot);
+      if (pool[slot].Size() == 0) { pool[slot].Swap(cache); }
+      cache.Destroy();
+   }
+
+   /// Free the spares. The caches held by derivatives are not affected.
+   void ReleaseSpares()
+   {
+      for (Vector &spare : pool) { spare.Destroy(); }
+   }
+
+private:
+   std::vector<Vector> pool;
+};
+
 } // namespace detail
 
 /// Class representing the derivative (Jacobian) operator of a
@@ -462,7 +568,7 @@ inline HypreParMatrix *ParallelAssembleBlock(
 class DerivativeOperator : public Operator
 {
 public:
-   /// Constructor for the DerivativeOperator class.
+   /// Stateless constructor for derivatives that only read their qp caches.
    ///
    /// This is usually not called directly from a user. A DifferentiableOperator
    /// calls this constructor when using
@@ -473,16 +579,24 @@ public:
    /// operator this is the derivative of, with the callbacks of the derivative
    /// @a key (see detail::MakeDerivativeIntegrators()). @a copy_used_outputs if
    /// the derivative has the same output fields as that operator.
-   template <typename key_t, typename vector_t>
+   ///
+   /// @a qp_cache_pool is the pool of that operator, see detail::QpCachePool.
+   ///
+   /// This constructor captures no state. It does the setup common to every
+   /// derivative (integrators, qp cache slots and work buffers).
+   /// Makes it easier to build a derivative whose qp caches are filled by its
+   /// creator, e.g. (needed for the collective GetDerivatives).
+   /// The stateful constructor below delegates to it and adds the state.
+   template <typename key_t>
    DerivativeOperator(
       const int &height,
       const int &width,
       const detail::OperatorIntegrators &domain_parent,
       const detail::OperatorIntegrators &boundary_parent,
+      std::shared_ptr<detail::QpCachePool> qp_cache_pool,
       const key_t &key,
       bool copy_used_outputs,
       const FieldDescriptor &direction,
-      const vector_t &x,
       const std::vector<FieldDescriptor> &infds,
       const std::vector<FieldDescriptor> &outfds,
       const bool lvector_mode = false,
@@ -498,44 +612,108 @@ public:
       boundary_integrators(detail::MakeDerivativeIntegrators(
                               boundary_parent, key, cached_apply, outfds.size(),
                               copy_used_outputs)),
+      qp_cache_pool(qp_cache_pool), // Converting-constructor from shared_ptr
+      qp_caches(qp_cache_pool->NumSlots()),
       direction(direction),
       lvector_mode(lvector_mode),
       functional_gradient(functional_gradient),
       cached_apply(cached_apply)
    {
-      // The cached apply was asked for explicitly, so a missing one is an
-      // error here. A missing direct action is only an error in Mult(), as
-      // the derivative may be only transposed or assembled.
-      if (cached_apply)
-      {
-         MFEM_VERIFY(!functional_gradient,
-                     name << " is the gradient of a functional, which has "
-                           "no cached apply; drop use_cached_setup");
-         VerifyKernel(DerivativeKernels::Apply,
-                      "; either add it to all of them or drop "
-                      "use_cached_setup to use the direct action");
-      }
+      // A missing cached apply or direct action is only an error in Mult(),
+      // as the derivative may be only transposed or assembled.
+      MFEM_VERIFY(!(cached_apply && functional_gradient),
+                  name << " is the gradient of a functional, which has "
+                  "no cached apply; drop use_cached_setup");
       daction_l.resize(outfds.size());
+
+      // Null-initialised: allocated below for the registered kernels.
+      transpose_result_l.resize(infds.size(), nullptr);
+      transpose_direction_l.resize(outfds.size(), nullptr);
+
+      // The transposes only write the result of the differentiated input.
+      const size_t deriv_idx = FindIdx(direction.id, infds);
+      for (auto *k : AllIntegrators()) { k->ev.MarkResult(deriv_idx); }
+
+      // Determine if any actions or transposes are registered
+      // and zero the corresponding E-vectors if needed
+      bool has_actions = false, has_transpose = false;
+      for (auto *k : AllIntegrators())
+      {
+         if (!k->callbacks.actions.empty())
+         {
+            has_actions = true;
+            k->ev.ZeroOutputs(outfds);
+         }
+         if (!k->callbacks.transpose.empty())
+         {
+            has_transpose = true;
+            k->ev.ZeroInputResults(infds);
+         }
+      }
+
+      // Allocate working storage for the actions and transposes
+      // This ensures that on first Mult/MultTranspose the call is warm
+      if (has_actions && !lvector_mode)
+      {
+         direction_l.SetSize(GetVSize(direction));
+         direction_l.UseDevice(true);
+         direction_l.Write();
+         detail::TransposeOutputs(AllIntegrators(),
+                                  &detail::DerivativeCallbacks::actions,
+                                  outfds, daction_l);
+      }
+
+      if (has_transpose)
+      {
+         // Under LVECTOR the directions alias the input, see MultTranspose().
+         for (size_t i = 0; i < outfds.size(); i++)
+         {
+            transpose_direction_l[i] =
+               new Vector(lvector_mode ? 0 : GetVSize(outfds[i]));
+            transpose_direction_l[i]->UseDevice(true);
+            transpose_direction_l[i]->Write();
+         }
+
+         if (!lvector_mode)
+         {
+            detail::TransposeInputResults(
+               AllIntegrators(), &detail::DerivativeCallbacks::transpose,
+               infds, transpose_result_l);
+         }
+      }
+   }
+
+   /// Stateful constructor: like the one above, for the derivative at the
+   /// state @a x, which it captures for the direct action and for the setup
+   /// of its qp caches on first use.
+   template <typename key_t, typename vector_t>
+   DerivativeOperator(
+      const int &height,
+      const int &width,
+      const detail::OperatorIntegrators &domain_parent,
+      const detail::OperatorIntegrators &boundary_parent,
+      std::shared_ptr<detail::QpCachePool> qp_cache_pool,
+      const key_t &key,
+      bool copy_used_outputs,
+      const FieldDescriptor &direction,
+      const vector_t &x,
+      const std::vector<FieldDescriptor> &infds,
+      const std::vector<FieldDescriptor> &outfds,
+      const bool lvector_mode = false,
+      const bool functional_gradient = false,
+      const bool cached_apply = false) :
+      DerivativeOperator(height, width, domain_parent, boundary_parent,
+                         std::move(qp_cache_pool), key, copy_used_outputs,
+                         direction, infds, outfds, lvector_mode,
+                         functional_gradient, cached_apply)
+   {
+      // Size and allocate the L-vector for each input field.
       infields_l.resize(infds.size());
       for (size_t i = 0; i < infds.size(); i++)
       {
          infields_l[i] = new Vector(GetVSize(infds[i]));
          infields_l[i]->UseDevice(true);
       }
-
-      // Pre-allocate transpose workspace.
-      int total_out_l_size = 0;
-      for (size_t i = 0; i < outfds.size(); i++)
-      {
-         total_out_l_size += GetVSize(outfds[i]);
-      }
-      transpose_direction_l.SetSize(total_out_l_size);
-      transpose_direction_l.UseDevice(true);
-      transpose_direction_l.Write();
-
-      // Null-initialised: restriction_transpose / prepare_residual allocate on
-      // first use and resize on subsequent calls.
-      transpose_result_l.resize(infds.size(), nullptr);
 
       // Prolong from T-vector to L-vector
       if constexpr (std::is_same_v<vector_t, Vector>)
@@ -571,14 +749,38 @@ public:
       }
       else
       {
-         // The derivative is evaluated at this state,
-         // so the L-vectors must not alias the input T-vectors,
-         // as they do with an identity prolongation
+         // Copy the L-vectors that alias the input T-vectors only where the
+         // E-vectors alias them too; the others are read once, below.
+         for (size_t i = 0; i < infields_l.size(); i++)
+         {
+            if (infields_l[i]->OwnsData()) { continue; }
+            bool e_aliases_l = false;
+            for (auto *k : AllIntegrators())
+            {
+               e_aliases_l = e_aliases_l || k->ev.AliasesInput(infds, i);
+            }
+            if (!e_aliases_l) { continue; }
+            Vector state(*infields_l[i]);
+            infields_l[i]->Swap(state);
+         }
+      }
+
+      // Restrict the state once.
+      for (auto *k : AllIntegrators())
+      {
+         if (k->callbacks.actions.empty() && k->callbacks.setup.empty())
+         {
+            continue;
+         }
+         k->ev.RestrictInputs(infds, infields_l);
+      }
+
+      // Drop the L-vectors that still alias the input T-vectors.
+      if (!lvector_mode)
+      {
          for (Vector *field_l : infields_l)
          {
-            if (field_l->OwnsData()) { continue; }
-            Vector state(*field_l);
-            field_l->Swap(state);
+            if (!field_l->OwnsData()) { field_l->Destroy(); }
          }
       }
    }
@@ -595,6 +797,7 @@ public:
       const int &width,
       const detail::OperatorIntegrators &domain_parent,
       const detail::OperatorIntegrators &boundary_parent,
+      std::shared_ptr<detail::QpCachePool> qp_cache_pool,
       size_t derivative_id,
       bool copy_used_outputs,
       const std::vector<FieldDescriptor> &infds,
@@ -610,6 +813,8 @@ public:
       boundary_integrators(detail::MakeDerivativeIntegrators(
                               boundary_parent, derivative_id, false,
                               outfds.size(), copy_used_outputs)),
+      qp_cache_pool(qp_cache_pool),
+      qp_caches(qp_cache_pool->NumSlots()),
       lvector_mode(lvector_mode)
    {
       daction_l.resize(outfds.size());
@@ -623,8 +828,19 @@ public:
 
    ~DerivativeOperator() override
    {
+      // If the pool is gone, the caches are freed with this operator.
+      if (const auto pool = qp_cache_pool.lock())
+      {
+         for (auto *k : AllIntegrators())
+         {
+            for (size_t slot : k->callbacks.cache_slots)
+            {
+               pool->Return(slot, qp_caches[slot]);
+            }
+         }
+      }
       detail::DeleteOwnedEVectors(AllIntegrators(), infields_l, daction_l,
-                                  transpose_result_l);
+                                  transpose_result_l, transpose_direction_l);
    }
 
    DerivativeOperator(const DerivativeOperator &) = delete;
@@ -649,8 +865,13 @@ public:
    template <typename vector_t>
    void Mult(const Vector &x, vector_t &y) const
    {
-      // A missing cached apply was rejected by the constructor already.
-      if (!cached_apply)
+      if (cached_apply)
+      {
+         VerifyKernel(DerivativeKernels::Apply,
+                      "; either add it to all of them or drop "
+                      "use_cached_setup to use the direct action");
+      }
+      else
       {
          VerifyKernel(DerivativeKernels::Action,
                       "; either add it to all of them or, if all of them "
@@ -664,11 +885,11 @@ public:
          if (lvector_mode)
          {
             // Apply transposed restriction straight into the output vector.
-            ApplyActions(&direction_l, !cached_apply, y);
+            ApplyActions(&direction_l, y);
             return;
          }
       }
-      ApplyActions(&direction_l, !cached_apply, daction_l);
+      ApplyActions(&direction_l, daction_l);
       prolongation_transpose(outfds, daction_l, y, lvector_mode);
    }
 
@@ -685,9 +906,17 @@ public:
    void Mult(const MultiVector &x, MultiVector &y) const
    {
       VerifyKernel(DerivativeKernels::Action);
+
       prolongation(infds, x, infields_l, lvector_mode);
+
+      for (auto *k : AllIntegrators())
+      {
+         if (k->callbacks.actions.empty()) { continue; }
+         k->ev.RestrictInputs(infds, infields_l);
+      }
+
       // The first-derivative (gradient) action ignores the direction.
-      ApplyActions(nullptr, true, daction_l);
+      ApplyActions(nullptr, daction_l);
       prolongation_transpose(outfds, daction_l, y, lvector_mode);
    }
 
@@ -710,76 +939,59 @@ public:
       MultTranspose(bdir, result_t);
    }
 
-   template <typename direction_t, typename result_t>
-   void MultTranspose(const direction_t &direction_mv, result_t &result_mv) const
+   /// MultTranspose() with the result in the single block of @a result_mv.
+   template <typename direction_t>
+   void MultTranspose(const direction_t &direction_mv,
+                      MultiVector &result_mv) const
+   {
+      MultTranspose(direction_mv, result_mv[0]);
+   }
+
+   template <typename direction_t>
+   void MultTranspose(const direction_t &direction_mv, Vector &result) const
    {
       VerifyKernel(DerivativeKernels::ApplyTranspose);
       if (cached_transpose) { EnsureQpCache(); }
 
-      // Prolong each output field from T-space to L-space into the
-      // pre-allocated concat buffer.
+      // The direction of each output field as an L-vector, allocated in the
+      // constructor. Under LVECTOR it aliases the direction, which is read in
+      // place.
+      prolongation(outfds, direction_mv, transpose_direction_l, lvector_mode);
+      for (size_t i = 0; i < outfds.size(); i++)
       {
-         int offset = 0;
-         for (size_t i = 0; i < outfds.size(); i++)
-         {
-            const int l_size = GetVSize(outfds[i]);
-            Vector dir_l_i(transpose_direction_l, offset, l_size);
-            dir_l_i.UseDevice(true);
-            if constexpr (std::is_same_v<direction_t, MultiVector>)
-            {
-               if (lvector_mode)
-               {
-                  MFEM_ASSERT(direction_mv[i].Size() == l_size,
-                              "direction needs L-vector sizes");
-                  dir_l_i = direction_mv[i];
-               }
-               else
-               {
-                  prolongation(outfds[i], direction_mv[i], dir_l_i);
-               }
-            }
-            else
-            {
-               const auto &bdir = static_cast<const BlockVector &>(direction_mv);
-               if (lvector_mode)
-               {
-                  MFEM_ASSERT(bdir.GetBlock(i).Size() == l_size,
-                              "direction needs L-vector sizes");
-                  dir_l_i = bdir.GetBlock(i);
-               }
-               else
-               {
-                  prolongation(outfds[i], bdir.GetBlock(i), dir_l_i);
-               }
-            }
-            offset += l_size;
-         }
+         MFEM_ASSERT(!lvector_mode ||
+                     transpose_direction_l[i]->Size() == GetVSize(outfds[i]),
+                     "direction needs L-vector sizes");
       }
 
       for (auto *k : AllIntegrators())
       {
          if (k->callbacks.transpose.empty()) { continue; }
-         if (!cached_transpose) { k->ev.RestrictInputs(infds, infields_l); }
          k->ev.ZeroInputResults(infds);
          for (const auto &f : k->callbacks.transpose)
          {
-            f(k->ev.in_e, &transpose_direction_l, k->ev.in_result_e);
+            f(k->ev.in_e, transpose_direction_l, k->ev.in_result_e, qp_caches);
          }
       }
-      detail::TransposeInputResults(AllIntegrators(),
-                                    &detail::DerivativeCallbacks::transpose,
-                                    infds, transpose_result_l);
 
       const size_t deriv_idx = FindIdx(direction.id, infds);
-      if constexpr (std::is_same_v<result_t, MultiVector>)
+      if (lvector_mode)
       {
-         prolongation_transpose(direction, *transpose_result_l[deriv_idx],
-                                result_mv[0], lvector_mode);
+         // Apply transposed restriction straight into the result.
+         MultiVector result_l(static_cast<int>(infds.size()));
+         result_l.MakeRef(static_cast<int>(deriv_idx), result);
+         detail::TransposeInputResults(AllIntegrators(),
+                                       &detail::DerivativeCallbacks::transpose,
+                                       infds, result_l);
+         detail::SyncLVectorAliasMemory(direction_mv, transpose_direction_l);
       }
       else
       {
+         detail::TransposeInputResults(AllIntegrators(),
+                                       &detail::DerivativeCallbacks::transpose,
+                                       infds, transpose_result_l);
          prolongation_transpose(direction, *transpose_result_l[deriv_idx],
-                                result_mv, lvector_mode);
+                                result);
       }
    }
 
@@ -818,7 +1030,10 @@ public:
          // A_e = sum_i A_e^i for every entity e, A_e^i that of integrator i.
          auto &banks = k->callbacks.entity_matrices;
          for (auto &m : banks) { m.used = false; }
-         for (const auto &f : k->callbacks.assemble_sparse) { f(banks); }
+         for (const auto &f : k->callbacks.assemble_sparse)
+         {
+            f(banks, qp_caches);
+         }
          MFEM_ASSERT(banks.size() <= blocks.size(), "internal error");
 
          // Assemble the sum into one matrix per row block f:
@@ -920,7 +1135,7 @@ public:
       // Every functional integrator registers its gradient as an action,
       // whatever kernels were requested, so there is no kernel to check.
       // The action ignores the direction.
-      ApplyActions(nullptr, true, daction_l);
+      ApplyActions(nullptr, daction_l);
       if (lvector_mode)
       {
          g = *daction_l[0];
@@ -976,7 +1191,8 @@ public:
          k->ev.ZeroOutputs(outfds);
          for (const auto &f : k->callbacks.assemble_diagonal)
          {
-            f(static_cast<int>(out_field_id), *k->ev.out_e[diagonal_idx]);
+            f(static_cast<int>(out_field_id), *k->ev.out_e[diagonal_idx],
+              qp_caches);
          }
       }
       detail::TransposeOutputs(AllIntegrators(),
@@ -1000,6 +1216,9 @@ public:
    }
 
 private:
+   /// DifferentiableOperator::EnsureQpCaches() fills the qp caches.
+   friend class DifferentiableOperator;
+
    /// The single non-null row block of @a blocks, for the scalar Assemble
    /// overloads.
    template <typename mat_t>
@@ -1033,6 +1252,12 @@ private:
    mutable detail::DerivativeIntegrators domain_integrators;
    mutable detail::DerivativeIntegrators boundary_integrators;
 
+   /// The pool of the operator this is the derivative of, which owns it, and
+   /// the caches taken from it, indexed by slot. Only the slots in the
+   /// cache_slots of the integrators are taken, on the first EnsureQpCache().
+   std::weak_ptr<detail::QpCachePool> qp_cache_pool;
+   mutable std::vector<Vector> qp_caches;
+
    FieldDescriptor direction;
 
    mutable std::vector<Vector *> daction_l;
@@ -1041,8 +1266,8 @@ private:
 
    mutable Vector direction_l;
 
-   // Pre-allocated workspace for MultTranspose (avoids per-call heap traffic).
-   mutable Vector transpose_direction_l;
+   // Workspace for MultTranspose, allocated in the constructor and reused.
+   mutable std::vector<Vector *> transpose_direction_l;
    mutable std::vector<Vector *> transpose_result_l;
 
    bool lvector_mode = false;
@@ -1058,8 +1283,6 @@ private:
 
    /// Whether MultTranspose uses the cached apply.
    /// @note This is always true for now as ApplyTranspose is based on cached QP data.
-   ///       So some ops like state restriction can therefore be skipped for now,
-   ///       but will be needed in the future if cached apply gets a MF version.
    bool cached_transpose = true;
 
    mutable bool qp_cache_filled = false;
@@ -1076,25 +1299,44 @@ private:
          return;
       }
 
+      // The pool the caches are taken from.
+      const auto pool = qp_cache_pool.lock();
+      MFEM_VERIFY(pool, "the derivative is used after the "
+                  "DifferentiableOperator it was taken from was destroyed");
+
+      // Per entity type: take the caches, run the setups.
       for (auto *k : AllIntegrators())
       {
-         if (!k->callbacks.setup.empty())
+         if (k->callbacks.setup.empty()) { continue; }
+         for (size_t slot : k->callbacks.cache_slots)
          {
-            k->ev.RestrictInputs(infds, infields_l);
+            pool->Take(slot, qp_caches[slot]);
+         }
+         for (const auto &setup_callback : k->callbacks.setup)
+         {
+            setup_callback(k->ev.in_e, qp_caches);
          }
       }
+
+      // Under LVECTOR, sync the user's state the L-vectors alias.
       for (size_t i = 0; i < captured_state.size(); i++)
       {
          captured_state[i]->SyncMemory(*infields_l[i]);
       }
-      for (auto *k : AllIntegrators())
-      {
-         for (const auto &setup_callback : k->callbacks.setup)
-         {
-            setup_callback(k->ev.in_e);
-         }
-      }
       qp_cache_filled = true;
+
+      // Free state since information is in cache and not needed anymore.
+      if (cached_apply)
+      {
+         for (auto *k : AllIntegrators())
+         {
+            for (Vector *state_e : k->ev.in_e)
+            {
+               if (state_e) { state_e->Destroy(); }
+            }
+         }
+         for (Vector *state_l : infields_l) { state_l->Destroy(); }
+      }
    }
 
    /// The integrators of every entity type, the domain integrators first.
@@ -1142,20 +1384,17 @@ private:
 
    /// Apply the derivative actions of every entity type in the direction
    /// @a dir_l and write the sum of their transposed restrictions to @a y,
-   /// a std::vector<Vector *> or a MultiVector. The input E-vectors are
-   /// restricted from infields_l first if @a restrict_inputs.
+   /// a std::vector<Vector *> or a MultiVector.
    template <typename lvectors_t>
-   void ApplyActions(const Vector *dir_l, bool restrict_inputs,
-                     lvectors_t &y) const
+   void ApplyActions(const Vector *dir_l, lvectors_t &y) const
    {
       for (auto *k : AllIntegrators())
       {
          if (k->callbacks.actions.empty()) { continue; }
-         if (restrict_inputs) { k->ev.RestrictInputs(infds, infields_l); }
          k->ev.ZeroOutputs(outfds);
          for (const auto &f : k->callbacks.actions)
          {
-            f(k->ev.in_e, dir_l, k->ev.out_e);
+            f(k->ev.in_e, dir_l, k->ev.out_e, qp_caches);
          }
       }
       detail::TransposeOutputs(AllIntegrators(),
@@ -1447,9 +1686,9 @@ public:
    /// The returned operator uses the direct derivative-action callbacks by
    /// default. When @a use_cached_setup is true it uses the cached
    /// derivative-apply callbacks instead, which requires every integrator that
-   /// registered the derivative to have DerivativeKernels::Apply; asking for
-   /// them without it is an error reported here. The gradient of a functional
-   /// has no cached apply. A missing direct action (DerivativeKernels::Action)
+   /// registered the derivative to have DerivativeKernels::Apply. The gradient
+   /// of a functional has no cached apply. A missing cached apply
+   /// (DerivativeKernels::Apply) or direct action (DerivativeKernels::Action)
    /// is only reported by DerivativeOperator::Mult(), as the derivative may
    /// only be transposed or assembled.
    ///
@@ -1551,6 +1790,78 @@ public:
       size_t gradient_id, size_t direction_id, const MultiVector &x,
       const bool use_cached_setup = false);
 
+   ///--------------------------------------------------------------
+   /// Collective retrieval of first/second derivatives
+   /// with multiple derivative IDs.
+   ///---------------------------------------------------------------
+
+   /// @brief Create the derivative operators for several derivative IDs at
+   /// the same state.
+   ///
+   /// With @a use_cached_setup, the qp caches of all of them are set up here,
+   /// together (state prolonged/restricted once, and operators keep only their
+   /// caches).
+   ///
+   /// Without (for matrix-free action) this is equivalent to calling
+   /// GetDerivative(size_t, const MultiVector &, bool) for each ID separately.
+   ///
+   /// The number of IDs is deduced from the braced list, so the operators
+   /// can be bound by name:
+   /// @code
+   /// auto [dRdU, dRdP] = F.GetDerivatives({U, P}, x, true);
+   /// @endcode
+   ///
+   /// @param derivative_ids The derivative IDs to be computed.
+   /// @param x Current state stored in a MultiVector.
+   /// @param use_cached_setup Whether to use the cached derivative-apply
+   /// callbacks instead of the direct derivative actions.
+   /// @return One operator per ID, in the order of @a derivative_ids.
+   template <size_t N>
+   std::array<std::shared_ptr<DerivativeOperator>, N> GetDerivatives(
+      const size_t (&derivative_ids)[N], const MultiVector &x,
+      const bool use_cached_setup = false)
+   {
+      std::array<std::shared_ptr<DerivativeOperator>, N> derivatives;
+      GetDerivatives(derivative_ids, N, x, use_cached_setup,
+                     derivatives.data());
+      return derivatives;
+   }
+
+   /// @brief Create the second derivative operators of a functional for
+   /// several (gradient_id, direction_id) blocks at the same state.
+   /// Same as GetDerivatives(), but second derivatives require pairs
+   /// for @a keys, see second_derivative_key_t.
+   template <size_t N>
+   std::array<std::shared_ptr<DerivativeOperator>, N> GetSecondDerivatives(
+      const second_derivative_key_t (&keys)[N], const MultiVector &x,
+      const bool use_cached_setup = false)
+   {
+      std::array<std::shared_ptr<DerivativeOperator>, N> derivatives;
+      GetSecondDerivatives(keys, N, x, use_cached_setup, derivatives.data());
+      return derivatives;
+   }
+
+   /// Collective Mult of the derivatives obtained from GetDerivatives().
+   template <size_t N>
+   void Mult(const std::array<std::shared_ptr<DerivativeOperator>, N>
+             &derivatives, const Vector *const (&x)[N],
+             MultiVector *const (&y)[N]) const
+   {
+      for (size_t i = 0; i < N; i++) { derivatives[i]->Mult(*x[i], *y[i]); }
+   }
+
+   /// Collective MultTranspose of the derivatives obtained from GetDerivatives().
+   template <size_t N>
+   void MultTranspose(const std::array<std::shared_ptr<DerivativeOperator>, N>
+                      &derivatives, const MultiVector &x,
+                      MultiVector *const (&y)[N]) const
+   {
+      for (size_t i = 0; i < N; i++)
+      {
+         derivatives[i]->MultTranspose(x, *y[i]);
+      }
+   }
+
    /// @brief Returns true if the second derivative block
    /// d/d(direction_id) grad_(gradient_id) has been registered, i.e. if it was
    /// requested through the SecondDerivatives of one of the integrators.
@@ -1603,6 +1914,26 @@ public:
    ///@}
 
 private:
+   /// GetDerivatives() for the @a n IDs @a derivative_ids, into the @a n
+   /// operators @a derivatives.
+   void GetDerivatives(const size_t *derivative_ids, const size_t n,
+                       const MultiVector &x, const bool use_cached_setup,
+                       std::shared_ptr<DerivativeOperator> *derivatives);
+
+   /// GetSecondDerivatives() for the @a n blocks @a keys, into the @a n
+   /// operators @a derivatives.
+   void GetSecondDerivatives(const second_derivative_key_t *keys,
+                             const size_t n, const MultiVector &x,
+                             const bool use_cached_setup,
+                             std::shared_ptr<DerivativeOperator> *derivatives);
+
+   /// @brief DerivativeOperator::EnsureQpCache() for the @a n stateless
+   /// @a derivatives at the state @a x. The state is prolonged into
+   /// infields_l and restricted into the E-vectors of the integrators once,
+   /// and used by the setups of all of them.
+   void EnsureQpCaches(const std::shared_ptr<DerivativeOperator> *derivatives,
+                       const size_t n, const MultiVector &x);
+
    bool HasFunctionalIntegrator() const
    {
       return has_functional_integrator;
@@ -1710,9 +2041,12 @@ private:
    std::function<void(Vector &, Vector &)> output_restriction_transpose;
    restriction_callback_t restriction_callback;
 
-   // One qp_cache per integrator, useful to support multiple
-   // split integrators that register the same derivative field.
-   std::vector<std::unique_ptr<Vector>> integrator_qp_caches;
+   /// The quadrature point caches of the derivatives, one slot per integrator
+   /// and derivative that uses a cache. This operator is its only owner: it is
+   /// a std::shared_ptr only so that the derivatives can observe it through a
+   /// std::weak_ptr.
+   std::shared_ptr<detail::QpCachePool> qp_cache_pool =
+      std::make_shared<detail::QpCachePool>();
 
    std::map<size_t, size_t> assembled_vector_sizes;
 
@@ -2052,7 +2386,7 @@ void DifferentiableOperator::AddIntegrator(
                                   &assemble_sparsematrix_callbacks,
                                   [[maybe_unused]] auto &assemble_diagonal_cbs,
                                   [[maybe_unused]] auto &action_cbs,
-                                  [[maybe_unused]] Vector &callback_qp_cache,
+                                  [[maybe_unused]] auto &cache_slots,
                                   const IntegratorContext<entity_t> &callback_ctx,
                                   auto &qf, auto outputs)
       {
@@ -2077,12 +2411,15 @@ void DifferentiableOperator::AddIntegrator(
          [[maybe_unused]] const bool disable_assemble = !any_assemblable_output;
 
          // Setup the qp cache for the derivative. Only for registered kernels that actually need it.
+         [[maybe_unused]] size_t cache_slot = 0;
          if constexpr (NeedsQpCache(kernels))
          {
+            cache_slot = qp_cache_pool->AddSlot();
+            cache_slots[callback_key].push_back(cache_slot);
             setup_callbacks[callback_key].push_back(
                MakeSharedCallback<derivative_setup_t>(
                   backend_t::template MakeDerivativeSetup<derivative_idx>(
-                     callback_ctx, qf, inputs, outputs, callback_qp_cache)));
+                     callback_ctx, qf, inputs, outputs, cache_slot)));
          }
 
          // Apply the derivative to the qp cache
@@ -2091,7 +2428,7 @@ void DifferentiableOperator::AddIntegrator(
             apply_callbacks[callback_key].push_back(
                MakeSharedCallback<derivative_action_t>(
                   backend_t::template MakeDerivativeApply<derivative_idx>(
-                     callback_ctx, qf, inputs, outputs, callback_qp_cache)));
+                     callback_ctx, qf, inputs, outputs, cache_slot)));
          }
 
          // Apply the transpose of the derivative to the qp cache
@@ -2099,9 +2436,9 @@ void DifferentiableOperator::AddIntegrator(
                                      DerivativeKernels::ApplyTranspose))
          {
             transpose_callbacks[callback_key].push_back(
-               MakeSharedCallback<derivative_action_t>(
+               MakeSharedCallback<derivative_transpose_t>(
                   backend_t::template MakeDerivativeApplyTranspose<derivative_idx>(
-                     callback_ctx, qf, inputs, outputs, callback_qp_cache)));
+                     callback_ctx, qf, inputs, outputs, cache_slot)));
          }
 
          if constexpr (HasAnyKernel(
@@ -2122,7 +2459,7 @@ void DifferentiableOperator::AddIntegrator(
                   assemble_sparsematrix_callbacks[callback_key].push_back(
                      MakeSharedCallback<assemble_entity_matrices_callback_t>(
                         backend_t::template MakeDerivativeAssemble<derivative_idx>(
-                           callback_ctx, qf, inputs, outputs, callback_qp_cache,
+                           callback_ctx, qf, inputs, outputs, cache_slot,
                            output_groups)));
                }
 
@@ -2135,7 +2472,7 @@ void DifferentiableOperator::AddIntegrator(
                      MakeSharedCallback<assemble_diagonal_callback_t>(
                         backend_t::template
                         MakeDerivativeAssembleDiagonal<derivative_idx>(
-                           callback_ctx, qf, inputs, outputs, callback_qp_cache,
+                           callback_ctx, qf, inputs, outputs, cache_slot,
                            output_groups)));
                }
             }
@@ -2194,8 +2531,6 @@ void DifferentiableOperator::AddIntegrator(
          auto create_second_derivative_callbacks = [&](auto j)
          {
             constexpr size_t direction_idx = decltype(j)::value;
-            integrator_qp_caches.emplace_back(std::make_unique<Vector>());
-            Vector &second_qp_cache = *integrator_qp_caches.back();
             const second_derivative_key_t derivative_key{idx, direction_idx};
             const auto derivative_ctx =
                set_second_derivative_fds(derivative_key, derivative_outputs_fds,
@@ -2212,7 +2547,7 @@ void DifferentiableOperator::AddIntegrator(
                              cbs.second_derivative_assemble_sparse,
                              cbs.second_derivative_assemble_diagonal,
                              cbs.second_derivative_action,
-                             second_qp_cache,
+                             cbs.second_derivative_cache_slots,
                              derivative_ctx, second_dqfunc,
                              first_derivative_outputs);
          };
@@ -2254,7 +2589,8 @@ void DifferentiableOperator::AddIntegrator(
          derivative_action_t grad_callback =
             [grad_action](const std::vector<Vector *> &xe,
                           const Vector * /*direction*/,
-                          std::vector<Vector *> &ye)
+                          std::vector<Vector *> &ye,
+                          const std::vector<Vector> & /*qp_caches*/)
          {
             grad_action(xe, ye);
          };
@@ -2267,8 +2603,6 @@ void DifferentiableOperator::AddIntegrator(
       }
       else
       {
-         integrator_qp_caches.emplace_back(std::make_unique<Vector>());
-         Vector &qp_cache = *integrator_qp_caches.back();
          // Record the requested kernels: DerivativeOperator needs them to
          // check that every integrator has the kernel it runs
          entity_callbacks.derivative_kernels[idx].push_back(kernels);
@@ -2280,7 +2614,7 @@ void DifferentiableOperator::AddIntegrator(
                           entity_callbacks.derivative_assemble_sparse,
                           entity_callbacks.derivative_assemble_diagonal,
                           entity_callbacks.derivative_action,
-                          qp_cache,
+                          entity_callbacks.derivative_cache_slots,
                           ctx, qfunc, outputs);
       }
    }, derivative_ids);

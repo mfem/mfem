@@ -203,6 +203,7 @@ public:
       in_result_e(num_inputs, nullptr),
       used_inputs(num_inputs, false),
       used_outputs(num_outputs, false),
+      used_input_results(num_inputs, false),
       in_rcache(rest_descriptor),
       out_rcache(rest_descriptor) { }
 
@@ -221,6 +222,7 @@ public:
       used_inputs(parent.used_inputs),
       used_outputs(copy_outputs ? parent.used_outputs :
                    std::vector<bool>(num_outputs, true)),
+      used_input_results(parent.used_inputs.size(), false),
       in_rcache(parent.in_rcache),
       out_rcache(copy_outputs ? parent.out_rcache :
                  RestrictionCache(parent.out_rcache.Descriptor()))
@@ -257,11 +259,26 @@ public:
       }
    }
 
+   /// Mark the input field @a idx, if used, as one whose result the
+   /// transposes write.
+   void MarkResult(size_t idx)
+   {
+      used_input_results[idx] = used_inputs[idx];
+   }
+
    /// Restrict the L-vectors @a x_l of the fields @a infds to in_e.
    void RestrictInputs(const std::vector<FieldDescriptor> &infds,
                        const std::vector<Vector *> &x_l)
    {
       restriction(infds, in_rcache, x_l, in_e, used_inputs);
+   }
+
+   /// Reports whether restricting the input field @a i of @a infds makes its
+   /// E-vector alias (share the memory of) its L-vector.
+   bool AliasesInput(const std::vector<FieldDescriptor> &infds, size_t i)
+   {
+      in_rcache.EnsureSetup(infds, used_inputs);
+      return used_inputs[i] && in_rcache.IsPassthrough(i);
    }
 
    /// Size out_e for the fields @a outfds and zero it.
@@ -274,13 +291,15 @@ public:
       }
    }
 
-   /// Size in_result_e for the fields @a infds and zero it.
+   /// Size in_result_e for the result fields of @a infds and zero it.
    void ZeroInputResults(const std::vector<FieldDescriptor> &infds)
    {
-      prepare_residual(infds, in_rcache, in_result_e, used_inputs);
+      // The cache only resolves the fields of its first setup: all inputs.
+      in_rcache.EnsureSetup(infds, used_inputs);
+      prepare_residual(infds, in_rcache, in_result_e, used_input_results);
       for (size_t i = 0; i < in_result_e.size(); i++)
       {
-         if (used_inputs[i]) { *in_result_e[i] = 0.0; }
+         if (used_input_results[i]) { *in_result_e[i] = 0.0; }
       }
    }
 
@@ -297,12 +316,14 @@ public:
       Transpose(outfds, out_rcache, out_e, y, used_outputs, written);
    }
 
-   /// Like TransposeOutputs(), for in_result_e and the fields @a infds.
+   /// Like TransposeOutputs(), for in_result_e and the result fields of
+   /// @a infds.
    template <typename lvectors_t>
    void TransposeInputResults(const std::vector<FieldDescriptor> &infds,
                               lvectors_t &y, std::vector<bool> &written)
    {
-      Transpose(infds, in_rcache, in_result_e, y, used_inputs, written);
+      Transpose(infds, in_rcache, in_result_e, y, used_input_results,
+                written);
    }
 
    /// Delete the owned E-vectors that are not in @a deleted yet, see
@@ -324,6 +345,10 @@ public:
    /// transposed. Unrelated to the derivative activity maps of the backends.
    std::vector<bool> used_inputs;
    std::vector<bool> used_outputs;
+
+   /// The used input fields whose results the transposes write, see
+   /// MarkResult().
+   std::vector<bool> used_input_results;
 
 private:
    template <typename lvectors_t>
@@ -509,8 +534,16 @@ void TransposeInputResults(const kinds_t &kinds, member_t member,
    }
 
    // Sum the entity types: the first one to use a field overwrites it,
-   // the others add to it.
-   std::vector<bool> written(infds.size(), false);
+   // the others add to it. Fields that are no result count as written, so
+   // that they are not zeroed below.
+   std::vector<bool> written(infds.size(), true);
+   for (auto *k : kinds)
+   {
+      for (size_t i = 0; i < infds.size(); i++)
+      {
+         if (k->ev.used_input_results[i]) { written[i] = false; }
+      }
+   }
    for (auto *k : kinds)
    {
       if ((k->callbacks.*member).empty()) { continue; }

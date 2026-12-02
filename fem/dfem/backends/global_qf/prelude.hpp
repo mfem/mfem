@@ -14,9 +14,8 @@
 #include "derivative_action.hpp"
 #include "derivative_setup.hpp"
 
-#include "derivative_apply_transpose.hpp"
-
 #include "../local_qf/derivative_apply.hpp"
+#include "../local_qf/derivative_apply_transpose.hpp"
 #include "../local_qf/derivative_assemble.hpp"
 #include "../local_qf/derivative_assemble_diagonal.hpp"
 
@@ -142,6 +141,8 @@ struct GlobalFromLocalQF;
 template <typename qfunc_t, typename... args_t>
 struct GlobalFromLocalQF<qfunc_t, tuple<args_t...>>
 {
+   using local_qfunc_t = qfunc_t;
+
    qfunc_t qfunc;
 
    GlobalFromLocalQF(const qfunc_t &f): qfunc(f) { }
@@ -250,11 +251,11 @@ struct GlobalQFBackend
       const qfunc_t &qfunc,
       inputs_t inputs,
       outputs_t outputs,
-      Vector &qp_cache)
+      size_t qp_cache_slot)
    {
       return GlobalQFImpl::DerivativeSetup<
              derivative_id, detail::global_qfunc_t<qfunc_t>, inputs_t,
-             outputs_t, entity_t>(ctx, qfunc, inputs, outputs, qp_cache);
+             outputs_t, entity_t>(ctx, qfunc, inputs, outputs, qp_cache_slot);
    }
 
    template<
@@ -268,7 +269,7 @@ struct GlobalQFBackend
       const qfunc_t & /*qfunc*/,
       inputs_t inputs,
       outputs_t outputs,
-      const Vector &qp_cache)
+      size_t qp_cache_slot)
    {
       return LocalQFImpl::DerivativeApply<
              derivative_id,
@@ -279,7 +280,7 @@ struct GlobalQFBackend
                        detail::LocalQFShapeFunctionFor<qfunc_t> {},
                        inputs,
                        outputs,
-                       qp_cache);
+                       qp_cache_slot);
    }
 
    template<
@@ -290,14 +291,21 @@ struct GlobalQFBackend
       typename outputs_t>
    auto static MakeDerivativeApplyTranspose(
       const IntegratorContext<entity_t> &ctx,
-      const qfunc_t &qfunc,
+      const qfunc_t & /*qfunc*/,
       inputs_t inputs,
       outputs_t outputs,
-      const Vector &qp_cache)
+      size_t qp_cache_slot)
    {
-      return GlobalQFImpl::DerivativeApplyTranspose<
-             derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>(
-                ctx, qfunc, inputs, outputs, qp_cache);
+      return LocalQFImpl::DerivativeApplyTranspose<
+             derivative_id,
+             detail::LocalQFShapeFunctionFor<qfunc_t>,
+             inputs_t,
+             outputs_t,
+             entity_t>(ctx,
+                       detail::LocalQFShapeFunctionFor<qfunc_t> {},
+                       inputs,
+                       outputs,
+                       qp_cache_slot);
    }
 
    template<
@@ -311,12 +319,12 @@ struct GlobalQFBackend
       const qfunc_t &qfunc,
       inputs_t inputs,
       outputs_t outputs,
-      const Vector &qp_cache,
+      size_t qp_cache_slot,
       std::shared_ptr<const OutputFieldGroups<outputs_t>> output_groups)
    {
       return LocalQFImpl::DerivativeAssemble<
              derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>(
-                ctx, qfunc, inputs, outputs, qp_cache, output_groups);
+                ctx, qfunc, inputs, outputs, qp_cache_slot, output_groups);
    }
 
    template<
@@ -330,12 +338,12 @@ struct GlobalQFBackend
       const qfunc_t &qfunc,
       inputs_t inputs,
       outputs_t outputs,
-      const Vector &qp_cache,
+      size_t qp_cache_slot,
       std::shared_ptr<const OutputFieldGroups<outputs_t>> output_groups)
    {
       return LocalQFImpl::DerivativeAssembleDiagonal<
              derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>(
-                ctx, qfunc, inputs, outputs, qp_cache, output_groups);
+                ctx, qfunc, inputs, outputs, qp_cache_slot, output_groups);
    }
 };
 
