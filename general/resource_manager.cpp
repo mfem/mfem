@@ -1543,7 +1543,10 @@ char *MemoryManager::Write(size_t segment, size_t offset, size_t nbytes,
       MFEM_MEM_OP_DEBUG_USE(5, seg.lowers[on_device] + offset,
                             seg.lowers[on_device] + offset + nbytes, " Write");
       Unprotect(seg.lowers[on_device], seg.mtypes[on_device], offset, nbytes);
-      Protect(seg.lowers[!on_device], seg.mtypes[!on_device], offset, nbytes);
+      if (seg.lowers[!on_device] && seg.lowers[0] != seg.lowers[1])
+      {
+         Protect(seg.lowers[!on_device], seg.mtypes[!on_device], offset, nbytes);
+      }
       return seg.lowers[on_device] + offset;
    }
    MFEM_ASSERT(nbytes == 0, "Invalid write pointer");
@@ -1746,7 +1749,10 @@ char *MemoryManager::ReadWrite(size_t segment, size_t offset, size_t nbytes,
                                seg.lowers[on_device] + offset + nbytes,
                                " ReadWrite ");
          Unprotect(seg.lowers[on_device], seg.mtypes[on_device], offset, nbytes);
-         Protect(seg.lowers[!on_device], seg.mtypes[!on_device], offset, nbytes);
+         if (seg.lowers[!on_device] && seg.lowers[0] != seg.lowers[1])
+         {
+            Protect(seg.lowers[!on_device], seg.mtypes[!on_device], offset, nbytes);
+         }
          return seg.lowers[on_device] + offset;
       }
 
@@ -1819,7 +1825,10 @@ char *MemoryManager::ReadWrite(size_t segment, size_t offset, size_t nbytes,
       MFEM_MEM_OP_DEBUG_USE(6, seg.lowers[on_device] + offset,
                             seg.lowers[on_device] + offset + nbytes,
                             " ReadWrite ");
-      Protect(seg.lowers[!on_device], seg.mtypes[!on_device], offset, nbytes);
+      if (seg.lowers[!on_device] && seg.lowers[0] != seg.lowers[1])
+      {
+         Protect(seg.lowers[!on_device], seg.mtypes[!on_device], offset, nbytes);
+      }
       return seg.lowers[on_device] + offset;
    }
    MFEM_ASSERT(nbytes == 0, "Invalid write pointer");

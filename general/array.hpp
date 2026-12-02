@@ -988,8 +988,14 @@ inline int Array<T>::Append(const Array& els)
 {
    const int old_size = size;
    const int to_append = els.Size();
+   if (to_append == 0) { return size; }
 
    SetSize(size + to_append);
+   if (old_size == 0)
+   {
+      data.CopyFrom(els.data, to_append);
+      return size;
+   }
    Memory<T> orig;
    orig.MakeAlias(data, 0, old_size);
    Memory<T> dst;

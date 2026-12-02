@@ -15,6 +15,9 @@
 #include "general/forall.hpp"
 #include "general/resource_manager.hpp"
 
+#include <algorithm>
+#include <vector>
+
 using namespace mfem;
 
 namespace
@@ -25,6 +28,101 @@ public:
    using Memory<int>::Memory;
    using Memory<int>::GetRawPointer;
 };
+}
+
+TEST_CASE("AllocatorAdaptor supports vector copy assignment",
+          "[Resource Manager]")
+{
+   using Alloc = AllocatorAdaptor<int>;
+   using Vec = std::vector<int, Alloc>;
+   const auto mt = GENERATE(MemoryType::HOST, MemoryType::HOST_64,
+                            MemoryType::TEMP_HOST);
+   const Alloc destination_allocator(mt);
+   Vec source({1, 2, 3, 4}, Alloc(MemoryType::HOST));
+   Vec destination(destination_allocator);
+
+   SECTION("Allocate destination storage")
+   {
+      destination = source;
+      REQUIRE(destination == source);
+   }
+   SECTION("Reuse destination storage")
+   {
+      destination.reserve(8);
+      destination.assign(6, -1);
+      auto *data = destination.data();
+      destination = source;
+      REQUIRE(destination == source);
+      REQUIRE(destination.data() == data);
+   }
+   SECTION("Assign an empty vector")
+   {
+      destination.assign(6, -1);
+      source.clear();
+      destination = source;
+      REQUIRE(destination.empty());
+   }
+   REQUIRE(destination.get_allocator() == destination_allocator);
+}
+
+TEST_CASE("AllocatorAdaptor equality survives rebinding",
+          "[Resource Manager]")
+{
+   const AllocatorAdaptor<int> host(MemoryType::HOST);
+   const AllocatorAdaptor<double> rebound(host);
+   const AllocatorAdaptor<int> aligned(MemoryType::HOST_64);
+   REQUIRE(host == rebound);
+   REQUIRE(rebound == host);
+   REQUIRE_FALSE(host != rebound);
+   REQUIRE(host != aligned);
+   REQUIRE_FALSE(host == aligned);
+}
+
+TEST_CASE("Resource writes keep shared debug pointers accessible",
+          "[Resource Manager]")
+{
+   const bool on_device = GENERATE(false, true);
+   const bool read_write = GENERATE(false, true);
+   constexpr int n = 16384;
+   Memory<int> backing(n, MemoryType::HOST_DEBUG);
+   auto data = backing.HostWrite();
+   std::fill(data, data + n, 0);
+   Memory<int> shared;
+   shared.Wrap(data, data, n, MemoryType::HOST_DEBUG,
+               MemoryType::DEVICE_DEBUG, false, true, true);
+
+   for (int pass = 0; pass < 2; ++pass)
+   {
+      auto ptr = read_write ? shared.ReadWrite(on_device) :
+                 shared.Write(on_device);
+      REQUIRE(ptr == data);
+      ptr[0] = 10 + pass;
+      ptr[n - 1] = 20 + pass;
+      REQUIRE(ptr[0] == 10 + pass);
+      REQUIRE(ptr[n - 1] == 20 + pass);
+   }
+   shared.Delete();
+   backing.Delete();
+}
+
+TEST_CASE("Resource host writes work before device allocation",
+          "[Resource Manager]")
+{
+   Memory<int> mem(8, MemoryType::HOST_DEBUG, MemoryType::DEVICE_DEBUG);
+   auto ptr = mem.HostWrite();
+   ptr[0] = 7;
+   REQUIRE(mem.HostReadWrite() == ptr);
+   REQUIRE(ptr[0] == 7);
+   REQUIRE(mem.HostReadWrite() == ptr);
+   REQUIRE(ptr[0] == 7);
+   mem.Delete();
+
+   Memory<int> empty(MemoryType::HOST_DEBUG, MemoryType::DEVICE_DEBUG);
+   REQUIRE(empty.Write(false) == nullptr);
+   REQUIRE(empty.Write(true) == nullptr);
+   REQUIRE(empty.ReadWrite(false) == nullptr);
+   REQUIRE(empty.ReadWrite(true) == nullptr);
+   empty.Delete();
 }
 
 TEST_CASE("Empty resource memory preserves explicit host and device types",

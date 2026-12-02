@@ -537,6 +537,19 @@ public:
       return *this;
    }
 
+   /// Allocators using the same memory type can deallocate each other's storage.
+   template <class U>
+   bool operator==(const AllocatorAdaptor<U> &other) const noexcept
+   {
+      return idx == other.idx;
+   }
+
+   template <class U>
+   bool operator!=(const AllocatorAdaptor<U> &other) const noexcept
+   {
+      return !(*this == other);
+   }
+
    T *allocate(size_t n)
    {
       auto &inst = MemoryManager::Instance();
