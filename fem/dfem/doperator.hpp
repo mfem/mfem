@@ -626,14 +626,61 @@ public:
                   "no cached apply; drop use_cached_setup");
       daction_l.resize(outfds.size());
 
-      // Null-initialised: restriction_transpose / prepare_residual allocate on
-      // first use and resize on subsequent calls.
+      // Null-initialised: allocated below for the registered kernels.
       transpose_result_l.resize(infds.size(), nullptr);
       transpose_direction_l.resize(outfds.size(), nullptr);
 
       // The transposes only write the result of the differentiated input.
       const size_t deriv_idx = FindIdx(direction.id, infds);
       for (auto *k : AllIntegrators()) { k->ev.MarkResult(deriv_idx); }
+
+      // Determine if any actions or transposes are registered
+      // and zero the corresponding E-vectors if needed
+      bool has_actions = false, has_transpose = false;
+      for (auto *k : AllIntegrators())
+      {
+         if (!k->callbacks.actions.empty())
+         {
+            has_actions = true;
+            k->ev.ZeroOutputs(outfds);
+         }
+         if (!k->callbacks.transpose.empty())
+         {
+            has_transpose = true;
+            k->ev.ZeroInputResults(infds);
+         }
+      }
+
+      // Allocate working storage for the actions and transposes
+      // This ensures that on first Mult/MultTranspose the call is warm
+      if (has_actions && !lvector_mode)
+      {
+         direction_l.SetSize(GetVSize(direction));
+         direction_l.UseDevice(true);
+         direction_l.Write();
+         detail::TransposeOutputs(AllIntegrators(),
+                                  &detail::DerivativeCallbacks::actions,
+                                  outfds, daction_l);
+      }
+
+      if (has_transpose)
+      {
+         // Under LVECTOR the directions alias the input, see MultTranspose().
+         for (size_t i = 0; i < outfds.size(); i++)
+         {
+            transpose_direction_l[i] =
+               new Vector(lvector_mode ? 0 : GetVSize(outfds[i]));
+            transpose_direction_l[i]->UseDevice(true);
+            transpose_direction_l[i]->Write();
+         }
+
+         if (!lvector_mode)
+         {
+            detail::TransposeInputResults(
+               AllIntegrators(), &detail::DerivativeCallbacks::transpose,
+               infds, transpose_result_l);
+         }
+      }
    }
 
    /// Stateful constructor: like the one above, for the derivative at the
@@ -906,15 +953,9 @@ public:
       VerifyKernel(DerivativeKernels::ApplyTranspose);
       if (cached_transpose) { EnsureQpCache(); }
 
-      // The direction of each output field as an L-vector. Under LVECTOR it
-      // aliases the direction, which is read in place.
-      for (size_t i = 0; i < outfds.size(); i++)
-      {
-         if (transpose_direction_l[i] != nullptr) { continue; }
-         transpose_direction_l[i] =
-            new Vector(lvector_mode ? 0 : GetVSize(outfds[i]));
-         transpose_direction_l[i]->UseDevice(true);
-      }
+      // The direction of each output field as an L-vector, allocated in the
+      // constructor. Under LVECTOR it aliases the direction, which is read in
+      // place.
       prolongation(outfds, direction_mv, transpose_direction_l, lvector_mode);
       for (size_t i = 0; i < outfds.size(); i++)
       {
@@ -1225,7 +1266,7 @@ private:
 
    mutable Vector direction_l;
 
-   // Workspace for MultTranspose, allocated on its first call and reused.
+   // Workspace for MultTranspose, allocated in the constructor and reused.
    mutable std::vector<Vector *> transpose_direction_l;
    mutable std::vector<Vector *> transpose_result_l;
 
