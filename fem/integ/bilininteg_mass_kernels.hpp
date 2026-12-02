@@ -1524,12 +1524,12 @@ inline void EAMassAssemble3DSymmetric(const int NE,
       MFEM_SHARED real_t device_pairs[USE_DEVICE ? NPAIRS : 1][Q1D];
       MFEM_SHARED int device_lo[USE_DEVICE ? NPAIRS : 1];
       MFEM_SHARED int device_hi[USE_DEVICE ? NPAIRS : 1];
-      MFEM_SHARED real_t device_T1[USE_DEVICE ? Q1D : 1][Q1D][PAIR_TILE];
-      MFEM_SHARED real_t device_T2[USE_DEVICE ? Q1D : 1][NPAIRS][PAIR_TILE];
-      real_t host_T1[USE_DEVICE ? 1 : Q1D][Q1D][PAIR_TILE];
-      real_t host_T2[USE_DEVICE ? 1 : Q1D][NPAIRS][PAIR_TILE];
-      real_t (*T1)[Q1D][PAIR_TILE];
-      real_t (*T2)[NPAIRS][PAIR_TILE];
+      MFEM_SHARED real_t device_T1[USE_DEVICE ? Q1D*Q1D*PAIR_TILE : 1];
+      MFEM_SHARED real_t device_T2[USE_DEVICE ? Q1D*NPAIRS*PAIR_TILE : 1];
+      real_t host_T1[USE_DEVICE ? 1 : Q1D*Q1D*PAIR_TILE];
+      real_t host_T2[USE_DEVICE ? 1 : Q1D*NPAIRS*PAIR_TILE];
+      // Flat pointers avoid dependent array-pointer captures in MSVC lambdas.
+      real_t *T1, *T2;
       const real_t *P;
       const int *lo, *hi;
       if constexpr (USE_DEVICE)
@@ -1561,7 +1561,7 @@ inline void EAMassAssemble3DSymmetric(const int NE,
          T2 = host_T2;
       }
       MFEM_SYNC_THREAD;
-      // Contract x: T1[z][y][sx] retains the y and z quadrature indices.
+      // Contract x: T1 has layout (z, y, sx), with sx contiguous.
       EAMassPairForall3D<USE_DEVICE, PAIR_TILE, Q1D, Q1D>(
          count, [&] MFEM_HOST_DEVICE (int sx, int y, int z) MFEM_ALWAYS_INLINE
       {
@@ -1570,19 +1570,19 @@ inline void EAMassAssemble3DSymmetric(const int NE,
          {
             v += P[(start + sx)*Q1D + x] * W[x + Q1D*(y + Q1D*(z + Q1D*e))];
          }
-         T1[z][y][sx] = v;
+         T1[(z*Q1D + y)*PAIR_TILE + sx] = v;
       });
       MFEM_SYNC_THREAD;
-      // Contract y: T2[z][sy][sx] retains only the z quadrature index.
+      // Contract y: T2 has layout (z, sy, sx), with sx contiguous.
       EAMassPairForall3D<USE_DEVICE, PAIR_TILE, NPAIRS, Q1D>(
          count, [&] MFEM_HOST_DEVICE (int sx, int sy, int z) MFEM_ALWAYS_INLINE
       {
          real_t v = 0.0;
          for (int y = 0; y < Q1D; ++y)
          {
-            v += P[sy*Q1D + y] * T1[z][y][sx];
+            v += P[sy*Q1D + y] * T1[(z*Q1D + y)*PAIR_TILE + sx];
          }
-         T2[z][sy][sx] = v;
+         T2[(z*NPAIRS + sy)*PAIR_TILE + sx] = v;
       });
       MFEM_SYNC_THREAD;
       // Contract z, then write all independent coordinate-pair symmetries.
@@ -1592,7 +1592,7 @@ inline void EAMassAssemble3DSymmetric(const int NE,
          real_t v = 0.0;
          for (int z = 0; z < Q1D; ++z)
          {
-            v += P[sz*Q1D + z] * T2[z][sy][sx];
+            v += P[sz*Q1D + z] * T2[(z*NPAIRS + sy)*PAIR_TILE + sx];
          }
          const int px = start + sx;
          // Diagonal pairs have one orientation; off-diagonal pairs have two.
