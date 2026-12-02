@@ -487,7 +487,7 @@ inline void SmemPADiffusionApplyTriangle(const int NE,
       }
       MFEM_SYNC_THREAD;
 
-      MFEM_FOREACH_THREAD_DIRECT(a1, x, D1D)
+      MFEM_FOREACH_THREAD(a1, x, D1D)
       {
          for (int a2 = 0; a2 < D1D - a1; ++a2)
          {
@@ -1196,9 +1196,9 @@ inline void SmemPADiffusionApplyTetrahedron(const int NE,
       }
       MFEM_SYNC_THREAD;
 
-      MFEM_FOREACH_THREAD_DIRECT(a1, y, D1D)
+      MFEM_FOREACH_THREAD(a1, y, D1D)
       {
-         MFEM_FOREACH_THREAD_DIRECT(a2, x, D1D - a1)
+         MFEM_FOREACH_THREAD(a2, x, D1D - a1)
          {
             for (int a3 = 0; a3 < D1D - a1 - a2; ++a3)
             {
