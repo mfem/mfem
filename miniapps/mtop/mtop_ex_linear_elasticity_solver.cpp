@@ -20,6 +20,7 @@
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <string>
 
 using namespace mfem;
@@ -230,6 +231,9 @@ int main(int argc, char *argv[])
                                                    state_gradient,
                                                    state_gradient));
 
+   const real_t eps = std::numeric_limits<real_t>::epsilon();
+   const real_t error_tol = real_t(1.0e4) * eps;
+
    const int num_taylor_steps = 4;
    real_t h = 1.0e-1;
    real_t previous_first = -1.0;
@@ -288,11 +292,22 @@ int main(int argc, char *argv[])
       previous_first = first_remainder;
       previous_second = second_remainder;
       h *= 0.1;
+      // Later steps cannot keep an O(h^2) rate once the remainder reaches
+      // the rounding floor of J itself.
+      if (second_remainder <= real_t(1.0e2) * eps * std::abs(functional))
+      {
+         break;
+      }
    }
-   // Three decade reductions in h should reduce the quadratic remainder by
-   // approximately six orders of magnitude from its first recorded value.
-   const bool taylor_passed = final_second_remainder <
-                              2.0e-5*initial_second_remainder;
+   // In double precision, three decade reductions in h should shrink the
+   // quadratic remainder by about 1e-6; accept it if it has already reached
+   // O(eps |J|).
+   const real_t taylor_floor = real_t(1.0e2) * eps *
+                               std::max(std::abs(functional),
+                                        initial_second_remainder);
+   const bool taylor_passed =
+      final_second_remainder < std::max(real_t(2.0e-5)*initial_second_remainder,
+                                        taylor_floor);
    if (Mpi::Root())
    {
       std::cout << std::defaultfloat << std::setprecision(6);
@@ -380,7 +395,7 @@ int main(int argc, char *argv[])
    }
 
    // Treat every numerical verification as part of the executable test.
-   return relative_error < 1.0e-10 && boundary_error < 1.0e-10 &&
+   return relative_error < error_tol && boundary_error < error_tol &&
           taylor_passed ?
           EXIT_SUCCESS : EXIT_FAILURE;
 }
