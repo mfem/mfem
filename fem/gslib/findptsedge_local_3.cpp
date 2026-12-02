@@ -127,6 +127,10 @@ static MFEM_HOST_DEVICE bool reject_prior_step_q(findptsElementPoint_t *out_pt,
       out_pt->dist2 = p->dist2;
       out_pt->r = p->oldr;
       out_pt->flags = p->flags>>3;
+      /* the restored r may be a seed node on the element boundary, whose
+         flags are 0; mark r if it lies on a constraint */
+      if (out_pt->r == -1.0) { out_pt->flags |= 1u; }
+      else if (out_pt->r == 1.0) { out_pt->flags |= 2u; }
       out_pt->dist2p = -HUGE_VAL;
       if (pred<dist2*tol)
       {

@@ -630,6 +630,109 @@ TEST_CASE("GSLIBSurfAABBExpansion", "[GSLIBSurfAABBExpansion][GSLIB]")
    }
 }
 
+// Points that are very close to a face shared with an element that is searched
+// first, and are located (up to a tiny tangential offset) along the normal of
+// a face node. The Newton seed in the neighbor is then a node on the shared
+// face, the first Newton step is rejected, and the seed was previously restored
+// without its face constraint flags, so the neighbor was reported as containing
+// the point. This tests the device kernels, which run on the host with the
+// debug device.
+TEST_CASE("GSLIBFindPointsNearElementBoundary",
+          "[GSLIBFindPointsNearElementBoundary][GSLIB][GPU]")
+{
+#if GSLIB_RELEASE_VERSION != 10007
+   if (!Device::IsEnabled()) { return; } // the host version is in gslib
+
+   const int dim = GENERATE(2, 3);
+   CAPTURE(dim);
+   const int nex = 2;
+   const int order = 3;
+   // Elements are numbered lexicographically, so that the element on the lower
+   // side of a face is searched first.
+   Mesh mesh = (dim == 2) ?
+               Mesh::MakeCartesian2D(nex, nex, Element::QUADRILATERAL, false,
+                                     1.0, 1.0, false) :
+               Mesh::MakeCartesian3D(nex, nex, nex, Element::HEXAHEDRON,
+                                     1.0, 1.0, 1.0, false);
+   mesh.SetCurvature(order);
+
+   const double *gll = poly1d.GetPoints(order, BasisType::GaussLobatto);
+   const double dists[] = {1e-4, 1e-5};
+   const double offsets[] = {-1e-11, 0.0, 1e-11};
+
+   // Reference positions (in [0,1]^dim) of points close to each face of each
+   // element and inside that element.
+   std::vector<double> ref_pts;
+   std::vector<int> ref_els;
+   const int ntan = order - 1; // interior face nodes per tangential direction
+   const int nt2 = (dim == 3) ? ntan : 1;
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      for (int f = 0; f < 2*dim; f++)
+      {
+         const int dn = f/2; // direction normal to the face
+         for (double dist : dists)
+            for (double offset : offsets)
+               for (int i = 0; i < ntan; i++)
+                  for (int j = 0; j < nt2; j++)
+                  {
+                     double r[3];
+                     const int d1 = (dn + 1) % dim, d2 = (dn + 2) % dim;
+                     r[dn] = (f % 2 == 0) ? dist : 1.0 - dist;
+                     r[d1] = gll[1 + i] + offset;
+                     if (dim == 3) { r[d2] = gll[1 + j] + offset; }
+                     ref_pts.insert(ref_pts.end(), r, r + dim);
+                     ref_els.push_back(e);
+                  }
+      }
+   }
+
+   const int npt = ref_els.size();
+   Vector xyz(npt*dim);
+   {
+      auto h_xyz = xyz.HostWrite();
+      Vector x(dim);
+      for (int i = 0; i < npt; i++)
+      {
+         IntegrationPoint ip;
+         ip.Set(&ref_pts[i*dim], dim);
+         mesh.GetElementTransformation(ref_els[i])->Transform(ip, x);
+         for (int d = 0; d < dim; d++) { h_xyz[i*dim + d] = x(d); }
+      }
+   }
+   xyz.UseDevice(true);
+
+   FindPointsGSLIB finder;
+   finder.Setup(mesh);
+   finder.FindPoints(xyz, Ordering::byVDIM);
+   const Array<unsigned int> &code = finder.GetCode();
+   const Array<unsigned int> &elem = finder.GetElem();
+   const Vector &ref = finder.GetReferencePosition();
+   code.HostRead();
+   elem.HostRead();
+   ref.HostRead();
+
+   int wrong_elem = 0, wrong_code = 0;
+   double max_ref_err = 0.0;
+   for (int i = 0; i < npt; i++)
+   {
+      wrong_code += (code[i] != 0); // points are inside the elements
+      wrong_elem += ((int)elem[i] != ref_els[i]);
+      for (int d = 0; d < dim; d++)
+      {
+         max_ref_err = std::max(max_ref_err,
+                                std::abs(ref(i*dim + d) - ref_pts[i*dim + d]));
+      }
+   }
+   CAPTURE(npt, wrong_code, wrong_elem, max_ref_err);
+   REQUIRE(wrong_code == 0);
+   REQUIRE(wrong_elem == 0);
+   REQUIRE(max_ref_err < 1e-8);
+
+   finder.FreeData();
+#endif
+}
+
 // Generate a 4x4 Quad/Hex Mesh and interpolate point in the center of domain
 // at element boundary. This tests L2 projection with and without averaging.
 TEST_CASE("GSLIBInterpolateL2ElementBoundary",
