@@ -528,10 +528,13 @@ class ComponentLORAMG : public Solver
    std::unique_ptr<HypreBoomerAMG> amg;
    Array<int> offsets, essential;
    std::unique_ptr<BlockDiagonalPreconditioner> blocks;
+   mutable bool native_setup_ = false;
+   hypre_ParVector *native_rhs_ = nullptr;
+   hypre_ParVector *native_solution_ = nullptr;
 public:
    ComponentLORAMG(ParFiniteElementSpace &fes, Coefficient &diffusion,
                    Coefficient *mass, const Array<int> &ess_tdofs,
-                   int components)
+                   int components, bool batch_components = false)
       : Solver(components * fes.GetTrueVSize()), offsets(components + 1)
    {
       ParBilinearForm a(&fes);
@@ -549,6 +552,23 @@ public:
       A.SetOperatorOwner(false);
       amg.reset(new HypreBoomerAMG(*matrix));
       amg->SetPrintLevel(0);
+      if (components > 1)
+      {
+         // The Gaussian coarse solve only handles one RHS. l1-Jacobi supports
+         // multivectors on CPU and GPU; use it in the scalar reference as well.
+         amg->SetRelaxType(18);
+         MFEM_VERIFY(!HYPRE_BoomerAMGSetCycleRelaxType(*amg, 18, 3),
+                     "Setting auxiliary AMG coarse l1-Jacobi failed");
+         if (batch_components)
+         {
+            native_rhs_ = hypre_ParMultiVectorCreate(matrix->GetComm(),
+                          matrix->GetGlobalNumRows(), matrix->GetRowStarts(),
+                          components);
+            native_solution_ = hypre_ParMultiVectorCreate(matrix->GetComm(),
+                               matrix->GetGlobalNumRows(), matrix->GetRowStarts(),
+                               components);
+         }
+      }
       const int n = fes.GetTrueVSize();
       for (int c = 0; c <= components; ++c) { offsets[c] = c * n; }
       blocks.reset(new BlockDiagonalPreconditioner(offsets));
@@ -562,6 +582,12 @@ public:
       }
    }
 
+   ~ComponentLORAMG() override
+   {
+      if (native_rhs_) { hypre_ParVectorDestroy(native_rhs_); }
+      if (native_solution_) { hypre_ParVectorDestroy(native_solution_); }
+   }
+
    void SetOperator(const Operator &) override
    {
       MFEM_ABORT("Reconstruct ComponentLORAMG to update coefficients or geometry");
@@ -570,7 +596,40 @@ public:
    void Mult(const Vector &x, Vector &y) const override
    {
       y.UseDevice(true);
-      blocks->Mult(x, y);
+      if (native_rhs_)
+      {
+         MFEM_VERIFY(x.Size() == Width() && y.Size() == Height(),
+                     "Incorrect component auxiliary vector size");
+         auto *rhs = hypre_ParVectorLocalVector(native_rhs_);
+         auto *solution = hypre_ParVectorLocalVector(native_solution_);
+         const auto memory_class = GetHypreMemoryClass();
+         const auto location = GetHypreMemoryLocation();
+         // Rebind borrowed buffers on every call; the hierarchy, multivector
+         // strides and communication workspaces retain the component count.
+         hypre_VectorData(rhs) = const_cast<real_t *>(
+                                   x.GetMemory().Read(memory_class, x.Size()));
+         hypre_VectorData(solution) = y.GetMemory().Write(memory_class, y.Size());
+         hypre_VectorMemoryLocation(rhs) = location;
+         hypre_VectorMemoryLocation(solution) = location;
+         hypre_SeqVectorSetDataOwner(rhs, 0);
+         hypre_SeqVectorSetDataOwner(solution, 0);
+         if (!native_setup_)
+         {
+            MFEM_VERIFY(!hypre_ParVectorInitialize_v2(native_rhs_, location) &&
+                        !hypre_ParVectorInitialize_v2(native_solution_, location),
+                        "Initializing auxiliary AMG multivectors failed");
+            MFEM_VERIFY(!HYPRE_BoomerAMGSetup(*amg, *matrix, native_rhs_,
+                                            native_solution_),
+                        "Setting up auxiliary multivector AMG failed");
+            native_setup_ = true;
+         }
+         MFEM_VERIFY(!HYPRE_ParVectorSetConstantValues(native_solution_, 0.0),
+                     "Zeroing auxiliary AMG initial guess failed");
+         MFEM_VERIFY(!HYPRE_BoomerAMGSolve(*amg, *matrix, native_rhs_,
+                                         native_solution_),
+                     "Applying auxiliary multivector AMG failed");
+      }
+      else { blocks->Mult(x, y); }
       y.SetSubVector(essential, 0.0);
    }
 };
@@ -580,7 +639,7 @@ MatrixFreeAMS::MatrixFreeAMS(
    ParBilinearForm &aform, Operator &oper, ParFiniteElementSpace &nd_fespace,
    ParFiniteElementSpace &h1_fespace_, Coefficient &alpha, Coefficient &beta,
    const Array<int> &nd_ess_tdofs, const Array<int> &h1_ess_tdofs,
-   bool singular, real_t damping)
+   bool singular, real_t damping, bool batch_auxiliary)
    : Solver(oper.Height()), h1_fespace(&h1_fespace_), own_h1_fespace(false)
 {
    auto *mesh = nd_fespace.GetParMesh();
@@ -627,7 +686,8 @@ MatrixFreeAMS::MatrixFreeAMS(
 
    Gspacesolver = singular ? nullptr : new ComponentLORAMG(
       *h1_fespace, beta, nullptr, h1_ess_tdofs, 1);
-   Pispacesolver = new ComponentLORAMG(*h1_fespace, alpha, &beta, h1_ess_tdofs, dim);
+   Pispacesolver = new ComponentLORAMG(*h1_fespace, alpha, &beta, h1_ess_tdofs,
+                                      dim, batch_auxiliary);
    general_ams = new GeneralAMS(oper, *Pi, singular ? *Pi : *Gradient, *Pispacesolver,
                                 singular ? *Pispacesolver : *Gspacesolver,
                                 *smoother, nd_ess_tdofs, singular);

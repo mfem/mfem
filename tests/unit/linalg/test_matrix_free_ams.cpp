@@ -3,6 +3,9 @@
 #include "mfem.hpp"
 #include <cmath>
 #include <iostream>
+#ifdef HYPRE_USING_GPU
+#include "_hypre_utilities.hpp"
+#endif
 #ifndef MFEM_MATRIX_FREE_AMS_STANDALONE
 #include "unit_tests.hpp"
 #endif
@@ -74,10 +77,23 @@ void CheckIdentityTransfers()
    }
 }
 
-void CheckMatrixFreeAMS(bool singular, bool legacy)
+void CheckMatrixFreeAMS(bool singular, bool legacy, int dim = 3)
 {
    using namespace mfem;
-   Mesh serial = Mesh::MakeCartesian3D(3, 2, 2, Element::HEXAHEDRON);
+#ifdef HYPRE_USING_GPU
+   // Separate GPU AMG setups consume different random coarsening priorities.
+   // Use hypre's reproducible host-generated priorities for this equality
+   // check; assembly, coarsening, relaxation and solves still run on the GPU.
+   struct ReproducibleCoarsening
+   {
+      HYPRE_Int previous = hypre_HandleUseGpuRand(hypre_handle());
+      ReproducibleCoarsening() { HYPRE_SetUseGpuRand(0); }
+      ~ReproducibleCoarsening() { HYPRE_SetUseGpuRand(previous); }
+   } reproducible_coarsening;
+#endif
+   Mesh serial = dim == 2
+      ? Mesh::MakeCartesian2D(3, 2, Element::QUADRILATERAL)
+      : Mesh::MakeCartesian3D(3, 2, 2, Element::HEXAHEDRON);
    ParMesh mesh(MPI_COMM_WORLD, serial);
    // Exercise nonconstant geometry and rebuild with changed material values.
    mesh.SetCurvature(2);
@@ -86,8 +102,8 @@ void CheckMatrixFreeAMS(bool singular, bool legacy)
       y = x;
       y[1] += 0.03 * x[0] * x[0];
    });
-   ND_FECollection nd_fec(2, 3);
-   H1_FECollection h1_fec(2, 3);
+   ND_FECollection nd_fec(2, dim);
+   H1_FECollection h1_fec(2, dim);
    ParFiniteElementSpace nd(&mesh, &nd_fec), h1(&mesh, &h1_fec);
    Array<int> attributes(mesh.bdr_attributes.Max());
    attributes = 0;
@@ -131,6 +147,25 @@ void CheckMatrixFreeAMS(bool singular, bool legacy)
       second -= first;
       MFEM_VERIFY(Norm(second) <= 1e-12 * std::max(1.0, Norm(first)),
                   "Repeated MatrixFreeAMS applications changed their result");
+      if (!legacy)
+      {
+         MatrixFreeAMS scalar(form, *A, nd, h1, alpha, beta, nd_ess, h1_ess,
+                              singular, 0.25, false);
+         scalar.Mult(rhs, second);
+         second -= first;
+         MFEM_VERIFY(Norm(second) <= 1e-11 * std::max(1.0, Norm(first)),
+                     "Batched auxiliary AMG differs from scalar l1-Jacobi cycles");
+         // Rebind both RHS and output storage after host inspection, and use
+         // different data to detect stale pointers or an uncleared initial guess.
+         Vector changed_rhs(rhs), reference(n);
+         reference.UseDevice(true);
+         changed_rhs.Add(0.25, exact);
+         preconditioner->Mult(changed_rhs, second);
+         scalar.Mult(changed_rhs, reference);
+         second -= reference;
+         MFEM_VERIFY(Norm(second) <= 1e-11 * std::max(1.0, Norm(reference)),
+                     "Batched auxiliary AMG failed after rebinding its buffers");
+      }
       // Essential equations are identity rows of the constrained operator.
       const auto values = first.HostRead();
       const auto expected = rhs.HostRead();
@@ -141,8 +176,8 @@ void CheckMatrixFreeAMS(bool singular, bool legacy)
       }
       GMRESSolver gmres(MPI_COMM_WORLD);
       FGMRESSolver flexible(MPI_COMM_WORLD);
-      gmres.SetKDim(5000);
-      flexible.SetKDim(5000);
+      gmres.SetKDim(250);
+      flexible.SetKDim(250);
       // The legacy constructor uses an inner CG step: its action is nonlinear.
       // The new fixed V-cycle path is exercised with ordinary GMRES.
       IterativeSolver &solver = legacy ? static_cast<IterativeSolver &>(flexible)
@@ -162,7 +197,7 @@ void CheckMatrixFreeAMS(bool singular, bool legacy)
       MPI_Comm_rank(MPI_COMM_WORLD, &rank);
       if (rank == 0)
       {
-         std::cout << "singular=" << singular << " legacy=" << legacy
+         std::cout << "dimension=" << dim << " singular=" << singular << " legacy=" << legacy
                    << " coefficient=" << value << " iterations=" << solver.GetNumIterations()
                    << " converged=" << solver.GetConverged()
                    << " true relative residual=" << relative_residual << std::endl;
@@ -186,6 +221,7 @@ int main(int argc, char **argv)
       CheckMatrixFreeAMS(true, false);
       CheckMatrixFreeAMS(false, false);
       CheckMatrixFreeAMS(false, true);
+      CheckMatrixFreeAMS(false, false, 2);
       int rank = 0;
       MPI_Comm_rank(MPI_COMM_WORLD, &rank);
       if (rank == 0) { std::cout << "MatrixFreeAMS residual, boundary, and lifetime checks passed.\n"; }
@@ -203,6 +239,7 @@ TEST_CASE("MatrixFreeAMS scalar auxiliary solves", "[Parallel][AMS][GPU]")
    CheckMatrixFreeAMS(true, false);
    CheckMatrixFreeAMS(false, false);
    CheckMatrixFreeAMS(false, true);
+   CheckMatrixFreeAMS(false, false, 2);
 }
 #endif
 #endif
