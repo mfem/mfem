@@ -30,6 +30,13 @@ namespace mfem
 class BlockVector: public Vector
 {
 protected:
+   void VerifyPrecision(VectorPrecision p) const override
+   {
+      MFEM_VERIFY(p == PrecisionOf<real_t>(),
+                  "BlockVector requires real_t storage");
+   }
+
+protected:
 
    //! Number of blocks in the blockVector
    int numBlocks;

@@ -332,7 +332,7 @@ void PetscParVector::SetDataAndSize_()
    if (omask == PETSC_OFFLOAD_UNALLOCATED && isdevice) { omask = PETSC_OFFLOAD_CPU; }
    ierr = __mfem_VecSetOffloadMask(x,omask); PCHKERRQ(x,ierr);
 #endif
-   data.MakeAlias(pdata,0,size);
+   GetMemory().MakeAlias(pdata,0,size);
    SetFlagsFromMask_();
 }
 
@@ -367,7 +367,7 @@ void PetscParVector::SetFlagsFromMask_() const
       }
    }
 #endif
-   data.Sync(pdata);
+   GetMemory().Sync(pdata);
 }
 
 void PetscParVector::UpdateVecFromFlags()
@@ -825,7 +825,7 @@ void PetscParVector::PlaceMemory(Memory<mfem::real_t>& mem, bool rw)
    MFEM_VERIFY(n <= mem.Capacity(),
                "Memory size " << mem.Capacity() << " < " << n << " vector size!");
    MFEM_VERIFY(pdata.Empty(),"Vector data is not empty");
-   MFEM_VERIFY(data.Empty(),"Vector data is not empty");
+   MFEM_VERIFY(GetMemory().Empty(),"Vector data is not empty");
 #if defined(_USE_DEVICE)
    PetscBool isdevice;
    ierr = PetscObjectTypeCompareAny((PetscObject)x,&isdevice,
@@ -858,7 +858,7 @@ void PetscParVector::PlaceMemory(Memory<mfem::real_t>& mem, bool rw)
       ierr = VecPlaceArray(x,w); PCHKERRQ(x,ierr);
    }
    ierr = __mfem_PetscObjectStateIncrease((PetscObject)x); PCHKERRQ(x,ierr);
-   data.MakeAlias(pdata,0,size);
+   GetMemory().MakeAlias(pdata,0,size);
 }
 
 void PetscParVector::PlaceMemory(const Memory<mfem::real_t>& mem)
@@ -869,7 +869,7 @@ void PetscParVector::PlaceMemory(const Memory<mfem::real_t>& mem)
    MFEM_VERIFY(n <= mem.Capacity(),
                "Memory size " << mem.Capacity() << " < " << n << " vector size!");
    MFEM_VERIFY(pdata.Empty(),"Vector data is not empty");
-   MFEM_VERIFY(data.Empty(),"Vector data is not empty");
+   MFEM_VERIFY(GetMemory().Empty(),"Vector data is not empty");
 #if defined(_USE_DEVICE)
    PetscBool isdevice;
    ierr = PetscObjectTypeCompareAny((PetscObject)x,&isdevice,
@@ -899,7 +899,7 @@ void PetscParVector::PlaceMemory(const Memory<mfem::real_t>& mem)
 #endif
       ierr = VecPlaceArray(x,w); PCHKERRQ(x,ierr);
    }
-   data.MakeAlias(pdata,0,size);
+   GetMemory().MakeAlias(pdata,0,size);
    ierr = __mfem_PetscObjectStateIncrease((PetscObject)x); PCHKERRQ(x,ierr);
    ierr = VecLockReadPush(x); PCHKERRQ(x,ierr);
 }
@@ -932,7 +932,7 @@ void PetscParVector::ResetMemory()
       }
    }
    pdata.SyncBaseAndReset();
-   data.Reset();
+   GetMemory().Reset();
    if (read && !write) { ierr = VecLockReadPop(x); PCHKERRQ(x,ierr); }
    if (usedev)
    {

@@ -156,6 +156,13 @@ class PetscParMatrix;
 class PetscParVector : public Vector
 {
 protected:
+   void VerifyPrecision(VectorPrecision p) const override
+   {
+      MFEM_VERIFY(p == PrecisionOf<real_t>(),
+                  "PetscParVector requires real_t storage");
+   }
+
+protected:
    /// The actual PETSc object
    petsc::Vec x;
 

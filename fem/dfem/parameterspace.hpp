@@ -132,6 +132,13 @@ private:
 
 class ParameterFunction : public Vector
 {
+protected:
+   void VerifyPrecision(VectorPrecision p) const override
+   {
+      MFEM_VERIFY(p == PrecisionOf<real_t>(),
+                  "ParameterFunction requires real_t storage");
+   }
+
 public:
    ParameterFunction(ParameterSpace &space) :
       Vector(space.GetTrueVSize()),

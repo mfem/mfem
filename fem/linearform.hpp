@@ -23,6 +23,14 @@ namespace mfem
 /// Vector with associated FE space and LinearFormIntegrators.
 class LinearForm : public Vector
 {
+protected:
+   void VerifyPrecision(VectorPrecision p) const override
+   {
+      MFEM_VERIFY(p == PrecisionOf<real_t>(),
+                  "LinearForm requires real_t storage");
+   }
+
+private:
    friend LinearFormExtension;
 
 protected:

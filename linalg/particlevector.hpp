@@ -36,6 +36,13 @@ namespace mfem
 class ParticleVector : public Vector
 {
 protected:
+   void VerifyPrecision(VectorPrecision p) const override
+   {
+      MFEM_VERIFY(p == PrecisionOf<real_t>(),
+                  "ParticleVector requires real_t storage");
+   }
+
+protected:
 
    /// Vector dimension.
    int vdim;

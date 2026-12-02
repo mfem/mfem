@@ -2532,6 +2532,13 @@ inline int operator&(CoefficientStorage a, CoefficientStorage b)
 class CoefficientVector : public Vector
 {
 protected:
+   void VerifyPrecision(VectorPrecision p) const override
+   {
+      MFEM_VERIFY(p == PrecisionOf<real_t>(),
+                  "CoefficientVector requires real_t storage");
+   }
+
+protected:
    CoefficientStorage storage; ///< Storage optimizations (see CoefficientStorage).
    int vdim; ///< Number of values per quadrature point.
    QuadratureSpaceBase &qs; ///< Associated QuadratureSpaceBase.

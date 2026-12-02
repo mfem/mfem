@@ -124,13 +124,13 @@ void BlockVector::Update(Vector & data, const Array<int> & bOffsets)
 
 void BlockVector::Update(const Array<int> &bOffsets)
 {
-   Update(bOffsets, data.GetMemoryType());
+   Update(bOffsets, GetMemoryType());
 }
 
 void BlockVector::Update(const Array<int> &bOffsets, MemoryType mt)
 {
    blockOffsets = bOffsets.GetData();
-   if (OwnsData() && data.GetMemoryType() == mt)
+   if (OwnsData() && GetMemoryType() == mt)
    {
       // check if 'bOffsets' agree with the 'blocks'
       if (bOffsets.Size() == numBlocks+1)
@@ -142,7 +142,7 @@ void BlockVector::Update(const Array<int> &bOffsets, MemoryType mt)
             {
                if (i < 0) { return; }
                if (blocks[i].Size() != bOffsets[i+1] - bOffsets[i]) { break; }
-               MFEM_ASSERT(blocks[i].GetData() == data + bOffsets[i],
+               MFEM_ASSERT(blocks[i].GetData() == GetData() + bOffsets[i],
                            "invalid blocks[" << i << ']');
             }
          }

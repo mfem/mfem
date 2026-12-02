@@ -23,6 +23,13 @@ namespace mfem
 class QuadratureFunction : public Vector
 {
 protected:
+   void VerifyPrecision(VectorPrecision p) const override
+   {
+      MFEM_VERIFY(p == PrecisionOf<real_t>(),
+                  "QuadratureFunction requires real_t storage");
+   }
+
+protected:
    QuadratureSpaceBase *qspace; ///< Associated QuadratureSpaceBase object.
    bool own_qspace; ///< Does this own the associated QuadratureSpaceBase?
    int vdim; ///< Vector dimension.

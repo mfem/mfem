@@ -114,7 +114,7 @@ GridFunction::GridFunction(Mesh *m, GridFunction *gf_array[], int num_pieces)
       int l_nfdofs = l_fes->GetNFDofs();
       int l_nddofs = l_ndofs - (l_nvdofs + l_nedofs + l_nfdofs);
       const real_t *l_data = gf_array[i]->GetData();
-      real_t *g_data = data;
+      real_t *g_data = GetData();
       if (ordering == Ordering::byNODES)
       {
          for (int d = 0; d < vdim; d++)
@@ -270,7 +270,7 @@ void GridFunction::MakeTRef(FiniteElementSpace *f, Vector &tv, int tv_offset)
    if (IsIdentityProlongation(f->GetProlongationMatrix()))
    {
       MakeRef(f, tv, tv_offset);
-      t_vec.NewMemoryAndSize(data, size, false);
+      t_vec.NewMemoryAndSize(GetMemory(), size, false);
    }
    else
    {
@@ -1195,12 +1195,12 @@ void GridFunction::ReorderByNodes()
    for (j = 0; j < ndofs; j++)
       for (i = 0; i < vdim; i++)
       {
-         temp[j+i*ndofs] = data[k++];
+         temp[j+i*ndofs] = GetMemory()[k++];
       }
 
    for (i = 0; i < size; i++)
    {
-      data[i] = temp[i];
+      GetMemory()[i] = temp[i];
    }
 
    delete [] temp;
@@ -1307,7 +1307,7 @@ void GridFunction::AccumulateAndCountDerivativeValues(
       transf = fes->GetElementTransformation(i);
       for (j = 0; j < dof; j++)
          loc_func(j) = ( (ind=vdofs[comp*dof+j]) >= 0 ) ?
-                       (data[ind]) : (-data[-1-ind]);
+                       (GetMemory()[ind]) : (-GetMemory()[-1-ind]);
       for (k = 0; k < der_dof; k++)
       {
          const IntegrationPoint &ip = ir.IntPoint(k);

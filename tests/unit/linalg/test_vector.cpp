@@ -268,3 +268,252 @@ TEST_CASE("Vector delete at indices", "[Vector],[GPU]")
       }
    }
 }
+
+TEST_CASE("Vector runtime precision arithmetic", "[Vector][RuntimePrecision][GPU]")
+{
+   const auto px = GENERATE(VectorPrecision::SINGLE, VectorPrecision::DOUBLE);
+   const auto py = GENERATE(VectorPrecision::SINGLE, VectorPrecision::DOUBLE);
+   const auto pz = GENERATE(VectorPrecision::SINGLE, VectorPrecision::DOUBLE);
+   Vector x(4, px), y(4, py), z(4, pz);
+   x.UseDevice(true);
+   y.UseDevice(true);
+   z.UseDevice(true);
+   const real_t xv[] = {1, -2, 3, -4}, yv[] = {2, 4, -1, -2};
+   x = xv;
+   y = yv;
+   REQUIRE(x.GetPrecision() == px);
+   REQUIRE(x * y == MFEM_Approx(-1));
+   REQUIRE(x.Norml1() == MFEM_Approx(10));
+   REQUIRE(x.Norml2() == MFEM_Approx(std::sqrt(30.0), 1e-6));
+   REQUIRE(x.Normlinf() == MFEM_Approx(4));
+   REQUIRE(x.Normlp(3) == MFEM_Approx(std::pow(100.0, 1.0/3), 1e-6));
+   REQUIRE(x.Min() == MFEM_Approx(-4));
+   REQUIRE(x.Max() == MFEM_Approx(3));
+   REQUIRE(x.Sum() == MFEM_Approx(-2));
+   REQUIRE(x.CheckFinite() == 0);
+   REQUIRE(x.DistanceSquaredTo(y) == MFEM_Approx(57));
+
+   add(2.0, x, -0.5, y, z);
+   for (int i = 0; i < 4; i++)
+   { REQUIRE(z.GetValue(i) == MFEM_Approx(2*xv[i] - 0.5*yv[i])); }
+   REQUIRE(z.GetPrecision() == pz);
+   z = x;
+   REQUIRE(z.GetPrecision() == pz);
+   z.Add(2.0, y).Add(0.0, x);
+   z -= y;
+   z -= x;
+   for (int i = 0; i < 4; i++) { REQUIRE(z.GetValue(i) == yv[i]); }
+   z *= y;
+   z /= y;
+   z *= 2;
+   z /= 2;
+   z += 1;
+   z -= 1;
+   subtract(z, y, z);
+   REQUIRE(z.Normlinf() == 0);
+   z.Set(2, x);
+   z.Abs();
+   z.Pow(2);
+   REQUIRE(z.Sum() == MFEM_Approx(120));
+   z.Neg();
+   REQUIRE(z.Max() == MFEM_Approx(-4));
+
+   // Inputs may also be the output.
+   add(x, 2.0, y, x);
+   for (int i = 0; i < 4; i++)
+   { REQUIRE(x.GetValue(i) == MFEM_Approx(xv[i] + 2*yv[i])); }
+}
+
+TEST_CASE("Vector runtime precision storage and views", "[Vector][RuntimePrecision][GPU]")
+{
+   const auto precision = GENERATE(VectorPrecision::SINGLE, VectorPrecision::DOUBLE);
+   Vector x(5, precision);
+   x.UseDevice(true);
+   x = 2;
+   x.SetValue(2, 7);
+   Vector copy(x);
+   REQUIRE(copy.GetPrecision() == precision);
+   REQUIRE(copy.UseDevice());
+   x.SetValue(2, 9);
+   REQUIRE(copy.GetValue(2) == 7);
+   Vector view(x, 1, 3);
+   REQUIRE(view.GetPrecision() == precision);
+   REQUIRE_FALSE(view.OwnsData());
+   view.UseDevice(true);
+   view *= 3;
+   view.SyncAliasMemory(x);
+   REQUIRE(x.GetValue(1) == 6);
+   REQUIRE(x.GetValue(2) == 27);
+   REQUIRE(x.GetValue(4) == 2);
+   view.Destroy();
+   x.Reserve(20);
+   REQUIRE(x.Capacity() >= 20);
+   REQUIRE(x.GetValue(2) == 27);
+   x.SetSize(3);
+   x.SetSize(5);
+   REQUIRE(x.GetValue(4) == 2);
+   Vector moved(std::move(x));
+   REQUIRE(moved.GetPrecision() == precision);
+   REQUIRE(x.Size() == 0);
+   REQUIRE(moved.GetValue(2) == 27);
+   Vector target(2);
+   target = std::move(moved);
+   REQUIRE(target.GetPrecision() == precision);
+   REQUIRE(moved.Size() == 0);
+   target = std::move(target);
+   REQUIRE(target.GetValue(2) == 27);
+   target.Destroy();
+   REQUIRE(target.GetPrecision() == precision);
+   target.SetSize(2);
+   target = 4;
+   REQUIRE(target.Sum() == 8);
+
+   Vector empty(0, precision);
+   REQUIRE(empty.Sum() == 0);
+   REQUIRE(empty.Norml2() == 0);
+   REQUIRE(std::isinf(empty.Min()));
+   REQUIRE(std::isinf(empty.Max()));
+   REQUIRE(empty.CheckFinite() == 0);
+}
+
+TEST_CASE("Vector runtime precision typed access and conversion", "[Vector][RuntimePrecision]")
+{
+   double d[] = {1.0 + 0x1p-30, 0.1, -3.5};
+   Vector xd(d, 3, VectorPrecision::DOUBLE);
+   xd.UseDevice(true);
+   Vector xf(xd, VectorPrecision::SINGLE);
+   REQUIRE(xf.HostReadAs<float>()[0] == 1.0f);
+   REQUIRE(xf.HostReadAs<float>()[1] == float(d[1]));
+   REQUIRE(xd.HostReadAs<double>()[0] == d[0]);
+   Vector back(xf, VectorPrecision::DOUBLE);
+   REQUIRE(back.HostReadAs<double>()[1] == double(float(d[1])));
+   REQUIRE_FALSE(xd.OwnsData());
+   back.Swap(xf);
+   REQUIRE(back.GetPrecision() == VectorPrecision::SINGLE);
+   REQUIRE(xf.GetPrecision() == VectorPrecision::DOUBLE);
+   float f[] = {4, 5};
+   Memory<float> mem(f, 2, MemoryType::HOST, false);
+   back.NewMemoryAndSize(mem, 2, false);
+   back.HostReadWriteAs<float>()[0] = 6;
+   REQUIRE(f[0] == 6);
+   REQUIRE_FALSE(back.OwnsData());
+   back.Destroy();
+   mem.Delete();
+   Vector owned(2, VectorPrecision::SINGLE, MemoryType::HOST);
+   owned = 3;
+   float *stolen = owned.StealDataAs<float>();
+   REQUIRE(owned.Size() == 0);
+   REQUIRE(stolen[1] == 3);
+   delete [] stolen;
+
+   // Products must be promoted before multiplication, not only before summing.
+   Vector large(2, VectorPrecision::SINGLE);
+   large = real_t(1e20);
+   REQUIRE(std::isfinite(large.Norml2()));
+#ifdef MFEM_USE_DOUBLE
+   REQUIRE(std::isfinite(large * large));
+   REQUIRE(large * large == MFEM_Approx(2*double(float(1e20))*float(1e20), 0, 1e-12));
+#endif
+}
+
+TEST_CASE("Vector runtime precision subvectors and I/O", "[Vector][RuntimePrecision][GPU]")
+{
+   const auto precision = GENERATE(VectorPrecision::SINGLE, VectorPrecision::DOUBLE);
+   Vector x(4, precision), y(0, precision);
+   x.UseDevice(true);
+   y.UseDevice(true);
+   const real_t values[] = {1, 2, 3, 4};
+   x = values;
+   Array<int> dofs({0, -3});
+   x.GetSubVector(dofs, y);
+   REQUIRE(y.GetValue(0) == 1);
+   REQUIRE(y.GetValue(1) == -3);
+   y = 5;
+   x.SetSubVector(dofs, y);
+   REQUIRE(x.GetValue(0) == 5);
+   REQUIRE(x.GetValue(2) == -5);
+   x.AddElementVector(dofs, 2.0, y);
+   REQUIRE(x.GetValue(0) == 15);
+   REQUIRE(x.GetValue(2) == -15);
+   x.SetSubVectorComplement(Array<int>({0, 2}), 8);
+   REQUIRE(x.GetValue(0) == 15);
+   REQUIRE(x.GetValue(1) == 8);
+   REQUIRE(x.GetValue(2) == -15);
+   x.DeleteAt(Array<int>({1}));
+   REQUIRE(x.Size() == 3);
+   REQUIRE(x.GetValue(1) == -15);
+   std::stringstream stream;
+   x.Print(stream);
+   Vector loaded(0, precision);
+   loaded.Load(stream, 3);
+   REQUIRE(loaded.DistanceSquaredTo(x) == 0);
+   loaded.Randomize(123);
+   REQUIRE(loaded.Min() >= 0);
+   REQUIRE(loaded.Max() <= 1);
+   Vector lo(3, precision), hi(3, precision);
+   lo = 0.25;
+   hi = 0.75;
+   loaded.median(lo, hi);
+   REQUIRE(loaded.Min() >= 0.25);
+   REQUIRE(loaded.Max() <= 0.75);
+   Vector a(3, precision), b(3, precision);
+   const real_t av[] = {1, 0, 0}, bv[] = {0, 1, 0};
+   a = av;
+   b = bv;
+   a.cross3D(b, a);
+   REQUIRE(a.GetValue(0) == 0);
+   REQUIRE(a.GetValue(1) == 0);
+   REQUIRE(a.GetValue(2) == 1);
+}
+
+#ifdef MFEM_USE_EXCEPTIONS
+TEST_CASE("Vector runtime precision rejects incompatible access", "[Vector][RuntimePrecision]")
+{
+   const auto alternate = std::is_same<real_t, double>::value ?
+                          VectorPrecision::SINGLE : VectorPrecision::DOUBLE;
+   Vector x(3, alternate);
+   const Vector &cx = x;
+   REQUIRE_THROWS_AS(x.GetMemory(), ErrorException);
+   REQUIRE_THROWS_AS(x.GetData(), ErrorException);
+   REQUIRE_THROWS_AS(x.Read(), ErrorException);
+   REQUIRE_THROWS_AS(x.HostRead(), ErrorException);
+   REQUIRE_THROWS_AS(x.Write(), ErrorException);
+   REQUIRE_THROWS_AS(x.ReadWrite(), ErrorException);
+   REQUIRE_THROWS_AS(x.begin(), ErrorException);
+   REQUIRE_THROWS_AS(cx.end(), ErrorException);
+   REQUIRE_THROWS_AS(x(0), ErrorException);
+   REQUIRE_THROWS_AS(cx[0], ErrorException);
+   REQUIRE_THROWS_AS(x.StealData(), ErrorException);
+   GridFunction gf;
+   Vector &base = gf;
+   REQUIRE_THROWS_AS(base.MakeRef(x, 0, 3), ErrorException);
+   REQUIRE_THROWS_AS(base.Swap(x), ErrorException);
+   REQUIRE(base.Size() == 0);
+   REQUIRE(x.Size() == 3);
+   Mesh mesh = Mesh::MakeCartesian1D(2);
+   H1_FECollection fec(1, 1);
+   FiniteElementSpace fes(&mesh, &fec);
+   REQUIRE_THROWS_AS(GridFunction(&fes, x), ErrorException);
+}
+#endif
+
+TEST_CASE("Vector typed real_t access preserves virtual dispatch", "[Vector][RuntimePrecision]")
+{
+   struct ObservedVector : Vector
+   {
+      mutable int reads = 0;
+      int writes = 0;
+      ObservedVector() : Vector(2) { }
+      const real_t *HostRead() const override
+      { reads++; return Vector::HostRead(); }
+      real_t *HostWrite() override
+      { writes++; return Vector::HostWrite(); }
+   } x;
+   Vector &base = x;
+   base = 3;
+   REQUIRE(x.writes == 1);
+   REQUIRE(base.Sum() == 6);
+   REQUIRE(x.reads == 1);
+   REQUIRE(base.HostReadAs<real_t>()[0] == 3);
+   REQUIRE(x.reads == 2);
+}

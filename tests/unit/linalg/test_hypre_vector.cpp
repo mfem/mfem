@@ -169,3 +169,58 @@ TEST_CASE("HypreParVector Move Assignment", "[Parallel], [HypreParVector]")
 #endif // MFEM_USE_MPI
 
 } // namespace mfem
+
+#if defined(MFEM_USE_MPI) && defined(HYPRE_MIXED_PRECISION)
+namespace mfem
+{
+TEST_CASE("HypreParVector runtime Vector storage", "[Parallel][HypreParVector][RuntimePrecision][GPU]")
+{
+   int ranks, rank;
+   MPI_Comm_size(MPI_COMM_WORLD, &ranks);
+   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+   const int n = 4;
+   std::vector<HYPRE_BigInt> offsets;
+   if (HYPRE_AssumedPartitionCheck()) { offsets = {rank*n, (rank+1)*n}; }
+   else
+   {
+      offsets.resize(ranks + 1);
+      for (int i = 0; i <= ranks; i++) { offsets[i] = i*n; }
+   }
+   HypreParVector original(MPI_COMM_WORLD, ranks*n, offsets.data());
+   original = 2;
+   HypreParVector single(original, HYPRE_REAL_SINGLE);
+   Vector &local = single;
+   REQUIRE(local.GetPrecision() == VectorPrecision::SINGLE);
+   REQUIRE(local.Size() == n);
+   local.UseDevice(true);
+   local *= 3;
+   REQUIRE(InnerProduct(single, single) == MFEM_Approx(36*ranks*n));
+   single = 4;
+   REQUIRE(local.GetValue(0) == 4);
+   single.HypreReadWrite();
+   HYPRE_ParVectorSetConstantValues_pre(HYPRE_REAL_SINGLE,
+      (HYPRE_ParVector)(hypre_ParVector*)single, 5.0);
+   REQUIRE(local.GetValue(1) == 5);
+   HypreParVector restored(single, HYPRE_REAL_DOUBLE);
+   REQUIRE(restored.GetPrecision() == VectorPrecision::DOUBLE);
+   REQUIRE(restored.GetValue(2) == 5);
+   single = std::move(single);
+   REQUIRE(single.GetValue(2) == 5);
+
+   Vector base(n + 2, VectorPrecision::SINGLE);
+   base.UseDevice(true);
+   base = 7;
+   {
+      HypreParVector alias(MPI_COMM_WORLD, ranks*n, base, 2, offsets.data());
+      REQUIRE_FALSE(alias.OwnsData());
+      REQUIRE(alias.GetHyprePrecision() == HYPRE_REAL_SINGLE);
+      REQUIRE(InnerProduct(alias, alias) == MFEM_Approx(49*ranks*n));
+      alias = 3;
+      alias.SyncAliasMemory(base);
+      REQUIRE(base.GetValue(2) == 3);
+   }
+   REQUIRE(base.GetValue(0) == 7);
+   REQUIRE(base.GetValue(n+1) == 3);
+}
+}
+#endif

@@ -26,6 +26,7 @@
 #include <limits>
 #include <type_traits>
 #include <initializer_list>
+#include <variant>
 #if defined(_MSC_VER) && (_MSC_VER < 1800)
 #include <float.h>
 #define isfinite _finite
@@ -77,22 +78,171 @@ inline real_t rand_real()
 #endif
 }
 
+/// Storage precision, independent of the build's real_t typedef.
+enum class VectorPrecision { SINGLE, DOUBLE };
+
 /// Vector data type.
+/** Precision is selected at construction. Arithmetic and copies preserve the
+    destination precision; copy construction preserves the source precision.
+    Legacy pointer/reference access requires real_t storage. Use the As<T>
+    accessors for other storage types, or an explicitly converted copy.
+    Changing storage invalidates existing pointers and aliases. Reductions use
+    double accumulation and return real_t. Partially overlapping views are not
+    supported by arithmetic operations. Optional OCCA CUDA arithmetic and
+    ADIOS2 output currently require real_t storage. */
 class Vector
 {
 protected:
 
-   Memory<real_t> data;
+   // Memory<T> does not delete its buffers in its destructor. Vector owns the
+   // active alternative and explicitly deletes it before replacement/destruction.
+   std::variant<Memory<float>, Memory<double>> storage
+      {std::in_place_type<Memory<real_t>>};
    int size;
+
+   template <typename M> using MemoryValue = typename std::remove_const<
+      typename std::remove_pointer<decltype(std::declval<M>().Read(
+         MemoryClass::HOST, 0))>::type>::type;
+
+   template <typename F> decltype(auto) VisitMemory(F &&f)
+   { return std::visit(std::forward<F>(f), storage); }
+   template <typename F> decltype(auto) VisitMemory(F &&f) const
+   { return std::visit(std::forward<F>(f), storage); }
+
+   template <typename F> decltype(auto) ReadDispatch(bool dev, F &&f) const
+   {
+      MFEM_VERIFY(!dev || !Device::Allows(Backend::OCCA_CUDA) || UsesRealType(),
+                  "alternate Vector precision is not supported by OCCA CUDA");
+      return VisitMemory([&](const auto &mem) -> decltype(auto)
+      { return f(ReadAs<MemoryValue<decltype(mem)>>(dev)); });
+   }
+   template <typename F> decltype(auto) WriteDispatch(bool dev, F &&f)
+   {
+      MFEM_VERIFY(!dev || !Device::Allows(Backend::OCCA_CUDA) || UsesRealType(),
+                  "alternate Vector precision is not supported by OCCA CUDA");
+      return VisitMemory([&](auto &mem) -> decltype(auto)
+      { return f(WriteAs<MemoryValue<decltype(mem)>>(dev)); });
+   }
+   template <typename F> decltype(auto) ReadWriteDispatch(bool dev, F &&f)
+   {
+      MFEM_VERIFY(!dev || !Device::Allows(Backend::OCCA_CUDA) || UsesRealType(),
+                  "alternate Vector precision is not supported by OCCA CUDA");
+      return VisitMemory([&](auto &mem) -> decltype(auto)
+      { return f(ReadWriteAs<MemoryValue<decltype(mem)>>(dev)); });
+   }
+
+   /// Derived wrappers may restrict rebinding, including through Vector&.
+   virtual void VerifyPrecision(VectorPrecision) const { }
+   void ResetStorage(VectorPrecision precision);
+   void DeleteStorage() { VisitMemory([](auto &mem) { mem.Delete(); }); }
 
 public:
 
    /** Default constructor for Vector. Sets size = 0, and calls Memory::Reset on
-       data through Memory<double>'s default constructor. */
+       storage through Memory<real_t>'s default constructor. */
    Vector(): size(0) { }
 
    /// Copy constructor. Allocates a new data array and copies the data.
    Vector(const Vector &);
+
+   /// Deep copy with numerical conversion to the requested storage precision.
+   Vector(const Vector &src, VectorPrecision precision);
+
+   /// Allocate uninitialized entries in the requested precision.
+   Vector(int n, VectorPrecision precision);
+   Vector(int n, VectorPrecision precision, MemoryType mt);
+   Vector(int n, VectorPrecision precision, MemoryType h_mt, MemoryType d_mt);
+
+   template <typename T> static constexpr VectorPrecision PrecisionOf()
+   {
+      static_assert(std::is_same<T, float>::value ||
+                    std::is_same<T, double>::value, "unsupported Vector type");
+      return std::is_same<T, float>::value ? VectorPrecision::SINGLE :
+             VectorPrecision::DOUBLE;
+   }
+   VectorPrecision GetPrecision() const
+   {
+      return VisitMemory([](const auto &mem)
+      { return PrecisionOf<MemoryValue<decltype(mem)>>(); });
+   }
+   bool UsesRealType() const { return GetPrecision() == PrecisionOf<real_t>(); }
+   MemoryType GetMemoryType() const
+   { return VisitMemory([](const auto &mem) { return mem.GetMemoryType(); }); }
+
+   template <typename T> Memory<T> &GetMemoryAs()
+   {
+      auto *mem = std::get_if<Memory<T>>(&storage);
+      MFEM_VERIFY(mem, "Vector storage precision does not match requested type");
+      return *mem;
+   }
+   template <typename T> const Memory<T> &GetMemoryAs() const
+   {
+      const auto *mem = std::get_if<Memory<T>>(&storage);
+      MFEM_VERIFY(mem, "Vector storage precision does not match requested type");
+      return *mem;
+   }
+
+   /// Typed access does not convert. real_t access preserves virtual dispatch.
+   template <typename T> const T *ReadAs(bool on_dev = true) const
+   {
+      if constexpr (std::is_same<T, real_t>::value)
+      { return on_dev ? Read(true) : HostRead(); }
+      return mfem::Read(GetMemoryAs<T>(), size, on_dev);
+   }
+   template <typename T> T *WriteAs(bool on_dev = true)
+   {
+      if constexpr (std::is_same<T, real_t>::value)
+      { return on_dev ? Write(true) : HostWrite(); }
+      return mfem::Write(GetMemoryAs<T>(), size, on_dev);
+   }
+   template <typename T> T *ReadWriteAs(bool on_dev = true)
+   {
+      if constexpr (std::is_same<T, real_t>::value)
+      { return on_dev ? ReadWrite(true) : HostReadWrite(); }
+      return mfem::ReadWrite(GetMemoryAs<T>(), size, on_dev);
+   }
+   template <typename T> const T *HostReadAs() const { return ReadAs<T>(false); }
+   template <typename T> T *HostWriteAs() { return WriteAs<T>(false); }
+   template <typename T> T *HostReadWriteAs() { return ReadWriteAs<T>(false); }
+
+   /// Host scalar access, with conversion to/from real_t.
+   real_t GetValue(int i) const;
+   void SetValue(int i, real_t value);
+
+   /// Wrap an external typed allocation without taking ownership.
+   template <typename T>
+   Vector(T *ptr, int n, VectorPrecision precision,
+          MemoryType mt = MemoryType::HOST) : Vector(0, precision)
+   {
+      MFEM_VERIFY(n >= 0, "negative Vector size");
+      GetMemoryAs<T>().Wrap(ptr, n, mt, false);
+      size = n;
+   }
+
+   /// Replace storage with a typed external Memory; see NewMemoryAndSize().
+   template <typename T>
+   void NewMemoryAndSize(const Memory<T> &mem, int n, bool own_mem)
+   {
+      VerifyPrecision(PrecisionOf<T>());
+      MFEM_VERIFY(n >= 0 && n <= mem.Capacity(), "invalid Vector size");
+      // Copying this object's own Memory back to itself must not free it.
+      if (std::get_if<Memory<T>>(&storage) == &mem)
+      { size = n; return; }
+      DeleteStorage();
+      ResetStorage(PrecisionOf<T>());
+      if (own_mem) { GetMemoryAs<T>() = mem; }
+      else { GetMemoryAs<T>().MakeAlias(mem, 0, n); }
+      size = n;
+   }
+
+   template <typename T> T *StealDataAs()
+   {
+      auto &mem = GetMemoryAs<T>();
+      T *ptr = mem;
+      mem.Reset();
+      size = 0;
+      return ptr;
+   }
 
    /// Move constructor. "Steals" data from its argument.
    Vector(Vector&& v);
@@ -105,21 +255,21 @@ public:
    /** The pointer @a data_ can be NULL. The data array can be replaced later
        with SetData(). */
    Vector(real_t *data_, int size_)
-   { data.Wrap(data_, size_, false); size = size_; }
+   { GetMemory().Wrap(data_, size_, false); size = size_; }
 
    /** @brief Create a Vector referencing a sub-vector of the Vector @a base
        starting at the given offset, @a base_offset, and size @a size_. */
    Vector(Vector &base, int base_offset, int size_)
-      : data(base.data, base_offset, size_), size(size_) { }
+      : size(0) { MakeRef(base, base_offset, size_); }
 
    /// Create a Vector of size @a size_ using MemoryType @a mt.
    Vector(int size_, MemoryType mt)
-      : data(size_, mt), size(size_) { }
+      : Vector(size_, PrecisionOf<real_t>(), mt) { }
 
    /** @brief Create a Vector of size @a size_ using host MemoryType @a h_mt and
        device MemoryType @a d_mt. */
    Vector(int size_, MemoryType h_mt, MemoryType d_mt)
-      : data(size_, h_mt, d_mt), size(size_) { }
+      : Vector(size_, PrecisionOf<real_t>(), h_mt, d_mt) { }
 
    /// Create a vector from a statically sized C-style array of convertible type
    template <typename CT, int N>
@@ -142,10 +292,12 @@ public:
 
        Some derived classes, e.g. GridFunction, enable the use of the
        mfem::Device by default. */
-   virtual void UseDevice(bool use_dev) const { data.UseDevice(use_dev); }
+   virtual void UseDevice(bool use_dev) const
+   { VisitMemory([&](const auto &mem) { mem.UseDevice(use_dev); }); }
 
    /// Return the device flag of the Memory object used by the Vector
-   virtual bool UseDevice() const { return data.UseDevice(); }
+   virtual bool UseDevice() const
+   { return VisitMemory([](const auto &mem) { return mem.UseDevice(); }); }
 
    /// Reads a vector from multiple files
    void Load(std::istream ** in, int np, int * dim);
@@ -170,7 +322,7 @@ public:
    void SetSize(int s, MemoryType mt);
 
    /// Resize the vector to size @a s using the MemoryType of @a v.
-   void SetSize(int s, const Vector &v) { SetSize(s, v.GetMemory().GetMemoryType()); }
+   void SetSize(int s, const Vector &v) { SetSize(s, v.GetMemoryType()); }
 
    /// Update \ref Capacity() to @a res (if less than current), keeping existing entries.
    void Reserve(int res);
@@ -181,14 +333,15 @@ public:
 
    /// Set the Vector data.
    /// @warning This method should be called only when OwnsData() is false.
-   void SetData(real_t *d) { data.Wrap(d, data.Capacity(), false); }
+   void SetData(real_t *d) { GetMemory().Wrap(d, Capacity(), false); }
 
    /// Set the Vector data and size.
    /** The Vector does not assume ownership of the new data. The new size is
        also used as the new Capacity().
        @warning This method should be called only when OwnsData() is false.
        @sa NewDataAndSize(). */
-   void SetDataAndSize(real_t *d, int s) { data.Wrap(d, s, false); size = s; }
+   void SetDataAndSize(real_t *d, int s)
+   { GetMemory().Wrap(d, s, false); size = s; }
 
    /// Set the Vector data and size, deleting the old data, if owned.
    /** The Vector does not assume ownership of the new data. The new size is
@@ -196,7 +349,9 @@ public:
        @sa SetDataAndSize(). */
    void NewDataAndSize(real_t *d, int s)
    {
-      data.Delete();
+      VerifyPrecision(PrecisionOf<real_t>());
+      DeleteStorage();
+      ResetStorage(PrecisionOf<real_t>());
       SetDataAndSize(d, s);
    }
 
@@ -209,17 +364,18 @@ public:
        the Vector object takes ownership of all pointers owned by @a mem.
 
        @sa NewDataAndSize(). */
-   inline void NewMemoryAndSize(const Memory<real_t> &mem, int s, bool own_mem);
+   void NewMemoryAndSize(const Memory<real_t> &mem, int s, bool own_mem);
 
    /// Reset the Vector to be a reference to a sub-vector of @a base.
-   inline void MakeRef(Vector &base, int offset, int size);
+   void MakeRef(Vector &base, int offset, int size);
 
    /** @brief Reset the Vector to be a reference to a sub-vector of @a base
        without changing its current size. */
-   inline void MakeRef(Vector &base, int offset);
+   void MakeRef(Vector &base, int offset);
 
    /// Set the Vector data (host pointer) ownership flag.
-   void MakeDataOwner() const { data.SetHostPtrOwner(true); }
+   void MakeDataOwner() const
+   { VisitMemory([](const auto &mem) { mem.SetHostPtrOwner(true); }); }
 
    /// Destroy a vector
    void Destroy();
@@ -228,59 +384,64 @@ public:
        and the data is valid only on device, move it to host before deleting.
        Invalidates the device memory. */
    void DeleteDevice(bool copy_to_host = true)
-   { data.DeleteDevice(copy_to_host); }
+   { VisitMemory([&](auto &mem) { mem.DeleteDevice(copy_to_host); }); }
 
    /// Returns the size of the vector.
    inline int Size() const { return size; }
 
    /// Return the size of the currently allocated data array.
    /** It is always true that Capacity() >= Size(). */
-   inline int Capacity() const { return data.Capacity(); }
+   inline int Capacity() const
+   { return VisitMemory([](const auto &mem) { return mem.Capacity(); }); }
 
    /// Return a pointer to the beginning of the Vector data.
    /** @warning This method should be used with caution as it gives write access
        to the data of const-qualified Vector%s. */
    inline real_t *GetData() const
-   { return const_cast<real_t*>((const real_t*)data); }
+   { return const_cast<real_t*>((const real_t*)GetMemory()); }
 
    /// Conversion to `double *`. Deprecated.
-   MFEM_DEPRECATED inline operator real_t *() { return data; }
+   MFEM_DEPRECATED inline operator real_t *() { return GetMemory(); }
 
    /// Conversion to `const double *`. Deprecated.
-   MFEM_DEPRECATED inline operator const real_t *() const { return data; }
+   MFEM_DEPRECATED inline operator const real_t *() const { return GetMemory(); }
 
    /// STL-like begin.
-   inline real_t *begin() { return data; }
+   inline real_t *begin() { return GetMemory(); }
 
    /// STL-like end.
-   inline real_t *end() { return data + size; }
+   inline real_t *end() { return size ? begin() + size : begin(); }
 
    /// STL-like begin (const version).
-   inline const real_t *begin() const { return data; }
+   inline const real_t *begin() const { return GetMemory(); }
 
    /// STL-like end (const version).
-   inline const real_t *end() const { return data + size; }
+   inline const real_t *end() const { return size ? begin() + size : begin(); }
 
    /// Return a reference to the Memory object used by the Vector.
-   Memory<real_t> &GetMemory() { return data; }
+   Memory<real_t> &GetMemory() { return GetMemoryAs<real_t>(); }
 
    /** @brief Return a reference to the Memory object used by the Vector, const
        version. */
-   const Memory<real_t> &GetMemory() const { return data; }
+   const Memory<real_t> &GetMemory() const { return GetMemoryAs<real_t>(); }
 
    /// Update the memory location of the vector to match @a v.
-   void SyncMemory(const Vector &v) const { GetMemory().Sync(v.GetMemory()); }
+   void SyncMemory(const Vector &v) const
+   { VisitMemory([&](const auto &mem)
+     { mem.Sync(v.GetMemoryAs<MemoryValue<decltype(mem)>>()); }); }
 
    /// Update the alias memory location of the vector to match @a v.
    void SyncAliasMemory(const Vector &v) const
-   { GetMemory().SyncAlias(v.GetMemory(),Size()); }
+   { VisitMemory([&](const auto &mem)
+     { mem.SyncAlias(v.GetMemoryAs<MemoryValue<decltype(mem)>>(), size); }); }
 
    /// Read the Vector data (host pointer) ownership flag.
-   inline bool OwnsData() const { return data.OwnsHostPtr(); }
+   inline bool OwnsData() const
+   { return VisitMemory([](const auto &mem) { return mem.OwnsHostPtr(); }); }
 
    /// Changes the ownership of the data; after the call the Vector is empty
    inline void StealData(real_t **p)
-   { *p = data; data.Reset(); size = 0; }
+   { *p = StealDataAs<real_t>(); }
 
    /// Changes the ownership of the data; after the call the Vector is empty
    inline real_t *StealData() { real_t *p; StealData(&p); return p; }
@@ -321,7 +482,7 @@ public:
    /// Copy Size() entries from @a v.
    Vector &operator=(const real_t *v);
 
-   /// Copy assignment.
+   /// Copy assignment preserves destination precision and converts values.
    /** @note Defining this method overwrites the implicitly defined copy
        assignment operator. */
    Vector &operator=(const Vector &v);
@@ -511,34 +672,34 @@ public:
 
    /** @brief Count the number of entries in the Vector for which isfinite
        is false, i.e. the entry is a NaN or +/-Inf. */
-   int CheckFinite() const { return mfem::CheckFinite(HostRead(), size); }
+   int CheckFinite() const;
 
    /// Destroys vector.
    virtual ~Vector();
 
    /// Shortcut for mfem::Read(vec.GetMemory(), vec.Size(), on_dev).
    virtual const real_t *Read(bool on_dev = true) const
-   { return mfem::Read(data, size, on_dev); }
+   { return mfem::Read(GetMemory(), size, on_dev); }
 
    /// Shortcut for mfem::Read(vec.GetMemory(), vec.Size(), false).
    virtual const real_t *HostRead() const
-   { return mfem::Read(data, size, false); }
+   { return mfem::Read(GetMemory(), size, false); }
 
    /// Shortcut for mfem::Write(vec.GetMemory(), vec.Size(), on_dev).
    virtual real_t *Write(bool on_dev = true)
-   { return mfem::Write(data, size, on_dev); }
+   { return mfem::Write(GetMemory(), size, on_dev); }
 
    /// Shortcut for mfem::Write(vec.GetMemory(), vec.Size(), false).
    virtual real_t *HostWrite()
-   { return mfem::Write(data, size, false); }
+   { return mfem::Write(GetMemory(), size, false); }
 
    /// Shortcut for mfem::ReadWrite(vec.GetMemory(), vec.Size(), on_dev).
    virtual real_t *ReadWrite(bool on_dev = true)
-   { return mfem::ReadWrite(data, size, on_dev); }
+   { return mfem::ReadWrite(GetMemory(), size, on_dev); }
 
    /// Shortcut for mfem::ReadWrite(vec.GetMemory(), vec.Size(), false).
    virtual real_t *HostReadWrite()
-   { return mfem::ReadWrite(data, size, false); }
+   { return mfem::ReadWrite(GetMemory(), size, false); }
 
 };
 
@@ -571,132 +732,27 @@ inline int CheckFinite(const real_t *v, const int n)
    return bad;
 }
 
-inline Vector::Vector(int s)
-{
-   MFEM_ASSERT(s>=0,"Unexpected negative size.");
-   size = s;
-   if (s > 0)
-   {
-      data.New(s);
-   }
-}
-
-inline void Vector::SetSize(int s)
-{
-   if (s == size)
-   {
-      return;
-   }
-   if (s <= data.Capacity())
-   {
-      size = s;
-      return;
-   }
-   // preserve a valid MemoryType and device flag
-   const MemoryType mt = data.GetMemoryType();
-   const bool use_dev = data.UseDevice();
-   data.Delete();
-   size = s;
-   data.New(s, mt);
-   data.UseDevice(use_dev);
-}
-
-inline void Vector::SetSize(int s, MemoryType mt)
-{
-   if (mt == data.GetMemoryType())
-   {
-      if (s == size)
-      {
-         return;
-      }
-      if (s <= data.Capacity())
-      {
-         size = s;
-         return;
-      }
-   }
-   const bool use_dev = data.UseDevice();
-   data.Delete();
-   if (s > 0)
-   {
-      data.New(s, mt);
-      size = s;
-   }
-   else
-   {
-      data.Reset();
-      size = 0;
-   }
-   data.UseDevice(use_dev);
-}
-
-inline void Vector::Reserve(int res)
-{
-   if (res > Capacity())
-   {
-      Memory<real_t> p(res, data.GetMemoryType());
-      p.CopyFrom(data, size);
-      p.UseDevice(data.UseDevice());
-      data.Delete();
-      data = p;
-   }
-}
-
-inline void Vector::NewMemoryAndSize(const Memory<real_t> &mem, int s,
-                                     bool own_mem)
-{
-   data.Delete();
-   size = s;
-   if (own_mem)
-   {
-      data = mem;
-   }
-   else
-   {
-      data.MakeAlias(mem, 0, s);
-   }
-}
-
-inline void Vector::MakeRef(Vector &base, int offset, int s)
-{
-   data.Delete();
-   size = s;
-   data.MakeAlias(base.GetMemory(), offset, s);
-}
-
-inline void Vector::MakeRef(Vector &base, int offset)
-{
-   data.Delete();
-   data.MakeAlias(base.GetMemory(), offset, size);
-}
-
-inline void Vector::Destroy()
-{
-   const bool use_dev = data.UseDevice();
-   data.Delete();  // calls data.Reset(h_mt) as well
-   size = 0;
-   data.UseDevice(use_dev);
-}
-
 inline real_t &Vector::operator()(int i)
 {
-   MFEM_ASSERT(data && i >= 0 && i < size,
+   MFEM_ASSERT(GetMemory() && i >= 0 && i < size,
                "index [" << i << "] is out of range [0," << size << ")");
 
-   return data[i];
+   return GetMemory()[i];
 }
 
 inline const real_t &Vector::operator()(int i) const
 {
-   MFEM_ASSERT(data && i >= 0 && i < size,
+   MFEM_ASSERT(GetMemory() && i >= 0 && i < size,
                "index [" << i << "] is out of range [0," << size << ")");
 
-   return data[i];
+   return GetMemory()[i];
 }
 
 inline void Vector::Swap(Vector &other)
 {
-   mfem::Swap(data, other.data);
+   VerifyPrecision(other.GetPrecision());
+   other.VerifyPrecision(GetPrecision());
+   storage.swap(other.storage);
    mfem::Swap(size, other.size);
 }
 
@@ -709,7 +765,7 @@ inline void swap(Vector &a, Vector &b)
 
 inline Vector::~Vector()
 {
-   data.Delete();
+   DeleteStorage();
 }
 
 inline real_t DistanceSquared(const real_t *x, const real_t *y, const int n)
@@ -736,24 +792,36 @@ inline real_t Distance(const Vector &x, const Vector &y)
 
 inline real_t Vector::DistanceSquaredTo(const real_t *p) const
 {
-   return DistanceSquared(data, p, size);
+   return (*this).DistanceSquaredTo(Vector(const_cast<real_t*>(p), size));
 }
 
 inline real_t Vector::DistanceSquaredTo(const Vector &p) const
 {
    MFEM_ASSERT(p.Size() == Size(), "Incompatible vector sizes.");
-   return DistanceSquared(data, p.data, size);
+   return ReadDispatch(false, [&](const auto *x) -> real_t
+   {
+      return p.ReadDispatch(false, [&](const auto *y) -> real_t
+      {
+         double d = 0;
+         for (int i = 0; i < size; i++)
+         {
+            const double diff = double(x[i]) - double(y[i]);
+            d += diff * diff;
+         }
+         return d;
+      });
+   });
 }
 
 inline real_t Vector::DistanceTo(const real_t *p) const
 {
-   return Distance(data, p, size);
+   return std::sqrt(DistanceSquaredTo(p));
 }
 
 inline real_t Vector::DistanceTo(const Vector &p) const
 {
    MFEM_ASSERT(p.Size() == Size(), "Incompatible vector sizes.");
-   return Distance(data, p.data, size);
+   return std::sqrt(DistanceSquaredTo(p));
 }
 
 /// Returns the inner product of x and y

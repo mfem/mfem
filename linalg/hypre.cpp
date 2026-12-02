@@ -231,38 +231,37 @@ static inline bool HypreParVectorUsesMFEMReal(const hypre_ParVector *v)
    return hypre_ParVectorPrecision(v) == MFEMHypreRealPrecision();
 }
 
-static inline bool HypreVectorUsesMFEMReal(const hypre_Vector *v)
-{
-   return hypre_VectorPrecision(v) == MFEMHypreRealPrecision();
-}
-
 #endif // HYPRE_MIXED_PRECISION
 
 inline void HypreParVector::_SetDataAndSize_()
 {
    hypre_Vector *x_loc = hypre_ParVectorLocalVector(x);
    size = internal::to_int(hypre_VectorSize(x_loc));
+   VectorPrecision precision = PrecisionOf<real_t>();
 #ifdef HYPRE_MIXED_PRECISION
-   if (!HypreVectorUsesMFEMReal(x_loc))
+   switch (hypre_VectorPrecision(x_loc))
    {
-      data.Reset();
-      return;
+      case HYPRE_REAL_SINGLE: precision = VectorPrecision::SINGLE; break;
+      case HYPRE_REAL_DOUBLE: precision = VectorPrecision::DOUBLE; break;
+      default: MFEM_ABORT("unsupported hypre vector precision");
    }
 #endif
-#if !defined(HYPRE_USING_GPU)
-   SetDataAndSize(hypre_VectorData(x_loc), size);
-#else
-   MemoryType mt = (hypre_VectorMemoryLocation(x_loc) == HYPRE_MEMORY_HOST
-                    ? MemoryType::HOST : GetHypreMemoryType());
-   if (hypre_VectorData(x_loc) != NULL)
-   {
-      data.Wrap(hypre_VectorData(x_loc), size, mt, false);
-   }
-   else
-   {
-      data.Reset();
-   }
+   DeleteStorage();
+   ResetStorage(precision);
+   using_real_t = UsesRealType();
+   MemoryType mt = MemoryType::HOST;
+#ifdef HYPRE_USING_GPU
+   mt = hypre_VectorMemoryLocation(x_loc) == HYPRE_MEMORY_HOST ?
+        MemoryType::HOST : GetHypreMemoryType();
 #endif
+   VisitMemory([&](auto &mem)
+   {
+      using T = MemoryValue<decltype(mem)>;
+      // hypre owns this allocation; MFEM only manages its access state.
+      if (hypre_VectorData(x_loc))
+      { mem.Wrap(reinterpret_cast<T*>(hypre_VectorData(x_loc)), size, mt, false); }
+      else { mem.Reset(); }
+   });
 }
 
 HypreParVector::HypreParVector(MPI_Comm comm, HYPRE_BigInt glob_size,
@@ -328,20 +327,40 @@ HypreParVector::HypreParVector(MPI_Comm comm, HYPRE_BigInt glob_size,
 
 HypreParVector::HypreParVector(MPI_Comm comm, HYPRE_BigInt glob_size,
                                Vector &base, int offset, HYPRE_BigInt *col)
-   : HypreParVector(comm, glob_size, nullptr, col, false)
+   : Vector()
 {
-   MFEM_ASSERT(CanShallowCopy(base.GetMemory(), GetHypreMemoryClass()),
-               "the MemoryTypes of 'base' are incompatible with Hypre!");
-   MFEM_ASSERT(offset + size <= base.Size(),
-               "the size of 'base' is too small!");
-
-   data.Delete();
-   data.MakeAlias(base.GetMemory(), offset, size);
-   hypre_Vector *x_loc = hypre_ParVectorLocalVector(x);
-   hypre_VectorData(x_loc) = data.ReadWrite(GetHypreMemoryClass(), size);
-#ifdef HYPRE_USING_GPU
-   hypre_VectorMemoryLocation(x_loc) = GetHypreMemoryLocation();
+#ifdef HYPRE_MIXED_PRECISION
+   const auto precision = base.GetPrecision() == VectorPrecision::SINGLE ?
+                          HYPRE_REAL_SINGLE : HYPRE_REAL_DOUBLE;
+   x = CreateHypreParVectorWithPrecision(comm, glob_size, col, precision);
+#else
+   MFEM_VERIFY(base.UsesRealType(), "hypre requires real_t storage in this build");
+   x = hypre_ParVectorCreate(comm, glob_size, col);
 #endif
+   // Initialize metadata without allocating an additional numerical buffer.
+   hypre_Vector *x_loc = hypre_ParVectorLocalVector(x);
+   real_t placeholder;
+   hypre_VectorData(x_loc) = &placeholder;
+#ifdef HYPRE_MIXED_PRECISION
+   InitializeHypreParVectorWithPrecision(x);
+#else
+   hypre_ParVectorInitialize(x);
+#endif
+#if MFEM_HYPRE_VERSION <= 22200
+   hypre_ParVectorSetPartitioningOwner(x, 0);
+#endif
+   hypre_ParVectorSetDataOwner(x, 1);
+   hypre_SeqVectorSetDataOwner(x_loc, 0);
+   own_ParVector = 1;
+   const int local_size = internal::to_int(hypre_VectorSize(x_loc));
+   MakeRef(base, offset, local_size);
+   using_real_t = UsesRealType();
+   VisitMemory([&](const auto &mem)
+   {
+      MFEM_VERIFY(CanShallowCopy(mem, GetHypreMemoryClass()),
+                  "the MemoryTypes of 'base' are incompatible with hypre");
+   });
+   HypreReadWrite();
 }
 
 #ifdef HYPRE_MIXED_PRECISION
@@ -354,8 +373,8 @@ HypreParVector::HypreParVector(const HypreParVector &y,
                                HYPRE_Precision precision)
    : HypreParVector(y.CreateCompatibleVector(precision))
 {
-   if (HypreParVectorUsesMFEMReal(y.x)) { y.HypreRead(); }
-   if (HypreParVectorUsesMFEMReal(x)) { HypreWrite(); }
+   y.HypreRead();
+   HypreWrite();
 
    const HYPRE_Int ierr = hypre_ParVectorCopy_mp(y.x, x);
    MFEM_VERIFY(ierr == 0, "error in hypre_ParVectorCopy_mp");
@@ -496,6 +515,8 @@ HypreParVector HypreParVector::CreateCompatibleVector(
 
 void HypreParVector::WrapHypreParVector(hypre_ParVector *y, bool owner)
 {
+   if (x == y) { own_ParVector = owner; return; }
+   DeleteStorage();
    if (own_ParVector)
    {
 #ifdef HYPRE_MIXED_PRECISION
@@ -539,16 +560,6 @@ Vector * HypreParVector::GlobalVector() const
 
 HypreParVector& HypreParVector::operator=(real_t d)
 {
-#ifdef HYPRE_MIXED_PRECISION
-   if (!HypreParVectorUsesMFEMReal(x))
-   {
-      const HYPRE_Int ierr =
-         HYPRE_ParVectorSetConstantValues_pre(GetHyprePrecision(),
-                                              (HYPRE_ParVector) x, d);
-      MFEM_VERIFY(ierr == 0, "error in HYPRE_ParVectorSetConstantValues_pre");
-      return *this;
-   }
-#endif
    Vector::operator=(d);
    return *this;
 }
@@ -567,8 +578,8 @@ HypreParVector& HypreParVector::operator=(const HypreParVector &y)
        !HypreParVectorUsesMFEMReal(y.x) ||
        GetHyprePrecision() != y.GetHyprePrecision())
    {
-      if (HypreParVectorUsesMFEMReal(y.x)) { y.HypreRead(); }
-      if (HypreParVectorUsesMFEMReal(x)) { HypreWrite(); }
+      y.HypreRead();
+      HypreWrite();
 
       const HYPRE_Int ierr = hypre_ParVectorCopy_mp(y.x, x);
       MFEM_VERIFY(ierr == 0, "error in hypre_ParVectorCopy_mp");
@@ -582,14 +593,23 @@ HypreParVector& HypreParVector::operator=(const HypreParVector &y)
 
 HypreParVector& HypreParVector::operator=(HypreParVector &&y)
 {
-   Vector::operator=(std::move(y));
-   // Self-assignment-safe way to move for 'own_ParVector' and 'x':
-   const auto own_tmp = y.own_ParVector;
+   if (this == &y) { return *this; }
+   DeleteStorage();
+   if (own_ParVector)
+   {
+#ifdef HYPRE_MIXED_PRECISION
+      DestroyHypreParVectorWithPrecision(x);
+#else
+      hypre_ParVectorDestroy(x);
+#endif
+   }
+   storage = std::move(y.storage);
+   size = y.size;
+   y.size = 0;
+   own_ParVector = y.own_ParVector;
    y.own_ParVector = 0;
-   own_ParVector = own_tmp;
-   const auto x_tmp = y.x;
+   x = y.x;
    y.x = nullptr;
-   x = x_tmp;
    using_real_t = y.using_real_t;
    return *this;
 }
@@ -603,11 +623,13 @@ void HypreParVector::SetData(real_t *data_)
 
 void *HypreParVector::GetHypreData()
 {
+   HypreReadWrite();
    return hypre_VectorData(hypre_ParVectorLocalVector(x));
 }
 
 const void *HypreParVector::GetHypreData() const
 {
+   HypreRead();
    return hypre_VectorData(hypre_ParVectorLocalVector(x));
 }
 
@@ -643,25 +665,14 @@ const hypre_double *HypreParVector::GetHypreDoubleData() const
 
 void HypreParVector::HypreRead() const
 {
+   MFEM_VERIFY(x, "HypreParVector has no hypre object");
    hypre_Vector *x_loc = hypre_ParVectorLocalVector(x);
-#ifdef HYPRE_MIXED_PRECISION
-   if (!HypreParVectorUsesMFEMReal(x))
+   VisitMemory([&](const auto &mem)
    {
-      switch (GetHyprePrecision())
-      {
-         case HYPRE_REAL_SINGLE:
-            (void) GetHypreFloatData();
-            return;
-         case HYPRE_REAL_DOUBLE:
-            (void) GetHypreDoubleData();
-            return;
-         default:
-            MFEM_ABORT("unsupported hypre ParVector precision");
-      }
-   }
-#endif
-   hypre_VectorData(x_loc) =
-      const_cast<real_t*>(data.Read(GetHypreMemoryClass(), size));
+      using T = MemoryValue<decltype(mem)>;
+      hypre_VectorData(x_loc) = reinterpret_cast<HYPRE_Complex*>(
+         const_cast<T*>(mem.Read(GetHypreMemoryClass(), size)));
+   });
 #ifdef HYPRE_USING_GPU
    hypre_VectorMemoryLocation(x_loc) = mfem::GetHypreMemoryLocation();
 #endif
@@ -669,9 +680,13 @@ void HypreParVector::HypreRead() const
 
 void HypreParVector::HypreReadWrite()
 {
-   VerifyRealPrecision();
+   MFEM_VERIFY(x, "HypreParVector has no hypre object");
    hypre_Vector *x_loc = hypre_ParVectorLocalVector(x);
-   hypre_VectorData(x_loc) = data.ReadWrite(GetHypreMemoryClass(), size);
+   VisitMemory([&](auto &mem)
+   {
+      hypre_VectorData(x_loc) = reinterpret_cast<HYPRE_Complex*>(
+         mem.ReadWrite(GetHypreMemoryClass(), size));
+   });
 #ifdef HYPRE_USING_GPU
    hypre_VectorMemoryLocation(x_loc) = mfem::GetHypreMemoryLocation();
 #endif
@@ -679,9 +694,13 @@ void HypreParVector::HypreReadWrite()
 
 void HypreParVector::HypreWrite()
 {
-   VerifyRealPrecision();
+   MFEM_VERIFY(x, "HypreParVector has no hypre object");
    hypre_Vector *x_loc = hypre_ParVectorLocalVector(x);
-   hypre_VectorData(x_loc) = data.Write(GetHypreMemoryClass(), size);
+   VisitMemory([&](auto &mem)
+   {
+      hypre_VectorData(x_loc) = reinterpret_cast<HYPRE_Complex*>(
+         mem.Write(GetHypreMemoryClass(), size));
+   });
 #ifdef HYPRE_USING_GPU
    hypre_VectorMemoryLocation(x_loc) = mfem::GetHypreMemoryLocation();
 #endif
@@ -693,14 +712,14 @@ void HypreParVector::WrapMemoryRead(const Memory<real_t> &mem)
    MFEM_ASSERT(CanShallowCopy(mem, GetHypreMemoryClass()), "");
    MFEM_ASSERT(mem.Capacity() >= size, "");
 
-   data.Delete();
+   GetMemory().Delete();
    hypre_Vector *x_loc = hypre_ParVectorLocalVector(x);
    hypre_VectorData(x_loc) =
       const_cast<real_t*>(mem.Read(GetHypreMemoryClass(), size));
 #ifdef HYPRE_USING_GPU
    hypre_VectorMemoryLocation(x_loc) = mfem::GetHypreMemoryLocation();
 #endif
-   data.MakeAlias(mem, 0, size);
+   GetMemory().MakeAlias(mem, 0, size);
 }
 
 void HypreParVector::WrapMemoryReadWrite(Memory<real_t> &mem)
@@ -709,13 +728,13 @@ void HypreParVector::WrapMemoryReadWrite(Memory<real_t> &mem)
    MFEM_ASSERT(CanShallowCopy(mem, GetHypreMemoryClass()), "");
    MFEM_ASSERT(mem.Capacity() >= size, "");
 
-   data.Delete();
+   GetMemory().Delete();
    hypre_Vector *x_loc = hypre_ParVectorLocalVector(x);
    hypre_VectorData(x_loc) = mem.ReadWrite(GetHypreMemoryClass(), size);
 #ifdef HYPRE_USING_GPU
    hypre_VectorMemoryLocation(x_loc) = mfem::GetHypreMemoryLocation();
 #endif
-   data.MakeAlias(mem, 0, size);
+   GetMemory().MakeAlias(mem, 0, size);
 }
 
 void HypreParVector::WrapMemoryWrite(Memory<real_t> &mem)
@@ -724,19 +743,19 @@ void HypreParVector::WrapMemoryWrite(Memory<real_t> &mem)
    MFEM_ASSERT(CanShallowCopy(mem, GetHypreMemoryClass()), "");
    MFEM_ASSERT(mem.Capacity() >= size, "");
 
-   data.Delete();
+   GetMemory().Delete();
    hypre_Vector *x_loc = hypre_ParVectorLocalVector(x);
    hypre_VectorData(x_loc) = mem.Write(GetHypreMemoryClass(), size);
 #ifdef HYPRE_USING_GPU
    hypre_VectorMemoryLocation(x_loc) = mfem::GetHypreMemoryLocation();
 #endif
-   data.MakeAlias(mem, 0, size);
+   GetMemory().MakeAlias(mem, 0, size);
 }
 
 HYPRE_Int HypreParVector::Randomize(HYPRE_Int seed)
 {
 #ifdef HYPRE_MIXED_PRECISION
-   if (HypreParVectorUsesMFEMReal(x)) { HypreWrite(); }
+   HypreWrite();
    return HYPRE_ParVectorSetRandomValues_pre(GetHyprePrecision(),
                                              (HYPRE_ParVector) x, seed);
 #else
@@ -747,7 +766,7 @@ HYPRE_Int HypreParVector::Randomize(HYPRE_Int seed)
 void HypreParVector::Print(const std::string &fname) const
 {
 #ifdef HYPRE_MIXED_PRECISION
-   if (HypreParVectorUsesMFEMReal(x)) { HypreRead(); }
+   HypreRead();
    const HYPRE_Int ierr =
       HYPRE_ParVectorPrint_pre(GetHyprePrecision(), (HYPRE_ParVector) x,
                                fname.c_str());
@@ -759,6 +778,7 @@ void HypreParVector::Print(const std::string &fname) const
 
 void HypreParVector::Read(MPI_Comm comm, const std::string &fname)
 {
+   DeleteStorage();
    if (own_ParVector)
    {
 #ifdef HYPRE_MIXED_PRECISION
@@ -767,7 +787,6 @@ void HypreParVector::Read(MPI_Comm comm, const std::string &fname)
       hypre_ParVectorDestroy(x);
 #endif
    }
-   data.Delete();
 #ifdef HYPRE_MIXED_PRECISION
    HYPRE_ParVector hvec = NULL;
    const HYPRE_Int ierr =
@@ -810,8 +829,8 @@ real_t InnerProduct(HypreParVector *x, HypreParVector *y)
 
    hypre_ParVector *xh = *x;
    hypre_ParVector *yh = *y;
-   if (HypreParVectorUsesMFEMReal(xh)) { x->HypreRead(); }
-   if (HypreParVectorUsesMFEMReal(yh)) { y->HypreRead(); }
+   x->HypreRead();
+   y->HypreRead();
 
    switch (precision)
    {
@@ -2400,11 +2419,8 @@ HYPRE_Int HypreParMatrix::Mult(HypreParVector &x, HypreParVector &y,
                "mixed-precision HypreParMatrix::Mult requires matching "
                "matrix and vector precisions");
 
-   if (HypreParVectorUsesMFEMReal(x)) { x.HypreRead(); }
-   if (HypreParVectorUsesMFEMReal(y))
-   {
-      (b == 0.0) ? y.HypreWrite() : y.HypreReadWrite();
-   }
+   x.HypreRead();
+   (b == 0.0) ? y.HypreWrite() : y.HypreReadWrite();
 
    return HYPRE_ParCSRMatrixMatvec_pre(precision, a, (HYPRE_ParCSRMatrix) A,
                                        (HYPRE_ParVector)(hypre_ParVector *) x,
@@ -4722,7 +4738,7 @@ void HypreSolver::Mult(const HypreParVector &b, HypreParVector &x) const
    if (!iterative_mode)
    {
 #ifdef HYPRE_MIXED_PRECISION
-      if (HypreParVectorUsesMFEMReal(x)) { x.HypreWrite(); }
+      x.HypreWrite();
       HYPRE_ParVectorSetConstantValues_pre(
          x.GetHyprePrecision(), (HYPRE_ParVector)(hypre_ParVector *) x, 0.0);
 #else
@@ -4731,13 +4747,8 @@ void HypreSolver::Mult(const HypreParVector &b, HypreParVector &x) const
 #endif
    }
 
-#ifdef HYPRE_MIXED_PRECISION
-   if (HypreParVectorUsesMFEMReal(b)) { b.HypreRead(); }
-   if (HypreParVectorUsesMFEMReal(x)) { x.HypreReadWrite(); }
-#else
    b.HypreRead();
    x.HypreReadWrite();
-#endif
 
    Setup(b, x);
 
@@ -5162,7 +5173,7 @@ void HyprePCG::Mult(const HypreParVector &b, HypreParVector &x) const
    if (!iterative_mode)
    {
 #ifdef HYPRE_MIXED_PRECISION
-      if (HypreParVectorUsesMFEMReal(x)) { x.HypreWrite(); }
+      x.HypreWrite();
       HYPRE_ParVectorSetConstantValues_pre(
          x.GetHyprePrecision(), (HYPRE_ParVector)(hypre_ParVector *) x, 0.0);
 #else
@@ -5177,8 +5188,8 @@ void HyprePCG::Mult(const HypreParVector &b, HypreParVector &x) const
    MFEM_VERIFY(b.GetHyprePrecision() == pcg_precision &&
                x.GetHyprePrecision() == pcg_precision,
                "HyprePCG vector precisions do not match the PCG precision");
-   if (HypreParVectorUsesMFEMReal(b)) { b.HypreRead(); }
-   if (HypreParVectorUsesMFEMReal(x)) { x.HypreReadWrite(); }
+   b.HypreRead();
+   x.HypreReadWrite();
 #else
    b.HypreRead();
    x.HypreReadWrite();

@@ -221,6 +221,13 @@ private:
 class SundialsNVector : public Vector
 {
 protected:
+   void VerifyPrecision(VectorPrecision p) const override
+   {
+      MFEM_VERIFY(p == PrecisionOf<real_t>(),
+                  "SundialsNVector requires real_t storage");
+   }
+
+protected:
    int own_NVector;
 
    /// The actual SUNDIALS object

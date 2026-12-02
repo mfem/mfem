@@ -229,17 +229,17 @@ inline MemoryType GetHypreMemoryType()
 class HypreParVector : public Vector
 {
 private:
-   int own_ParVector;
+   int own_ParVector = 0;
 
    /// The actual object
-   hypre_ParVector *x;
+   hypre_ParVector *x = nullptr;
 
    /// Indicates whether x has real_t as its floating point type.
    bool using_real_t;
 
    friend class HypreParMatrix;
 
-   /// Set Vector::data and Vector::size from *x
+   /// Set the typed Vector storage and local size from *x
    inline void _SetDataAndSize_();
 
    /** @brief Verify that x uses real_t as its floating point type.
@@ -247,6 +247,18 @@ private:
        This verification is used only by functions that assume the precision
        type to match the MFEM real_t type. */
    void VerifyRealPrecision() const;
+
+   void VerifyPrecision(VectorPrecision p) const override
+   {
+#ifdef HYPRE_MIXED_PRECISION
+      if (!x) { return; }
+      const auto expected = GetHyprePrecision() == HYPRE_REAL_SINGLE ?
+                            VectorPrecision::SINGLE : VectorPrecision::DOUBLE;
+#else
+      const auto expected = PrecisionOf<real_t>();
+#endif
+      MFEM_VERIFY(p == expected, "Vector storage must match the hypre precision");
+   }
 
 public:
 
@@ -457,6 +469,24 @@ public:
        The Memory @a mem must be accessible with the hypre MemoryClass defined
        by GetHypreMemoryClass(). */
    void WrapMemoryWrite(Memory<real_t> &mem);
+
+   /// Typed counterparts of the real_t memory wrappers, with identical
+   /// ownership and memory-class preconditions. Precision must match hypre.
+   template <typename T> void WrapMemoryRead(const Memory<T> &mem)
+   {
+      Vector::NewMemoryAndSize(mem, size, false);
+      HypreRead();
+   }
+   template <typename T> void WrapMemoryReadWrite(Memory<T> &mem)
+   {
+      Vector::NewMemoryAndSize(mem, size, false);
+      HypreReadWrite();
+   }
+   template <typename T> void WrapMemoryWrite(Memory<T> &mem)
+   {
+      Vector::NewMemoryAndSize(mem, size, false);
+      HypreWrite();
+   }
 
    /// Set random values
    HYPRE_Int Randomize(HYPRE_Int seed);

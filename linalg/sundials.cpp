@@ -451,8 +451,8 @@ void SundialsNVector::_SetDataAndSize_()
       {
          const bool known = mm.IsKnown(NV_DATA_S(local_x));
          size = NV_LENGTH_S(local_x);
-         data.Wrap(NV_DATA_S(local_x), size, false);
-         if (known) { data.ClearOwnerFlags(); }
+         GetMemory().Wrap(NV_DATA_S(local_x), size, false);
+         if (known) { GetMemory().ClearOwnerFlags(); }
          break;
       }
 #if defined(MFEM_USE_CUDA) || defined(MFEM_USE_HIP)
@@ -462,8 +462,8 @@ void SundialsNVector::_SetDataAndSize_()
          double *d_ptr = SUN_Hip_OR_Cuda(N_VGetDeviceArrayPointer)(local_x);
          const bool known = mm.IsKnown(h_ptr);
          size = SUN_Hip_OR_Cuda(N_VGetLength)(local_x);
-         data.Wrap(h_ptr, d_ptr, size, Device::GetHostMemoryType(), false, false, true);
-         if (known) { data.ClearOwnerFlags(); }
+         GetMemory().Wrap(h_ptr, d_ptr, size, Device::GetHostMemoryType(), false, false, true);
+         if (known) { GetMemory().ClearOwnerFlags(); }
          UseDevice(true);
          break;
       }
@@ -473,8 +473,8 @@ void SundialsNVector::_SetDataAndSize_()
       {
          const bool known = mm.IsKnown(NV_DATA_P(x));
          size = NV_LENGTH_S(x);
-         data.Wrap(NV_DATA_P(x), NV_LOCLENGTH_P(x), false);
-         if (known) { data.ClearOwnerFlags(); }
+         GetMemory().Wrap(NV_DATA_P(x), NV_LOCLENGTH_P(x), false);
+         if (known) { GetMemory().ClearOwnerFlags(); }
          break;
       }
 #endif

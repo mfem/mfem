@@ -558,8 +558,8 @@ void ParGridFunction::ProjectCoefficient(Coefficient &coeff, ProjectType type)
       if (pfes->GetNURBSext())
       {
          GroupCommunicator &gcomm = pfes->GroupComm();
-         gcomm.Reduce<real_t>(data, GroupCommunicator::Max);
-         gcomm.Bcast<real_t>(data);
+         gcomm.Reduce<real_t>(GetData(), GroupCommunicator::Max);
+         gcomm.Bcast<real_t>(GetData());
       }
    }
    else
@@ -585,8 +585,8 @@ void ParGridFunction::ProjectCoefficient(VectorCoefficient &vcoeff,
    if (pfes->GetNURBSext())
    {
       GroupCommunicator &gcomm = pfes->GroupComm();
-      gcomm.Reduce<real_t>(data, GroupCommunicator::Max);
-      gcomm.Bcast<real_t>(data);
+      gcomm.Reduce<real_t>(GetData(), GroupCommunicator::Max);
+      gcomm.Bcast<real_t>(GetData());
    }
 }
 
@@ -780,8 +780,8 @@ void ParGridFunction::ProjectDiscCoefficient(Coefficient &coeff, AvgType type)
    gcomm.Bcast(zones_per_vdof);
 
    // Accumulate for all vdofs.
-   gcomm.Reduce<real_t>(data, GroupCommunicator::Sum);
-   gcomm.Bcast<real_t>(data);
+   gcomm.Reduce<real_t>(GetData(), GroupCommunicator::Sum);
+   gcomm.Bcast<real_t>(GetData());
 
    ComputeMeans(type, zones_per_vdof);
 }
@@ -804,8 +804,8 @@ void ParGridFunction::ProjectDiscCoefficient(VectorCoefficient &vcoeff,
    gcomm.Bcast(zones_per_vdof);
 
    // Accumulate for all vdofs.
-   gcomm.Reduce<real_t>(data, GroupCommunicator::Sum);
-   gcomm.Bcast<real_t>(data);
+   gcomm.Reduce<real_t>(GetData(), GroupCommunicator::Sum);
+   gcomm.Bcast<real_t>(GetData());
 
    ComputeMeans(type, zones_per_vdof);
 }

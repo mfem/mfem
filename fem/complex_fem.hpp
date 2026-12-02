@@ -30,6 +30,13 @@ namespace mfem
 /// associated FE space.
 class ComplexGridFunction : public Vector
 {
+protected:
+   void VerifyPrecision(VectorPrecision p) const override
+   {
+      MFEM_VERIFY(p == PrecisionOf<real_t>(),
+                  "ComplexGridFunction requires real_t storage");
+   }
+
 private:
    GridFunction * gfr;
    GridFunction * gfi;
@@ -193,6 +200,13 @@ std::ostream &operator<<(std::ostream &out, const ComplexGridFunction &sol);
  */
 class ComplexLinearForm : public Vector
 {
+protected:
+   void VerifyPrecision(VectorPrecision p) const override
+   {
+      MFEM_VERIFY(p == PrecisionOf<real_t>(),
+                  "ComplexLinearForm requires real_t storage");
+   }
+
 private:
    ComplexOperator::Convention conv;
 
@@ -442,6 +456,13 @@ public:
 /// Vector with associated parallel FE space.
 class ParComplexGridFunction : public Vector
 {
+protected:
+   void VerifyPrecision(VectorPrecision p) const override
+   {
+      MFEM_VERIFY(p == PrecisionOf<real_t>(),
+                  "ParComplexGridFunction requires real_t storage");
+   }
+
 private:
    ParGridFunction * pgfr;
    ParGridFunction * pgfi;
@@ -602,6 +623,13 @@ std::ostream &operator<<(std::ostream &out, const ParComplexGridFunction &sol);
  */
 class ParComplexLinearForm : public Vector
 {
+protected:
+   void VerifyPrecision(VectorPrecision p) const override
+   {
+      MFEM_VERIFY(p == PrecisionOf<real_t>(),
+                  "ParComplexLinearForm requires real_t storage");
+   }
+
 private:
    ComplexOperator::Convention conv;
 

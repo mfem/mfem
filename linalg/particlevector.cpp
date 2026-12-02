@@ -16,12 +16,12 @@ namespace mfem
 
 void ParticleVector::GrowSize(int min_num_vectors, bool keep_data)
 {
-   const int nsize = std::max(min_num_vectors*vdim, 2 * data.Capacity());
-   Memory<real_t> p(nsize, data.GetMemoryType());
-   if (keep_data) { p.CopyFrom(data, size); }
-   p.UseDevice(data.UseDevice());
-   data.Delete();
-   data = p;
+   const int nsize = std::max(min_num_vectors*vdim, 2 * GetMemory().Capacity());
+   Memory<real_t> p(nsize, GetMemory().GetMemoryType());
+   if (keep_data) { p.CopyFrom(GetMemory(), size); }
+   p.UseDevice(GetMemory().UseDevice());
+   GetMemory().Delete();
+   GetMemory() = p;
 }
 
 ParticleVector::ParticleVector(int vdim_, Ordering::Type ordering_)
@@ -36,7 +36,7 @@ ParticleVector::ParticleVector(int vdim_, Ordering::Type ordering_,
 
 ParticleVector::ParticleVector(int vdim_, Ordering::Type ordering_,
                                const Vector &vec)
-   : Vector(vec), vdim(vdim_), ordering(ordering_)
+   : Vector(vec, PrecisionOf<real_t>()), vdim(vdim_), ordering(ordering_)
 {
    MFEM_ASSERT(vec.Size() % vdim == 0,
                "Incompatible Vector size of " << vec.Size() << " given vdim " << vdim);
@@ -294,7 +294,7 @@ void ParticleVector::SetNumParticles(int num_vectors, bool keep_data)
       {
          for (int i = old_nv*vdim; i < num_vectors*vdim; i++)
          {
-            data[i] = 0.0;
+            GetMemory()[i] = 0.0;
          }
       }
    }
