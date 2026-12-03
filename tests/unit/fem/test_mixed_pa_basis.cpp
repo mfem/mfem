@@ -110,7 +110,7 @@ real_t compareMixedVectorWeakCurl(int trial_basis, int test_basis,
    FiniteElementSpace test_fes(&mesh, &test_fec);
 
    ConstantCoefficient coeff(1.0);
-   const IntegrationRule &ir = IntRules.Get(Geometry::CUBE, 10);
+   const IntegrationRule &ir = IntRules.Get(Geometry::CUBE, 8);
 
    MixedBilinearForm fa(&trial_fes, &test_fes);
    MixedBilinearForm pa(&trial_fes, &test_fes);
@@ -197,7 +197,7 @@ TEST_CASE("MixedVectorGradient PA preserves trial closed basis",
 }
 
 TEST_CASE("MixedVectorWeakCurl PA preserves trial closed basis",
-          "[MixedVectorWeakCurlIntegrator][PartialAssembly]")
+          "[MixedVectorWeakCurlIntegrator][PartialAssembly][GPU]")
 {
    const int trial_basis = GENERATE(BasisType::GaussLobatto,
                                     BasisType::ClosedUniform);
