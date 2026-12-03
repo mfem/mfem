@@ -87,10 +87,11 @@ forward_seeds_at(qfunc_t &qfunc, args_t &args,
          MFEM_UNROLL(ncomp_s)
          for (int c = 0; c < ncomp_s; c++)
          {
-            // Enzyme writes through the output slots of the primal tuple, so
-            // they are reset per seed.
+            // The q-function writes through the output slots of the primal
+            // tuple, so they are reset per seed.
             reset_output_args<Layout>(args);
 
+#ifdef MFEM_USE_ENZYME
             args_t shadow_args {};
             qf_set_flat_value(get<s>(shadow_args), c, 1.0);
 
@@ -105,6 +106,20 @@ forward_seeds_at(qfunc_t &qfunc, args_t &args,
                constexpr size_t ao = Layout::n_inputs + oc.value;
                return qf_value_at(get<ao>(shadow_args), i, k);
             });
+#else  // MFEM_USE_ENZYME
+            qf_set_flat_gradient(get<s>(args), c, 1.0);
+            call_qfunc_no_move(qfunc, args);
+            store_cache_column<Layout>(cache, q, e, c_offset_s + c,
+                                       [&](auto oc, int i, int k)
+            {
+               constexpr size_t ao = Layout::n_inputs + oc.value;
+               return qf_gradient_at(get<ao>(args), i, k);
+            });
+
+            // Clear the seed so the next direction starts from the pristine
+            // (zero-tangent) primal state.
+            qf_set_flat_gradient(get<s>(args), c, 0.0);
+#endif // MFEM_USE_ENZYME
          }
       }
    });
@@ -313,8 +328,8 @@ public:
                MFEM_FOREACH_THREAD_DIRECT(qx, x, q1d)
                {
                   const int q = qx + q1d * (qy + q1d * qz);
-#ifdef MFEM_USE_ENZYME
                   args_tuple_t primal_args {};
+#ifdef MFEM_USE_ENZYME
                   for_constexpr<n_inputs>([&](auto ic)
                   {
                      constexpr size_t i = ic.value;
@@ -346,15 +361,11 @@ public:
                         static_assert(false, "Unsupported");
                      }
                   });
-
-                  forward_seeds_at<Layout>(qfunc, primal_args, cache_tensor,
-                                           q, e);
 #else  // MFEM_USE_ENZYME
-                  args_tuple_t qargs {};
                   for_constexpr<n_inputs>([&](auto ic)
                   {
                      constexpr size_t i = ic.value;
-                     auto &qarg = get<i>(qargs);
+                     auto &qarg = get<i>(primal_args);
                      const auto &XE = in_XE[i];
                      using FOP = tuple_element_t<i, inputs_t>;
                      using ARG =
@@ -392,43 +403,10 @@ public:
                         static_assert(false, "Unsupported");
                      }
                   });
-
-                  for_constexpr<n_inputs>([&](auto sc)
-                  {
-                     constexpr size_t s = sc.value;
-                     if constexpr (Layout::template StaticInputDep<s>())
-                     {
-                        constexpr int ncomp_s =
-                           Layout::template StaticInputComponents<s>();
-                        constexpr int c_offset_s =
-                           Layout::template StaticInputCacheOffset<s>();
-
-                        MFEM_UNROLL(ncomp_s)
-                        for (int c = 0; c < ncomp_s; c++)
-                        {
-                           // The q-function writes through the output slots,
-                           // so they are reset per seed.
-                           reset_output_args<Layout>(qargs);
-
-                           qf_set_flat_gradient(get<s>(qargs), c, 1.0);
-
-                           call_qfunc_no_move(qfunc, qargs);
-
-                           store_cache_column<Layout>(cache_tensor, q, e,
-                                                      c_offset_s + c,
-                                                      [&](auto oc, int i, int k)
-                           {
-                              constexpr size_t ao = n_inputs + oc.value;
-                              return qf_gradient_at(get<ao>(qargs), i, k);
-                           });
-
-                           // Clear the seed so the next direction starts from
-                           // the pristine (zero-tangent) primal state.
-                           qf_set_flat_gradient(get<s>(qargs), c, 0.0);
-                        }
-                     }
-                  });
 #endif // MFEM_USE_ENZYME
+
+                  forward_seeds_at<Layout>(qfunc, primal_args, cache_tensor,
+                                           q, e);
                }
             }
          }
