@@ -1247,7 +1247,7 @@ public:
 
 private:
    /// DifferentiableOperator::FillFusedQpCaches() fills the qp caches,
-   /// DifferentiableOperator::MultTransposeFused() reads them and
+   /// DifferentiableOperator::MultTranspose() reads them and
    /// DifferentiableOperator::MapSlotOwners() maps them to their owners.
    friend class DifferentiableOperator;
 
@@ -1888,7 +1888,7 @@ public:
                       &derivatives, const MultiVector &x,
                       MultiVector *const (&y)[N]) const
    {
-      MultTransposeFused(&derivatives[0], N, x, y);
+      MultTranspose(&derivatives[0], N, x, y);
    }
 
    /// @brief Returns true if the second derivative block
@@ -1975,7 +1975,7 @@ private:
    /// for the direction @a x, into the first block of each of the @a n
    /// results @a y. The direction is prolonged once, and used by the
    /// transposes of all of them. 
-   void MultTransposeFused(
+   void MultTranspose(
       const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
       const MultiVector &x, MultiVector *const *y) const;
 
@@ -2691,7 +2691,7 @@ void DifferentiableOperator::AddIntegrator(
          cache_slots.push_back(slots);
 
          // Transpose of the derivatives with the same caches, see
-         // MultTransposeFused(). Pushed even if empty, to keep the index of
+         // MultTranspose(). Pushed even if empty, to keep the index of
          // the setup.
          fused_derivative_transpose_t transpose;
          if constexpr (HasAllKernels(kernels, DerivativeKernels::ApplyTranspose))

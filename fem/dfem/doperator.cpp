@@ -467,7 +467,7 @@ void DifferentiableOperator::FillFusedQpCaches(
    if (lvector_mode) { detail::SyncLVectorAliasMemory(x, infields_l); }
 }
 
-void DifferentiableOperator::MultTransposeFused(
+void DifferentiableOperator::MultTranspose(
    const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
    const MultiVector &x, MultiVector *const *y) const
 {
