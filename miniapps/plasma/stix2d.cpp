@@ -2922,18 +2922,21 @@ void curve_current_source_v1_i(const Vector &x, Vector &j)
    }
 }
 
+// Two-strap curved current source.
+//
+// curve_params_ layout (10 entries, all required):
+//   (0),(1)  tilt = atan2((1), (0))
+//   (2),(3)  strap 1 (upper) real poloidal / toroidal amplitude
+//   (4),(5)  strap 1 (upper) imag poloidal / toroidal amplitude
+//   (6),(7)  strap 2 (lower) real poloidal / toroidal amplitude
+//   (8),(9)  strap 2 (lower) imag poloidal / toroidal amplitude
+//
+// For a purely real source, set (4),(5),(8),(9) to 0.
+
 void curve_current_source_v2_r(const Vector &x, Vector &j)
 {
    MFEM_ASSERT(x.Size() == 3, "current source requires 3D space.");
-   MFEM_VERIFY(curve_params_.Size() > 0, "data missing from curve_params_");
-   if (curve_params_(0) == 1)
-   {
-      MFEM_VERIFY(curve_params_.Size() > 2, "data missing from curve_params_");
-   }
-   else
-   {
-      MFEM_VERIFY(curve_params_.Size() > 4, "data missing from curve_params_");
-   }
+   MFEM_VERIFY(curve_params_.Size() > 9, "data missing from curve_params_");
 
    j.SetSize(x.Size());
    j = 0.0;
@@ -2941,142 +2944,87 @@ void curve_current_source_v2_r(const Vector &x, Vector &j)
    double r = (j_cyl_) ? sqrt(x[0] * x[0] + x[1] * x[1]) : x[0];
    double z = (j_cyl_) ? x[2] : x[1];
 
-   /*
-
    // SPARC antennas:
-   
    double dlant = 0.328835;
 
    double zmin1 = 0.0466;
    double zmax1 = 0.3655;
 
+   double zmin2 = -0.3709;
+   double zmax2 = -0.0523;
+
    double a = 2.44;
    double b = 0.415;
    double c = 0.15;
    double d = 0.0195;
-   */
-   
-   
-   // WEST antennas:
-   double dlant = 2*0.276946; 
-
-   double zmin1 = -0.3;
-   double zmax1 = 0.3;
-
-   double a = 3.0245;
-   double b = 0.615;
-   double c = 0.12;
-   double d = 0.021;
 
    double xmin = a-b*pow(z,2.0)-c*pow(z,4.0)+d;
    double xmax = a-b*pow(z,2.0)-c*pow(z,4.0)+d + 0.02;
 
-   double tilt = atan2(curve_params_(6),curve_params_(5));
+   double tilt = atan2(curve_params_(1),curve_params_(0));
 
-   if (curve_params_(0) == 1)
+   if (r >= xmin && r <= xmax &&
+       z >= zmin1 && z <= zmax1)
    {
-      if (r >= xmin && r <= xmax &&
-          z >= zmin1 && z <= zmax1)
+      double mag = sqrt(4*pow(b,2.0)*pow(z,2.0)+16*pow(c,2.0)*pow(z,6.0)-16*b*c*pow(z,
+                                                                                    4.0) + 1);
+      if (!j_cyl_)
       {
-         double mag = sqrt(4*pow(b,2.0)*pow(z,2.0)+16*pow(c,2.0)*pow(z,6.0)-16*b*c*pow(z,
-                                                                                       4.0) + 1);
-         if (!j_cyl_)
-         {
-            j(0) = (curve_params_(1)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
-            j(1) = (curve_params_(1)*cos(tilt))/mag;
-            j(2) = curve_params_(2)*sin(tilt);
-         }
-         else
-         {
-            double cosphi = x[0] / r;
-            double sinphi = x[1] / r;
+         j(0) = (curve_params_(2)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
+         j(1) = (curve_params_(2)*cos(tilt))/mag;
+         j(2) = curve_params_(3)*sin(tilt);
+      }
+      else
+      {
+         double cosphi = x[0] / r;
+         double sinphi = x[1] / r;
 
-            double j_r   = (curve_params_(1)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
-            double j_phi = curve_params_(2)*sin(tilt);
-            double j_z   = (curve_params_(1)*cos(tilt))/mag;
+         double j_r   = (curve_params_(2)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
+         double j_phi = curve_params_(3)*sin(tilt);
+         double j_z   = (curve_params_(2)*cos(tilt))/mag;
 
-            j(0) = j_r * cosphi - j_phi * sinphi;
-            j(1) = j_r * sinphi + j_phi * cosphi;
-            j(2) = j_z;
-         }
+         j(0) = j_r * cosphi - j_phi * sinphi;
+         j(1) = j_r * sinphi + j_phi * cosphi;
+         j(2) = j_z;
+      }
 
-         if (vol_profile_ == 1)
-         {
-            double arc_len = z + (4*pow(b,2.0)*pow(z,3.0))/3.0
-                             - (16.0/5)*b*c*pow(z,5.0) + (16*pow(c,2.0)*pow(z,7.0))/7.0;
-            j *= pow(sin((M_PI/dlant)*((arc_len+dlant) - dlant/2)),2.0);
-         }
-
+      if (vol_profile_ == 1)
+      {
+         double arc_len = z + (4*pow(b,2.0)*pow(z,3.0))/3.0
+                          - (16.0/5)*b*c*pow(z,5.0) + (16*pow(c,2.0)*pow(z,7.0))/7.0 - zmin1;
+         j *= pow(cos((M_PI/dlant)*((arc_len+dlant) - dlant/2)),2.0);
       }
    }
-   else
+   else if (r >= xmin && r <= xmax &&
+            z >= zmin2 && z <= zmax2)
    {
-      // SPARC antennas:
-      double zmin2 = -0.3709;
-      double zmax2 = -0.0523;
-
-      if (r >= xmin && r <= xmax &&
-          z >= zmin1 && z <= zmax1)
+      double mag = sqrt(4*pow(b,2.0)*pow(z,2.0)+16*pow(c,2.0)*pow(z,6.0)-16*b*c*pow(z,
+                                                                                    4.0) + 1);
+      if (!j_cyl_)
       {
-         double mag = sqrt(4*pow(b,2.0)*pow(z,2.0)+16*pow(c,2.0)*pow(z,6.0)-16*b*c*pow(z,
-                                                                                       4.0) + 1);
-         if (!j_cyl_)
-         {
-            j(0) = (curve_params_(1)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
-            j(1) = (curve_params_(1)*cos(tilt))/mag;
-            j(2) = curve_params_(2)*sin(tilt);
-         }
-         else
-         {
-            double cosphi = x[0] / r;
-            double sinphi = x[1] / r;
-
-            double j_r   = (curve_params_(1)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
-            double j_phi = curve_params_(2)*sin(tilt);
-            double j_z   = (curve_params_(1)*cos(tilt))/mag;
-
-            j(0) = j_r * cosphi - j_phi * sinphi;
-            j(1) = j_r * sinphi + j_phi * cosphi;
-            j(2) = j_z;
-         }
-
-         if (vol_profile_ == 1)
-         {
-            double arc_len = z + (4*pow(b,2.0)*pow(z,3.0))/3.0
-                             - (16.0/5)*b*c*pow(z,5.0) + (16*pow(c,2.0)*pow(z,7.0))/7.0 - zmin1;
-            j *= pow(cos((M_PI/dlant)*((arc_len+dlant) - dlant/2)),2.0);
-         }
+         j(0) = (curve_params_(6)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
+         j(1) = (curve_params_(6)*cos(tilt))/mag;
+         j(2) = curve_params_(7)*sin(tilt);
       }
-      else if (r >= xmin && r <= xmax &&
-               z >= zmin2 && z <= zmax2)
+      else
       {
-         double mag = sqrt(4*pow(b,2.0)*pow(z,2.0)+16*pow(c,2.0)*pow(z,6.0)-16*b*c*pow(z,
-                                                                                       4.0) + 1);
-         if (!j_cyl_)
-         {
-            j(0) = (curve_params_(3)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
-            j(1) = (curve_params_(3)*cos(tilt))/mag;
-            j(2) = curve_params_(4)*sin(tilt);
-         }
-         else
-         {
-            double cosphi = x[0] / r;
-            double sinphi = x[1] / r;
+         double cosphi = x[0] / r;
+         double sinphi = x[1] / r;
 
-            double j_r   = (curve_params_(3)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
-            double j_phi = curve_params_(4)*sin(tilt);
-            double j_z   = (curve_params_(3)*cos(tilt))/mag;
+         double j_r   = (curve_params_(6)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
+         double j_phi = curve_params_(7)*sin(tilt);
+         double j_z   = (curve_params_(6)*cos(tilt))/mag;
 
-            j(0) = j_r * cosphi - j_phi * sinphi;
-            j(1) = j_r * sinphi + j_phi * cosphi;
-            j(2) = j_z;
-         }
-         if (vol_profile_ == 1)
-         {
-            double arc_len = -1.0*(z + (4*pow(b,2.0)*pow(z,3.0))/3.0
-                                   - (16.0/5)*b*c*pow(z,5.0) + (16*pow(c,2.0)*pow(z,7.0))/7.0) + zmax2;
-            j *= pow(cos((M_PI/dlant)*((arc_len+dlant) - dlant/2)),2.0);
-         }
+         j(0) = j_r * cosphi - j_phi * sinphi;
+         j(1) = j_r * sinphi + j_phi * cosphi;
+         j(2) = j_z;
+      }
+
+      if (vol_profile_ == 1)
+      {
+         double arc_len = -1.0*(z + (4*pow(b,2.0)*pow(z,3.0))/3.0
+                                - (16.0/5)*b*c*pow(z,5.0) + (16*pow(c,2.0)*pow(z,7.0))/7.0) + zmax2;
+         j *= pow(cos((M_PI/dlant)*((arc_len+dlant) - dlant/2)),2.0);
       }
    }
 }
@@ -3085,6 +3033,8 @@ void curve_current_source_v2_i(const Vector &x, Vector &j)
 {
    MFEM_ASSERT(x.Size() == 3, "current source requires 3D space.");
 
+   MFEM_VERIFY(curve_params_.Size() > 9, "data missing from curve_params_");
+
    j.SetSize(x.Size());
    j = 0.0;
 
@@ -3092,154 +3042,230 @@ void curve_current_source_v2_i(const Vector &x, Vector &j)
    double z = (j_cyl_) ? x[2] : x[1];
 
    // SPARC antennas:
-   /*
    double dlant = 0.328835;
 
    double zmin1 = 0.0466;
    double zmax1 = 0.3655;
 
+   double zmin2 = -0.3709;
+   double zmax2 = -0.0523;
+
    double a = 2.44;
    double b = 0.415;
    double c = 0.15;
    double d = 0.0195;
-   */
-
-   // WEST antennas:
-   double dlant = 2*0.276946; 
-
-   double zmin1 = -0.3;
-   double zmax1 = 0.3;
-
-   double a = 3.0245;
-   double b = 0.615;
-   double c = 0.12;
-   double d = 0.021;
 
    double xmin = a-b*pow(z,2.0)-c*pow(z,4.0)+d;
    double xmax = a-b*pow(z,2.0)-c*pow(z,4.0)+d + 0.02;
 
-   double tilt = atan2(curve_params_(6),curve_params_(5));
+   double tilt = atan2(curve_params_(1),curve_params_(0));
 
-   if (curve_params_.Size() < 9)
+   if (r >= xmin && r <= xmax &&
+       z >= zmin1 && z <= zmax1)
    {
-      return;
-   }
-
-   if (curve_params_(0) != 1)
-   {
-      MFEM_VERIFY(curve_params_.Size() > 8, "data missing from curve_params_");
-   }
-
-   else if (curve_params_(0) == 1 && curve_params_.Size() < 10)
-   {
-      if (r >= xmin && r <= xmax &&
-          z >= zmin1 && z <= zmax1)
+      double mag = sqrt(4*pow(b,2.0)*pow(z,2.0)+16*pow(c,2.0)*pow(z,6.0)-16*b*c*pow(z,
+                                                                                    4.0) + 1);
+      if (!j_cyl_)
       {
-         double mag = sqrt(4*pow(b,2.0)*pow(z,2.0)+16*pow(c,2.0)*pow(z,6.0)-16*b*c*pow(z,
-                                                                                       4.0) + 1);
-         if (!j_cyl_)
-         {
-            j(0) = (curve_params_(7)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
-            j(1) = (curve_params_(8)*cos(tilt))/mag;
-            j(2) = curve_params_(7)*sin(tilt);
-         }
-         else
-         {
-            double cosphi = x[0] / r;
-            double sinphi = x[1] / r;
+         j(0) = (curve_params_(4)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
+         j(1) = (curve_params_(4)*cos(tilt))/mag;
+         j(2) = curve_params_(5)*sin(tilt);
+      }
+      else
+      {
+         double cosphi = x[0] / r;
+         double sinphi = x[1] / r;
 
-            double j_r   = (curve_params_(7)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
-            double j_phi = curve_params_(7)*sin(tilt);
-            double j_z   = (curve_params_(8)*cos(tilt))/mag;
+         double j_r   = (curve_params_(4)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
+         double j_phi = curve_params_(5)*sin(tilt);
+         double j_z   = (curve_params_(4)*cos(tilt))/mag;
 
-            j(0) = j_r * cosphi - j_phi * sinphi;
-            j(1) = j_r * sinphi + j_phi * cosphi;
-            j(2) = j_z;
-         }
+         j(0) = j_r * cosphi - j_phi * sinphi;
+         j(1) = j_r * sinphi + j_phi * cosphi;
+         j(2) = j_z;
+      }
 
-         if (vol_profile_ == 1)
-         {
-            double arc_len = z + (4*pow(b,2.0)*pow(z,3.0))/3.0
-                             - (16.0/5)*b*c*pow(z,5.0) + (16*pow(c,2.0)*pow(z,7.0))/7.0;
-            j *= pow(sin((M_PI/dlant)*((arc_len+dlant) - dlant/2)),2.0);
-         }
-
+      if (vol_profile_ == 1)
+      {
+         double arc_len = z + (4*pow(b,2.0)*pow(z,3.0))/3.0
+                          - (16.0/5)*b*c*pow(z,5.0) + (16*pow(c,2.0)*pow(z,7.0))/7.0 - zmin1;
+         j *= pow(cos((M_PI/dlant)*((arc_len+dlant) - dlant/2)),2.0);
       }
    }
-   else
+   else if (r >= xmin && r <= xmax &&
+            z >= zmin2 && z <= zmax2)
    {
-      // SPARC antennas:
-      double zmin2 = -0.3709;
-      double zmax2 = -0.0523;
-
-
-      if (r >= xmin && r <= xmax &&
-          z >= zmin1 && z <= zmax1)
+      double mag = sqrt(4*pow(b,2.0)*pow(z,2.0)+16*pow(c,2.0)*pow(z,6.0)-16*b*c*pow(z,
+                                                                                    4.0) + 1);
+      if (!j_cyl_)
       {
-         double mag = sqrt(4*pow(b,2.0)*pow(z,2.0)+16*pow(c,2.0)*pow(z,6.0)-16*b*c*pow(z,
-                                                                                       4.0) + 1);
-         if (!j_cyl_)
-         {
-            j(0) = (curve_params_(7)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
-            j(1) = (curve_params_(8)*cos(tilt))/mag;
-            j(2) = curve_params_(7)*sin(tilt);
-         }
-         else
-         {
-            double cosphi = x[0] / r;
-            double sinphi = x[1] / r;
-
-            double j_r   = (curve_params_(7)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
-            double j_phi = curve_params_(7)*sin(tilt);
-            double j_z   = (curve_params_(8)*cos(tilt))/mag;
-
-            j(0) = j_r * cosphi - j_phi * sinphi;
-            j(1) = j_r * sinphi + j_phi * cosphi;
-            j(2) = j_z;
-         }
-
-         if (vol_profile_ == 1)
-         {
-            double arc_len = z + (4*pow(b,2.0)*pow(z,3.0))/3.0
-                             - (16.0/5)*b*c*pow(z,5.0) + (16*pow(c,2.0)*pow(z,7.0))/7.0 - zmin1;
-            j *= pow(cos((M_PI/dlant)*((arc_len+dlant) - dlant/2)),2.0);
-         }
+         j(0) = (curve_params_(8)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
+         j(1) = (curve_params_(8)*cos(tilt))/mag;
+         j(2) = curve_params_(9)*sin(tilt);
       }
-      else if (r >= xmin && r <= xmax &&
-               z >= zmin2 && z <= zmax2)
+      else
       {
-         double mag = sqrt(4*pow(b,2.0)*pow(z,2.0)+16*pow(c,2.0)*pow(z,6.0)-16*b*c*pow(z,
-                                                                                       4.0) + 1);
-         if (!j_cyl_)
-         {
-            j(0) = (curve_params_(9)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
-            j(1) = (curve_params_(9)*cos(tilt))/mag;
-            j(2) = curve_params_(10)*sin(tilt);
-         }
-         else
-         {
-            double cosphi = x[0] / r;
-            double sinphi = x[1] / r;
+         double cosphi = x[0] / r;
+         double sinphi = x[1] / r;
 
-            double j_r   = (curve_params_(9)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
-            double j_phi = curve_params_(10)*sin(tilt);
-            double j_z   = (curve_params_(9)*cos(tilt))/mag;
+         double j_r   = (curve_params_(8)*(-2*b*z - 4*c*pow(z,3.0))*cos(tilt))/mag;
+         double j_phi = curve_params_(9)*sin(tilt);
+         double j_z   = (curve_params_(8)*cos(tilt))/mag;
 
-            j(0) = j_r * cosphi - j_phi * sinphi;
-            j(1) = j_r * sinphi + j_phi * cosphi;
-            j(2) = j_z;
-         }
-         if (vol_profile_ == 1)
-         {
-            double arc_len = -1.0*(z + (4*pow(b,2.0)*pow(z,3.0))/3.0
-                                   - (16.0/5)*b*c*pow(z,5.0) + (16*pow(c,2.0)*pow(z,7.0))/7.0) + zmax2;
-            j *= pow(cos((M_PI/dlant)*((arc_len+dlant) - dlant/2)),2.0);
-         }
+         j(0) = j_r * cosphi - j_phi * sinphi;
+         j(1) = j_r * sinphi + j_phi * cosphi;
+         j(2) = j_z;
+      }
+
+      if (vol_profile_ == 1)
+      {
+         double arc_len = -1.0*(z + (4*pow(b,2.0)*pow(z,3.0))/3.0
+                                - (16.0/5)*b*c*pow(z,5.0) + (16*pow(c,2.0)*pow(z,7.0))/7.0) + zmax2;
+         j *= pow(cos((M_PI/dlant)*((arc_len+dlant) - dlant/2)),2.0);
       }
    }
 }
 
-void curve_current_source_tahi_r(const Vector &x, Vector &j)
+// curve_params_ layout (6 entries, all required):
+//   (0),(1)  tilt = atan2((1), (0))
+//   (2),(3)  real poloidal / toroidal amplitude
+//   (4),(5)  imag poloidal / toroidal amplitude
+//
+// For a purely real source, set (4),(5) to 0.
+//
+// vol_profile_ == 1 applies a sin^2 profile in arc length, measured on the
+// mid-thickness radius from the midplane. It is 1 at Z = 0 and 0 at the
+// strap ends, Z = +/- zmax1.
+
+void curve_current_source_west_r(const Vector &x, Vector &j)
+{
+   MFEM_ASSERT(x.Size() == 3, "current source requires 3D space.");
+   MFEM_VERIFY(curve_params_.Size() > 5, "data missing from curve_params_");
+
+   j.SetSize(x.Size());
+   j = 0.0;
+
+   double r = (j_cyl_) ? sqrt(x[0] * x[0] + x[1] * x[1]) : x[0];
+   double z = (j_cyl_) ? x[2] : x[1];
+
+   // WEST antenna band (circular arc, flat ends):
+   double Rc = 2.21073;
+   double Zc = 0.0;
+   double rho1 = 0.82002;
+   double rho2 = 0.83402;
+
+   double zmin1 = -0.3;
+   double zmax1 = 0.3;
+
+   double rho_m = 0.5 * (rho1 + rho2);
+   double dlant = 2.0 * rho_m * asin(zmax1 / rho_m);   // strap length on mid radius
+
+   double dr = r - Rc;
+   double dz = z - Zc;
+   double rho = sqrt(dr * dr + dz * dz);
+
+   double tilt = atan2(curve_params_(1),curve_params_(0));
+
+   if (dr > 0.0 && rho >= rho1 && rho <= rho2 &&
+       z >= zmin1 && z <= zmax1)
+   {
+      // unit tangent of the arc (pointing towards +Z)
+      double t_r = -dz / rho;
+      double t_z =  dr / rho;
+
+      if (!j_cyl_)
+      {
+         j(0) = curve_params_(2)*t_r*cos(tilt);
+         j(1) = curve_params_(2)*t_z*cos(tilt);
+         j(2) = curve_params_(3)*sin(tilt);
+      }
+      else
+      {
+         double cosphi = x[0] / r;
+         double sinphi = x[1] / r;
+
+         double j_r   = curve_params_(2)*t_r*cos(tilt);
+         double j_phi = curve_params_(3)*sin(tilt);
+         double j_z   = curve_params_(2)*t_z*cos(tilt);
+
+         j(0) = j_r * cosphi - j_phi * sinphi;
+         j(1) = j_r * sinphi + j_phi * cosphi;
+         j(2) = j_z;
+      }
+
+      if (vol_profile_ == 1)
+      {
+         double arc_len = rho_m * asin(dz / rho_m);   // signed, 0 at midplane
+         j *= pow(sin((M_PI/dlant)*((arc_len+dlant) - dlant/2)),2.0);
+      }
+   }
+}
+
+void curve_current_source_west_i(const Vector &x, Vector &j)
+{
+   MFEM_ASSERT(x.Size() == 3, "current source requires 3D space.");
+
+   MFEM_VERIFY(curve_params_.Size() > 5, "data missing from curve_params_");
+
+   j.SetSize(x.Size());
+   j = 0.0;
+
+   double r = (j_cyl_) ? sqrt(x[0] * x[0] + x[1] * x[1]) : x[0];
+   double z = (j_cyl_) ? x[2] : x[1];
+
+   // WEST antenna band (circular arc, flat ends):
+   double Rc = 2.21073;
+   double Zc = 0.0;
+   double rho1 = 0.82002;
+   double rho2 = 0.83402;
+
+   double zmin1 = -0.3;
+   double zmax1 = 0.3;
+
+   double rho_m = 0.5 * (rho1 + rho2);
+   double dlant = 2.0 * rho_m * asin(zmax1 / rho_m);
+
+   double dr = r - Rc;
+   double dz = z - Zc;
+   double rho = sqrt(dr * dr + dz * dz);
+
+   double tilt = atan2(curve_params_(1),curve_params_(0));
+
+   if (dr > 0.0 && rho >= rho1 && rho <= rho2 &&
+       z >= zmin1 && z <= zmax1)
+   {
+      double t_r = -dz / rho;
+      double t_z =  dr / rho;
+
+      if (!j_cyl_)
+      {
+         j(0) = curve_params_(4)*t_r*cos(tilt);
+         j(1) = curve_params_(4)*t_z*cos(tilt);
+         j(2) = curve_params_(5)*sin(tilt);
+      }
+      else
+      {
+         double cosphi = x[0] / r;
+         double sinphi = x[1] / r;
+
+         double j_r   = curve_params_(4)*t_r*cos(tilt);
+         double j_phi = curve_params_(5)*sin(tilt);
+         double j_z   = curve_params_(4)*t_z*cos(tilt);
+
+         j(0) = j_r * cosphi - j_phi * sinphi;
+         j(1) = j_r * sinphi + j_phi * cosphi;
+         j(2) = j_z;
+      }
+
+      if (vol_profile_ == 1)
+      {
+         double arc_len = rho_m * asin(dz / rho_m);
+         j *= pow(sin((M_PI/dlant)*((arc_len+dlant) - dlant/2)),2.0);
+      }
+   }
+}
+
+void curve_current_source_dip_r(const Vector &x, Vector &j)
 {
    MFEM_ASSERT(x.Size() == 3, "current source requires 3D space.");
 
@@ -3342,7 +3368,7 @@ void curve_current_source_tahi_r(const Vector &x, Vector &j)
    }
 }
 
-void curve_current_source_tahi_i(const Vector &x, Vector &j)
+void curve_current_source_dip_i(const Vector &x, Vector &j)
 {
    MFEM_ASSERT(x.Size() == 3, "current source requires 3D space.");
 
@@ -3424,15 +3450,110 @@ void curve_current_source_tahi_i(const Vector &x, Vector &j)
    }
 }
 
+// ---------------------------------------------------------------------------
+//
+//   strap A (bottom) = mesh attribute 4
+//   strap B (top)    = mesh attribute 5
+//
+// Each strap is a 10 cm x 1 cm rectangle in the R-Z plane, tilted at 45 deg.
+// The in-plane ("poloidal") current flows along the strap's long axis,
+// unit vector (R,Z) = (1,1)/sqrt(2); the toroidal current is along phi-hat.
+//
+// curve_params_ = 6 values, 3 per strap:
+//
+//   J_pol_A  J_phi_A  phase_A   J_pol_B  J_phi_B  phase_B
+//
+//   J_pol  : amplitude of the current along the strap (A/m^2, sign = sense)
+//   J_phi  : amplitude of the toroidal current        (A/m^2)
+//   phase  : strap phase in degrees
+//
+// The complex current in each strap is (J_pol, J_phi) * exp(i*phase):
+//   real part = (J_pol, J_phi) * cos(phase)
+//   imag part = (J_pol, J_phi) * sin(phase)
+//
+// Examples (poloidal current only):
+//   in phase        : -curve-params '1 0 0   1 0 0'
+//   180 deg apart   : -curve-params '1 0 0   1 0 180'
+//   B lags A by 90  : -curve-params '1 0 0   1 0 -90'
+//   strap A only    : -curve-params '1 0 0   0 0 0'
+// ---------------------------------------------------------------------------
+
+// Returns 1 if (r,z) is inside strap A, 2 if inside strap B, 0 otherwise.
+static int strap_index(double r, double z)
+{
+   // strap A (bottom)
+   if (r >= 0.75429 - z && r <= 0.89571 - z &&
+       z >= r + 0.17500 && z <= r + 0.18915)
+   {
+      return 1;
+   }
+   // strap B (top)
+   if (r >= 1.06542 - z && r <= 1.20684 - z &&
+       z >= r + 0.17500 && z <= r + 0.18915)
+   {
+      return 2;
+   }
+   return 0;
+}
+
+// Shared worker. imag = false for the real part, true for the imaginary part.
+static void curve_current_source_dip2(const Vector &x, Vector &j, bool imag)
+{
+   MFEM_ASSERT(x.Size() == 3, "current source requires 3D space.");
+
+   j.SetSize(x.Size());
+   j = 0.0;
+
+   MFEM_VERIFY(curve_params_.Size() == 6,
+               "junior strap source needs 6 curve_params_ values: "
+               "J_pol_A J_phi_A phase_A J_pol_B J_phi_B phase_B");
+
+   const double r = (j_cyl_) ? sqrt(x[0] * x[0] + x[1] * x[1]) : x[0];
+   const double z = (j_cyl_) ? x[2] : x[1];
+
+   const int s = strap_index(r, z);
+   if (s == 0) { return; }
+
+   const int i0 = 3 * (s - 1);
+   const double phase = curve_params_(i0 + 2) * M_PI / 180.0;
+   const double fac   = imag ? sin(phase) : cos(phase);
+
+   const double J_pol = curve_params_(i0)     * fac;
+   const double J_phi = curve_params_(i0 + 1) * fac;
+
+   // direction along the strap's long axis in the R-Z plane
+   const double j_r = J_pol * M_SQRT1_2;
+   const double j_z = J_pol * M_SQRT1_2;
+
+   if (!j_cyl_)
+   {
+      // 2D layout: x = R, y = Z, z = toroidal
+      j(0) = j_r;
+      j(1) = j_z;
+      j(2) = J_phi;
+   }
+   else
+   {
+      // 3D Cartesian coordinates from cylindrical components
+      const double cosphi = x[0] / r;
+      const double sinphi = x[1] / r;
+
+      j(0) = j_r * cosphi - J_phi * sinphi;
+      j(1) = j_r * sinphi + J_phi * cosphi;
+      j(2) = j_z;
+   }
+}
 
 void curve_current_source_r(const Vector &x, Vector &j)
 {
-   curve_current_source_tahi_r(x, j);
+   curve_current_source_west_r(x, j);
+   //curve_current_source_dip2(x, j, false);
 }
 
 void curve_current_source_i(const Vector &x, Vector &j)
 {
-   curve_current_source_tahi_i(x, j);
+   curve_current_source_west_i(x, j);
+   //curve_current_source_dip2(x, j, true);
 }
 
 void e_bc_r(const Vector &x, Vector &E)

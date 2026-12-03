@@ -957,6 +957,40 @@ private:
       The radius of the ellipse in the x direction
       The radius of the ellipse in the y direction
       The center of the ellipse
+
+   WEST_DEN: 10 parameters (logistic fit in normalized poloidal flux psiN,
+   with SOL position/width blended by the geometric poloidal angle theta)
+      n_core        core density                         [m^-3]
+      n_floor       far-SOL floor density                [m^-3]
+      psi_half_lfs  psiN at half density, LFS
+      delta_lfs     SOL e-folding width in psiN, LFS
+      psi_half_hfs  psiN at half density, HFS
+      delta_hfs     SOL e-folding width in psiN, HFS
+      k             LFS->HFS blend exponent, w = ((1-cos theta)/2)^k
+      r_axis        magnetic axis R                      [m]
+      z_axis        magnetic axis Z                      [m]
+      z_xpt         X-point Z; below it psiN < 1 is private flux [m]
+   WEST #57877 (t = 3 s) fit:
+      5.136e19 2.852e15 1.1207 0.04702 1.1981 0.10445 4.2577
+      2.53213 0.03736 -0.63358
+
+   WEST_TE: 8 parameters (electron temperature in eV vs. x = psiN or
+   sqrt(psiN), core flux-surface fit + outer-midplane SOL exponential,
+   continuous at the separatrix)
+      x <= 1 : Te = Tsep + (T0 - Tsep) * (1 - x^alpha)^beta
+      x >  1 : Te = Tsep * exp(-(x - 1) / lambda)
+      T0       on-axis Te                            [eV]
+      Tsep     separatrix Te                         [eV]
+      alpha    core shape exponent
+      beta     core shape exponent
+      lambda   SOL e-folding width in x
+      use_rho  0: x = psiN,  1: x = rho_pol = sqrt(psiN)
+      T_floor  minimum Te returned                   [eV]
+      z_xpt    X-point Z; below it psiN < 1 is private flux [m]
+   WEST #57877 (SOLEDGE-HDG t_8_finer) fit, in psiN:
+      385.43 38.07 1.0772 0.9801 0.1991 0 1.0 -0.63358
+   same fit, in rho_pol:
+      385.41 38.13 2.1554 0.9808 0.0964 1 1.0 -0.63358
 */
 class PlasmaProfile : public Coefficient
 {
@@ -996,7 +1030,9 @@ public:
               CUSTOM                 = 18,
               LDIP                   = 19,
               LDIP_DAMP              = 20,
-              MIRROR                 = 21
+              MIRROR                 = 21,
+              WEST_DEN               = 22,
+              WEST_TE                = 23
              };
 
 private:
@@ -1019,7 +1055,7 @@ private:
    G_EQDSK_Data *eqdsk_;
    Interp_Data *interp_field_;
 
-   const int np_[22] = {1,7,9,7,4,7,3,3,3,1,11,8,8,6,2,5,1,3,2,3,5,1};
+   const int np_[24] = {1,7,9,7,4,7,3,3,3,1,11,8,8,6,2,5,1,3,2,3,5,1,10,8};
 
    mutable Vector xyz_; // 3D coordinate in computational mesh
    mutable Vector rz_;  // 2D coordinate in poloidal cross section
@@ -1038,7 +1074,8 @@ private:
    {
       return t == POLOIDAL_H_MODE_DEN || t == POLOIDAL_H_MODE_TEMP ||
              t == POLOIDAL_CORE || t == POLOIDAL_SOL || t == RHO_CORE ||
-             t == LDIP || t == LDIP_DAMP || t == MIRROR;
+             t == LDIP || t == LDIP_DAMP || t == MIRROR || t == WEST_DEN ||
+             t == WEST_TE;
    }
    void CheckInputs(Type type) const;
 
