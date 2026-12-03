@@ -125,7 +125,7 @@ forward_seeds_at(qfunc_t &qfunc, args_t &args,
    });
 }
 
-template<int derivative_id,
+template<typename derivative_ids_t,
          typename qfunc_t,
          typename inputs_t,
          typename outputs_t,
@@ -147,13 +147,21 @@ class DerivativeSetup
    static_assert(n_inputs + n_outputs == tuple_size<qf_param_ts>::value,
                  "LocalQF: q-function arity must match inputs + outputs");
 
-   using Layout = QpCacheLayout<derivative_id, qfunc_t, inputs_t, outputs_t>;
+   static constexpr auto ids = to_array(derivative_ids_t {});
+   static constexpr std::size_t n_ids = ids.size();
+
+   template <std::size_t d>
+   using Layout = QpCacheLayout<ids[d], qfunc_t, inputs_t, outputs_t>;
+
+   using cache_tensors_t = std::array<DeviceTensor<3, real_t>, n_ids>;
+
+   using requested_t = std::array<bool, n_ids>;
 
    qfunc_t qfunc;
    const inputs_t inputs;
    const outputs_t outputs;
    const IntegratorContext<entity_t> ctx;
-   const size_t qp_cache_slot;
+   const std::vector<size_t> qp_cache_slots;
    // inputs: dtq, idx, B, G, d1d, q1d, vdim
    const FieldMetadata<n_inputs> in_data;
    // Jacobian cache metadata
@@ -169,9 +177,9 @@ public:
                    qfunc_t qfunc,
                    inputs_t inputs,
                    outputs_t outputs,
-                   size_t qp_cache_slot):
+                   const std::vector<size_t> &qp_cache_slots):
       qfunc(std::move(qfunc)), inputs(inputs), outputs(outputs), ctx(ctx),
-      qp_cache_slot(qp_cache_slot),
+      qp_cache_slots(qp_cache_slots),
       in_data(MakeFieldMetadata(ctx, inputs, ctx.infds)),
       output_size_on_qp(
          [&]
@@ -194,25 +202,39 @@ public:
    void operator()(const std::vector<Vector *> &xe,
                    std::vector<Vector> &qp_caches)
    {
-      const int residual_size_on_qp =
-         output_size_on_qp * Layout::StaticCacheColumns();
-      Vector &qp_cache = qp_caches[qp_cache_slot];
-      qp_cache.SetSize(ne * nq * residual_size_on_qp);
-      qp_cache.UseDevice(true);
-      if (ctx.marked_entities.Size() == 0) { return; }
+      (*this)(xe, qp_caches, std::vector<bool>(n_ids, true));
+   }
 
+   void operator()(const std::vector<Vector *> &xe,
+                   std::vector<Vector> &qp_caches,
+                   const std::vector<bool> &requested)
+   {
+      MFEM_ASSERT(requested.size() == n_ids, "one flag per derivative");
+      requested_t requested_ids;
       // Quadrature index is fastest-varying so that adjacent threads (one per
       // quadrature point) touch adjacent addresses.
-      auto cache_tensor = DeviceTensor<3, real_t>(
-                             qp_cache.Write(), nq, residual_size_on_qp, ne);
+      cache_tensors_t cache_tensors;
+      for_constexpr_host<n_ids>([&](auto d)
+      {
+         requested_ids[d] = requested[d];
+         if (!requested[d]) { return; }
+         const int residual_size_on_qp =
+            output_size_on_qp * Layout<d>::StaticCacheColumns();
+         Vector &qp_cache = qp_caches[qp_cache_slots[d]];
+         qp_cache.SetSize(ne * nq * residual_size_on_qp);
+         qp_cache.UseDevice(true);
+         cache_tensors[d] = DeviceTensor<3, real_t>(
+                               qp_cache.Write(), nq, residual_size_on_qp, ne);
+      });
+      if (ctx.marked_entities.Size() == 0) { return; }
 
       if (tile_size() <= LocalQFLOBackendMQ1())
       {
-         run_kernels<DerivativeSetupLO>(xe, cache_tensor);
+         run_kernels<DerivativeSetupLO>(xe, cache_tensors, requested_ids);
       }
       else if (tile_size() <= LocalQFHOBackendMQ1())
       {
-         run_kernels<DerivativeSetupHO>(xe, cache_tensor);
+         run_kernels<DerivativeSetupHO>(xe, cache_tensors, requested_ids);
       }
       else
       {
@@ -226,7 +248,8 @@ public:
 
    template<typename Backend>
    void run_kernels(const std::vector<Vector *> &xe,
-                    DeviceTensor<3, real_t> &cache_tensor)
+                    cache_tensors_t &cache_tensors,
+                    const requested_t &requested)
    {
       Backend::Run(dim,
                    tile_size(),
@@ -236,7 +259,8 @@ public:
                    in_data,
                    // vectors
                    xe,
-                   cache_tensor,
+                   cache_tensors,
+                   requested,
                    // fallback arguments
                    q1d);
    }
@@ -248,7 +272,8 @@ public:
                              qfunc_t &qfunc,
                              const FieldMetadata<n_inputs> &in,
                              const std::vector<Vector *> &xe,
-                             DeviceTensor<3, real_t> &cache_tensor,
+                             cache_tensors_t &cache_tensors,
+                             const requested_t &requested,
                              // fallback arguments
                              const int q1d)
    {
@@ -273,7 +298,7 @@ public:
          const int e = d_entities[ek];
 
          MFEM_CONTRACT_VAR(qfunc);
-         MFEM_CONTRACT_VAR(cache_tensor);
+         MFEM_CONTRACT_VAR(cache_tensors);
 
          // -----------------------------------------------
          // Inputs argument registers + shared memory
@@ -387,8 +412,15 @@ public:
                   });
 #endif // MFEM_USE_ENZYME
 
-                  forward_seeds_at<Layout>(qfunc, primal_args, cache_tensor,
-                                           q, e);
+                  for_constexpr<n_ids>([&](auto dc)
+                  {
+                     constexpr size_t d = dc.value;
+                     if (requested[d])
+                     {
+                        forward_seeds_at<Layout<d>>(qfunc, primal_args,
+                                                    cache_tensors[d], q, e);
+                     }
+                  });
                }
             }
          }
@@ -410,74 +442,74 @@ public:
                                      (int, int) );
 };
 
-template<int derivative_id,
+template<typename derivative_ids_t,
          typename qfunc_t,
          typename inputs_t,
          typename outputs_t,
          typename entity_t>
 template<int DIM, int Q1D>
 inline typename
-DerivativeSetup<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>::
+DerivativeSetup<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>::
 SetupKernelType
-DerivativeSetup<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>::
+DerivativeSetup<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>::
 DerivativeSetupLO::Kernel()
 {
    static_assert(DIM >= 1 && DIM <= 3 && Q1D <= 8);
    using setup_t =
-      DerivativeSetup<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>;
+      DerivativeSetup<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>;
    return setup_t::template derivative_setup_callback<
              LocalQFLOBackend<DIM, Q1D>>;
 }
 
-template<int derivative_id,
+template<typename derivative_ids_t,
          typename qfunc_t,
          typename inputs_t,
          typename outputs_t,
          typename entity_t>
 inline typename
-DerivativeSetup<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>::
+DerivativeSetup<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>::
 SetupKernelType
-DerivativeSetup<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>::
+DerivativeSetup<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>::
 DerivativeSetupLO::Fallback(int dim, int q1d)
 {
    using setup_t =
-      DerivativeSetup<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>;
+      DerivativeSetup<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>;
    using DerivativeSetupLO = typename setup_t::DerivativeSetupLO;
    constexpr int QFDIM = deduce_qf_dim<qfunc_t, inputs_t, outputs_t>();
    return DispatchLOKernelByDim<DerivativeSetupLO, QFDIM>(dim, q1d);
 }
 
-template<int derivative_id,
+template<typename derivative_ids_t,
          typename qfunc_t,
          typename inputs_t,
          typename outputs_t,
          typename entity_t>
 template<int DIM, int Q1D>
 inline typename
-DerivativeSetup<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>::
+DerivativeSetup<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>::
 SetupKernelType
-DerivativeSetup<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>::
+DerivativeSetup<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>::
 DerivativeSetupHO::Kernel()
 {
    using setup_t =
-      DerivativeSetup<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>;
+      DerivativeSetup<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>;
    return setup_t::template derivative_setup_callback<LocalQFHOBackend<DIM, Q1D>,
                                                       Q1D>;
 }
 
-template<int derivative_id,
+template<typename derivative_ids_t,
          typename qfunc_t,
          typename inputs_t,
          typename outputs_t,
          typename entity_t>
 inline typename
-DerivativeSetup<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>::
+DerivativeSetup<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>::
 SetupKernelType
-DerivativeSetup<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>::
+DerivativeSetup<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>::
 DerivativeSetupHO::Fallback(int dim, int q1d)
 {
    using setup_t =
-      DerivativeSetup<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>;
+      DerivativeSetup<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>;
    using DerivativeSetupHO = typename setup_t::DerivativeSetupHO;
    constexpr int QFDIM = deduce_qf_dim<qfunc_t, inputs_t, outputs_t>();
    return DispatchHOKernelByDim<DerivativeSetupHO, QFDIM>(dim, q1d);

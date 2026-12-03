@@ -77,9 +77,28 @@ struct LocalQFBackend
       outputs_t outputs,
       size_t qp_cache_slot)
    {
+      return MakeDerivativeSetup<Derivatives<derivative_id>>(
+                ctx, qfunc, inputs, outputs, {qp_cache_slot});
+   }
+
+   /// The setup of the derivatives @a derivative_ids_t, a Derivatives<> list,
+   /// into the qp caches @a qp_cache_slots.
+   template<
+      typename derivative_ids_t,
+      typename entity_t,
+      typename qfunc_t,
+      typename inputs_t,
+      typename outputs_t>
+   static auto MakeDerivativeSetup(
+      const IntegratorContext<entity_t> &ctx,
+      const qfunc_t &qfunc,
+      inputs_t inputs,
+      outputs_t outputs,
+      const std::vector<size_t> &qp_cache_slots)
+   {
       return LocalQFImpl::DerivativeSetup<
-             derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>(ctx, qfunc, inputs,
-                                                                    outputs, qp_cache_slot);
+             derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>(
+                ctx, qfunc, inputs, outputs, qp_cache_slots);
    }
 
    template<
@@ -192,11 +211,12 @@ inline void AddDerivativeAction()
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-template<int DIM, int Q1D, int DID, typename QT, typename IT, typename OT,
-         typename ET>
+/// The setup of the derivatives @a DIDS, a Derivatives<> list.
+template<int DIM, int Q1D, typename DIDS, typename QT, typename IT,
+         typename OT, typename ET>
 inline void AddDerivativeSetup()
 {
-   using ker = LocalQFImpl::DerivativeSetup<DID, QT, IT, OT, ET>;
+   using ker = LocalQFImpl::DerivativeSetup<DIDS, QT, IT, OT, ET>;
    if constexpr (Q1D <= 8)
    {
       ker::DerivativeSetupLO::template Specialization<DIM, Q1D>::Add();
@@ -205,6 +225,13 @@ inline void AddDerivativeSetup()
    {
       ker::DerivativeSetupHO::template Specialization<DIM, Q1D>::Add();
    }
+}
+
+template<int DIM, int Q1D, int DID, typename QT, typename IT, typename OT,
+         typename ET>
+inline void AddDerivativeSetup()
+{
+   AddDerivativeSetup<DIM, Q1D, Derivatives<DID>, QT, IT, OT, ET>();
 }
 
 // ────────────────────────────────────────────────────────────────────────────

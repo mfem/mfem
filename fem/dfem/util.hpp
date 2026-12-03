@@ -68,6 +68,13 @@ constexpr auto to_array(const std::tuple<Ts...>& tuple)
    return std::apply(get_array, tuple);
 }
 
+template<typename T, T... values>
+constexpr std::array<T, sizeof...(values)> to_array(
+   std::integer_sequence<T, values...>)
+{
+   return {{values...}};
+}
+
 namespace detail
 {
 
