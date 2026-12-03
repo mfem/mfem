@@ -158,9 +158,6 @@ class DerivativeSetup
    const FieldMetadata<n_inputs> in_data;
    // Jacobian cache metadata
    const int output_size_on_qp;
-   const int trial_vdim;
-   const int total_trial_op_dim;
-   const int residual_size_on_qp;
    // other constants
    const int dim, ne, nq, q1d;
 
@@ -184,13 +181,6 @@ public:
       { s += get<o>(outputs).size_on_qp; });
       return s;
    }()),
-   trial_vdim(compute_trial_vdim(inputs, derivative_id)),
-   total_trial_op_dim(compute_total_trial_op_dim(
-                         inputs,
-                         compute_input_is_dependent(inputs, derivative_id),
-                         get_input_size_on_qp(
-                            inputs, std::make_index_sequence<n_inputs> {}))),
-   residual_size_on_qp(output_size_on_qp * trial_vdim * total_trial_op_dim),
    dim(GetEntityDimension<entity_t>(ctx.mesh)), ne(ctx.nentities),
    nq(ctx.ir.GetNPoints()),
    q1d(tensor_1d_size(nq, dim))
@@ -204,6 +194,8 @@ public:
    void operator()(const std::vector<Vector *> &xe,
                    std::vector<Vector> &qp_caches)
    {
+      const int residual_size_on_qp =
+         output_size_on_qp * Layout::StaticCacheColumns();
       Vector &qp_cache = qp_caches[qp_cache_slot];
       qp_cache.SetSize(ne * nq * residual_size_on_qp);
       qp_cache.UseDevice(true);
@@ -242,9 +234,6 @@ public:
                    qfunc,
                    // inputs
                    in_data,
-                   // outputs / cache metadata
-                   trial_vdim,
-                   total_trial_op_dim,
                    // vectors
                    xe,
                    cache_tensor,
@@ -258,9 +247,6 @@ public:
    derivative_setup_callback(const IntegratorContext<entity_t> &ctx,
                              qfunc_t &qfunc,
                              const FieldMetadata<n_inputs> &in,
-                             // outputs / cache metadata
-                             const int trial_vdim,
-                             const int total_trial_op_dim,
                              const std::vector<Vector *> &xe,
                              DeviceTensor<3, real_t> &cache_tensor,
                              // fallback arguments
@@ -270,13 +256,9 @@ public:
                   "Dimension mismatch");
       if (ctx.marked_entities.Size() == 0) { return; }
 
-      MFEM_VERIFY(Layout::StaticCacheColumns() == trial_vdim * total_trial_op_dim,
-                  "DerivativeSetup: derivative cache row width mismatch");
-
       static constexpr int DIM = backend_t::DIM;
       static constexpr auto MQ1 = T_Q1D ? T_Q1D : backend_t::MQ1;
       static constexpr auto MTPB = backend_t::MAX_THREADS_PER_BLOCK();
-
 
       // --------------------------------------------------
       // INPUTS: XE, 3(max DIM) + 1(VDIM) + 1(number of elements)
