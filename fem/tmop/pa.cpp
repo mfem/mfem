@@ -346,10 +346,22 @@ void TMOP_Integrator::AssemblePA_AdaptLim()
    bool all_const = true;
    for (int c = 0; c < PA.nal; c++)
    {
-      if (!dynamic_cast<ConstantCoefficient *>(adapt_lim_coeff[c]))
+      auto cc = dynamic_cast<ConstantCoefficient *>(adapt_lim_coeff[c]);
+      auto gfc = dynamic_cast<GridFunctionCoefficient *>(adapt_lim_coeff[c]);
+      MFEM_VERIFY(cc || gfc,
+                  "Adaptive limiting PA: only ConstantCoefficients or "
+                  "GridFunctionCoefficients are supported.");
+      if (gfc)
       {
+         const GridFunction *gf = gfc->GetGridFunction();
+         const FiniteElementSpace *gf_fes = gf ? gf->FESpace() : nullptr;
+         MFEM_VERIFY(gf_fes && gf_fes->GetVDim() == 1,
+                     "Adaptive limiting PA: GridFunctionCoefficients must use "
+                     "scalar GridFunctions.");
+         MFEM_VERIFY(gf_fes->GetMesh() == PA.fes->GetMesh(),
+                     "Adaptive limiting PA: GridFunctionCoefficients must use "
+                     "GridFunctions on the same Mesh as the TMOP FE space.");
          all_const = false;
-         break;
       }
    }
    PA.ALC.UseDevice(true);
