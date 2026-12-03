@@ -354,6 +354,26 @@ std::vector<DerivativeOperator *> DifferentiableOperator::MapSlotOwners(
    return slot_owner;
 }
 
+namespace
+{
+/// Flag in @a requested each of the @a slots of a fused callback that has an
+/// owner in @a slot_owner, i.e. whose derivative was requested, and return
+/// how many are flagged.
+int FlagRequested(const std::vector<size_t> &slots,
+                  const std::vector<DerivativeOperator *> &slot_owner,
+                  std::vector<bool> &requested)
+{
+   requested.resize(slots.size());
+   int num_requested = 0;
+   for (size_t d = 0; d < slots.size(); d++)
+   {
+      requested[d] = slot_owner[slots[d]] != nullptr;
+      num_requested += requested[d];
+   }
+   return num_requested;
+}
+}
+
 void DifferentiableOperator::FillFusedQpCaches(
    const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
    const MultiVector &x)
@@ -401,14 +421,8 @@ void DifferentiableOperator::FillFusedQpCaches(
          // Flag the requested derivatives. With fewer than two, skip the
          // fused setup and their slots keep their owners and 3c fills them.
          const auto &slots = cbs.fused_cache_slots[integ];
-         std::vector<bool> requested(slots.size());
-         int num_requested = 0;
-         for (size_t d = 0; d < slots.size(); d++)
-         {
-            requested[d] = slot_owner[slots[d]] != nullptr;
-            num_requested += requested[d];
-         }
-         if (num_requested < 2) { continue; }
+         std::vector<bool> requested;
+         if (FlagRequested(slots, slot_owner, requested) < 2) { continue; }
 
          // Take their caches from the pool so the fused setup can fill them.
          for (size_t d = 0; d < slots.size(); d++)
