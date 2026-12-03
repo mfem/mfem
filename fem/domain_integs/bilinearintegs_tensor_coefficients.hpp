@@ -6,7 +6,7 @@
 /// These adapters expand to ordinary dense MFEM matrix coefficients during
 /// evaluation for EA; PA can project the borrowed factors without expansion.
 
-#include <mfem.hpp>
+#include "../coefficient.hpp"
 
 #include <algorithm>
 #include <cmath>

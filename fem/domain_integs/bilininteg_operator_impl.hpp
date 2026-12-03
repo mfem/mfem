@@ -5,7 +5,7 @@
 /// Coefficient projection, geometric pullbacks, and quadrature assembly for
 /// BilinearFormOperator.
 
-#include "bilininteg_operator.hpp"
+#include "bilininteg_operator_decl.hpp"
 
 namespace mfem {
 
@@ -151,7 +151,7 @@ BlfFieldDescriptor<Dims, FieldOperator, Map, VDim, OutOfPlane>::Pullback(
 } // namespace internal
 
 template <int Flags, int Dims>
-typename BlfGeometryFactors<Flags, Dims>::DeviceView BlfGeometryFactors<Flags, Dims>::Prepare(mfem::Mesh &mesh,
+typename internal::BlfGeometryFactors<Flags, Dims>::DeviceView internal::BlfGeometryFactors<Flags, Dims>::Prepare(mfem::Mesh &mesh,
                      const mfem::IntegrationRule &integration_rule,
                      bool use_device) {
   MFEM_VERIFY(mesh.Dimension() == Dims,
@@ -360,7 +360,7 @@ typename BilinearFormOperator<ReferenceDimensions, TrialOperator, TrialMap,
   const int space_dimensions = trial_space.GetMesh()->SpaceDimension();
   VerifyCoefficientDimensions(space_dimensions);
 
-  BlfCoefficientStorage::DeviceView coefficient_view{nullptr, 0, 0, true};
+  internal::BlfCoefficientStorage::DeviceView coefficient_view{nullptr, 0, 0, true};
   if constexpr (CoefficientKind == BlfCoefficient::Scalar) {
     coefficient_view = coefficient_storage.Prepare(
         *scalar_coefficient, trial_space, integration_rule, use_device,
@@ -491,8 +491,8 @@ typename BilinearFormOperator<ReferenceDimensions, TrialOperator, TrialMap,
                   test_space.GetVDim() == TestVDim,
               "PA spaces must match the declared operation");
   VerifyCoefficientDimensions(trial_space.GetMesh()->SpaceDimension());
-  BlfCoefficientStorage::DeviceView first{nullptr, 0, 0, true};
-  BlfCoefficientStorage::DeviceView second{nullptr, 0, 0, true};
+  internal::BlfCoefficientStorage::DeviceView first{nullptr, 0, 0, true};
+  internal::BlfCoefficientStorage::DeviceView second{nullptr, 0, 0, true};
   int rows = 0;
   bool diagonal = false;
   bool identity = false;
@@ -568,7 +568,7 @@ void BilinearFormOperator<ReferenceDimensions, TrialOperator, TrialMap,
   if constexpr (NeedsDeterminant) {
     determinant = transformation.Weight();
   }
-  typename BlfGeometryFactors<GeometryFlags, Dims>::DeviceView geometry{
+  typename internal::BlfGeometryFactors<GeometryFlags, Dims>::DeviceView geometry{
       nullptr, jacobian, NeedsDeterminant ? &determinant : nullptr, 1,
       transformation.GetSpaceDim()};
   PreparedQData prepared{

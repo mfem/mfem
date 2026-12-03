@@ -1,7 +1,7 @@
 #ifndef PARALLEL_WRAPPERS_HPP
 #define PARALLEL_WRAPPERS_HPP
 
-#include <mfem.hpp>
+#include "../../general/forall.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -211,6 +211,8 @@ forall_nested_global_workspace_size(int N, int max_concurrent_blocks,
          forall_nested_workspace_stride(workspace_nbytes);
 }
 
+namespace internal {
+
 template <class F>
 void serial_runner(F &&func, int N, int workspace_nbytes,
                    char *global_workspace = nullptr,
@@ -330,6 +332,8 @@ void raja_gpu_nested_runner(F func, int N, int bx, int by, int bz,
 }
 #endif
 
+} // namespace internal
+
 /// Hierarchical nested parallel for over N. The provided functor is given a
 /// range [Nstart, Nstop) over which they are responsible for performing a local
 /// serial loop over.
@@ -358,7 +362,7 @@ void forall_nested_launch_bounds(FH &&host_func, FD &&dev_func, int N, int bx,
     if (allow_device) {
 #if defined(MFEM_USE_RAJA) && defined(RAJA_ENABLE_CUDA) && defined(__CUDACC__)
       if (mfem::Device::Allows(mfem::Backend::RAJA_CUDA)) {
-        raja_gpu_nested_runner<cuda_launch_bounds_policy<LB>>(
+        internal::raja_gpu_nested_runner<cuda_launch_bounds_policy<LB>>(
             std::forward<FD>(dev_func), N, bx, by, bz, max_concurrent_blocks,
             smem_nbytes, global_workspace, global_stride);
         return;
@@ -366,7 +370,7 @@ void forall_nested_launch_bounds(FH &&host_func, FD &&dev_func, int N, int bx,
 #endif
 #if defined(MFEM_USE_RAJA) && defined(RAJA_ENABLE_HIP) && defined(__HIP__)
       if (mfem::Device::Allows(mfem::Backend::RAJA_HIP)) {
-        raja_gpu_nested_runner<hip_launch_bounds_policy<LB>>(
+        internal::raja_gpu_nested_runner<hip_launch_bounds_policy<LB>>(
             std::forward<FD>(dev_func), N, bx, by, bz, max_concurrent_blocks,
             smem_nbytes, global_workspace, global_stride);
         return;
@@ -378,12 +382,12 @@ void forall_nested_launch_bounds(FH &&host_func, FD &&dev_func, int N, int bx,
         // compute Nmult
         int Nmult = (N + max_concurrent_blocks - 1) / max_concurrent_blocks;
         if (global_workspace) {
-          gpu_global_runner<LB>
+          internal::gpu_global_runner<LB>
               <<<max_concurrent_blocks, dim3(bx, by, bz), 0, 0>>>(
                   std::forward<FD>(dev_func), N, Nmult, global_workspace,
                   global_stride);
         } else {
-          gpu_shared_runner<LB>
+          internal::gpu_shared_runner<LB>
               <<<max_concurrent_blocks, dim3(bx, by, bz), smem_nbytes, 0>>>(
                   std::forward<FD>(dev_func), N, Nmult);
         }
@@ -394,7 +398,7 @@ void forall_nested_launch_bounds(FH &&host_func, FD &&dev_func, int N, int bx,
       if (mfem::Device::Allows(mfem::Backend::RAJA_OMP)) {
         const int blocks =
             std::min({N, max_concurrent_blocks, omp_get_max_threads()});
-        raja_host_nested_runner<RAJA::omp_parallel_for_exec>(
+        internal::raja_host_nested_runner<RAJA::omp_parallel_for_exec>(
             std::forward<FH>(host_func), N, blocks, smem_nbytes,
             global_workspace, global_stride);
         return;
@@ -402,21 +406,21 @@ void forall_nested_launch_bounds(FH &&host_func, FD &&dev_func, int N, int bx,
 #endif
 #if defined(MFEM_USE_OPENMP) && defined(_OPENMP)
       if (mfem::Device::Allows(mfem::Backend::OMP)) {
-        openmp_runner(std::forward<FH>(host_func), N, max_concurrent_blocks,
+        internal::openmp_runner(std::forward<FH>(host_func), N, max_concurrent_blocks,
                       smem_nbytes, global_workspace, global_stride);
         return;
       }
 #endif
 #ifdef MFEM_USE_RAJA
       if (mfem::Device::Allows(mfem::Backend::RAJA_CPU)) {
-        raja_host_nested_runner<RAJA::seq_exec>(
+        internal::raja_host_nested_runner<RAJA::seq_exec>(
             std::forward<FH>(host_func), N, 1, smem_nbytes,
             global_workspace, global_stride);
         return;
       }
 #endif
     }
-    serial_runner(std::forward<FH>(host_func), N, smem_nbytes, global_workspace,
+    internal::serial_runner(std::forward<FH>(host_func), N, smem_nbytes, global_workspace,
                   global_stride);
   }
 }
@@ -443,7 +447,7 @@ void forall_nested(FH &&host_func, FD &&dev_func, int N, int bx, int by, int bz,
     if (allow_device) {
 #if defined(MFEM_USE_RAJA) && defined(RAJA_ENABLE_CUDA) && defined(__CUDACC__)
       if (mfem::Device::Allows(mfem::Backend::RAJA_CUDA)) {
-        raja_gpu_nested_runner<cuda_launch_policy>(
+        internal::raja_gpu_nested_runner<cuda_launch_policy>(
             std::forward<FD>(dev_func), N, bx, by, bz, max_concurrent_blocks,
             smem_nbytes, global_workspace, global_stride);
         return;
@@ -451,7 +455,7 @@ void forall_nested(FH &&host_func, FD &&dev_func, int N, int bx, int by, int bz,
 #endif
 #if defined(MFEM_USE_RAJA) && defined(RAJA_ENABLE_HIP) && defined(__HIP__)
       if (mfem::Device::Allows(mfem::Backend::RAJA_HIP)) {
-        raja_gpu_nested_runner<hip_launch_policy>(
+        internal::raja_gpu_nested_runner<hip_launch_policy>(
             std::forward<FD>(dev_func), N, bx, by, bz, max_concurrent_blocks,
             smem_nbytes, global_workspace, global_stride);
         return;
@@ -463,11 +467,11 @@ void forall_nested(FH &&host_func, FD &&dev_func, int N, int bx, int by, int bz,
         const int Nmult =
             (N + max_concurrent_blocks - 1) / max_concurrent_blocks;
         if (global_workspace) {
-          gpu_global_runner<<<max_concurrent_blocks, dim3(bx, by, bz), 0, 0>>>(
+          internal::gpu_global_runner<<<max_concurrent_blocks, dim3(bx, by, bz), 0, 0>>>(
               std::forward<FD>(dev_func), N, Nmult, global_workspace,
               global_stride);
         } else {
-          gpu_shared_runner<<<max_concurrent_blocks, dim3(bx, by, bz),
+          internal::gpu_shared_runner<<<max_concurrent_blocks, dim3(bx, by, bz),
                               smem_nbytes, 0>>>(std::forward<FD>(dev_func), N,
                                                Nmult);
         }
@@ -478,7 +482,7 @@ void forall_nested(FH &&host_func, FD &&dev_func, int N, int bx, int by, int bz,
       if (mfem::Device::Allows(mfem::Backend::RAJA_OMP)) {
         const int blocks =
             std::min({N, max_concurrent_blocks, omp_get_max_threads()});
-        raja_host_nested_runner<RAJA::omp_parallel_for_exec>(
+        internal::raja_host_nested_runner<RAJA::omp_parallel_for_exec>(
             std::forward<FH>(host_func), N, blocks, smem_nbytes,
             global_workspace, global_stride);
         return;
@@ -486,21 +490,21 @@ void forall_nested(FH &&host_func, FD &&dev_func, int N, int bx, int by, int bz,
 #endif
 #if defined(MFEM_USE_OPENMP) && defined(_OPENMP)
       if (mfem::Device::Allows(mfem::Backend::OMP)) {
-        openmp_runner(std::forward<FH>(host_func), N, max_concurrent_blocks,
+        internal::openmp_runner(std::forward<FH>(host_func), N, max_concurrent_blocks,
                       smem_nbytes, global_workspace, global_stride);
         return;
       }
 #endif
 #ifdef MFEM_USE_RAJA
       if (mfem::Device::Allows(mfem::Backend::RAJA_CPU)) {
-        raja_host_nested_runner<RAJA::seq_exec>(
+        internal::raja_host_nested_runner<RAJA::seq_exec>(
             std::forward<FH>(host_func), N, 1, smem_nbytes,
             global_workspace, global_stride);
         return;
       }
 #endif
     }
-    serial_runner(std::forward<FH>(host_func), N, smem_nbytes, global_workspace,
+    internal::serial_runner(std::forward<FH>(host_func), N, smem_nbytes, global_workspace,
                   global_stride);
   }
 }
