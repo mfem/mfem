@@ -175,19 +175,7 @@ int main(int argc, char *argv[])
    args.AddOption(&use_new_mesh, "-new-mesh", "--use-new-mesh",
                   "-updated-mesh", "--use-updated-mesh",
                   "Whether to use a new or updated MFEM mesh at each timestep");
-   args.Parse();
-   if (!args.Good())
-   {
-      if (Mpi::Root())
-      {
-         args.PrintUsage(std::cout);
-      }
-      return 1;
-   }
-   if (Mpi::Root())
-   {
-      args.PrintOptions(std::cout);
-   }
+   args.ParseCheck(mfem::out);
 
    // Initialize SAMRAI with global communicator specified by MFEM
    SAMRAI::tbox::SAMRAI_MPI::init(mfem::GetGlobalMPI_Comm());
@@ -240,6 +228,10 @@ int main(int argc, char *argv[])
    SAMRAICouplingManager coupling_manager(
       samrai_time_integrator->getPatchHierarchy());
 
+   // Create a field reconstructor for higher-order FE representations
+   Reconstructor reconstructor(
+      samrai_time_integrator->getPatchHierarchy()->getMPI().getCommunicator());
+
    // Transfer initial SAMRAI state (cell averages) to an MFEM grid function
    // (piecewise-constant representation)
    std::unique_ptr<ParGridFunction> uavg_gf;
@@ -263,7 +255,7 @@ int main(int argc, char *argv[])
       std::cout << "Number of initial MFEM temperature unknowns: "
                 << u_fespace->GlobalTrueVSize() << std::endl;
    }
-   reconstructH1Field(*uavg_gf, *u_gf);
+   reconstructor.reconstruct(*uavg_gf, *u_gf, Reconstructor::UNCONSTRAINED);
 
    // Set up the MFEM diffusion operator and time integrator.
    std::unique_ptr<ConductionOperator> conduction;
@@ -340,7 +332,7 @@ int main(int argc, char *argv[])
                                                        coupling_manager.TransferToMFEM(samrai_position_id, {}, {samrai_state_id});
          uavg_gf = std::move(gfs[0]);
       }
-      reconstructH1Field(*uavg_gf, *u_gf);
+      reconstructor.reconstruct(*uavg_gf, *u_gf, Reconstructor::UNCONSTRAINED);
       std::tie(conduction, mfem_ode_solver) =
          createConductionODESolver(u_fespace.get(), kappa, ode_solver_type,
                                    solve_implicit_state);

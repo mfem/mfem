@@ -24,6 +24,10 @@ public:
    /// Boundary attribute identifiers.
    enum BDR_ATTRIBUTE {Ylower=1, Xupper=2, Yupper=3, Xlower=4};
 
+   /// Disallow copying (or moving) via construction or assignment
+   SAMRAICouplingManager(const SAMRAICouplingManager&) = delete;
+   SAMRAICouplingManager& operator=(const SAMRAICouplingManager&) = delete;
+
    /// @brief Construct a manager and create the initial MFEM mesh.
    /// @param hierarchy SAMRAI patch hierarchy that the manager will mirror.
    SAMRAICouplingManager(std::shared_ptr<SAMRAI::hier::PatchHierarchy> hierarchy);
