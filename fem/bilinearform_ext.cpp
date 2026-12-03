@@ -994,9 +994,6 @@ void EABilinearFormExtension::MultInternal(const Vector &x, Vector &y,
                                            const bool useTranspose,
                                            const bool useAbs) const
 {
-   auto elemRest = dynamic_cast<const ElementRestriction*>(elem_restrict);
-   MFEM_ASSERT(useAbs?(elemRest!=nullptr):true,
-               "elem_restrict is not ElementRestriction*!")
    // Apply the Element Restriction
    const bool useRestrict = !DeviceCanUseCeed() && elem_restrict;
    if (!useRestrict)
@@ -1006,7 +1003,7 @@ void EABilinearFormExtension::MultInternal(const Vector &x, Vector &y,
    }
    else if (useAbs)
    {
-      elemRest->AbsMult(x, localX);
+      elem_restrict->AbsMult(x, localX);
       localY = 0.0;
    }
    else
@@ -1059,7 +1056,7 @@ void EABilinearFormExtension::MultInternal(const Vector &x, Vector &y,
       {
          if (useAbs)
          {
-            elemRest->AbsMultTranspose(localY, y);
+            elem_restrict->AbsMultTranspose(localY, y);
          }
          else
          {
