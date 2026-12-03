@@ -335,17 +335,10 @@ void DifferentiableOperator::GetSecondDerivatives(
    FillFusedQpCaches(derivatives, n, x);
 }
 
-void DifferentiableOperator::FillFusedQpCaches(
-   const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
-   const MultiVector &x)
+std::vector<DerivativeOperator *> DifferentiableOperator::MapSlotOwners(
+   const std::shared_ptr<DerivativeOperator> *derivatives,
+   const size_t n) const
 {
-   const bool lvector_mode = mult_level == MultLevel::LVECTOR;
-
-   // 1. Prolong the state once.
-   prolongation(infds, x, infields_l, lvector_mode);
-
-   // 2. Map each cache slot of the requested derivatives to the derivative
-   // operator that owns it.
    std::vector<DerivativeOperator *> slot_owner(qp_cache_pool->NumSlots(),
                                                 nullptr);
    for (size_t i = 0; i < n; i++)
@@ -358,6 +351,21 @@ void DifferentiableOperator::FillFusedQpCaches(
          }
       }
    }
+   return slot_owner;
+}
+
+void DifferentiableOperator::FillFusedQpCaches(
+   const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
+   const MultiVector &x)
+{
+   const bool lvector_mode = mult_level == MultLevel::LVECTOR;
+
+   // 1. Prolong the state once.
+   prolongation(infds, x, infields_l, lvector_mode);
+
+   // 2. Map each cache slot of the requested derivatives to the derivative
+   // operator that owns it.
+   std::vector<DerivativeOperator *> slot_owner = MapSlotOwners(derivatives, n);
 
    // Every cache is taken from the pool and ends up in its owner's
    // qp_caches. A per-derivative setup fills it there in place. A fused setup

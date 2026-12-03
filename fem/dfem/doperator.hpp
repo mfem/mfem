@@ -1236,7 +1236,8 @@ public:
    }
 
 private:
-   /// DifferentiableOperator::FillFusedQpCaches() fills the qp caches.
+   /// DifferentiableOperator::FillFusedQpCaches() fills the qp caches and
+   /// DifferentiableOperator::MapSlotOwners() maps them to their owners.
    friend class DifferentiableOperator;
 
    /// The single non-null row block of @a blocks, for the scalar Assemble
@@ -1946,6 +1947,12 @@ private:
                              const size_t n, const MultiVector &x,
                              const bool use_cached_setup,
                              std::shared_ptr<DerivativeOperator> *derivatives);
+
+   /// The derivative operator of the @a n @a derivatives that owns each slot
+   /// of the QpCachePool, nullptr for the slots none of them owns.
+   std::vector<DerivativeOperator *> MapSlotOwners(
+      const std::shared_ptr<DerivativeOperator> *derivatives,
+      const size_t n) const;
 
    /// @brief DerivativeOperator::EnsureQpCache() for the @a n stateless
    /// @a derivatives at the state @a x. The state is prolonged into
