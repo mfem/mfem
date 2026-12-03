@@ -20,8 +20,10 @@
 namespace mfem::future::LocalQFImpl
 {
 
-// Cached transposed Jacobian apply: Jᵀ·w from the qp_cache
-template<int derivative_id,
+// Cached transposed Jacobian apply: Jᵀ·w from the qp_cache, for each
+// derivative of the Derivatives<> list @a derivative_ids_t. The cotangent w is
+// restricted and interpolated once, and shared by all the derivatives.
+template<typename derivative_ids_t,
          typename qfunc_t,
          typename inputs_t,
          typename outputs_t,
@@ -43,7 +45,11 @@ class DerivativeApplyTranspose
    static_assert(n_inputs + n_outputs == tuple_size<qf_param_ts>::value,
                  "LocalQF: q-function arity must match inputs + outputs");
 
-   // Input tuple slot referencing the derivative field (compile-time)
+   static constexpr auto ids = to_array(derivative_ids_t {});
+   static constexpr std::size_t n_ids = ids.size();
+
+   // Input tuple slot referencing the field of derivative d (compile-time)
+   template <std::size_t d>
    static constexpr size_t deriv_input_idx_ct = []() constexpr
    {
       size_t idx = SIZE_MAX;
@@ -51,33 +57,33 @@ class DerivativeApplyTranspose
       {
          constexpr size_t i = ic.value;
          using FOP = tuple_element_t<i, inputs_t>;
-         if (FOP::GetFieldId() == derivative_id) { idx = i; }
+         if (FOP::GetFieldId() == ids[d]) { idx = i; }
       });
       return idx;
    }();
-   static_assert(deriv_input_idx_ct < n_inputs,
-                 "DerivativeApplyTranspose: derivative input slot not found");
 
-   using Layout = QpCacheLayout<derivative_id, qfunc_t, inputs_t, outputs_t>;
+   template <std::size_t d>
+   using Layout = QpCacheLayout<ids[d], qfunc_t, inputs_t, outputs_t>;
 
-   /// Trial register bank: only the dependent input slots are materialized.
-   template <typename backend_t, int MQ1, std::size_t... Is>
+   /// Trial register bank of derivative d: only its dependent input slots are
+   /// materialized.
+   template <typename backend_t, int MQ1, std::size_t d, std::size_t... Is>
    static auto trial_bank_type(std::index_sequence<Is...>)
    -> masked_input_args_reg_t<backend_t, qfunc_t, MQ1,
-   Layout::template StaticInputDep<Is>()...>;
+   Layout<d>::template StaticInputDep<Is>()...>;
+
+   /// The qp cache of each derivative, nullptr if it is not requested.
+   using caches_t = std::array<const Vector *, n_ids>;
 
    const inputs_t inputs;
    const outputs_t outputs;
    const IntegratorContext<entity_t> ctx;
-   const size_t qp_cache_slot; // Jacobian cache from DerivativeSetup
+   const std::vector<size_t> qp_cache_slots; // Jacobian caches from DerivativeSetup
    // inputs/outputs: dtq, idx, B, G, d1d, q1d, vdim
    const FieldMetadata<n_inputs> in_data; // trial / derivative fields
    const FieldMetadata<n_outputs> out_data; // test / cotangent fields
    // Jacobian cache metadata
    const int output_size_on_qp;
-   const int trial_vdim;
-   const int total_trial_op_dim;
-   const int residual_size_on_qp;
    // other constants
    const int dim, ne, nq, q1d;
    // output cotangent restriction workspace (blocked by element)
@@ -95,8 +101,8 @@ public:
                             qfunc_t /*qfunc*/,
                             inputs_t inputs,
                             outputs_t outputs,
-                            size_t qp_cache_slot):
-      inputs(inputs), outputs(outputs), ctx(ctx), qp_cache_slot(qp_cache_slot),
+                            const std::vector<size_t> &qp_cache_slots):
+      inputs(inputs), outputs(outputs), ctx(ctx), qp_cache_slots(qp_cache_slots),
       in_data(MakeFieldMetadata(ctx, inputs, ctx.infds)),
       out_data(MakeFieldMetadata(ctx, outputs, ctx.outfds)),
       output_size_on_qp(
@@ -107,13 +113,6 @@ public:
       { s += get<o>(outputs).size_on_qp; });
       return s;
    }()),
-   trial_vdim(compute_trial_vdim(inputs, derivative_id)),
-   total_trial_op_dim(compute_total_trial_op_dim(
-                         inputs,
-                         compute_input_is_dependent(inputs, derivative_id),
-                         get_input_size_on_qp(
-                            inputs, std::make_index_sequence<n_inputs> {}))),
-   residual_size_on_qp(output_size_on_qp * trial_vdim * total_trial_op_dim),
    dim(GetEntityDimension<entity_t>(ctx.mesh)), ne(ctx.nentities),
    nq(ctx.ir.GetNPoints()),
    q1d(tensor_1d_size(nq, dim)), out_elem_dof_size{}
@@ -144,32 +143,58 @@ public:
    { return kernel_tile_size(q1d, in_data.d1ds(), out_data.d1ds()); }
 
    template<typename Backend>
-   void run_kernels(std::vector<Vector *> &ye, const Vector &qp_cache) const
+   void run_kernels(std::vector<Vector *> &ye, const caches_t &caches) const
    {
       Backend::Run(dim,
                    tile_size(),
                    ctx,
-                   qp_cache,
+                   caches,
                    dir_out_e,
                    // inputs (integration target metadata)
                    in_data,
                    // outputs (direction interpolation metadata)
                    out_data,
-                   trial_vdim,
-                   total_trial_op_dim,
-                   residual_size_on_qp,
+                   output_size_on_qp,
                    ye,
                    // fallback arguments
                    q1d);
    }
 
    //////////////////////////////////////////////////////////////////
+   /// All the derivatives, with the caches of one derivative operator.
    void operator()(const std::vector<Vector *> & /*xe*/,
                    const std::vector<Vector *> &direction_l,
                    std::vector<Vector *> &ye,
                    const std::vector<Vector> &qp_caches) const
    {
-      const Vector &qp_cache = qp_caches[qp_cache_slot];
+      caches_t caches;
+      for (size_t d = 0; d < n_ids; d++)
+      {
+         caches[d] = &qp_caches[qp_cache_slots[d]];
+      }
+      apply(direction_l, ye, caches);
+   }
+
+   /// The derivatives whose flag in @a requested is set, with the caches
+   /// @a qp_caches indexed by slot, which may belong to different
+   /// derivative operators.
+   void operator()(const std::vector<Vector *> &direction_l,
+                   const std::vector<Vector *> &qp_caches,
+                   std::vector<Vector *> &ye,
+                   const std::vector<bool> &requested) const
+   {
+      MFEM_ASSERT(requested.size() == n_ids, "one flag per derivative");
+      caches_t caches;
+      for (size_t d = 0; d < n_ids; d++)
+      {
+         caches[d] = requested[d] ? qp_caches[qp_cache_slots[d]] : nullptr;
+      }
+      apply(direction_l, ye, caches);
+   }
+
+   void apply(const std::vector<Vector *> &direction_l,
+              std::vector<Vector *> &ye, const caches_t &caches) const
+   {
       if (ctx.marked_entities.Size() == 0) { return; }
 
       // Restrict output cotangent from L-vectors into element layout
@@ -191,11 +216,11 @@ public:
 
       if (tile_size() <= LocalQFLOBackendMQ1())
       {
-         run_kernels<DerivativeApplyTransposeLO>(ye, qp_cache);
+         run_kernels<DerivativeApplyTransposeLO>(ye, caches);
       }
       else if (tile_size() <= LocalQFHOBackendMQ1())
       {
-         run_kernels<DerivativeApplyTransposeHO>(ye, qp_cache);
+         run_kernels<DerivativeApplyTransposeHO>(ye, caches);
       }
       else
       {
@@ -207,15 +232,13 @@ public:
    template<typename backend_t = LocalQFLOBackend<3>, int T_Q1D = 0>
    static void derivative_apply_transpose_callback(
       const IntegratorContext<entity_t> &ctx,
-      const Vector &qp_cache,
+      const caches_t &qp_caches,
       const Vector &dir_e, // restricted, concatenated output cotangents
       // inputs (integration target metadata)
       const FieldMetadata<n_inputs> &in,
       // outputs (direction interpolation metadata)
       const FieldMetadata<n_outputs> &out,
-      const int trial_vdim,
-      const int total_trial_op_dim,
-      const int residual_size_on_qp,
+      const int output_size_on_qp,
       std::vector<Vector *> &ye,
       // fallback arguments
       const int q1d)
@@ -223,9 +246,6 @@ public:
       MFEM_VERIFY(backend_t::DIM == GetEntityDimension<entity_t>(ctx.mesh),
                   "Dimension mismatch");
       if (ctx.marked_entities.Size() == 0) { return; }
-
-      MFEM_VERIFY(Layout::StaticCacheColumns() == trial_vdim * total_trial_op_dim,
-                  "DerivativeApplyTranspose: derivative cache row width mismatch");
 
       static constexpr int DIM = backend_t::DIM;
       static constexpr auto MQ1 = T_Q1D ? T_Q1D : backend_t::MQ1;
@@ -236,18 +256,35 @@ public:
 
       // --------------------------------------------------
       // DIRECTION (test cotangent): out_XE_dir, concatenated per output
-      // DERIVATIVE TRIAL FIELD: ye_XE (accumulates Jᵀ w)
+      // DERIVATIVE TRIAL FIELDS: ye_XEs (accumulate Jᵀ w), one per
+      // derivative, with its cache
       // --------------------------------------------------
       const auto out_XE_dir = CotangentViews<DIM, outputs_t>(ctx, dir_e, out);
-      constexpr size_t t = deriv_input_idx_ct;
-      using trial_fop_t = tuple_element_t<t, inputs_t>;
-      const int ye_size = ESize<DIM, trial_fop_t>(in, t, ne);
-      Vector &trial_e = *ye[in.idx[t]];
-      MFEM_VERIFY(trial_e.Size() == ye_size, "Size mismatch");
-      auto ye_XE = ReshapeE<DIM, trial_fop_t>(trial_e.ReadWrite(), in, t, ne);
+      std::array<bool, n_ids> requested;
+      std::array<DeviceTensor<5, real_t>, n_ids> ye_XEs;
+      std::array<DeviceTensor<3, const real_t>, n_ids> cache_tensors;
+      for_constexpr_host<n_ids>([&](auto dc)
+      {
+         constexpr size_t d = dc.value;
+         requested[d] = qp_caches[d] != nullptr;
+         if (!requested[d]) { return; }
 
-      auto cache_tensor = DeviceTensor<3, const real_t>(
-                             qp_cache.Read(), nq, residual_size_on_qp, ne);
+         constexpr size_t t = deriv_input_idx_ct<d>;
+         static_assert(t < n_inputs,
+                       "DerivativeApplyTranspose: derivative input slot not found");
+         using trial_fop_t = tuple_element_t<t, inputs_t>;
+         const int ye_size = ESize<DIM, trial_fop_t>(in, t, ne);
+         Vector &trial_e = *ye[in.idx[t]];
+         MFEM_VERIFY(trial_e.Size() == ye_size, "Size mismatch");
+         ye_XEs[d] = ReshapeE<DIM, trial_fop_t>(trial_e.ReadWrite(), in, t, ne);
+
+         const int residual_size_on_qp =
+            output_size_on_qp * Layout<d>::StaticCacheColumns();
+         MFEM_VERIFY(qp_caches[d]->Size() == ne * nq * residual_size_on_qp,
+                     "DerivativeApplyTranspose: derivative cache size mismatch");
+         cache_tensors[d] = DeviceTensor<3, const real_t>(
+                               qp_caches[d]->Read(), nq, residual_size_on_qp, ne);
+      });
 
       const int *d_entities = ctx.marked_entities.Read();
 
@@ -256,18 +293,15 @@ public:
       {
          const int e = d_entities[ek];
 
-         MFEM_CONTRACT_VAR(cache_tensor);
+         MFEM_CONTRACT_VAR(cache_tensors);
          MFEM_CONTRACT_VAR(in);
-         MFEM_CONTRACT_VAR(ye_XE);
+         MFEM_CONTRACT_VAR(ye_XEs);
 
          // -----------------------------------------------
-         // Output cotangent (direction) registers live in oargs; the trial
-         // integration data is pushed into iargs, which only holds the dependent
-         // input slots.
+         // Output cotangent (direction) registers live in oargs, shared by all
+         // the derivatives.
          // -----------------------------------------------
          output_args_reg_t<backend_t, qfunc_t, inputs_t, outputs_t, MQ1> oargs;
-         decltype(trial_bank_type<backend_t, MQ1>(
-         std::make_index_sequence<n_inputs> {})) iargs;
          MFEM_SHARED typename backend_t::Shared smem;
 
          // -----------------------------------------------
@@ -281,6 +315,21 @@ public:
                smem, e, q1d, out.dtq[o], out_XE_dir[o], get<o>(oargs));
          });
          MFEM_SYNC_THREAD;
+
+         // One derivative after the other, so that only the trial registers of
+         // one derivative are live at a time.
+         for_constexpr<n_ids>([&](auto dc)
+         {
+         constexpr size_t d = dc.value;
+         if (!requested[d]) { return; }
+         using Layout = Layout<d>;
+         const auto &cache_tensor = cache_tensors[d];
+         const auto &ye_XE = ye_XEs[d];
+
+         // The trial integration data is pushed into iargs, which only holds
+         // the dependent input slots of the derivative.
+         decltype(trial_bank_type<backend_t, MQ1, d>(
+         std::make_index_sequence<n_inputs> {})) iargs;
 
          // -----------------------------------------------
          // Contract the transposed cached Jacobian with the test cotangent at
@@ -393,6 +442,7 @@ public:
                   smem, e, q1d, in.dtq[s], ye_XE, get<s>(iargs));
             }
          });
+         });
       },
       ctx.marked_entities.Size(),
       backend_t::thread_blocks(compute_kernel_thread_1d<inputs_t, outputs_t>(
@@ -413,80 +463,80 @@ public:
                                      (int, int) );
 };
 
-template<int derivative_id,
+template<typename derivative_ids_t,
          typename qfunc_t,
          typename inputs_t,
          typename outputs_t,
          typename entity_t>
 template<int DIM, int Q1D>
-inline typename DerivativeApplyTranspose<derivative_id,
+inline typename DerivativeApplyTranspose<derivative_ids_t,
        qfunc_t,
        inputs_t,
        outputs_t, entity_t>::TransposeKernelType
-       DerivativeApplyTranspose<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>::
+       DerivativeApplyTranspose<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>::
        DerivativeApplyTransposeLO::Kernel()
 {
    static_assert(DIM >= 1 && DIM <= 3 && Q1D <= 8);
    using transpose_t =
-      DerivativeApplyTranspose<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>;
+      DerivativeApplyTranspose<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>;
    return transpose_t::template derivative_apply_transpose_callback<
              LocalQFLOBackend<DIM, Q1D>>;
 }
 
-template<int derivative_id,
+template<typename derivative_ids_t,
          typename qfunc_t,
          typename inputs_t,
          typename outputs_t,
          typename entity_t>
-inline typename DerivativeApplyTranspose<derivative_id,
+inline typename DerivativeApplyTranspose<derivative_ids_t,
        qfunc_t,
        inputs_t,
        outputs_t, entity_t>::TransposeKernelType
-       DerivativeApplyTranspose<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>::
+       DerivativeApplyTranspose<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>::
        DerivativeApplyTransposeLO::Fallback(int dim, int q1d)
 {
    using transpose_t =
-      DerivativeApplyTranspose<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>;
+      DerivativeApplyTranspose<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>;
    using DerivativeApplyTransposeLO =
       typename transpose_t::DerivativeApplyTransposeLO;
    constexpr int QFDIM = deduce_qf_dim<qfunc_t, inputs_t, outputs_t>();
    return DispatchLOKernelByDim<DerivativeApplyTransposeLO, QFDIM>(dim, q1d);
 }
 
-template<int derivative_id,
+template<typename derivative_ids_t,
          typename qfunc_t,
          typename inputs_t,
          typename outputs_t,
          typename entity_t>
 template<int DIM, int Q1D>
-inline typename DerivativeApplyTranspose<derivative_id,
+inline typename DerivativeApplyTranspose<derivative_ids_t,
        qfunc_t,
        inputs_t,
        outputs_t, entity_t>::TransposeKernelType
-       DerivativeApplyTranspose<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>::
+       DerivativeApplyTranspose<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>::
        DerivativeApplyTransposeHO::Kernel()
 {
    using transpose_t =
-      DerivativeApplyTranspose<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>;
+      DerivativeApplyTranspose<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>;
    return transpose_t::
           template derivative_apply_transpose_callback<
              LocalQFHOBackend<DIM, Q1D>, Q1D>;
 }
 
-template<int derivative_id,
+template<typename derivative_ids_t,
          typename qfunc_t,
          typename inputs_t,
          typename outputs_t,
          typename entity_t>
-inline typename DerivativeApplyTranspose<derivative_id,
+inline typename DerivativeApplyTranspose<derivative_ids_t,
        qfunc_t,
        inputs_t,
        outputs_t, entity_t>::TransposeKernelType
-       DerivativeApplyTranspose<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>::
+       DerivativeApplyTranspose<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>::
        DerivativeApplyTransposeHO::Fallback(int dim, int q1d)
 {
    using transpose_t =
-      DerivativeApplyTranspose<derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>;
+      DerivativeApplyTranspose<derivative_ids_t, qfunc_t, inputs_t, outputs_t, entity_t>;
    using DerivativeApplyTransposeHO =
       typename transpose_t::DerivativeApplyTransposeHO;
    constexpr int QFDIM = deduce_qf_dim<qfunc_t, inputs_t, outputs_t>();

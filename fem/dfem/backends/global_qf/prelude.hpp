@@ -299,7 +299,7 @@ struct GlobalQFBackend
       size_t qp_cache_slot)
    {
       return LocalQFImpl::DerivativeApplyTranspose<
-             derivative_id,
+             Derivatives<derivative_id>,
              detail::LocalQFShapeFunctionFor<qfunc_t>,
              inputs_t,
              outputs_t,
@@ -307,7 +307,7 @@ struct GlobalQFBackend
                        detail::LocalQFShapeFunctionFor<qfunc_t> {},
                        inputs,
                        outputs,
-                       qp_cache_slot);
+                       {qp_cache_slot});
    }
 
    template<
