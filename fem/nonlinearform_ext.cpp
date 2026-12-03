@@ -138,14 +138,7 @@ void PANonlinearFormExtension::Gradient::AssembleDiagonal(Vector &diag) const
    {
       ext.dnfi[i]->AssembleGradDiagonalPA(ext.ye);
    }
-   if (dynamic_cast<const ElementRestriction *>(ext.elemR))
-   {
-      ext.elemR->AbsMultTranspose(ext.ye, diag);
-   }
-   else
-   {
-      ext.elemR->MultTranspose(ext.ye, diag);
-   }
+   ext.elemR->AbsMultTranspose(ext.ye, diag);
 }
 
 void PANonlinearFormExtension::Gradient::Update()
