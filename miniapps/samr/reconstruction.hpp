@@ -5,8 +5,8 @@ using namespace mfem;
 
 class Reconstructor
 {
-   CGSolver mass_solver;
-   HypreBoomerAMG mass_preconditioner;
+   CGSolver cg;
+   HypreBoomerAMG boomerAMG;
 
 public:
 
@@ -16,29 +16,29 @@ public:
 
    enum Type {UNCONSTRAINED};
 
-   Reconstructor(MPI_Comm communicator) : mass_solver(communicator)
+   Reconstructor(MPI_Comm communicator) : cg(communicator)
    {
-      mass_solver.iterative_mode = false;
-      mass_solver.SetRelTol(1e-5);
-      mass_solver.SetAbsTol(0.0);
-      mass_solver.SetMaxIter(30);
-      mass_solver.SetPrintLevel(0);
-      mass_preconditioner.SetPrintLevel(0);
-      mass_solver.SetPreconditioner(mass_preconditioner);
+      cg.iterative_mode = false;
+      cg.SetRelTol(1e-5);
+      cg.SetAbsTol(0.0);
+      cg.SetMaxIter(30);
+      cg.SetPrintLevel(0);
+      boomerAMG.SetPrintLevel(0);
+      cg.SetPreconditioner(boomerAMG);
    }
 
-   void reconstruct(const ParGridFunction &src, ParGridFunction &dst, Type type)
+   void Reconstruct(const ParGridFunction &src, ParGridFunction &dst, Type type)
    {
       switch (type)
       {
-         case UNCONSTRAINED: unconstrained_reconstruction(src, dst); break;
+         case UNCONSTRAINED: UnconstrainedReconstruction(src, dst); break;
          default: MFEM_ABORT("This should not be reachable.");
       }
    }
 
 private:
 
-   void unconstrained_reconstruction(const ParGridFunction &src,
+   void UnconstrainedReconstruction(const ParGridFunction &src,
       ParGridFunction &dst)
    {
       Vector dst_dofs;
@@ -60,9 +60,9 @@ private:
       src.GetTrueDofs(src_dofs);
       Rhs_op->Mult(src_dofs, rhs);
 
-      mass_solver.SetOperator(*M_op);
-      mass_solver.Mult(rhs, dst_dofs);
-      MFEM_VERIFY(mass_solver.GetConverged(), "Solver did not converge.");
+      cg.SetOperator(*M_op);
+      cg.Mult(rhs, dst_dofs);
+      MFEM_VERIFY(cg.GetConverged(), "Solver did not converge.");
       dst.SetFromTrueDofs(dst_dofs);
    };
 

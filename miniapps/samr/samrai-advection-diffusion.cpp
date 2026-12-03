@@ -175,7 +175,7 @@ int main(int argc, char *argv[])
    args.AddOption(&use_new_mesh, "-new-mesh", "--use-new-mesh",
                   "-updated-mesh", "--use-updated-mesh",
                   "Whether to use a new or updated MFEM mesh at each timestep");
-   args.ParseCheck(mfem::out);
+   args.ParseCheck(std::cout);
 
    // Initialize SAMRAI with global communicator specified by MFEM
    SAMRAI::tbox::SAMRAI_MPI::init(mfem::GetGlobalMPI_Comm());
@@ -241,9 +241,9 @@ int main(int argc, char *argv[])
       uavg_gf = std::move(gfs[0]);
    }
 
-   // Create an H1p MFEM grid function and obtain initial condition by
-   // projecting the piecewise-constant representation onto the higher-order
-   // finite element space
+   // Create an H1 MFEM grid function and obtain initial condition by
+   // recontructing the higher-order finite element representation from the
+   // cell average information (piecewise-constant representation)
    const int order = 1;
    H1_FECollection u_fecollection(order, coupling_manager.GetMesh().Dimension());
    std::unique_ptr<ParFiniteElementSpace> u_fespace =
@@ -255,7 +255,7 @@ int main(int argc, char *argv[])
       std::cout << "Number of initial MFEM temperature unknowns: "
                 << u_fespace->GlobalTrueVSize() << std::endl;
    }
-   reconstructor.reconstruct(*uavg_gf, *u_gf, Reconstructor::UNCONSTRAINED);
+   reconstructor.Reconstruct(*uavg_gf, *u_gf, Reconstructor::UNCONSTRAINED);
 
    // Set up the MFEM diffusion operator and time integrator.
    std::unique_ptr<ConductionOperator> conduction;
@@ -332,7 +332,7 @@ int main(int argc, char *argv[])
                                                        coupling_manager.TransferToMFEM(samrai_position_id, {}, {samrai_state_id});
          uavg_gf = std::move(gfs[0]);
       }
-      reconstructor.reconstruct(*uavg_gf, *u_gf, Reconstructor::UNCONSTRAINED);
+      reconstructor.Reconstruct(*uavg_gf, *u_gf, Reconstructor::UNCONSTRAINED);
       std::tie(conduction, mfem_ode_solver) =
          createConductionODESolver(u_fespace.get(), kappa, ode_solver_type,
                                    solve_implicit_state);
