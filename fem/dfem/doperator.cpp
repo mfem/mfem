@@ -292,7 +292,7 @@ void DifferentiableOperator::GetDerivatives(
    }
 
    // Fill the caches of all of them at once.
-   EnsureQpCaches(derivatives, n, x);
+   FillFusedQpCaches(derivatives, n, x);
 }
 
 void DifferentiableOperator::GetSecondDerivatives(
@@ -332,49 +332,116 @@ void DifferentiableOperator::GetSecondDerivatives(
    }
 
    // Fill the caches of all of them at once.
-   EnsureQpCaches(derivatives, n, x);
+   FillFusedQpCaches(derivatives, n, x);
 }
 
-void DifferentiableOperator::EnsureQpCaches(
+void DifferentiableOperator::FillFusedQpCaches(
    const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
    const MultiVector &x)
 {
    const bool lvector_mode = mult_level == MultLevel::LVECTOR;
 
-   // Prolong the state once.
+   // 1. Prolong the state once.
    prolongation(infds, x, infields_l, lvector_mode);
 
-   // Restrict it once per entity type, on first use.
-   std::array<bool, 2> restricted {};
-
-   // Take the caches of each derivative and run its setups.
+   // 2. Map each cache slot of the requested derivatives to the derivative
+   // operator that owns it.
+   std::vector<DerivativeOperator *> slot_owner(qp_cache_pool->NumSlots(),
+                                                nullptr);
    for (size_t i = 0; i < n; i++)
    {
-      const auto &d = derivatives[i];
-      for (auto *k : d->AllIntegrators())
+      for (auto *k : derivatives[i]->AllIntegrators())
       {
-         if (k->callbacks.setup.empty()) { continue; }
-         // The entity type of k, in the order of AllIntegrators().
-         const size_t t = (k == &d->domain_integrators) ? 0 : 1;
-         auto &ev = AllIntegrators()[t]->ev;
-         if (!restricted[t])
-         {
-            ev.RestrictInputs(infds, infields_l);
-            restricted[t] = true;
-         }
          for (size_t slot : k->callbacks.cache_slots)
          {
-            qp_cache_pool->Take(slot, d->qp_caches[slot]);
-         }
-         for (const auto &setup_callback : k->callbacks.setup)
-         {
-            setup_callback(ev.in_e, d->qp_caches);
+            slot_owner[slot] = derivatives[i].get();
          }
       }
-      d->qp_cache_filled = true;
    }
 
-   // Under LVECTOR, sync the user's state the L-vectors alias.
+   // Every cache is taken from the pool and ends up in its owner's
+   // qp_caches. A per-derivative setup fills it there in place. A fused setup
+   // fills the caches of several owners in one call, so it fills them here,
+   // indexed by slot, and then hands each one to its owner.
+   std::vector<Vector> caches(slot_owner.size());
+
+   // 3. Fill the caches one entity type at a time, in the order of
+   // entity type (domain, boundary).
+   for (size_t t = 0; t < detail::num_entity_types; t++)
+   {
+      // Integrators of the current entity type.
+      auto entity_integrators = AllIntegrators()[t];
+
+      // Skip the entity type if no requested derivative has a setup on it.
+      bool has_setups = false;
+      for (size_t i = 0; i < n; i++)
+      {
+         const auto &callbacks = derivatives[i]->AllIntegrators()[t]->callbacks;
+         has_setups = has_setups || !callbacks.setup.empty();
+      }
+      if (!has_setups) { continue; }
+
+      // 3a. Restrict the state once, for all the setups of the entity type.
+      auto &ev = entity_integrators->ev;
+      ev.RestrictInputs(infds, infields_l);
+
+      // 3b. Fused setups: an integrator with two or more requested
+      // derivatives fills all their caches in one kernel, staged in caches.
+      const auto &cbs = entity_integrators->callbacks;
+      for (size_t integ = 0; integ < cbs.fused_derivative_setup.size(); integ++)
+      {
+         // Flag the requested derivatives. With fewer than two, skip the
+         // fused setup and their slots keep their owners and 3c fills them.
+         const auto &slots = cbs.fused_cache_slots[integ];
+         std::vector<bool> requested(slots.size());
+         int num_requested = 0;
+         for (size_t d = 0; d < slots.size(); d++)
+         {
+            requested[d] = slot_owner[slots[d]] != nullptr;
+            num_requested += requested[d];
+         }
+         if (num_requested < 2) { continue; }
+
+         // Take their caches from the pool so the fused setup can fill them.
+         for (size_t d = 0; d < slots.size(); d++)
+         {
+            if (!requested[d]) { continue; }
+            qp_cache_pool->Take(slots[d], caches[slots[d]]);
+         }
+
+         // Call the fused derivative setup with the restricted inputs, the caches, and the requested flags.
+         cbs.fused_derivative_setup[integ](ev.in_e, caches, requested);
+
+         // Hand each cache to its owner.
+         for (size_t d = 0; d < slots.size(); d++)
+         {
+            if (!requested[d]) { continue; }
+            const size_t slot = slots[d];
+            slot_owner[slot]->qp_caches[slot].Swap(caches[slot]);
+            slot_owner[slot] = nullptr;
+         }
+      }
+
+      // 3c. Per-derivative setups of the caches no fused setup filled:
+      // setup[j] fills cache_slots[j] of its derivative.
+      for (size_t i = 0; i < n; i++)
+      {
+         auto &d = *derivatives[i];
+         const auto &callbacks = d.AllIntegrators()[t]->callbacks;
+         for (size_t j = 0; j < callbacks.setup.size(); j++)
+         {
+            const size_t slot = callbacks.cache_slots[j];
+            if (slot_owner[slot] == nullptr) { continue; }
+            qp_cache_pool->Take(slot, d.qp_caches[slot]);
+            callbacks.setup[j](ev.in_e, d.qp_caches);
+         }
+      }
+   }
+
+   // 4. Mark the caches of all the derivatives as filled.
+   for (size_t i = 0; i < n; i++) { derivatives[i]->qp_cache_filled = true; }
+
+   // 5. Under LVECTOR, sync the user's state the L-vectors alias.
    if (lvector_mode) { detail::SyncLVectorAliasMemory(x, infields_l); }
 }
 

@@ -81,6 +81,8 @@ struct LocalQFBackend
                 ctx, qfunc, inputs, outputs, {qp_cache_slot});
    }
 
+   static constexpr bool fused_derivative_setup = true;
+
    /// The setup of the derivatives @a derivative_ids_t, a Derivatives<> list,
    /// into the qp caches @a qp_cache_slots.
    template<
@@ -296,6 +298,12 @@ inline void AddLocalSpecializations()
          AddDerivativeApplyTranspose<DIM, Q1D, derivative_id::value, QT, IT, OT, ET>();
       }
    }, derivative_ids_t{});
+
+   // Add fused callbacks across multiple derivatives(just setup for now)
+   if constexpr (NeedsQpCache(kernels) && derivative_ids_t::size() > 1)
+   {
+      AddDerivativeSetup<DIM, Q1D, derivative_ids_t, QT, IT, OT, ET>();
+   }
 }
 
 }

@@ -185,6 +185,8 @@ using global_qfunc_t = std::conditional_t<is_local_qfunc_v<qfunc_t>,
 
 struct GlobalQFBackend
 {
+   static constexpr bool fused_derivative_setup = false;
+
    /**
     * @brief Make an action for a global Q-function.
     *

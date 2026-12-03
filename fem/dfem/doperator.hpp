@@ -118,6 +118,12 @@ struct derivative_action_t
    std::function<void *()> qfunc_shadow;
 };
 
+/// @brief Type alias for a function that computes the caches of several
+/// derivatives at once, those whose flag in the last argument is set
+using fused_derivative_setup_t =
+   std::function<void(const std::vector<Vector *> &, std::vector<Vector> &,
+                      const std::vector<bool> &)>;
+
 /// @brief Type alias for a function that applies the transpose of a
 /// derivative, with one direction L-vector per output field
 using derivative_transpose_t =
@@ -272,6 +278,17 @@ struct OperatorCallbacks
    DerivativeActionMap derivative_apply;
    DerivativeTransposeMap derivative_transpose;
 
+   /// @name Fused callbacks
+   /// Callbacks (just setup for now) over all the derivatives of one integrator,
+   /// one fuse callback per integrator
+   ///@{
+   std::vector<fused_derivative_setup_t> fused_derivative_setup;
+
+   /// The cache slots of the derivatives of the integrator, in the order of
+   /// its Derivatives<> list.
+   std::vector<std::vector<size_t>> fused_cache_slots;
+   ///@}
+
    SecondDerivativeSetupMap second_derivative_setup;
    SecondDerivativeActionMap second_derivative_action;
    SecondDerivativeActionMap second_derivative_apply;
@@ -392,6 +409,9 @@ inline std::string DerivativeName(const second_derivative_key_t &key)
    return "second derivative block (" + std::to_string(key.first) + ", " +
           std::to_string(key.second) + ")";
 }
+
+/// The number of entity types with integrators: domain and boundary elements.
+inline constexpr size_t num_entity_types = 2;
 
 /// The integrators of one entity type of a DifferentiableOperator.
 using OperatorIntegrators = EntityIntegrators<OperatorCallbacks>;
@@ -1216,7 +1236,7 @@ public:
    }
 
 private:
-   /// DifferentiableOperator::EnsureQpCaches() fills the qp caches.
+   /// DifferentiableOperator::FillFusedQpCaches() fills the qp caches.
    friend class DifferentiableOperator;
 
    /// The single non-null row block of @a blocks, for the scalar Assemble
@@ -1340,7 +1360,7 @@ private:
    }
 
    /// The integrators of every entity type, the domain integrators first.
-   std::array<detail::DerivativeIntegrators *, 2>
+   std::array<detail::DerivativeIntegrators *, detail::num_entity_types>
    AllIntegrators() const
    {
       return {&domain_integrators, &boundary_integrators};
@@ -1930,9 +1950,11 @@ private:
    /// @brief DerivativeOperator::EnsureQpCache() for the @a n stateless
    /// @a derivatives at the state @a x. The state is prolonged into
    /// infields_l and restricted into the E-vectors of the integrators once,
-   /// and used by the setups of all of them.
-   void EnsureQpCaches(const std::shared_ptr<DerivativeOperator> *derivatives,
-                       const size_t n, const MultiVector &x);
+   /// and used by the setups of all of them. An integrator with two or more
+   /// of its derivatives requested fills their caches with its fused setup.
+   void FillFusedQpCaches(
+      const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
+      const MultiVector &x);
 
    bool HasFunctionalIntegrator() const
    {
@@ -1940,7 +1962,7 @@ private:
    }
 
    /// The integrators of every entity type, the domain integrators first.
-   std::array<detail::OperatorIntegrators *, 2>
+   std::array<detail::OperatorIntegrators *, detail::num_entity_types>
    AllIntegrators() const
    {
       return {&domain_integrators, &boundary_integrators};
@@ -2618,6 +2640,46 @@ void DifferentiableOperator::AddIntegrator(
                           ctx, qfunc, outputs);
       }
    }, derivative_ids);
+
+   // Fused derivative callbacks: all the derivatives of the integrator in one
+   // kernel, see FillFusedQpCaches().
+   auto create_fused_callbacks =
+      [&](const std::vector<size_t> &ids,
+          [[maybe_unused]] auto &setup_callbacks,
+          [[maybe_unused]] auto &cache_slots,
+          [[maybe_unused]] const auto &derivative_cache_slots,
+          const IntegratorContext<entity_t> &callback_ctx,
+          auto &qf, auto outputs)
+   {
+      // Setup of the qp caches of the derivatives, in the slots their own
+      // setups registered above
+      if constexpr (backend_t::fused_derivative_setup && NeedsQpCache(kernels))
+      {
+         std::vector<size_t> slots;
+         for (size_t id : ids)
+         {
+            slots.push_back(derivative_cache_slots.at(id).back());
+         }
+         setup_callbacks.push_back(
+            MakeSharedCallback<fused_derivative_setup_t>(
+               backend_t::template MakeDerivativeSetup<derivative_ids_t>(
+                  callback_ctx, qf, inputs, outputs, slots)));
+         cache_slots.push_back(slots);
+      }
+   };
+
+   // Only for non-functional output types, and more than one derivative
+   if constexpr (!check_if_functional_v<output_t> &&
+                 derivative_ids_t::size() > 1)
+   {
+      std::vector<size_t> ids;
+      for_constexpr_host([&](auto i) { ids.push_back(i); }, derivative_ids);
+      create_fused_callbacks(ids,
+                             entity_callbacks.fused_derivative_setup,
+                             entity_callbacks.fused_cache_slots,
+                             entity_callbacks.derivative_cache_slots,
+                             ctx, qfunc, outputs);
+   }
 }
 
 } // namespace mfem::future
