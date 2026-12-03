@@ -452,79 +452,68 @@ void OperatorJacobiSmoother::Mult(const Vector &x, Vector &y) const
    });
 }
 
-// Compute the coefficients of the Chebyshev polynomial smoother of the given
-// order, based on the estimate of the largest eigenvalue max_eig_estimate.
-static Array<real_t> ComputeChebyshevCoefficients(int order,
-                                                  real_t max_eig_estimate)
+Array<real_t> ComputeChebyshevCoefficients(int order, real_t lower_bound,
+                                           real_t upper_bound, ChebyshevKind kind)
 {
-   Array<real_t> coeffs(order);
+   MFEM_VERIFY(order > 0, "Chebyshev smoother order must be positive.");
+   MFEM_VERIFY(0 <= lower_bound && lower_bound < upper_bound &&
+               std::isfinite(upper_bound),
+               "Chebyshev smoother requires finite bounds 0 <= lower < upper.");
 
-   // For reference, see e.g., Parallel multigrid smoothing: polynomial versus
-   // Gauss-Seidel by Adams et al.
-   real_t upper_bound = 1.2 * max_eig_estimate;
-   real_t lower_bound = 0.3 * max_eig_estimate;
-   real_t theta = 0.5 * (upper_bound + lower_bound);
-   real_t delta = 0.5 * (upper_bound - lower_bound);
-
-   switch (order-1)
+   const real_t width = upper_bound - lower_bound;
+   const real_t z0 = 1 + 2 * (lower_bound / width);
+   real_t first_constant;
+   real_t first_slope = 4;
+   switch (kind)
    {
-      case 0:
-      {
-         coeffs[0] = 1.0 / theta;
+      case ChebyshevKind::First:
+         first_constant = z0;
+         first_slope = 2;
          break;
-      }
-      case 1:
-      {
-         real_t tmp_0 = 1.0/(pow(delta, 2) - 2*pow(theta, 2));
-         coeffs[0] = -4*theta*tmp_0;
-         coeffs[1] = 2*tmp_0;
-         break;
-      }
-      case 2:
-      {
-         real_t tmp_0 = 3*pow(delta, 2);
-         real_t tmp_1 = pow(theta, 2);
-         real_t tmp_2 = 1.0/(-4*pow(theta, 3) + theta*tmp_0);
-         coeffs[0] = tmp_2*(tmp_0 - 12*tmp_1);
-         coeffs[1] = 12/(tmp_0 - 4*tmp_1);
-         coeffs[2] = -4*tmp_2;
-         break;
-      }
-      case 3:
-      {
-         real_t tmp_0 = pow(delta, 2);
-         real_t tmp_1 = pow(theta, 2);
-         real_t tmp_2 = 8*tmp_0;
-         real_t tmp_3 = 1.0/(pow(delta, 4) + 8*pow(theta, 4) - tmp_1*tmp_2);
-         coeffs[0] = tmp_3*(32*pow(theta, 3) - 16*theta*tmp_0);
-         coeffs[1] = tmp_3*(-48*tmp_1 + tmp_2);
-         coeffs[2] = 32*theta*tmp_3;
-         coeffs[3] = -8*tmp_3;
-         break;
-      }
-      case 4:
-      {
-         real_t tmp_0 = 5*pow(delta, 4);
-         real_t tmp_1 = pow(theta, 4);
-         real_t tmp_2 = pow(theta, 2);
-         real_t tmp_3 = pow(delta, 2);
-         real_t tmp_4 = 60*tmp_3;
-         real_t tmp_5 = 20*tmp_3;
-         real_t tmp_6 = 1.0/(16*pow(theta, 5) - pow(theta, 3)*tmp_5 + theta*tmp_0);
-         real_t tmp_7 = 160*tmp_2;
-         real_t tmp_8 = 1.0/(tmp_0 + 16*tmp_1 - tmp_2*tmp_5);
-         coeffs[0] = tmp_6*(tmp_0 + 80*tmp_1 - tmp_2*tmp_4);
-         coeffs[1] = tmp_8*(tmp_4 - tmp_7);
-         coeffs[2] = tmp_6*(-tmp_5 + tmp_7);
-         coeffs[3] = -80*tmp_8;
-         coeffs[4] = 16*tmp_6;
-         break;
-      }
-      default:
-         MFEM_ABORT("Chebyshev smoother not implemented for order = " << order);
+      case ChebyshevKind::Second: first_constant = 2 * z0; break;
+      case ChebyshevKind::Third:  first_constant = 2 * z0 - 1; break;
+      case ChebyshevKind::Fourth: first_constant = 2 * z0 + 1; break;
+      default: MFEM_ABORT("Invalid Chebyshev polynomial kind.");
    }
 
-   return coeffs;
+   // Start with the smoother polynomials of orders zero and one.
+   Array<real_t> previous(order), current(order);
+   previous = 0.0;
+   current = 0.0;
+   real_t ratio = 1 / first_constant;
+   current[0] = (first_slope * ratio) / width;
+   for (int n = 1; n < order; ++n)
+   {
+      // Normalize P_{n+1}(z) = 2 z P_n(z) - P_{n-1}(z) at z = z0.
+      // Track P_n(z0) / P_{n+1}(z0) to avoid forming large values of P_n.
+      const real_t next_ratio = 1 / (2 * z0 - ratio);
+      const real_t constant = (2 * z0) * next_ratio;
+      const real_t slope = (-4 * next_ratio) / width;
+      const real_t back = ratio * next_ratio;
+
+      // Apply the normalized recurrence to (1 - P_n(z(x))/P_n(z0)) / x.
+      // Overwrite the older polynomial, then swap the two buffers.
+      for (int k = n; k > 0; --k)
+      {
+         previous[k] = constant * current[k] + slope * current[k - 1]
+                       - back * previous[k];
+      }
+      previous[0] = constant * current[0] - back * previous[0] - slope;
+      current.Swap(previous);
+      ratio = next_ratio;
+   }
+   return current;
+}
+
+static Array<real_t> ComputeChebyshevJacobiCoefficients(int order,
+                                                        real_t max_eig_estimate)
+{
+   MFEM_VERIFY(1 <= order && order <= 5,
+               "Chebyshev smoother not implemented for order = " << order);
+   // Use the spectral window from Adams et al., Parallel multigrid smoothing:
+   // polynomial versus Gauss-Seidel.
+   return ComputeChebyshevCoefficients(order, 0.3 * max_eig_estimate,
+                                       1.2 * max_eig_estimate);
 }
 
 // Estimate the largest eigenvalue of the preconditioned operator B A using the
@@ -563,10 +552,9 @@ OperatorChebyshevSmoother::OperatorChebyshevSmoother(const Operator &oper_,
                                                      const Vector &d,
                                                      const Array<int>& ess_tdofs,
                                                      int order_, real_t max_eig_estimate_)
-   : Solver(d.Size()),
-     diag(d),
-     jacobi(d, ess_tdofs, 1.0),
-     cheb(oper_, jacobi, order_, max_eig_estimate_) { }
+   : OperatorChebyshevSmoother(
+        oper_, d, ess_tdofs,
+        ComputeChebyshevJacobiCoefficients(order_, max_eig_estimate_)) { }
 
 #ifdef MFEM_USE_MPI
 OperatorChebyshevSmoother::OperatorChebyshevSmoother(const Operator &oper_,
@@ -588,13 +576,14 @@ OperatorChebyshevSmoother::OperatorChebyshevSmoother(const Operator &oper_,
    : Solver(d.Size()),
      diag(d),
      jacobi(d, ess_tdofs, 1.0),
+     cheb(oper_, jacobi,
+          ComputeChebyshevJacobiCoefficients(
+             order_, EstimateMaxEigenvalue(jacobi, oper_,
 #ifdef MFEM_USE_MPI
-     cheb(oper_, jacobi, order_, comm, power_iterations, power_tolerance,
-          power_seed) { }
-#else
-     cheb(oper_, jacobi, order_, power_iterations, power_tolerance,
-          power_seed) { }
+                                           comm,
 #endif
+                                           power_iterations, power_tolerance,
+                                           power_seed))) { }
 
 OperatorChebyshevSmoother::OperatorChebyshevSmoother(const Operator* oper_,
                                                      const Vector &d,
@@ -650,40 +639,6 @@ GeneralChebyshevSmoother::GeneralChebyshevSmoother(const Operator &oper_,
    residual.UseDevice(true);
    z.UseDevice(true);
 }
-
-GeneralChebyshevSmoother::GeneralChebyshevSmoother(const Operator &oper_,
-                                                   const Solver &prec_,
-                                                   int order_,
-                                                   real_t max_eig_estimate_)
-   : GeneralChebyshevSmoother(oper_, prec_,
-                              ComputeChebyshevCoefficients(order_,
-                                                           max_eig_estimate_)) { }
-
-#ifdef MFEM_USE_MPI
-GeneralChebyshevSmoother::GeneralChebyshevSmoother(const Operator &oper_,
-                                                   const Solver &prec_,
-                                                   int order_, MPI_Comm comm,
-                                                   int power_iterations,
-                                                   real_t power_tolerance,
-                                                   int power_seed)
-#else
-GeneralChebyshevSmoother::GeneralChebyshevSmoother(const Operator &oper_,
-                                                   const Solver &prec_,
-                                                   int order_,
-                                                   int power_iterations,
-                                                   real_t power_tolerance,
-                                                   int power_seed)
-#endif
-   : GeneralChebyshevSmoother(
-        oper_, prec_,
-        ComputeChebyshevCoefficients(
-           order_,
-           EstimateMaxEigenvalue(prec_, oper_,
-#ifdef MFEM_USE_MPI
-                                 comm,
-#endif
-                                 power_iterations, power_tolerance,
-                                 power_seed))) { }
 
 void GeneralChebyshevSmoother::Mult(const Vector &x, Vector &y) const
 {

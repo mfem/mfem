@@ -495,13 +495,31 @@ public:
    void Setup(const Vector &diag);
 };
 
+/// Family of Chebyshev polynomials used to construct a smoother.
+enum class ChebyshevKind { First, Second, Third, Fourth };
+
+/** @brief Return the monomial coefficients of a Chebyshev smoother.
+
+    For a Chebyshev polynomial P of degree @a order, let
+    z(x) = (upper_bound + lower_bound - 2 x) / (upper_bound - lower_bound).
+    The returned coefficients represent (1 - P(z(x)) / P(z(0))) / x, in
+    ascending powers of x. The bounds refer to the spectrum of the
+    preconditioned operator and must satisfy 0 <= lower_bound < upper_bound.
+    The order must be positive.
+
+    The standard smoother uses the first kind. The fourth-kind smoother of
+    Lottes uses lower_bound = 0. With the third kind, choose bounds with care:
+    the normalized error polynomial can amplify components near upper_bound. */
+Array<real_t> ComputeChebyshevCoefficients(
+   int order, real_t lower_bound, real_t upper_bound,
+   ChebyshevKind kind = ChebyshevKind::First);
+
 /// Chebyshev accelerated smoothing with a general preconditioner
 /** This is a generalization of OperatorChebyshevSmoother, where the inverse
     diagonal (Jacobi) scaling is replaced by the action of a general Solver B.
-    The resulting smoother applies p(B A) B, where p is a polynomial. By
-    default, p is the Chebyshev polynomial of the given order (1 <= order <= 5)
-    chosen based on an estimate of the largest eigenvalue of B A, but arbitrary
-    polynomial coefficients may also be provided.
+    The resulting smoother applies p(B A) B, where p is a polynomial supplied
+    by its monomial coefficients. See ComputeChebyshevCoefficients() for
+    Chebyshev choices.
 
     The preconditioner B is expected to be applied with a zero initial guess
     (i.e. its iterative_mode should be false). Essential boundary conditions
@@ -515,27 +533,6 @@ public:
        y = sum_k coeffs[k] (B A)^k B x. */
    GeneralChebyshevSmoother(const Operator &oper_, const Solver &prec_,
                             const Array<real_t> &coeffs);
-
-   /** The estimated largest eigenvalue of the preconditioned operator B A must
-       be provided via max_eig_estimate. */
-   GeneralChebyshevSmoother(const Operator &oper_, const Solver &prec_,
-                            int order, real_t max_eig_estimate);
-
-   /** The largest eigenvalue of the preconditioned operator B A is estimated
-       internally via a power method. The accuracy of the estimated eigenvalue
-       may be controlled via power_iterations and power_tolerance. */
-#ifdef MFEM_USE_MPI
-   GeneralChebyshevSmoother(const Operator &oper_, const Solver &prec_,
-                            int order, MPI_Comm comm = MPI_COMM_NULL,
-                            int power_iterations = 10,
-                            real_t power_tolerance = 1e-8,
-                            int power_seed = 12345);
-#else
-   GeneralChebyshevSmoother(const Operator &oper_, const Solver &prec_,
-                            int order, int power_iterations = 10,
-                            real_t power_tolerance = 1e-8,
-                            int power_seed = 12345);
-#endif
 
    /** @brief Approach the solution of the linear system by applying Chebyshev
        smoothing. */
