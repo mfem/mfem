@@ -326,10 +326,15 @@ inline void AddLocalSpecializations()
       }
    }, derivative_ids_t{});
 
-   // Add fused callbacks across multiple derivatives(just setup for now)
+   // Add fused callbacks across multiple derivatives
    if constexpr (NeedsQpCache(kernels) && derivative_ids_t::size() > 1)
    {
       AddDerivativeSetup<DIM, Q1D, derivative_ids_t, QT, IT, OT, ET>();
+   }
+   if constexpr (HasAllKernels(kernels, DerivativeKernels::ApplyTranspose) &&
+                 derivative_ids_t::size() > 1)
+   {
+      AddDerivativeApplyTranspose<DIM, Q1D, derivative_ids_t, QT, IT, OT, ET>();
    }
 }
 

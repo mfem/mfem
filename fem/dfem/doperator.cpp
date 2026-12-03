@@ -467,6 +467,132 @@ void DifferentiableOperator::FillFusedQpCaches(
    if (lvector_mode) { detail::SyncLVectorAliasMemory(x, infields_l); }
 }
 
+void DifferentiableOperator::MultTransposeFused(
+   const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
+   const MultiVector &x, MultiVector *const *y) const
+{
+   if (n == 0) { return; }
+
+   // 1. Check the transposes and fill the caches not filled yet.
+   for (size_t i = 0; i < n; i++)
+   {
+      derivatives[i]->VerifyKernel(DerivativeKernels::ApplyTranspose);
+      derivatives[i]->EnsureQpCache();
+      MFEM_VERIFY(derivatives[i]->outfds == derivatives[0]->outfds,
+                  "the derivatives need the same output fields");
+   }
+
+   // 2. Prolong the direction once, into the workspace of the first
+   // derivative, and use it for the transposes of all of them.
+   const DerivativeOperator &first = *derivatives[0];
+   const bool lvector_mode = first.lvector_mode;
+   prolongation(first.outfds, x, first.transpose_direction_l, lvector_mode);
+   const std::vector<Vector *> &direction_l = first.transpose_direction_l;
+
+   // 3. Map each cache slot of the derivatives to the derivative operator
+   // that owns it.
+   std::vector<DerivativeOperator *> slot_owner = MapSlotOwners(derivatives, n);
+
+   // A fused transpose reads the caches of several owners, indexed by slot,
+   // and writes into the input result E-vectors of each owner, indexed by
+   // input field: every derivative writes the field it is taken w.r.t.
+   std::vector<Vector *> caches(slot_owner.size(), nullptr);
+   std::vector<Vector *> ye(infds.size(), nullptr);
+
+   // 4. Apply the transposes one entity type at a time.
+   for (size_t t = 0; t < detail::num_entity_types; t++)
+   {
+      // 4a. Zero the input results of the derivatives with transposes on the
+      // entity type, skip it if there are none.
+      bool has_transposes = false;
+      for (size_t i = 0; i < n; i++)
+      {
+         auto *k = derivatives[i]->AllIntegrators()[t];
+         if (k->callbacks.transpose.empty()) { continue; }
+         has_transposes = true;
+         k->ev.ZeroInputResults(infds);
+      }
+      if (!has_transposes) { continue; }
+
+      // 4b. Fused transposes: an integrator with two or more requested
+      // derivatives applies all their transposes in one kernel.
+      const auto &cbs = AllIntegrators()[t]->callbacks;
+      for (size_t integ = 0; integ < cbs.fused_derivative_transpose.size();
+           integ++)
+      {
+         if (!cbs.fused_derivative_transpose[integ]) { continue; }
+
+         // Flag the requested derivatives. With fewer than two, skip the
+         // fused transpose and their slots keep their owners and 4c applies
+         // them.
+         const auto &slots = cbs.fused_cache_slots[integ];
+         std::vector<bool> requested;
+         if (FlagRequested(slots, slot_owner, requested) < 2) { continue; }
+
+         // Point to the cache and the input result E-vector of each owner,
+         // whose transposes the fused transpose applies.
+         for (size_t d = 0; d < slots.size(); d++)
+         {
+            if (!requested[d]) { continue; }
+            DerivativeOperator *owner = slot_owner[slots[d]];
+            caches[slots[d]] = &owner->qp_caches[slots[d]];
+            const size_t field = FindIdx(owner->direction.id, infds);
+            ye[field] = owner->AllIntegrators()[t]->ev.in_result_e[field];
+            slot_owner[slots[d]] = nullptr;
+         }
+
+         cbs.fused_derivative_transpose[integ](direction_l, caches, ye,
+                                               requested);
+      }
+
+      // 4c. Per-derivative transposes of the caches no fused transpose read:
+      // transpose[j] reads cache_slots[j] of its derivative.
+      for (size_t i = 0; i < n; i++)
+      {
+         auto &d = *derivatives[i];
+         auto *k = d.AllIntegrators()[t];
+         const auto &callbacks = k->callbacks;
+         MFEM_ASSERT(callbacks.transpose.empty() ||
+                     callbacks.transpose.size() == callbacks.cache_slots.size(),
+                     "internal error");
+         for (size_t j = 0; j < callbacks.transpose.size(); j++)
+         {
+            if (slot_owner[callbacks.cache_slots[j]] == nullptr) { continue; }
+            callbacks.transpose[j](k->ev.in_e, direction_l, k->ev.in_result_e,
+                                   d.qp_caches);
+         }
+      }
+   }
+
+   // 5. Sum the input results of each derivative into its result.
+   for (size_t i = 0; i < n; i++)
+   {
+      const DerivativeOperator &d = *derivatives[i];
+      Vector &result = (*y[i])[0];
+      const size_t deriv_idx = FindIdx(d.direction.id, infds);
+      if (lvector_mode)
+      {
+         // Apply transposed restriction straight into the result.
+         MultiVector result_l(static_cast<int>(infds.size()));
+         result_l.MakeRef(static_cast<int>(deriv_idx), result);
+         detail::TransposeInputResults(d.AllIntegrators(),
+                                       &detail::DerivativeCallbacks::transpose,
+                                       infds, result_l);
+      }
+      else
+      {
+         detail::TransposeInputResults(d.AllIntegrators(),
+                                       &detail::DerivativeCallbacks::transpose,
+                                       infds, d.transpose_result_l);
+         prolongation_transpose(d.direction, *d.transpose_result_l[deriv_idx],
+                                result);
+      }
+   }
+
+   // 6. Under LVECTOR, sync the user's direction the L-vectors alias.
+   if (lvector_mode) { detail::SyncLVectorAliasMemory(x, direction_l); }
+}
+
 bool DifferentiableOperator::HasSecondDerivative(size_t gradient_id,
                                                  size_t direction_id) const
 {

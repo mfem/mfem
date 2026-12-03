@@ -124,6 +124,15 @@ using fused_derivative_setup_t =
    std::function<void(const std::vector<Vector *> &, std::vector<Vector> &,
                       const std::vector<bool> &)>;
 
+/// @brief Type alias for a function that applies the transpose of several
+/// derivatives at once, those whose flag in the last argument is set, with one
+/// direction L-vector per output field and the qp caches indexed by slot
+using fused_derivative_transpose_t =
+   std::function<void(const std::vector<Vector *> &,
+                      const std::vector<Vector *> &,
+                      std::vector<Vector *> &,
+                      const std::vector<bool> &)>;
+
 /// @brief Type alias for a function that applies the transpose of a
 /// derivative, with one direction L-vector per output field
 using derivative_transpose_t =
@@ -279,10 +288,11 @@ struct OperatorCallbacks
    DerivativeTransposeMap derivative_transpose;
 
    /// @name Fused callbacks
-   /// Callbacks (just setup for now) over all the derivatives of one integrator,
-   /// one fuse callback per integrator
+   /// Callbacks over all the derivatives of one integrator, one fused callback
+   /// per integrator. A transpose is empty if the integrator has none.
    ///@{
    std::vector<fused_derivative_setup_t> fused_derivative_setup;
+   std::vector<fused_derivative_transpose_t> fused_derivative_transpose;
 
    /// The cache slots of the derivatives of the integrator, in the order of
    /// its Derivatives<> list.
@@ -1236,7 +1246,8 @@ public:
    }
 
 private:
-   /// DifferentiableOperator::FillFusedQpCaches() fills the qp caches and
+   /// DifferentiableOperator::FillFusedQpCaches() fills the qp caches,
+   /// DifferentiableOperator::MultTransposeFused() reads them and
    /// DifferentiableOperator::MapSlotOwners() maps them to their owners.
    friend class DifferentiableOperator;
 
@@ -1877,10 +1888,7 @@ public:
                       &derivatives, const MultiVector &x,
                       MultiVector *const (&y)[N]) const
    {
-      for (size_t i = 0; i < N; i++)
-      {
-         derivatives[i]->MultTranspose(x, *y[i]);
-      }
+      MultTransposeFused(&derivatives[0], N, x, y);
    }
 
    /// @brief Returns true if the second derivative block
@@ -1962,6 +1970,14 @@ private:
    void FillFusedQpCaches(
       const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
       const MultiVector &x);
+
+   /// @brief DerivativeOperator::MultTranspose() of the @a n @a derivatives
+   /// for the direction @a x, into the first block of each of the @a n
+   /// results @a y. The direction is prolonged once, and used by the
+   /// transposes of all of them. 
+   void MultTransposeFused(
+      const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
+      const MultiVector &x, MultiVector *const *y) const;
 
    bool HasFunctionalIntegrator() const
    {
@@ -2653,6 +2669,7 @@ void DifferentiableOperator::AddIntegrator(
    auto create_fused_callbacks =
       [&](const std::vector<size_t> &ids,
           [[maybe_unused]] auto &setup_callbacks,
+          [[maybe_unused]] auto &transpose_callbacks,
           [[maybe_unused]] auto &cache_slots,
           [[maybe_unused]] const auto &derivative_cache_slots,
           const IntegratorContext<entity_t> &callback_ctx,
@@ -2672,6 +2689,19 @@ void DifferentiableOperator::AddIntegrator(
                backend_t::template MakeDerivativeSetup<derivative_ids_t>(
                   callback_ctx, qf, inputs, outputs, slots)));
          cache_slots.push_back(slots);
+
+         // Transpose of the derivatives with the same caches, see
+         // MultTransposeFused(). Pushed even if empty, to keep the index of
+         // the setup.
+         fused_derivative_transpose_t transpose;
+         if constexpr (HasAllKernels(kernels, DerivativeKernels::ApplyTranspose))
+         {
+            transpose = MakeSharedCallback<fused_derivative_transpose_t>(
+                           backend_t::template MakeDerivativeApplyTranspose<
+                           derivative_ids_t>(callback_ctx, qf, inputs, outputs,
+                                             slots));
+         }
+         transpose_callbacks.push_back(transpose);
       }
    };
 
@@ -2683,6 +2713,7 @@ void DifferentiableOperator::AddIntegrator(
       for_constexpr_host([&](auto i) { ids.push_back(i); }, derivative_ids);
       create_fused_callbacks(ids,
                              entity_callbacks.fused_derivative_setup,
+                             entity_callbacks.fused_derivative_transpose,
                              entity_callbacks.fused_cache_slots,
                              entity_callbacks.derivative_cache_slots,
                              ctx, qfunc, outputs);
