@@ -1598,11 +1598,13 @@ inline tuple<tensor<real_t, 3>, tensor<real_t, 3, 3>> eig_symm(
 
    // sort eigenvalues into ascending order
    auto order = argsort(eta);
-   tensor<real_t, 3> eigvals{{eta[order[0]], eta[order[1]], eta[order[2]]}};
+   auto eigvals = make_tensor<real_t, 3>(
+   {eta[order[0]], eta[order[1]], eta[order[2]]});
    // *INDENT-OFF*
-   tensor<real_t, 3, 3> eigvecs{{{Q[0][order[0]], Q[0][order[1]], Q[0][order[2]]},
-                                 {Q[1][order[0]], Q[1][order[1]], Q[1][order[2]]},
-                                 {Q[2][order[0]], Q[2][order[1]], Q[2][order[2]]}}};
+   auto eigvecs = make_tensor<real_t, 3, 3>(
+      {{Q[0][order[0]], Q[0][order[1]], Q[0][order[2]]},
+       {Q[1][order[0]], Q[1][order[1]], Q[1][order[2]]},
+       {Q[2][order[0]], Q[2][order[1]], Q[2][order[2]]}});
    // *INDENT-ON*
 
    return tuple{eigvals, eigvecs};
