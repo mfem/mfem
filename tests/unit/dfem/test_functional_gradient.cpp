@@ -108,6 +108,16 @@ public:
       dop->GetDerivative(derivative_id, X)->Assemble(g);
    }
 
+   /// Gradients w.r.t. the solution and the mesh coordinates, assembled
+   /// together.
+   void AssembleGradients(const Vector &u, const Vector &x, Vector &g_u,
+                          Vector &g_x) const
+   {
+      MultiVector X{u, x};
+      const auto derivatives = dop->GetDerivatives({U, Coords}, X);
+      dop->Assemble(derivatives, {&g_u, &g_x});
+   }
+
    /// Central-difference directional derivative of the energy.
    real_t DirectionalFD(const Vector &u, const Vector &x,
                         const Vector &du, const Vector &dx,
@@ -206,6 +216,14 @@ void functional_gradient(const char *filename, int p)
 
    const real_t dJdx_fd = energy.DirectionalFD(u, x, zero_u, dx, eps);
    REQUIRE(energy.Dot(g_x, dx) == MFEM_Approx(dJdx_fd, 1e-6, 1e-8));
+
+   // Both gradients at once, which match the ones assembled separately.
+   Vector g_u_all, g_x_all;
+   energy.AssembleGradients(u, x, g_u_all, g_x_all);
+   REQUIRE(g_u_all.Size() == g_u.Size());
+   REQUIRE(g_x_all.Size() == g_x.Size());
+   REQUIRE(g_u_all.DistanceTo(g_u) == 0.0);
+   REQUIRE(g_x_all.DistanceTo(g_x) == 0.0);
 }
 
 } // namespace functional_gradient_test

@@ -1862,6 +1862,15 @@ public:
       }
    }
 
+   /// Collective Assemble(Vector &) of the gradients of a functional obtained
+   /// from GetDerivatives(), into the @a N vectors @a g.
+   template <size_t N>
+   void Assemble(const std::array<std::shared_ptr<DerivativeOperator>, N>
+                 &derivatives, Vector *const (&g)[N]) const
+   {
+      for (size_t i = 0; i < N; i++) { derivatives[i]->Assemble(*g[i]); }
+   }
+
    /// @brief Returns true if the second derivative block
    /// d/d(direction_id) grad_(gradient_id) has been registered, i.e. if it was
    /// requested through the SecondDerivatives of one of the integrators.
