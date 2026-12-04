@@ -351,20 +351,10 @@ void TMOP_Integrator::AssemblePA_AdaptLim()
       MFEM_VERIFY(cc || gfc,
                   "Adaptive limiting PA: only ConstantCoefficients or "
                   "GridFunctionCoefficients are supported.");
-      if (gfc)
-      {
-         const GridFunction *gf = gfc->GetGridFunction();
-         const FiniteElementSpace *gf_fes = gf ? gf->FESpace() : nullptr;
-         MFEM_VERIFY(gf_fes && gf_fes->GetVDim() == 1,
-                     "Adaptive limiting PA: GridFunctionCoefficients must use "
-                     "scalar GridFunctions.");
-         MFEM_VERIFY(gf_fes->GetMesh() == PA.fes->GetMesh(),
-                     "Adaptive limiting PA: GridFunctionCoefficients must use "
-                     "GridFunctions on the same Mesh as the TMOP FE space.");
-         all_const = false;
-      }
+      if (gfc) { all_const = false; }
    }
    PA.ALC.UseDevice(true);
+
    if (all_const)
    {
       PA.ALC.SetSize(PA.nal, Device::GetMemoryType());
@@ -386,7 +376,32 @@ void TMOP_Integrator::AssemblePA_AdaptLim()
       {
          ALC_c.MakeRef(PA.ALC, c * block_size, block_size);
          QuadratureFunction qf(qs, Device::GetMemoryType());
-         adapt_lim_coeff[c]->Project(qf);
+         auto cc = dynamic_cast<ConstantCoefficient *>(adapt_lim_coeff[c]);
+         auto gfc = dynamic_cast<GridFunctionCoefficient *>(adapt_lim_coeff[c]);
+         MFEM_VERIFY(cc || gfc, "internal error");
+         if (cc)
+         {
+            cc->Project(qf);
+         }
+         else
+         {
+            const GridFunction *gf = gfc->GetGridFunction();
+            const FiniteElementSpace *gf_fes = gf ? gf->FESpace() : nullptr;
+            MFEM_VERIFY(gf_fes,
+                        "Adaptive limiting PA: GridFunctionCoefficient must "
+                        "contain a valid GridFunction.");
+            if (gf_fes->GetVDim() == 1 &&
+                gf_fes->GetMesh() == PA.fes->GetMesh())
+            {
+               gfc->Project(qf);
+            }
+            else
+            {
+               // Fall back to the generic projection through Eval, preserving
+               // the FA behavior.
+               adapt_lim_coeff[c]->Coefficient::Project(qf);
+            }
+         }
          MFEM_VERIFY(qf.Size() == block_size, "internal error");
          ALC_c = qf;
       }
