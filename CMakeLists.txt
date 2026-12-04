@@ -173,6 +173,10 @@ if (MFEM_USE_CUDA)
    set(CMAKE_CUDA_STANDARD_REQUIRED ON CACHE BOOL
       "Force the use of the chosen CUDA standard.")
    set(CMAKE_CUDA_EXTENSIONS OFF CACHE BOOL "Enable CUDA standard extensions.")
+   if (WIN32 AND MFEM_CUDA_COMPILER_IS_NVCC)
+      # CUDA can include the CRT math headers before config.hpp.
+      set(CUDA_FLAGS "${CUDA_FLAGS} -D_USE_MATH_DEFINES -Xcompiler=/Zc:preprocessor")
+   endif()
    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} ${CUDA_FLAGS}")
    find_package(CUDAToolkit REQUIRED)
    set(CUSPARSE_FOUND TRUE)
