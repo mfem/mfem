@@ -45,6 +45,9 @@ Discretization improvements
 - Added class VectorQuadratureSpace that represents a vector (multi-component)
   version of the scalar (single-component) class QuadratureSpaceBase.
 
+- Fixed the assembly of vector delta coefficients in LinearForm with high order
+  Nedelec spaces.
+
 Meshing improvements
 --------------------
 - Improved uniform refinement of meshes containing pyramids by supporting
@@ -118,6 +121,13 @@ Miscellaneous
 
 - Removed the SidreDataCollection class from MFEM in favor of the
   MFEMSidreDataCollection class in the Axom library (https://github.com/llnl/axom).
+
+- Fixed the copy constructor of ComplexGridFunction and ParComplexGridFunction.
+  The implicitly generated one shared the real and imaginary part objects with
+  the original, so writing to either object changed both and the destructors
+  deleted the same two GridFunction objects. ParComplexGridFunction also gained
+  the copy assignment operator and the Vector assignment operator that
+  ComplexGridFunction already has.
 
 - Added DenseMatrixStack for storing stacks of dense matrices with
   layer-specific dimensions, including rectangular local operators.
