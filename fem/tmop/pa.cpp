@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -256,6 +256,9 @@ void TMOP_Integrator::AssemblePA(const FiniteElementSpace &fes)
 {
    const MemoryType mt =
       (pa_mt == MemoryType::DEFAULT) ? Device::GetDeviceMemoryType() : pa_mt;
+   MFEM_VERIFY(surf_fit_gf == nullptr && surf_fit_pos == nullptr,
+               "Surface fitting is not supported with partial assembly.");
+
    PA.enabled = true;
    PA.fes = &fes;
    Mesh *mesh = fes.GetMesh();

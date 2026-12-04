@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -34,7 +34,7 @@ void TMOP_AddMultGradPA_3D(const int NE,
    {
       MFEM_SHARED real_t smem[MQ1][MQ1];
       MFEM_SHARED real_t sB[MD1][MQ1], sG[MD1][MQ1];
-      kernels::internal::vd_regs3d_t<3, 3, MQ1> r0, r1;
+      kernels::internal::m_regs3d_t<3, 3, MQ1> r0, r1;
 
       kernels::internal::LoadMatrix(D1D, Q1D, b, sB);
       kernels::internal::LoadMatrix(D1D, Q1D, g, sG);
@@ -100,8 +100,8 @@ void TMOP_AddMultGradPA_3D(const int NE,
    });
 }
 
-MFEM_TMOP_MDQ_REGISTER(TMOPMultGradKernels3D, TMOP_AddMultGradPA_3D);
-MFEM_TMOP_MDQ_SPECIALIZE(TMOPMultGradKernels3D);
+MFEM_TMOP_MDQ_REGISTER(TMOPMultGradKernels3D, TMOP_AddMultGradPA_3D)
+MFEM_TMOP_MDQ_SPECIALIZE(TMOPMultGradKernels3D)
 
 void TMOP_Integrator::AddMultGradPA_3D(const Vector &R, Vector &C) const
 {

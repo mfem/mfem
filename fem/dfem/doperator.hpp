@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -141,7 +141,7 @@ public:
          f(fields_e, direction_l, daction_l);
       }
       prolongation_transpose(daction_l, result_t);
-   };
+   }
 
    /// @brief Compute the transpose of the derivative operator on a given
    /// vector.
@@ -168,7 +168,7 @@ public:
          f(fields_e, direction_l, daction_l);
       }
       prolongation_transpose(daction_l, result_t);
-   };
+   }
 
    /// @brief Assemble the derivative operator into a SparseMatrix.
    ///
@@ -1302,8 +1302,8 @@ void DifferentiableOperator::AddIntegrator(
                   else
                   {
                      MFEM_ASSERT(trial_dofmap.Size() == num_trial_dof,
-                                 "internal error: dof map of the test space does not "
-                                 "match previously determined number of test space dofs");
+                                 "internal error: dof map of the trial space does not "
+                                 "match previously determined number of trial space dofs");
 
                      for (int vd = 0; vd < trial_vdim; vd++)
                      {

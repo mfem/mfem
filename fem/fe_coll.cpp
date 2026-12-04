@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -1781,8 +1781,16 @@ H1_FECollection::H1_FECollection(const int p, const int dim, const int btype,
                      Quadrature1D::Invalid,
                      "unsupported BasisType: " << BasisType::Name(btype));
 
-         snprintf(h1_name, 32, "H1@%c_%dD_P%d",
-                  (int)BasisType::GetChar(btype), dim, p);
+         if (pyr_type == ScalarPyramid::DefaultType)
+         {
+            snprintf(h1_name, 32, "H1@%c_%dD_P%d",
+                     (int)BasisType::GetChar(btype), dim, p);
+         }
+         else
+         {
+            snprintf(h1_name, 32, "H1@%c_%dD_P%d_Pyr%d",
+                     (int)BasisType::GetChar(btype), dim, p, pyr_type);
+         }
       }
    }
 

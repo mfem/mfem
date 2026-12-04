@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -405,7 +405,7 @@ struct FaceNodes
       std::sort(t2.nodes.begin(), t2.nodes.end());
       return std::lexicographical_compare(t1.begin(), t1.end(),
                                           t2.nodes.begin(), t2.nodes.end());
-   };
+   }
 };
 
 /**
@@ -420,7 +420,7 @@ Geometry::Type FaceGeomFromNodes(const std::array<int, NCMesh::MaxFaceNodes>
    if (nodes[3] == -1) { return Geometry::Type::TRIANGLE; }
    if (nodes[0] == nodes[1] && nodes[2] == nodes[3]) { return Geometry::Type::SEGMENT; }
    return Geometry::Type::SQUARE;
-};
+}
 
 } // namespace
 

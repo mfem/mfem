@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -88,6 +88,19 @@ ComplexGridFunction::ComplexGridFunction(Mesh *m, std::istream &input)
    gfi->MakeRef(fes, *this, fes->GetVSize());
 
    fes_sequence = fes->GetSequence();
+}
+
+ComplexGridFunction::ComplexGridFunction(const ComplexGridFunction &rhs)
+   : Vector(rhs), fes(rhs.fes), fec_owned(NULL), fes_sequence(rhs.fes_sequence)
+{
+   UseDevice(true);
+
+   // the real and imaginary parts have to alias the copy's own data
+   gfr = new GridFunction(*rhs.gfr);
+   gfr->Vector::MakeRef(*this, 0, rhs.gfr->Size());
+
+   gfi = new GridFunction(*rhs.gfi);
+   gfi->Vector::MakeRef(*this, rhs.gfr->Size(), rhs.gfi->Size());
 }
 
 void ComplexGridFunction::Destroy()
@@ -1333,6 +1346,20 @@ ParComplexGridFunction::ParComplexGridFunction(ParMesh *m, std::istream &input)
    fes_sequence = pfes->GetSequence();
 }
 
+ParComplexGridFunction::ParComplexGridFunction(
+   const ParComplexGridFunction &rhs)
+   : Vector(rhs), pfes(rhs.pfes), fec_owned(NULL), fes_sequence(rhs.fes_sequence)
+{
+   UseDevice(true);
+
+   // the real and imaginary parts have to alias the copy's own data
+   pgfr = new ParGridFunction(*rhs.pgfr);
+   pgfr->Vector::MakeRef(*this, 0, rhs.pgfr->Size());
+
+   pgfi = new ParGridFunction(*rhs.pgfi);
+   pgfi->Vector::MakeRef(*this, rhs.pgfr->Size(), rhs.pgfi->Size());
+}
+
 void ParComplexGridFunction::Destroy()
 {
    delete pgfr; delete pgfi;
@@ -1920,7 +1947,10 @@ struct ZeroDiagonalHypreKernel
    void MFEM_HOST_DEVICE operator()(int k) const
    {
       const int j = ess_tdof_list[k];
-      diag_data[diag_i[j]] = 0.0;
+      if (diag_i[j] < diag_i[j + 1])
+      {
+         diag_data[diag_i[j]] = 0.0;
+      }
    }
 };
 }
