@@ -751,6 +751,13 @@ set(MFEM_INSTALL_DIR ${CMAKE_INSTALL_PREFIX})
 
 # Declaring the library
 mfem_add_library(mfem ${SOURCES} ${HEADERS} ${MASTER_HEADERS})
+
+if (MSVC)
+   target_compile_options(mfem PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/wd4819>")
+endif()
+if (WIN32 AND MFEM_CUDA_COMPILER_IS_NVCC)
+   target_compile_options(mfem PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/wd4819>")
+endif()
 target_compile_features(mfem PUBLIC cxx_std_${CMAKE_CXX_STANDARD})
 # message(STATUS "TPL_LIBRARIES = ${TPL_LIBRARIES}")
 target_link_libraries(mfem PUBLIC ${TPL_LIBRARIES} ${TPL_TARGETS})
