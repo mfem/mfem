@@ -52,7 +52,7 @@ struct MassDiffusionQF
    }
 };
 
-static_assert(detail::is_local_qfunc_v<MassDiffusionQF>);
+static_assert(future::detail::is_local_qfunc_v<MassDiffusionQF>);
 
 template <typename backend_t>
 std::unique_ptr<DifferentiableOperator> MakeOperator(

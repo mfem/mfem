@@ -45,9 +45,9 @@ const typename map_t::mapped_type &FindOrDefault(
 template <typename key_t>
 struct DerivativeCallbackSet
 {
-   const detail::OperatorIntegrators &domain_integrators;
-   const detail::OperatorIntegrators &boundary_integrators;
-   const std::shared_ptr<detail::QpCachePool> &qp_cache_pool;
+   const future::detail::OperatorIntegrators &domain_integrators;
+   const future::detail::OperatorIntegrators &boundary_integrators;
+   const std::shared_ptr<future::detail::QpCachePool> &qp_cache_pool;
    const DerivativeMap<key_t, FieldDescriptor> &outfds;
 };
 
