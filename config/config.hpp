@@ -108,11 +108,9 @@ constexpr real_t operator""_r(unsigned long long v)
 #endif
 
 // Windows specific options
-#ifdef _WIN32
-#ifndef _USE_MATH_DEFINES
+#if defined(_WIN32) && !defined(_USE_MATH_DEFINES)
 // Macro needed to get defines like M_PI from <cmath>. (Visual Studio C++ only?)
 #define _USE_MATH_DEFINES
-#endif
 #endif
 // Macro MFEM_EXPORT: this macro is used when declaring exported global
 // variables and static class variables in public header files, e.g.:
