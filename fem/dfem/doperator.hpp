@@ -623,7 +623,7 @@ public:
       // as the derivative may be only transposed or assembled.
       MFEM_VERIFY(!(cached_apply && functional_gradient),
                   name << " is the gradient of a functional, which has "
-                  "no cached apply; drop use_cached_setup");
+                        "no cached apply; drop use_cached_setup");
       daction_l.resize(outfds.size());
 
       // Null-initialised: allocated below for the registered kernels.

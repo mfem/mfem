@@ -328,8 +328,8 @@ struct DerivativeSetup
       {
          detail::make_qf_tensor_array<
          detail::qf_param_decay_t<typename tuple_element<Is, params_t>::type>>(
-            xq.GetBlock(Is).Read(), &input_qlayouts[Is], gnqp,
-            xq.GetBlock(Is).Size())...
+                                                                               xq.GetBlock(Is).Read(), &input_qlayouts[Is], gnqp,
+                                                                               xq.GetBlock(Is).Size())...
       };
    }
 

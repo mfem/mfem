@@ -295,10 +295,10 @@ public:
                   MFEM_CONTRACT_VAR(XEd);
                   if constexpr (is_identity_fop_v<FOP>)
                   {
-                     parg = as_tensor<ARG>(&XE(0, qx, qy, qz, e));
+                     parg = qf_identity_pull_value<ARG>(XE, qx, qy, qz, e);
                      if constexpr (input_activity[i])
                      {
-                        targ = as_tensor<ARG>(&XEd(0, qx, qy, qz, e));
+                        targ = qf_identity_pull_value<ARG>(XEd, qx, qy, qz, e);
                      }
                   }
                   else if constexpr (is_weight_fop_v<FOP>)
@@ -348,7 +348,7 @@ public:
                      typename qf_param_slot<qfunc_t, o>::qf_reg_param_t;
                   if constexpr (is_identity_fop_v<FOP>)
                   {
-                     as_tensor<ARG>(&YE(0, qx, qy, qz, e)) = qout;
+                     qf_identity_write_value(YE, qx, qy, qz, e, qout);
                   }
                   else if constexpr (is_value_fop_v<FOP> ||
                                      is_gradient_fop_v<FOP>)
@@ -389,7 +389,7 @@ public:
                      }
                      else
                      {
-                        qarg = as_tensor<ARG>(&XE(0, qx, qy, qz, e));
+                        qarg = qf_identity_pull_value<ARG>(XE, qx, qy, qz, e);
                      }
                   }
                   else if constexpr (is_weight_fop_v<FOP>)
@@ -444,7 +444,7 @@ public:
                      }
                      else
                      {
-                        as_tensor<ARG>(&YE(0, qx, qy, qz, e)) = qarg;
+                        qf_identity_write_value(YE, qx, qy, qz, e, qarg);
                      }
                   }
                   else if constexpr (is_value_fop_v<FOP> ||

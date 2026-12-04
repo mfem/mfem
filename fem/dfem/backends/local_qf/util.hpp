@@ -184,6 +184,69 @@ struct qf_param_slot
 };
 
 ///////////////////////////////////////////////////////////////////////////////
+/// @brief Read a plain Identity argument with its first tensor index contiguous.
+/// @tparam ARG Plain scalar or tensor type of the q-function argument.
+/// @param XE Quadrature data indexed by (component, qx, qy, qz, element).
+/// @param qx First quadrature-point coordinate.
+/// @param qy Second quadrature-point coordinate.
+/// @param qz Third quadrature-point coordinate (zero in 2D).
+/// @param e Element index.
+/// @return A rank-two tensor copy, or a scalar/vector reference into @a XE.
+template <typename ARG, typename XE_T>
+MFEM_HOST_DEVICE inline decltype(auto) qf_identity_pull_value(
+   const XE_T &XE, int qx, int qy, int qz, int e)
+{
+   static_assert(qf_param_shape<ARG>::rank <= 2);
+   if constexpr (qf_param_shape<ARG>::rank == 2)
+   {
+      constexpr int e0 = qf_param_shape<ARG>::extents[0];
+      constexpr int e1 = qf_param_shape<ARG>::extents[1];
+      ARG arg;
+      MFEM_UNROLL(e0)
+      for (int i = 0; i < e0; ++i)
+      {
+         MFEM_UNROLL(e1)
+         for (int j = 0; j < e1; ++j)
+         {
+            arg(i, j) = XE(i + e0 * j, qx, qy, qz, e);
+         }
+      }
+      return arg;
+   }
+   else { return as_tensor<ARG>(&XE(0, qx, qy, qz, e)); }
+}
+
+/// @brief Write a plain Identity result with its first tensor index contiguous.
+/// @tparam ARG Plain scalar or tensor type of the q-function result.
+/// @param YE Quadrature data indexed by (component, qx, qy, qz, element).
+/// @param qx First quadrature-point coordinate.
+/// @param qy Second quadrature-point coordinate.
+/// @param qz Third quadrature-point coordinate (zero in 2D).
+/// @param e Element index.
+/// @param arg Result to store; rank-two tensors use component i + extent[0]*j.
+template <typename ARG, typename YE_T>
+MFEM_HOST_DEVICE inline void qf_identity_write_value(
+   const YE_T &YE, int qx, int qy, int qz, int e, const ARG &arg)
+{
+   static_assert(qf_param_shape<ARG>::rank <= 2);
+   if constexpr (qf_param_shape<ARG>::rank == 2)
+   {
+      constexpr int e0 = qf_param_shape<ARG>::extents[0];
+      constexpr int e1 = qf_param_shape<ARG>::extents[1];
+      MFEM_UNROLL(e0)
+      for (int i = 0; i < e0; ++i)
+      {
+         MFEM_UNROLL(e1)
+         for (int j = 0; j < e1; ++j)
+         {
+            YE(i + e0 * j, qx, qy, qz, e) = arg(i, j);
+         }
+      }
+   }
+   else { as_tensor<ARG>(&YE(0, qx, qy, qz, e)) = arg; }
+}
+
+///////////////////////////////////////////////////////////////////////////////
 /// Spatial dimension carried by fop slot `I`, or 0 when that slot is not a
 /// Gradient. Slot `I` indexes the fop tuple and the q-function parameter list
 /// alike, so the tuple must be the inputs and outputs concatenated in signature
@@ -1302,7 +1365,7 @@ struct QpCacheLayout
    /// Which inputs depend on the derivative, see StaticInputDep().
    static constexpr auto input_activity =
       detail::make_activity_map<static_cast<std::size_t>(derivative_id)>(
-         inputs_t {});
+   inputs_t {});
 
    template <std::size_t input_slot>
    static constexpr bool StaticInputDep()

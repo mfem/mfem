@@ -263,7 +263,7 @@ TEST_CASE("dFEM derivative cache per state", "[Parallel][dFEM]")
    const int n = fes.GetTrueVSize();
 
    DifferentiableOperator F({ { U, &fes }, { X, nodes->ParFESpace() } },
-                            { { U, &fes } }, pmesh);
+   { { U, &fes } }, pmesh);
    constexpr auto kernels = DerivativeKernels::Action |
                             DerivativeKernels::Apply |
                             DerivativeKernels::ApplyTranspose |

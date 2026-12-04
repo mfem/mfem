@@ -97,7 +97,7 @@ forward_seeds_at(qfunc_t &qfunc, args_t &args,
             call_fwddiff<Layout::input_activity>(
                qfunc, args, shadow_args,
                std::make_index_sequence<Layout::n_inputs +
-                                        Layout::n_outputs> {});
+               Layout::n_outputs> {});
 
             store_cache_column<Layout>(cache, q, e, c_offset_s + c,
                                        [&](auto oc, int i, int k)
@@ -325,7 +325,7 @@ public:
                         typename qf_param_slot<qfunc_t, i>::qf_reg_param_t;
                      if constexpr (is_identity_fop_v<FOP>)
                      {
-                        parg = as_tensor<ARG>(&XE(0, qx, qy, qz, e));
+                        parg = qf_identity_pull_value<ARG>(XE, qx, qy, qz, e);
                      }
                      else if constexpr (is_weight_fop_v<FOP>)
                      {
@@ -370,7 +370,7 @@ public:
                         }
                         else
                         {
-                           qarg = as_tensor<ARG>(&XE(0, qx, qy, qz, e));
+                           qarg = qf_identity_pull_value<ARG>(XE, qx, qy, qz, e);
                         }
                      }
                      else if constexpr (is_weight_fop_v<FOP>)
