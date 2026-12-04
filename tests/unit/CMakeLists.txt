@@ -205,6 +205,20 @@ set(UNIT_TESTS_SRCS
   # ceed/test_ceed_main.cpp
 )
 
+# In MPI builds, some serial unit tests initialize MPI (debug_device_tests, and
+# the GSLIB tests through FindPointsGSLIB), so run them with the MPI launcher on
+# 1 rank. Running them directly can fail, e.g. inside an srun step using PMI2.
+function(add_serial_unit_test name)
+    if (MFEM_USE_MPI)
+        add_test(NAME ${name}
+                 COMMAND ${MPIEXEC} ${MPIEXEC_NUMPROC_FLAG} 1
+                 ${MPIEXEC_PREFLAGS} $<TARGET_FILE:${name}>
+                 ${MPIEXEC_POSTFLAGS})
+    else()
+        add_test(NAME ${name} COMMAND ${name})
+    endif()
+endfunction()
+
 #-----------------------------------------------------------
 # SERIAL CPU TESTS: unit_tests
 #-----------------------------------------------------------
@@ -237,7 +251,7 @@ add_dependencies(unit_tests copy_miniapps_nurbs_data)
 #   make unit_tests
 #   ctest -R unit_tests [-V]
 if (MFEM_USE_DOUBLE) # otherwise returns MFEM_SKIP_RETURN_VALUE
-    add_test(NAME unit_tests COMMAND unit_tests)
+    add_serial_unit_test(unit_tests)
 endif()
 
 #-----------------------------------------------------------
@@ -256,7 +270,7 @@ if (MFEM_USE_CUDA)
     target_link_libraries(gpu_unit_tests unit_tests_srcs)
     add_dependencies(${MFEM_ALL_TESTS_TARGET_NAME} gpu_unit_tests)
     if (MFEM_USE_DOUBLE) # otherwise returns MFEM_SKIP_RETURN_VALUE
-        add_test(NAME gpu_unit_tests COMMAND gpu_unit_tests)
+        add_serial_unit_test(gpu_unit_tests)
     endif()
 endif()
 
@@ -275,7 +289,7 @@ if (MFEM_USE_HIP)
     target_link_libraries(gpu_unit_tests unit_tests_srcs)
     add_dependencies(${MFEM_ALL_TESTS_TARGET_NAME} gpu_unit_tests)
     if (MFEM_USE_DOUBLE) # otherwise returns MFEM_SKIP_RETURN_VALUE
-        add_test(NAME gpu_unit_tests COMMAND gpu_unit_tests)
+        add_serial_unit_test(gpu_unit_tests)
     endif()
 endif()
 
@@ -559,4 +573,4 @@ target_link_libraries(debug_device_tests mfem)
 add_dependencies(debug_device_tests copy_miniapps_multidomain_data)
 add_dependencies(debug_device_tests copy_miniapps_nurbs_data)
 add_dependencies(${MFEM_ALL_TESTS_TARGET_NAME} debug_device_tests)
-add_test(NAME debug_device_tests COMMAND debug_device_tests)
+add_serial_unit_test(debug_device_tests)
