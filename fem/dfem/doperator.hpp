@@ -1843,18 +1843,18 @@ public:
 
    /// Collective Mult of the derivatives obtained from GetDerivatives().
    template <size_t N>
-   void Mult(const std::array<std::shared_ptr<DerivativeOperator>, N>
-             &derivatives, const Vector *const (&x)[N],
-             MultiVector *const (&y)[N]) const
+   void MultDerivatives(const std::array<std::shared_ptr<DerivativeOperator>, N>
+                        &derivatives, const Vector *const (&x)[N],
+                        MultiVector *const (&y)[N]) const
    {
       for (size_t i = 0; i < N; i++) { derivatives[i]->Mult(*x[i], *y[i]); }
    }
 
    /// Collective MultTranspose of the derivatives obtained from GetDerivatives().
    template <size_t N>
-   void MultTranspose(const std::array<std::shared_ptr<DerivativeOperator>, N>
-                      &derivatives, const MultiVector &x,
-                      MultiVector *const (&y)[N]) const
+   void MultTransposeDerivatives(
+      const std::array<std::shared_ptr<DerivativeOperator>, N> &derivatives,
+      const MultiVector &x, MultiVector *const (&y)[N]) const
    {
       for (size_t i = 0; i < N; i++)
       {

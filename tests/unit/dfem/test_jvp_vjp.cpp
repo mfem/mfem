@@ -137,11 +137,11 @@ static void VerifyJvpVjp(DifferentiableOperator &F,
 
    Vector yv(tvsize);
    MultiVector myv{ yv };
-   F.Mult(dG, { &dX, &dY }, { &my, &myv });
+   F.MultDerivatives(dG, { &dX, &dY }, { &my, &myv });
    same(dU);
    y = yv;
    same(dV);
-   F.MultTranspose(dG, mdZ_star, { &my, &myv });
+   F.MultTransposeDerivatives(dG, mdZ_star, { &my, &myv });
    same(dX_star);
    y = yv;
    same(dY_star);
