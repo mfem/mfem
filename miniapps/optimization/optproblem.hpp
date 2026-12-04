@@ -129,6 +129,11 @@ public:
    /// this model (and any copy of it).
    int RegisterField(int size, const Array<int> &ess_dofs, bool copy_ess=true);
 
+   const Array<int> &GetFieldSizes() const
+   {
+      return field_sizes;
+   }
+
    /// Resize a field. Essential dofs and dofwise bounds will be cleared.
    void UpdateFieldSize(int field_id, int new_size);
 
@@ -142,13 +147,19 @@ public:
    /// @a upper must outlive this model (and any copy of it).
    void SetFieldBounds(int field_id, const Vector &lower, const Vector &upper,
                        bool copy_bounds=true);
-   const Vector& GetFieldLowerBounds(int field_id)
+
+   bool HasFieldBounds(int field_id) const
+   {
+      return field_lower_bounds[field_id] != nullptr;
+   }
+
+   const Vector& GetFieldLowerBounds(int field_id) const
    {
       MFEM_VERIFY(field_id >= 0 && field_id < field_sizes.Size(),
                   "Field index out of range.");
       return *field_lower_bounds[field_id];
    }
-   const Vector& GetFieldUpperBounds(int field_id)
+   const Vector& GetFieldUpperBounds(int field_id) const
    {
       MFEM_VERIFY(field_id >= 0 && field_id < field_sizes.Size(),
                   "Field index out of range.");

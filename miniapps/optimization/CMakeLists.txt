@@ -26,6 +26,23 @@ add_mfem_miniapp(optproblem_test
   EXTRA_HEADERS ${OPTIMIZATION_HEADERS}
   LIBRARIES mfem)
 
+if (MFEM_USE_HIOP AND MFEM_USE_MPI)
+  add_mfem_miniapp(hiop_test
+    MAIN hiop_test.cpp
+    EXTRA_SOURCES ${OPTIMIZATION_SOURCES} hiop_opt.cpp
+    EXTRA_HEADERS ${OPTIMIZATION_HEADERS} hiop_opt.hpp
+    LIBRARIES mfem)
+endif()
+
 if (MFEM_ENABLE_TESTING)
   add_test(NAME optproblem_test COMMAND optproblem_test)
+
+  if (MFEM_USE_HIOP AND MFEM_USE_MPI)
+    add_test(NAME hiop_test_np${MFEM_MPI_NP}
+      COMMAND ${MPIEXEC} ${MPIEXEC_NUMPROC_FLAG} ${MFEM_MPI_NP}
+      ${MPIEXEC_PREFLAGS}
+      $<TARGET_FILE:hiop_test>
+      -m ${PROJECT_SOURCE_DIR}/data/periodic-segment.mesh -p 0 -dt 0.005 -no-vis
+      ${MPIEXEC_POSTFLAGS})
+  endif()
 endif()
