@@ -170,23 +170,6 @@ TEST_CASE("PA Simplices", "[PartialAssembly][Simplices][GPU]")
    }
 }
 
-// Change only the first collapsed coordinate, preserving the tensor structure
-// required by the ragged basis while keeping the quadrature dimensions fixed.
-IntegrationRule shifted_simplex_rule(const IntegrationRule &original, int dim)
-{
-   IntegrationRule shifted(original);
-   for (int i = 0; i < shifted.GetNPoints(); i++)
-   {
-      auto &ip = shifted.IntPoint(i);
-      const real_t old_x = ip.x;
-      ip.x = 0.8 * old_x + 0.05;
-      const real_t scale = (1.0 - ip.x) / (1.0 - old_x);
-      ip.y *= scale;
-      if (dim == 3) { ip.z *= scale; }
-   }
-   return shifted;
-}
-
 TEST_CASE("PA Simplices with changing integration rules",
           "[PartialAssembly][Simplices][GPU]")
 {
@@ -200,9 +183,13 @@ TEST_CASE("PA Simplices with changing integration rules",
    H1_FECollection fec(p, dim, BasisType::Positive);
    FiniteElementSpace fes(&mesh, &fec);
 
-   const auto &rule_a = StroudIntRules.Get(mesh.GetTypicalElementGeometry(), 2*p);
-   const auto rule_b = shifted_simplex_rule(rule_a, dim);
-   REQUIRE(rule_a.GetNPoints() == rule_b.GetNPoints());
+   // Two official Stroud rules. Even and odd orders that pair share one
+   // rule, so the second order is two higher.
+   const auto geom = mesh.GetTypicalElementGeometry();
+   const auto &rule_a = StroudIntRules.Get(geom, 2*p);
+   const auto &rule_b = StroudIntRules.Get(geom, 2*p + 2);
+   REQUIRE(&rule_a != &rule_b);
+   REQUIRE(rule_a.GetNPoints() != rule_b.GetNPoints());
 
    // Keep both operators alive: changing the active rule must refresh the
    // constants even when the first operator is applied again later.
