@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -21,7 +21,6 @@
                           std::make_index_sequence */
 #include <algorithm>   // std::min
 #include <tuple>       // std::apply, std::tuple_size_v
-#include <numeric>     // std::iota
 
 namespace mfem
 {
@@ -126,7 +125,7 @@ public:
    }
 
 private:
-   scalar_t *data;  /// Not owned
+   scalar_t *m_data;  /// Global data array. Not owned.
    std::array<std::size_t,ndims> dyn_sizes;
    std::array<std::size_t,total_dims> strides;
 
@@ -134,13 +133,20 @@ public:
    /** @brief Constructor with the default, column-major or left, layout where
        the dynamic dimensions are first, on the left, and the tensor dimensions
        are second. */
+   MFEM_HOST_DEVICE
    tensor_ndarray(scalar_t *ptr, std::array<std::size_t,ndims> dynamic_sizes)
-      : data(ptr), dyn_sizes(dynamic_sizes)
+      : m_data(ptr), dyn_sizes(dynamic_sizes)
    {
       std::array<std::size_t,total_dims> default_perm;
-      std::iota(default_perm.begin(), default_perm.end(), 0); // 0, 1, 2, ...
+      for (std::size_t i = 0; i < total_dims; i++)
+      {
+         default_perm[i] = i;
+      }
       set_layout(default_perm);
    }
+
+   /// Access the underlying global data array.
+   MFEM_HOST_DEVICE scalar_t *data() const { return m_data; }
 
    /// Number of dynamic array dimensions.
    static constexpr std::size_t rank() { return ndims; }
@@ -177,7 +183,7 @@ public:
    /** The entries of @a perm are numbers identifying either a dynamic or a
        tensor (static) dimension. Values in the range [0,rank()) identify the
        dynamic dimensions and values in the range [rank(),rank()+tensor_rank())
-       identify the tensor dymensions. The first entry in @a perm determines
+       identify the tensor dimensions. The first entry in @a perm determines
        which dynamic or tensor dimension will have stride 1. The k-th entry of
        @a perm determines which dimension will use the next stride which is
        defined as the product of the sizes of all k-1 previous dimensions from
@@ -200,7 +206,7 @@ public:
       }
    }
 
-   /** @brief Comute the dynamic offset for a given dynamic multi-index @a is.
+   /** @brief Compute the dynamic offset for a given dynamic multi-index @a is.
        The total offset in the global data array is the sum of the dynamic and
        static (tensor) offsets. */
    MFEM_HOST_DEVICE
@@ -215,7 +221,7 @@ public:
       return dynamic_offset;
    }
 
-   /** @brief Comute the static (tensor) offset for a given tensor multi-index
+   /** @brief Compute the static (tensor) offset for a given tensor multi-index
        @a js. The total offset in the global data array is the sum of the
        dynamic and static (tensor) offsets. */
    MFEM_HOST_DEVICE
@@ -247,7 +253,7 @@ public:
             const std::array<std::size_t,tensor_rank()> &js)
       {
          ::mfem::future::apply(result, js) =
-            data[dynamic_offset + get_static_offset(js)];
+            m_data[dynamic_offset + get_static_offset(js)];
       });
       return result;
    }
@@ -303,7 +309,7 @@ public:
                       const std::array<std::size_t,rank()> &is)
          : base_array(base)
       {
-         offset_data = base_array.data + base_array.get_dynamic_offset(is);
+         offset_data = base_array.m_data + base_array.get_dynamic_offset(is);
       }
 
       /// Read-write access to a particular entry of the referenced tensor.
@@ -313,6 +319,17 @@ public:
       scalar_t &operator()(const std::array<std::size_t,tensor_rank()> &js)
       {
          return offset_data[base_array.get_static_offset(js)];
+      }
+
+      /// Read-write access to a particular entry of the referenced tensor.
+      /** The returned reference points to the corresponding entry in the global
+          data array of the base tensor_ndarray. */
+      template <typename... index_types> MFEM_HOST_DEVICE
+      scalar_t &operator()(index_types... js)
+      {
+         static_assert(sizeof...(js) == tensor_rank(),
+                       "invalid number of indices!");
+         return operator()({std::size_t(js)...});
       }
 
       /** @brief Write a tensor to the referenced tensor in the global data
@@ -365,6 +382,7 @@ public:
     explicitly given as template parameters, the rest can be deduced from the
     function call arguments. */
 template <int... tensor_sizes, typename scalar_t, typename... dyn_sizes_t>
+MFEM_HOST_DEVICE
 decltype(auto) make_tensor_ndarray(scalar_t *ptr, dyn_sizes_t... dynamic_sizes)
 {
    return tensor_ndarray<scalar_t,sizeof...(dynamic_sizes),tensor_sizes...>(
@@ -374,6 +392,7 @@ decltype(auto) make_tensor_ndarray(scalar_t *ptr, dyn_sizes_t... dynamic_sizes)
 
 /// Alias for make_tensor_ndarray = make_tensor_array.
 template <int... tensor_sizes, typename scalar_t, typename... dyn_sizes_t>
+MFEM_HOST_DEVICE
 decltype(auto) make_tensor_array(scalar_t *ptr, dyn_sizes_t... dynamic_sizes)
 {
    return tensor_ndarray<scalar_t,sizeof...(dynamic_sizes),tensor_sizes...>(

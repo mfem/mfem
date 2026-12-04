@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -94,6 +94,20 @@ TEST_CASE("Integration rule container with no refinement", "[IntegrationRules]")
       }
       REQUIRE(true);
    }
+}
+
+
+TEST_CASE("Integration rule ownership", "[IntegrationRules]")
+{
+   IntegrationRules rules;
+   // The registry owns and deletes the rule.
+   rules.Set(Geometry::PRISM, 4, *new IntegrationRule(3));
+
+   REQUIRE(rules.IsUserSet(Geometry::PRISM, 4));
+   REQUIRE(!rules.IsUserSet(Geometry::PRISM, 5));
+
+   rules.Get(Geometry::TETRAHEDRON, 4);
+   REQUIRE(!rules.IsUserSet(Geometry::TETRAHEDRON, 4));
 }
 
 

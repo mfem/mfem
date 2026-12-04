@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -51,7 +51,7 @@ public:
    using Vector::operator=;
    using Vector::operator();
 
-   ParticleVector() : vdim(1), ordering(Ordering::byNODES) {};
+   ParticleVector() : vdim(1), ordering(Ordering::byNODES) {}
 
    /// Initialize an empty ParticleVector of vdim \p vdim_ with
    /// ordering \p ordering_.

@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -25,7 +25,7 @@ struct TMOP_PA_Metric_077 : TMOP_PA_Metric_2D
       kernels::InvariantsEvaluator2D ie(Args().J(Jpt));
       const real_t I2b = ie.Get_I2b();
       return 0.5 * (I2b * I2b + 1. / (I2b * I2b) - 2.);
-   };
+   }
 
    MFEM_HOST_DEVICE void EvalP(const real_t (&Jpt)[4],
                                const real_t *w, real_t (&P)[4]) const final
@@ -75,6 +75,6 @@ using assemble = TMOPAssembleGradPA2D;
 using energy = TMOPEnergyPA2D;
 using mult = TMOPAddMultPA2D;
 
-MFEM_TMOP_REGISTER_METRIC(metric, assemble, energy, mult, 77);
+MFEM_TMOP_REGISTER_METRIC(metric, assemble, energy, mult, 77)
 
 } // namespace mfem
