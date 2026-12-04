@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -667,9 +667,84 @@ void Mesh::GetEdgeTransformation(int EdgeNo,
          }
          EdTr->SetFE(edge_el);
       }
-      else
+      else // L2 Nodes (e.g., periodic mesh), go through the face containing the edge
       {
-         MFEM_ABORT("Not implemented.");
+         // Search for a face that contains this edge
+         GetEdgeFaceTable();
+
+         Array<int> faces_e;
+         edge_face->GetRow(EdgeNo, faces_e);
+
+         MFEM_VERIFY(faces_e.Size() > 0, "Edge not found in any face!");
+         const int face_no = faces_e[0];
+
+         // Get edge local index and orientation
+         Array<int> edges_f, oris_f;
+         GetFaceEdges(face_no, edges_f, oris_f);
+         const int local_idx = edges_f.Find(EdgeNo);
+         MFEM_ASSERT(local_idx >= 0, "Edge not found on the face!");
+         const int edge_ori = oris_f[local_idx] > 0 ? 0 : 1;
+
+         // Get face information
+         const FaceInfo &face_info = faces_info[face_no];
+
+         // Get transformation from face to edge
+         IntegrationPointTransformation LocEdge;
+         int edge_info = EncodeFaceInfo(local_idx, edge_ori);
+         Element::Type face_type = GetFaceElementType(face_no);
+
+         switch (face_type)
+         {
+            case Element::TRIANGLE:
+               GetLocalSegToTriTransformation(LocEdge.Transf, edge_info);
+               break;
+            case Element::QUADRILATERAL:
+               GetLocalSegToQuadTransformation(LocEdge.Transf, edge_info);
+               break;
+            default:
+               MFEM_ABORT("Unsupported face type for edge transformation!");
+         }
+
+         // Get edge element
+         const int order = Nodes->FESpace()->GetElementOrder(face_info.Elem1No);
+         const L2_FECollection *l2_fec = dynamic_cast<const L2_FECollection*>
+                                         (Nodes->FESpace()->FEColl());
+         if (l2_fec)
+         {
+            // L2 elements do not have a defined trace space
+            if (!EdgeTransfElement || EdgeTransfElement->GetOrder() != order
+                || EdgeTransfElement->GetBasisType() != l2_fec->GetBasisType())
+            {
+               EdgeTransfElement = make_unique<L2_SegmentElement>(
+                                      order, l2_fec->GetBasisType());
+            }
+            edge_el = EdgeTransfElement.get();
+         }
+         else
+         {
+            MFEM_ABORT("Unsupported finite element collection.");
+         }
+
+         // Map edge nodes to face reference space
+         IntegrationRule face_ir(edge_el->GetDof());
+         LocEdge.Transform(edge_el->GetNodes(), face_ir);
+
+         // Then, map from face to element
+         IntegrationPointTransformation Loc1;
+         GetLocalFaceTransformation(face_type,
+                                    GetElementType(face_info.Elem1No),
+                                    Loc1.Transf, face_info.Elem1Inf);
+
+         IntegrationRule elem_ir(edge_el->GetDof());
+         Loc1.Transf.ElementNo = face_info.Elem1No;
+         Loc1.Transf.ElementType = ElementTransformation::ELEMENT;
+         Loc1.Transf.mesh = this;
+         Loc1.Transform(face_ir, elem_ir);
+
+         // Finally, get the physical coordinates
+         Nodes->GetVectorValues(Loc1.Transf, elem_ir, pm);
+
+         EdTr->SetFE(edge_el);
       }
    }
 }
@@ -1616,7 +1691,9 @@ Element::Type Mesh::GetFaceElementType(int Face) const
 
 Array<int> Mesh::GetFaceToBdrElMap() const
 {
-   Array<int> face_to_be(Dim == 2 ? NumOfEdges : NumOfFaces);
+   Array<int> face_to_be(Dim == 1 ? NumOfVertices :
+                         Dim == 2 ? NumOfEdges :
+                         Dim == 3 ? NumOfFaces : 0);
    face_to_be = -1;
    for (int i = 0; i < NumOfBdrElements; i++)
    {
@@ -1822,8 +1899,8 @@ void Mesh::Init()
 
 void Mesh::InitTables()
 {
-   el_to_edge =
-      el_to_face = el_to_el = bel_to_edge = face_edge = edge_vertex = NULL;
+   el_to_edge = el_to_face = el_to_el = bel_to_edge = NULL;
+   face_edge = edge_face = edge_vertex = NULL;
    face_to_elem = NULL;
 }
 
@@ -1846,6 +1923,7 @@ void Mesh::DestroyTables()
    }
 
    delete face_edge;
+   delete edge_face;
    delete edge_vertex;
 
    delete face_to_elem;
@@ -1919,6 +1997,7 @@ void Mesh::ResetLazyData()
 {
    delete el_to_el;     el_to_el = NULL;
    delete face_edge;    face_edge = NULL;
+   delete edge_face;    edge_face = NULL;
    delete face_to_elem;    face_to_elem = NULL;
    delete edge_vertex;  edge_vertex = NULL;
    DeleteGeometricFactors();
@@ -2452,6 +2531,9 @@ int Mesh::AddBdrPoint(int v, int attr)
 
 void Mesh::GenerateBoundaryElements()
 {
+   MFEM_VERIFY(!ncmesh, "GenerateBoundaryElements() is not supported for "
+               "nonconforming meshes.");
+
    for (auto &b : boundary)
    {
       FreeElement(b);
@@ -2829,20 +2911,26 @@ void Mesh::ReorderElements(const Array<int> &ordering, bool reorder_vertices)
    // - elements   - reorder of the pointers and the vertex ids if reordering
    //                the vertices
    // - vertices   - if reordering the vertices
-   // - boundary   - update the vertex ids, if reordering the vertices
+   // - boundary   - update the vertex ids if reordering the vertices; reorder
+   //                the array (Dim > 1) by face index so the result matches
+   //                what GenerateBoundaryElements would produce on a mesh that
+   //                was originally stored in the new element order
    // - faces      - regenerate
    // - faces_info - regenerate
 
    // Deleted by DeleteTables():
    // - el_to_edge  - rebuild in 2D and 3D only
    // - el_to_face  - rebuild in 3D only
-   // - bel_to_edge - rebuild in 3D only
+   // - bel_to_edge - rebuild in 3D only; rows then permuted to match the new
+   //                 boundary element ordering
    // - el_to_el    - no need to rebuild
    // - face_edge   - no need to rebuild
+   // - edge_face   - no need to rebuild
    // - edge_vertex - no need to rebuild
    // - geom_factors - no need to rebuild
 
-   // - be_to_face
+   // - be_to_face  - rebuild (Dim > 1); then permuted to match the new
+   //                 boundary element ordering
 
    // - Nodes
 
@@ -2939,6 +3027,66 @@ void Mesh::ReorderElements(const Array<int> &ordering, bool reorder_vertices)
    }
    // Update faces and faces_info
    GenerateFaces();
+
+   // Reorder boundary elements
+   if (Dim > 1)
+   {
+      // Build a sort permutation: boundary element i goes to position
+      // bdr_perm[i]. Sort by face index (be_to_face[i]) rather than just
+      // adjacent element index: after GetElementToFaceTable face indices are
+      // assigned in element order, so be_to_face encodes both the adjacent
+      // element and its local face position within that element.  This makes
+      // the result identical to what GenerateBoundaryElements would produce on
+      // a mesh that was originally written in Hilbert element order.
+      Array<int> bdr_perm(NumOfBdrElements);
+      for (int i = 0; i < NumOfBdrElements; ++i) { bdr_perm[i] = i; }
+      bdr_perm.Sort([this](int a, int b)
+      {
+         return be_to_face[a] < be_to_face[b];
+      });
+
+      // Apply permutation to the boundary element array and be_to_face
+      Array<Element *> new_boundary(NumOfBdrElements);
+      Array<int> new_be_to_face(NumOfBdrElements);
+      for (int new_i = 0; new_i < NumOfBdrElements; ++new_i)
+      {
+         new_boundary[new_i]   = boundary[bdr_perm[new_i]];
+         new_be_to_face[new_i] = be_to_face[bdr_perm[new_i]];
+      }
+      mfem::Swap(boundary, new_boundary);
+      new_boundary.DeleteAll(); // pointers are now owned by boundary; just free container
+      mfem::Swap(be_to_face, new_be_to_face);
+
+      // For 3D meshes bel_to_edge maps boundary element index -> edges.
+      // Permute its rows so the mapping stays consistent with the new boundary
+      // element ordering.
+      if (Dim == 3 && bel_to_edge)
+      {
+         int total_nnz = 0;
+         for (int new_i = 0; new_i < NumOfBdrElements; ++new_i)
+         {
+            total_nnz += bel_to_edge->RowSize(bdr_perm[new_i]);
+         }
+         Table *new_bel_to_edge = new Table;
+         new_bel_to_edge->SetDims(NumOfBdrElements, total_nnz);
+         int *new_I = new_bel_to_edge->GetI();
+         int *new_J = new_bel_to_edge->GetJ();
+         new_I[0] = 0;
+         for (int new_i = 0; new_i < NumOfBdrElements; ++new_i)
+         {
+            const int old_i  = bdr_perm[new_i];
+            const int nrow   = bel_to_edge->RowSize(old_i);
+            const int *old_J = bel_to_edge->GetRow(old_i);
+            for (int k = 0; k < nrow; ++k)
+            {
+               new_J[new_I[new_i] + k] = old_J[k];
+            }
+            new_I[new_i + 1] = new_I[new_i] + nrow;
+         }
+         delete bel_to_edge;
+         bel_to_edge = new_bel_to_edge;
+      }
+   }
 
    // Build the nodes from the saved locations if they were around before
    if (Nodes)
@@ -3260,11 +3408,25 @@ void Mesh::DoNodeReorder(DSTable *old_v_to_v, Table *old_elem_vert)
       // loop over all elements
       for (int i = 0; i < GetNE(); i++)
       {
+         fes->GetElementInteriorDofs(i, old_dofs);
+         // No need to permute the dofs if there are fewer than two
+         if (old_dofs.Size() < 2)
+         {
+            offset += old_dofs.Size();
+            continue;
+         }
+
          const int *old_v = old_elem_vert->GetRow(i);
          const int *new_v = elements[i]->GetVertices();
          const int *dof_ord;
          int new_or;
          const Geometry::Type geom = elements[i]->GetGeometryType();
+         if (geom == Geometry::CUBE || geom == Geometry::PRISM ||
+             geom == Geometry::PYRAMID)
+         {
+            offset += old_dofs.Size();
+            continue;
+         }
          switch (geom)
          {
             case Geometry::SEGMENT:
@@ -3288,9 +3450,8 @@ void Mesh::DoNodeReorder(DSTable *old_v_to_v, Table *old_elem_vert)
          dof_ord = fec->DofOrderForOrientation(geom, new_or);
          MFEM_VERIFY(dof_ord != NULL,
                      "FE collection '" << fec->Name()
-                     << "' does not define reordering for "
+                     << "' does not define reordering (" << new_or << ") for "
                      << Geometry::Name[geom] << " elements!");
-         fes->GetElementInteriorDofs(i, old_dofs);
          new_dofs.SetSize(old_dofs.Size());
          for (int j = 0; j < new_dofs.Size(); j++)
          {
@@ -4518,8 +4679,9 @@ Mesh::Mesh(const Mesh &mesh, bool copy_nodes)
    // Do NOT copy the element-to-element Table, el_to_el
    el_to_el = NULL;
 
-   // Do NOT copy the face-to-edge Table, face_edge
+   // Do NOT copy the face-to-edge Table, face_edge and edge_face
    face_edge = NULL;
+   edge_face = NULL;
    face_to_elem = NULL;
 
    // Copy the edge-to-vertex Table, edge_vertex
@@ -4596,10 +4758,24 @@ Mesh& Mesh::operator=(Mesh &&mesh)
    return *this;
 }
 
+#ifdef MFEM_USE_HDF5
+bool IsNativeNURBSHDF5(const std::string &filename);
+std::string ReadNativeNURBSHDF5(const std::string &filename);
+#endif
+
 Mesh Mesh::LoadFromFile(const std::string &filename, int generate_edges,
                         int refine, bool fix_orientation)
 {
    Mesh mesh;
+#ifdef MFEM_USE_HDF5
+   if (IsNativeNURBSHDF5(filename))
+   {
+      const std::string contents = ReadNativeNURBSHDF5(filename);
+      std::istringstream input(contents);
+      mesh.Load(input, generate_edges, refine, fix_orientation);
+      return mesh;
+   }
+#endif
    named_ifgzstream imesh(filename);
    if (!imesh) { MFEM_ABORT("Mesh file not found: " << filename << '\n'); }
    else { mesh.Load(imesh, generate_edges, refine, fix_orientation); }
@@ -4684,6 +4860,15 @@ Mesh::Mesh(const std::string &filename, int generate_edges, int refine,
 {
    // Initialization as in the default constructor
    SetEmpty();
+
+#ifdef MFEM_USE_HDF5
+   if (IsNativeNURBSHDF5(filename))
+   {
+      std::istringstream input(ReadNativeNURBSHDF5(filename));
+      Load(input, generate_edges, refine, fix_orientation);
+      return;
+   }
+#endif
 
    named_ifgzstream imesh(filename);
    if (!imesh)
@@ -4898,10 +5083,13 @@ void Mesh::SetMeshGen()
       {
          case Element::TETRAHEDRON:
             mesh_geoms |= (1 << Geometry::TETRAHEDRON);
+            [[fallthrough]];
          case Element::TRIANGLE:
             mesh_geoms |= (1 << Geometry::TRIANGLE);
+            [[fallthrough]];
          case Element::SEGMENT:
             mesh_geoms |= (1 << Geometry::SEGMENT);
+            [[fallthrough]];
          case Element::POINT:
             mesh_geoms |= (1 << Geometry::POINT);
             meshgen |= 1;
@@ -4909,6 +5097,7 @@ void Mesh::SetMeshGen()
 
          case Element::HEXAHEDRON:
             mesh_geoms |= (1 << Geometry::CUBE);
+            [[fallthrough]];
          case Element::QUADRILATERAL:
             mesh_geoms |= (1 << Geometry::SQUARE);
             mesh_geoms |= (1 << Geometry::SEGMENT);
@@ -5067,7 +5256,10 @@ void Mesh::Loader(std::istream &input, int generate_edges,
    }
    else if (mesh_type == "$MeshFormat") // Gmsh
    {
-      ReadGmshMesh(input, curved, read_gf);
+      ReadGmshMesh(input);
+      finalize_topo = false; // Gmsh mesh reader already finalizes the topology
+      curved = Nodes != nullptr;
+      read_gf = false;
    }
    else if
    ((mesh_type.size() > 2 &&
@@ -5131,7 +5323,12 @@ void Mesh::Loader(std::istream &input, int generate_edges,
       Nodes = new GridFunction(this, input);
 
       own_nodes = 1;
-      spaceDim = Nodes->VectorDim();
+      // Query the collection because a parallel partition may have no
+      // elements here (meshgen is reduced later in ParMesh::Load()). Mesh
+      // assumes a scalar nodal space, see NewNodes().
+      MFEM_VERIFY(Nodes->FESpace()->FEColl()->GetRangeType(Dim) ==
+                  FiniteElement::SCALAR, "the nodal space must be scalar");
+      spaceDim = Nodes->FESpace()->GetVDim();
       if (ncmesh) { ncmesh->spaceDim = spaceDim; }
 
       // Set vertex coordinates from the 'Nodes'
@@ -5506,7 +5703,7 @@ void Mesh::MakeRefined_(Mesh &orig_mesh, const Array<int> &ref_factors,
    for (int el_coarse = 0; el_coarse < orig_ne; ++el_coarse)
    {
       Geometry::Type geom = orig_mesh.GetElementBaseGeometry(el_coarse);
-      // Have we seen this pair of (goemetry, refinement level) before?
+      // Have we seen this pair of (geometry, refinement level) before?
       GeomRef id(geom, ref_factors[el_coarse]);
       if (point_matrices_offsets.find(id) == point_matrices_offsets.end())
       {
@@ -5546,10 +5743,8 @@ void Mesh::MakeRefined_(Mesh &orig_mesh, const Array<int> &ref_factors,
             ip.Get(Pj.GetColumn(k), Dim);
          }
 
-         Embedding &emb = CoarseFineTr.embeddings[el_fine];
-         emb.geom = geom;
-         emb.parent = el_coarse;
-         emb.matrix = offset + j;
+         CoarseFineTr.embeddings[el_fine] =
+            Embedding(el_coarse, geom, offset + j);
          ++el_fine;
       }
    }
@@ -5570,6 +5765,7 @@ Mesh Mesh::MakeSimplicial(const Mesh &orig_mesh)
    {
       mesh.MakeHigherOrderSimplicial_(orig_mesh, parent_elements);
    }
+   MFEM_VERIFY(mesh.CheckBdrElementOrientation(false) == 0, "");
    return mesh;
 }
 
@@ -5903,8 +6099,10 @@ Array<int> Mesh::MakeSimplicial_(const Mesh &orig_mesh, int *vglobal)
    sequence = orig_mesh.GetSequence();
    last_operation = orig_mesh.last_operation;
 
-   MFEM_ASSERT(CheckElementOrientation(false) == 0, "");
-   MFEM_ASSERT(CheckBdrElementOrientation(false) == 0, "");
+   if (orig_mesh.GetNodes() == nullptr)
+   {
+      MFEM_VERIFY(CheckElementOrientation(false) == 0, "");
+   }
 
    return parent_elems;
 }
@@ -5916,7 +6114,7 @@ void Mesh::MakeHigherOrderSimplicial_(const Mesh &orig_mesh,
    // Higher order associated to vertices are unchanged, and those for
    // previously existing edges. DOFs associated to new elements need to be set.
    const int sdim = orig_mesh.SpaceDimension();
-   auto *orig_fespace = orig_mesh.GetNodes()->FESpace();
+   auto *orig_fespace = orig_mesh.GetNodalFESpace();
    SetCurvature(orig_fespace->GetMaxElementOrder(), orig_fespace->IsDGSpace(),
                 orig_mesh.SpaceDimension(), orig_fespace->GetOrdering());
 
@@ -5935,7 +6133,7 @@ void Mesh::MakeHigherOrderSimplicial_(const Mesh &orig_mesh,
 
    Array<int> edofs; // element dofs in new element
    Array<int> parent_vertices, child_vertices; // vertices of parent and child.
-   Array<int> node_map; // node indices of parent from child.
+   Array<int> vertex_map; // vertex indices of parent from child.
    Vector edofvals; // values of elements dofs in original element
    // Storage for evaluating node function on parent element, at node locations
    // of child element
@@ -5953,7 +6151,7 @@ void Mesh::MakeHigherOrderSimplicial_(const Mesh &orig_mesh,
          case Geometry::Type::SEGMENT : // fall through
          case Geometry::Type::TRIANGLE : // fall through
          case Geometry::Type::TETRAHEDRON :
-            GetNodes()->FESpace()->GetElementVDofs(i, edofs);
+            GetNodalFESpace()->GetElementVDofs(i, edofs);
             GetNodes()->SetSubVector(edofs, edofvals);
             break;
          case Geometry::Type::CUBE : // fall through
@@ -5963,34 +6161,34 @@ void Mesh::MakeHigherOrderSimplicial_(const Mesh &orig_mesh,
          {
             // Extract the vertices of parent and child, can then form the
             // map from child reference coordinates to parent reference
-            // coordinates. Exploit the fact that for Nodes, the vertex
-            // entries come first, and their indexing matches the vertex
-            // numbering. Thus we have already have an inverse index map.
+            // coordinates.
             orig_mesh.GetElementVertices(ip, parent_vertices);
             GetElementVertices(i, child_vertices);
-            node_map.SetSize(0);
+            vertex_map.SetSize(0);
             for (auto cv : child_vertices)
                for (int ipv = 0; ipv < parent_vertices.Size(); ipv++)
                   if (cv == parent_vertices[ipv])
                   {
-                     node_map.Append(ipv);
+                     vertex_map.Append(ipv);
                      break;
                   }
-            MFEM_ASSERT(node_map.Size() == Geometry::NumVerts[GetElementBaseGeometry(i)],
-                        "!");
-            // node_map now says which of the parent vertex nodes map to each
+            MFEM_ASSERT(vertex_map.Size() == Geometry::NumVerts[GetElementBaseGeometry(i)],
+                        "");
+            // vertex_map now says which of the parent vertex nodes map to each
             // of the child vertex nodes. Using this can build a basis in the
             // parent element from child Node values, exploit the linearity
             // to then transform all nodes.
             child_nodes_in_parent.SetSize(0);
-            const auto *orig_FE = orig_mesh.GetNodes()->FESpace()->GetFE(ip);
-            for (auto pn : node_map)
+            const auto *orig_FE = orig_fespace->GetFE(ip);
+            const IntegrationRule &parent_ref_vertices =
+               *Geometries.GetVertices(orig_geom);
+            for (auto pv : vertex_map)
             {
-               child_nodes_in_parent.Append(orig_FE->GetNodes()[pn]);
+               child_nodes_in_parent.Append(parent_ref_vertices[pv]);
             }
-            const auto *simplex_FE = GetNodes()->FESpace()->GetFE(i);
-            shape.SetSize(orig_FE->GetDof(),
-                          simplex_FE->GetDof()); // One set of evaluations per simplex dof.
+            const auto *simplex_FE = GetNodalFESpace()->GetFE(i);
+            // One set of evaluations per simplex dof.
+            shape.SetSize(orig_FE->GetDof(), simplex_FE->GetDof());
             Vector col;
             for (int j = 0; j < simplex_FE->GetNodes().Size(); j++)
             {
@@ -6027,7 +6225,7 @@ void Mesh::MakeHigherOrderSimplicial_(const Mesh &orig_mesh,
             DenseMatrix edofvals_mat(edofvals.GetData(), orig_FE->GetDof(), sdim);
             point_matrix.SetSize(simplex_FE->GetDof(), sdim);
             MultAtB(shape, edofvals_mat, point_matrix);
-            GetNodes()->FESpace()->GetElementVDofs(i, edofs);
+            GetNodalFESpace()->GetElementVDofs(i, edofs);
             GetNodes()->SetSubVector(edofs, point_matrix.GetData());
          }
          break;
@@ -6037,6 +6235,8 @@ void Mesh::MakeHigherOrderSimplicial_(const Mesh &orig_mesh,
             MFEM_ABORT("Internal Error!");
       }
    }
+
+   MFEM_VERIFY(CheckElementOrientation(false) == 0, "");
 }
 
 
@@ -6947,7 +7147,7 @@ void Mesh::LoadNonconformingPatchTopo(std::istream &input,
       edge_to_ukv[j] = ukv;
    }
 
-   FinalizeTopology();
+   FinalizeTopology(/* generate_bdr: */ false);
    CheckBdrElementOrientation(); // check and fix boundary element orientation
 }
 
@@ -7046,7 +7246,8 @@ const FiniteElementSpace *Mesh::GetNodalFESpace() const
    return ((Nodes) ? Nodes->FESpace() : NULL);
 }
 
-void Mesh::SetCurvature(int order, bool discont, int space_dim, int ordering)
+void Mesh::SetCurvature(int order, bool discont, int space_dim, int ordering,
+                        int pyr_type)
 {
    if (order <= 0)
    {
@@ -7059,11 +7260,12 @@ void Mesh::SetCurvature(int order, bool discont, int space_dim, int ordering)
    if (discont)
    {
       const int type = 1; // Gauss-Lobatto points
-      nfec = new L2_FECollection(order, Dim, type);
+      nfec = new L2_FECollection(order, Dim, type, FiniteElement::VALUE,
+                                 pyr_type);
    }
    else
    {
-      nfec = new H1_FECollection(order, Dim);
+      nfec = new H1_FECollection(order, Dim, BasisType::GaussLobatto, pyr_type);
    }
    FiniteElementSpace* nfes = new FiniteElementSpace(this, nfec, space_dim,
                                                      ordering);
@@ -7091,6 +7293,48 @@ void Mesh::SetVerticesFromNodes(const GridFunction *nodes)
          vertices[j](i) = vert_val(j);
       }
    }
+}
+
+void Mesh::UpdateJacobianDeterminantGF(GridFunction &detgf) const
+{
+   const FiniteElementSpace *fespace_det = detgf.FESpace();
+   Array<int> dofs;
+   IsoparametricTransformation transf;
+   for (int e = 0; e < GetNE(); e++)
+   {
+      const FiniteElement *fe = fespace_det->GetFE(e);
+      const IntegrationRule ir = fe->GetNodes();
+      GetElementTransformation(e, &transf);
+      DenseMatrix Jac(spaceDim, Dim);
+
+      Vector detvals(ir.GetNPoints());
+      for (int q = 0; q < ir.GetNPoints(); q++)
+      {
+         IntegrationPoint ip = ir.IntPoint(q);
+         transf.SetIntPoint(&ip);
+         Jac = transf.Jacobian();
+         detvals(q) = Jac.Weight();
+      }
+      fespace_det->GetElementDofs(e, dofs);
+      detgf.SetSubVector(dofs, detvals);
+   }
+}
+
+std::unique_ptr<GridFunction> Mesh::GetJacobianDeterminantGF() const
+{
+   int mesh_poly_deg =
+      Nodes != NULL ? Nodes->FESpace()->GetMaxElementOrder() : 1;
+   // determinant order is d*p-1 for tensor product elements and
+   // d*(p-1) for simplices. We use the former here for simplicity.
+   int det_order = Dim*mesh_poly_deg-1;
+   L2_FECollection *fec_det = new L2_FECollection(det_order, Dim,
+                                                  BasisType::GaussLobatto);
+   FiniteElementSpace *fespace_det =
+      new FiniteElementSpace(const_cast<Mesh *>(this), fec_det);
+   auto detgf = std::make_unique<GridFunction>(fespace_det);
+   detgf->MakeOwner(fec_det);
+   UpdateJacobianDeterminantGF(*detgf.get());
+   return detgf;
 }
 
 int Mesh::GetNumFaces() const
@@ -7965,6 +8209,22 @@ Table *Mesh::GetFaceEdgeTable() const
    GetElementArrayEdgeTable(faces, v_to_v, *face_edge);
 
    return (face_edge);
+}
+
+Table *Mesh::GetEdgeFaceTable() const
+{
+   if (edge_face)
+   {
+      return edge_face;
+   }
+
+   if (Dim != 3)
+   {
+      return NULL;
+   }
+
+   edge_face = Transpose(*GetFaceEdgeTable());
+   return edge_face;
 }
 
 Table *Mesh::GetEdgeVertexTable() const
@@ -10120,9 +10380,8 @@ void Mesh::UniformRefinement2D_base(bool update_nodes)
 
    for (int i = 0; i < elements.Size(); i++)
    {
-      Embedding &emb = CoarseFineTr.embeddings[i];
-      emb.parent = i / 4;
-      emb.matrix = i % 4;
+      CoarseFineTr.embeddings[i] =
+         Embedding(i / 4, elements[i]->GetGeometryType(), i % 4);
    }
 
    NumOfVertices    = vertices.Size();
@@ -10205,15 +10464,21 @@ void Mesh::UniformRefinement3D_base(Array<int> *f2qf_ptr, DSTable *v_to_v_p,
       }
    }
 
-   int pyr_counter = 0;
-   if (HasGeometry(Geometry::PYRAMID))
+   int refined_ne = 0;
+   for (int i = 0; i < NumOfElements; i++)
    {
-      for (int i = 0; i < elements.Size(); i++)
+      switch (elements[i]->GetType())
       {
-         if (elements[i]->GetType() == Element::PYRAMID)
-         {
-            pyr_counter++;
-         }
+         case Element::TETRAHEDRON:
+         case Element::WEDGE:
+         case Element::HEXAHEDRON:
+            refined_ne += 8;
+            break;
+         case Element::PYRAMID:
+            refined_ne += 10;
+            break;
+         default:
+            MFEM_ABORT("Unknown 3D element type");
       }
    }
 
@@ -10276,7 +10541,7 @@ void Mesh::UniformRefinement3D_base(Array<int> *f2qf_ptr, DSTable *v_to_v_p,
    Array<Element*> new_boundary;
 
    vertices.SetSize(oelem + hex_counter);
-   new_elements.SetSize(8 * NumOfElements + 2 * pyr_counter);
+   new_elements.SetSize(refined_ne);
    CoarseFineTr.embeddings.SetSize(new_elements.Size());
 
    hex_counter = 0;
@@ -10469,13 +10734,13 @@ void Mesh::UniformRefinement3D_base(Array<int> *f2qf_ptr, DSTable *v_to_v_p,
 #endif
             for (int k = 0; k < 4; k++)
             {
-               CoarseFineTr.embeddings[j+k].parent = i;
-               CoarseFineTr.embeddings[j+k].matrix = k;
+               CoarseFineTr.embeddings[j+k] =
+                  Embedding(i, Geometry::TETRAHEDRON, k);
             }
             for (int k = 0; k < 4; k++)
             {
-               CoarseFineTr.embeddings[j+4+k].parent = i;
-               CoarseFineTr.embeddings[j+4+k].matrix = 4*(rt+1)+k;
+               CoarseFineTr.embeddings[j+4+k] =
+                  Embedding(i, Geometry::TETRAHEDRON, 4*(rt+1)+k);
             }
 
             j += 8;
@@ -10484,6 +10749,7 @@ void Mesh::UniformRefinement3D_base(Array<int> *f2qf_ptr, DSTable *v_to_v_p,
 
          case Element::WEDGE:
          {
+            const int child_begin = j;
             const int *f = el_to_face->GetRow(i);
 
             for (int fi = 2; fi < 5; fi++)
@@ -10539,13 +10805,19 @@ void Mesh::UniformRefinement3D_base(Array<int> *f2qf_ptr, DSTable *v_to_v_p,
             new_elements[j++] =
                new Wedge(oface+qf4, oface+qf3, oedge+e[8],
                          oedge+e[5], oedge+e[4], v[5], attr);
+
+            for (int k = child_begin; k < j; k++)
+            {
+               CoarseFineTr.embeddings[k] =
+                  Embedding(i, Geometry::PRISM, k-child_begin);
+            }
          }
          break;
 
          case Element::PYRAMID:
          {
+            const int child_begin = j;
             const int *f = el_to_face->GetRow(i);
-            // pyr_counter++;
 
             for (int fi = 0; fi < 1; fi++)
             {
@@ -10629,11 +10901,18 @@ void Mesh::UniformRefinement3D_base(Array<int> *f2qf_ptr, DSTable *v_to_v_p,
             // the relevant flags are switched on
             mesh_geoms |= (1 << Geometry::TETRAHEDRON);
             meshgen |= 1;
+
+            for (int k = child_begin; k < j; k++)
+            {
+               CoarseFineTr.embeddings[k] =
+                  Embedding(i, Geometry::PYRAMID, k-child_begin);
+            }
          }
          break;
 
          case Element::HEXAHEDRON:
          {
+            const int child_begin = j;
             const int *f = el_to_face->GetRow(i);
             const int he = hex_counter;
             hex_counter++;
@@ -10702,6 +10981,12 @@ void Mesh::UniformRefinement3D_base(Array<int> *f2qf_ptr, DSTable *v_to_v_p,
                new Hexahedron(oface+qf[4], oelem+he, oface+qf[3],
                               oedge+e[11], oedge+e[7], oface+qf[5],
                               oedge+e[6], v[7], attr);
+
+            for (int k = child_begin; k < j; k++)
+            {
+               CoarseFineTr.embeddings[k] =
+                  Embedding(i, Geometry::CUBE, k-child_begin);
+            }
          }
          break;
 
@@ -10763,7 +11048,7 @@ void Mesh::UniformRefinement3D_base(Array<int> *f2qf_ptr, DSTable *v_to_v_p,
    }
    mfem::Swap(boundary, new_boundary);
 
-   static const real_t A = 0.0, B = 0.5, C = 1.0, D = -1.0;
+   static const real_t A = 0.0, B = 0.5, C = 1.0;
    static real_t tet_children[3*4*16] =
    {
       A,A,A, B,A,A, A,B,A, A,A,B,
@@ -10789,7 +11074,7 @@ void Mesh::UniformRefinement3D_base(Array<int> *f2qf_ptr, DSTable *v_to_v_p,
       A,A,B, A,B,B, B,A,B, B,B,A,
       A,A,B, B,A,B, B,A,A, B,B,A
    };
-   static real_t pyr_children[3*5*10] =
+   static real_t pyr_children[3*(5*6 + 4*4)] =
    {
       A,A,A, B,A,A, B,B,A, A,B,A, A,A,B,
       B,A,A, C,A,A, C,B,A, B,B,A, B,A,B,
@@ -10797,10 +11082,10 @@ void Mesh::UniformRefinement3D_base(Array<int> *f2qf_ptr, DSTable *v_to_v_p,
       A,B,A, B,B,A, B,C,A, A,C,A, A,B,B,
       A,A,B, B,A,B, B,B,B, A,B,B, A,A,C,
       A,B,B, B,B,B, B,A,B, A,A,B, B,B,A,
-      B,A,A, A,A,B, B,A,B, B,B,A, D,D,D,
-      C,B,A, B,A,B, B,B,B, B,B,A, D,D,D,
-      B,C,A, B,B,B, A,B,B, B,B,A, D,D,D,
-      A,B,A, A,B,B, A,A,B, B,B,A, D,D,D
+      B,A,A, A,A,B, B,A,B, B,B,A,
+      C,B,A, B,A,B, B,B,B, B,B,A,
+      B,C,A, B,B,B, A,B,B, B,B,A,
+      A,B,A, A,B,B, A,A,B, B,B,A
    };
    static real_t pri_children[3*6*8] =
    {
@@ -10827,25 +11112,18 @@ void Mesh::UniformRefinement3D_base(Array<int> *f2qf_ptr, DSTable *v_to_v_p,
 
    CoarseFineTr.point_matrices[Geometry::TETRAHEDRON]
    .UseExternalData(tet_children, 3, 4, 16);
+   Array<int> pyr_rows(10), pyr_cols(10);
+   pyr_rows = 3;
+   for (int i = 0; i < 10; i++) { pyr_cols[i] = (i < 6) ? 5 : 4; }
    CoarseFineTr.point_matrices[Geometry::PYRAMID]
-   .UseExternalData(pyr_children, 3, 5, 10);
+   .UseExternalData(pyr_children, pyr_rows, pyr_cols, 10);
    CoarseFineTr.point_matrices[Geometry::PRISM]
    .UseExternalData(pri_children, 3, 6, 8);
    CoarseFineTr.point_matrices[Geometry::CUBE]
    .UseExternalData(hex_children, 3, 8, 8);
 
-   for (int i = 0; i < elements.Size(); i++)
-   {
-      // tetrahedron elements are handled above:
-      if (elements[i]->GetType() == Element::TETRAHEDRON) { continue; }
-
-      Embedding &emb = CoarseFineTr.embeddings[i];
-      emb.parent = i / 8;
-      emb.matrix = i % 8;
-   }
-
    NumOfVertices    = vertices.Size();
-   NumOfElements    = 8 * NumOfElements + 2 * pyr_counter;
+   NumOfElements    = elements.Size();
    NumOfBdrElements = 4 * NumOfBdrElements;
 
    GetElementToFaceTable();
@@ -11325,11 +11603,14 @@ void Mesh::Swap(Mesh& other, bool non_geometry)
    mfem::Swap(bel_to_edge, other.bel_to_edge);
    mfem::Swap(be_to_face, other.be_to_face);
    mfem::Swap(face_edge, other.face_edge);
+   mfem::Swap(edge_face, other.edge_face);
    mfem::Swap(face_to_elem, other.face_to_elem);
    mfem::Swap(edge_vertex, other.edge_vertex);
 
    mfem::Swap(attributes, other.attributes);
    mfem::Swap(bdr_attributes, other.bdr_attributes);
+   mfem::Swap(attribute_sets.attr_sets, other.attribute_sets.attr_sets);
+   mfem::Swap(bdr_attribute_sets.attr_sets, other.bdr_attribute_sets.attr_sets);
 
    mfem::Swap(geom_factors, other.geom_factors);
    mfem::Swap(face_geom_factors, other.face_geom_factors);
@@ -12044,7 +12325,7 @@ const CoarseFineTransformations &Mesh::GetRefinementTransforms() const
             CoarseFineTr.embeddings[j].matrix = index;
          }
 
-         DenseTensor &pmats = CoarseFineTr.point_matrices[geom];
+         DenseMatrixStack &pmats = CoarseFineTr.point_matrices[geom];
          pmats.SetSize(Dim, Dim+1, static_cast<int>((mat_no.size())));
 
          // calculate the point matrices used
@@ -12259,7 +12540,7 @@ void Mesh::Printer(std::ostream &os, std::string section_delimiter,
    if (Nonconforming())
    {
       // Workaround for inconsistent Mesh state where the Mesh has nodes and
-      // ncmesh->coodrinates is not empty. Such state can be created with the
+      // ncmesh->coordinates is not empty. Such state can be created with the
       // method Mesh::SwapNodes(), see the comment at the beginning of its
       // implementation.
       Array<real_t> coords_save;

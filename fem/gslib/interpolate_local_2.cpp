@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -11,6 +11,7 @@
 
 #include "../gslib.hpp"
 #include "../../general/forall.hpp"
+#include "gslib_kernel_helpers.hpp"
 
 #ifdef MFEM_USE_GSLIB
 
@@ -32,30 +33,22 @@ namespace mfem
 #define CODE_BORDER 1
 #define CODE_NOT_FOUND 2
 
-static MFEM_HOST_DEVICE void lagrange_eval(double *p0, double x,
-                                           int i, int p_Nq,
-                                           double *z, double *lagrangeCoeff)
-{
-   double p_i = (1 << (p_Nq - 1));
-   for (int j = 0; j < p_Nq; ++j)
-   {
-      double d_j = x - z[j];
-      p_i *= j == i ? 1 : d_j;
-   }
-   p0[i] = lagrangeCoeff[i] * p_i;
-}
+using gslib::lagrange_eval;
 
 template<int T_D1D = 0>
-static void InterpolateLocal2DKernel(const double *const gf_in,
-                                     int *const el,
-                                     double *const r,
+static void InterpolateLocal2DKernel(const bool use_dev,
+                                     const double *const gf_in,
+                                     const unsigned int *const el,
+                                     const double *const r,
                                      double *const int_out,
                                      const int npt,
                                      const int ncomp,
-                                     const int nel,
-                                     const int gf_offset,
                                      double *gll1D,
                                      double *lagcoeff,
+                                     const unsigned int *const code,
+                                     const unsigned int *const proc,
+                                     const int my_rank,
+                                     const int out_ordering,
                                      const int pN = 0)
 {
    const int Nfields = ncomp;
@@ -64,9 +57,14 @@ static void InterpolateLocal2DKernel(const double *const gf_in,
    const int p_Np = D1D*D1D;
    MFEM_VERIFY(MD1 <= DofQuadLimits::MAX_D1D,
                "Increase Max allowable polynomial order.");
-   MFEM_VERIFY(D1D != 0, "Polynomial order not specified.");
-   mfem::forall_2D(npt, D1D, D1D, [=] MFEM_HOST_DEVICE (int i)
+   MFEM_VERIFY(D1D > 0, "Polynomial order not specified.");
+   MFEM_VERIFY(D1D <= MD1, "D1D exceeds the allocated workspace size.");
+   mfem::forall_2D_switch(use_dev, npt, D1D, D1D, [=] MFEM_HOST_DEVICE (int i)
    {
+      // Optional mask: skip points that were not found or that belong to
+      // another rank. The whole thread block returns together.
+      if (code && (code[i] == CODE_NOT_FOUND || proc[i] != my_rank)) { return; }
+
       MFEM_SHARED double wtr[2*MD1];
       MFEM_SHARED double sums[MD1*MD1];
 
@@ -82,9 +80,9 @@ static void InterpolateLocal2DKernel(const double *const gf_in,
 
       for (int fld = 0; fld < Nfields; ++fld)
       {
-         // If using GetNodalValues, ordering is NDOFSxNELxVDIM
-         // const int elemOffset = el[i] * p_Np + fld * gf_offset;
-         //if using R->Mult for L -> E-Vec use below: NDOFSxVDIMxNEL
+         // If using GetNodalValues, ordering is NDOFS x NEL x VDIM and the
+         // offset would be `el[i] * p_Np + fld * gf_offset`.
+         // R->Mult produces element vectors in NDOFS x VDIM x NEL layout.
          const int elemOffset = el[i] * p_Np * Nfields + fld * p_Np;
          MFEM_FOREACH_THREAD(j,x,D1D)
          {
@@ -107,7 +105,9 @@ static void InterpolateLocal2DKernel(const double *const gf_in,
                {
                   sumv += sums[jj];
                }
-               int_out[i + fld * npt] = sumv;
+               const int oidx = (out_ordering == Ordering::byNODES) ?
+                                i + fld*npt : i*Nfields + fld;
+               int_out[oidx] = sumv;
             }
          }
          MFEM_SYNC_THREAD;
@@ -116,51 +116,72 @@ static void InterpolateLocal2DKernel(const double *const gf_in,
 }
 
 void FindPointsGSLIB::InterpolateLocal2(const Vector &field_in,
-                                        Array<int> &gsl_elem_dev_l,
-                                        Vector &gsl_ref_l,
+                                        const Array<unsigned int> &elem,
+                                        const Vector &ref,
                                         Vector &field_out,
-                                        int npt, int ncomp,
-                                        int nel, int dof1Dsol)
+                                        int npt, int ncomp, int dof1Dsol,
+                                        int out_ordering,
+                                        const Array<unsigned int> *code,
+                                        const Array<unsigned int> *proc,
+                                        int my_rank)
 {
    if (npt == 0) { return; }
-   const int gf_offset = field_in.Size()/ncomp;
-   auto pfin = field_in.Read();
-   auto pgsl = gsl_elem_dev_l.ReadWrite();
-   auto pgslr = gsl_ref_l.ReadWrite();
-   auto pfout = field_out.Write();
-   auto pgll = DEV.gll1d_sol.ReadWrite();
-   auto plcf = DEV.lagcoeff_sol.ReadWrite();
+   MFEM_ASSERT((code == nullptr) == (proc == nullptr),
+               "code and proc must be given together.");
+   // All arrays are accessed in the memory space selected by field_in.
+   const bool use_dev = field_in.UseDevice();
+   auto pfin  = field_in.Read(use_dev);
+   auto pelem = elem.Read(use_dev);
+   auto pref  = ref.Read(use_dev);
+   // With a mask, the entries of field_out that are not evaluated are kept.
+   auto pout  = code ? field_out.ReadWrite(use_dev) : field_out.Write(use_dev);
+   auto pcode = code ? code->Read(use_dev) : nullptr;
+   auto pproc = proc ? proc->Read(use_dev) : nullptr;
+   auto pgll  = DEV.gll1d_sol.ReadWrite(use_dev);
+   auto plcf  = DEV.lagcoeff_sol.ReadWrite(use_dev);
    switch (dof1Dsol)
    {
-      case 2: return InterpolateLocal2DKernel<2>(pfin, pgsl, pgslr, pfout,
-                                                    npt, ncomp, nel, gf_offset,
-                                                    pgll, plcf);
-      case 3: return InterpolateLocal2DKernel<3>(pfin, pgsl, pgslr, pfout,
-                                                    npt, ncomp, nel, gf_offset,
-                                                    pgll, plcf);
-      case 4: return InterpolateLocal2DKernel<4>(pfin, pgsl, pgslr, pfout,
-                                                    npt, ncomp, nel, gf_offset,
-                                                    pgll, plcf);
-      case 5: return InterpolateLocal2DKernel<5>(pfin, pgsl, pgslr, pfout,
-                                                    npt, ncomp, nel, gf_offset,
-                                                    pgll, plcf);
-      default: return InterpolateLocal2DKernel(pfin, pgsl, pgslr, pfout,
-                                                  npt, ncomp, nel, gf_offset,
-                                                  pgll, plcf, dof1Dsol);
+      case 2:
+         InterpolateLocal2DKernel<2>(use_dev, pfin, pelem, pref, pout, npt,
+                                     ncomp, pgll, plcf, pcode, pproc, my_rank,
+                                     out_ordering);
+         break;
+      case 3:
+         InterpolateLocal2DKernel<3>(use_dev, pfin, pelem, pref, pout, npt,
+                                     ncomp, pgll, plcf, pcode, pproc, my_rank,
+                                     out_ordering);
+         break;
+      case 4:
+         InterpolateLocal2DKernel<4>(use_dev, pfin, pelem, pref, pout, npt,
+                                     ncomp, pgll, plcf, pcode, pproc, my_rank,
+                                     out_ordering);
+         break;
+      case 5:
+         InterpolateLocal2DKernel<5>(use_dev, pfin, pelem, pref, pout, npt,
+                                     ncomp, pgll, plcf, pcode, pproc, my_rank,
+                                     out_ordering);
+         break;
+      default:
+         InterpolateLocal2DKernel(use_dev, pfin, pelem, pref, pout, npt,
+                                  ncomp, pgll, plcf, pcode, pproc, my_rank,
+                                  out_ordering, dof1Dsol);
+         break;
    }
 }
-
 
 #undef CODE_INTERNAL
 #undef CODE_BORDER
 #undef CODE_NOT_FOUND
 #else
 void FindPointsGSLIB::InterpolateLocal2(const Vector &field_in,
-                                        Array<int> &gsl_elem_dev_l,
-                                        Vector &gsl_ref_l,
+                                        const Array<unsigned int> &elem,
+                                        const Vector &ref,
                                         Vector &field_out,
-                                        int npt, int ncomp,
-                                        int nel, int dof1Dsol) {};
+                                        int npt, int ncomp, int dof1Dsol,
+                                        int out_ordering,
+                                        const Array<unsigned int> *code,
+                                        const Array<unsigned int> *proc,
+                                        int my_rank) { }
 #endif
 } // namespace mfem
 

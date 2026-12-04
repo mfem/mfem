@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -72,10 +72,10 @@ template <typename type>
 void mult_aTa_2D(const std::vector<type> &in, std::vector<type> &outm)
 {
    outm.resize(in.size());
-   outm[0] = in[0]*in[0];
+   outm[0] = in[0]*in[0] + in[1]*in[1];
    outm[1] = in[0]*in[2] + in[1]*in[3];
    outm[2] = in[0]*in[2] + in[1]*in[3];
-   outm[3] = in[3]*in[3];
+   outm[3] = in[2]*in[2] + in[3]*in[3];
 }
 
 template <typename scalartype, typename type>
@@ -147,7 +147,7 @@ type mu4_ad(const std::vector<type> &T, const std::vector<type> &W)
    auto fnorm2 = fnorm2_2D(T);
    auto det = det_2D(T);
    return fnorm2 - 2*det;
-};
+}
 
 // W = ||T-I||^2.
 template <typename type>
@@ -160,15 +160,15 @@ type mu14_ad(const std::vector<type> &T, const std::vector<type> &W)
    add_2D(real_t{-1.0}, T, &Id, Mat);
 
    return fnorm2_2D(Mat);
-};
+}
 
 // W = (det(T)-1)^2.
 template <typename type>
 type mu55_ad(const std::vector<type> &T, const std::vector<type> &W)
 {
    auto det = det_2D(T);
-   return pow(det-1.0, 2.0);
-};
+   return (det-1.0)*(det-1.0);
+}
 
 // W = |T-T'|^2, where T'= |T|*I/sqrt(2).
 template <typename type>
@@ -178,7 +178,7 @@ type mu85_ad(const std::vector<type> &T, const std::vector<type> &W)
    return T[1]*T[1] + T[2]*T[2] +
           (T[0] - fnorm/sqrt(2))*(T[0] - fnorm/sqrt(2)) +
           (T[3] - fnorm/sqrt(2))*(T[3] - fnorm/sqrt(2));
-};
+}
 
 // W = 1/tau |T-I|^2.
 template <typename type>
@@ -191,7 +191,7 @@ type mu98_ad(const std::vector<type> &T, const std::vector<type> &W)
    add_2D(real_t{-1.0}, T, &Id, Mat);
 
    return fnorm2_2D(Mat)/det_2D(T);
-};
+}
 
 template <typename type>
 type make_one_type()
@@ -261,7 +261,7 @@ type mu342_ad(const std::vector<type> &T, const std::vector<type> &W)
    add_3D(real_t{-1.0}, T, &Id, Mat);
 
    return fnorm2_3D(Mat)/sqrt(det_3D(T));
-};
+}
 
 // (1/4 alpha) | A - (adj A)^t W^t W / omega |^2
 template <typename type>
@@ -284,7 +284,7 @@ type nu11_ad(const std::vector<type> &T, const std::vector<type> &W)
    auto fnorm =  fnorm2_2D(WRK2);
 
    return 0.25 / (alpha) * fnorm;
-};
+}
 
 // 0.5 * ( sqrt(alpha/omega) - sqrt(omega/alpha) )^2
 template <typename type>
@@ -296,8 +296,9 @@ type nu14_ad(const std::vector<type> &T, const std::vector<type> &W)
    auto sqalpha = sqrt(det_2D(A));
    auto sqomega = sqrt(det_2D(W));
 
-   return 0.5*pow(sqalpha/sqomega - sqomega/sqalpha, 2.0);
-};
+   auto d = sqalpha/sqomega - sqomega/sqalpha;
+   return 0.5*d*d;
+}
 
 // (1/alpha) | A - W |^2
 template <typename type>
@@ -311,7 +312,7 @@ type nu36_ad(const std::vector<type> &T, const std::vector<type> &W)
    auto fnorm =  fnorm2_2D(AminusW);
 
    return 1.0 / (det_2D(A)) * fnorm;
-};
+}
 
 // [ 1.0 - cos( phi_A - phi_W ) ] / (sin phi_A * sin phi_W)
 template <typename type>
@@ -335,7 +336,7 @@ type nu50_ad(const std::vector<type> &T, const std::vector<type> &W)
    auto cos_W = (W[0]*W[2] + W[1]*W[3])/prod_W;
 
    return (1.0 - cos_A*cos_W - sin_A*sin_W)/(sin_A*sin_W);
-};
+}
 
 // [ 0.5 * (ups_A / ups_W + ups_W / ups_A) - cos(phi_A - phi_W) ] /
 // (sin phi_A * sin phi_W), where ups = l_1 l_2 sin(phi)
@@ -363,7 +364,7 @@ type nu51_ad(const std::vector<type> &T, const std::vector<type> &W)
 
    return (0.5 * (ups_A / ups_W + ups_W / ups_A) - cos_A*cos_W - sin_A*sin_W) /
           (sin_A*sin_W);
-};
+}
 
 // (1/2 alpha) | A - (|A|/|W|) W |^2
 template <typename type>
@@ -378,7 +379,7 @@ type nu107_ad(const std::vector<type> &T, const std::vector<type> &W)
 
    add_2D(-aw, A, W, Mat);
    return (0.5/alpha)*fnorm2_2D(Mat);
-};
+}
 
 // 0.5[ 1.0 - cos( phi_A - phi_W ) ]
 template <typename type>
@@ -402,7 +403,7 @@ type skew2D_ad(const std::vector<type> &T, const std::vector<type> &W)
    auto cos_W = (W[0]*W[2] + W[1]*W[3])/prod_W;
 
    return 0.5*(1.0 - cos_A*cos_W - sin_A*sin_W);
-};
+}
 
 // Given mu(X,Y), compute dmu/dX or dmu/dY. Y is an optional parameter when
 // computing dmu/dX.
@@ -1939,11 +1940,10 @@ void TMOP_Metric_321::AssembleH(const DenseMatrix &Jpt,
    const real_t c1 = weight*c0*c0;
    const real_t c2 = -2*c0*c1;
    const real_t c3 = c2*ie.Get_I2();
-   ie.Assemble_ddI1(weight, A.GetData());
-   ie.Assemble_ddI2(c1, A.GetData());
-   ie.Assemble_ddI3b(c3, A.GetData());
-   ie.Assemble_TProd(c2, ie.Get_dI2(), ie.Get_dI3b(), A.GetData());
-   ie.Assemble_TProd(-3*c0*c3, ie.Get_dI3b(), A.GetData());
+   // Same terms as ddI1, ddI2, ddI3b and the two TProds, in two passes over A.
+   ie.Assemble_ddI2_TProd(c1, c2, ie.Get_dI2(), ie.Get_dI3b(), -3*c0*c3,
+                          A.GetData());
+   ie.Assemble_ddI1_ddI2_struct_ddI3b(weight, c1, c3, A.GetData());
 }
 
 real_t TMOP_Metric_322::EvalWMatrixForm(const DenseMatrix &Jpt) const
@@ -1960,7 +1960,7 @@ real_t TMOP_Metric_322::EvalW(const DenseMatrix &Jpt) const
 {
    // mu_322 = 1 / (6 det(J)) |J - adj(J)^t|^2
    //        = 1 / (6 det(J)) |J|^2 + 1/6 det(J) |J^{-1}|^2 - 1
-   //        = I1b / (I3b^-1/3) / 6 + I2b (I3b^1/3) / 6 - 1
+   //        = I1b / (I3b^1/3) / 6 + I2b (I3b^1/3) / 6 - 1
    ie.SetJacobian(Jpt.GetData());
 
    return ie.Get_I1b() / pow(ie.Get_I3b(), 1.0/3.0) / 6.0 +
@@ -3058,11 +3058,15 @@ void DiscreteAdaptTC::ComputeElementTargets(int e_id, const FiniteElement &fe,
          {
             const IntegrationPoint &ip = ir.IntPoint(q);
             src_fes->GetFE(e_id)->CalcShape(ip, shape);
-            Jtr(q) = Wideal; // Initialize to identity
+            // The target is W = z*R*Q*D*Wideal, where z = size^(1/dim).
+            Jtr(q) = Wideal;
             for (int d = 0; d < 4; d++)
             {
                DenseMatrix Jtrcomp_q(Jtrcomp.GetData(d + 4*q), dim, dim);
-               Jtrcomp_q = Wideal; // Initialize to identity
+               // Initialize the z*I, D, Q, and R components to identity.
+               // The constant Wideal factor is not included in any of them.
+               Jtrcomp_q = 0.0;
+               for (int k = 0; k < dim; k++) { Jtrcomp_q(k,k) = 1.0; }
             }
 
             if (sizeidx != -1) // Set size
@@ -3079,9 +3083,10 @@ void DiscreteAdaptTC::ComputeElementTargets(int e_id, const FiniteElement &fe,
                {
                   size /= ncmesh->GetElementSizeReduction(e_id);
                }
-               Jtr(q).Set(std::pow(size, 1.0/dim), Jtr(q));
+               const real_t z = std::pow(size, 1.0/dim);
+               Jtr(q).Set(z, Jtr(q));
                DenseMatrix Jtrcomp_q(Jtrcomp.GetData(0 + 4*q), dim, dim);
-               Jtrcomp_q = Jtr(q);
+               Jtrcomp_q *= z; // z*I
             } // Done size
 
             if (target_type == IDEAL_SHAPE_GIVEN_SIZE) { continue; }
@@ -3203,9 +3208,9 @@ void DiscreteAdaptTC::ComputeElementTargets(int e_id, const FiniteElement &fe,
                   R_theta(1,1) = ct*cb + st*cp*sb;
                   R_theta(2,1) = -sp*sb;
 
-                  R_theta(0,0) = -st*sb - ct*cp*cb;
-                  R_theta(1,0) = ct*sb - st*cp*cb;
-                  R_theta(2,0) = sp*cb;
+                  R_theta(0,2) = -st*sb - ct*cp*cb;
+                  R_theta(1,2) = ct*sb - st*cp*cb;
+                  R_theta(2,2) = sp*cb;
                }
                DenseMatrix Jtrcomp_q(Jtrcomp.GetData(3 + 4*q), dim, dim);
                Jtrcomp_q = R_theta;
@@ -3240,12 +3245,16 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
       {
          const DenseMatrix &Wideal =
             Geometries.GetGeomToPerfGeomJac(fe->GetGeomType());
+         // The target specification can be discretized in a FE space that is
+         // different from the one of the mesh nodes, e.g., of lower order. The
+         // values, shape functions, and gradients below use the FE of tspec.
+         const FiniteElement *tspec_fe = tspec_fesv->GetFE(e_id);
          const int dim = Wideal.Height(),
-                   ndofs = fe->GetDof(),
+                   ndofs = tspec_fe->GetDof(),
                    ntspec_dofs = ndofs*ncomp;
 
          Vector shape(ndofs), tspec_vals(ntspec_dofs), par_vals,
-                par_vals_c1(ndofs), par_vals_c2(ndofs), par_vals_c3(ndofs);
+                par_vals_c1, par_vals_c2, par_vals_c3;
 
          Array<int> dofs;
          DenseMatrix dD_rho(dim), dQ_phi(dim), dR_theta(dim);
@@ -3254,19 +3263,17 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
          tspec_fesv->GetElementVDofs(e_id, dofs);
          tspec.GetSubVector(dofs, tspec_vals);
 
-         DenseMatrix grad_e_c1(ndofs, dim),
-                     grad_e_c2(ndofs, dim),
-                     grad_e_c3(ndofs, dim);
-         Vector grad_ptr_c1(grad_e_c1.GetData(), ndofs*dim),
-                grad_ptr_c2(grad_e_c2.GetData(), ndofs*dim),
-                grad_ptr_c3(grad_e_c3.GetData(), ndofs*dim);
-
-         DenseMatrix grad_phys; // This will be (dof x dim, dof).
-         fe->ProjectGrad(*fe, Tpr, grad_phys);
+         DenseMatrix dshape_phys(ndofs, dim);
+         const NCMesh *ncmesh = tspec_fesv->GetMesh()->ncmesh;
+         const real_t size_reduction =
+            (sizeidx != -1 && ncmesh) ? ncmesh->GetElementSizeReduction(e_id) : 1.0;
 
          for (int i = 0; i < ir.GetNPoints(); i++)
          {
             const IntegrationPoint &ip = ir.IntPoint(i);
+            Tpr.SetIntPoint(&ip);
+            tspec_fe->CalcShape(ip, shape);
+            tspec_fe->CalcPhysDShape(Tpr, dshape_phys);
             DenseMatrix Jtrcomp_s(Jtrcomp.GetData(0 + 4*i), dim, dim); // size
             DenseMatrix Jtrcomp_d(Jtrcomp.GetData(1 + 4*i), dim, dim); // aspect-ratio
             DenseMatrix Jtrcomp_q(Jtrcomp.GetData(2 + 4*i), dim, dim); // skew
@@ -3277,16 +3284,19 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
             {
                par_vals.SetDataAndSize(tspec_vals.GetData()+sizeidx*ndofs, ndofs);
 
-               grad_phys.Mult(par_vals, grad_ptr_c1);
                Vector grad_q(dim);
-               tspec_fesv->GetFE(e_id)->CalcShape(ip, shape);
-               grad_e_c1.MultTranspose(shape, grad_q);
+               dshape_phys.MultTranspose(par_vals, grad_q);
 
-               const real_t min_size = par_vals.Min();
+               real_t min_size = par_vals.Min();
+               if (lim_min_size > 0.) { min_size = lim_min_size; }
                MFEM_VERIFY(min_size > 0.0,
                            "Non-positive size propagated in the target definition.");
-               const real_t size = std::max(shape * par_vals, min_size);
-               real_t dz_dsize = (1./dim)*pow(size, 1./dim - 1.);
+               const real_t size_q = shape * par_vals;
+               const real_t size = std::max(size_q, min_size) / size_reduction;
+               // Size chain rule: dz/ds for z = (max(s,s_min)/r)^(1/dim),
+               // with s = size_q and r = size_reduction. Zero below the floor.
+               const real_t dz_dsize = (size_q > min_size) ?
+                                       (1./dim)*pow(size, 1./dim - 1.) / size_reduction : 0.0;
 
                Mult(Jtrcomp_q, Jtrcomp_d, work1); // Q*D
                Mult(Jtrcomp_r, work1, work2);     // R*Q*D
@@ -3294,10 +3304,8 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
                for (int d = 0; d < dim; d++)
                {
                   DenseMatrix &dJtr_i = dJtr(i + d*ir.GetNPoints());
-                  work1 = Wideal;
-                  work1.Set(dz_dsize, work1);    // dz/dsize
-                  work1 *= grad_q(d);            // dz/dsize*dsize/dx
-                  AddMult(work1, work2, dJtr_i); // dz/dx*R*Q*D
+                  // dz/dx*R*Q*D, where dz/dx = dz/dsize*dsize/dx
+                  dJtr_i.Add(dz_dsize*grad_q(d), work2);
                }
             } // Done size
 
@@ -3310,10 +3318,8 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
                   par_vals.SetDataAndSize(tspec_vals.GetData()+
                                           aspectratioidx*ndofs, ndofs);
 
-                  grad_phys.Mult(par_vals, grad_ptr_c1);
                   Vector grad_q(dim);
-                  tspec_fesv->GetFE(e_id)->CalcShape(ip, shape);
-                  grad_e_c1.MultTranspose(shape, grad_q);
+                  dshape_phys.MultTranspose(par_vals, grad_q);
 
                   const real_t aspectratio = shape * par_vals;
                   dD_rho = 0.;
@@ -3335,18 +3341,14 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
                {
                   par_vals.SetDataAndSize(tspec_vals.GetData()+
                                           aspectratioidx*ndofs, ndofs*3);
-                  par_vals_c1.SetData(par_vals.GetData());
-                  par_vals_c2.SetData(par_vals.GetData()+ndofs);
-                  par_vals_c3.SetData(par_vals.GetData()+2*ndofs);
+                  par_vals_c1.SetDataAndSize(par_vals.GetData(), ndofs);
+                  par_vals_c2.SetDataAndSize(par_vals.GetData()+ndofs, ndofs);
+                  par_vals_c3.SetDataAndSize(par_vals.GetData()+2*ndofs, ndofs);
 
-                  grad_phys.Mult(par_vals_c1, grad_ptr_c1);
-                  grad_phys.Mult(par_vals_c2, grad_ptr_c2);
-                  grad_phys.Mult(par_vals_c3, grad_ptr_c3);
                   Vector grad_q1(dim), grad_q2(dim), grad_q3(dim);
-                  tspec_fesv->GetFE(e_id)->CalcShape(ip, shape);
-                  grad_e_c1.MultTranspose(shape, grad_q1);
-                  grad_e_c2.MultTranspose(shape, grad_q2);
-                  grad_e_c3.MultTranspose(shape, grad_q3);
+                  dshape_phys.MultTranspose(par_vals_c1, grad_q1);
+                  dshape_phys.MultTranspose(par_vals_c2, grad_q2);
+                  dshape_phys.MultTranspose(par_vals_c3, grad_q3);
 
                   const real_t rho1 = shape * par_vals_c1;
                   const real_t rho2 = shape * par_vals_c2;
@@ -3365,7 +3367,7 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
                      DenseMatrix &dJtr_i = dJtr(i + d*ir.GetNPoints());
                      work1 = dD_rho;
                      work1(0,0) *= grad_q1(d);
-                     work1(1,2) *= grad_q2(d);
+                     work1(1,1) *= grad_q2(d);
                      work1(2,2) *= grad_q3(d);
                      // work1 = dD/dx = dD/drho1*drho1/dx + dD/drho2*drho2/dx
                      AddMult(work2, work1, dJtr_i); // z*R*Q*dD/dx
@@ -3380,15 +3382,12 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
                   par_vals.SetDataAndSize(tspec_vals.GetData()+
                                           skewidx*ndofs, ndofs);
 
-                  grad_phys.Mult(par_vals, grad_ptr_c1);
                   Vector grad_q(dim);
-                  tspec_fesv->GetFE(e_id)->CalcShape(ip, shape);
-                  grad_e_c1.MultTranspose(shape, grad_q);
+                  dshape_phys.MultTranspose(par_vals, grad_q);
 
                   const real_t skew = shape * par_vals;
 
                   dQ_phi = 0.;
-                  dQ_phi(0,0) = 1.;
                   dQ_phi(0,1) = -sin(skew);
                   dQ_phi(1,1) = cos(skew);
 
@@ -3407,25 +3406,20 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
                {
                   par_vals.SetDataAndSize(tspec_vals.GetData()+
                                           skewidx*ndofs, ndofs*3);
-                  par_vals_c1.SetData(par_vals.GetData());
-                  par_vals_c2.SetData(par_vals.GetData()+ndofs);
-                  par_vals_c3.SetData(par_vals.GetData()+2*ndofs);
+                  par_vals_c1.SetDataAndSize(par_vals.GetData(), ndofs);
+                  par_vals_c2.SetDataAndSize(par_vals.GetData()+ndofs, ndofs);
+                  par_vals_c3.SetDataAndSize(par_vals.GetData()+2*ndofs, ndofs);
 
-                  grad_phys.Mult(par_vals_c1, grad_ptr_c1);
-                  grad_phys.Mult(par_vals_c2, grad_ptr_c2);
-                  grad_phys.Mult(par_vals_c3, grad_ptr_c3);
                   Vector grad_q1(dim), grad_q2(dim), grad_q3(dim);
-                  tspec_fesv->GetFE(e_id)->CalcShape(ip, shape);
-                  grad_e_c1.MultTranspose(shape, grad_q1);
-                  grad_e_c2.MultTranspose(shape, grad_q2);
-                  grad_e_c3.MultTranspose(shape, grad_q3);
+                  dshape_phys.MultTranspose(par_vals_c1, grad_q1);
+                  dshape_phys.MultTranspose(par_vals_c2, grad_q2);
+                  dshape_phys.MultTranspose(par_vals_c3, grad_q3);
 
                   const real_t phi12  = shape * par_vals_c1;
                   const real_t phi13  = shape * par_vals_c2;
                   const real_t chi = shape * par_vals_c3;
 
                   dQ_phi = 0.;
-                  dQ_phi(0,0) = 1.;
                   dQ_phi(0,1) = -sin(phi12);
                   dQ_phi(1,1) = cos(phi12);
 
@@ -3460,10 +3454,8 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
                   par_vals.SetDataAndSize(tspec_vals.GetData()+
                                           orientationidx*ndofs, ndofs);
 
-                  grad_phys.Mult(par_vals, grad_ptr_c1);
                   Vector grad_q(dim);
-                  tspec_fesv->GetFE(e_id)->CalcShape(ip, shape);
-                  grad_e_c1.MultTranspose(shape, grad_q);
+                  dshape_phys.MultTranspose(par_vals, grad_q);
 
                   const real_t theta = shape * par_vals;
                   dR_theta(0,0) = -sin(theta);
@@ -3485,18 +3477,14 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
                {
                   par_vals.SetDataAndSize(tspec_vals.GetData()+
                                           orientationidx*ndofs, ndofs*3);
-                  par_vals_c1.SetData(par_vals.GetData());
-                  par_vals_c2.SetData(par_vals.GetData()+ndofs);
-                  par_vals_c3.SetData(par_vals.GetData()+2*ndofs);
+                  par_vals_c1.SetDataAndSize(par_vals.GetData(), ndofs);
+                  par_vals_c2.SetDataAndSize(par_vals.GetData()+ndofs, ndofs);
+                  par_vals_c3.SetDataAndSize(par_vals.GetData()+2*ndofs, ndofs);
 
-                  grad_phys.Mult(par_vals_c1, grad_ptr_c1);
-                  grad_phys.Mult(par_vals_c2, grad_ptr_c2);
-                  grad_phys.Mult(par_vals_c3, grad_ptr_c3);
                   Vector grad_q1(dim), grad_q2(dim), grad_q3(dim);
-                  tspec_fesv->GetFE(e_id)->CalcShape(ip, shape);
-                  grad_e_c1.MultTranspose(shape, grad_q1);
-                  grad_e_c2.MultTranspose(shape, grad_q2);
-                  grad_e_c3.MultTranspose(shape, grad_q3);
+                  dshape_phys.MultTranspose(par_vals_c1, grad_q1);
+                  dshape_phys.MultTranspose(par_vals_c2, grad_q2);
+                  dshape_phys.MultTranspose(par_vals_c3, grad_q3);
 
                   const real_t theta = shape * par_vals_c1;
                   const real_t psi   = shape * par_vals_c2;
@@ -3515,9 +3503,9 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
                   dR_theta(1,1) = -st*cb + ct*cp*sb;
                   dR_theta(2,1) = 0.;
 
-                  dR_theta(0,0) = -ct*sb + st*cp*cb;
-                  dR_theta(1,0) = -st*sb - ct*cp*cb;
-                  dR_theta(2,0) = 0.;
+                  dR_theta(0,2) = -ct*sb + st*cp*cb;
+                  dR_theta(1,2) = -st*sb - ct*cp*cb;
+                  dR_theta(2,2) = 0.;
 
                   dR_beta = 0.;
                   dR_beta(0,0) = 0.;
@@ -3528,9 +3516,9 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
                   dR_beta(1,1) = -ct*sb + st*cp*cb;
                   dR_beta(2,1) = -sp*cb;
 
-                  dR_beta(0,0) = -st*cb + ct*cp*sb;
-                  dR_beta(1,0) = ct*cb + st*cp*sb;
-                  dR_beta(2,0) = 0.;
+                  dR_beta(0,2) = -st*cb + ct*cp*sb;
+                  dR_beta(1,2) = ct*cb + st*cp*sb;
+                  dR_beta(2,2) = -sp*sb;
 
                   dR_psi = 0.;
                   dR_psi(0,0) = ct*cp;
@@ -3538,12 +3526,12 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
                   dR_psi(2,0) = -sp;
 
                   dR_psi(0,1) = 0. - ct*sp*sb;
-                  dR_psi(1,1) = 0. + st*sp*sb;
+                  dR_psi(1,1) = 0. - st*sp*sb;
                   dR_psi(2,1) = -cp*sb;
 
-                  dR_psi(0,0) = 0. + ct*sp*cb;
-                  dR_psi(1,0) = 0. + st*sp*cb;
-                  dR_psi(2,0) = cp*cb;
+                  dR_psi(0,2) = 0. + ct*sp*cb;
+                  dR_psi(1,2) = 0. + st*sp*cb;
+                  dR_psi(2,2) = cp*cb;
 
                   Mult(Jtrcomp_q, Jtrcomp_d, work1); // Q*D
                   Mult(Jtrcomp_s, work1, work2);     // z*Q*D
@@ -3558,6 +3546,15 @@ void DiscreteAdaptTC::ComputeElementTargetsGradient(const IntegrationRule &ir,
                   }
                }
             } // Done orientation
+         }
+
+         // The target is W = z*R*Q*D*Wideal,
+         // so dW/dx is obtained by multiplying with Wideal on the right.
+         DenseMatrix dzRQD(dim);
+         for (int i = 0; i < dim*ir.GetNPoints(); i++)
+         {
+            dzRQD = dJtr(i);
+            Mult(dzRQD, Wideal, dJtr(i));
          }
          break;
       }
@@ -3758,7 +3755,8 @@ void TMOP_Integrator::SetInitialMeshPos(const GridFunction *x0)
 TMOP_Integrator::~TMOP_Integrator()
 {
    delete lim_func;
-   delete adapt_lim_gf;
+   for (int i = 0; i < adapt_lim_gf.Size(); i++) { delete adapt_lim_gf[i]; }
+   for (int i = 0; i < adapt_lim_gf0.Size(); i++) { delete adapt_lim_gf0[i]; }
    delete surf_fit_gf;
    delete surf_fit_limiter;
    delete surf_fit_grad;
@@ -3780,7 +3778,7 @@ void TMOP_Integrator::EnableLimiting(const GridFunction &n0,
    MFEM_VERIFY(lim_dist->FESpace()->GetVDim() == 1,
                "'dist' must be a scalar GridFunction!");
 
-   delete lim_func;
+   if (lfunc != lim_func) { delete lim_func; }
    lim_func = (lfunc) ? lfunc : new TMOP_QuadraticLimiter;
 }
 
@@ -3791,50 +3789,163 @@ void TMOP_Integrator::EnableLimiting(const GridFunction &n0, Coefficient &w0,
    lim_coeff = &w0;
    lim_dist = NULL;
 
-   delete lim_func;
+   if (lfunc != lim_func) { delete lim_func; }
    lim_func = (lfunc) ? lfunc : new TMOP_QuadraticLimiter;
 }
 
 void TMOP_Integrator::EnableAdaptiveLimiting(const GridFunction &z0,
                                              Coefficient &coeff,
-                                             AdaptivityEvaluator &ae)
+                                             AdaptivityEvaluator &ae,
+                                             real_t delta_max)
 {
-   adapt_lim_gf0 = &z0;
-   delete adapt_lim_gf;
-   adapt_lim_gf   = new GridFunction(z0);
-   adapt_lim_coeff = &coeff;
-   adapt_lim_eval = &ae;
-
-   adapt_lim_eval->SetSerialMetaInfo(*z0.FESpace()->GetMesh(),
-                                     *z0.FESpace());
-   adapt_lim_eval->SetInitialField
-   (*adapt_lim_gf->FESpace()->GetMesh()->GetNodes(), *adapt_lim_gf);
+   Array<const GridFunction *> z0_arr(1);
+   Array<Coefficient *> c_arr(1);
+   Array<real_t> d_arr(1);
+   z0_arr[0] = &z0;
+   c_arr[0] = &coeff;
+   d_arr[0] = delta_max;
+   EnableAdaptiveLimiting(z0_arr, c_arr, ae, d_arr);
 }
 
 #ifdef MFEM_USE_MPI
 void TMOP_Integrator::EnableAdaptiveLimiting(const ParGridFunction &z0,
                                              Coefficient &coeff,
-                                             AdaptivityEvaluator &ae)
+                                             AdaptivityEvaluator &ae,
+                                             real_t delta_max)
 {
-   adapt_lim_gf0 = &z0;
-   adapt_lim_pgf0 = &z0;
-   delete adapt_lim_gf;
-   adapt_lim_gf   = new GridFunction(z0);
-   adapt_lim_coeff = &coeff;
-   adapt_lim_eval = &ae;
-
-   adapt_lim_eval->SetParMetaInfo(*z0.ParFESpace()->GetParMesh(),
-                                  *z0.ParFESpace());
-   adapt_lim_eval->SetInitialField
-   (*adapt_lim_gf->FESpace()->GetMesh()->GetNodes(), *adapt_lim_gf);
+   Array<const ParGridFunction *> z0_arr(1);
+   Array<Coefficient *> c_arr(1);
+   Array<real_t> d_arr(1);
+   z0_arr[0] = &z0;
+   c_arr[0] = &coeff;
+   d_arr[0] = delta_max;
+   EnableAdaptiveLimiting(z0_arr, c_arr, ae, d_arr);
 }
 #endif
+
+void TMOP_Integrator::
+EnableAdaptiveLimiting(const Array<const GridFunction *> &z0,
+                       const Array<Coefficient *> &coeff,
+                       AdaptivityEvaluator &ae, const Array<real_t> &delta_max)
+{
+   MFEM_VERIFY(z0.Size() > 0, "Requires at least one field.");
+   MFEM_VERIFY(z0.Size() == coeff.Size(), "Requires one Coefficient per field.");
+   MFEM_VERIFY(z0.Size() == delta_max.Size(), "Requires one delta_max per field.");
+   for (int i = 0; i < delta_max.Size(); i++)
+   {
+      MFEM_VERIFY(delta_max[i] > 0.0, "Requires delta_max > 0.0.");
+   }
+
+   // Verify compatibility of input fields.
+   const FiniteElementSpace *sfes = z0[0]->FESpace();
+   MFEM_VERIFY(sfes->GetVDim() == 1, "Expects scalar input GridFunctions.");
+   const int ndofs = sfes->GetVSize();
+   Mesh *mesh = sfes->GetMesh();
+   MFEM_VERIFY(mesh->GetNodes(), "EnableAdaptiveLimiting requires mesh Nodes.");
+   for (int i = 0; i < z0.Size(); i++)
+   {
+      MFEM_VERIFY(z0[i], "NULL GridFunction pointer.");
+      const FiniteElementSpace *fes_i = z0[i]->FESpace();
+      MFEM_VERIFY(fes_i->GetVDim() == 1, "Expects scalar input GridFunctions.");
+      MFEM_VERIFY(fes_i->GetVSize() == ndofs,
+                  "All fields must be on the same FE space.");
+      MFEM_VERIFY(fes_i->GetMesh() == mesh,
+                  "All fields must be on the same Mesh.");
+      MFEM_VERIFY(coeff[i], "NULL Coefficient pointer.");
+   }
+
+   // Delete previous adaptive limiting data.
+   for (int i = 0; i < adapt_lim_gf.Size(); i++) { delete adapt_lim_gf[i]; }
+   for (int i = 0; i < adapt_lim_gf0.Size(); i++) { delete adapt_lim_gf0[i]; }
+
+   adapt_lim_coeff.SetSize(coeff.Size());
+   for (int i = 0; i < coeff.Size(); i++) { adapt_lim_coeff[i] = coeff[i]; }
+   adapt_lim_eval = &ae;
+   adapt_lim_delta_max = delta_max;
+   adapt_lim_init_nodes = *mesh->GetNodes();
+
+   // Use one internal vector field (vdim = #fields) so remapping can be done in
+   // one call and incremental remap state (when provided by the evaluator) is
+   // preserved across TMOP iterations.
+   //
+   // Use Ordering::byNODES for the packed vector field so packing / unpacking
+   // can be done with contiguous sub-vector copies (device-friendly).
+   const int nal = z0.Size();
+   const Ordering::Type packed_ord = Ordering::byNODES;
+
+   // Setup the evaluator.
+#ifdef MFEM_USE_MPI
+   if (auto pfes = dynamic_cast<const ParFiniteElementSpace *>(sfes))
+   {
+      auto *pm = pfes->GetParMesh();
+      MFEM_VERIFY(pm, "Invalid ParMesh.");
+      ParFiniteElementSpace vfes(pm, pfes->FEColl(), nal, packed_ord);
+      adapt_lim_eval->SetParMetaInfo(*pm, vfes);
+   }
+   else
+#endif
+   {
+      FiniteElementSpace vfes(mesh, sfes->FEColl(), nal, packed_ord);
+      adapt_lim_eval->SetSerialMetaInfo(*mesh, vfes);
+   }
+
+   // Copy the initial fields; remapped fields are initialized to the same data.
+   adapt_lim_gf0.SetSize(z0.Size());
+   adapt_lim_gf.SetSize(z0.Size());
+   for (int i = 0; i < z0.Size(); i++)
+   {
+      adapt_lim_gf0[i] = new GridFunction(*z0[i]);
+      adapt_lim_gf[i]  = new GridFunction(*z0[i]);
+   }
+
+   // Initialize the evaluator with the packed vector field.
+   Vector init_field_vec;
+   init_field_vec.SetSize(nal * ndofs, *adapt_lim_gf0[0]);
+   init_field_vec.UseDevice(adapt_lim_gf0[0]->UseDevice());
+   for (int c = 0; c < nal; c++)
+   {
+      init_field_vec.SetVector(*adapt_lim_gf0[c], c * ndofs);
+   }
+   adapt_lim_eval->SetInitialField(adapt_lim_init_nodes, init_field_vec);
+}
+
+#ifdef MFEM_USE_MPI
+void TMOP_Integrator::
+EnableAdaptiveLimiting(const Array<const ParGridFunction *> &z0,
+                       const Array<Coefficient *> &coeff,
+                       AdaptivityEvaluator &ae, const Array<real_t> &delta_max)
+{
+   Array<const GridFunction *> z0_base(z0.Size());
+   for (int i = 0; i < z0.Size(); i++) { z0_base[i] = z0[i]; }
+   EnableAdaptiveLimiting(z0_base, coeff, ae, delta_max);
+}
+#endif
+
+void TMOP_Integrator::ResetSurfaceFitting()
+{
+   delete surf_fit_gf;      surf_fit_gf = nullptr;
+   delete surf_fit_grad;    surf_fit_grad = nullptr;
+   delete surf_fit_hess;    surf_fit_hess = nullptr;
+   delete surf_fit_limiter; surf_fit_limiter = nullptr;
+
+   surf_fit_pos       = nullptr;
+   surf_fit_marker    = nullptr;
+   surf_fit_coeff     = nullptr;
+   surf_fit_eval      = nullptr;
+   surf_fit_eval_grad = nullptr;
+   surf_fit_eval_hess = nullptr;
+
+   surf_fit_dof_count.SetSize(0);
+   surf_fit_marker_dof_index.SetSize(0);
+}
 
 void TMOP_Integrator::EnableSurfaceFitting(const GridFunction &s0,
                                            const Array<bool> &smarker,
                                            Coefficient &coeff,
                                            AdaptivityEvaluator &ae)
 {
+   MFEM_VERIFY(!PA.enabled, "Surface fitting is not supported with partial "
+               "assembly.");
    // To have both we must duplicate the markers.
    MFEM_VERIFY(surf_fit_pos == NULL,
                "Using both fitting approaches is not supported.");
@@ -3851,7 +3962,7 @@ void TMOP_Integrator::EnableSurfaceFitting(const GridFunction &s0,
    MFEM_VERIFY(fec, "Only H1_FECollection is supported for the surface fitting "
                "grid function.");
 
-   delete surf_fit_gf;
+   ResetSurfaceFitting();
    surf_fit_gf = new GridFunction(s0);
    surf_fit_gf->CountElementsPerVDof(surf_fit_dof_count);
    surf_fit_marker = &smarker;
@@ -3868,6 +3979,8 @@ void TMOP_Integrator::EnableSurfaceFitting(const GridFunction &pos,
                                            const Array<bool> &smarker,
                                            Coefficient &coeff)
 {
+   MFEM_VERIFY(!PA.enabled, "Surface fitting is not supported with partial "
+               "assembly.");
    // To have both we must duplicate the markers.
    MFEM_VERIFY(surf_fit_gf == NULL,
                "Using both fitting approaches is not supported.");
@@ -3880,11 +3993,11 @@ void TMOP_Integrator::EnableSurfaceFitting(const GridFunction &pos,
    const bool per = pos.FESpace()->IsDGSpace();
    MFEM_VERIFY(per == false, "Fitting is not supported for periodic meshes.");
 
+   ResetSurfaceFitting();
    surf_fit_pos     = &pos;
    pos.CountElementsPerVDof(surf_fit_dof_count);
    surf_fit_marker  = &smarker;
    surf_fit_coeff   = &coeff;
-   delete surf_fit_limiter;
    surf_fit_limiter = new TMOP_QuadraticLimiter;
 }
 
@@ -3896,6 +4009,8 @@ void TMOP_Integrator::EnableSurfaceFitting(const ParGridFunction &s0,
                                            AdaptivityEvaluator *aegrad,
                                            AdaptivityEvaluator *aehess)
 {
+   MFEM_VERIFY(!PA.enabled, "Surface fitting is not supported with partial "
+               "assembly.");
    // To have both we must duplicate the markers.
    MFEM_VERIFY(surf_fit_pos == NULL,
                "Using both fitting approaches is not supported.");
@@ -3912,8 +4027,7 @@ void TMOP_Integrator::EnableSurfaceFitting(const ParGridFunction &s0,
    MFEM_VERIFY(fec, "Only H1_FECollection is supported for the surface fitting "
                "grid function.");
 
-
-   delete surf_fit_gf;
+   ResetSurfaceFitting();
    surf_fit_gf = new GridFunction(s0);
    s0.CountElementsPerVDof(surf_fit_dof_count);
    surf_fit_marker = &smarker;
@@ -3931,7 +4045,6 @@ void TMOP_Integrator::EnableSurfaceFitting(const ParGridFunction &s0,
    ParFiniteElementSpace *fes = s0.ParFESpace();
 
    // FE space for gradients.
-   delete surf_fit_grad;
    H1_FECollection *fec_grad = new H1_FECollection(fec->GetOrder(), dim,
                                                    fec->GetBasisType());
    ParFiniteElementSpace *fes_grad = new ParFiniteElementSpace(pmesh, fec_grad,
@@ -3949,7 +4062,6 @@ void TMOP_Integrator::EnableSurfaceFitting(const ParGridFunction &s0,
    surf_fit_eval_grad->SetInitialField(*pmesh->GetNodes(), *surf_fit_grad);
 
    // FE space for Hessians.
-   delete surf_fit_hess;
    H1_FECollection *fec_hess = new H1_FECollection(fec->GetOrder(), dim,
                                                    fec->GetBasisType());
    ParFiniteElementSpace *fes_hess = new ParFiniteElementSpace(pmesh, fec_hess,
@@ -3976,7 +4088,6 @@ void TMOP_Integrator::EnableSurfaceFitting(const ParGridFunction &s0,
 
    // Store DOF indices that are marked for fitting. Used to reduce work for
    // transferring information between source/background and current mesh.
-   surf_fit_marker_dof_index.SetSize(0);
 #ifdef MFEM_USE_GSLIB
    if (dynamic_cast<InterpolatorFP *>(surf_fit_eval) &&
        dynamic_cast<InterpolatorFP *>(surf_fit_eval_grad) &&
@@ -4004,6 +4115,11 @@ void TMOP_Integrator::EnableSurfaceFittingFromSource(
    const ParGridFunction &s_bg_hess,
    ParGridFunction &s0_hess, AdaptivityEvaluator &ahe)
 {
+   MFEM_VERIFY(!PA.enabled, "Surface fitting is not supported with partial "
+               "assembly.");
+   // To have both we must duplicate the markers.
+   MFEM_VERIFY(surf_fit_pos == NULL,
+               "Using both fitting approaches is not supported.");
 #ifndef MFEM_USE_GSLIB
    MFEM_ABORT("Surface fitting from source requires GSLIB!");
 #endif
@@ -4011,8 +4127,9 @@ void TMOP_Integrator::EnableSurfaceFittingFromSource(
    const bool per = s0.FESpace()->IsDGSpace();
    MFEM_VERIFY(per == false, "Fitting is not supported for periodic meshes.");
 
+   ResetSurfaceFitting();
+
    // Setup for level set function
-   delete surf_fit_gf;
    surf_fit_gf = new GridFunction(s0);
    surf_fit_marker = &smarker;
    surf_fit_coeff = &coeff;
@@ -4031,7 +4148,6 @@ void TMOP_Integrator::EnableSurfaceFittingFromSource(
                s0_grad.ParFESpace()->GetOrdering(),
                "Nodal ordering for grid function on source mesh and current mesh"
                "should be the same.");
-   delete surf_fit_grad;
    surf_fit_grad = new GridFunction(s0_grad);
    *surf_fit_grad = 0.0;
    surf_fit_eval_grad = &age;
@@ -4046,7 +4162,6 @@ void TMOP_Integrator::EnableSurfaceFittingFromSource(
                s0_hess.ParFESpace()->GetOrdering(),
                "Nodal ordering for grid function on source mesh and current mesh"
                "should be the same.");
-   delete surf_fit_hess;
    surf_fit_hess = new GridFunction(s0_hess);
    *surf_fit_hess = 0.0;
    surf_fit_eval_hess = &ahe;
@@ -4060,7 +4175,6 @@ void TMOP_Integrator::EnableSurfaceFittingFromSource(
    s0.CountElementsPerVDof(surf_fit_dof_count);
    // Store DOF indices that are marked for fitting. Used to reduce work for
    // transferring information between source/background and current mesh.
-   surf_fit_marker_dof_index.SetSize(0);
    for (int i = 0; i < surf_fit_marker->Size(); i++)
    {
       if ((*surf_fit_marker)[i] == true)
@@ -4147,29 +4261,90 @@ void TMOP_Integrator::GetSurfaceFittingErrors(const Vector &d_loc,
 
 void TMOP_Integrator::UpdateAfterMeshTopologyChange()
 {
-   if (adapt_lim_gf)
+   if (adapt_lim_gf.Size() > 0)
    {
-      adapt_lim_gf->Update();
-      adapt_lim_eval->SetSerialMetaInfo(*adapt_lim_gf->FESpace()->GetMesh(),
-                                        *adapt_lim_gf->FESpace());
-      adapt_lim_eval->SetInitialField
-      (*adapt_lim_gf->FESpace()->GetMesh()->GetNodes(), *adapt_lim_gf);
+      for (int i = 0; i < adapt_lim_gf0.Size(); i++) { adapt_lim_gf0[i]->Update(); }
+      for (int i = 0; i < adapt_lim_gf.Size(); i++) { adapt_lim_gf[i]->Update(); }
+
+      Mesh *mesh = adapt_lim_gf[0]->FESpace()->GetMesh();
+
+      // Same setup as in EnableAdaptiveLimiting().
+      const int nal = adapt_lim_coeff.Size();
+      const Ordering::Type packed_ord = Ordering::byNODES;
+      FiniteElementSpace vfes(mesh, adapt_lim_gf[0]->FESpace()->FEColl(), nal,
+                              packed_ord);
+      adapt_lim_eval->SetSerialMetaInfo(*mesh, vfes);
+
+      adapt_lim_init_nodes = *mesh->GetNodes();
+      const int ndofs = adapt_lim_gf0[0]->Size();
+      Vector init_field_vec;
+      init_field_vec.SetSize(nal * ndofs, *adapt_lim_gf0[0]);
+      init_field_vec.UseDevice(adapt_lim_gf0[0]->UseDevice());
+      for (int c = 0; c < nal; c++)
+      {
+         init_field_vec.SetVector(*adapt_lim_gf0[c], c * ndofs);
+      }
+      adapt_lim_eval->SetInitialField(adapt_lim_init_nodes, init_field_vec);
    }
 }
 
 #ifdef MFEM_USE_MPI
 void TMOP_Integrator::ParUpdateAfterMeshTopologyChange()
 {
-   if (adapt_lim_gf)
+   if (adapt_lim_gf.Size() > 0)
    {
-      adapt_lim_gf->Update();
-      adapt_lim_eval->SetParMetaInfo(*adapt_lim_pgf0->ParFESpace()->GetParMesh(),
-                                     *adapt_lim_pgf0->ParFESpace());
-      adapt_lim_eval->SetInitialField
-      (*adapt_lim_gf->FESpace()->GetMesh()->GetNodes(), *adapt_lim_gf);
+      for (int i = 0; i < adapt_lim_gf0.Size(); i++) { adapt_lim_gf0[i]->Update(); }
+      for (int i = 0; i < adapt_lim_gf.Size(); i++) { adapt_lim_gf[i]->Update(); }
+
+      // Same setup as in EnableAdaptiveLimiting().
+      auto *pfes = dynamic_cast<ParFiniteElementSpace *>(adapt_lim_gf[0]->FESpace());
+      MFEM_VERIFY(pfes, "internal error");
+      ParMesh *pmesh = pfes->GetParMesh();
+
+      const int nal = adapt_lim_coeff.Size();
+      const Ordering::Type packed_ord = Ordering::byNODES;
+      ParFiniteElementSpace vfes(pmesh, pfes->FEColl(), nal, packed_ord);
+      adapt_lim_eval->SetParMetaInfo(*pmesh, vfes);
+
+      adapt_lim_init_nodes = *pmesh->GetNodes();
+      const int ndofs = adapt_lim_gf0[0]->Size();
+      Vector init_field_vec;
+      init_field_vec.SetSize(nal * ndofs, *adapt_lim_gf0[0]);
+      init_field_vec.UseDevice(adapt_lim_gf0[0]->UseDevice());
+      for (int c = 0; c < nal; c++)
+      {
+         init_field_vec.SetVector(*adapt_lim_gf0[c], c * ndofs);
+      }
+      adapt_lim_eval->SetInitialField(adapt_lim_init_nodes, init_field_vec);
    }
 }
 #endif
+
+// On non-tensor-product elements CalcDShape ends in a dense solve whose result
+// depends only on the point, so the cached DofToQuad table gives the same
+// values. Tensor-product elements gain nothing, NURBS ones depend on the
+// element, and a rule registered by the user can change after it is cached.
+const DofToQuad *TMOP_Integrator::ShapeGradTable(
+   const FiniteElement &el, const IntegrationRule &ir) const
+{
+   if (!UsesGeneratedRule(el) ||
+       Geometry::IsTensorProduct(el.GetGeomType()) ||
+       el.GetDerivType() != FiniteElement::GRAD) { return nullptr; }
+   return &el.GetDofToQuad(ir, DofToQuad::FULL);
+}
+
+static void GetDShape(const FiniteElement &el, const DofToQuad *d2q, int q,
+                      const IntegrationPoint &ip, DenseMatrix &DSh)
+{
+   if (!d2q) { el.CalcDShape(ip, DSh); return; }
+   // G is ordered (nqpt, dim, ndof) with nqpt fastest
+   const int ndof = d2q->ndof, dim = DSh.Width(), nqpt = d2q->nqpt;
+   const real_t *G = d2q->G.HostRead();
+   for (int d = 0; d < dim; d++)
+   {
+      for (int j = 0; j < ndof; j++) { DSh(j, d) = G[q + nqpt*(d + dim*j)]; }
+   }
+}
 
 real_t TMOP_Integrator::GetElementEnergy(const FiniteElement &el,
                                          ElementTransformation &T,
@@ -4198,7 +4373,8 @@ real_t TMOP_Integrator::GetElementEnergy(const FiniteElement &el,
    // No adaptive limiting / surface fitting terms if the function is called
    // as part of a FD derivative computation (because we include the exact
    // derivatives of these terms in FD computations).
-   const bool adaptive_limiting = (adapt_lim_gf && fd_call_flag == false);
+   const bool adaptive_limiting = (adapt_lim_gf.Size() > 0 &&
+                                   fd_call_flag == false);
    const bool surface_fit = (surf_fit_marker && fd_call_flag == false);
 
    DSh.SetSize(dof, dim);
@@ -4208,6 +4384,7 @@ real_t TMOP_Integrator::GetElementEnergy(const FiniteElement &el,
    PMatI.UseExternalData(elfun.GetData(), dof, dim);
 
    const IntegrationRule &ir = EnergyIntegrationRule(el);
+   const DofToQuad *d2q = ShapeGradTable(el, ir);
 
    energy = 0.0;
    DenseTensor Jtr(dim, dim, ir.GetNPoints());
@@ -4261,11 +4438,21 @@ real_t TMOP_Integrator::GetElementEnergy(const FiniteElement &el,
    //       the physical coordinates (i.e. changes in 'elfun'), e.g. when the
    //       coefficient is a ConstantCoefficient or a GridFunctionCoefficient.
 
+   const int nal = adapt_lim_coeff.Size();
+   const int nqp = ir.GetNPoints();
    Vector adapt_lim_gf_q, adapt_lim_gf0_q;
    if (adaptive_limiting)
    {
-      adapt_lim_gf->GetValues(el_id, ir, adapt_lim_gf_q);
-      adapt_lim_gf0->GetValues(el_id, ir, adapt_lim_gf0_q);
+      adapt_lim_gf_q.SetSize(nal * nqp);
+      adapt_lim_gf0_q.SetSize(nal * nqp);
+      Vector zc, z0c;
+      for (int c = 0; c < nal; c++)
+      {
+         zc.MakeRef(adapt_lim_gf_q, c * nqp, nqp);
+         z0c.MakeRef(adapt_lim_gf0_q, c * nqp, nqp);
+         adapt_lim_gf[c]->GetValues(el_id, ir, zc);
+         adapt_lim_gf0[c]->GetValues(el_id, ir, z0c);
+      }
    }
 
    for (int i = 0; i < ir.GetNPoints(); i++)
@@ -4277,7 +4464,7 @@ real_t TMOP_Integrator::GetElementEnergy(const FiniteElement &el,
       const real_t weight =
          (integ_over_target) ? ip.weight * Jtr(i).Det() : ip.weight;
 
-      el.CalcDShape(ip, DSh);
+      GetDShape(el, d2q, i, ip, DSh);
       MultAtB(PMatI, DSh, Jpr);
       Mult(Jpr, Jrt, Jpt);
 
@@ -4297,8 +4484,13 @@ real_t TMOP_Integrator::GetElementEnergy(const FiniteElement &el,
       // Contribution from the adaptive limiting term.
       if (adaptive_limiting)
       {
-         const real_t diff = adapt_lim_gf_q(i) - adapt_lim_gf0_q(i);
-         val += adapt_lim_coeff->Eval(*Tpr, ip) * lim_normal * diff * diff;
+         for (int c = 0; c < nal; c++)
+         {
+            const int idx = c * nqp + i;
+            const real_t diff = (adapt_lim_gf_q(idx) - adapt_lim_gf0_q(idx)) /
+                                adapt_lim_delta_max[c];
+            val += adapt_lim_coeff[c]->Eval(*Tpr, ip) * lim_normal * diff * diff;
+         }
       }
 
       energy += weight * val;
@@ -4326,7 +4518,7 @@ real_t TMOP_Integrator::GetElementEnergy(const FiniteElement &el,
          const IntegrationPoint &ip_s = ir_s->IntPoint(s);
          Tpr->SetIntPoint(&ip_s);
          real_t w = surf_fit_coeff->Eval(*Tpr, ip_s) * surf_fit_normal *
-                    1.0 / surf_fit_dof_count[scalar_dof_id];
+                    1.0 / surf_fit_dof_count[vdofs[s]];
 
          if (surf_fit_gf)
          {
@@ -4554,6 +4746,7 @@ void TMOP_Integrator::AssembleElementVectorExact(const FiniteElement &el,
 
    const IntegrationRule &ir = ActionIntegrationRule(el);
    const int nqp = ir.GetNPoints();
+   const DofToQuad *d2q = ShapeGradTable(el, ir);
 
    elvect = 0.0;
    Vector weights(nqp);
@@ -4591,7 +4784,7 @@ void TMOP_Integrator::AssembleElementVectorExact(const FiniteElement &el,
 
    // Define ref->physical transformation, when a Coefficient is specified.
    IsoparametricTransformation *Tpr = NULL;
-   if (metric_coeff || lim_coeff || adapt_lim_gf ||
+   if (metric_coeff || lim_coeff || adapt_lim_gf.Size() > 0 ||
        surf_fit_gf || surf_fit_pos || exact_action)
    {
       Tpr = new IsoparametricTransformation;
@@ -4609,6 +4802,12 @@ void TMOP_Integrator::AssembleElementVectorExact(const FiniteElement &el,
 
    Vector d_detW_dx(dim);
    Vector d_Winv_dx(dim);
+   Vector trace_Winv_dW_dx(dim);
+   DenseMatrix adapt_lim_grad_log_detW;
+   if (exact_action && integ_over_target && adapt_lim_gf.Size() > 0)
+   {
+      adapt_lim_grad_log_detW.SetSize(dim, nqp);
+   }
 
    for (int q = 0; q < nqp; q++)
    {
@@ -4618,7 +4817,7 @@ void TMOP_Integrator::AssembleElementVectorExact(const FiniteElement &el,
       weights(q) = (integ_over_target) ? ip.weight * Jtr(q).Det() : ip.weight;
       real_t weight_m = weights(q) * metric_normal;
 
-      el.CalcDShape(ip, DSh);
+      GetDShape(el, d2q, q, ip, DSh);
       Mult(DSh, Jrt, DS);
       MultAtB(PMatI, DS, Jpt);
 
@@ -4641,7 +4840,14 @@ void TMOP_Integrator::AssembleElementVectorExact(const FiniteElement &el,
             Mult(Jrt, dJtr_q, dwdx);
             d_detW_dx(d) = dwdx.Trace();
          }
-         d_detW_dx *= weight_m*metric->EvalW(Jpt); // *[w_q*det(W)]*mu(T)
+         trace_Winv_dW_dx = d_detW_dx; // Tr[Winv*dW/dx], saved for limiting.
+         if (adapt_lim_grad_log_detW.Width() > 0)
+         {
+            adapt_lim_grad_log_detW.SetCol(q, trace_Winv_dW_dx);
+         }
+         // The det(W) factor is present only when integrating over the target.
+         if (integ_over_target) { d_detW_dx *= weight_m*metric->EvalW(Jpt); }
+         else { d_detW_dx = 0.0; }
 
          // Second term: w_q det(W) dmu/dx : AdWinv/dx
          // dWinv/dx = -Winv*dW/dx*Winv
@@ -4655,7 +4861,7 @@ void TMOP_Integrator::AssembleElementVectorExact(const FiniteElement &el,
             MultAtB(P, work1, work2); // dmu/dT^T*A*Winv*dw/dx*Winv
             d_Winv_dx(d) = work2.Trace(); // Tr[dmu/dT : AWinv*dw/dx*Winv]
          }
-         d_Winv_dx *= -weight_m; // Include (-) factor as well
+         d_Winv_dx *= -1.0; // P already carries weight_m
          d_detW_dx += d_Winv_dx;
 
          AddMultVWt(shape, d_detW_dx, PMatO);
@@ -4684,12 +4890,25 @@ void TMOP_Integrator::AssembleElementVectorExact(const FiniteElement &el,
          PMatI.MultTranspose(shape, p);
          pos0.MultTranspose(shape, p0);
          lim_func->Eval_d1(p, p0, d_vals(q), grad);
-         grad *= weights(q) * lim_normal * lim_coeff->Eval(*Tpr, ip);
+         const real_t lim_w = weights(q) * lim_normal *
+                              lim_coeff->Eval(*Tpr, ip);
+         grad *= lim_w;
+         if (exact_action && integ_over_target)
+         {
+            // The limiting term is also weighted by det(W):
+            // w_q det(W) Tr[Winv*dW/dx] * lim_normal * lim_coeff * f_lim.
+            grad.Add(lim_w * lim_func->Eval(p, p0, d_vals(q)), trace_Winv_dW_dx);
+         }
          AddMultVWt(shape, grad, PMatO);
       }
    }
 
-   if (adapt_lim_gf) { AssembleElemVecAdaptLim(el, *Tpr, ir, weights, PMatO); }
+   if (adapt_lim_gf.Size() > 0)
+   {
+      AssembleElemVecAdaptLim(el, *Tpr, ir, weights, PMatO,
+                              adapt_lim_grad_log_detW.Width() > 0 ?
+                              &adapt_lim_grad_log_detW : nullptr);
+   }
    if (surf_fit_gf || surf_fit_pos) { AssembleElemVecSurfFit(el, *Tpr, PMatO); }
 
    delete Tpr;
@@ -4727,6 +4946,7 @@ void TMOP_Integrator::AssembleElementGradExact(const FiniteElement &el,
 
    const IntegrationRule &ir = GradientIntegrationRule(el);
    const int nqp = ir.GetNPoints();
+   const DofToQuad *d2q = ShapeGradTable(el, ir);
 
    elmat = 0.0;
    Vector weights(nqp);
@@ -4763,7 +4983,8 @@ void TMOP_Integrator::AssembleElementGradExact(const FiniteElement &el,
 
    // Define ref->physical transformation, when a Coefficient is specified.
    IsoparametricTransformation *Tpr = NULL;
-   if (metric_coeff || lim_coeff || adapt_lim_gf || surf_fit_gf || surf_fit_pos)
+   if (metric_coeff || lim_coeff || adapt_lim_gf.Size() > 0 ||
+       surf_fit_gf || surf_fit_pos)
    {
       Tpr = new IsoparametricTransformation;
       Tpr->SetFE(&el);
@@ -4783,7 +5004,7 @@ void TMOP_Integrator::AssembleElementGradExact(const FiniteElement &el,
       weights(q) = (integ_over_target) ? ip.weight * Jtr_q.Det() : ip.weight;
       real_t weight_m = weights(q) * metric_normal;
 
-      el.CalcDShape(ip, DSh);
+      GetDShape(el, d2q, q, ip, DSh);
       Mult(DSh, Jrt, DS);
       MultAtB(PMatI, DS, Jpt);
 
@@ -4818,7 +5039,7 @@ void TMOP_Integrator::AssembleElementGradExact(const FiniteElement &el,
       }
    }
 
-   if (adapt_lim_gf) { AssembleElemGradAdaptLim(el, *Tpr, ir, weights, elmat); }
+   if (adapt_lim_gf.Size() > 0) { AssembleElemGradAdaptLim(el, *Tpr, ir, weights, elmat); }
    if (surf_fit_gf || surf_fit_pos) { AssembleElemGradSurfFit(el, *Tpr, elmat);}
 
    delete Tpr;
@@ -4828,35 +5049,63 @@ void TMOP_Integrator::AssembleElemVecAdaptLim(const FiniteElement &el,
                                               IsoparametricTransformation &Tpr,
                                               const IntegrationRule &ir,
                                               const Vector &weights,
-                                              DenseMatrix &mat)
+                                              DenseMatrix &mat,
+                                              const DenseMatrix *grad_log_detW)
 {
    const int dof = el.GetDof(), dim = el.GetDim(), nqp = weights.Size();
-   Vector shape(dof), adapt_lim_gf_e, adapt_lim_gf_q, adapt_lim_gf0_q(nqp);
+   const int nal = adapt_lim_coeff.Size();
 
+   const FiniteElement &el_f =
+      *adapt_lim_gf[0]->FESpace()->GetFE(Tpr.ElementNo);
+   const int dof_f = el_f.GetDof();
+
+   Vector shape(dof), shape_f(dof_f);
+   Vector adapt_lim_gf_e, adapt_lim_gf_q(nqp), adapt_lim_gf0_q(nqp);
    Array<int> dofs;
-   adapt_lim_gf->FESpace()->GetElementDofs(Tpr.ElementNo, dofs);
-   adapt_lim_gf->GetSubVector(dofs, adapt_lim_gf_e);
-   adapt_lim_gf->GetValues(Tpr.ElementNo, ir, adapt_lim_gf_q);
-   adapt_lim_gf0->GetValues(Tpr.ElementNo, ir, adapt_lim_gf0_q);
+   adapt_lim_gf[0]->FESpace()->GetElementDofs(Tpr.ElementNo, dofs);
 
    // Project the gradient of adapt_lim_gf in the same space.
    // The FE coefficients of the gradient go in adapt_lim_gf_grad_e.
-   DenseMatrix adapt_lim_gf_grad_e(dof, dim);
-   DenseMatrix grad_phys; // This will be (dof x dim, dof).
-   el.ProjectGrad(el, Tpr, grad_phys);
-   Vector grad_ptr(adapt_lim_gf_grad_e.GetData(), dof*dim);
-   grad_phys.Mult(adapt_lim_gf_e, grad_ptr);
+   DenseMatrix grad_phys; // This will be (dof_f x dim, dof_f).
+   el_f.ProjectGrad(el_f, Tpr, grad_phys);
 
    Vector adapt_lim_gf_grad_q(dim);
-
-   for (int q = 0; q < nqp; q++)
+   for (int c = 0; c < nal; c++)
    {
-      const IntegrationPoint &ip = ir.IntPoint(q);
-      el.CalcShape(ip, shape);
-      adapt_lim_gf_grad_e.MultTranspose(shape, adapt_lim_gf_grad_q);
-      adapt_lim_gf_grad_q *= 2.0 * (adapt_lim_gf_q(q) - adapt_lim_gf0_q(q));
-      adapt_lim_gf_grad_q *= weights(q) * lim_normal * adapt_lim_coeff->Eval(Tpr, ip);
-      AddMultVWt(shape, adapt_lim_gf_grad_q, mat);
+      const real_t delta2 = adapt_lim_delta_max[c] * adapt_lim_delta_max[c];
+      adapt_lim_gf[c]->GetSubVector(dofs, adapt_lim_gf_e);
+      adapt_lim_gf[c]->GetValues(Tpr.ElementNo, ir, adapt_lim_gf_q);
+      adapt_lim_gf0[c]->GetValues(Tpr.ElementNo, ir, adapt_lim_gf0_q);
+
+      DenseMatrix adapt_lim_gf_grad_e(dof_f, dim);
+      Vector grad_ptr(adapt_lim_gf_grad_e.GetData(), dof_f*dim);
+      grad_phys.Mult(adapt_lim_gf_e, grad_ptr);
+
+      for (int q = 0; q < nqp; q++)
+      {
+         const IntegrationPoint &ip = ir.IntPoint(q);
+         el.CalcShape(ip, shape);
+         el_f.CalcShape(ip, shape_f);
+
+         const real_t diff = adapt_lim_gf_q(q) - adapt_lim_gf0_q(q);
+         const real_t lim_w =
+            weights(q) * lim_normal * adapt_lim_coeff[c]->Eval(Tpr, ip);
+         const real_t lim_factor = lim_w * diff / delta2;
+         // Field term: 2*lim_w*diff/delta2 * grad(z), z = adapt_lim_gf[c].
+         adapt_lim_gf_grad_e.MultTranspose(shape_f, adapt_lim_gf_grad_q);
+         adapt_lim_gf_grad_q *= 2.0 * lim_factor;
+         if (grad_log_detW)
+         {
+            // Target-weight term: lim_w*diff^2/delta2 * grad(log(det(W))).
+            const real_t energy_w = lim_factor * diff;
+            for (int d = 0; d < dim; d++)
+            {
+               adapt_lim_gf_grad_q(d) += energy_w * (*grad_log_detW)(d, q);
+            }
+         }
+
+         AddMultVWt(shape, adapt_lim_gf_grad_q, mat);
+      }
    }
 }
 
@@ -4867,55 +5116,72 @@ void TMOP_Integrator::AssembleElemGradAdaptLim(const FiniteElement &el,
                                                DenseMatrix &mat)
 {
    const int dof = el.GetDof(), dim = el.GetDim(), nqp = weights.Size();
-   Vector shape(dof), adapt_lim_gf_e, adapt_lim_gf_q, adapt_lim_gf0_q(nqp);
+   const int nal = adapt_lim_coeff.Size();
 
+   const FiniteElement &el_f =
+      *adapt_lim_gf[0]->FESpace()->GetFE(Tpr.ElementNo);
+   const int dof_f = el_f.GetDof();
+
+   Vector shape(dof), shape_f(dof_f);
+   Vector adapt_lim_gf_e, adapt_lim_gf_q(nqp), adapt_lim_gf0_q(nqp);
    Array<int> dofs;
-   adapt_lim_gf->FESpace()->GetElementDofs(Tpr.ElementNo, dofs);
-   adapt_lim_gf->GetSubVector(dofs, adapt_lim_gf_e);
-   adapt_lim_gf->GetValues(Tpr.ElementNo, ir, adapt_lim_gf_q);
-   adapt_lim_gf0->GetValues(Tpr.ElementNo, ir, adapt_lim_gf0_q);
+   adapt_lim_gf[0]->FESpace()->GetElementDofs(Tpr.ElementNo, dofs);
 
    // Project the gradient of adapt_lim_gf in the same space.
    // The FE coefficients of the gradient go in adapt_lim_gf_grad_e.
-   DenseMatrix adapt_lim_gf_grad_e(dof, dim);
-   DenseMatrix grad_phys; // This will be (dof x dim, dof).
-   el.ProjectGrad(el, Tpr, grad_phys);
-   Vector grad_ptr(adapt_lim_gf_grad_e.GetData(), dof*dim);
-   grad_phys.Mult(adapt_lim_gf_e, grad_ptr);
-
-   // Project the gradient of each gradient of adapt_lim_gf in the same space.
-   // The FE coefficients of the second derivatives go in adapt_lim_gf_hess_e.
-   DenseMatrix adapt_lim_gf_hess_e(dof*dim, dim);
-   Mult(grad_phys, adapt_lim_gf_grad_e, adapt_lim_gf_hess_e);
-   // Reshape to be more convenient later (no change in the data).
-   adapt_lim_gf_hess_e.SetSize(dof, dim*dim);
-
+   DenseMatrix grad_phys; // This will be (dof_f x dim, dof_f).
+   el_f.ProjectGrad(el_f, Tpr, grad_phys);
    Vector adapt_lim_gf_grad_q(dim);
    DenseMatrix adapt_lim_gf_hess_q(dim, dim);
 
-   for (int q = 0; q < nqp; q++)
+   for (int c = 0; c < nal; c++)
    {
-      const IntegrationPoint &ip = ir.IntPoint(q);
-      el.CalcShape(ip, shape);
+      const real_t delta2 = adapt_lim_delta_max[c] * adapt_lim_delta_max[c];
+      adapt_lim_gf[c]->GetSubVector(dofs, adapt_lim_gf_e);
+      adapt_lim_gf[c]->GetValues(Tpr.ElementNo, ir, adapt_lim_gf_q);
+      adapt_lim_gf0[c]->GetValues(Tpr.ElementNo, ir, adapt_lim_gf0_q);
 
-      adapt_lim_gf_grad_e.MultTranspose(shape, adapt_lim_gf_grad_q);
-      Vector gg_ptr(adapt_lim_gf_hess_q.GetData(), dim*dim);
-      adapt_lim_gf_hess_e.MultTranspose(shape, gg_ptr);
+      DenseMatrix adapt_lim_gf_grad_e(dof_f, dim);
+      Vector grad_ptr(adapt_lim_gf_grad_e.GetData(), dof_f*dim);
+      grad_phys.Mult(adapt_lim_gf_e, grad_ptr);
 
-      const real_t w = weights(q) * lim_normal * adapt_lim_coeff->Eval(Tpr, ip);
-      for (int i = 0; i < dof * dim; i++)
+      // Project the gradient of each gradient of adapt_lim_gf in the same space.
+      // The FE coefficients of the second derivatives go in adapt_lim_gf_hess_e.
+      DenseMatrix adapt_lim_gf_hess_e(dof_f*dim, dim);
+      Mult(grad_phys, adapt_lim_gf_grad_e, adapt_lim_gf_hess_e);
+      // Reshape to be more convenient later (no change in the data).
+      adapt_lim_gf_hess_e.SetSize(dof_f, dim*dim);
+
+      for (int q = 0; q < nqp; q++)
       {
-         const int idof = i % dof, idim = i / dof;
-         for (int j = 0; j <= i; j++)
+         const IntegrationPoint &ip = ir.IntPoint(q);
+         el.CalcShape(ip, shape);
+         el_f.CalcShape(ip, shape_f);
+
+         adapt_lim_gf_grad_e.MultTranspose(shape_f, adapt_lim_gf_grad_q);
+         Vector gg_ptr(adapt_lim_gf_hess_q.GetData(), dim*dim);
+         adapt_lim_gf_hess_e.MultTranspose(shape_f, gg_ptr);
+
+         const real_t coeff_q = adapt_lim_coeff[c]->Eval(Tpr, ip);
+         const real_t factor =
+            weights(q) * lim_normal * coeff_q * 2.0 /
+            delta2;
+
+         for (int i = 0; i < dof * dim; i++)
          {
-            const int jdof = j % dof, jdim = j / dof;
-            const real_t entry =
-               w * ( 2.0 * adapt_lim_gf_grad_q(idim) * shape(idof) *
-                     /* */ adapt_lim_gf_grad_q(jdim) * shape(jdof) +
-                     2.0 * (adapt_lim_gf_q(q) - adapt_lim_gf0_q(q)) *
-                     adapt_lim_gf_hess_q(idim, jdim) * shape(idof) * shape(jdof));
-            mat(i, j) += entry;
-            if (i != j) { mat(j, i) += entry; }
+            const int idof = i % dof, idim = i / dof;
+            for (int j = 0; j <= i; j++)
+            {
+               const int jdof = j % dof, jdim = j / dof;
+               const real_t entry =
+                  factor *
+                  (adapt_lim_gf_grad_q(idim) * shape(idof) *
+                   adapt_lim_gf_grad_q(jdim) * shape(jdof) +
+                   (adapt_lim_gf_q(q) - adapt_lim_gf0_q(q)) *
+                   adapt_lim_gf_hess_q(idim, jdim) * shape(idof) * shape(jdof));
+               mat(i, j) += entry;
+               if (i != j) { mat(j, i) += entry; }
+            }
          }
       }
    }
@@ -5188,7 +5454,7 @@ void TMOP_Integrator::AssembleElementVectorFD(const FiniteElement &el,
    fd_call_flag = false;
 
    // Contributions from adaptive limiting, surface fitting (exact derivatives).
-   if (adapt_lim_gf || surf_fit_gf || surf_fit_pos)
+   if (adapt_lim_gf.Size() > 0 || surf_fit_gf || surf_fit_pos)
    {
       const IntegrationRule &ir = ActionIntegrationRule(el);
       const int nqp = ir.GetNPoints();
@@ -5212,7 +5478,7 @@ void TMOP_Integrator::AssembleElementVectorFD(const FiniteElement &el,
       }
 
       PMatO.UseExternalData(elvect.GetData(), dof, dim);
-      if (adapt_lim_gf) { AssembleElemVecAdaptLim(el, Tpr, ir, weights, PMatO); }
+      if (adapt_lim_gf.Size() > 0) { AssembleElemVecAdaptLim(el, Tpr, ir, weights, PMatO); }
       if (surf_fit_gf || surf_fit_pos) { AssembleElemVecSurfFit(el, Tpr, PMatO); }
    }
 }
@@ -5298,7 +5564,7 @@ void TMOP_Integrator::AssembleElementGradFD(const FiniteElement &el,
    fd_call_flag = false;
 
    // Contributions from adaptive limiting.
-   if (adapt_lim_gf || surf_fit_gf || surf_fit_pos)
+   if (adapt_lim_gf.Size() > 0 || surf_fit_gf || surf_fit_pos)
    {
       const IntegrationRule &ir = GradientIntegrationRule(el);
       const int nqp = ir.GetNPoints();
@@ -5321,7 +5587,7 @@ void TMOP_Integrator::AssembleElementGradFD(const FiniteElement &el,
                       ir.IntPoint(q).weight;
       }
 
-      if (adapt_lim_gf) { AssembleElemGradAdaptLim(el, Tpr, ir, weights, elmat); }
+      if (adapt_lim_gf.Size() > 0) { AssembleElemGradAdaptLim(el, Tpr, ir, weights, elmat); }
       if (surf_fit_gf || surf_fit_pos) { AssembleElemGradSurfFit(el, Tpr, elmat); }
    }
 }
@@ -5668,9 +5934,46 @@ UpdateAfterMeshPositionChange(const Vector &d, const FiniteElementSpace &d_fes)
    }
 
    // Update adapt_lim_gf if adaptive limiting is enabled.
-   if (adapt_lim_gf)
+   if (adapt_lim_gf.Size() > 0)
    {
-      adapt_lim_eval->ComputeAtNewPosition(x_loc, *adapt_lim_gf, ordering);
+      // All adapt_lim_gf are remapped as a multi-component vector.
+      const int nal = adapt_lim_coeff.Size();
+      const int ndofs = adapt_lim_gf0[0]->Size();
+      Vector new_field_vec;
+      new_field_vec.SetSize(nal * ndofs, *adapt_lim_gf[0]);
+      new_field_vec.UseDevice(adapt_lim_gf[0]->UseDevice());
+      adapt_lim_eval->ComputeAtNewPosition(x_loc, new_field_vec, ordering);
+      for (int c = 0; c < nal; c++)
+      {
+         const real_t *src = new_field_vec.Read() + c * ndofs;
+         real_t *dst = adapt_lim_gf[c]->Write();
+         internal::device_copy(dst, src, ndofs);
+      }
+
+      if (PA.enabled)
+      {
+         PA.AL_grads_assembled = false;
+
+         // Step 1 of PA.ALFmF0 update: subtract the old ALF.
+         PA.ALFmF0 -= PA.ALF;
+
+         // Refresh PA.ALF from the updated adapt_lim_gf.
+         const ElementDofOrdering ord = ElementDofOrdering::LEXICOGRAPHIC;
+         const FiniteElementSpace *alfes = adapt_lim_gf[0]->FESpace();
+         const Operator *alf_R = alfes->GetElementRestriction(ord);
+
+         const int Esize = alf_R->Height();
+         Vector ALFc;
+         for (int c = 0; c < nal; c++)
+         {
+            MFEM_VERIFY(adapt_lim_gf[c]->Size() == ndofs, "internal error");
+            ALFc.MakeRef(PA.ALF, c * Esize, Esize);
+            alf_R->Mult(*adapt_lim_gf[c], ALFc);
+         }
+
+         // Step 2 of PA.ALFmF0 update: add the new ALF.
+         PA.ALFmF0 += PA.ALF;
+      }
    }
 
    // Update surf_fit_gf (and optionally its gradients) if surface
@@ -5883,7 +6186,7 @@ ComputeUntangleMetricQuantiles(const Vector &d, const FiniteElementSpace &fes)
       dynamic_cast<const ParFiniteElementSpace *>(&fes);
 #endif
 
-   if (wcuo && wcuo->GetBarrierType() ==
+   if (wcuo->GetBarrierType() ==
        TMOP_WorstCaseUntangleOptimizer_Metric::BarrierType::Shifted)
    {
       real_t min_detT = ComputeMinDetT(x_loc, fes);
@@ -5895,7 +6198,7 @@ ComputeUntangleMetricQuantiles(const Vector &d, const FiniteElementSpace &fes)
                        MPITypeMap<real_t>::mpi_type, MPI_MIN, pfes->GetComm());
       }
 #endif
-      if (wcuo) { wcuo->SetMinDetT(min_detT_all); }
+      wcuo->SetMinDetT(min_detT_all);
    }
 
    real_t max_muT = ComputeUntanglerMaxMuBarrier(x_loc, fes);
@@ -5930,6 +6233,48 @@ void TMOPComboIntegrator::EnableLimiting(const GridFunction &n0,
    tmopi[0]->EnableLimiting(n0, w0, lfunc);
    for (int i = 1; i < tmopi.Size(); i++) { tmopi[i]->DisableLimiting(); }
 }
+
+void TMOPComboIntegrator::EnableAdaptiveLimiting(const GridFunction &z0,
+                                                 Coefficient &coeff,
+                                                 AdaptivityEvaluator &ae,
+                                                 real_t delta_max)
+{
+   MFEM_VERIFY(tmopi.Size() > 0, "No TMOP_Integrators were added.");
+
+   tmopi[0]->EnableAdaptiveLimiting(z0, coeff, ae, delta_max);
+}
+
+void TMOPComboIntegrator::
+EnableAdaptiveLimiting(const Array<const GridFunction *> &z0,
+                       const Array<Coefficient *> &coeff,
+                       AdaptivityEvaluator &ae, const Array<real_t> &delta_max)
+{
+   MFEM_VERIFY(tmopi.Size() > 0, "No TMOP_Integrators were added.");
+
+   tmopi[0]->EnableAdaptiveLimiting(z0, coeff, ae, delta_max);
+}
+
+#ifdef MFEM_USE_MPI
+void TMOPComboIntegrator::EnableAdaptiveLimiting(const ParGridFunction &z0,
+                                                 Coefficient &coeff,
+                                                 AdaptivityEvaluator &ae,
+                                                 real_t delta_max)
+{
+   MFEM_VERIFY(tmopi.Size() > 0, "No TMOP_Integrators were added.");
+
+   tmopi[0]->EnableAdaptiveLimiting(z0, coeff, ae, delta_max);
+}
+
+void TMOPComboIntegrator::
+EnableAdaptiveLimiting(const Array<const ParGridFunction *> &z0,
+                       const Array<Coefficient *> &coeff,
+                       AdaptivityEvaluator &ae, const Array<real_t> &delta_max)
+{
+   MFEM_VERIFY(tmopi.Size() > 0, "No TMOP_Integrators were added.");
+
+   tmopi[0]->EnableAdaptiveLimiting(z0, coeff, ae, delta_max);
+}
+#endif
 
 void TMOPComboIntegrator::SetLimitingNodes(const GridFunction &n0)
 {

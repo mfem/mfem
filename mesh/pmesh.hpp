@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -28,6 +28,7 @@ namespace mfem
 #ifdef MFEM_USE_PUMI
 class ParPumiMesh;
 #endif
+class ParGridFunction;
 
 /// Class for parallel meshes
 class ParMesh : public Mesh
@@ -96,9 +97,11 @@ protected:
    mutable long glob_offset_sequence;
    void ComputeGlobalElementOffset() const;
 
-   // Enable Print() to add the parallel interface as boundary (typically used
-   // for visualization purposes)
+   // See SetPrintShared()
    bool print_shared = true;
+
+   // See SetPrintInterfaces()
+   bool print_interfaces = false;
 
    /// Create from a nonconforming mesh.
    ParMesh(const ParNCMesh &pncmesh);
@@ -125,8 +128,9 @@ protected:
    // Given a completed FacesTable and SharedFacesTable, construct a table that
    // maps from face neighbor element number, to the set of faces of that
    // element. Store the resulting data in the member variable
-   // face_nbr_el_to_face. If the mesh is nonconforming, this also builds the
-   // the face_nbr_el_ori variable from the faces_info.
+   // face_nbr_el_to_face. The orientations, face_nbr_el_ori, are exchanged
+   // separately: by ExchangeFaceNbrData(Table*, int*) for conforming meshes
+   // and by ParNCMesh::GetFaceNeighbors for nonconforming ones.
    void BuildFaceNbrElementToFaceTable();
 
    /**
@@ -303,6 +307,9 @@ protected:
    void GetSharedTriCommunicator(int ordering,
                                  GroupCommunicator& stria_comm) const;
 
+   // Optionally called by Print() and PrintAsOne() (so this needs to be const)
+   void FindInterface(Array<int> &interface) const;
+
    // Similar to Mesh::GetFacesTable()
    STable3D *GetSharedFacesTable();
 
@@ -312,7 +319,7 @@ protected:
    void LoadSharedEntities(std::istream &input);
 
    /// If the mesh is curved, make sure 'Nodes' is ParGridFunction.
-   /** Note that this method is not related to the public 'Mesh::EnsureNodes`.*/
+   /** Note that this method is not related to the public `Mesh::EnsureNodes`. */
    void EnsureParNodes();
 
    /// Internal function used in ParMesh::MakeRefined (and related constructor)
@@ -553,11 +560,36 @@ public:
                         Array<HYPRE_BigInt> *offsets[]) const;
 
    using Mesh::FaceIsTrueInterior;
+
+   /** @brief Build the face neighbor data: the elements of other ranks that
+       share a face with this rank, with their vertices, their face
+       orientations in 3D and, for curved meshes, their nodes.
+
+       This communicates with the face neighbor ranks, each of which must call
+       it too, so in practice it must be called on all ranks of the mesh
+       communicator. It does nothing if the data is already built; the data is
+       deleted when the mesh changes, e.g. on refinement, rebalancing or
+       SetCurvature(). The methods that call it when the data has not been
+       built must be called on all ranks in the same way, e.g. GetNFbyType(),
+       GetExteriorFaceMarker(), FindInterface(),
+       ParFiniteElementSpace::ExchangeFaceNbrData(),
+       ParGridFunction::ExchangeFaceNbrData(), and the setup of parallel forms
+       and face restrictions. */
    void ExchangeFaceNbrData();
+   /** @brief Exchange the vertex coordinates or, for curved meshes, the nodes
+       of the face neighbor elements, e.g. after the mesh has moved.
+
+       Builds the face neighbor data first if needed, see
+       ExchangeFaceNbrData(). Unlike ExchangeFaceNbrData(), it communicates
+       on every call, and must be called on all ranks in the same way. */
    void ExchangeFaceNbrNodes();
 
    void SetCurvature(int order, bool discont = false, int space_dim = -1,
-                     int ordering = 1) override;
+                     int ordering = 1, int pyrtype = 1) override;
+
+   /// @brief Create a ParGridFunction representing the Jacobian determinant.
+   /// Parallel counterpart of Mesh::GetJacobianDeterminantGF().
+   std::unique_ptr<ParGridFunction> GetJacobianDeterminantGF() const;
 
    /** Replace the internal node GridFunction with a new GridFunction defined on
        the given FiniteElementSpace. The new node coordinates are projected
@@ -697,8 +729,7 @@ public:
        non-conforming faces. */
    int GetNFbyType(FaceType type) const override;
 
-   void GenerateBoundaryElements() override
-   { MFEM_ABORT("Generation of boundary elements works properly only on serial meshes."); }
+   void GenerateBoundaryElements() override;
 
    /// See the remarks for the serial version in mesh.hpp
    MFEM_DEPRECATED void ReorientTetMesh() override;
@@ -720,13 +751,35 @@ public:
        begin with '#'. */
    void ParPrint(std::ostream &out, const std::string &comments = "") const;
 
-   // Enable Print() to add the parallel interface as boundary (typically used
-   // for visualization purposes)
+   /** @brief Enable Print() and PrintAsOne() to add the parallel interface as
+       boundary (typically used for visualization purposes).
+
+       In PrintAsOne(), this setting also controls what element and boundary
+       attributes are printed:
+       - if @a print == false, use the real element and boundary attributes,
+       - otherwise, processor rank + 1 is used for both, the element and
+         boundary attributes.
+
+      The ParMesh object itself is not modified, this only affects file output
+      for visualization.
+
+      The default value of this flag is true. */
    void SetPrintShared(bool print) { print_shared = print; }
 
+   /** @brief Enable Print() and PrintAsOne() to add material interfaces, i.e.
+       interfaces between different mesh element attributes, as boundary
+       (typically used for visualization purposes).
+
+       The ParMesh object itself is not modified, this only affects file output
+       for visualization.
+
+       The default value of this flag is false. */
+   void SetPrintInterfaces(bool print) { print_interfaces = print; }
+
    /** Print the part of the mesh in the calling processor using the mfem v1.0
-       format. Depending on SetPrintShared(), the parallel interface can be
-       added as boundary for visualization (true by default). If @a comments is
+       format. Depending on SetPrintShared() and SetPrintInterfaces(), the
+       parallel interface and/or material interfaces can be added as boundary
+       for visualization (true/false respectively by default). If @a comments is
        non-empty, it will be printed after the first line of the file, and each
        line should begin with '#'. */
    void Print(std::ostream &out = mfem::out,
@@ -748,12 +801,18 @@ public:
        as boundary (for visualization purposes) using Netgen/Truegrid format .*/
    void PrintXG(std::ostream &out = mfem::out) const override;
 
-   /** Write the mesh to the stream 'out' on Process 0 in a form suitable for
-       visualization: the mesh is written as a disjoint mesh and the shared
-       boundary is added to the actual boundary; both the element and boundary
-       attributes are set to the processor number. If @a comments is non-empty,
-       it will be printed after the first line of the file, and each line should
-       begin with '#'. */
+   /** @brief Write the mesh to the stream 'out' on Process 0 in a form suitable
+       for visualization.
+
+       The mesh is written as a disjoint mesh. If SetPrintShared() is enabled,
+       the shared boundary is added to the actual boundary and both the element
+       and boundary attributes are set to the processor number + 1.
+
+       If SetPrintInterfaces() is enabled, material interfaces, i.e. interfaces
+       between different mesh element attributes, are added as boundary as well.
+
+       If @a comments is non-empty, it will be printed after the first line of
+       the file, and each line should begin with '#'. */
    void PrintAsOne(std::ostream &out = mfem::out,
                    const std::string &comments = "") const;
 
