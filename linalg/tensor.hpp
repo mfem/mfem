@@ -188,9 +188,6 @@ private:
 
    alloc_sub_tensor_type values[no_zero_dims() ? N0 : 1];
 
-   // auxiliary
-   static constexpr c_sub_array_type zero_c_sub_array = {};
-
    // Helper constructor from c_array_type
    template <std::size_t... Is> MFEM_HOST_DEVICE
    constexpr tensor(const c_array_type &a, std::index_sequence<Is...>)
@@ -201,7 +198,8 @@ private:
    template <std::size_t... Is> MFEM_HOST_DEVICE
    constexpr tensor(std::initializer_list<c_sub_array_type> a,
                     std::index_sequence<Is...>)
-      : values{(Is < a.size() ? a.begin()[Is] : zero_c_sub_array)...} { }
+      : values{(Is < a.size() ? sub_tensor_type(a.begin()[Is]) :
+                sub_tensor_type{})...} { }
 };
 
 
