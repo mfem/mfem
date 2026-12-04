@@ -302,7 +302,7 @@ public:
    }
 };
 
-static void TestBatchedLOR_DG(Mesh &mesh, int order)
+void TestBatchedLOR_DG(Mesh &mesh, int order)
 {
    DG_FECollection fec(order, mesh.Dimension(), BasisType::GaussLobatto);
    FiniteElementSpace fespace(&mesh, &fec);
