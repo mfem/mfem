@@ -860,7 +860,7 @@ public:
                   "y needs to be a BlockVector");
       auto &by = static_cast<BlockVector &>(y);
       Mult(x, by);
-   };
+   }
 
    template <typename vector_t>
    void Mult(const Vector &x, vector_t &y) const

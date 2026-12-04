@@ -104,36 +104,10 @@ constexpr bool active_qparams_use_dual()
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-/// `tensor` base class of `T`, or `void` when `T` has none.
-///
-/// On device, the register types in mfem::kernels::internal (regs2d_t,
-/// regs3d_t, ...) are wrapper structs *deriving* from `tensor` instead of
-/// aliases of it, so that the thread-tile extents can be zeroed while keeping
-/// the MQ1 extent part of the type. A derived class does not match the `tensor`
-/// partial specialization of qf_param_shape below, so look through to the base.
-template <typename scalar_t, int... Is>
-tensor<scalar_t, Is...> qf_tensor_base_of(const tensor<scalar_t, Is...> &);
-
-template <typename T, typename = void>
-struct qf_tensor_base { using type = void; };
-
+/// Static shape for one decayed q-function parameter type. Types that are not
+/// tensors (real_t, dual numbers) are scalars, of rank 0.
 template <typename T>
-struct qf_tensor_base<
-T, std::void_t<decltype(qf_tensor_base_of(std::declval<const T &>()))>>
-{
-   using type = decltype(qf_tensor_base_of(std::declval<const T &>()));
-};
-
-template <typename T>
-using qf_tensor_base_t = typename qf_tensor_base<T>::type;
-
-///////////////////////////////////////////////////////////////////////////////
-/// Static shape for one decayed q-function parameter type
-template <typename T>
-struct qf_param_shape : qf_param_shape<qf_tensor_base_t<T>> {};
-
-template <>
-struct qf_param_shape<void>
+struct qf_param_shape
 {
    static constexpr int rank = 0;
    static constexpr std::array<int, 0> extents {};
@@ -148,13 +122,6 @@ struct qf_param_shape<tensor<scalar_t, Is...>>
 
 template <typename scalar_t>
 struct qf_param_shape<tensor<scalar_t>>
-{
-   static constexpr int rank = 0;
-   static constexpr std::array<int, 0> extents {};
-};
-
-template <>
-struct qf_param_shape<real_t>
 {
    static constexpr int rank = 0;
    static constexpr std::array<int, 0> extents {};
@@ -1608,13 +1575,14 @@ void LoadField(typename backend_t::Shared &smem, const int e, const int q1d,
 {
    const int d = dtq.B.GetShape()[DofToQuadMap::DOF];
    const int q = dtq.B.GetShape()[DofToQuadMap::QP];
+   using param_t = typename qf_param_slot<qfunc_t, SLOT>::qf_decay_param_t;
    if constexpr (is_value_fop_v<FOP>)
    {
-      backend_t::LoadValue(smem, e, d, q, q1d, dtq.B, XE, rarg);
+      backend_t::template LoadValue<rarg_t, XE_t, param_t>(
+         smem, e, d, q, q1d, dtq.B, XE, rarg);
    }
    else if constexpr (is_gradient_fop_v<FOP>)
    {
-      using param_t = typename qf_param_slot<qfunc_t, SLOT>::qf_decay_param_t;
       constexpr auto RNK = qf_param_slot<qfunc_t, SLOT>::extents.size();
       backend_t::template LoadGradient<RNK, rarg_t, XE_t, param_t>(
          smem, e, d, q, q1d, dtq.B, dtq.G, XE, rarg);
@@ -1638,13 +1606,14 @@ void WriteField(typename backend_t::Shared &smem, const int e, const int q1d,
 {
    const int d = dtq.B.GetShape()[DofToQuadMap::DOF];
    const int q = dtq.B.GetShape()[DofToQuadMap::QP];
+   using param_t = typename qf_param_slot<qfunc_t, SLOT>::qf_decay_param_t;
    if constexpr (is_value_fop_v<FOP>)
    {
-      backend_t::WriteValue(smem, e, d, q, q1d, dtq.B, YE, rarg);
+      backend_t::template WriteValue<rarg_t, YE_t, param_t>(
+         smem, e, d, q, q1d, dtq.B, YE, rarg);
    }
    else if constexpr (is_gradient_fop_v<FOP>)
    {
-      using param_t = typename qf_param_slot<qfunc_t, SLOT>::qf_decay_param_t;
       constexpr auto RNK = qf_param_slot<qfunc_t, SLOT>::extents.size();
       backend_t::template WriteGradient<RNK, rarg_t, YE_t, param_t>(
          smem, e, d, q, q1d, dtq.B, dtq.G, YE, rarg);

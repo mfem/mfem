@@ -201,7 +201,7 @@ map_quadrature_data_to_fields(DeviceTensor<2, real_t> &y,
          auto yd = Reshape(&y(0, 0), d1d, d1d, vdim);
          ker::LoadMatrix(d1d, q1d, B, s.B);
          ker::LoadMatrix(d1d, q1d, G, s.G);
-         ker::vd_regs2d_t<1, DIM, MQ1> X, Y;
+         ker::m_regs2d_t<1, DIM, MQ1> X, Y;
          for (int vd = vd_begin; vd < vd_end; vd++)
          {
             const int fi = f_slab ? 0 : vd;
@@ -229,7 +229,7 @@ map_quadrature_data_to_fields(DeviceTensor<2, real_t> &y,
          auto yd = Reshape(&y(0, 0), d1d, d1d, d1d, vdim);
          ker::LoadMatrix(d1d, q1d, B, s.B);
          ker::LoadMatrix(d1d, q1d, G, s.G);
-         ker::vd_regs3d_t<1, DIM, MQ1> X, Y;
+         ker::m_regs3d_t<1, DIM, MQ1> X, Y;
          for (int vd = vd_begin; vd < vd_end; vd++)
          {
             const int fi = f_slab ? 0 : vd;
