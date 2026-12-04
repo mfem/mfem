@@ -163,11 +163,19 @@ __device__ void abort_msg(T & msg)
 
 // Abort inside a device kernel
 #if defined(MFEM_USE_CUDA) && defined(__CUDA_ARCH__)
+#if defined(__clang__) && !defined(__NVCC__)
+#define MFEM_ABORT_KERNEL(...) \
+   {                           \
+      printf(__VA_ARGS__);     \
+      asm volatile("trap;");   \
+   }
+#else
 #define MFEM_ABORT_KERNEL(...) \
    {                           \
       printf(__VA_ARGS__);     \
       __trap();            \
    }
+#endif
 #elif defined(MFEM_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
 #define MFEM_ABORT_KERNEL(...) \
    {                           \
