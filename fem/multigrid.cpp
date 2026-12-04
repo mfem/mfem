@@ -162,10 +162,7 @@ void MultigridBase::SmoothingStep(int level, bool zero, bool transpose) const
       }
       GetOperatorAtLevel(level)->ArrayAddMult(Y_, R_, -1.0);
       // The smoother may use its output as an initial guess.
-      for (int j = 0; j < nrhs; ++j)
-      {
-         *Z_[j] = 0.0;
-      }
+      for (int j = 0; j < nrhs; ++j) { *Z_[j] = 0.0; }
       if (transpose)
       {
          GetSmootherAtLevel(level)->ArrayMultTranspose(R_, Z_);
