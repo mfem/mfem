@@ -242,6 +242,49 @@ void ParNonlinearForm::Update()
    NonlinearForm::Update();
 }
 
+ParametricParNonlinearForm::ParametricParNonlinearForm(
+   ParFiniteElementSpace *pf, ParametricStateTransformation &transformation_)
+   : ParNonlinearForm(pf), parametric(transformation_)
+{
+   MFEM_VERIFY(P != nullptr, "parallel prolongation operator is required");
+}
+
+const Vector &ParametricParNonlinearForm::Prolongate(const Vector &t) const
+{
+   MFEM_VERIFY(ext == nullptr,
+               "ParametricParNonlinearForm supports only full assembly.");
+
+   return parametric.TransformState(NonlinearForm::Prolongate(t),
+                                    fes->GetVSize());
+}
+
+void ParametricParNonlinearForm::ProcessLocalResidual(Vector &rx) const
+{
+   parametric.PullBackDual(rx);
+}
+
+void ParametricParNonlinearForm::Mult(const Vector &t, Vector &r) const
+{
+   MFEM_VERIFY(!fnfi.Size(),
+               "Shared face terms are not implemented for parametric forms.");
+
+   ParNonlinearForm::Mult(t, r);
+}
+
+Operator &ParametricParNonlinearForm::GetGradient(const Vector &t) const
+{
+   MFEM_VERIFY(!fnfi.Size(),
+               "shared face terms are not implemented for parametric forms");
+
+   return parametric.GetGradient(*this, t, P, ess_tdof_list);
+}
+
+void ParametricParNonlinearForm::Update()
+{
+   parametric.ResetGradient();
+   ParNonlinearForm::Update();
+}
+
 
 ParBlockNonlinearForm::ParBlockNonlinearForm(Array<ParFiniteElementSpace *> &pf)
    : BlockNonlinearForm()
