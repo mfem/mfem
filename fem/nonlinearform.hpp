@@ -111,6 +111,9 @@ protected:
    bool Serial() const { return (!P || cP); }
    virtual const Vector &Prolongate(const Vector &x) const;
 
+   /// Optionally process a local residual before restriction to true dofs.
+   virtual void ProcessLocalResidual(Vector &) const { }
+
 public:
    /// Construct a NonlinearForm on the given FiniteElementSpace, @a f.
    /** As an Operator, the NonlinearForm has input and output size equal to the
@@ -285,6 +288,81 @@ public:
    /** @brief Destroy the NonlinearForm including the owned
        NonlinearFormIntegrator%s and gradient Operator. */
    virtual ~NonlinearForm();
+};
+
+
+namespace internal
+{
+
+/// Shared state and operations for serial and parallel parametric forms.
+class ParametricFormHelper
+{
+private:
+   ParametricStateTransformation *transformation; // not owned
+
+   Vector param_state;
+   Vector phys_state;
+   Vector phys_residual;
+   Vector param_residual;
+   Vector residual_work;
+   Operator *param_grad; // owned
+
+public:
+   explicit ParametricFormHelper(
+      ParametricStateTransformation &transformation_);
+
+   ParametricFormHelper(const ParametricFormHelper &) = delete;
+   ParametricFormHelper &operator=(const ParametricFormHelper &) = delete;
+
+   const ParametricStateTransformation &GetStateTransformation() const
+   { return *transformation; }
+
+   const Vector &TransformState(const Vector &t, int state_size);
+
+   void PullBackDual(Vector &rx);
+
+   Operator &GetGradient(const NonlinearForm &form, const Vector &t,
+                         const Operator *prolongation,
+                         const Array<int> &ess_tdofs);
+
+   void ResetGradient();
+
+   ~ParametricFormHelper();
+};
+
+}
+
+
+/// Nonlinear form whose true-dof state is represented in parametric
+/// coordinates.
+/// The parameter-to-physical transformation is applied to the local vector,
+/// after prolongation and before the element-level nonlinear integrators.
+class ParametricNonlinearForm : public NonlinearForm
+{
+protected:
+   mutable internal::ParametricFormHelper parametric;
+
+   /// Standard prolongation + transformation to physical.
+   const Vector &Prolongate(const Vector &t) const override;
+
+   /// Pull back the physical local residual to a parametric dual vector.
+   void ProcessLocalResidual(Vector &rx) const override;
+
+public:
+   /// Construct the form with its parameter-to-physical transformation.
+   ParametricNonlinearForm(
+      FiniteElementSpace *f,
+      ParametricStateTransformation &transformation_);
+
+   /// Return the parameter-to-physical transformation.
+   const ParametricStateTransformation &GetStateTransformation() const
+   { return parametric.GetStateTransformation(); }
+
+   /// Standard gradient evaluation + pullback to parametric tangent/dual space.
+   Operator &GetGradient(const Vector &t) const override;
+
+   /// Update the standard form and reset the transformed gradient.
+   void Update() override;
 };
 
 

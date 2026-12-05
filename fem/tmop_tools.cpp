@@ -19,6 +19,29 @@ namespace mfem
 
 using namespace mfem;
 
+namespace
+{
+
+const ParametricStateTransformation *GetStateTransformation(
+   const Operator *oper)
+{
+   if (const auto *form =
+          dynamic_cast<const ParametricNonlinearForm *>(oper))
+   {
+      return &form->GetStateTransformation();
+   }
+#ifdef MFEM_USE_MPI
+   if (const auto *form =
+          dynamic_cast<const ParametricParNonlinearForm *>(oper))
+   {
+      return &form->GetStateTransformation();
+   }
+#endif
+   return nullptr;
+}
+
+}
+
 void AdvectorCG::SetInitialField(const Vector &init_nodes,
                                  const Vector &init_field)
 {
@@ -465,16 +488,12 @@ real_t TMOPNewtonSolver::ComputeScalingFactor(const Vector &d_in,
 
    Vector physical_state;
    const Vector *integrator_state = &d_loc;
-#ifdef MFEM_USE_MPI
-   const auto *param_nlf =
-      dynamic_cast<const ParametricParNonlinearForm *>(oper);
-   if (param_nlf)
+   const auto *state_transformation = GetStateTransformation(oper);
+   if (state_transformation)
    {
-      param_nlf->GetStateTransformation().TransformState(d_loc,
-                                                         physical_state);
+      state_transformation->TransformState(d_loc, physical_state);
       integrator_state = &physical_state;
    }
-#endif
 
    real_t scale = 1.0;
    bool fitting = IsSurfaceFittingEnabled();
@@ -563,13 +582,10 @@ real_t TMOPNewtonSolver::ComputeScalingFactor(const Vector &d_in,
       else { fes->GetProlongationMatrix()->Mult(d_out, d_loc); }
 #endif
 
-#ifdef MFEM_USE_MPI
-      if (param_nlf)
+      if (state_transformation)
       {
-         param_nlf->GetStateTransformation().TransformState(d_loc,
-                                                            physical_state);
+         state_transformation->TransformState(d_loc, physical_state);
       }
-#endif
 
       // Check the changes in detJ.
       min_detT_out =
@@ -722,14 +738,7 @@ void TMOPNewtonSolver::Mult(const Vector &b, Vector &x) const
    // A parametric form transforms the absolute parametric state to physical
    // coordinates before calling the integrators. The legacy PA path still
    // performs its parametrization inside the TMOP integrator.
-   parametric_form = false;
-#ifdef MFEM_USE_MPI
-   if (parallel)
-   {
-      parametric_form =
-         dynamic_cast<const ParametricParNonlinearForm *>(oper) != nullptr;
-   }
-#endif
+   parametric_form = GetStateTransformation(oper) != nullptr;
 
    auto integ = dynamic_cast<TMOP_Integrator *>(integs[0]);
    parametric = parametric_form ||
@@ -750,7 +759,7 @@ void TMOPNewtonSolver::Mult(const Vector &b, Vector &x) const
 
    if (parametric_form)
    {
-      // ParametricParNonlinearForm acts on the absolute parametric state.
+      // Parametric nonlinear forms act on the absolute parametric state.
       // Preserve the caller's iterative-mode setting around this solve.
       TMOPNewtonSolver *self = const_cast<TMOPNewtonSolver *>(this);
       const bool old_iterative_mode = self->iterative_mode;
@@ -965,15 +974,11 @@ void TMOPNewtonSolver::ProcessNewState(const Vector &dx) const
 
    Vector physical_state;
    const Vector *integrator_state = &dx_loc;
-#ifdef MFEM_USE_MPI
-   if (const auto *param_nlf =
-          dynamic_cast<const ParametricParNonlinearForm *>(oper))
+   if (const auto *transformation = GetStateTransformation(oper))
    {
-      param_nlf->GetStateTransformation().TransformState(dx_loc,
-                                                         physical_state);
+      transformation->TransformState(dx_loc, physical_state);
       integrator_state = &physical_state;
    }
-#endif
 
    const FiniteElementSpace *dx_fes = nlf->FESpace();
    for (int i = 0; i < integs.Size(); i++)
@@ -1089,14 +1094,8 @@ real_t TMOPNewtonSolver::ComputeMinDet(const Vector &d_loc,
    const int NE = fes.GetNE(), dim = fes.GetMesh()->Dimension();
    const bool mixed_mesh = fes.GetMesh()->GetNumGeometries(dim) > 1;
 
-   const ParametricStateTransformation *state_transformation = nullptr;
-#ifdef MFEM_USE_MPI
-   if (const auto *param_nlf =
-          dynamic_cast<const ParametricParNonlinearForm *>(oper))
-   {
-      state_transformation = &param_nlf->GetStateTransformation();
-   }
-#endif
+   const ParametricStateTransformation *state_transformation =
+      GetStateTransformation(oper);
    Vector physical_state;
    if (state_transformation)
    {
@@ -1194,14 +1193,8 @@ real_t TMOPNewtonSolver::ComputeDetJptLowerBound(const Vector &d_loc,
    DenseMatrix dshape, Jpr, pos;
    Vector d_loc_el, detvals;
 
-   const ParametricStateTransformation *state_transformation = nullptr;
-#ifdef MFEM_USE_MPI
-   if (const auto *param_nlf =
-          dynamic_cast<const ParametricParNonlinearForm *>(oper))
-   {
-      state_transformation = &param_nlf->GetStateTransformation();
-   }
-#endif
+   const ParametricStateTransformation *state_transformation =
+      GetStateTransformation(oper);
    Vector physical_state;
    if (state_transformation)
    {

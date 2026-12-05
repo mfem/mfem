@@ -242,79 +242,9 @@ void ParNonlinearForm::Update()
    NonlinearForm::Update();
 }
 
-namespace
-{
-
-class ParametricGradientOperator : public Operator
-{
-private:
-   const Operator &prolongation;
-   const Operator &phys_grad;
-   const ParametricStateTransformation &transformation;
-   Vector param_state;
-   Vector phys_residual;
-   const Array<int> &ess_tdofs;
-
-   mutable Vector true_direction;
-   mutable Vector param_direction;
-   mutable Vector phys_direction;
-   mutable Vector phys_action;
-   mutable Vector param_action;
-
-public:
-   ParametricGradientOperator(
-      const Operator &prolongation_, const Operator &phys_grad_,
-      const ParametricStateTransformation &transformation_,
-      const Vector &param_state_, const Vector &phys_residual_,
-      const Array<int> &ess_tdofs_)
-      : Operator(prolongation_.Width()), prolongation(prolongation_),
-        phys_grad(phys_grad_), transformation(transformation_),
-        param_state(param_state_), phys_residual(phys_residual_),
-        ess_tdofs(ess_tdofs_) { }
-
-   void Mult(const Vector &direction, Vector &action) const override
-   {
-      // Apply homogeneous essential conditions to the true-dof tangent.
-      true_direction = direction;
-      for (int i = 0; i < ess_tdofs.Size(); i++)
-      {
-         true_direction(ess_tdofs[i]) = 0.0;
-      }
-
-      // Prolongate the true-dof tangent to the local parametric tangent.
-      param_direction.SetSize(prolongation.Height());
-      prolongation.Mult(true_direction, param_direction);
-
-      // Push the local parametric tangent forward to the physical tangent.
-      transformation.PushForwardTangent(param_state, param_direction,
-                                        phys_direction);
-
-      // Apply the physical gradient to the physical tangent.
-      phys_action.SetSize(phys_grad.Height());
-      phys_grad.Mult(phys_direction, phys_action);
-
-      // Pull the physical action back to a local parametric dual vector.
-      transformation.PullBackHessianAction(param_state, phys_residual,
-                                           param_direction, phys_action,
-                                           param_action);
-
-      // Restrict the local parametric dual vector to true dofs.
-      action.SetSize(prolongation.Width());
-      prolongation.MultTranspose(param_action, action);
-
-      // Restore the identity action on essential true dofs.
-      for (int i = 0; i < ess_tdofs.Size(); i++)
-      {
-         action(ess_tdofs[i]) = direction(ess_tdofs[i]);
-      }
-   }
-};
-
-}
-
 ParametricParNonlinearForm::ParametricParNonlinearForm(
    ParFiniteElementSpace *pf, ParametricStateTransformation &transformation_)
-   : ParNonlinearForm(pf), transformation(&transformation_), param_grad(nullptr)
+   : ParNonlinearForm(pf), parametric(transformation_)
 {
    MFEM_VERIFY(P != nullptr, "parallel prolongation operator is required");
 }
@@ -324,11 +254,13 @@ const Vector &ParametricParNonlinearForm::Prolongate(const Vector &t) const
    MFEM_VERIFY(ext == nullptr,
                "ParametricParNonlinearForm supports only full assembly.");
 
-   param_state = NonlinearForm::Prolongate(t);
-   transformation->TransformState(param_state, phys_state);
-   MFEM_VERIFY(phys_state.Size() == fes->GetVSize(),
-               "Wrong transformed state size");
-   return phys_state;
+   return parametric.TransformState(NonlinearForm::Prolongate(t),
+                                    fes->GetVSize());
+}
+
+void ParametricParNonlinearForm::ProcessLocalResidual(Vector &rx) const
+{
+   parametric.PullBackDual(rx);
 }
 
 void ParametricParNonlinearForm::Mult(const Vector &t, Vector &r) const
@@ -336,19 +268,7 @@ void ParametricParNonlinearForm::Mult(const Vector &t, Vector &r) const
    MFEM_VERIFY(!fnfi.Size(),
                "Shared face terms are not implemented for parametric forms.");
 
-   NonlinearForm::Mult(t, r);
-   phys_residual = aux2;
-   MFEM_VERIFY(param_state.Size() == phys_residual.Size(),
-               "Incompatible local state and residual sizes: "
-               << param_state.Size() << " != " << phys_residual.Size());
-   transformation->PullBackDual(param_state, phys_residual, param_residual);
-
-   r.SetSize(Width());
-   P->MultTranspose(param_residual, r);
-   for (int i = 0; i < ess_tdof_list.Size(); i++)
-   {
-      r(ess_tdof_list[i]) = 0.0;
-   }
+   ParNonlinearForm::Mult(t, r);
 }
 
 Operator &ParametricParNonlinearForm::GetGradient(const Vector &t) const
@@ -356,27 +276,13 @@ Operator &ParametricParNonlinearForm::GetGradient(const Vector &t) const
    MFEM_VERIFY(!fnfi.Size(),
                "shared face terms are not implemented for parametric forms");
 
-   NonlinearForm::Mult(t, param_residual);
-   phys_residual = aux2;
-   Operator &phys_gradient = NonlinearForm::GetGradient(t);
-
-   delete param_grad;
-   param_grad = new ParametricGradientOperator(
-                   *P, phys_gradient, *transformation, param_state,
-                   phys_residual, ess_tdof_list);
-   return *param_grad;
+   return parametric.GetGradient(*this, t, P, ess_tdof_list);
 }
 
 void ParametricParNonlinearForm::Update()
 {
-   delete param_grad;
-   param_grad = nullptr;
+   parametric.ResetGradient();
    ParNonlinearForm::Update();
-}
-
-ParametricParNonlinearForm::~ParametricParNonlinearForm()
-{
-   delete param_grad;
 }
 
 

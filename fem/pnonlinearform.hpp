@@ -78,16 +78,13 @@ public:
 class ParametricParNonlinearForm : public ParNonlinearForm
 {
 protected:
-   ParametricStateTransformation *transformation; // not owned
-
-   mutable Vector param_state;
-   mutable Vector phys_state;
-   mutable Vector phys_residual;
-   mutable Vector param_residual;
-   mutable Operator *param_grad; // owned
+   mutable internal::ParametricFormHelper parametric;
 
    /// Standard prolongation + transformation to physical.
    const Vector &Prolongate(const Vector &t) const override;
+
+   /// Pull back the physical local residual to a parametric dual vector.
+   void ProcessLocalResidual(Vector &rx) const override;
 
 public:
    /// Construct the form with its parameter-to-physical transformation.
@@ -96,7 +93,7 @@ public:
 
    /// Return the parameter-to-physical transformation.
    const ParametricStateTransformation &GetStateTransformation() const
-   { return *transformation; }
+   { return parametric.GetStateTransformation(); }
 
    /// Standard residual evaluation + pullback to parametric dual vectors.
    void Mult(const Vector &t, Vector &r) const override;
@@ -108,7 +105,7 @@ public:
    void Update() override;
 
    /// Destroy the form and its transformed gradient.
-   ~ParametricParNonlinearForm() override;
+   ~ParametricParNonlinearForm() override = default;
 };
 
 
