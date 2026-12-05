@@ -287,9 +287,9 @@ public:
                                         phys_direction);
       phys_action.SetSize(phys_grad.Height());
       phys_grad.Mult(phys_direction, phys_action);
-      transformation.PullBackGradientAction(param_state, phys_residual,
-                                            param_direction, phys_action,
-                                            param_action);
+      transformation.PullBackHessianAction(param_state, phys_residual,
+                                           param_direction, phys_action,
+                                           param_action);
 
       action.SetSize(prolongation.Width());
       prolongation.MultTranspose(param_action, action);
@@ -316,7 +316,7 @@ const Vector &ParametricParNonlinearForm::Prolongate(const Vector &t) const
                "assembly");
 
    param_state = NonlinearForm::Prolongate(t);
-   transformation->TransformPrimal(param_state, phys_state);
+   transformation->TransformState(param_state, phys_state);
    MFEM_VERIFY(phys_state.Size() == fes->GetVSize(),
                "invalid transformed state size");
    return phys_state;

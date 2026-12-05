@@ -98,10 +98,10 @@ public:
                            const Vector &coord_t,
                            Vector &coord_x) const;
 
-   void TransformPrimal(const Vector &t, Vector &x) const override
+   void TransformState(const Vector &t, Vector &x) const override
    { ConvertParamCoordToPhys(t, x); }
 
-   void TransformPrimalInverse(const Vector &x, Vector &t) override
+   void InverseTransformState(const Vector &x, Vector &t) override
    { ConvertPhysCoordToParam(x, t); }
 
    void PushForwardTangent(const Vector &t, const Vector &dt,
@@ -110,9 +110,9 @@ public:
    void PullBackDual(const Vector &t, const Vector &rx,
                      Vector &rt) const override;
 
-   void PullBackGradientAction(const Vector &t, const Vector &rx,
-                               const Vector &dt, const Vector &hx_dx,
-                               Vector &rt) const override;
+   void PullBackHessianAction(const Vector &t, const Vector &rx,
+                              const Vector &dt, const Vector &hx_dx,
+                              Vector &rt) const override;
 };
 
 class Analytic2DCurve : public AnalyticSurface

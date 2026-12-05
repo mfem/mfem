@@ -2068,7 +2068,6 @@ protected:
 
    // Tangential optimization.
    AnalyticCompositeSurface *tan_analytic_surf = nullptr;
-   FiniteElementSpace *fes_mesh = nullptr;
 
    DiscreteAdaptTC *discr_tc;
 
@@ -2538,13 +2537,9 @@ public:
       return surf_fit_gf != NULL || surf_fit_pos != NULL;
    }
 
-   // Tangential movement.
-   void EnableTangentialMovement(AnalyticCompositeSurface &surf,
-                                 FiniteElementSpace &mesh_fes)
-   {
-      tan_analytic_surf = &surf;
-      fes_mesh = &mesh_fes;
-   }
+   /// Enable tangential movement w.r.t. an analytic surface parametrization.
+   void EnableTangentialMovement(AnalyticCompositeSurface &surf)
+   { tan_analytic_surf = &surf; }
    const AnalyticCompositeSurface *GetAnalyticSurface() const
    { return tan_analytic_surf; }
 

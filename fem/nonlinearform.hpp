@@ -21,38 +21,39 @@
 namespace mfem
 {
 
-/** @brief Nonlinear transformation between a parametric state and the state
-    seen by finite element integrators. */
-/** The transformation acts on local (L-vector) states. In parallel, this means
-    that it is applied after true-dof prolongation and before element
-    restriction. */
+/// Nonlinear transformation between a parametric state and the state
+/// seen by finite element integrators.
+/// The transformation acts on local (L-vector) states. This means that it is
+/// applied after true-dof prolongation and before element restriction.
+/// Here @a t and @a x denote parametric and physical states, @a dt and @a dx
+/// their tangent vectors, and @a rt and @a rx their dual vectors.
 class ParametricStateTransformation
 {
 public:
    virtual ~ParametricStateTransformation() = default;
 
-   /// Transform the parametric state: @a x = Phi(@a t).
-   virtual void TransformPrimal(const Vector &t, Vector &x) const = 0;
+   /// Transform the parametric state @a t to the physical state @a x = Phi(t).
+   virtual void TransformState(const Vector &t, Vector &x) const = 0;
 
-   /// Apply the tangent map: @a dx = DPhi(@a t) @a dt.
+   /// Push forward a parametric tangent: @a dx = DPhi(@a t) @a dt.
    virtual void PushForwardTangent(const Vector &t, const Vector &dt,
                                    Vector &dx) const = 0;
 
-   /// Apply the dual map: @a rt = DPhi(@a t)^T @a rx.
+   /// Pull back the physical dual vector: @a rt = DPhi(@a t)^T @a rx.
    virtual void PullBackDual(const Vector &t, const Vector &rx,
                              Vector &rt) const = 0;
 
-   /** @brief Apply the gradient of the pulled-back residual.
+   /// Apply the Hessian of the pulled-back energy to a tangent vector.
+   /// Given @a dx = DPhi(t) dt, @a hx_dx = Hx dx, and the physical dual vector
+   /// @a rx, compute
+   /// @a rt = DPhi(t)^T hx_dx + rx : D2Phi(t)[dt].
+   virtual void PullBackHessianAction(const Vector &t, const Vector &rx,
+                                      const Vector &dt,
+                                      const Vector &hx_dx,
+                                      Vector &rt) const = 0;
 
-       Given @a hx_dx = Hx DPhi(t) dt and the physical residual @a rx, compute
-       @a rt = DPhi(t)^T hx_dx + rx : D2Phi(t)[dt]. */
-   virtual void PullBackGradientAction(const Vector &t, const Vector &rx,
-                                       const Vector &dt,
-                                       const Vector &hx_dx,
-                                       Vector &rt) const = 0;
-
-   /// Optional inverse transformation, used to initialize a parametric state.
-   virtual void TransformPrimalInverse(const Vector &, Vector &)
+   /// Transform a physical state to a parametric state, when supported.
+   virtual void InverseTransformState(const Vector &, Vector &)
    { MFEM_ABORT("The inverse parametric transformation is not implemented."); }
 };
 

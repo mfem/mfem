@@ -470,8 +470,8 @@ real_t TMOPNewtonSolver::ComputeScalingFactor(const Vector &d_in,
       dynamic_cast<const ParametricParNonlinearForm *>(oper);
    if (param_nlf)
    {
-      param_nlf->GetStateTransformation().TransformPrimal(d_loc,
-                                                           physical_state);
+      param_nlf->GetStateTransformation().TransformState(d_loc,
+                                                         physical_state);
       integrator_state = &physical_state;
    }
 #endif
@@ -566,8 +566,8 @@ real_t TMOPNewtonSolver::ComputeScalingFactor(const Vector &d_in,
 #ifdef MFEM_USE_MPI
       if (param_nlf)
       {
-         param_nlf->GetStateTransformation().TransformPrimal(d_loc,
-                                                              physical_state);
+         param_nlf->GetStateTransformation().TransformState(d_loc,
+                                                            physical_state);
       }
 #endif
 
@@ -969,8 +969,8 @@ void TMOPNewtonSolver::ProcessNewState(const Vector &dx) const
    if (const auto *param_nlf =
           dynamic_cast<const ParametricParNonlinearForm *>(oper))
    {
-      param_nlf->GetStateTransformation().TransformPrimal(dx_loc,
-                                                           physical_state);
+      param_nlf->GetStateTransformation().TransformState(dx_loc,
+                                                         physical_state);
       integrator_state = &physical_state;
    }
 #endif
@@ -1100,7 +1100,7 @@ real_t TMOPNewtonSolver::ComputeMinDet(const Vector &d_loc,
    Vector physical_state;
    if (state_transformation)
    {
-      state_transformation->TransformPrimal(d_loc, physical_state);
+      state_transformation->TransformState(d_loc, physical_state);
    }
 
    if (parametric || dim == 1 || mixed_mesh ||
@@ -1205,7 +1205,7 @@ real_t TMOPNewtonSolver::ComputeDetJptLowerBound(const Vector &d_loc,
    Vector physical_state;
    if (state_transformation)
    {
-      state_transformation->TransformPrimal(d_loc, physical_state);
+      state_transformation->TransformState(d_loc, physical_state);
    }
 
    for (int e = 0; e < fes.GetNE(); e++)

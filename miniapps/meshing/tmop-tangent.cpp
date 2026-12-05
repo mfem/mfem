@@ -383,7 +383,7 @@ int main (int argc, char *argv[])
    }
 
    AnalyticCompositeSurface surfaces(surf_array, std::move(dof_to_surface));
-   surfaces.TransformPrimalInverse(coord_x, coord_t);
+   surfaces.InverseTransformState(coord_x, coord_t);
 
    if (glvis)
    {
@@ -401,7 +401,7 @@ int main (int argc, char *argv[])
                             pfes_mesh.GetComm());
    target.SetNodes(coord_x);
    auto integ = new TMOP_Integrator(metric, &target, nullptr);
-   if (pa) { integ->EnableTangentialMovement(surfaces, pfes_mesh); }
+   if (pa) { integ->EnableTangentialMovement(surfaces); }
 
    ParFiniteElementSpace pfes_dist(&pmesh, pfes_mesh.FEColl(), 1);
    ParGridFunction dist(&pfes_dist);
@@ -444,7 +444,7 @@ int main (int argc, char *argv[])
    coord_t.SetTrueVector();
    solver.Mult(zero, coord_t.GetTrueVector());
    coord_t.SetFromTrueVector();
-   surfaces.TransformPrimal(coord_t, coord_x);
+   surfaces.TransformState(coord_t, coord_x);
    if(glvis)
    {
       socketstream vis2;

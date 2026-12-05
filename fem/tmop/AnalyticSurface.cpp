@@ -166,7 +166,7 @@ void AnalyticCompositeSurface::PullBackDual(const Vector &t,
    }
 }
 
-void AnalyticCompositeSurface::PullBackGradientAction(
+void AnalyticCompositeSurface::PullBackHessianAction(
    const Vector &t, const Vector &rx, const Vector &dt,
    const Vector &hx_dx, Vector &rt) const
 {
