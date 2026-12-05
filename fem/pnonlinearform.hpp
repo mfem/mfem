@@ -71,10 +71,10 @@ public:
    virtual ~ParNonlinearForm() { }
 };
 
-/** @brief Parallel nonlinear form whose true-dof state is represented in
-    parametric coordinates. */
-/** The parameter-to-physical transformation is applied to the local vector,
-    after prolongation and before the element-level nonlinear integrators. */
+/// Parallel nonlinear form whose true-dof state is represented in
+/// parametric coordinates.
+/// The parameter-to-physical transformation is applied to the local vector,
+/// after prolongation and before the element-level nonlinear integrators.
 class ParametricParNonlinearForm : public ParNonlinearForm
 {
 protected:
@@ -86,23 +86,28 @@ protected:
    mutable Vector param_residual;
    mutable Operator *param_grad; // owned
 
+   /// Standard prolongation + transformation to physical.
    const Vector &Prolongate(const Vector &t) const override;
 
 public:
+   /// Construct the form with its parameter-to-physical transformation.
    ParametricParNonlinearForm(ParFiniteElementSpace *pf,
                               ParametricStateTransformation &transformation_);
 
+   /// Return the parameter-to-physical transformation.
    const ParametricStateTransformation &GetStateTransformation() const
    { return *transformation; }
 
-   real_t GetEnergy(const Vector &t) const override;
-
+   /// Standard residual evaluation + pullback to parametric dual vectors.
    void Mult(const Vector &t, Vector &r) const override;
 
+   /// Standard gradient evaluation + pullback to parametric tangent/dual space.
    Operator &GetGradient(const Vector &t) const override;
 
+   /// Update the standard form and reset the transformed gradient.
    void Update() override;
 
+   /// Destroy the form and its transformed gradient.
    ~ParametricParNonlinearForm() override;
 };
 

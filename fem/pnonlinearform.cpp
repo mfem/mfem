@@ -274,25 +274,35 @@ public:
 
    void Mult(const Vector &direction, Vector &action) const override
    {
+      // Apply homogeneous essential conditions to the true-dof tangent.
       true_direction = direction;
       for (int i = 0; i < ess_tdofs.Size(); i++)
       {
          true_direction(ess_tdofs[i]) = 0.0;
       }
 
+      // Prolongate the true-dof tangent to the local parametric tangent.
       param_direction.SetSize(prolongation.Height());
       prolongation.Mult(true_direction, param_direction);
 
+      // Push the local parametric tangent forward to the physical tangent.
       transformation.PushForwardTangent(param_state, param_direction,
                                         phys_direction);
+
+      // Apply the physical gradient to the physical tangent.
       phys_action.SetSize(phys_grad.Height());
       phys_grad.Mult(phys_direction, phys_action);
+
+      // Pull the physical action back to a local parametric dual vector.
       transformation.PullBackHessianAction(param_state, phys_residual,
                                            param_direction, phys_action,
                                            param_action);
 
+      // Restrict the local parametric dual vector to true dofs.
       action.SetSize(prolongation.Width());
       prolongation.MultTranspose(param_action, action);
+
+      // Restore the identity action on essential true dofs.
       for (int i = 0; i < ess_tdofs.Size(); i++)
       {
          action(ess_tdofs[i]) = direction(ess_tdofs[i]);
@@ -312,30 +322,24 @@ ParametricParNonlinearForm::ParametricParNonlinearForm(
 const Vector &ParametricParNonlinearForm::Prolongate(const Vector &t) const
 {
    MFEM_VERIFY(ext == nullptr,
-               "ParametricParNonlinearForm currently supports only full "
-               "assembly");
+               "ParametricParNonlinearForm supports only full assembly.");
 
    param_state = NonlinearForm::Prolongate(t);
    transformation->TransformState(param_state, phys_state);
    MFEM_VERIFY(phys_state.Size() == fes->GetVSize(),
-               "invalid transformed state size");
+               "Wrong transformed state size");
    return phys_state;
-}
-
-real_t ParametricParNonlinearForm::GetEnergy(const Vector &t) const
-{
-   return GetParGridFunctionEnergy(Prolongate(t));
 }
 
 void ParametricParNonlinearForm::Mult(const Vector &t, Vector &r) const
 {
    MFEM_VERIFY(!fnfi.Size(),
-               "shared face terms are not implemented for parametric forms");
+               "Shared face terms are not implemented for parametric forms.");
 
    NonlinearForm::Mult(t, r);
    phys_residual = aux2;
    MFEM_VERIFY(param_state.Size() == phys_residual.Size(),
-               "incompatible local state and residual sizes: "
+               "Incompatible local state and residual sizes: "
                << param_state.Size() << " != " << phys_residual.Size());
    transformation->PullBackDual(param_state, phys_residual, param_residual);
 
