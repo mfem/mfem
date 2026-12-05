@@ -308,25 +308,33 @@ private:
    Operator *param_grad; // owned
 
 public:
+   /// Construct the helper with a non-owning state transformation.
    explicit ParametricFormHelper(
       ParametricStateTransformation &transformation_);
 
+   /// The helper owns gradient state and therefore cannot be copied.
    ParametricFormHelper(const ParametricFormHelper &) = delete;
    ParametricFormHelper &operator=(const ParametricFormHelper &) = delete;
 
+   /// Return the parameter-to-physical state transformation.
    const ParametricStateTransformation &GetStateTransformation() const
    { return *transformation; }
 
+   /// Transform and store a local parametric state as a physical state.
    const Vector &TransformState(const Vector &t, int state_size);
 
+   /// Pull a physical local dual vector back to the parametric space.
    void PullBackDual(Vector &rx);
 
+   /// Construct the pulled-back true-dof gradient operator.
    Operator &GetGradient(const NonlinearForm &form, const Vector &t,
                          const Operator *prolongation,
                          const Array<int> &ess_tdofs);
 
+   /// Delete the currently stored pulled-back gradient operator.
    void ResetGradient();
 
+   /// Destroy the helper and its stored gradient operator.
    ~ParametricFormHelper();
 };
 
