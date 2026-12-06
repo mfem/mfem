@@ -870,7 +870,8 @@ public:
       {
 #ifndef MFEM_USE_LAPACKE
          return { CutQuadratureReport::Status::Unsupported,
-                  "Polynomial ALGOIM requires LAPACKE." };
+                  "Polynomial ALGOIM requires LAPACKE."
+                };
 #else
          if (count > 2 || (count > 1 && domain.Codimension()))
          {
@@ -960,7 +961,8 @@ public:
                                       std::numeric_limits<real_t>::epsilon()))
             {
                report = { CutQuadratureReport::Status::NumericalFailure,
-                          "Invalid ALGOIM quadrature node." };
+                          "Invalid ALGOIM quadrature node."
+                        };
                break;
             }
          }

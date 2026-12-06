@@ -125,9 +125,12 @@ TEST_CASE("Polynomial cut level sets preserve coefficients and gradients",
          return 0.2 + point(0)*point(0) + 2*point(1) +
                 (point.Size() == 3 ? 3*point(2) : 0);
       });
-      for (int basis : { BasisType::GaussLegendre,
-                         BasisType::Positive,
-                         BasisType::IntegratedGLL })
+      for (int basis :
+           {
+              BasisType::GaussLegendre,
+              BasisType::Positive,
+              BasisType::IntegratedGLL
+           })
       {
          CAPTURE(dimension, basis);
          L2_FECollection collection(2, dimension, basis);
