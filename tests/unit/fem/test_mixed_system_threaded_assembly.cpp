@@ -584,6 +584,77 @@ TEST_CASE("Threaded trace assembly is bit-for-bit the serial one",
 #endif
 }
 
+TEST_CASE("A threaded constraint assembly is bit-for-bit the serial one",
+          "[MixedSystemHybridization][AssemblyMode]")
+{
+   // The case above sets its mode AFTER EnableHybridization(), so Init() and
+   // ConstructC() have already run serially by then. ConstructC()'s interior
+   // face loop threads on the mode in force AT Init(), which is the default
+   // one, so this case sets the default around the whole assembly and leaves
+   // every later loop serial: whatever differs is the constraint block C,
+   // seen through the trace matrix, the reduced right-hand side and the
+   // recovered fields, all of which read it.
+   //
+   // Equality, not a tolerance: each face writes only its own block of C and
+   // computes it alone, so there is nothing to reassociate.
+#if defined(MFEM_USE_OPENMP) && defined(MFEM_THREAD_SAFE)
+   const MKLPinnedToOneThread mkl_pinned;
+   const int saved_threads = omp_get_max_threads();
+
+   struct DefaultMode
+   {
+      MixedSystemHybridization::AssemblyMode saved;
+      explicit DefaultMode(MixedSystemHybridization::AssemblyMode m)
+         : saved(MixedSystemHybridization::GetDefaultAssemblyMode())
+      { MixedSystemHybridization::SetDefaultAssemblyMode(m); }
+      ~DefaultMode() { MixedSystemHybridization::SetDefaultAssemblyMode(saved); }
+   };
+
+   for (Form form : {Form::RT, Form::DG})
+   {
+      for (int order : {1, 2})
+      {
+         // Triangles, because that is the configuration measured (meq's
+         // k = 2 mirrors); quadrilaterals for a second face map.
+         Mesh tri  = Mesh::MakeCartesian2D(8, 8, Element::TRIANGLE);
+         Mesh quad = Mesh::MakeCartesian2D(8, 8, Element::QUADRILATERAL);
+
+         for (Mesh *mesh : {&tri, &quad})
+         {
+            CAPTURE(int(form), order, mesh->GetElementType(0));
+
+            omp_set_num_threads(1);
+            const LinearOutcome ref = Assemble(
+                                         *mesh, order, form,
+                                         MixedSystemHybridization::AssemblyMode::Serial);
+
+            for (int nt : {1, 2, 4, 8})
+            {
+               CAPTURE(nt);
+               omp_set_num_threads(nt);
+               LinearOutcome got;
+               {
+                  const DefaultMode threaded_init(
+                     MixedSystemHybridization::AssemblyMode::Threaded);
+                  got = Assemble(*mesh, order, form,
+                                 MixedSystemHybridization::AssemblyMode::Serial);
+               }
+               RequireIdentical(ref.H, got.H);
+               RequireSameVector(ref.rhs, got.rhs, "reduced rhs");
+               RequireSameVector(ref.flux, got.flux, "recovered flux");
+               RequireSameVector(ref.pot, got.pot, "recovered potential");
+            }
+         }
+      }
+   }
+
+   omp_set_num_threads(saved_threads);
+#else
+   WARN("Threaded assembly needs MFEM_USE_OPENMP and MFEM_THREAD_SAFE; "
+        "this build has neither or only one, so nothing was checked.");
+#endif
+}
+
 TEST_CASE("A threaded nonlinear element loop is bit-for-bit the serial one",
           "[MixedSystemHybridization][AssemblyMode]")
 {

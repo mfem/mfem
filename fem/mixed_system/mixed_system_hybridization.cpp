@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <typeinfo>
 #include <vector>
 #ifdef MFEM_USE_OPENMP
 #include <omp.h>
@@ -2892,7 +2893,16 @@ void MixedSystemHybridization::AssembleCtSubMatrix(int el,
    int row = 0;
    for (int i = 0; i < hat_size; i++)
    {
-      if (hat_dofs_marker[hat_offset + i] == 1) { continue; }
+      // Atomic because ConstructC()'s threaded face loop reaches this from
+      // every face of an element at once; see there. The mark below only ever
+      // turns a 0 into a -1, so this read of "is it 1" sees the same answer
+      // whichever face got there first.
+      int mark;
+#ifdef MFEM_USE_OPENMP
+      #pragma omp atomic read
+#endif
+      mark = hat_dofs_marker[hat_offset + i];
+      if (mark == 1) { continue; }
       bool bzero = true;
       for (int j = 0; j < Ct_.Width(); j++)
       {
@@ -2904,6 +2914,9 @@ void MixedSystemHybridization::AssembleCtSubMatrix(int el,
       if (!bzero)
       {
          //mark the hat dof as "boundary" if the row is non-zero
+#ifdef MFEM_USE_OPENMP
+         #pragma omp atomic write
+#endif
          hat_dofs_marker[hat_offset + i] = -1;
       }
       row++;
@@ -3522,24 +3535,85 @@ void MixedSystemHybridization::ConstructC()
          else { Ct_data.HostRead(); }
       }
 
-      for (int f = 0; f < (interior_done ? 0 : num_faces); f++)
+      // THE INTERIOR FACES ON THE HOST, threaded when the hybridization's
+      // assembly mode threads host loops (ThreadHostLoops(): OpenMP and
+      // MFEM_THREAD_SAFE built in, Threaded or Batched AT INIT() -- in
+      // practice SetDefaultAssemblyMode() -- and no Device).
+      //
+      // meq measured this loop as the whole of EnableHybridization() on one
+      // core: 0.07 s at 1.00 busy cores of an eight-thread run, 10,638
+      // triangles at k = 2, and a flat profile of the same call here puts
+      // ~95% of it in this loop (the integrator, the triangle's CalcShape()
+      // LU solves, the compaction); Init()'s sizing and zero-fills are ~2%.
+      //
+      // **The same bits at any thread count, by construction.** Each face
+      // writes only its own Ct_offsets block, so there is no scatter to put
+      // in order; each thread builds its own transformations and scratch.
+      // The one cross-face write is AssembleCtSubMatrix()'s -1 mark on an
+      // element's hat dofs, the same value from each of the element's faces,
+      // and it is atomic there. Three conditions keep it to what that
+      // argument covers:
+      // - a CONFORMING mesh: a slave face writes its MASTER's block through
+      //   AssembleNCSlaveCtFaceMatrix(), so two slaves of one master would
+      //   race;
+      // - the constraint integrator is exactly NormalTraceJumpIntegrator,
+      //   whose scratch is local under MFEM_THREAD_SAFE. Any other is the
+      //   caller's, and the caller's promise (SetIntegratorsThreadSafe())
+      //   cannot be made yet: this hybridization is created by the same
+      //   EnableHybridization() call that runs Init();
+      // - the shared faces and the boundary constraint integrators keep their
+      //   serial loops below.
       {
-         FaceElementTransformations *FTr = mesh->GetInteriorFaceTransformations(f);
-         if (!FTr) { continue; }
+#if defined(MFEM_USE_OPENMP) && defined(MFEM_THREAD_SAFE)
+         const bool threaded = !interior_done && ThreadHostLoops() &&
+                               !mesh->Nonconforming() &&
+                               typeid(*c_bfi) == typeid(NormalTraceJumpIntegrator);
+#else
+         const bool threaded = false;
+#endif
+         // Made readable once, outside the region, so that no thread moves
+         // them; a transformation gathers them per element.
+         if (threaded && mesh->GetNodes()) { mesh->GetNodes()->HostRead(); }
+         ThreadedExceptionTrap trap;
+#ifdef MFEM_USE_OPENMP
+         #pragma omp parallel if (threaded)
+#endif
+         {
+            // Per thread, in place of the mesh's own FaceElemTr, which
+            // GetInteriorFaceTransformations(int) fills for every caller.
+            DenseMatrix face_mat;
+            FaceElementTransformations ftr;
+            IsoparametricTransformation tr1, tr2;
+#ifdef MFEM_USE_OPENMP
+            #pragma omp for schedule(static)
+#endif
+            for (int f = 0; f < (interior_done ? 0 : num_faces); f++)
+            {
+               if (trap.Raised()) { continue; }
+               try
+               {
+                  mesh->GetInteriorFaceTransformations(f, ftr, tr1, tr2);
+                  if (ftr.GetGeometryType() == Geometry::INVALID) { continue; }
 
-         const FiniteElement *fe1 = fes.GetFE(FTr->Elem1No);
-         const FiniteElement *fe2 = fes.GetFE(FTr->Elem2No);
+                  const FiniteElement *fe1 = fes.GetFE(ftr.Elem1No);
+                  const FiniteElement *fe2 = fes.GetFE(ftr.Elem2No);
 
-         c_bfi->AssembleFaceMatrix(*c_fes.GetFaceElement(f),
-                                   *fe1, *fe2, *FTr, elmat);
-         CheckConstraintBlockShape(elmat, *fe1, *fe2, *FTr, fes.GetVDim(),
-                                   c_fes.GetFaceElement(f)->GetDof()
-                                   * c_fes.GetVDim(), f);
-         // zero-out small elements in elmat
-         elmat.Threshold(mtol * elmat.MaxMaxNorm());
+                  c_bfi->AssembleFaceMatrix(*c_fes.GetFaceElement(f),
+                                            *fe1, *fe2, ftr, face_mat);
+                  CheckConstraintBlockShape(face_mat, *fe1, *fe2, ftr,
+                                            fes.GetVDim(),
+                                            c_fes.GetFaceElement(f)->GetDof()
+                                            * c_fes.GetVDim(), f);
+                  // zero-out small elements in face_mat
+                  face_mat.Threshold(mtol * face_mat.MaxMaxNorm());
 
-         // assemble the matrix
-         AssembleCtFaceMatrix(f, elmat);
+                  // assemble the matrix
+                  AssembleCtFaceMatrix(f, face_mat);
+               }
+               catch (...) { trap.Capture(); }
+            }
+         }
+         trap.Rethrow();
       }
 
 #ifdef MFEM_USE_MPI
