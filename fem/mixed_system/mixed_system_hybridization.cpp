@@ -76,22 +76,41 @@ MixedSystemHybridization::GetDefaultAssemblyMode()
 /** @brief Zero @a n entries at @a d, on the device when @a on_dev. A free
     function for the nvcc reason on TransposeBlocksScaled(); the two
     overloads below hand it the pointer their container's Write() returns,
-    which is what marks the zeroed side as the only valid one. */
-static void HDGZeroBlockData(real_t *d, int n, bool on_dev)
+    which is what marks the zeroed side as the only valid one.
+
+    With @a threads -- the callers pass ThreadHostLoops() -- a host zero runs
+    as one OpenMP region. The arrays Init() zeroes are fresh, so the zero is
+    their first touch: page faults, not stores, and they are what is left of
+    EnableHybridization() once ConstructC()'s face loop is threaded (MEQ's
+    request, 2026-12-03: A, B, D, E, G and C were about a third of the call
+    at eight threads). A zero is the same bits however it is split. Never
+    from inside a region: the lazy AllocD() in AssemblePotMassMatrix() can be
+    reached from an element loop, and there the zero stays serial. */
+static void HDGZeroBlockData(real_t *d, int n, bool on_dev, bool threads)
 {
+#ifdef MFEM_USE_OPENMP
+   if (threads && !on_dev && !omp_in_parallel())
+   {
+      #pragma omp parallel for schedule(static)
+      for (int i = 0; i < n; i++) { d[i] = 0.0; }
+      return;
+   }
+#else
+   MFEM_CONTRACT_VAR(threads);
+#endif
    mfem::forall_switch(on_dev, n, [=] MFEM_HOST_DEVICE (int i) { d[i] = 0.0; });
 }
 
 /// A local block array, zeroed where the next writer will write it.
-static void HDGZeroBlocks(Vector &a, bool on_dev)
+static void HDGZeroBlocks(Vector &a, bool on_dev, bool threads = false)
 {
-   HDGZeroBlockData(a.Write(on_dev), a.Size(), on_dev);
+   HDGZeroBlockData(a.Write(on_dev), a.Size(), on_dev, threads);
 }
 
 /// The same for Hybridization::Af_data, which is an Array<real_t>.
-static void HDGZeroBlocks(Array<real_t> &a, bool on_dev)
+static void HDGZeroBlocks(Array<real_t> &a, bool on_dev, bool threads = false)
 {
-   HDGZeroBlockData(a.Write(on_dev), a.Size(), on_dev);
+   HDGZeroBlockData(a.Write(on_dev), a.Size(), on_dev, threads);
 }
 
 /** @brief `dst = src` for a backup of a local block array, on the device when
@@ -472,17 +491,45 @@ void MixedSystemHybridization::Init(const Array<int> &ess_flux_tdof_list)
       failure would be silent. */
    if (!c_fes.IsVariableOrder()) { c_fes.GetFaceToDofTable(); }
 
+   /* The two per-element passes below -- the sizes and the essential marks,
+      each a GetElementVDofs() per element -- run as OpenMP regions under
+      ThreadHostLoops(), with the zero-fills further down (HDGZeroBlockData());
+      MEQ's request of 2026-12-03, after ConstructC()'s face loop. Each
+      element writes only its own entries, sizes go through a serial scan, and
+      the results are integers: the same at any thread count. The three-
+      argument GetElementVDofs() because the two-argument one writes the
+      space's shared DofTransformation. */
+   const bool thr = ThreadHostLoops();
+
    // count the number of dofs in the discontinuous version of fes:
-   Array<int> vdofs;
-   int num_hat_dofs = 0;
    hat_offsets.SetSize(NE+1);
    hat_offsets[0] = 0;
-   for (int i = 0; i < NE; i++)
    {
-      fes.GetElementVDofs(i, vdofs);
-      num_hat_dofs += vdofs.Size();
-      hat_offsets[i+1] = num_hat_dofs;
+      ThreadedExceptionTrap trap;
+#ifdef MFEM_USE_OPENMP
+      #pragma omp parallel if (thr)
+#endif
+      {
+         Array<int> vd;
+         DofTransformation dt;
+#ifdef MFEM_USE_OPENMP
+         #pragma omp for schedule(static)
+#endif
+         for (int i = 0; i < NE; i++)
+         {
+            if (trap.Raised()) { continue; }
+            try
+            {
+               fes.GetElementVDofs(i, vd, dt);
+               hat_offsets[i+1] = vd.Size();
+            }
+            catch (...) { trap.Capture(); }
+         }
+      }
+      trap.Rethrow();
    }
+   for (int i = 0; i < NE; i++) { hat_offsets[i+1] += hat_offsets[i]; }
+   const int num_hat_dofs = hat_offsets[NE];
 
    // Define the "free" (0) and "essential" (1) hat_dofs.
    // The "essential" hat_dofs are those that depend only on essential cdofs;
@@ -528,14 +575,33 @@ void MixedSystemHybridization::Init(const Array<int> &ess_flux_tdof_list)
       }
    }
 
-   for (int i = 0; i < NE; i++)
    {
-      fes.GetElementVDofs(i, vdofs);
-      FiniteElementSpace::AdjustVDofs(vdofs);
-      for (int j = 0; j < vdofs.Size(); j++)
+      ThreadedExceptionTrap trap;
+#ifdef MFEM_USE_OPENMP
+      #pragma omp parallel if (thr)
+#endif
       {
-         hat_dofs_marker[hat_offsets[i]+j] = ! free_vdofs_marker[vdofs[j]];
+         Array<int> vdofs;
+         DofTransformation dt;
+#ifdef MFEM_USE_OPENMP
+         #pragma omp for schedule(static)
+#endif
+         for (int i = 0; i < NE; i++)
+         {
+            if (trap.Raised()) { continue; }
+            try
+            {
+               fes.GetElementVDofs(i, vdofs, dt);
+               FiniteElementSpace::AdjustVDofs(vdofs);
+               for (int j = 0; j < vdofs.Size(); j++)
+               {
+                  hat_dofs_marker[hat_offsets[i]+j] = ! free_vdofs_marker[vdofs[j]];
+               }
+            }
+            catch (...) { trap.Capture(); }
+         }
       }
+      trap.Rethrow();
    }
 
    free_tdof_marker.DeleteAll();
@@ -561,7 +627,7 @@ void MixedSystemHybridization::Init(const Array<int> &ess_flux_tdof_list)
    // Zeroed where the batched element kernel will accumulate into it; see
    // ZeroBlocksOnDevice() and SyncLocalBlocksToHost().
    const bool zero_dev = ZeroBlocksOnDevice();
-   Af_data.SetSize(Af_offsets[NE]); HDGZeroBlocks(Af_data, zero_dev);
+   Af_data.SetSize(Af_offsets[NE]); HDGZeroBlocks(Af_data, zero_dev, thr);
    Af_ipiv.SetSize(Af_f_offsets[NE]);
 
    // Everything about a restricted flux that does NOT depend on EnableNPC()
@@ -601,7 +667,7 @@ void MixedSystemHybridization::Init(const Array<int> &ess_flux_tdof_list)
 #endif //MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
    }
 
-   Bf_data.SetSize(Bf_offsets[NE]); HDGZeroBlocks(Bf_data, zero_dev);
+   Bf_data.SetSize(Bf_offsets[NE]); HDGZeroBlocks(Bf_data, zero_dev, thr);
    // A nonlinear potential mass allocates D lazily, in ReducedGradient(),
    // because ConstructGrad() is what fills it. Anything assembled LINEARLY
    // into D needs it at assembly time instead, so it is allocated here when
@@ -621,8 +687,8 @@ void MixedSystemHybridization::Init(const Array<int> &ess_flux_tdof_list)
       AllocD(zero_dev);
    }
 #ifdef MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
-   Ae_data.SetSize(Ae_offsets[NE]); HDGZeroBlocks(Ae_data, zero_dev);
-   Be_data.SetSize(Be_offsets[NE]); HDGZeroBlocks(Be_data, zero_dev);
+   Ae_data.SetSize(Ae_offsets[NE]); HDGZeroBlocks(Ae_data, zero_dev, thr);
+   Be_data.SetSize(Be_offsets[NE]); HDGZeroBlocks(Be_data, zero_dev, thr);
 #endif //MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
 
    if (c_bfi_p)
@@ -3416,7 +3482,7 @@ void MixedSystemHybridization::ConstructC()
       Ct_data.UseDevice(true);
       Ct_data = 0.;
    }
-   else { Ct_data = 0.; }
+   else { HDGZeroBlocks(Ct_data, false, ThreadHostLoops()); }
 
    // Assemble the constraint element matrices
    if (c_bfi && compensated_assembly)
@@ -4021,7 +4087,8 @@ void MixedSystemHybridization::ConstructCCompensated(real_t mtol)
 
 void MixedSystemHybridization::AllocD(bool on_dev) const
 {
-   Df_data.SetSize(Df_offsets.Last()); HDGZeroBlocks(Df_data, on_dev);
+   Df_data.SetSize(Df_offsets.Last());
+   HDGZeroBlocks(Df_data, on_dev, ThreadHostLoops());
    Df_ipiv.SetSize(Df_f_offsets.Last());
 }
 
@@ -4051,8 +4118,10 @@ void MixedSystemHybridization::AllocEG(bool on_dev) const
       E_offsets[f+1] = E_offsets[f] + c_size * d_size;
    }
 
-   E_data.SetSize(E_offsets.Last()); HDGZeroBlocks(E_data, on_dev);
-   G_data.SetSize(G_offsets.Last()); HDGZeroBlocks(G_data, on_dev);
+   E_data.SetSize(E_offsets.Last());
+   HDGZeroBlocks(E_data, on_dev, ThreadHostLoops());
+   G_data.SetSize(G_offsets.Last());
+   HDGZeroBlocks(G_data, on_dev, ThreadHostLoops());
 }
 
 void MixedSystemHybridization::AllocH(bool on_dev) const
@@ -4069,7 +4138,8 @@ void MixedSystemHybridization::AllocH(bool on_dev) const
       H_offsets[f+1] = H_offsets[f] + c_size * c_size;
    }
 
-   H_data.SetSize(H_offsets[num_faces]); HDGZeroBlocks(H_data, on_dev);
+   H_data.SetSize(H_offsets[num_faces]);
+   HDGZeroBlocks(H_data, on_dev, ThreadHostLoops());
 }
 
 int MixedSystemHybridization::UniformBlockSize(const Array<int> &f_offsets,
@@ -16427,17 +16497,18 @@ void MixedSystemHybridization::Reset()
 
    // Where the next assembly will write them, as in Init().
    const bool zero_dev = ZeroBlocksOnDevice();
+   const bool zero_thr = ThreadHostLoops();
    A_empty = true;
-   HDGZeroBlocks(Af_data, zero_dev);
-   HDGZeroBlocks(Bf_data, zero_dev);
+   HDGZeroBlocks(Af_data, zero_dev, zero_thr);
+   HDGZeroBlocks(Bf_data, zero_dev, zero_thr);
    if (Df_data.Size())
    {
-      HDGZeroBlocks(Df_data, zero_dev);
+      HDGZeroBlocks(Df_data, zero_dev, zero_thr);
       D_empty = true;
    }
 #ifdef MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
-   HDGZeroBlocks(Ae_data, zero_dev);
-   HDGZeroBlocks(Be_data, zero_dev);
+   HDGZeroBlocks(Ae_data, zero_dev, zero_thr);
+   HDGZeroBlocks(Be_data, zero_dev, zero_thr);
 #endif //MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
 }
 
