@@ -1580,6 +1580,23 @@ bool HasNonzeroWeight(const IntegrationRule &rule)
    return false;
 }
 
+// This is a simple numerical screen, not a proof for arbitrary callbacks.
+bool IsZeroAtSamples(const ReferenceLevelSet &level_set,
+                     Geometry::Type geometry)
+{
+   const IntegrationRule &vertices = *Geometries.GetVertices(geometry);
+   const IntegrationRule &interior = IntRules.Get(geometry, 7);
+   for (int index = 0; index < vertices.GetNPoints(); ++index)
+   {
+      if (level_set.Eval(vertices.IntPoint(index)) != 0.0) { return false; }
+   }
+   for (int index = 0; index < interior.GetNPoints(); ++index)
+   {
+      if (level_set.Eval(interior.IntPoint(index)) != 0.0) { return false; }
+   }
+   return true;
+}
+
 class MomentBackend : public CutQuadratureBackend
 {
 public:
@@ -1639,8 +1656,7 @@ public:
 
    CutQuadratureReport Generate(
       Geometry::Type geometry, const CutDomain &domain, int order,
-      CutQuadrature &output,
-      const IntegrationRule *fixed_points) const override
+      CutQuadrature &output, const IntegrationRule *fixed_points) const override
    {
       output.Clear();
       auto report = CheckSupport(geometry, domain, order, fixed_points);
@@ -1654,6 +1670,27 @@ public:
       }
 
       const auto &constraint = domain.GetConstraint(0);
+      if (IsZeroAtSamples(constraint.level_set.get(), geometry))
+      {
+         report.moment_degree = order;
+         if (constraint.sign == CutDomain::LevelSetSign::Zero)
+         {
+            report.status = CutQuadratureReport::Status::DegenerateGeometry;
+            report.message = "Level set is zero at all reference samples.";
+            return report;
+         }
+         if (fixed_points)
+         {
+            output.rule = *fixed_points;
+            for (int index = 0; index < output.GetNPoints(); ++index)
+            {
+               output.rule.IntPoint(index).weight = 0.0;
+            }
+         }
+         output.region = CutQuadrature::Region::Empty;
+         return report;
+      }
+
       const real_t sign = constraint.sign == CutDomain::LevelSetSign::Negative ?
                           -1.0 : 1.0;
       Mesh mesh = ReferenceMesh(geometry);

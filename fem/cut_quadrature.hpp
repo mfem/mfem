@@ -34,7 +34,12 @@ namespace mfem
     Evaluation is required throughout the closed reference element.
     Gradients have GetDim() entries and are with respect to these coordinates.
     Implementations and their finite elements need not be reentrant; callers
-    must not share mutable evaluation state across concurrent calls. */
+    must not share mutable evaluation state across concurrent calls.
+
+    Cut algorithms expect a sufficiently smooth level set with a regular zero
+    set and topology resolved at the reference-element scale. Individual
+    backends may impose stronger resolution requirements; simple numerical
+    checks do not certify these properties for arbitrary callbacks. */
 class ReferenceLevelSet
 {
 public:

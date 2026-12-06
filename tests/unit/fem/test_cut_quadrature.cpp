@@ -414,6 +414,48 @@ TEST_CASE("Moment cut quadrature reproduces polynomial moments",
    }
 }
 
+TEST_CASE("Moment cut quadrature detects sampled zero level sets",
+          "[CutQuadrature]")
+{
+   auto backend = CreateCutQuadratureBackend("moment");
+   REQUIRE(backend != nullptr);
+   CutQuadratureGenerator generator(*backend);
+
+   for (int dimension : {1, 2, 3})
+   {
+      const auto geometry = dimension == 1 ? Geometry::SEGMENT :
+                            (dimension == 2 ? Geometry::SQUARE :
+                             Geometry::CUBE);
+      FunctionLevelSet zero(
+         geometry,
+         [](const IntegrationPoint &) { return 0.0; },
+         [](const IntegrationPoint &, Vector &gradient)
+      {
+         gradient = 0.0;
+      });
+      CutQuadrature output;
+      for (auto sign : {CutDomain::LevelSetSign::Positive,
+                        CutDomain::LevelSetSign::Negative})
+      {
+         CutDomain domain;
+         domain.Add(zero, sign);
+         const auto report =
+            generator.Generate(geometry, domain, 1, output);
+         INFO(report.message);
+         REQUIRE(report.Succeeded());
+         REQUIRE(output.region == CutQuadrature::Region::Empty);
+         REQUIRE(Measure(output.rule) == 0.0);
+      }
+
+      const auto report =
+         generator.Generate(geometry, CutDomain::Surface(zero), 1, output);
+      REQUIRE(report.status ==
+              CutQuadratureReport::Status::DegenerateGeometry);
+      REQUIRE(output.region == CutQuadrature::Region::Unknown);
+      REQUIRE(output.GetNPoints() == 0);
+   }
+}
+
 TEST_CASE("Moment cut quadrature preserves prescribed volume nodes",
           "[CutQuadrature]")
 {
