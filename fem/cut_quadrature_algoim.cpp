@@ -643,21 +643,20 @@ CutQuadratureReport ComputePolynomialRule(
       }
    }
    std::array<std::vector<algoim::real>, 2> storage;
-   std::vector<std::unique_ptr<
-      algoim::xarray<algoim::real, Dimension>>> polynomials;
+   std::vector<std::unique_ptr<algoim::xarray<algoim::real, Dimension>>> polys;
    for (size_t index = 0; index < data.size(); ++index)
    {
       const auto &polynomial = data[index];
       storage[index].resize(polynomial.coefficients.size());
-      polynomials.emplace_back(
+      polys.emplace_back(
          new algoim::xarray<algoim::real, Dimension>(
             storage[index].data(),
             algoim::uvector<int, Dimension>(polynomial.extent)));
-      auto &target = *polynomials.back();
+      auto &target = *polys.back();
       CopyPolynomialCoefficients(polynomial, target);
       std::vector<algoim::real> reduced_storage = storage[index];
-      algoim::xarray<algoim::real, Dimension> reduced(
-         reduced_storage.data(), target.ext());
+      algoim::xarray<algoim::real, Dimension> reduced(reduced_storage.data(),
+                                                      target.ext());
       if (algoim::bernstein::autoReduction(reduced))
       {
          auto extents = reduced.ext();
@@ -673,13 +672,13 @@ CutQuadratureReport ComputePolynomialRule(
    if (data.size() == 1)
    {
       quadrature.reset(new algoim::ImplicitPolyQuadrature<Dimension>
-                       (*polynomials[0]));
+                       (*polys[0]));
    }
    else
    {
       quadrature.reset(
          new algoim::ImplicitPolyQuadrature<Dimension>(
-            *polynomials[0], *polynomials[1]));
+            *polys[0], *polys[1]));
    }
    std::vector<IntegrationPoint> nodes;
    using AlgoimPoint = algoim::uvector<algoim::real, Dimension>;
@@ -713,11 +712,10 @@ CutQuadratureReport ComputePolynomialRule(
       quadrature->integrate(algoim::AutoMixed, order / 2 + 1,
                             [&](const auto &coordinates, algoim::real weight)
       {
-         for (size_t index = 0; index < polynomials.size(); ++index)
+         for (size_t index = 0; index < polys.size(); ++index)
          {
             const algoim::real value =
-               algoim::bernstein::evalBernsteinPoly(*polynomials[index],
-                                                     coordinates);
+               algoim::bernstein::evalBernsteinPoly(*polys[index], coordinates);
             if ((signs[index] == CutDomain::LevelSetSign::Positive &&
                  value <= 0) ||
                 (signs[index] == CutDomain::LevelSetSign::Negative &&
@@ -871,21 +869,21 @@ public:
       if (polynomial)
       {
 #ifndef MFEM_USE_LAPACKE
-         return {CutQuadratureReport::Status::Unsupported,
-                 "Polynomial ALGOIM requires LAPACKE."};
+         return { CutQuadratureReport::Status::Unsupported,
+                  "Polynomial ALGOIM requires LAPACKE." };
 #else
          if (count > 2 || (count > 1 && domain.Codimension()))
          {
-            return {CutQuadratureReport::Status::Unsupported,
-                    "Polynomial ALGOIM supports two signs or one surface."};
+            return { CutQuadratureReport::Status::Unsupported,
+                     "Polynomial ALGOIM supports two signs or one surface." };
          }
          for (int index = 0; index < count; ++index)
          {
             if (!dynamic_cast<const PolynomialLevelSet *>(
                    &domain.GetConstraint(index).level_set.get()))
             {
-               return {CutQuadratureReport::Status::Unsupported,
-                       "Polynomial ALGOIM requires polynomial inputs."};
+               return { CutQuadratureReport::Status::Unsupported,
+                        "Polynomial ALGOIM requires polynomial inputs." };
             }
          }
 #endif
@@ -961,8 +959,8 @@ public:
                                       128 *
                                       std::numeric_limits<real_t>::epsilon()))
             {
-               report = {CutQuadratureReport::Status::NumericalFailure,
-                         "Invalid ALGOIM quadrature node."};
+               report = { CutQuadratureReport::Status::NumericalFailure,
+                          "Invalid ALGOIM quadrature node." };
                break;
             }
          }

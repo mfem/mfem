@@ -125,8 +125,9 @@ TEST_CASE("Polynomial cut level sets preserve coefficients and gradients",
          return 0.2 + point(0)*point(0) + 2*point(1) +
                 (point.Size() == 3 ? 3*point(2) : 0);
       });
-      for (int basis : {BasisType::GaussLegendre, BasisType::Positive,
-                       BasisType::IntegratedGLL})
+      for (int basis : { BasisType::GaussLegendre,
+                         BasisType::Positive,
+                         BasisType::IntegratedGLL })
       {
          CAPTURE(dimension, basis);
          L2_FECollection collection(2, dimension, basis);
@@ -181,7 +182,7 @@ TEST_CASE("IntegratedGLL cut level sets preserve native polynomial dofs",
       {
          CAPTURE(dimension, degree);
          L2_FECollection collection(degree, dimension,
-                                     BasisType::IntegratedGLL);
+                                    BasisType::IntegratedGLL);
          const auto &element = *collection.FiniteElementForGeometry(geometry);
          FunctionCoefficient coefficient([degree](const Vector &point)
          {
@@ -260,7 +261,7 @@ TEST_CASE("IntegratedGLL cut projection preserves the nodal interpolant",
       });
       L2_FECollection nodal_collection(2, dimension, BasisType::GaussLegendre);
       L2_FECollection integrated_collection(2, dimension,
-                                           BasisType::IntegratedGLL);
+                                            BasisType::IntegratedGLL);
       const auto &nodal_element =
          *nodal_collection.FiniteElementForGeometry(geometry);
       const auto &integrated_element =
@@ -326,8 +327,8 @@ TEST_CASE("Moment cut quadrature reproduces polynomial moments",
       const auto geometry = dimension == 2 ? Geometry::SQUARE : Geometry::CUBE;
       FunctionLevelSet plane(
          geometry,
-         [](const IntegrationPoint &point) { return 0.55 - point.x; },
-         [](const IntegrationPoint &, Vector &gradient)
+      [](const IntegrationPoint &point) { return 0.55 - point.x; },
+      [](const IntegrationPoint &, Vector &gradient)
       {
          gradient = 0.;
          gradient(0) = -1.;
@@ -387,14 +388,17 @@ TEST_CASE("Moment cut quadrature detects sampled zero level sets",
                              Geometry::CUBE);
       FunctionLevelSet zero(
          geometry,
-         [](const IntegrationPoint &) { return 0.0; },
-         [](const IntegrationPoint &, Vector &gradient)
+      [](const IntegrationPoint &) { return 0.0; },
+      [](const IntegrationPoint &, Vector &gradient)
       {
          gradient = 0.0;
       });
       CutQuadrature output;
-      for (auto sign : {CutDomain::LevelSetSign::Positive,
-                        CutDomain::LevelSetSign::Negative})
+      for (auto sign :
+           {
+              CutDomain::LevelSetSign::Positive,
+              CutDomain::LevelSetSign::Negative
+           })
       {
          CutDomain domain;
          domain.Add(zero, sign);
@@ -890,7 +894,7 @@ TEST_CASE("ALGOIM integrates IntegratedGLL cut phases and interfaces",
       for (int degree : {1, 2, 4})
       {
          L2_FECollection collection(degree, dimension,
-                                     BasisType::IntegratedGLL);
+                                    BasisType::IntegratedGLL);
          const auto &element = *collection.FiniteElementForGeometry(geometry);
          for (int axis = 0; axis < dimension; ++axis)
          {
@@ -1212,8 +1216,11 @@ TEST_CASE("Cut backends integrate polynomial graphs",
                                Geometry::SQUARE : Geometry::CUBE;
          IsoparametricTransformation identity;
          identity.SetIdentityTransformation(geometry);
-         for (int basis : {BasisType::GaussLegendre, BasisType::Positive,
-                          BasisType::IntegratedGLL})
+         for (int basis :
+              {
+                 BasisType::GaussLegendre, BasisType::Positive,
+                 BasisType::IntegratedGLL
+              })
          {
             CAPTURE(basis);
             L2_FECollection collection(3, dimension, basis);
