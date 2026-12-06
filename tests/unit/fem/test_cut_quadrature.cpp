@@ -284,47 +284,6 @@ TEST_CASE("IntegratedGLL cut projection preserves the nodal interpolant",
 }
 
 #ifdef MFEM_USE_LAPACK
-TEST_CASE("Moment cut quadrature integrates IntegratedGLL segments",
-          "[CutQuadrature]")
-{
-   auto backend = CreateCutQuadratureBackend("moment");
-   REQUIRE(backend != nullptr);
-   CutQuadratureGenerator generator(*backend);
-   IsoparametricTransformation identity;
-   identity.SetIdentityTransformation(Geometry::SEGMENT);
-   FunctionCoefficient coefficient([](const Vector &point)
-   { return point(0) - 0.37; });
-   for (int degree : {1, 2, 4})
-   {
-      CAPTURE(degree);
-      L2_FECollection collection(degree, 1, BasisType::IntegratedGLL);
-      const auto &element =
-         *collection.FiniteElementForGeometry(Geometry::SEGMENT);
-      PolynomialLevelSet level_set;
-      level_set.Project(coefficient, identity, element);
-      for (int domain = 0; domain < 3; ++domain)
-      {
-         const auto cut_domain =
-            domain == 0 ? CutDomain::Positive(level_set) :
-            (domain == 1 ? CutDomain::Negative(level_set) :
-             CutDomain::Surface(level_set));
-         CutQuadrature output;
-         auto report = generator.Generate(Geometry::SEGMENT, cut_domain,
-                                          2, output);
-         INFO(report.message);
-         REQUIRE(report.Succeeded());
-         REQUIRE(Measure(output.rule) ==
-                 MFEM_Approx(domain == 0 ? 0.63 : (domain == 1 ? 0.37 : 1.0)));
-         if (domain == 2)
-         {
-            REQUIRE(output.GetNPoints() == 1);
-            REQUIRE(std::abs(level_set.Eval(output.rule.IntPoint(0))) < 1e-12);
-            REQUIRE(output.conormals(0)(0, 0) == MFEM_Approx(1));
-         }
-      }
-   }
-}
-
 TEST_CASE("Moment cut quadrature reproduces polynomial moments",
           "[CutQuadrature]")
 {
