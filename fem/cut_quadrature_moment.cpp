@@ -626,7 +626,7 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
    Array<int> verts;
    mesh->GetElementVertices(elem, verts);
 
-   // find the edges that are intersected by he surface and inside the area
+   // find the edges that are intersected by the surface and inside the area.
    for (int edge = 0; edge < me->GetNEdges(); edge++)
    {
       enum class Layout {inside, intersected, outside};
@@ -649,24 +649,20 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
       IntegrationPoint ipB;
       Trafo.TransformBack(pointB, ipB);
 
-      if (Eval(Trafo, ipA) < -tol_1
-          || Eval(Trafo, ipB) < -tol_1)
+      if (Eval(Trafo, ipA) < -tol_1 || Eval(Trafo, ipB) < -tol_1)
       {
          interior = false;
       }
 
-      if (Eval(Trafo, ipA) > -tol_1
-          && Eval(Trafo, ipB) > -tol_1)
+      if (Eval(Trafo, ipA) > -tol_1 && Eval(Trafo, ipB) > -tol_1)
       {
          layout = Layout::inside;
       }
-      else if (Eval(Trafo, ipA) > tol_2
-               && Eval(Trafo, ipB) <= 0.)
+      else if (Eval(Trafo, ipA) > tol_2 && Eval(Trafo, ipB) <= 0.)
       {
          layout = Layout::intersected;
       }
-      else if (Eval(Trafo, ipA) <= 0.
-               && Eval(Trafo, ipB) > tol_2)
+      else if (Eval(Trafo, ipA) <= 0.0 && Eval(Trafo, ipB) > tol_2)
       {
          layout = Layout::intersected;
          Vector temp(pointA.Size());
@@ -727,7 +723,8 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
    // do the integration over the edges
    for (int edge = 0; edge < me->GetNEdges(); edge++)
    {
-      if (edge_int[edge] && !interior)
+      // Prescribed points require boundary moments for a full element too.
+      if (edge_int[edge] && (interior == false || fixed_points))
       {
          Vector point0(Trafo.GetSpaceDim());
          Vector point1(Trafo.GetSpaceDim());
@@ -782,12 +779,13 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
 
    // Integrate over the interface using the already computed surface rule, and
    // solve the linear system for the weights.
-   if (element_int && !interior)
+   // Prescribed points require fitting even when the element is full.
+   if (element_int && (interior == false || fixed_points))
    {
       mesh->GetElementTransformation(elem, &Trafo);
       Vector normal(Trafo.GetDimension());
 
-      for (int ip = 0; ip < sir->GetNPoints(); ip++)
+      for (int ip = 0; interior == false && ip < sir->GetNPoints(); ip++)
       {
          EvalGradient(Trafo, sir->IntPoint(ip), normal);
          normal *= (-1. / normal.Norml2());
@@ -835,7 +833,8 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
       intp.weight = ElemWeights(ip);
    }
 
-   if (interior)
+   // Fully inside the subdomain,  standard positions -> standard integration.
+   if (interior && fixed_points == nullptr)
    {
       int qorder = 0;
       IntegrationRules irs(0, Quadrature1D::GaussLegendre);
@@ -963,7 +962,7 @@ void MomentFittingIntRules::ComputeSurfaceWeights3D(ElementTransformation& Tr)
    }
 
    // If the element is intersected, form the matrix and solve for the weights.
-   if (element_int && !interior)
+   if (element_int && interior == false)
    {
       mesh->GetElementTransformation(elem, &Trafo);
       Vector normal(Trafo.GetDimension());
@@ -1128,13 +1127,14 @@ void MomentFittingIntRules::ComputeVolumeWeights3D(ElementTransformation& Tr,
 
    // If the element is intersected, integrate over the cut surface (using the
    // already computed rule) and solve the matrix for the weights.
-   if (element_int && !interior)
+   // Prescribed points require fitting even when the element is full.
+   if (element_int && (interior == false || fixed_points))
    {
       mesh->GetElementTransformation(elem, &Trafo);
       Vector normal(Trafo.GetDimension());
 
       // Integrate over the cut surface using the already computed rule.
-      for (int ip = 0; ip < sir->GetNPoints(); ip++)
+      for (int ip = 0; interior == false && ip < sir->GetNPoints(); ip++)
       {
          EvalGradient(Trafo, sir->IntPoint(ip), normal);
          normal *= (-1. / normal.Norml2());
@@ -1184,8 +1184,8 @@ void MomentFittingIntRules::ComputeVolumeWeights3D(ElementTransformation& Tr,
       intp.weight = ElemWeights(ip);
    }
 
-   // Fully inside the subdomain -> standard integration.
-   if (interior)
+   // Fully inside the subdomain,  standard positions -> standard integration.
+   if (interior && fixed_points == nullptr)
    {
       int qorder = 0;
       IntegrationRules irs(0, Quadrature1D::GaussLegendre);
