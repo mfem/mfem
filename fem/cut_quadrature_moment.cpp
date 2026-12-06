@@ -803,9 +803,8 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
          }
       }
 
-      // solve the underdetermined linear system
-      Vector temp(nBasisVolume);
-      Vector temp2(ir.GetNPoints());
+      // Solve the underdetermined linear system.
+      Vector temp(nBasisVolume), temp2(ir.GetNPoints());
       temp2 = 0.;
       VolumeSVD->LeftSingularvectors().MultTranspose(RHS, temp);
       for (int i = 0; i < nBasisVolume; i++)
@@ -814,6 +813,18 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
          {
             temp2(i) = temp(i) / VolumeSVD->Singularvalue(i);
          }
+         else { temp(i) = 0.0; }
+      }
+      Vector residual(nBasisVolume);
+      VolumeSVD->LeftSingularvectors().Mult(temp, residual);
+      residual -= RHS;
+      const real_t relative_residual =
+         residual.Normlinf() / std::max(real_t(1), RHS.Normlinf());
+      if (!std::isfinite(relative_residual) ||
+          relative_residual > std::sqrt(std::numeric_limits<real_t>::epsilon()))
+      {
+         ir.SetSize(0);
+         return;
       }
       VolumeSVD->RightSingularvectors().MultTranspose(temp2, ElemWeights);
    }
@@ -1145,10 +1156,24 @@ void MomentFittingIntRules::ComputeVolumeWeights3D(ElementTransformation& Tr,
       VolumeSVD->LeftSingularvectors().MultTranspose(RHS, temp);
       temp2 = 0.;
       for (int i = 0; i < nBasisVolume; i++)
+      {
          if (VolumeSVD->Singularvalue(i) > tol_1)
          {
             temp2(i) = temp(i) / VolumeSVD->Singularvalue(i);
          }
+         else { temp(i) = 0.0; }
+      }
+      Vector residual(nBasisVolume);
+      VolumeSVD->LeftSingularvectors().Mult(temp, residual);
+      residual -= RHS;
+      const real_t relative_residual =
+         residual.Normlinf() / std::max(real_t(1), RHS.Normlinf());
+      if (!std::isfinite(relative_residual) ||
+          relative_residual > std::sqrt(std::numeric_limits<real_t>::epsilon()))
+      {
+         ir.SetSize(0);
+         return;
+      }
       VolumeSVD->RightSingularvectors().MultTranspose(temp2, ElemWeights);
    }
 
@@ -1643,6 +1668,14 @@ public:
       else
       {
          rules.GetVolumeIntegrationRule(transformation, output.rule);
+         if (!output.GetNPoints())
+         {
+            output.Clear();
+            report.status = CutQuadratureReport::Status::NumericalFailure;
+            report.message = "Moment-fitting residual exceeds tolerance.";
+            report.moment_degree = order;
+            return report;
+         }
       }
       output.region = HasNonzeroWeight(output.rule) ?
                       CutQuadrature::Region::Cut :

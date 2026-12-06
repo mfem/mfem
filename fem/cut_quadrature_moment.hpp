@@ -47,50 +47,46 @@ protected:
    static constexpr real_t tol_1 = 1e-5;
    static constexpr real_t tol_2 = 1e-7;
 #endif
-   /// @brief Space Dimension of the element
+   /// Space Dimension of the element.
    int dim;
-   /// @brief Number of divergence-free basis functions for surface integration
+   /// Number of divergence-free basis functions for surface integration.
    int nBasis;
-   /// @brief Number of basis functions for volume integration
+   /// Number of basis functions for volume integration.
    int nBasisVolume;
-   /// @brief IntegrationRule representing the reused IntegrationPoints
+   /// IntegrationRule representing the reused IntegrationPoints.
    IntegrationRule ir;
    /// Optional prescribed volume points supplied by the adapter backend.
    const IntegrationRule *fixed_points;
-   /// @brief SVD of the matrix for volumetric IntegrationRules
+   /// SVD of the matrix for volumetric IntegrationRules.
    DenseMatrixSVD* VolumeSVD;
-   /// @brief Array of face integration points
+   /// Array of face integration points
    Array<IntegrationPoint> FaceIP;
-   /// @brief Column-wise Matrix for the face quadrature weights
+   /// Column-wise Matrix for the face quadrature weights.
    DenseMatrix FaceWeights;
-   /// @brief Indicates the already computed face IntegrationRules
+   /// Indicates the already computed face IntegrationRules.
    Vector FaceWeightsComp;
 
-   /**
-    @brief Initialization for surface IntegrationRule
+   /** @brief Initialization for surface IntegrationRule
 
     Initialize the members for computation of surface IntegrationRule. This is
     called when the first IntegrationRule is computed or when Order or level-set
     change.
 
-    @param [in] order Order of the IntegrationRule
-    @param [in] Tr ElementTransformation to initialize the members with
-   */
+    @param [in] order Order of the IntegrationRule.
+    @param [in] Tr ElementTransformation to initialize the members with. */
    void InitSurface(int order, ElementTransformation& Tr);
 
-   /**
-    @brief Initialization for volume IntegrationRule
+   /** @brief Initialization for volume IntegrationRule
 
     Initialize the members for computation of surface IntegrationRule. This is
     called when the first IntegrationRule is computed or when Order or level-set
     change.
 
-    @param [in] order Order of the IntegrationRule
-    @param [in] Tr ElementTransformation to initialize the members with
-   */
+    @param [in] order Order of the IntegrationRule.
+    @param [in] Tr ElementTransformation to initialize the members with. */
    void InitVolume(int order, ElementTransformation& Tr);
 
-   /// @brief Initialize the MomentFittingIntRules
+   /// Initialize the MomentFittingIntRules.
    void Init(int order) { Order = order; FaceWeightsComp = 0.; }
 
    real_t Eval(ElementTransformation &transformation,
@@ -99,108 +95,94 @@ protected:
                      const IntegrationPoint &point, Vector &gradient) const;
    real_t Bisect(ElementTransformation &transformation) const;
 
-   /// @brief Clear stored data of the MomentFittingIntRules
+   /// Clear stored data of the MomentFittingIntRules.
    void Clear();
 
-   /**
-    @brief Compute the IntegrationRules on the faces
+   /** @brief Compute the IntegrationRules on the faces.
 
     Compute the IntegrationRules on the (cut) faces of an element. These will
     be saved and reused if possible.
 
     @param [in] Tr ElementTransformation of the element the IntegrationRules on
-   the faces are computed
-   */
+    the faces are computed. */
    void ComputeFaceWeights(ElementTransformation& Tr);
 
-   /**
-    @brief Compute 1D quadrature weights
+   /** @brief Compute 1D quadrature weights.
 
     Compute the quadrature weights for the 1D surface quadrature rule.
 
-    @param [in] Tr ElementTransformation of the current element
-    */
+    @param [in] Tr ElementTransformation of the current element. */
    void ComputeSurfaceWeights1D(ElementTransformation& Tr);
 
-   /**
-    @brief Compute the 1D quadrature weights
+   /** @brief Compute the 1D quadrature weights,
 
     Compute the 1D quadrature weights for the volumetric subdomain quadrature
     rule.
 
-    @param [in] Tr ElementTransformation of the current element
-    */
+    @param [in] Tr ElementTransformation of the current element. */
    void ComputeVolumeWeights1D(ElementTransformation& Tr);
 
-   /**
-    @brief Compute 2D quadrature weights
+   /** @brief Compute 2D quadrature weights
 
     Compute the quadrature weights for the 2D surface quadrature rule by means
     of moment-fitting. To construct the quadrature rule, special integrals are
     reduced to integrals over the edges of the subcell where the level-set is
     positive.
 
-    @param [in] Tr ElementTransformation of the current element
-    */
+    @param [in] Tr ElementTransformation of the current element. */
    void ComputeSurfaceWeights2D(ElementTransformation& Tr);
 
-   /**
-    @brief Compute the 2D quadrature weights
+   /** @brief Compute the 2D quadrature weights.
 
     Compute the 2D quadrature weights for the volumetric subdomain quadrature
     rule by means of moment-fitting. To construct the quadrature rule, special
     integrals are reduced to integrals over the boundary of the subcell where
     the level-set is positive.
 
-    @param [in] Tr ElementTransformation of the current element
-    @param [in] sir corresponding IntegrationRule on surface
-    */
+    @param [in] Tr ElementTransformation of the current element.
+    @param [in] sir corresponding IntegrationRule on surface. */
    void ComputeVolumeWeights2D(ElementTransformation& Tr,
                                const IntegrationRule* sir);
 
-   /**
-    @brief Compute 2D quadrature weights
+   /** @brief Compute 2D quadrature weights.
 
     Compute the quadrature weights for the 3D surface quadrature rule by means
     of moment-fitting. To construct the quadrature rule, special integrals are
     reduced to integrals over the edges of the subcell where the level-set is
     positive.
 
-    @param [in] Tr ElementTransformation of the current element
-    */
+    @param [in] Tr ElementTransformation of the current element. */
    void ComputeSurfaceWeights3D(ElementTransformation& Tr);
 
 
-   /**
-    @brief Compute the 3D quadrature weights
+   /** @brief Compute the 3D quadrature weights.
 
     Compute the 3D quadrature weights for the volumetric subdomain quadrature
     rule by means of moment-fitting. To construct the quadrature rule, special
     integrals are reduced to integrals over the boundary of the subcell where
     the level-set is positive.
 
-    @param [in] Tr ElementTransformation of the current element
-    @param [in] sir corresponding IntegrationRule on surface
-    */
+    @param [in] Tr ElementTransformation of the current element.
+    @param [in] sir corresponding IntegrationRule on surface. */
    void ComputeVolumeWeights3D(ElementTransformation& Tr,
                                const IntegrationRule* sir);
 
-   /// @brief A divergence free basis on the element [-1,1]^2
+   /// A divergence free basis on the element [-1,1]^2.
    void DivFreeBasis2D(const IntegrationPoint& ip, DenseMatrix& shape);
-   /// @brief A orthogonalized divergence free basis on the element [-1,1]^2
+   /// A orthogonalized divergence free basis on the element [-1,1]^2.
    void OrthoBasis2D(const IntegrationPoint& ip, DenseMatrix& shape);
-   /// @brief A orthogonalized divergence free basis on the element [-1,1]^3
+   /// A orthogonalized divergence free basis on the element [-1,1]^3.
    void OrthoBasis3D(const IntegrationPoint& ip, DenseMatrix& shape);
-   /// @brief A step of the modified Gram-Schmidt algorithm
+   /// A step of the modified Gram-Schmidt algorithm.
    void mGSStep(DenseMatrix& shape, DenseTensor& shapeMFN, int step);
 
-   /// @brief Monomial basis on the element [-1,1]^2
+   /// Monomial basis on the element [-1,1]^2.
    void Basis2D(const IntegrationPoint& ip, Vector& shape);
-   /// @brief Antiderivatives of the monomial basis on the element [-1,1]^2
+   /// Antiderivatives of the monomial basis on the element [-1,1]^2.
    void BasisAD2D(const IntegrationPoint& ip, DenseMatrix& shape);
-   /// @brief Monomial basis on the element [-1,1]^3
+   /// Monomial basis on the element [-1,1]^3.
    void Basis3D(const IntegrationPoint& ip, Vector& shape);
-   /// @brief Antiderivatives of the monomial basis on the element [-1,1]^3
+   /// Antiderivatives of the monomial basis on the element [-1,1]^3.
    void BasisAD3D(const IntegrationPoint& ip, DenseMatrix& shape);
 
 public:
@@ -224,35 +206,30 @@ public:
       FaceWeightsComp.SetSize(1);
    }
 
-   /**
-    @brief Construct a cut-surface IntegrationRule.
+   /** @brief Construct a cut-surface IntegrationRule.
 
     Construct an IntegrationRule to integrate on the surface given by the
     already specified level set function, for the element given by @a Tr.
 
     @param [in]  Tr     Specifies the IntegrationRule's associated mesh element.
-    @param [out] result IntegrationRule on the cut-surface
-   */
+    @param [out] result IntegrationRule on the cut-surface. */
    void GetSurfaceIntegrationRule(ElementTransformation& Tr,
                                   IntegrationRule& result);
 
-   /**
-    @brief Construct a cut-volume IntegrationRule.
+   /** @brief Construct a cut-volume IntegrationRule.
 
     Construct an IntegrationRule to integrate in the subdomain given by the
     positive values of the already specified level set function, for the element
     given by @a Tr.
 
     @param [in]  Tr     Specifies the IntegrationRule's associated mesh element.
-    @param [out] result IntegrationRule for the cut-volume
+    @param [out] result IntegrationRule for the cut-volume.
     @param [in]  sir    Corresponding IntegrationRule for the surface, which can
-                        be used to avoid computations.
-   */
+                        be used to avoid computations. */
    void GetVolumeIntegrationRule(ElementTransformation& Tr,
                                  IntegrationRule& result,
                                  const IntegrationRule* sir = nullptr);
 
-   /// @brief Destructor of MomentFittingIntRules
    ~MomentFittingIntRules() { delete VolumeSVD; }
 };
 
@@ -261,7 +238,7 @@ public:
 namespace DivFreeBasis
 {
 
-/// @brief 3 dimensional divergence free basis functions on [-1,1]^3
+/// 3 dimensional divergence free basis functions on [-1,1]^3.
 inline void GetDivFree3DBasis(const Vector& X, DenseMatrix& shape, int Order)
 {
    int nBasis;
