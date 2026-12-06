@@ -80,11 +80,14 @@ struct LinearOutcome
 /// @a integ_thread_safe makes the caller's promise, which is what licenses
 /// the threaded element loop in MixedSystemForm::ReconstructFluxAndPot(); it is
 /// inert on every other loop here, all of which are already covered.
-/// @a reconstruct additionally runs that post-processing.
+/// @a reconstruct additionally runs that post-processing. @a ess_flux makes
+/// the flux essential on boundary attributes 1 and 2 (RT only; an L2 flux has
+/// no boundary dofs), so that Init()'s essential marks are not all zero.
 LinearOutcome Assemble(Mesh &mesh, int order, Form form,
                        MixedSystemHybridization::AssemblyMode mode,
                        bool integ_thread_safe = false,
-                       bool reconstruct = false)
+                       bool reconstruct = false,
+                       bool ess_flux = false)
 {
    const int dim = mesh.Dimension();
 
@@ -144,6 +147,13 @@ LinearOutcome Assemble(Mesh &mesh, int order, Form form,
                                                           gcoeff));
 
    Array<int> ess_flux_tdofs;
+   if (ess_flux)
+   {
+      Array<int> ess_bdr(mesh.bdr_attributes.Max());
+      ess_bdr = 0;
+      ess_bdr[0] = ess_bdr[1] = 1;
+      fes_u.GetEssentialTrueDofs(ess_bdr, ess_flux_tdofs);
+   }
    DG_Interface_FECollection trace_coll(order, dim);
    FiniteElementSpace fes_t(&mesh, &trace_coll);
 
@@ -597,6 +607,11 @@ TEST_CASE("A threaded constraint assembly is bit-for-bit the serial one",
    //
    // Equality, not a tolerance: each face writes only its own block of C and
    // computes it alone, so there is nothing to reassociate.
+   //
+   // The same default mode threads the rest of Init() -- the per-element
+   // sizes, the essential marks and the zero-fills of the local blocks -- so
+   // the RT arm runs once more with essential flux dofs, which is what makes
+   // the marks other than zero.
 #if defined(MFEM_USE_OPENMP) && defined(MFEM_THREAD_SAFE)
    const MKLPinnedToOneThread mkl_pinned;
    const int saved_threads = omp_get_max_threads();
@@ -610,8 +625,10 @@ TEST_CASE("A threaded constraint assembly is bit-for-bit the serial one",
       ~DefaultMode() { MixedSystemHybridization::SetDefaultAssemblyMode(saved); }
    };
 
-   for (Form form : {Form::RT, Form::DG})
+   for (int arm : {0, 1, 2})
    {
+      const Form form = (arm == 2) ? Form::DG : Form::RT;
+      const bool ess_flux = (arm == 1);
       for (int order : {1, 2})
       {
          // Triangles, because that is the configuration measured (meq's
@@ -621,12 +638,13 @@ TEST_CASE("A threaded constraint assembly is bit-for-bit the serial one",
 
          for (Mesh *mesh : {&tri, &quad})
          {
-            CAPTURE(int(form), order, mesh->GetElementType(0));
+            CAPTURE(int(form), ess_flux, order, mesh->GetElementType(0));
 
             omp_set_num_threads(1);
             const LinearOutcome ref = Assemble(
                                          *mesh, order, form,
-                                         MixedSystemHybridization::AssemblyMode::Serial);
+                                         MixedSystemHybridization::AssemblyMode::Serial,
+                                         false, false, ess_flux);
 
             for (int nt : {1, 2, 4, 8})
             {
@@ -637,7 +655,8 @@ TEST_CASE("A threaded constraint assembly is bit-for-bit the serial one",
                   const DefaultMode threaded_init(
                      MixedSystemHybridization::AssemblyMode::Threaded);
                   got = Assemble(*mesh, order, form,
-                                 MixedSystemHybridization::AssemblyMode::Serial);
+                                 MixedSystemHybridization::AssemblyMode::Serial,
+                                 false, false, ess_flux);
                }
                RequireIdentical(ref.H, got.H);
                RequireSameVector(ref.rhs, got.rhs, "reduced rhs");
