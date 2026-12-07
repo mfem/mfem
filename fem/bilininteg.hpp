@@ -668,7 +668,7 @@ public:
 
    /// Constructor (compounded integrators)
    template<int N>
-   VectorBlockDiagonalIntegrator(BilinearFormIntegrator *integs_[N])
+   VectorBlockDiagonalIntegrator(BilinearFormIntegrator *(&integs_)[N])
       : numBlocks(N)
    {
       integs.reserve(numBlocks);
