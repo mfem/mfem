@@ -457,6 +457,7 @@ miniapps/hdg/panisodiff*.mesh
 miniapps/hdg/PAnisodiff*
 miniapps/hdg/pconvdiff*.mesh
 miniapps/hdg/PConvdiff*
+miniapps/hdg/ParaView
 
 miniapps/hdiv-linear-solver/darcy
 miniapps/hdiv-linear-solver/grad_div
