@@ -252,17 +252,8 @@ else
    MFEM_DATA_FLAG = --data $(MFEM_DIR)/../data
 endif
 
-# In MPI builds, some serial unit tests initialize MPI (debug_device_tests, and
-# the GSLIB tests through FindPointsGSLIB), so start them with the MPI launcher.
-# Running them directly can fail, e.g. inside an srun step using PMI2, when an
-# earlier test already initialized MPI the same way.
-ifeq ($(MFEM_USE_MPI),YES)
-   RUN_MPI_SER = $(MFEM_MPIEXEC) $(MFEM_MPIEXEC_NP) 1
-else
-   RUN_MPI_SER =
-endif
 %-test-seq: %
-	@$(call mfem-test,$<, $(RUN_MPI_SER), Unit tests,$(MFEM_DATA_FLAG),SKIP-NO-VIS)
+	@$(call mfem-test,$<,, Unit tests,$(MFEM_DATA_FLAG),SKIP-NO-VIS)
 
 ceed_tests-test-seq: ceed_tests
 	@$(call mfem-test,$<,, CEED Unit tests (cpu),--device ceed-cpu $(MFEM_DATA_FLAG),SKIP-NO-VIS)
@@ -276,6 +267,14 @@ RUN_MPI = $(MFEM_MPIEXEC) $(MFEM_MPIEXEC_NP)
 %-test-par: %
 	@$(call mfem-test,$<, $(RUN_MPI) 1, Parallel unit tests,$(MFEM_DATA_FLAG),SKIP-NO-VIS)
 	@$(call mfem-test,$<, $(RUN_MPI) $(MFEM_MPI_NP), Parallel unit tests,$(MFEM_DATA_FLAG),SKIP-NO-VIS)
+
+# With MPI, debug_device_tests calls Mpi::Init(), so it has to be started by the
+# MPI launcher. Running it directly can fail, e.g. inside an srun step using
+# PMI2, if an earlier test already initialized MPI the same way.
+ifeq ($(MFEM_USE_MPI),YES)
+debug_device_tests-test-seq: debug_device_tests
+	@$(call mfem-test,$<, $(RUN_MPI) 1, Unit tests,$(MFEM_DATA_FLAG),SKIP-NO-VIS)
+endif
 
 # Generate an error message if the MFEM library is not built and exit
 $(MFEM_LIB_FILE):
