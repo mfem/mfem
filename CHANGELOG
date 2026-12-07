@@ -18,6 +18,10 @@ GPU computing
 
 - Fixed RAJA CUDA/HIP element coverage when using a smaller fixed launch grid.
 
+- Fixed a crash on the debug device with hypre built without GPU support:
+  HypreParVector wrapped the host data of hypre as debug host memory, so that
+  a device access could protect unrelated data on the same host page.
+
 - Fixed the Umpire device memory types, which allocated on the device 0 when
   the configured device was another one.
 
@@ -41,6 +45,9 @@ Discretization improvements
 - Added class VectorQuadratureSpace that represents a vector (multi-component)
   version of the scalar (single-component) class QuadratureSpaceBase.
 
+- Fixed the assembly of vector delta coefficients in LinearForm with high order
+  Nedelec spaces.
+
 - Added BlockNonlinearForm::GetGradient(x, mask) and its parallel version, which
   assemble only the gradient blocks selected by a 2D mask. The integrators
   receive the request through BlockNonlinearFormIntegrator::
@@ -61,6 +68,11 @@ Meshing improvements
   refined on one side only: on parallel meshes, the edges on the unrefined side
   of essential boundaries were not essential, and on serial meshes, those of
   all interior boundaries were.
+- Fixed deadlocks and corrupted face neighbor data in
+  ParMesh::ExchangeFaceNbrData on 3D parallel non-conforming meshes where only
+  some ranks have face neighbors with triangular faces. The face neighbor
+  orientations are now exchanged on all 3D non-conforming meshes, so, as for
+  conforming meshes, ExchangeFaceNbrData must be called on all ranks.
 
 - NURBS mesh HDF5 file I/O is now supported, by using mesh-explorer (option 'S')
   or Mesh::SaveNURBSHDF5 for writing and the usual Mesh constructors or loaders
@@ -116,6 +128,13 @@ Miscellaneous
 
 - Removed the SidreDataCollection class from MFEM in favor of the
   MFEMSidreDataCollection class in the Axom library (https://github.com/llnl/axom).
+
+- Fixed the copy constructor of ComplexGridFunction and ParComplexGridFunction.
+  The implicitly generated one shared the real and imaginary part objects with
+  the original, so writing to either object changed both and the destructors
+  deleted the same two GridFunction objects. ParComplexGridFunction also gained
+  the copy assignment operator and the Vector assignment operator that
+  ComplexGridFunction already has.
 
 - Added DenseMatrixStack for storing stacks of dense matrices with
   layer-specific dimensions, including rectangular local operators.
