@@ -742,12 +742,36 @@ void ParMixedBilinearForm::AssembleSharedFaces(int skip_zeros)
 
       if (trace_face_integs.Size() > 0)
       {
-         trial_pfes->GetFaceVDofs(T->ElementNo, tr_face_vdofs);
+         const int face = pmesh->GetSharedFace(i);
+         const FiniteElement *tr_face_fe;
+         if (face < pmesh->GetNumFaces())
+         {
+            tr_face_fe = trial_pfes->GetFaceElement(face);
+            trial_pfes->GetFaceVDofs(face, tr_face_vdofs);
+         }
+         else
+         {
+            // ghost (slave) face of a non-conforming mesh, the trace dofs are
+            // owned by the face neighbor and stored in the extra columns
+            tr_face_fe = trial_pfes->GetFaceNbrFaceFE(face);
+            trial_pfes->GetFaceNbrFaceVDofs(face, tr_face_vdofs);
+            for (int j = 0; j < tr_face_vdofs.Size(); j++)
+            {
+               if (tr_face_vdofs[j] >= 0)
+               {
+                  tr_face_vdofs[j] += width;
+               }
+               else
+               {
+                  tr_face_vdofs[j] -= width;
+               }
+            }
+         }
 
          for (int k = 0; k < trace_face_integs.Size(); k++)
          {
             trace_face_integs[k]->
-            AssembleFaceMatrix(*trial_pfes->GetFaceElement(T->ElementNo),
+            AssembleFaceMatrix(*tr_face_fe,
                                *test_pfes->GetFE(T->Elem1No),
                                *test_pfes->GetFaceNbrFE(Elem2NbrNo),
                                *T, elemmat);
@@ -766,16 +790,16 @@ void ParMixedBilinearForm::AssembleSharedFaces(int skip_zeros)
 
 void ParMixedBilinearForm::Assemble(int skip_zeros)
 {
-   if (interior_face_integs.Size())
+   // note: trace dofs on ghost faces of non-conforming meshes are owned by the
+   // face neighbors
+   if (interior_face_integs.Size() ||
+       (trace_face_integs.Size() && trial_pfes->Nonconforming()))
    {
       trial_pfes->ExchangeFaceNbrData();
       test_pfes->ExchangeFaceNbrData();
       if (!ext && mat == NULL) { pAllocMat(); }
    }
-
-   // note: the trace face case must follow the interior face one as the
-   // allocated matrix can be smaller in this case
-   if (trace_face_integs.Size())
+   else if (trace_face_integs.Size())
    {
       test_pfes->ExchangeFaceNbrData();
       if (!ext && mat == NULL) { pAllocMat(false); }
@@ -817,8 +841,9 @@ void ParMixedBilinearForm::ParallelAssemble(OperatorHandle &A,
 
    OperatorHandle dA(A.Type()), hdA;
 
-   if (interior_face_integs.Size() == 0 && (trace_face_integs.Size() == 0
-                                            || keep_nbr_block == false))
+   if (interior_face_integs.Size() == 0 &&
+       (trace_face_integs.Size() == 0 || (keep_nbr_block == false &&
+                                          !trial_pfes->Nonconforming())))
    {
       // construct the rectangular block-diagonal matrix dA
       dA.MakeRectangularBlockDiag(trial_pfes->GetComm(),
