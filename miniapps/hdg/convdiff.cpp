@@ -439,7 +439,8 @@ int main(int argc, char *argv[])
    //    heat flux or discontinuous Galerkin alternatively. The temperature is
    //    always discretized by discontinuous Galerkin elements.
    unique_ptr<FiniteElementCollection> V_coll; // Heat flux FE collection
-   unique_ptr<FiniteElementCollection> V_coll_dg; // DG heat flux FE colection
+   unique_ptr<FiniteElementCollection> V_coll_dg,
+              V_coll_dgs; // proxy DG heat flux FE collection
    if (dg)
    {
       // In the case of LDG formulation, we chose a closed basis as it
@@ -454,6 +455,10 @@ int main(int argc, char *argv[])
       // for visualization with an older version of GLVIs without support of
       // this element family.
       V_coll_dg = make_unique<L2_FECollection>(order+1, dim);
+      if (reconstruct)
+      {
+         V_coll_dgs = make_unique<L2_FECollection>(order+2, dim);
+      }
    }
    else
    {
@@ -468,6 +473,8 @@ int main(int argc, char *argv[])
                                                   (dg)?(dim):(1));
    auto V_space_dg = (V_coll_dg)?(make_unique<FiniteElementSpace>(
                                      &mesh, V_coll_dg.get(), dim)):(nullptr);
+   auto V_space_dgs = (V_coll_dgs)?(make_unique<FiniteElementSpace>(
+                                       &mesh, V_coll_dgs.get(), dim)):(nullptr);
    // Temperature FE space
    auto W_space = make_unique<FiniteElementSpace>(&mesh, W_coll.get());
 
@@ -1064,6 +1071,8 @@ int main(int argc, char *argv[])
          cout << "|| t_h - t_ex || / || t_ex || = " << err_t / norm_t << "\n";
       }
 
+      // (Reconstruct super-convergent quantities)
+
       if (reconstruct)
       {
          mixed_system->Reconstruct(x, x.GetBlock(2), qt_h, q_hs, t_hs, tr_hs);
@@ -1078,7 +1087,7 @@ int main(int argc, char *argv[])
 
       // 16. Project the fluxes
 
-      GridFunction q_vh;
+      GridFunction q_vh, q_vhs;
 
       if (V_space_dg)
       {
@@ -1089,6 +1098,20 @@ int main(int argc, char *argv[])
       else
       {
          q_vh.MakeRef(V_space.get(), q_h, 0);
+      }
+
+      if (reconstruct)
+      {
+         if (V_space_dgs)
+         {
+            VectorGridFunctionCoefficient coeff(&q_hs);
+            q_vhs.SetSpace(V_space_dgs.get());
+            q_vhs.ProjectCoefficient(coeff);
+         }
+         else
+         {
+            q_vhs.MakeRef(q_hs.FESpace(), q_hs, 0);
+         }
       }
 
       // 17. Project the analytic solution
@@ -1139,6 +1162,25 @@ int main(int argc, char *argv[])
          ofstream t_ofs(ss.str());
          t_ofs.precision(8);
          t_h.Save(t_ofs);
+
+         if (reconstruct)
+         {
+            ss.str("");
+            ss << "sol_qs";
+            if (btime) { ss << "_" << ti; }
+            ss << ".gf";
+            ofstream qs_ofs(ss.str());
+            qs_ofs.precision(8);
+            q_vhs.Save(qs_ofs);
+
+            ss.str("");
+            ss << "sol_ts";
+            if (btime) { ss << "_" << ti; }
+            ss << ".gf";
+            ofstream ts_ofs(ss.str());
+            ts_ofs.precision(8);
+            t_hs.Save(ts_ofs);
+         }
       }
 
       // 19. Save data in the VisIt format
@@ -1149,6 +1191,11 @@ int main(int argc, char *argv[])
          {
             visit_dc.RegisterField("heat flux", &q_vh);
             visit_dc.RegisterField("temperature", &t_h);
+            if (reconstruct)
+            {
+               visit_dc.RegisterField("recon. heat flux", &q_vhs);
+               visit_dc.RegisterField("recon. temperature", &t_hs);
+            }
             if (analytic)
             {
                visit_dc.RegisterField("heat flux analytic", &q_a);
@@ -1172,6 +1219,11 @@ int main(int argc, char *argv[])
             paraview_dc.SetHighOrderOutput(true);
             paraview_dc.RegisterField("heat flux",&q_vh);
             paraview_dc.RegisterField("temperature",&t_h);
+            if (reconstruct)
+            {
+               paraview_dc.RegisterField("recon. heat flux", &q_vhs);
+               paraview_dc.RegisterField("recon. temperature", &t_hs);
+            }
             if (analytic)
             {
                paraview_dc.RegisterField("heat flux analytic", &q_a);
@@ -1193,7 +1245,7 @@ int main(int argc, char *argv[])
          {
             static socketstream qt_sock, qs_sock, ts_sock;
             VisualizeField(qt_sock, qt_h, "Total flux", ti);
-            VisualizeField(qs_sock, q_hs, "Recon. flux", ti);
+            VisualizeField(qs_sock, q_vhs, "Recon. heat flux", ti);
             VisualizeField(ts_sock, t_hs, "Recon. temperature", ti);
          }
          if (analytic)
