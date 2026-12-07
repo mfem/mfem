@@ -325,7 +325,7 @@ int main(int argc, char *argv[])
    OperatorPtr A;
    Vector B;
    x = 0.;
-   mixed_system.FormLinearSystem(ess_flux_tdofs_list, x, A, X, B, true);
+   mixed_system.FormLinearSystem(ess_flux_tdofs_list, x, A, X, B);
 
    chrono.Stop();
    std::cout << "Assembly took " << chrono.RealTime() << "s.\n";

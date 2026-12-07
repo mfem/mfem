@@ -747,13 +747,17 @@ void MixedSystemForm::FormLinearSystem(
             X_.SetSize(B_.Size());
             X_ = 0.0;
          }
-         else if (!copy_interior)
-         {
-            X_ = 0.0;
-         }
          else if (hybridization)
          {
             hybridization->EliminateTraceTrueDofsInRHS(X_, B_);
+            if (!copy_interior)
+            {
+               X_.SetSubVectorComplement(hybridization->GetEssentialTrueDofs(), 0.0);
+            }
+         }
+         else if (!copy_interior)
+         {
+            X_ = 0.0;
          }
       }
       else
@@ -798,13 +802,17 @@ void MixedSystemForm::FormLinearSystem(
             X_.SetSize(B_.Size());
             X_ = 0.0;
          }
-         else if (!copy_interior)
-         {
-            X_ = 0.0;
-         }
          else if (hybridization)
          {
             hybridization->EliminateTraceTrueDofsInRHS(X_, B_);
+            if (!copy_interior)
+            {
+               X_.SetSubVectorComplement(hybridization->GetEssentialTrueDofs(), 0.0);
+            }
+         }
+         else if (!copy_interior)
+         {
+            X_ = 0.0;
          }
       }
       else

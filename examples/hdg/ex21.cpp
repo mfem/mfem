@@ -265,8 +265,7 @@ int main(int argc, char *argv[])
       //     will be solved for true (unconstrained) DOFs only.
       SparseMatrix A;
       Vector B, X;
-      const int copy_interior = 1;
-      mixed_system.FormLinearSystem(ess_stress_tdofs_list, x, A, X, B, copy_interior);
+      mixed_system.FormLinearSystem(ess_stress_tdofs_list, x, A, X, B);
 
 #ifndef MFEM_USE_SUITESPARSE
       // 16. Define a simple symmetric Gauss-Seidel preconditioner and use it to
