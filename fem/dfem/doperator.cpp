@@ -593,6 +593,114 @@ void DifferentiableOperator::MultTranspose(
    if (lvector_mode) { detail::SyncLVectorAliasMemory(x, direction_l); }
 }
 
+void DifferentiableOperator::Assemble(
+   const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
+   Vector *const *g) const
+{
+   // Check that all derivatives are functional gradients.
+   for (size_t i = 0; i < n; i++)
+   {
+      MFEM_VERIFY(derivatives[i]->functional_gradient,
+                  derivatives[i]->name << " is not the gradient of a "
+                  "functional at a state");
+   }
+
+   // 1. Map each gradient slot to its owner. Gradients have no qp cache,
+   // slots only identify the per-gradient actions a fused action replaces.
+   std::vector<DerivativeOperator *> slot_owner = MapSlotOwners(derivatives, n);
+
+   // Fused action outputs, indexed by input field.
+   std::vector<Vector *> ye(infds.size(), nullptr);
+
+   // 2. Apply the actions one entity type at a time (Domain, Boundary)
+   for (size_t t = 0; t < detail::num_entity_types; t++)
+   {
+      // 2a. Zero the outputs of the gradients with actions on the entity
+      // type, skip it if there are none.
+      bool has_actions = false;
+      for (size_t i = 0; i < n; i++)
+      {
+         auto *k = derivatives[i]->AllIntegrators()[t];
+         if (k->callbacks.actions.empty()) { continue; }
+         has_actions = true;
+         k->ev.ZeroOutputs(derivatives[i]->outfds);
+      }
+      if (!has_actions) { continue; }
+
+      // 2b. Fused actions (only integrator with derivatives ALL requested)
+      const auto &cbs = AllIntegrators()[t]->callbacks;
+      for (size_t integ = 0; integ < cbs.fused_gradient_action.size(); integ++)
+      {
+         // The fused action writes all of its gradients, so unless all are
+         // requested, skip it: their slots keep their owners and 2c applies
+         // them one at a time.
+         const auto &slots = cbs.fused_cache_slots[integ];
+         const auto &fields = cbs.fused_gradient_fields[integ];
+         size_t num_requested = 0;
+         for (size_t slot : slots)
+         {
+            num_requested += slot_owner[slot] != nullptr;
+         }
+         if (num_requested < slots.size())
+         {
+            if (num_requested > 0)
+            {
+               // We don't support subsets of Derivatives requested for gradient
+               // so we fall back to assembling them one at a time.
+               MFEM_WARNING("only " << num_requested << " of the "
+                            << slots.size() << " gradients of an integrator "
+                            "are requested: they are assembled one at a time "
+                            "instead of by its fused action. Request all of "
+                            "them to fuse them.");
+            }
+            continue;
+         }
+
+         // The state is restricted by every gradient, read it from the first.
+         const std::vector<Vector *> &xe =
+            slot_owner[slots[0]]->AllIntegrators()[t]->ev.in_e;
+
+         // Point to the output E-vector of each gradient.
+         for (size_t d = 0; d < slots.size(); d++)
+         {
+            DerivativeOperator *owner = slot_owner[slots[d]];
+            ye[fields[d]] = owner->AllIntegrators()[t]->ev.out_e[0];
+            slot_owner[slots[d]] = nullptr;
+         }
+
+         cbs.fused_gradient_action[integ](xe, ye);
+      }
+
+      // 2c. Per-derivative actions of the slots no fused action applied
+      for (size_t i = 0; i < n; i++)
+      {
+         auto &d = *derivatives[i];
+         auto *k = d.AllIntegrators()[t];
+         const auto &callbacks = k->callbacks;
+         MFEM_ASSERT(callbacks.actions.size() == callbacks.cache_slots.size(),
+                     "internal error");
+         for (size_t j = 0; j < callbacks.actions.size(); j++)
+         {
+            if (slot_owner[callbacks.cache_slots[j]] == nullptr) { continue; }
+            callbacks.actions[j](k->ev.in_e, nullptr, k->ev.out_e,
+                                 d.qp_caches);
+         }
+      }
+   }
+
+   // 3. Sum the outputs of each gradient into its vector, as in
+   // DerivativeOperator::Assemble(Vector &).
+   for (size_t i = 0; i < n; i++)
+   {
+      const DerivativeOperator &d = *derivatives[i];
+      detail::TransposeOutputs(d.AllIntegrators(),
+                               &detail::DerivativeCallbacks::actions,
+                               d.outfds, d.daction_l);
+      prolongation_transpose(d.outfds[0], *d.daction_l[0], *g[i],
+                             d.lvector_mode);
+   }
+}
+
 bool DifferentiableOperator::HasSecondDerivative(size_t gradient_id,
                                                  size_t direction_id) const
 {

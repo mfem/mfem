@@ -289,14 +289,20 @@ struct OperatorCallbacks
 
    /// @name Fused callbacks
    /// Callbacks over all the derivatives of one integrator, one fused callback
-   /// per integrator. A transpose is empty if the integrator has none.
+   /// per integrator.
    ///@{
    std::vector<fused_derivative_setup_t> fused_derivative_setup;
    std::vector<fused_derivative_transpose_t> fused_derivative_transpose;
+   std::vector<action_t> fused_gradient_action; // fused grads, one rev mode
+   ///@}
 
-   /// The cache slots of the derivatives of the integrator, in the order of
-   /// its Derivatives<> list.
+   /// @name Fused callbacks data structures
+   ///@{
+   /// The cache slots of the derivatives of the integrator, of its fused
+   /// setup and transpose, or of its fused gradient action for a functional
    std::vector<std::vector<size_t>> fused_cache_slots;
+   /// input fields of the derivatives of each fused gradient action
+   std::vector<std::vector<size_t>> fused_gradient_fields;
    ///@}
 
    SecondDerivativeSetupMap second_derivative_setup;
@@ -1891,6 +1897,18 @@ public:
       MultTranspose(&derivatives[0], N, x, y);
    }
 
+   /// Collective Assemble(Vector &) of the gradients of a functional obtained
+   /// from GetDerivatives(), into the @a N vectors @a g.
+   /// @note The gradients of an integrator are computed fused when 
+   /// ALL the derivatives of its Derivatives<> are requested.
+   /// (reverse-mode action uses compile time activity list)
+   template <size_t N>
+   void Assemble(const std::array<std::shared_ptr<DerivativeOperator>, N>
+                 &derivatives, Vector *const (&g)[N]) const
+   {
+      Assemble(&derivatives[0], N, g);
+   }
+
    /// @brief Returns true if the second derivative block
    /// d/d(direction_id) grad_(gradient_id) has been registered, i.e. if it was
    /// requested through the SecondDerivatives of one of the integrators.
@@ -1978,6 +1996,11 @@ private:
    void MultTranspose(
       const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
       const MultiVector &x, MultiVector *const *y) const;
+
+   /// @brief DerivativeOperator::Assemble(Vector &) of the @a n functional
+   /// gradients @a derivatives into the @a n vectors @a g. 
+   void Assemble(const std::shared_ptr<DerivativeOperator> *derivatives,
+                 const size_t n, Vector *const *g) const;
 
    bool HasFunctionalIntegrator() const
    {
@@ -2645,6 +2668,10 @@ void DifferentiableOperator::AddIntegrator(
          // registered as an action, whatever the requested kernels.
          entity_callbacks.derivative_kernels[idx].push_back(
             DerivativeKernels::Action);
+         // The gradient has no qp cache, its slot only names its grad action of
+         // this integrator, see Assemble().
+         entity_callbacks.derivative_cache_slots[idx].push_back(
+            qp_cache_pool->AddSlot());
       }
       else
       {
@@ -2705,18 +2732,56 @@ void DifferentiableOperator::AddIntegrator(
       }
    };
 
-   // Only for non-functional output types, and more than one derivative
-   if constexpr (!check_if_functional_v<output_t> &&
-                 derivative_ids_t::size() > 1)
+   // Fused callbacks of an integrator with more than one derivative
+   if constexpr (derivative_ids_t::size() > 1)
    {
-      std::vector<size_t> ids;
-      for_constexpr_host([&](auto i) { ids.push_back(i); }, derivative_ids);
-      create_fused_callbacks(ids,
-                             entity_callbacks.fused_derivative_setup,
-                             entity_callbacks.fused_derivative_transpose,
-                             entity_callbacks.fused_cache_slots,
-                             entity_callbacks.derivative_cache_slots,
-                             ctx, qfunc, outputs);
+      if constexpr (check_if_functional_v<output_t>)
+      {
+         // Fused gradient of a functional, using one reverse-mode call 
+         // with all  derivative fields active, see Assemble()
+         using fused_activity_t =
+            decltype(make_dependency_tuple_ct<input_t>(derivative_ids));
+         auto fused_dqfunc = make_revdiff<fused_activity_t>(qfunc);
+         auto fused_outputs =
+            make_first_derivative_outputs<input_t>(derivative_ids);
+         create_descriptors_to_fields_map<entity_t>(infds, fused_outputs);
+
+         // The slots and fields of the gradients, in the order of the
+         // Derivatives<> list
+         std::vector<size_t> slots, fields;
+         for_constexpr_host([&](auto i)
+         {
+            slots.push_back(
+               entity_callbacks.derivative_cache_slots.at(i).back());
+            fields.push_back(FindIdx(i, infds));
+         }, derivative_ids);
+
+         // All the derivatives of a functional have the same union of fields.
+         IntegratorContext<entity_t> fused_ctx
+         {
+            mesh, num_entities, entities,
+            infds, infds, derivative_unionfds.at(to_array(derivative_ids)[0]),
+            integration_rule, in_qlayouts, out_qlayouts, orientation
+         };
+
+         entity_callbacks.fused_gradient_action.push_back(
+            MakeSharedCallback<action_t>(
+               backend_t::MakeAction(fused_ctx, fused_dqfunc, inputs,
+                                     fused_outputs)));
+         entity_callbacks.fused_cache_slots.push_back(slots);
+         entity_callbacks.fused_gradient_fields.push_back(fields);
+      }
+      else
+      {
+         std::vector<size_t> ids;
+         for_constexpr_host([&](auto i) { ids.push_back(i); }, derivative_ids);
+         create_fused_callbacks(ids,
+                                entity_callbacks.fused_derivative_setup,
+                                entity_callbacks.fused_derivative_transpose,
+                                entity_callbacks.fused_cache_slots,
+                                entity_callbacks.derivative_cache_slots,
+                                ctx, qfunc, outputs);
+      }
    }
 }
 
