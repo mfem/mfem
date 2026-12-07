@@ -1595,7 +1595,7 @@ Operator &BlockNonlinearForm::GetGradient(const Vector &x) const
 }
 
 Operator &BlockNonlinearForm::GetGradient(const Vector &x,
-                                         const Array2D<int> &mask) const
+                                          const Array2D<int> &mask) const
 {
    BlockVector bx(const_cast<Vector&>(x), block_trueOffsets);
    const BlockVector &pbx = Prolongate(bx);

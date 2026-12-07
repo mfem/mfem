@@ -602,7 +602,7 @@ BlockOperator & ParBlockNonlinearForm::GetGradient(const Vector &x) const
 }
 
 BlockOperator &ParBlockNonlinearForm::GetGradient(const Vector &x,
-                                                 const Array2D<int> &mask) const
+                                                  const Array2D<int> &mask) const
 {
    MFEM_VERIFY(mask.NumRows() == fes.Size() && mask.NumCols() == fes.Size(),
                "Gradient block mask must match number of fields");
