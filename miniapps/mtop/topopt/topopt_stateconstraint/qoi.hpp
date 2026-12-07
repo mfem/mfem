@@ -1,242 +1,106 @@
 #pragma once
 
+// Quantities of interest for the state-constraint drivers in this folder.
+// Sections: volume (shared), heat conduction (DiffuMaxTemp*), linear
+// elasticity (ElastMaxDisp*).  VolumeResidual is copied from
+// ../topopt_maxlen/qoi.hpp so this folder does not depend on topopt_maxlen.
+
 #include "mfem.hpp"
-#include <cmath>
-#include <memory>
 #include "../QuantityOfInterest.hpp"
+#include <cmath>
+#include <limits>
+#include <memory>
 
 using namespace std;
 using namespace mfem;
 
-
-// SIMP coefficient for thermal conductivity: k(rho~) = k_min + rho~^exponent (k_max - k_min).
-class SIMPCoefficient : public Coefficient
+class VolumeResidual : public QuantityOfInterest
 {
 protected:
-   GridFunction *rho_filter;
-   real_t k_min, k_max, exponent;
+    MPI_Comm comm;
+    ParFiniteElementSpace *fes;
+
+    Coefficient *rho_design;        // density entering the volume, e.g. H_d(rho~)
+    Coefficient *rho_design_grad;   // its derivative w.r.t. the field fes discretizes
+
+    real_t domain_volume = 0.0;
+    real_t Vstar = 0.0;
+
+    Array<int> attr_marker;      // empty => integrate over the whole mesh
+    bool       restricted = false;
+
+    void AddIntegrator(ParLinearForm &lf, Coefficient *cf)
+    {
+        if (restricted)
+        {
+            lf.AddDomainIntegrator(new DomainLFIntegrator(*cf), attr_marker);
+        }
+        else
+        {
+            lf.AddDomainIntegrator(new DomainLFIntegrator(*cf));
+        }
+    }
 
 public:
-   SIMPCoefficient(GridFunction *rho_filter_, real_t k_min_ = 1e-6,
-                   real_t k_max_ = 1.0, real_t exponent_ = 3.0)
-      : rho_filter(rho_filter_), k_min(k_min_), k_max(k_max_),
-        exponent(exponent_) { }
+    // elem_marker (optional): 1-based element-attribute marker restricting every
+    // integral (and hence Vstar) to the marked attributes.  Pass nullptr / an
+    // empty array to integrate over the whole mesh.
+    VolumeResidual(MPI_Comm comm_, ParFiniteElementSpace *fes_,
+                   Coefficient *rho_design_, Coefficient *rho_design_grad_,
+                   real_t vol_fraction, const Array<int> *elem_marker = nullptr)
+    : comm(comm_), fes(fes_), rho_design(rho_design_),
+      rho_design_grad(rho_design_grad_)
+    {
+        if (elem_marker && elem_marker->Size() > 0)
+        {
+            elem_marker->Copy(attr_marker);
+            restricted = true;
+        }
 
-   real_t Eval(ElementTransformation &T, const IntegrationPoint &ip) override
-   {
-      real_t val = std::max(real_t(0), std::min(real_t(1), rho_filter->GetValue(T, ip)));
-      return k_min + std::pow(val, exponent) * (k_max - k_min);
-   }
+        ConstantCoefficient one_cf(1.0);
+
+        ParLinearForm vol_form(fes);
+        AddIntegrator(vol_form, &one_cf);
+        vol_form.Assemble();
+        std::unique_ptr<HypreParVector> vol_w(vol_form.ParallelAssemble());
+
+        real_t loc = vol_w->Sum();
+        MPI_Allreduce(&loc, &domain_volume, 1, MPITypeMap<real_t>::mpi_type, MPI_SUM, comm);
+        Vstar = vol_fraction * domain_volume;
+    }
+    ~VolumeResidual() { }
+
+    // G = ∫ rho_design / Vstar   (∫ over the marked attributes when restricted)
+    real_t Eval() override
+    {
+        ParLinearForm lf(fes);
+        AddIntegrator(lf, rho_design);
+        lf.Assemble();
+        std::unique_ptr<HypreParVector> v(lf.ParallelAssemble());   // ∫ rho_design
+
+        real_t loc, val;
+        loc = v->Sum();
+        MPI_Allreduce(&loc, &val, 1, MPITypeMap<real_t>::mpi_type, MPI_SUM, comm);
+        return val / Vstar;
+    }
+
+    // dG/drho~ = (rho_design'(rho~), phi_i) / Vstar
+    void GetGrad(Vector &grad) override
+    {
+        ParLinearForm lf(fes);
+        AddIntegrator(lf, rho_design_grad);
+        lf.Assemble();
+        std::unique_ptr<HypreParVector> v(lf.ParallelAssemble());
+
+        grad = *v;
+        grad /= Vstar;
+    }
 };
 
-class SIMPGradCoefficient : public SIMPCoefficient
-{
-public:
-   using SIMPCoefficient::SIMPCoefficient;   // inherits members + constructor
 
-   real_t Eval(ElementTransformation &T, const IntegrationPoint &ip) override
-   {
-      real_t val = std::max(real_t(0), std::min(real_t(1), rho_filter->GetValue(T, ip)));
-      return exponent * std::pow(val, exponent - 1.0) * (k_max - k_min);
-   }
-};
-
-// |grad T|^2 coefficient.  Multiply by k(rho~) in the caller to get dissipation.
-class GradTNorm2Coefficient : public Coefficient
-{
-protected:
-   GridFunction *T = nullptr;
-   Vector gradT;
-
-public:
-   GradTNorm2Coefficient(GridFunction *T_) : T(T_)
-   {
-      MFEM_ASSERT(T, "temperature not set");
-   }
-
-   real_t Eval(ElementTransformation &Trans, const IntegrationPoint &ip) override
-   {
-      T->GetGradient(Trans, gradT);
-      return gradT * gradT;
-   }
-};
-
-// grad T . grad lambda coefficient.  Multiply by k'(rho~) in the caller to get
-// the adjoint sensitivity integrand  k'(rho~) grad T . grad lambda.
-class GradTGradLambdaCoefficient : public Coefficient
-{
-protected:
-   GridFunction *T, *lambda;
-   Vector gradT, gradL;
-
-public:
-   GradTGradLambdaCoefficient(GridFunction *T_, GridFunction *lambda_)
-      : T(T_), lambda(lambda_) { }
-
-   real_t Eval(ElementTransformation &Trans, const IntegrationPoint &ip) override
-   {
-      T->GetGradient(Trans, gradT);
-      lambda->GetGradient(Trans, gradL);
-      return gradT * gradL;
-   }
-};
-
-// Heat diffusion solver: -div(k(rho~) grad T) = q,  T = ess_value on the
-// essential boundary.  K(rho~) is symmetric, so the adjoint uses the same
-// matrix, AMG and PCG with homogeneous essential BC.
-//
-// Usage per design iteration:   Assemble();  FSolve();  [ASolve(rhs);]
-// Solve() = Assemble() + FSolve()  (kept for existing drivers).
-class DiffusionSolver
-{
-protected:
-   ParFiniteElementSpace *fes;
-   FiniteElementCollection *fec = nullptr;
-   bool own_fes = true;
-   Coefficient *kappa;        // SIMP conductivity k(rho~)   (not owned)
-   Coefficient *q = nullptr;  // heat source                 (not owned)
-   Array<int> ess_bdr;        // essential boundary marker
-   Array<int> ess_tdof_list;
-   real_t ess_value = 0.0;
-   ParGridFunction T;         // forward solution
-   ParGridFunction lambda;    // adjoint solution
-
-   // Assembled system for the current design (rebuilt by Assemble()).
-   std::unique_ptr<ParBilinearForm> a;
-   std::unique_ptr<ParLinearForm> b;
-   OperatorPtr A;
-   Vector B, X;
-   std::unique_ptr<HypreBoomerAMG> amg;
-   std::unique_ptr<HyprePCG> pcg;
-
-   void ClearSystem()
-   {
-      pcg.reset();  amg.reset();   // reference A, release first
-      A.Clear();
-      b.reset();  a.reset();       // a owns the HypreParMatrix behind A
-   }
-
-public:
-   DiffusionSolver(ParMesh *pmesh, int order, Coefficient &kappa_)
-      : kappa(&kappa_)
-   {
-      fec = new H1_FECollection(order, pmesh->Dimension());
-      fes = new ParFiniteElementSpace(pmesh, fec);
-      T.SetSpace(fes);       T = 0.0;
-      lambda.SetSpace(fes);  lambda = 0.0;
-      ess_bdr.SetSize(pmesh->bdr_attributes.Max());
-      ess_bdr = 0;
-   }
-
-   // Use an externally owned (scalar H1) state space.
-   DiffusionSolver(ParFiniteElementSpace &state_fes, Coefficient &kappa_)
-      : fes(&state_fes), own_fes(false), kappa(&kappa_)
-   {
-      T.SetSpace(fes);       T = 0.0;
-      lambda.SetSpace(fes);  lambda = 0.0;
-      ess_bdr.SetSize(fes->GetParMesh()->bdr_attributes.Max());
-      ess_bdr = 0;
-   }
-
-   ~DiffusionSolver()
-   {
-      ClearSystem();
-      if (own_fes) { delete fes; delete fec; }
-   }
-
-   void SetEssentialBC(int attr, real_t value)
-   {
-      ess_bdr[attr-1] = 1;
-      ess_value = value;
-   }
-
-   void SetHeatSource(Coefficient &q_) { q = &q_; }
-
-   // Assemble K(rho~) and q for the current design and set up AMG/PCG.
-   void Assemble()
-   {
-      MFEM_VERIFY(q, "heat source not set");
-      ClearSystem();
-      fes->GetEssentialTrueDofs(ess_bdr, ess_tdof_list);
-
-      a.reset(new ParBilinearForm(fes));
-      a->AddDomainIntegrator(new DiffusionIntegrator(*kappa));
-      a->Assemble();
-
-      b.reset(new ParLinearForm(fes));
-      b->AddDomainIntegrator(new DomainLFIntegrator(*q));
-      b->Assemble();
-
-      T = ess_value;
-      a->FormLinearSystem(ess_tdof_list, T, *b, A, X, B);
-
-      HypreParMatrix &Ah = *A.As<HypreParMatrix>();
-      amg.reset(new HypreBoomerAMG(Ah));
-      amg->SetPrintLevel(0);
-
-      pcg.reset(new HyprePCG(Ah));
-      pcg->SetTol(1e-12);
-      pcg->SetMaxIter(2000);
-      pcg->SetPrintLevel(0);
-      pcg->SetPreconditioner(*amg);
-   }
-
-   // Forward solve:  K T = q,  T = ess_value on the essential boundary.
-   void FSolve()
-   {
-      MFEM_VERIFY(pcg, "call Assemble() before FSolve()");
-      pcg->Mult(B, X);
-      a->RecoverFEMSolution(X, *b, T);
-   }
-
-   // Adjoint solve:  K lambda = rhs,  lambda = 0 on the essential boundary.
-   // rhs is a true-dof vector on GetFESpace(); its essential entries are
-   // ignored (set to zero).
-   void ASolve(const Vector &rhs)
-   {
-      MFEM_VERIFY(pcg, "call Assemble() before ASolve()");
-      MFEM_VERIFY(rhs.Size() == fes->GetTrueVSize(), "adjoint rhs size mismatch");
-      Vector R(rhs), L(rhs.Size());
-      R.SetSubVector(ess_tdof_list, 0.0);
-      L = 0.0;
-      pcg->Mult(R, L);
-      lambda.SetFromTrueDofs(L);
-   }
-
-   // Assemble and solve  -div(k(rho~) grad T) = q  for the current design.
-   void Solve() { Assemble(); FSolve(); }
-
-   ParGridFunction& GetTemperature() { return T; }
-   ParGridFunction& GetAdjoint() { return lambda; }
-   ParFiniteElementSpace* GetFESpace() { return fes; }
-   const Array<int>& GetEssentialTrueDofs() const { return ess_tdof_list; }
-};
-
-// Heat dissipation objective: J = ∫ k(rho~) |grad T|^2 dx
-class HeatObjective : public QuantityOfInterest
-{
-protected:
-   ParFiniteElementSpace *fes;
-   MPI_Comm comm;
-   Coefficient &integrand;   // caller owns; should evaluate k(rho~)|grad T|^2
-
-public:
-   HeatObjective(MPI_Comm comm_, ParFiniteElementSpace *fes_, Coefficient &integrand_)
-      : fes(fes_), comm(comm_), integrand(integrand_) { }
-
-   real_t Eval() override
-   {
-      ParLinearForm lf(fes);
-      lf.AddDomainIntegrator(new DomainLFIntegrator(integrand));
-      lf.Assemble();
-      std::unique_ptr<HypreParVector> v(lf.ParallelAssemble());
-
-      real_t loc, val;
-      loc = v->Sum();
-      MPI_Allreduce(&loc, &val, 1, MPITypeMap<real_t>::mpi_type, MPI_SUM, comm);
-      return val;
-   }
-};
+// ---------------------------------------------------------------------------
+// Heat conduction (DiffuMaxTemp*): max-temperature constraints
+// ---------------------------------------------------------------------------
 
 // Max-temperature slack residual
 //     G = 1/(2s) ||T - α||²_{L2(Ω)},    s = T_max² |Ω|,
@@ -555,4 +419,177 @@ public:
       MFEM_VERIFY(beta_hat > 0.0, "KS needs beta > 0");
       beta = beta_hat / T_max;
    }
+};
+
+// ---------------------------------------------------------------------------
+// Linear elasticity (ElastMaxDisp*): max-displacement constraint
+// ---------------------------------------------------------------------------
+
+// Nodal squared displacement magnitude
+//     w_j = |u(x_j)|² = Σ_k u_{k,j}²
+// as a true-dof vector on the scalar space that shares u's H1 collection.
+// u's space must be byNODES, so its true dofs are [u_1 | … | u_d], each block
+// laid out like the scalar space's true dofs:  u_{k,j} = u_tv[k*ms + j].
+inline void NodalDispNorm2(const Vector &u_tv, int dim, Vector &w)
+{
+    MFEM_VERIFY(u_tv.Size() % dim == 0, "displacement size is not a multiple of dim");
+    const int ms = u_tv.Size() / dim;
+    w.SetSize(ms);
+    w = 0.0;
+    for (int k = 0; k < dim; k++)
+    {
+        for (int j = 0; j < ms; j++)
+        {
+            w[j] += u_tv[k*ms + j] * u_tv[k*ms + j];
+        }
+    }
+}
+
+// Density-weighted max-displacement slack residual
+//     G = 1/(2s) ||w − α||²_{L2(Ω)},    s = u_max⁴ |Ω|,
+//     w_j = χ(ρ~_j) |u(x_j)|²,    χ(ρ~) = clip(ρ~, 0, 1)^q,
+// with α a slack field on the scalar space, bounded 0 ≤ α ≤ u_max².  G → 0
+// gives χ(ρ~_j) |u(x_j)|² ≤ u_max² at every node: |u| ≤ u_max in solid
+// (ρ~ = 1), no bound in void (ρ~ = 0).  q = 0 is the unweighted |u| ≤ u_max.
+//
+// ρ~ must be on a scalar H1 space with the same true-dof layout as α (same
+// order, same mesh), so ρ~_j is the filtered density at node x_j.
+//
+// With r = w − α and g = M r / s (M the true-dof scalar mass matrix), the
+// exact derivatives are
+//     dG/dα        = −g
+//     dG/du_{k,j}  = 2 χ(ρ~_j) u_{k,j} g_j
+//     ∂G/∂ρ~_j     = χ'(ρ~_j) |u(x_j)|² g_j    (direct term; add to the adjoint
+//                                               term before the backward filter)
+class MaxDispResidual : public QuantityOfInterest
+{
+protected:
+    MPI_Comm comm;
+    ParGridFunction *u, *alpha, *rho_filter;   // borrowed, live
+    real_t q;                                  // weight exponent, χ = ρ~^q
+    int dim;
+    std::unique_ptr<HypreParMatrix> M;         // scalar mass matrix (true dofs)
+    real_t scale;                              // s = u_max⁴ |Ω|
+    Vector u_tv;                               // true dofs of u
+    Vector n2, chi, dchi;                      // |u|², χ(ρ~), χ'(ρ~) at the nodes
+    Vector w, r, Mr;                           // w = χ |u|²,  r = w − α,  M r
+
+    void Update()
+    {
+        u->GetTrueDofs(u_tv);
+        NodalDispNorm2(u_tv, dim, n2);
+        const int ms = n2.Size();
+
+        Vector rf_tv;
+        rho_filter->GetTrueDofs(rf_tv);
+        chi.SetSize(ms);  dchi.SetSize(ms);
+        for (int j = 0; j < ms; j++)
+        {
+            const real_t t = rf_tv[j];
+            if (q == 0.0)      { chi[j] = 1.0; dchi[j] = 0.0; }
+            else if (t <= 0.0) { chi[j] = 0.0; dchi[j] = 0.0; }
+            else if (t >= 1.0) { chi[j] = 1.0; dchi[j] = 0.0; }
+            else
+            {
+                chi[j]  = std::pow(t, q);
+                dchi[j] = q * std::pow(t, q - 1.0);
+            }
+        }
+
+        Vector a_tv;
+        alpha->GetTrueDofs(a_tv);
+        w.SetSize(ms);
+        for (int j = 0; j < ms; j++) { w[j] = chi[j] * n2[j]; }
+        r = w;
+        r -= a_tv;
+        Mr.SetSize(ms);
+        M->Mult(r, Mr);
+    }
+
+    real_t GlobalMax(real_t loc) const
+    {
+        real_t glob;
+        MPI_Allreduce(&loc, &glob, 1, MPITypeMap<real_t>::mpi_type, MPI_MAX, comm);
+        return glob;
+    }
+
+public:
+    MaxDispResidual(ParGridFunction &u_, ParGridFunction &alpha_, real_t u_max,
+                    ParGridFunction *rho_filter_, real_t q_)
+    : comm(u_.ParFESpace()->GetComm()), u(&u_), alpha(&alpha_),
+      rho_filter(rho_filter_), q(q_), dim(u_.ParFESpace()->GetVDim())
+    {
+        ParFiniteElementSpace *ufes = u->ParFESpace();
+        ParFiniteElementSpace *sfes = alpha->ParFESpace();
+        ParFiniteElementSpace *rfes = rho_filter->ParFESpace();
+        MFEM_VERIFY(u_max > 0.0, "u_max must be > 0");
+        MFEM_VERIFY(q == 0.0 || q >= 1.0, "weight exponent must be 0 or >= 1");
+        MFEM_VERIFY(ufes->GetOrdering() == Ordering::byNODES,
+                    "displacement space must use Ordering::byNODES");
+        MFEM_VERIFY(sfes->GetVDim() == 1 &&
+                    ufes->GetTrueVSize() == dim * sfes->GetTrueVSize(),
+                    "u and alpha must share one H1 collection");
+        MFEM_VERIFY(rfes->GetVDim() == 1 &&
+                    rfes->GetFE(0)->GetOrder() == sfes->GetFE(0)->GetOrder() &&
+                    rfes->GetTrueVSize() == sfes->GetTrueVSize(),
+                    "rho~ must share alpha's true-dof layout");
+
+        ParBilinearForm m(sfes);
+        m.AddDomainIntegrator(new MassIntegrator);
+        m.Assemble();
+        m.Finalize();
+        M.reset(m.ParallelAssemble());
+
+        ConstantCoefficient one(1.0);
+        ParLinearForm vol(sfes);
+        vol.AddDomainIntegrator(new DomainLFIntegrator(one));
+        vol.Assemble();
+        std::unique_ptr<HypreParVector> v(vol.ParallelAssemble());
+        real_t loc = v->Sum(), domain_volume;
+        MPI_Allreduce(&loc, &domain_volume, 1, MPITypeMap<real_t>::mpi_type, MPI_SUM, comm);
+
+        scale = std::pow(u_max, 4) * domain_volume;
+    }
+
+    // G = 1/(2s) (w − α)ᵀ M (w − α)
+    real_t Eval() override
+    {
+        Update();
+        return 0.5 * InnerProduct(comm, r, Mr) / scale;
+    }
+
+    // dG/du (true dofs on u's space),  dG/dα (true dofs on α's space)
+    void GetGrad(Vector &dGdu, Vector &dGdalpha) override
+    {
+        Update();
+        const int ms = w.Size();
+        dGdu.SetSize(u_tv.Size());
+        for (int k = 0; k < dim; k++)
+        {
+            for (int j = 0; j < ms; j++)
+            {
+                dGdu[k*ms + j] = 2.0 * chi[j] * u_tv[k*ms + j] * Mr[j] / scale;
+            }
+        }
+        dGdalpha = Mr;
+        dGdalpha /= -scale;
+    }
+
+    // direct term ∂G/∂ρ~ = χ'(ρ~) |u|² M r / s  (true dofs on ρ~'s space)
+    void GetGradRhoFilter(Vector &dGdrf)
+    {
+        Update();
+        dGdrf.SetSize(w.Size());
+        for (int j = 0; j < w.Size(); j++) { dGdrf[j] = dchi[j] * n2[j] * Mr[j] / scale; }
+    }
+
+    // w = χ |u|² at the nodes (true dofs on α's space)
+    const Vector &GetWeightedNorm2() { Update(); return w; }
+
+    // max_j |u(x_j)| over all nodes (global)
+    real_t MaxDisp()
+    {
+        Update();
+        return std::sqrt(GlobalMax(n2.Size() > 0 ? n2.Max() : 0.0));
+    }
 };

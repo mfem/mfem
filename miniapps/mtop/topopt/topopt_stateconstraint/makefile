@@ -20,14 +20,14 @@ CONFIG_MK = $(or $(wildcard $(MFEM_BUILD_DIR)/config/config.mk),\
 MFEM_LIB_FILE = mfem_is_not_built
 -include $(CONFIG_MK)
 
-# Shared source lives in the parent topopt/ dir (and ../topopt_maxlen/qoi.hpp); compiled into a LOCAL object
+# Shared source lives in the mtop/ dir; compiled into LOCAL objects
 # (MMA_MFEM.o) so the link rule below doesn't reference a ../ object, which make
 # cannot build with a pattern rule.
 COMMON_OBJ = MMA_MFEM.o mtop_solvers.o pde_filter.o diffusion_mass_solver.o\
  linear_elasticity_solver.o
 
 SEQ_MINIAPPS = 
-PAR_MINIAPPS = DiffuMaxTemp DiffuMaxTemp_pnorm DiffuMaxTemp_ks DiffuTopOpt
+PAR_MINIAPPS = DiffuMaxTemp DiffuMaxTemp_pnorm DiffuMaxTemp_ks ElastMaxDisp
 ifeq ($(MFEM_USE_MPI),NO)
 #   MINIAPPS = $(SEQ_MINIAPPS)
 else
@@ -50,9 +50,6 @@ endif
 	$(MFEM_CXX) $(MFEM_FLAGS) -c $< -o $@
 
 all: $(MINIAPPS)
-
-# Header dependencies, so that editing a shared header rebuilds the drivers.
-$(addsuffix .o,$(PAR_MINIAPPS)): $(SRC)DiffuTopOpt.hpp $(SRC)../topopt_maxlen/qoi.hpp
 
 # Shared object compiled from the parent topopt/ dir.
 MMA_MFEM.o: $(SRC)../../mma/MMA_MFEM.cpp $(MFEM_LIB_FILE) $(CONFIG_MK)

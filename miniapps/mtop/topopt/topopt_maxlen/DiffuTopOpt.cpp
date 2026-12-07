@@ -5,7 +5,7 @@
 
 #include "mfem.hpp"
 #include "DiffuTopOpt.hpp"
-#include "../topopt_maxlen/qoi.hpp"
+#include "qoi.hpp"
 #include "../../mma/MMA_MFEM.hpp"
 #include "../../mtop_solvers.hpp"
 #include "../../diffusion_mass_solver.hpp"

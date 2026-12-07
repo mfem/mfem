@@ -18,8 +18,8 @@
 //              mpirun -np 8 ./DiffuMaxTemp_pnorm -p 4 -pmax 32 -pg 2 -pi 50 -ii 20
 
 #include "mfem.hpp"
-#include "DiffuTopOpt.hpp"
-#include "../topopt_maxlen/qoi.hpp"
+#include "DiffuStateConstraint.hpp"
+#include "qoi.hpp"
 #include "../../mma/MMA_MFEM.hpp"
 #include "../../diffusion_mass_solver.hpp"
 #include <memory>

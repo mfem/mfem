@@ -8,6 +8,7 @@ ElastTopOpt_ctpnorm
 ElastTopOpt_3d
 ElastTopOpt_3d_rhoonly
 ElastTopOpt_post
+DiffuTopOpt
 
 checkpoints*
 ParaView*

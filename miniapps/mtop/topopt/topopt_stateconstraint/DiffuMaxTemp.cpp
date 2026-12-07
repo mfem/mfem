@@ -11,8 +11,8 @@
 //              mpirun -np 8 ./DiffuMaxTemp -tmax 12 -mi 300
 
 #include "mfem.hpp"
-#include "DiffuTopOpt.hpp"
-#include "../topopt_maxlen/qoi.hpp"
+#include "DiffuStateConstraint.hpp"
+#include "qoi.hpp"
 #include "../../mma/MMA_MFEM.hpp"
 #include "../../diffusion_mass_solver.hpp"
 #include <memory>
@@ -54,7 +54,7 @@ int main(int argc, char *argv[])
 
     int    init_it   = 20;            // iterations before the first epsilon decay
     real_t decay     = 0.5;
-    real_t eps_floor = 1e-10;
+    real_t eps_floor = 1e-8;
     int    decay_int = 50;
 
     OptionsParser args(argc, argv);
