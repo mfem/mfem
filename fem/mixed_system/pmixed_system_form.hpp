@@ -190,7 +190,7 @@ public:
        @a x and all other entries are set to zero (@a copy_interior == 0) or
        copied from @a x (@a copy_interior != 0). For hybridization or
        reduction, the values of @a x are not used, but the initial guess can
-       be provided in @a X directly (with @a copy_interior == 0).
+       be provided in @a X directly (with @a copy_interior != 0).
 
        This method can be called multiple times (with the same @a ess_tdof_list
        array) to initialize different right-hand sides and boundary condition
