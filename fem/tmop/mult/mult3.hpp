@@ -39,6 +39,7 @@ public:
    {
       const mfem::TMOP_Integrator *ti = ker.ti;
       const real_t metric_normal = ti->metric_normal;
+      const bool integ_over_target = ti->integ_over_target;
       const int NE = ti->PA.ne, d1d = ti->PA.maps->ndof,
                 q1d = ti->PA.maps->nqpt;
 
@@ -71,7 +72,7 @@ public:
       {
          MFEM_SHARED real_t smem[MQ1][MQ1];
          MFEM_SHARED real_t sB[MD1][MQ1], sG[MD1][MQ1];
-         kernels::internal::vd_regs3d_t<3, 3, MQ1> r0, r1;
+         kernels::internal::m_regs3d_t<3, 3, MQ1> r0, r1;
 
          kernels::internal::LoadMatrix(D1D, Q1D, b, sB);
          kernels::internal::LoadMatrix(D1D, Q1D, g, sG);
@@ -86,7 +87,8 @@ public:
                MFEM_FOREACH_THREAD_DIRECT(qx, x, Q1D)
                {
                   const real_t *Jtr = &J(0, 0, qx, qy, qz, e);
-                  const real_t detJtr = kernels::Det<3>(Jtr);
+                  const real_t detJtr =
+                     integ_over_target ? kernels::Det<3>(Jtr) : 1.0;
                   const real_t m_coef =
                      const_m0 ? MC(0, 0, 0, 0) : MC(qx, qy, qz, e);
                   const real_t weight =
