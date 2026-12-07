@@ -75,7 +75,7 @@ void MixedSystemReduction::InitBD()
 void MixedSystemReduction::InitBFaces()
 {
    Mesh *mesh = fes_u.GetMesh();
-   const int num_faces = mesh->GetNumFaces();
+   const int num_faces = mesh->GetNumFacesWithGhost();
 
    // Define Bf_face_offsets and allocate Bf_face_data
    Bf_face_offsets.SetSize(num_faces+1);
@@ -84,7 +84,7 @@ void MixedSystemReduction::InitBFaces()
    {
       int el1, el2;
       mesh->GetFaceElements(f, &el1, &el2);
-      if (el2 < 0)
+      if (el1 < 0 || el2 < 0)
       {
          Bf_face_offsets[f+1] = 0;
          continue;
@@ -110,7 +110,7 @@ void MixedSystemReduction::InitBFaces()
 void MixedSystemReduction::InitDFaces()
 {
    Mesh *mesh = fes_u.GetMesh();
-   int num_faces = mesh->GetNumFaces();
+   const int num_faces = mesh->GetNumFacesWithGhost();
 
    // Define D_face_offsets and allocate D_face_data
    D_face_offsets.SetSize(num_faces+1);
@@ -119,7 +119,7 @@ void MixedSystemReduction::InitDFaces()
    {
       int el1, el2;
       mesh->GetFaceElements(f, &el1, &el2);
-      if (el2 < 0)
+      if (el1 < 0 || el2 < 0)
       {
          D_face_offsets[f+1] = 0;
          continue;
@@ -574,12 +574,13 @@ void MixedSystemFluxReduction::ComputeS()
 
    if (Bf_face_data.Size() || D_face_data.Size())
    {
-      const int nfaces = mesh->GetNumFaces();
+      const int nfaces = mesh->GetNumFacesWithGhost();
 
       for (int f = 0; f < nfaces; f++)
       {
          int el1, el2, inf1, inf2;
          mesh->GetFaceElements(f, &el1, &el2);
+         if (el1 < 0) { continue; } // unused ghost face
          mesh->GetFaceInfos(f, &inf1, &inf2);
          if (Parallel())
          {
