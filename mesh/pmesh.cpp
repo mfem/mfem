@@ -974,6 +974,9 @@ void ParMesh::Load(istream &input, int generate_edges, int refine,
       pncmesh->GetConformingSharedStructures(*this);
    }
 
+   // Assume FinalizeTopology() has been called in Loader
+   FinalizeParTopo();
+
    Finalize(refine, fix_orientation);
 
    EnsureParNodes();
@@ -1280,7 +1283,13 @@ void ParMesh::MakeRefined_(ParMesh &orig_mesh, int ref_factor, int ref_type)
 
          for (int f = 0; f < orig_nt; f++)
          {
-            rfes.GetSharedTriangleDofs(gr, f, rdofs);
+            // GetFaceDofs of the local face: GetSharedTriangleDofs composed
+            // with GetDofMap is not a geometric symmetry of the refined
+            // face at order 4 and above.
+            int l_face, ori;
+            orig_mesh.GroupTriangle(gr, f, l_face, ori);
+            rfes.GetFaceDofs(l_face, rdofs);
+            MFEM_CONTRACT_VAR(ori);
             MFEM_ASSERT(rdofs.Size() == RG.RefPts.Size(), "");
             // add the internal face 'rdofs' as shared vertices
             for (int j = rdofs.Size()-num_int_verts; j < rdofs.Size(); j++)
@@ -1402,6 +1411,7 @@ ParMesh ParMesh::MakeSimplicial(ParMesh &orig_mesh)
       vglobal[iv] = fes.GetGlobalTDofNumber(iv);
    }
    auto parent_elements = mesh.MakeSimplicial_(orig_mesh, vglobal);
+   mesh.ReduceMeshGen(); // Set the global element types, including on empty ranks.
 
    // count the number of entries in each row of group_s{vert,edge,face}
    mesh.group_svert.MakeI(mesh.GetNGroups()-1); // exclude the local group 0
@@ -2013,6 +2023,8 @@ void ParMesh::DeleteFaceNbrData()
    face_nbr_vertices.DeleteAll();
    send_face_nbr_elements.Clear();
    send_face_nbr_vertices.Clear();
+   face_nbr_el_to_face.reset();
+   face_nbr_el_ori.reset();
 }
 
 std::unique_ptr<ParGridFunction> ParMesh::GetJacobianDeterminantGF() const
@@ -3236,6 +3248,57 @@ int ParMesh::GetNFbyType(FaceType type) const
 {
    const_cast<ParMesh*>(this)->ExchangeFaceNbrData();
    return Mesh::GetNFbyType(type);
+}
+
+void ParMesh::GenerateBoundaryElements()
+{
+   MFEM_VERIFY(!pncmesh, "GenerateBoundaryElements() is not supported for "
+               "nonconforming meshes.");
+
+   for (auto &b : boundary)
+   {
+      FreeElement(b);
+   }
+
+   if (Dim == 3)
+   {
+      delete bel_to_edge;
+      bel_to_edge = NULL;
+   }
+
+   const Array<int> *s2l_face;
+   if (Dim == 1) { s2l_face = &svert_lvert; }
+   else if (Dim == 2) { s2l_face = &sedge_ledge; }
+   else { s2l_face = &sface_lface; }
+
+   // mark the shared local elements
+   const int nfaces = GetNumFaces();
+   Array<bool> l2s_marker(nfaces);
+   l2s_marker = false;
+   for (int l : *s2l_face) { l2s_marker[l] = true; }
+
+   // count the 'NumOfBdrElements'
+   NumOfBdrElements = 0;
+   for (int i = 0; i < nfaces; i++)
+   {
+      const auto &fi = faces_info[i];
+      if (fi.Elem2No < 0 && !l2s_marker[i])
+      { ++NumOfBdrElements; }
+   }
+
+   // Add the boundary elements
+   boundary.SetSize(NumOfBdrElements);
+   be_to_face.SetSize(NumOfBdrElements);
+   for (int i = 0, j = 0; i < nfaces; i++)
+   {
+      if (faces_info[i].Elem2No < 0 && !l2s_marker[i])
+      {
+         boundary[j] = faces[i]->Duplicate(this);
+         be_to_face[j++] = i;
+      }
+   }
+
+   // Note: in 3D, 'bel_to_edge' is destroyed but it's not updated.
 }
 
 // shift cyclically 3 integers a, b, c, so that the smallest of
@@ -6458,7 +6521,8 @@ void ParMesh::PrintInfo(std::ostream &os)
 {
    int i;
    DenseMatrix J(Dim);
-   real_t h_min, h_max, kappa_min, kappa_max, h, kappa;
+   real_t h_min = infinity(), h_max = -infinity(), h;
+   real_t kappa_min = infinity(), kappa_max = -infinity(), kappa;
 
    if (MyRank == 0)
    {
