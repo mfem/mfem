@@ -163,7 +163,9 @@ void MixedSystemOperator::SetupLinearSolver(real_t rtol_, real_t atol_,
       if (pmixed_system)
       {
          auto *amg = new HypreBoomerAMG();
+#if MFEM_HYPRE_VERSION >= 21800
          amg->SetAdvectiveOptions();
+#endif
          prec.reset(amg);
          prec_str = "HypreAMG";
       }
@@ -185,7 +187,9 @@ void MixedSystemOperator::SetupLinearSolver(real_t rtol_, real_t atol_,
       if (pmixed_system)
       {
          auto *amg = new HypreBoomerAMG();
+#if MFEM_HYPRE_VERSION >= 21800
          amg->SetAdvectiveOptions();
+#endif
          prec.reset(amg);
          prec_str = "HypreAMG";
       }
@@ -1084,7 +1088,9 @@ void MixedSystemOperator::SchurPreconditioner::ConstructPar(
 
       {
          auto *amg = new HypreBoomerAMG(*hS);
+#if MFEM_HYPRE_VERSION >= 21800
          amg->SetAdvectiveOptions();
+#endif
          amg->SetPrintLevel(0);
          invS = amg;
       }
