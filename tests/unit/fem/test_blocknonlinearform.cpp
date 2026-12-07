@@ -88,9 +88,34 @@ public:
    }
 };
 
-/// Gradient-only integrator on two scalar H1 fields (u,p) with state-dependent
-/// blocks: (0,0) = 3u^2, (0,1) = u, (1,0) = p, (1,1) = 1 (all times mass). It
-/// honors the block mask and counts how often each block was computed.
+/// Number of dofs of @a el1, plus those of @a el2 on an interior face.
+int FaceDofs(const FiniteElement &el1, const FiniteElement &el2,
+             const FaceElementTransformations &Tr)
+{
+   return el1.GetDof() + (Tr.Elem2No >= 0 ? el2.GetDof() : 0);
+}
+
+/// Shape functions of both elements of a face at the current integration
+/// point, stacked as [el1; el2] (el1 only on a boundary face).
+void FaceShape(const FiniteElement &el1, const FiniteElement &el2,
+               FaceElementTransformations &Tr, Vector &shape)
+{
+   const int n1 = el1.GetDof();
+   shape.SetSize(FaceDofs(el1, el2, Tr));
+   Vector shape1(shape.GetData(), n1);
+   el1.CalcShape(Tr.GetElement1IntPoint(), shape1);
+   if (shape.Size() > n1)
+   {
+      Vector shape2(shape.GetData() + n1, shape.Size() - n1);
+      el2.CalcShape(Tr.GetElement2IntPoint(), shape2);
+   }
+}
+
+/// Gradient-only integrator on two scalar fields (u,p) with state-dependent
+/// blocks: (0,0) = 3u^2, (0,1) = u, (1,0) = p, (1,1) = 1 (all times mass). On
+/// a face, u, p and the shape functions are the sums over the two elements of
+/// the face. It honors the block mask and counts how often each block was
+/// computed.
 class MaskedExample : public BlockNonlinearFormIntegrator
 {
 public:
@@ -125,6 +150,48 @@ public:
          const real_t w = ip.weight * Tr.Weight();
          el[0]->CalcPhysShape(Tr, shape[0]);
          el[1]->CalcPhysShape(Tr, shape[1]);
+         const real_t u = shape[0] * (*elfun[0]);
+         const real_t pr = shape[1] * (*elfun[1]);
+         const real_t c[2][2] = {{3*u*u, u}, {pr, 1.0}};
+         for (int i = 0; i < 2; i++)
+         {
+            for (int j = 0; j < 2; j++)
+            {
+               if (!IsGradientBlockEnabled(i,j)) { continue; }
+               AddMult_a_VWt(w*c[i][j], shape[i], shape[j], *elmats(i,j));
+            }
+         }
+      }
+   }
+
+   void AssembleFaceGrad(const Array<const FiniteElement *> &el1,
+                         const Array<const FiniteElement *> &el2,
+                         FaceElementTransformations &Tr,
+                         const Array<const Vector *> &elfun,
+                         const Array2D<DenseMatrix *> &elmats) override
+   {
+      Vector shape[2];
+      for (int i = 0; i < 2; i++)
+      {
+         for (int j = 0; j < 2; j++)
+         {
+            if (!IsGradientBlockEnabled(i,j)) { continue; }
+            computed(i,j)++;
+            elmats(i,j)->SetSize(FaceDofs(*el1[i], *el2[i], Tr),
+                                 FaceDofs(*el1[j], *el2[j], Tr));
+            *elmats(i,j) = 0.0;
+         }
+      }
+
+      const int order = 2*(el1[0]->GetOrder() + el1[1]->GetOrder()) + 2;
+      const IntegrationRule &ir = IntRules.Get(Tr.GetGeometryType(), order);
+      for (int q = 0; q < ir.GetNPoints(); q++)
+      {
+         const IntegrationPoint &ip = ir.IntPoint(q);
+         Tr.SetAllIntPoints(&ip);
+         const real_t w = ip.weight * Tr.Weight();
+         FaceShape(*el1[0], *el2[0], Tr, shape[0]);
+         FaceShape(*el1[1], *el2[1], Tr, shape[1]);
          const real_t u = shape[0] * (*elfun[0]);
          const real_t pr = shape[1] * (*elfun[1]);
          const real_t c[2][2] = {{3*u*u, u}, {pr, 1.0}};
@@ -177,6 +244,34 @@ public:
          AddMult_a_VVt(ip.weight * Tr.Weight(), shape, *elmats(1,1));
       }
    }
+
+   void AssembleFaceGrad(const Array<const FiniteElement *> &el1,
+                         const Array<const FiniteElement *> &el2,
+                         FaceElementTransformations &Tr,
+                         const Array<const Vector *> &elfun,
+                         const Array2D<DenseMatrix *> &elmats) override
+   {
+      calls++;
+      for (int i = 0; i < 2; i++)
+      {
+         for (int j = 0; j < 2; j++)
+         {
+            elmats(i,j)->SetSize(FaceDofs(*el1[i], *el2[i], Tr),
+                                 FaceDofs(*el1[j], *el2[j], Tr));
+            *elmats(i,j) = 0.0;
+         }
+      }
+      Vector shape;
+      const IntegrationRule &ir = IntRules.Get(Tr.GetGeometryType(),
+                                               2*el1[1]->GetOrder());
+      for (int q = 0; q < ir.GetNPoints(); q++)
+      {
+         const IntegrationPoint &ip = ir.IntPoint(q);
+         Tr.SetAllIntPoints(&ip);
+         FaceShape(*el1[1], *el2[1], Tr, shape);
+         AddMult_a_VVt(ip.weight * Tr.Weight(), shape, *elmats(1,1));
+      }
+   }
 };
 
 const Operator &Block(const Operator &op, int i, int j)
@@ -205,13 +300,23 @@ real_t Diff(const Vector &a, const Vector &b)
    return d.Normlinf();
 }
 
+/// Where the integrators of TestMaskedGradient() are added. Mixed adds domain,
+/// interior face and boundary face integrators together.
+enum class Terms { Domain, InteriorFace, BdrFace, Mixed };
+
 /// Checks shared by the serial and parallel forms. FormT is constructed on
-/// @a fes; the essential dofs of the first space are constrained.
+/// @a fes; essential dofs of the first space are constrained.
 template <typename FormT, typename FesT>
-void TestMaskedGradient(Array<FesT *> &fes)
+void TestMaskedGradient(Array<FesT *> &fes, Terms terms = Terms::Domain)
 {
    Array<int> ess_bdr(fes[0]->GetMesh()->bdr_attributes.Max());
    ess_bdr = 1;
+   if (terms != Terms::Domain)
+   {
+      // Keep unconstrained dofs on the boundary, for the boundary face terms.
+      ess_bdr = 0;
+      ess_bdr[0] = 1;
+   }
    Array<int> no_bdr(ess_bdr.Size());
    no_bdr = 0;
    Array<Array<int> *> ess(2);
@@ -220,11 +325,38 @@ void TestMaskedGradient(Array<FesT *> &fes)
    Array<Vector *> rhs(2);
    rhs = nullptr;
 
+   // The boundary face integrators are restricted to some of the attributes.
+   Array<int> some_bdr(ess_bdr.Size());
+   some_bdr = 1;
+   some_bdr[0] = 0;
+
+   // 'main' and 'b11' are the integrators whose work is counted.
    auto make_form = [&](MaskedExample *&main, Block11Only *&b11)
    {
       auto *nf = new FormT(fes);
-      nf->AddDomainIntegrator(main = new MaskedExample);
-      nf->AddDomainIntegrator(b11 = new Block11Only);
+      switch (terms)
+      {
+         case Terms::Domain:
+            nf->AddDomainIntegrator(main = new MaskedExample);
+            nf->AddDomainIntegrator(b11 = new Block11Only);
+            break;
+         case Terms::InteriorFace:
+            nf->AddInteriorFaceIntegrator(main = new MaskedExample);
+            nf->AddInteriorFaceIntegrator(b11 = new Block11Only);
+            break;
+         case Terms::BdrFace:
+            nf->AddBdrFaceIntegrator(main = new MaskedExample, some_bdr);
+            nf->AddBdrFaceIntegrator(b11 = new Block11Only);
+            break;
+         case Terms::Mixed:
+            nf->AddDomainIntegrator(new MaskedExample);
+            nf->AddDomainIntegrator(new Block11Only);
+            nf->AddInteriorFaceIntegrator(main = new MaskedExample);
+            nf->AddInteriorFaceIntegrator(b11 = new Block11Only);
+            nf->AddBdrFaceIntegrator(new MaskedExample, some_bdr);
+            nf->AddBdrFaceIntegrator(new Block11Only);
+            break;
+      }
       nf->SetEssentialBC(ess, rhs);
       return std::unique_ptr<FormT>(nf);
    };
@@ -252,6 +384,8 @@ void TestMaskedGradient(Array<FesT *> &fes)
    }
    REQUIRE(Diff(J1[0][0], J2[0][0]) > 1e-6);
    REQUIRE(Diff(J1[0][1], J2[0][1]) > 1e-6);
+   // In parallel, a processor may have none of the faces of the integrators.
+   const bool has_work = (b11->calls > 0);
 
    Array2D<int> mask(2, 2);
 
@@ -274,7 +408,7 @@ void TestMaskedGradient(Array<FesT *> &fes)
 
       // Only block (0,0) is recomputed, and Block11Only is skipped.
       REQUIRE(b11->calls == b11_calls);
-      REQUIRE(main->computed(0,0) > computed(0,0));
+      REQUIRE((main->computed(0,0) > computed(0,0)) == has_work);
       REQUIRE(main->computed(0,1) == computed(0,1));
       REQUIRE(main->computed(1,0) == computed(1,0));
       REQUIRE(main->computed(1,1) == computed(1,1));
@@ -307,7 +441,7 @@ void TestMaskedGradient(Array<FesT *> &fes)
       // The mask is not left on the integrators: a full request, and a direct
       // call of an integrator, assemble everything again.
       const Operator &again = nf->GetGradient(x1);
-      REQUIRE(b11->calls > b11_calls);
+      REQUIRE((b11->calls > b11_calls) == has_work);
       for (int i = 0; i < 2; i++)
       {
          for (int j = 0; j < 2; j++)
@@ -328,9 +462,9 @@ void TestMaskedGradient(Array<FesT *> &fes)
       REQUIRE(IsUnset(part, 0, 1));
       REQUIRE(IsUnset(part, 1, 0));
       REQUIRE(!IsUnset(part, 1, 1));
-      REQUIRE(b11->calls > 0);
+      REQUIRE((b11->calls > 0) == has_work);
       REQUIRE(main->computed(0,0) == 0);
-      REQUIRE(main->computed(1,1) > 0);
+      REQUIRE((main->computed(1,1) > 0) == has_work);
       REQUIRE(Diff(BlockAction(Block(part, 1, 1), 1, 1), J2[1][1]) < 1e-12);
 
       // The other blocks can still be assembled afterwards.
@@ -344,6 +478,62 @@ void TestMaskedGradient(Array<FesT *> &fes)
          }
       }
    }
+
+   SECTION("Every mask")
+   {
+      auto nf = make_form(main, b11);
+      for (int m = 0; m < 16; m++)
+      {
+         CAPTURE(m);
+         // All blocks at x1, then the blocks of mask number m at x2.
+         const Operator &full = nf->GetGradient(x1);
+         const Operator *held[2][2];
+         for (int i = 0; i < 2; i++)
+         {
+            for (int j = 0; j < 2; j++)
+            {
+               held[i][j] = &Block(full, i, j);
+               mask(i,j) = (m >> (2*i + j)) & 1;
+            }
+         }
+         const Operator &part = nf->GetGradient(x2, mask);
+         for (int i = 0; i < 2; i++)
+         {
+            for (int j = 0; j < 2; j++)
+            {
+               CAPTURE(i, j);
+               REQUIRE(IsUnset(part, i, j) == !mask(i,j));
+               if (mask(i,j))
+               {
+                  REQUIRE(Diff(BlockAction(Block(part, i, j), i, j),
+                               J2[i][j]) < 1e-12);
+               }
+               else
+               {
+                  // Not requested: the block returned before is unchanged.
+                  REQUIRE(Diff(BlockAction(*held[i][j], i, j),
+                               J1[i][j]) < 1e-12);
+               }
+            }
+         }
+      }
+   }
+}
+
+/// Refine every third element of @a mesh, creating hanging nodes.
+void RefineNonconforming(Mesh &mesh)
+{
+   Array<int> elements;
+   for (int i = 0; i < mesh.GetNE(); i += 3) { elements.Append(i); }
+   mesh.GeneralRefinement(elements, 1);
+}
+
+/// Collections for the face integrator tests: the second field is always
+/// discontinuous, the first one is continuous if @a h1 is set.
+std::unique_ptr<FiniteElementCollection> FaceTestCollection(int field, bool h1)
+{
+   if (field == 0 && h1) { return std::make_unique<H1_FECollection>(2, 2); }
+   return std::make_unique<L2_FECollection>(field == 0 ? 2 : 1, 2);
 }
 
 TEST_CASE("BlockNonlinearForm masked gradient",
@@ -367,7 +557,50 @@ TEST_CASE("BlockNonlinearForm masked gradient",
    TestMaskedGradient<BlockNonlinearForm, FiniteElementSpace>(fes);
 }
 
+TEST_CASE("BlockNonlinearForm masked face gradient",
+          "[BlockNonlinearForm], [GetGradient]")
+{
+   const bool nonconforming = GENERATE(false, true);
+   const bool h1 = GENERATE(false, true);
+   const Terms terms = GENERATE(Terms::InteriorFace, Terms::BdrFace,
+                                Terms::Mixed);
+   CAPTURE(nonconforming, h1, static_cast<int>(terms));
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   if (nonconforming) { RefineNonconforming(mesh); }
+   auto ufec = FaceTestCollection(0, h1), pfec = FaceTestCollection(1, h1);
+   FiniteElementSpace ufes(&mesh, ufec.get()), pfes(&mesh, pfec.get());
+   Array<FiniteElementSpace *> fes(2);
+   fes[0] = &ufes;
+   fes[1] = &pfes;
+
+   TestMaskedGradient<BlockNonlinearForm, FiniteElementSpace>(fes, terms);
+}
+
 #ifdef MFEM_USE_MPI
+TEST_CASE("ParBlockNonlinearForm masked face gradient",
+          "[Parallel], [ParBlockNonlinearForm], [GetGradient]")
+{
+   const bool nonconforming = GENERATE(false, true);
+   const bool h1 = GENERATE(false, true);
+   const Terms terms = GENERATE(Terms::InteriorFace, Terms::BdrFace,
+                                Terms::Mixed);
+   CAPTURE(nonconforming, h1, static_cast<int>(terms));
+
+   // The interior face terms include the faces shared between processors.
+   Mesh mesh = Mesh::MakeCartesian2D(8, 8, Element::QUADRILATERAL);
+   if (nonconforming) { RefineNonconforming(mesh); }
+   ParMesh pmesh(MPI_COMM_WORLD, mesh);
+   mesh.Clear();
+   auto ufec = FaceTestCollection(0, h1), pfec = FaceTestCollection(1, h1);
+   ParFiniteElementSpace ufes(&pmesh, ufec.get()), pfes(&pmesh, pfec.get());
+   Array<ParFiniteElementSpace *> fes(2);
+   fes[0] = &ufes;
+   fes[1] = &pfes;
+
+   TestMaskedGradient<ParBlockNonlinearForm, ParFiniteElementSpace>(fes, terms);
+}
+
 TEST_CASE("ParBlockNonlinearForm masked gradient",
           "[Parallel], [ParBlockNonlinearForm], [GetGradient]")
 {
