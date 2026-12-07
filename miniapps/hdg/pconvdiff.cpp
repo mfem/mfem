@@ -1172,7 +1172,7 @@ int main(int argc, char *argv[])
       // 22. Save data in the VisIt format
       if (visit)
       {
-         static VisItDataCollection visit_dc("Pconvdiff", &pmesh);
+         static VisItDataCollection visit_dc("PConvdiff", &pmesh);
          if (ti == 0)
          {
             visit_dc.RegisterField("heat flux", &q_vh);
