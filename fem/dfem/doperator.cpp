@@ -345,17 +345,16 @@ void DifferentiableOperator::EnsureQpCaches(
    prolongation(infds, x, infields_l, lvector_mode);
 
    // Restrict it once per entity type, on first use.
-   std::array<bool, 2> restricted {};
+   std::array<bool, detail::num_entity_types> restricted {};
 
    // Take the caches of each derivative and run its setups.
    for (size_t i = 0; i < n; i++)
    {
       const auto &d = derivatives[i];
-      for (auto *k : d->AllIntegrators())
+      for (size_t t = 0; t < detail::num_entity_types; t++)
       {
+         auto *k = d->AllIntegrators()[t];
          if (k->callbacks.setup.empty()) { continue; }
-         // The entity type of k, in the order of AllIntegrators().
-         const size_t t = (k == &d->domain_integrators) ? 0 : 1;
          auto &ev = AllIntegrators()[t]->ev;
          if (!restricted[t])
          {

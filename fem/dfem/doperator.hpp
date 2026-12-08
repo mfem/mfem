@@ -393,6 +393,9 @@ inline std::string DerivativeName(const second_derivative_key_t &key)
           std::to_string(key.second) + ")";
 }
 
+/// The number of entity types with integrators: domain and boundary elements.
+inline constexpr size_t num_entity_types = 2;
+
 /// The integrators of one entity type of a DifferentiableOperator.
 using OperatorIntegrators = EntityIntegrators<OperatorCallbacks>;
 /// The integrators of one entity type of a DerivativeOperator.
@@ -1340,7 +1343,7 @@ private:
    }
 
    /// The integrators of every entity type, the domain integrators first.
-   std::array<detail::DerivativeIntegrators *, 2>
+   std::array<detail::DerivativeIntegrators *, detail::num_entity_types>
    AllIntegrators() const
    {
       return {&domain_integrators, &boundary_integrators};
@@ -1949,7 +1952,7 @@ private:
    }
 
    /// The integrators of every entity type, the domain integrators first.
-   std::array<detail::OperatorIntegrators *, 2>
+   std::array<detail::OperatorIntegrators *, detail::num_entity_types>
    AllIntegrators() const
    {
       return {&domain_integrators, &boundary_integrators};
