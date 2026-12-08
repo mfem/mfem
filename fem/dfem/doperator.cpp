@@ -262,18 +262,7 @@ void DifferentiableOperator::GetDerivatives(
    const bool use_cached_setup,
    std::shared_ptr<DerivativeOperator> *derivatives)
 {
-   // Matrix-free: the same as GetDerivative() for each ID, as the direct
-   // actions need the state of each derivative.
-   if (!use_cached_setup)
-   {
-      for (size_t i = 0; i < n; i++)
-      {
-         derivatives[i] = GetDerivative(derivative_ids[i], x, false);
-      }
-      return;
-   }
-
-   // Cached: the derivatives get no state, their caches are filled together.
+   // The derivatives get no state, it is prolonged and restricted once.
    const MultiVector *no_state = nullptr;
    const DerivativeCallbackSet<size_t> callbacks
    {
@@ -286,13 +275,14 @@ void DifferentiableOperator::GetDerivatives(
    {
       derivatives[i] = MakeDerivativeOperator(
                           derivative_ids[i], no_state, infds, outfds,
-                          callbacks, true,
+                          callbacks, use_cached_setup,
                           mult_level == MultLevel::LVECTOR,
                           IsFunctionalDerivative(derivative_ids[i]));
    }
 
-   // Fill the caches of all of them at once.
-   EnsureQpCaches(derivatives, n, x);
+   // Provide the state and do the shared setup.
+   if (use_cached_setup) { SetupStatePA(derivatives, n, x); }
+   else { SetupStateMF(derivatives, n, x); }
 }
 
 void DifferentiableOperator::GetSecondDerivatives(
@@ -300,22 +290,10 @@ void DifferentiableOperator::GetSecondDerivatives(
    const bool use_cached_setup,
    std::shared_ptr<DerivativeOperator> *derivatives)
 {
-   // Matrix-free: the same as GetSecondDerivative() for each block, as the
-   // direct actions need the state of each derivative.
-   if (!use_cached_setup)
-   {
-      for (size_t i = 0; i < n; i++)
-      {
-         derivatives[i] =
-            GetSecondDerivative(keys[i].first, keys[i].second, x, false);
-      }
-      return;
-   }
-
    MFEM_ASSERT(HasFunctionalIntegrator(),
                "second derivatives are available only for functionals");
 
-   // Cached: the derivatives get no state, their caches are filled together.
+   // The derivatives get no state, it is prolonged and restricted once.
    const MultiVector *no_state = nullptr;
    const DerivativeCallbackSet<second_derivative_key_t> callbacks
    {
@@ -327,15 +305,16 @@ void DifferentiableOperator::GetSecondDerivatives(
    for (size_t i = 0; i < n; i++)
    {
       derivatives[i] = MakeDerivativeOperator(
-                          keys[i], no_state, infds, outfds, callbacks, true,
-                          mult_level == MultLevel::LVECTOR);
+                          keys[i], no_state, infds, outfds, callbacks,
+                          use_cached_setup, mult_level == MultLevel::LVECTOR);
    }
 
-   // Fill the caches of all of them at once.
-   EnsureQpCaches(derivatives, n, x);
+   // Provide the state and do the shared setup for second derivatives.
+   if (use_cached_setup) { SetupStatePA(derivatives, n, x); }
+   else { SetupStateMF(derivatives, n, x); }
 }
 
-void DifferentiableOperator::EnsureQpCaches(
+void DifferentiableOperator::SetupStatePA(
    const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
    const MultiVector &x)
 {
@@ -371,6 +350,81 @@ void DifferentiableOperator::EnsureQpCaches(
          }
       }
       d->qp_cache_filled = true;
+   }
+
+   // Under LVECTOR, sync the user's state the L-vectors alias.
+   if (lvector_mode) { detail::SyncLVectorAliasMemory(x, infields_l); }
+}
+
+void DifferentiableOperator::SetupStateMF(
+   const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
+   const MultiVector &x)
+{
+   const bool lvector_mode = mult_level == MultLevel::LVECTOR;
+
+   // Prolong the state once.
+   prolongation(infds, x, infields_l, lvector_mode);
+
+   // The E-vectors the derivatives share, freed with the last of them.
+   const auto state_e = std::make_shared<detail::state_e_t>();
+
+   // Restrict it once per entity type, on first use, and alias it in the
+   // E-vectors of each derivative.
+   for (size_t i = 0; i < n; i++)
+   {
+      // Extract the current derivative operator.
+      const auto &d = derivatives[i];
+
+      // Iterate over entity types for this derivative (Domain, Boundary)
+      for (size_t t = 0; t < detail::num_entity_types; t++)
+      {
+         // This derivative's integrators and the parent's E-vectors of type t.
+         auto *k = d->AllIntegrators()[t];
+         auto &ev = AllIntegrators()[t]->ev;
+
+         // Skip entity types without kernels.
+         if (k->callbacks.actions.empty() && k->callbacks.setup.empty())
+         {
+            continue;
+         }
+
+         // Get the E-vector for this entity type from the shared state.
+         // If empty, restrict on first use.
+         std::vector<Vector> &x_e = (*state_e)[t];
+         if (x_e.empty())
+         {
+            // Restrict into x_e, through pointers to its used E-vectors.
+            x_e.resize(infds.size());
+            std::vector<Vector *> x_e_ptrs(infds.size(), nullptr);
+            for (size_t j = 0; j < x_e.size(); j++)
+            {
+               if (!ev.used_inputs[j]) { continue; }
+               x_e[j].UseDevice(true);
+               x_e_ptrs[j] = &x_e[j];
+            }
+            ev.RestrictInputs(infds, infields_l, x_e_ptrs);
+            // Copy the E-vectors that alias infields_l, which the next Mult
+            // overwrites. Under LVECTOR they alias x, as in GetDerivative().
+            for (size_t j = 0; j < x_e.size(); j++)
+            {
+               if (lvector_mode || !ev.AliasesInput(infds, j)) { continue; }
+               Vector state(x_e[j]);
+               x_e[j].Swap(state);
+            }
+         }
+
+         // Set up the E-vector pointers for the integrator.
+         for (size_t j = 0; j < x_e.size(); j++)
+         {
+            if (!ev.used_inputs[j]) { continue; }
+            k->ev.in_e[j] = new Vector;
+            k->ev.in_e[j]->MakeRef(x_e[j], 0, x_e[j].Size());
+            k->ev.in_e[j]->UseDevice(x_e[j].UseDevice());
+         }
+      }
+
+      // Store the shared E-vector state in the derivative operator.
+      d->shared_in_e = state_e;
    }
 
    // Under LVECTOR, sync the user's state the L-vectors alias.

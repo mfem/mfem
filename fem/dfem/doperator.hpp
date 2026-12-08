@@ -396,6 +396,10 @@ inline std::string DerivativeName(const second_derivative_key_t &key)
 /// The number of entity types with integrators: domain and boundary elements.
 inline constexpr size_t num_entity_types = 2;
 
+/// The input E-vectors of each entity type, see
+/// DifferentiableOperator::SetupStateMF().
+using state_e_t = std::array<std::vector<Vector>, num_entity_types>;
+
 /// The integrators of one entity type of a DifferentiableOperator.
 using OperatorIntegrators = EntityIntegrators<OperatorCallbacks>;
 /// The integrators of one entity type of a DerivativeOperator.
@@ -909,6 +913,9 @@ public:
    void Mult(const MultiVector &x, MultiVector &y) const
    {
       VerifyKernel(DerivativeKernels::Action);
+      MFEM_VERIFY(!shared_in_e, name << " shares its state with the "
+                  "derivatives of its GetDerivatives() call; restricting a "
+                  "new state would change theirs");
 
       prolongation(infds, x, infields_l, lvector_mode);
 
@@ -1219,7 +1226,7 @@ public:
    }
 
 private:
-   /// DifferentiableOperator::EnsureQpCaches() fills the qp caches.
+   /// DifferentiableOperator::SetupStatePA() and SetupStateMF() set the state.
    friend class DifferentiableOperator;
 
    /// The single non-null row block of @a blocks, for the scalar Assemble
@@ -1283,6 +1290,11 @@ private:
    bool cached_apply = false;
 
    std::vector<const Vector *> captured_state;
+
+   /// The input E-vectors of each entity type that in_e aliases, shared by
+   /// the derivatives of one GetDerivatives() call, see
+   /// DifferentiableOperator::SetupStateMF().
+   std::shared_ptr<const detail::state_e_t> shared_in_e;
 
    /// Whether MultTranspose uses the cached apply.
    /// @note This is always true for now as ApplyTranspose is based on cached QP data.
@@ -1805,8 +1817,8 @@ public:
    /// together (state prolonged/restricted once, and operators keep only their
    /// caches).
    ///
-   /// Without (for matrix-free action) this is equivalent to calling
-   /// GetDerivative(size_t, const MultiVector &, bool) for each ID separately.
+   /// Without (for matrix-free action), the state is prolonged and restricted
+   /// once too, and the operators share it.
    ///
    /// The number of IDs is deduced from the braced list, so the operators
    /// can be bound by name:
@@ -1939,12 +1951,22 @@ private:
                              const bool use_cached_setup,
                              std::shared_ptr<DerivativeOperator> *derivatives);
 
-   /// @brief DerivativeOperator::EnsureQpCache() for the @a n stateless
-   /// @a derivatives at the state @a x. The state is prolonged into
-   /// infields_l and restricted into the E-vectors of the integrators once,
-   /// and used by the setups of all of them.
-   void EnsureQpCaches(const std::shared_ptr<DerivativeOperator> *derivatives,
-                       const size_t n, const MultiVector &x);
+   /// @brief Collective setup of the @a n @a derivatives of one
+   /// GetDerivatives() or GetSecondDerivatives() call with use_cached_setup
+   /// (PA). The state @a x is prolonged into infields_l and restricted once
+   /// per entity type into the E-vectors of this operator; the setups of each
+   /// derivative read it and fill its qp caches, taken from the QpCachePool.
+   void SetupStatePA(const std::shared_ptr<DerivativeOperator> *derivatives,
+                     const size_t n, const MultiVector &x);
+
+   /// @brief Collective setup of the @a n @a derivatives of one
+   /// GetDerivatives() or GetSecondDerivatives() call without
+   /// use_cached_setup (matrix-free). The state @a x is prolonged into
+   /// infields_l and restricted once per entity type into E-vectors that the
+   /// in_e of all of them alias; shared_in_e keeps them alive until the last
+   /// derivative is destroyed.
+   void SetupStateMF(const std::shared_ptr<DerivativeOperator> *derivatives,
+                     const size_t n, const MultiVector &x);
 
    bool HasFunctionalIntegrator() const
    {
