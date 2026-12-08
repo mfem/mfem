@@ -151,7 +151,7 @@ private:
    const Operator& smoother;
    const Array<int> ess_tdof_list;
    const bool singular;
-   mutable Vector residual, temp, gspacetemp, gspacecorrection;
+   mutable Vector residual_, temp, gspacetemp, gspacecorrection;
    mutable Vector pispacetemp, pispacecorrection;
 
    void FormResidual(const Vector& rhs, const Vector& x,
@@ -215,9 +215,10 @@ public:
        for nearly insulating regions); the actual mass term is retained.
        The supplied spaces must outlive this object.
        The vector auxiliary solve uses l1-Jacobi on all levels, including the
-       coarse level. With @a batch_auxiliary, all component RHSs share one hypre
-       multivector cycle; otherwise they use separate scalar cycles with the
-       same relaxation settings. The scalar G correction is unchanged. */
+       coarse level. With @a batch_auxiliary and hypre 2.26 or newer, all
+       component RHSs share one hypre multivector cycle; otherwise they use
+       separate scalar cycles with the same relaxation settings. The scalar G
+       correction is unchanged. */
    MatrixFreeAMS(ParBilinearForm &aform, Operator &oper,
                  ParFiniteElementSpace &nd_fespace,
                  ParFiniteElementSpace &h1_fespace_,

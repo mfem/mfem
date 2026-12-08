@@ -39,12 +39,12 @@ GeneralAMS::GeneralAMS(const Operator& curlcurl_op_,
    gspacesolver(gspacesolver_),
    smoother(smoother_),
    ess_tdof_list(ess_tdof_list_), singular(singular_),
-   residual(height), temp(height),
+   residual_(height), temp(height),
    gspacetemp(singular ? 0 : gradient.Width()),
    gspacecorrection(singular ? 0 : gradient.Width()),
    pispacetemp(pi.Width()), pispacecorrection(pi.Width())
 {
-   residual.UseDevice(true);
+   residual_.UseDevice(true);
    temp.UseDevice(true);
    gspacetemp.UseDevice(true);
    gspacecorrection.UseDevice(true);
@@ -95,22 +95,22 @@ void GeneralAMS::Mult(const Vector& x, Vector& y) const
 
    auto CorrectGradient = [&]()
    {
-      FormResidual(x, y, residual);
-      residual.SetSubVector(ess_tdof_list, 0.0);
-      gradient.MultTranspose(residual, gspacetemp);
+      FormResidual(x, y, residual_);
+      residual_.SetSubVector(ess_tdof_list, 0.0);
+      gradient.MultTranspose(residual_, gspacetemp);
       gspacecorrection = 0.0;
       gspacesolver.Mult(gspacetemp, gspacecorrection);
-      gradient.Mult(gspacecorrection, residual);
-      residual.SetSubVector(ess_tdof_list, 0.0);
-      y += residual;
+      gradient.Mult(gspacecorrection, residual_);
+      residual_.SetSubVector(ess_tdof_list, 0.0);
+      y += residual_;
    };
    if (!singular) { CorrectGradient(); }
 
-   FormResidual(x, y, residual);
-   residual.SetSubVector(ess_tdof_list, 0.0);
+   FormResidual(x, y, residual_);
+   residual_.SetSubVector(ess_tdof_list, 0.0);
    {
       MFEM_PERF_SCOPE("AMS::PiTranspose");
-      pi.MultTranspose(residual, pispacetemp);
+      pi.MultTranspose(residual_, pispacetemp);
    }
    pispacecorrection = 0.0;
    {
@@ -119,17 +119,17 @@ void GeneralAMS::Mult(const Vector& x, Vector& y) const
    }
    {
       MFEM_PERF_SCOPE("AMS::PiForward");
-      pi.Mult(pispacecorrection, residual);
+      pi.Mult(pispacecorrection, residual_);
    }
-   residual.SetSubVector(ess_tdof_list, 0.0);
-   y += residual;
+   residual_.SetSubVector(ess_tdof_list, 0.0);
+   y += residual_;
 
    if (!singular) { CorrectGradient(); }
 
-   FormResidual(x, y, residual);
+   FormResidual(x, y, residual_);
    {
       MFEM_PERF_SCOPE("AMS::PostSmooth");
-      smoother.Mult(residual, temp);
+      smoother.Mult(residual_, temp);
    }
    y += temp;
    // Essential equations of the constrained operator are identity rows.
@@ -528,9 +528,11 @@ class ComponentLORAMG : public Solver
    std::unique_ptr<HypreBoomerAMG> amg;
    Array<int> offsets, essential;
    std::unique_ptr<BlockDiagonalPreconditioner> blocks;
+#if MFEM_HYPRE_VERSION >= 22600
    mutable bool native_setup_ = false;
    hypre_ParVector *native_rhs_ = nullptr;
    hypre_ParVector *native_solution_ = nullptr;
+#endif
 public:
    ComponentLORAMG(ParFiniteElementSpace &fes, Coefficient &diffusion,
                    Coefficient *mass, const Array<int> &ess_tdofs,
@@ -559,6 +561,10 @@ public:
          amg->SetRelaxType(18);
          MFEM_VERIFY(!HYPRE_BoomerAMGSetCycleRelaxType(*amg, 18, 3),
                      "Setting auxiliary AMG coarse l1-Jacobi failed");
+         // BoomerAMG gained multivector support with l1-Jacobi in hypre 2.26.
+         // Earlier versions allocate scalar AMG work vectors even when
+         // given multivector RHSs, so use separate scalar cycles there.
+#if MFEM_HYPRE_VERSION >= 22600
          if (batch_components)
          {
             native_rhs_ = hypre_ParMultiVectorCreate(matrix->GetComm(),
@@ -568,6 +574,7 @@ public:
                                matrix->GetGlobalNumRows(), matrix->GetRowStarts(),
                                components);
          }
+#endif
       }
       const int n = fes.GetTrueVSize();
       for (int c = 0; c <= components; ++c) { offsets[c] = c * n; }
@@ -584,8 +591,10 @@ public:
 
    ~ComponentLORAMG() override
    {
+#if MFEM_HYPRE_VERSION >= 22600
       if (native_rhs_) { hypre_ParVectorDestroy(native_rhs_); }
       if (native_solution_) { hypre_ParVectorDestroy(native_solution_); }
+#endif
    }
 
    void SetOperator(const Operator &) override
@@ -596,6 +605,7 @@ public:
    void Mult(const Vector &x, Vector &y) const override
    {
       y.UseDevice(true);
+#if MFEM_HYPRE_VERSION >= 22600
       if (native_rhs_)
       {
          MFEM_VERIFY(x.Size() == Width() && y.Size() == Height(),
@@ -629,7 +639,11 @@ public:
                                          native_solution_),
                      "Applying auxiliary multivector AMG failed");
       }
-      else { blocks->Mult(x, y); }
+      else
+#endif
+      {
+         blocks->Mult(x, y);
+      }
       y.SetSubVector(essential, 0.0);
    }
 };
