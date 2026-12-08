@@ -18,8 +18,50 @@ namespace mfem
 
 namespace
 {
-/// Return a shared pointer to a deep copy of @a v (@a copy = true), or a
-/// non-owning shared pointer to @a v itself (@a copy = false).
+/** @brief Validate the input field mapping of @a functional.
+
+    @a field_ids must be unique, valid indices into @a field_sizes, with sizes
+    matching the functional's input blocks in the given order. */
+void ValidateInputMapping(const Functional &functional,
+                          const Array<int> &field_ids,
+                          const Array<int> &field_sizes)
+{
+   const Array<int> &input_sizes = functional.InputSizes();
+   MFEM_VERIFY(field_ids.Size() == input_sizes.Size(),
+               "Number of input fields must match functional input blocks.");
+
+   Array<bool> used_fields(field_sizes.Size());
+   used_fields = false;
+
+   int input_width = 0;
+   for (int block_id = 0; block_id < field_ids.Size(); block_id++)
+   {
+      const int field_id = field_ids[block_id];
+      MFEM_VERIFY(field_id >= 0 && field_id < field_sizes.Size(),
+                  "Field id " << field_id << " is out of range.");
+      MFEM_VERIFY(!used_fields[field_id],
+                  "Duplicate input field id " << field_id << ".");
+      used_fields[field_id] = true;
+
+      MFEM_VERIFY(input_sizes[block_id] == field_sizes[field_id],
+                  "Functional input block " << block_id << " expects size "
+                  << input_sizes[block_id] << ", but field " << field_id
+                  << " has size " << field_sizes[field_id] << ".");
+
+      input_width += field_sizes[field_id];
+   }
+
+   MFEM_VERIFY(functional.Width() == input_width,
+               "Functional width " << functional.Width()
+               << " does not match the total input field size "
+               << input_width << ".");
+}
+
+/** @brief Internal helper to share a copy of @a v or borrow @a v itself.
+
+    @tparam T Copy-constructible type of the stored data.
+    If @a copy is true, the returned pointer owns a copy; otherwise @a v must
+    outlive the non-owning pointer and all its copies. */
 template <typename T>
 std::shared_ptr<const T> ShareOrCopy(const T &v, bool copy)
 {
@@ -27,8 +69,11 @@ std::shared_ptr<const T> ShareOrCopy(const T &v, bool copy)
    return std::shared_ptr<const T>(&v, [](const T *) {});
 }
 
-/// Return a sub-multivector of X with blocks in ids.
-/// If copy is true, the blocks are copied to Xsub. Otherwise, Xsub references the blocks in X.
+/** @brief Internal helper selecting blocks of @a X in the order of @a ids.
+
+    Resize @a Xsub to ids.Size() blocks. If @a copy is true, copy the values;
+    otherwise borrow read-only blocks, which must remain valid while referenced.
+    All entries in @a ids must be valid block indices. */
 void SubMultiVector(const MultiVector &X, const Array<int> &ids,
                     MultiVector &Xsub, bool copy)
 {
@@ -43,6 +88,10 @@ void SubMultiVector(const MultiVector &X, const Array<int> &ids,
    }
 }
 
+/** @brief Select mutable blocks of @a X in the order of valid block ids @a ids.
+
+    Resize @a Xsub to ids.Size() blocks. If @a copy is true, copy the values;
+    otherwise borrow writable blocks, which must remain valid during use. */
 void SubMultiVector(MultiVector &X, const Array<int> &ids,
                     MultiVector &Xsub, bool copy)
 {
@@ -57,8 +106,10 @@ void SubMultiVector(MultiVector &X, const Array<int> &ids,
    }
 }
 
-/// Scatter the sub-vector xsub without essential dofs to the vector x.
-/// ess_dofs must be sorted in ascending order. Host-only
+/** @brief Internal host-only scatter into the nonessential entries of @a x.
+
+    Preserve essential entries. @a ess_dofs must be sorted, unique indices into
+    pre-sized @a x. @a xsub must have x.Size() - ess_dofs.Size() entries. */
 void ScatterVector(const Vector &xsub, const Array<int> &ess_dofs, Vector &x)
 {
    if (ess_dofs.Size() == 0) { x = xsub; return; }
@@ -76,8 +127,10 @@ void ScatterVector(const Vector &xsub, const Array<int> &ess_dofs, Vector &x)
    }
 }
 
-/// Gather the vector x to the sub-vector xsub without essential dofs.
-/// ess_dofs must be sorted in ascending order. Host-only
+/** @brief Internal host-only gather of nonessential @a x entries into @a xsub.
+
+    @a ess_dofs contains sorted, unique indices into @a x. @a xsub must
+    be pre-sized to x.Size() - ess_dofs.Size() entries. */
 void GatherVector(const Vector &x, const Array<int> &ess_dofs, Vector &xsub)
 {
    if (ess_dofs.Size() == 0) { xsub = x; return; }
@@ -166,18 +219,9 @@ int OptimizationProblem::RegisterFunctional(FunctionalRole role,
                                    Functional *f, bool take_ownership)
 {
    finalized = false;
-   int n_fields = field_sizes.Size();
 
    MFEM_VERIFY(f, "Functional must not be null.");
-   MFEM_VERIFY(field_ids.Size() == 0
-               || (field_ids.Min() >= 0 && field_ids.Max() < n_fields),
-               "Field ids must be in the range [0, " << n_fields << ").");
-   int width=0;
-   for (auto id : field_ids) { width += field_sizes[id]; }
-   MFEM_VERIFY(f->Width() == width,
-               "Functional width " << f->Width()
-               << " does not match the total size of the input fields "
-               << width << ".");
+   ValidateInputMapping(*f, field_ids, field_sizes);
 
    if (take_ownership) { funcs.emplace_back(f); }
    else { funcs.emplace_back(f, [](Functional *) {}); }
@@ -210,10 +254,7 @@ void OptimizationProblem::Finalize()
       const FunctionalRole &role = funcs_roles[i];
       const Functional *f = funcs[i].get();
       MFEM_VERIFY(f, "Functional must not be null.");
-      const int width = InputWidth(i);
-      MFEM_VERIFY(f->Width() == width, "Functional width " << f->Width()
-                  << " does not match the total size of the input fields "
-                  << width << ".");
+      ValidateFunctionalInputs(i);
       if (role.IsObjective())
       {
          MFEM_VERIFY(obj_id == -1, "Multiple objectives are not supported.");
@@ -261,11 +302,10 @@ const Vector &OptimizationProblem::GetConstraintsUpperBounds() const
    return upper;
 }
 
-int OptimizationProblem::InputWidth(int i) const
+void OptimizationProblem::ValidateFunctionalInputs(int func_id) const
 {
-   int width = 0;
-   for (auto id : func_input_ids[i]) { width += field_sizes[id]; }
-   return width;
+   ValidateInputMapping(*funcs[func_id], func_input_ids[func_id],
+                        field_sizes);
 }
 
 real_t OptimizationProblem::Eval(int i, const MultiVector &X) const
@@ -483,11 +523,10 @@ SubOptimizationProblem::SubOptimizationProblem(const OptimizationProblem &parent
    Finalize();
 }
 
-int SubOptimizationProblem::InputWidth(int i) const
+void SubOptimizationProblem::ValidateFunctionalInputs(int func_id) const
 {
-   int width = 0;
-   for (auto p : parent_input_ids[i]) { width += parent_field_sizes[p]; }
-   return width;
+   ValidateInputMapping(*funcs[func_id], parent_input_ids[func_id],
+                        parent_field_sizes);
 }
 
 void SubOptimizationProblem::BuildInput(int i, const MultiVector &X,

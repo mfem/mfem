@@ -21,9 +21,6 @@ MFEM_LIB_FILE = mfem_is_not_built
 -include $(CONFIG_MK)
 
 # opt_test.cpp uses the previous optimization API and is not built for now.
-OPTIMIZATION_COMMON_SRC = optproblem.cpp
-OPTIMIZATION_COMMON_OBJ = $(OPTIMIZATION_COMMON_SRC:.cpp=.o)
-
 SEQ_MINIAPPS = optproblem_test
 PAR_MINIAPPS =
 ifeq ($(MFEM_USE_MPI),NO)
@@ -36,16 +33,11 @@ endif
 .SUFFIXES: .o .cpp .mk
 .PHONY: all clean clean-build clean-exec
 
-# Remove built-in rules
+# Remove built-in rule
 %: %.cpp
-%.o: %.cpp
 
-%: %.o $(OPTIMIZATION_COMMON_OBJ)
-	$(MFEM_CXX) $(MFEM_LINK_FLAGS) $^ -o $@ $(MFEM_LIBS)
-
-%.o: $(SRC)%.cpp $(SRC)functional.hpp $(SRC)optproblem.hpp $(MFEM_LIB_FILE)\
- $(CONFIG_MK)
-	$(MFEM_CXX) $(MFEM_FLAGS) -c $< -o $@
+%: $(SRC)%.cpp $(MFEM_LIB_FILE) $(CONFIG_MK)
+	$(MFEM_CXX) $(MFEM_FLAGS) $< -o $@ $(MFEM_LIBS)
 
 all: $(MINIAPPS)
 

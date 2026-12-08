@@ -71,10 +71,10 @@ bool invert_velocity = false;
 void velocity_function(const Vector &x, Vector &v);
 
 // Initial condition
-double u0_function(const Vector &x);
+real_t u0_function(const Vector &x);
 
 // Inflow boundary condition
-double inflow_function(const Vector &x);
+real_t inflow_function(const Vector &x);
 
 // Mesh bounding box
 Vector bb_min, bb_max;
@@ -129,26 +129,31 @@ public:
 
    Operator &GetGradient(const Vector &state) const override
    {
-      const double tanh_sum = std::tanh(state.Sum());
+      const real_t tanh_sum = std::tanh(state.Sum());
       grad = 1.0 - tanh_sum * tanh_sum;
       return grad;
    }
 };
 
+/// Gradient of the quadratic transport objective 0.5 ||x - x_HO||^2.
 class TransportObjectiveDerivative : public Operator
 {
 private:
+   /// Borrowed high-order solution defining the target x_HO.
    const Vector &high_order;
 
 public:
+   /// Borrow @a high_order_, which must outlive this operator and its copies.
    TransportObjectiveDerivative(const Vector &high_order_)
       : Operator(high_order_.Size()), high_order(high_order_) { }
 
+   /// Fill pre-sized @a derivative with @a state minus the high-order solution.
    void Mult(const Vector &state, Vector &derivative) const override
    {
       subtract(state, high_order, derivative);
    }
 
+   /// Apply Mult() to single pre-sized blocks of @a state and @a derivative.
    void MultMV(const MultiVector &state, MultiVector &derivative) const override
    {
       Mult(state[0], derivative[0]);
@@ -156,15 +161,19 @@ public:
 };
 
 
+/// Adapt a scalar Operator's Jacobian to a single-field gradient operator.
 class ScalarOperatorDerivative : public Operator
 {
 private:
+   /// Borrowed scalar-valued operator implementing GetGradient().
    const Operator &oper;
 
 public:
+   /// Wrap scalar @a oper_, which must outlive this adapter and its copies.
    ScalarOperatorDerivative(const Operator &oper_)
       : Operator(oper_.Width()), oper(oper_) { }
 
+   /// Evaluate the gradient at @a state into pre-sized @a derivative.
    void Mult(const Vector &state, Vector &derivative) const override
    {
       Vector unit(1);
@@ -172,6 +181,7 @@ public:
       oper.GetGradient(state).MultTranspose(unit, derivative);
    }
 
+   /// Apply Mult() to single pre-sized blocks of @a state and @a derivative.
    void MultMV(const MultiVector &state, MultiVector &derivative) const override
    {
       Mult(state[0], derivative[0]);
@@ -179,6 +189,10 @@ public:
 };
 
 
+/** @brief Wrap scalar @a constraint and its GetGradient() as a Functional.
+
+    @a constraint is borrowed and must outlive the returned functional, its
+    copies, and any derivative handles. */
 static FunctionalWrapper ConstraintFunctional(const Operator &constraint)
 {
    auto eval = [&constraint](const MultiVector &state)
@@ -206,7 +220,7 @@ private:
 
    mutable Vector z;
 
-   double dt;
+   real_t dt;
    BilinearForm &bf;
    Vector &M_rowsums;
 
@@ -214,7 +228,7 @@ public:
    FE_Evolution(SparseMatrix &M_, SparseMatrix &K_, const Vector &b_,
                 BilinearForm &bf_, Vector &M_rs);
 
-   void SetTimeStep(double dt_) { dt = dt_; }
+   void SetTimeStep(real_t dt_) { dt = dt_; }
    void SetK(SparseMatrix &K_) { K = K_; }
    virtual void Mult(const Vector &x, Vector &y) const;
 
@@ -231,8 +245,8 @@ int main(int argc, char *argv[])
    int ref_levels = 2;
    int order = 3;
    int ode_solver_type = 3;
-   double t_final = 1.0;
-   double dt = 0.01;
+   real_t t_final = 1.0;
+   real_t dt = 0.01;
    bool visualization = true;
    bool visit = false;
    bool binary = false;
@@ -421,17 +435,17 @@ int main(int argc, char *argv[])
    //    iterations, ti, with a time-step dt).
    FE_Evolution adv(m.SpMat(), k.SpMat(), b, k, M_rowsums);
 
-   double t = 0.0;
+   real_t t = 0.0;
    adv.SetTime(t);
    ode_solver->Init(adv);
 
    // Compute initial volume.
-   const double vol0 = M_rowsums * u;
+   const real_t vol0 = M_rowsums * u;
 
    bool done = false;
    for (int ti = 0; !done; )
    {
-      double dt_real = min(dt, t_final - t);
+      real_t dt_real = min(dt, t_final - t);
       adv.SetTimeStep(dt_real);
       ode_solver->Step(u, t, dt_real);
       ti++;
@@ -457,7 +471,7 @@ int main(int argc, char *argv[])
    }
 
    // Print the error vs exact solution.
-   const double max_error = u.ComputeMaxError(u0),
+   const real_t max_error = u.ComputeMaxError(u0),
                 l1_error  = u.ComputeL1Error(u0),
                 l2_error  = u.ComputeL2Error(u0);
    std::cout << "Linf error = " << max_error << endl
@@ -465,7 +479,7 @@ int main(int argc, char *argv[])
              << "L2   error = " << l2_error << endl;
 
    // Print error in volume.
-   const double vol = M_rowsums * u;
+   const real_t vol = M_rowsums * u;
    std::cout << "Vol  error = " << vol - vol0 << endl;
 
    // 9. Save the final solution. This output can be viewed later using GLVis:
@@ -510,8 +524,8 @@ void FE_Evolution::Mult(const Vector &x, Vector &y) const
    const int *In = bf.SpMat().GetI(), *Jn = bf.SpMat().GetJ();
    for (int i = 0, k = 0; i < dofs; i++)
    {
-      double x_i_min = +std::numeric_limits<double>::infinity();
-      double x_i_max = -std::numeric_limits<double>::infinity();
+      real_t x_i_min = +std::numeric_limits<real_t>::infinity();
+      real_t x_i_max = -std::numeric_limits<real_t>::infinity();
       for (int end = In[i+1]; k < end; k++)
       {
          const int j = Jn[k];
@@ -533,13 +547,13 @@ void FE_Evolution::Mult(const Vector &x, Vector &y) const
    M_solver.Mult(z, y);
 
    // The solution y is an increment; it should not introduce new mass.
-   const double mass_y = 0.0;
+   const real_t mass_y = 0.0;
 
    // Perform optimization.
    Vector y_out(dofs);
    const int max_iter = 500;
-   const double rtol = 1.e-7;
-   double atol = 1.e-7;
+   const real_t rtol = 1.e-7;
+   real_t atol = 1.e-7;
 
    TransportObjectiveDerivative objective_derivative(y);
    auto objective_value = [&y](const MultiVector &state)
@@ -583,11 +597,8 @@ void FE_Evolution::Mult(const Vector &x, Vector &y) const
    }
    else
    {
-      SLBQPOptimizer *slbqp = new SLBQPOptimizer();
-      slbqp->SetBounds(y_min, y_max);
-      slbqp->SetLinearConstraint(M_rowsums, mass_y);
+      optsolver = new SLBQPOptimizer();
       atol = 1.e-15;
-      optsolver = slbqp;
    }
    opt_problem.Finalize();
 
@@ -614,7 +625,7 @@ void velocity_function(const Vector &x, Vector &v)
    Vector X(dim);
    for (int i = 0; i < dim; i++)
    {
-      double center = (bb_min[i] + bb_max[i]) * 0.5;
+      real_t center = (bb_min[i] + bb_max[i]) * 0.5;
       X(i) = 2 * (x(i) - center) / (bb_max[i] - bb_min[i]);
    }
 
@@ -636,7 +647,7 @@ void velocity_function(const Vector &x, Vector &v)
       case 2:
       {
          // Clockwise rotation in 2D around the origin
-         const double w = M_PI/2;
+         const real_t w = M_PI/2;
          switch (dim)
          {
             case 1: v(0) = 1.0; break;
@@ -648,8 +659,8 @@ void velocity_function(const Vector &x, Vector &v)
       case 3:
       {
          // Clockwise twisting rotation in 2D around the origin
-         const double w = M_PI/2;
-         double d = max((X(0)+1.)*(1.-X(0)),0.) * max((X(1)+1.)*(1.-X(1)),0.);
+         const real_t w = M_PI/2;
+         real_t d = max((X(0)+1.)*(1.-X(0)),0.) * max((X(1)+1.)*(1.-X(1)),0.);
          d = d*d;
          switch (dim)
          {
@@ -663,7 +674,7 @@ void velocity_function(const Vector &x, Vector &v)
 }
 
 // Initial condition
-double u0_function(const Vector &x)
+real_t u0_function(const Vector &x)
 {
    int dim = x.Size();
 
@@ -671,7 +682,7 @@ double u0_function(const Vector &x)
    Vector X(dim);
    for (int i = 0; i < dim; i++)
    {
-      double center = (bb_min[i] + bb_max[i]) * 0.5;
+      real_t center = (bb_min[i] + bb_max[i]) * 0.5;
       X(i) = 2 * (x(i) - center) / (bb_max[i] - bb_min[i]);
    }
 
@@ -688,10 +699,10 @@ double u0_function(const Vector &x)
             case 2:
             case 3:
             {
-               double rx = 0.45, ry = 0.25, cx = 0., cy = -0.2, w = 10.;
+               real_t rx = 0.45, ry = 0.25, cx = 0., cy = -0.2, w = 10.;
                if (dim == 3)
                {
-                  const double s = (1. + 0.25*cos(2*M_PI*X(2)));
+                  const real_t s = (1. + 0.25*cos(2*M_PI*X(2)));
                   rx *= s;
                   ry *= s;
                }
@@ -702,14 +713,14 @@ double u0_function(const Vector &x)
       }
       case 2:
       {
-         double x_ = X(0), y_ = X(1), rho, phi;
+         real_t x_ = X(0), y_ = X(1), rho, phi;
          rho = hypot(x_, y_);
          phi = atan2(y_, x_);
          return pow(sin(M_PI*rho),2)*sin(3*phi);
       }
       case 3:
       {
-         const double f = M_PI;
+         const real_t f = M_PI;
          return sin(f*X(0))*sin(f*X(1));
       }
    }
@@ -717,7 +728,7 @@ double u0_function(const Vector &x)
 }
 
 // Inflow boundary condition (zero for the problems considered in this example)
-double inflow_function(const Vector &x)
+real_t inflow_function(const Vector &x)
 {
    switch (problem)
    {

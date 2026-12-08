@@ -2571,14 +2571,35 @@ int aGMRES(const Operator &A, Vector &x, const Vector &b,
 
 void SLBQPOptimizer::SetOptimizationProblem(const OptimizationProblem &prob)
 {
+   MFEM_VERIFY(prob.IsFinalized(), "Optimization problem must be finalized.");
+   MFEM_VERIFY(prob.GetFieldSizes().Size() == 1,
+               "SLBQP expects exactly one field.");
+   MFEM_VERIFY(prob.GetNumEqualities() == 1 && prob.GetNumConstraints() == 1,
+               "SLBQP expects exactly one equality constraint and no other "
+               "constraints.");
+   MFEM_VERIFY(prob.HasFieldBounds(0),
+               "SLBQP requires lower and upper field bounds.");
+   const int field_size = prob.GetFieldSizes()[0];
+   MFEM_VERIFY(prob.GetFieldLowerBounds(0).Size() == field_size &&
+               prob.GetFieldUpperBounds(0).Size() == field_size,
+               "Field bounds must match the field size.");
+
    if (print_options.warnings)
    {
       MFEM_WARNING("Objective functional is ignored as SLBQP always minimizes "
                    "the l2 norm of (x - x_target).");
    }
-   MFEM_VERIFY(prob.GetNumEqualities() > 0, "Linear constraint is not set.");
-   MFEM_VERIFY(prob.GetNumConstraints() == 1, "Solver expects scalar constraint.");
 
+   MultiVector origin(prob.GetFieldSizes()), gradient;
+   origin[0] = 0.0;
+   prob.EvalConstraintDerivative(0, origin, gradient);
+   const real_t constraint_rhs =
+      prob.GetConstraintsLowerBounds().HostRead()[0] -
+      prob.EvalConstraint(0, origin);
+
+   Vector owned_weights(gradient[0]);
+   w.Swap(owned_weights);
+   a = constraint_rhs;
    problem = &prob;
 }
 
@@ -2643,7 +2664,7 @@ void SLBQPOptimizer::Mult(const Vector& xt, Vector& x) const
 
    const real_t smin = 0.1;
 
-   const real_t tol = max(abs_tol, rel_tol*a);
+   const real_t tol = max(abs_tol, rel_tol*std::abs(a));
 
    // *** Start bracketing phase of SLBQP ***
    if (print_options.iterations)

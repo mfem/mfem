@@ -984,9 +984,15 @@ public:
    SLBQPOptimizer(MPI_Comm comm_) : OptimizationSolver(comm_) { }
 #endif
 
-   /** Setting an OptimizationProblem will overwrite the Vectors given by
-    *  SetBounds and SetLinearConstraint. The objective function remains
-    *  unchanged. */
+   /** Set a finalized problem with one bounded field and exactly one equality
+    *  constraint. The equality must have a constant gradient and implement
+    *  Functional::Derivative(); linearity is required but not checked. Affine
+    *  constraints are supported.
+    *
+    *  The problem supplies the bounds and linear constraint, superseding
+    *  SetBounds() and SetLinearConstraint(). The objective is ignored: SLBQP
+    *  always minimizes the distance to the target passed to Mult(). The problem
+    *  must remain valid during the solve. */
    void SetOptimizationProblem(const OptimizationProblem &prob) override;
 
    void SetBounds(const Vector &lo_, const Vector &hi_);
