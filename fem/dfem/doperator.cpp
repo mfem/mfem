@@ -445,6 +445,106 @@ std::map<size_t, size_t> DifferentiableOperator::CreateOwnersMap(
    return owners;
 }
 
+void DifferentiableOperator::Assemble(
+   const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
+   Vector *const *g) const
+{
+   // Check that all derivatives are functional gradients sharing the state
+   // of one GetDerivatives() call, as the fused actions read it from one.
+   for (size_t i = 0; i < n; i++)
+   {
+      MFEM_VERIFY(derivatives[i]->functional_gradient,
+                  derivatives[i]->name << " is not the gradient of a "
+                  "functional at a state");
+      MFEM_VERIFY(derivatives[i]->shared_in_e &&
+                  derivatives[i]->shared_in_e == derivatives[0]->shared_in_e,
+                  derivatives[i]->name << " does not share the state of "
+                  << derivatives[0]->name << ": the derivatives must come "
+                  "from one GetDerivatives() call");
+   }
+
+   // 1. Map each derivative id to the index of its owner in derivatives.
+   const std::map<size_t, size_t> owners = CreateOwnersMap(derivatives, n);
+
+   // Fused action outputs, indexed by input field.
+   std::vector<Vector *> ye(infds.size(), nullptr);
+
+   // 2. Apply the actions one entity type at a time (Domain, Boundary)
+   for (size_t t = 0; t < detail::num_entity_types; t++)
+   {
+      // 2a. Zero the outputs of the gradients with actions on the entity
+      // type, skip it if there are none. All their actions run unless a fused
+      // action applies them.
+      bool has_actions = false;
+      std::vector<std::vector<bool>> run(n);
+      for (size_t i = 0; i < n; i++)
+      {
+         auto *k = derivatives[i]->AllIntegrators()[t];
+         run[i].assign(k->callbacks.actions.size(), true);
+         if (k->callbacks.actions.empty()) { continue; }
+         has_actions = true;
+         k->ev.ZeroOutputs(derivatives[i]->outfds);
+      }
+      if (!has_actions) { continue; }
+
+      // 2b. Fused actions, of the integrators whose derivative ids are a
+      // subset of the requested ones.
+      const auto &cbs = AllIntegrators()[t]->callbacks;
+      for (size_t integ = 0; integ < cbs.fused_gradient_action.size(); integ++)
+      {
+         if (!cbs.fused_gradient_action[integ]) { continue; }
+         const std::vector<size_t> &ids = cbs.integrator_derivative_ids[integ];
+         size_t num_requested = 0;
+         for (size_t id : ids) { num_requested += owners.count(id); }
+         // Not all of its ids requested: their own actions run in 2c.
+         if (num_requested < ids.size()) { continue; }
+
+         // The gradients share the state, read it from the first.
+         const DerivativeOperator &first = *derivatives[owners.at(ids[0])];
+         const std::vector<Vector *> &xe = first.AllIntegrators()[t]->ev.in_e;
+
+         // Point to the output E-vector of each gradient, whose own action of
+         // this integrator then does not run.
+         for (size_t id : ids)
+         {
+            const size_t i = owners.at(id);
+            ye[FindIdx(id, infds)] =
+               derivatives[i]->AllIntegrators()[t]->ev.out_e[0];
+            run[i][cbs.DerivativeCallbackIndex(integ, id)] = false;
+         }
+
+         cbs.fused_gradient_action[integ](xe, ye);
+      }
+
+      // 2c. Remaining actions not covered by fused actions.
+      // These use the registered individual actions of each integrator.
+      for (size_t i = 0; i < n; i++)
+      {
+         auto &d = *derivatives[i];
+         auto *k = d.AllIntegrators()[t];
+         const auto &callbacks = k->callbacks;
+         for (size_t j = 0; j < callbacks.actions.size(); j++)
+         {
+            if (!run[i][j]) { continue; }
+            callbacks.actions[j](k->ev.in_e, nullptr, k->ev.out_e,
+                                 d.qp_caches);
+         }
+      }
+   }
+
+   // 3. Sum the outputs of each gradient into its vector, as in
+   // DerivativeOperator::Assemble(Vector &).
+   for (size_t i = 0; i < n; i++)
+   {
+      const DerivativeOperator &d = *derivatives[i];
+      detail::TransposeOutputs(d.AllIntegrators(),
+                               &detail::DerivativeCallbacks::actions,
+                               d.outfds, d.daction_l);
+      prolongation_transpose(d.outfds[0], *d.daction_l[0], *g[i],
+                             d.lvector_mode);
+   }
+}
+
 bool DifferentiableOperator::HasSecondDerivative(size_t gradient_id,
                                                  size_t direction_id) const
 {

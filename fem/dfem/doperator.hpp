@@ -277,6 +277,8 @@ struct OperatorCallbacks
    ///@{
    /// The derivative ids each integrator registered, its Derivatives<>.
    std::vector<std::vector<size_t>> integrator_derivative_ids;
+   /// The fused gradient action of each integrator, empty if it has none.
+   std::vector<action_t> fused_gradient_action;
    ///@}
 
    /// The index of integrator @a g in the callback lists of derivative
@@ -1250,7 +1252,8 @@ public:
    }
 
 private:
-   /// DifferentiableOperator::SetupStatePA() and SetupStateMF() set the state.
+   /// DifferentiableOperator::SetupStatePA() and SetupStateMF() set the state
+   /// and DifferentiableOperator::Assemble() applies the gradient actions.
    friend class DifferentiableOperator;
 
    /// The single non-null row block of @a blocks, for the scalar Assemble
@@ -1903,11 +1906,19 @@ public:
 
    /// Collective Assemble(Vector &) of the gradients of a functional obtained
    /// from GetDerivatives(), into the @a N vectors @a g.
+   /// @note The gradients of an integrator are computed by one fused
+   /// reverse-mode action when the ids of its Derivatives<> are a subset of
+   /// the requested ones, as its activity list is fixed at compile time.
+   ///
+   /// integrator 1: Derivatives<U, V, P>   P not requested: one action per id
+   /// integrator 2: Derivatives<U, V>      fused
+   /// auto derivatives = op.GetDerivatives({U, V}, x);
+   /// op.Assemble(derivatives, {&g_u, &g_v});
    template <size_t N>
    void Assemble(const std::array<std::shared_ptr<DerivativeOperator>, N>
                  &derivatives, Vector *const (&g)[N]) const
    {
-      for (size_t i = 0; i < N; i++) { derivatives[i]->Assemble(*g[i]); }
+      Assemble(&derivatives[0], N, g);
    }
 
    /// @brief Returns true if the second derivative block
@@ -1997,6 +2008,11 @@ private:
    /// derivative is destroyed.
    void SetupStateMF(const std::shared_ptr<DerivativeOperator> *derivatives,
                      const size_t n, const MultiVector &x);
+
+   /// @brief DerivativeOperator::Assemble(Vector &) of the @a n functional
+   /// gradients @a derivatives into the @a n vectors @a g.
+   void Assemble(const std::shared_ptr<DerivativeOperator> *derivatives,
+                 const size_t n, Vector *const *g) const;
 
    bool HasFunctionalIntegrator() const
    {
@@ -2346,6 +2362,7 @@ void DifferentiableOperator::AddIntegrator(
    const auto ids = to_array(derivative_ids);
    entity_callbacks.integrator_derivative_ids.emplace_back(ids.begin(),
                                                            ids.end());
+   entity_callbacks.fused_gradient_action.emplace_back();
 
    [[maybe_unused]] auto make_field_descriptors = [&](auto fops)
    {
@@ -2685,6 +2702,35 @@ void DifferentiableOperator::AddIntegrator(
                           ctx, qfunc, outputs);
       }
    }, derivative_ids);
+
+   // Fused callbacks, of the integrators with several derivative ids
+   if constexpr (derivative_ids_t::size() > 1)
+   {
+      // Fused gradient of a functional, using one reverse-mode call
+      // with all derivative fields active, see Assemble()
+      if constexpr (check_if_functional_v<output_t>)
+      {
+         using fused_activity_t =
+            decltype(make_dependency_tuple_ct<input_t>(derivative_ids));
+         auto fused_dqfunc = make_revdiff<fused_activity_t>(qfunc);
+         auto fused_outputs =
+            make_first_derivative_outputs<input_t>(derivative_ids);
+         create_descriptors_to_fields_map<entity_t>(infds, fused_outputs);
+
+         // All the derivatives of a functional have the same union of fields.
+         IntegratorContext<entity_t> fused_ctx
+         {
+            mesh, num_entities, entities,
+            infds, infds, derivative_unionfds.at(ids[0]),
+            integration_rule, in_qlayouts, out_qlayouts, orientation
+         };
+
+         entity_callbacks.fused_gradient_action.back() =
+            MakeSharedCallback<action_t>(
+               backend_t::MakeAction(fused_ctx, fused_dqfunc, inputs,
+                                     fused_outputs));
+      }
+   }
 }
 
 } // namespace mfem::future
