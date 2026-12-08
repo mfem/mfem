@@ -592,6 +592,10 @@ void MixedSystemForm::FormLinearSystem(
    BlockVector &x, BlockVector &b, OperatorHandle &A, Vector &X_, Vector &B_,
    int copy_interior)
 {
+   // Synchronize the memory flags of the blocks with the block vectors
+   x.SyncToBlocks();
+   b.SyncToBlocks();
+
    const SparseMatrix *P = fes_u->GetConformingProlongation();
 
    if (assembly != AssemblyLevel::LEGACY)
@@ -616,8 +620,11 @@ void MixedSystemForm::FormLinearSystem(
       // flux
       if (M_u)
       {
+         Vector Xu, Bu;
          M_u->FormLinearSystem(ess_flux_tdof_list, x.GetBlock(0), b.GetBlock(0), opM_u,
-                               X_b.GetBlock(0), B_b.GetBlock(0), copy_interior);
+                               Xu, Bu, copy_interior);
+         X_b.GetBlock(0) = Xu;
+         B_b.GetBlock(0) = Bu;
          block_op->SetDiagonalBlock(0, opM_u.Ptr());
       }
       else
@@ -686,11 +693,11 @@ void MixedSystemForm::FormLinearSystem(
       // divergence
       if (B)
       {
-         Vector bp(fes_p->GetVSize()), Bp;
+         Vector bp(fes_p->GetVSize()), Xu, Bp;
          bp = 0.;
 
          B->FormRectangularLinearSystem(ess_flux_tdof_list, ess_pot_tdof_list,
-                                        x.GetBlock(0), bp, opB, X_b.GetBlock(0), Bp);
+                                        x.GetBlock(0), bp, opB, Xu, Bp);
 
          if (bsym)
          {
@@ -708,6 +715,11 @@ void MixedSystemForm::FormLinearSystem(
          block_op->SetBlock(1, 0, opB.Ptr(), (bsym)?(-1.):(+1.));
       }
 
+      x.SyncFromBlocks();
+      b.SyncFromBlocks();
+      X_b.SyncFromBlocks();
+      B_b.SyncFromBlocks();
+
       if (Mnl)
       {
          A.Reset(this, false);
@@ -716,7 +728,6 @@ void MixedSystemForm::FormLinearSystem(
       {
          A.Reset(block_op.get(), false);
       }
-
       return;
    }
 
@@ -759,13 +770,14 @@ void MixedSystemForm::FormLinearSystem(
       {
          // A, X and B point to the same data as mat, x and b
          EliminateVDofsInRHS(ess_flux_tdof_list, x, b);
-         X_.MakeRef(x, 0, x.Size());
-         B_.MakeRef(b, 0, b.Size());
          if (!copy_interior)
          {
             x.GetBlock(0).SetSubVectorComplement(ess_flux_tdof_list, 0.0);
             x.GetBlock(1) = 0.;
+            x.SyncFromBlocks();
          }
+         X_.MakeRef(x, 0, x.Size());
+         B_.MakeRef(b, 0, b.Size());
       }
    }
    else // non-conforming space
@@ -779,10 +791,13 @@ void MixedSystemForm::FormLinearSystem(
          conf_b.GetBlock(1) = b.GetBlock(1);
          R->Mult(x.GetBlock(0), conf_x.GetBlock(0));
          conf_x.GetBlock(1) = x.GetBlock(1);
+         conf_b.SyncFromBlocks();
+         conf_x.SyncFromBlocks();
          EliminateTrueDofsInRHS(ess_flux_tdof_list, conf_x, conf_b);
          R->MultTranspose(conf_b.GetBlock(0),
                           b.GetBlock(0)); // store eliminated rhs in b
          b.GetBlock(1) = conf_b.GetBlock(1);
+         b.SyncFromBlocks();
          if (hybridization)
          {
             hybridization->ReduceRHS(conf_b, B_);
@@ -822,12 +837,16 @@ void MixedSystemForm::FormLinearSystem(
          BlockVector block_X(X_, toffsets);
          R->Mult(x.GetBlock(0), block_X.GetBlock(0));
          block_X.GetBlock(1) = x.GetBlock(1);
+         block_B.SyncFromBlocks();
+         block_X.SyncFromBlocks();
          EliminateTrueDofsInRHS(ess_flux_tdof_list, block_X, block_B);
          if (!copy_interior)
          {
             block_X.GetBlock(0).SetSubVectorComplement(ess_flux_tdof_list, 0.0);
             block_X.GetBlock(1) = 0.;
          }
+         block_X.SyncFromBlocks();
+         block_B.SyncFromBlocks();
       }
    }
 }
@@ -925,6 +944,10 @@ void MixedSystemForm::FormSystemMatrix(const Array<int> &ess_flux_tdof_list,
 void MixedSystemForm::RecoverFEMSolution(const Vector &X, const BlockVector &b,
                                          BlockVector &x)
 {
+   // Synchronize the memory flags of the blocks with the block vectors
+   b.SyncToBlocks();
+   x.SyncToBlocks();
+
    const SparseMatrix *P = fes_u->GetConformingProlongation();
    if (!P) // conforming space
    {
@@ -943,9 +966,17 @@ void MixedSystemForm::RecoverFEMSolution(const Vector &X, const BlockVector &b,
          {
             M_u->RecoverFEMSolution(X_b.GetBlock(0), b.GetBlock(0), x.GetBlock(0));
          }
+         else
+         {
+            x.GetBlock(0).SyncMemory(X_b.GetBlock(0));
+         }
          if (M_p)
          {
             M_p->RecoverFEMSolution(X_b.GetBlock(1), b.GetBlock(1), x.GetBlock(1));
+         }
+         else
+         {
+            x.GetBlock(1).SyncMemory(X_b.GetBlock(1));
          }
       }
    }
@@ -960,6 +991,8 @@ void MixedSystemForm::RecoverFEMSolution(const Vector &X, const BlockVector &b,
          conf_b.GetBlock(1) = b.GetBlock(1);
          R->Mult(x.GetBlock(0), conf_x.GetBlock(0));
          conf_x.GetBlock(1) = x.GetBlock(1);
+         conf_b.SyncFromBlocks();
+         conf_x.SyncFromBlocks();
 
          if (hybridization)
          {
@@ -981,6 +1014,8 @@ void MixedSystemForm::RecoverFEMSolution(const Vector &X, const BlockVector &b,
          x.GetBlock(1) = X_b.GetBlock(1);
       }
    }
+
+   x.SyncFromBlocks();
 }
 
 void MixedSystemForm::RecoverFEMSolution(const Vector &X, BlockVector &x)
@@ -1523,6 +1558,11 @@ void MixedSystemForm::EliminateVDofsInRHS(const Array<int> &vdofs_flux,
       return;
    }
 #endif //MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
+
+   // Synchronize the memory flags of the blocks with the block vectors
+   x.SyncToBlocks();
+   b.SyncToBlocks();
+
    if (B)
    {
       if (bsym)
@@ -1546,6 +1586,8 @@ void MixedSystemForm::EliminateVDofsInRHS(const Array<int> &vdofs_flux,
    {
       b.GetBlock(0).SetSubVector(vdofs_flux, 0.);
    }
+
+   b.SyncFromBlocks();
 }
 
 void MixedSystemForm::Mult(const Vector &x, Vector &y) const
