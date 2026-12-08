@@ -272,6 +272,30 @@ struct OperatorCallbacks
    DerivativeActionMap derivative_apply;
    DerivativeTransposeMap derivative_transpose;
 
+   /// @name Fused callbacks
+   /// Indexed by integrator, in the order of registration.
+   ///@{
+   /// The derivative ids each integrator registered, its Derivatives<>.
+   std::vector<std::vector<size_t>> integrator_derivative_ids;
+   ///@}
+
+   /// The index of integrator @a g in the callback lists of derivative
+   /// @a id: the number of integrators before it that registered @a id.
+   ///
+   /// g = 0: Derivatives<U>      derivative_action[U] = [g0, g1]
+   /// g = 1: Derivatives<U, X>   derivative_action[X] = [g1]
+   /// DerivativeCallbackIndex(0, U) == 0
+   /// DerivativeCallbackIndex(1, U) == 1, DerivativeCallbackIndex(1, X) == 0
+   size_t DerivativeCallbackIndex(size_t g, size_t id) const
+   {
+      size_t pos = 0;
+      for (size_t h = 0; h < g; h++)
+      {
+         for (size_t i : integrator_derivative_ids[h]) { pos += i == id; }
+      }
+      return pos;
+   }
+
    SecondDerivativeSetupMap second_derivative_setup;
    SecondDerivativeActionMap second_derivative_action;
    SecondDerivativeActionMap second_derivative_apply;
@@ -2313,6 +2337,9 @@ void DifferentiableOperator::AddIntegrator(
 
    entity_callbacks.actions.push_back(
       backend_t::MakeAction(ctx, qfunc, inputs, outputs));
+   const auto ids = to_array(derivative_ids);
+   entity_callbacks.integrator_derivative_ids.emplace_back(ids.begin(),
+                                                           ids.end());
 
    [[maybe_unused]] auto make_field_descriptors = [&](auto fops)
    {
