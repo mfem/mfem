@@ -48,7 +48,6 @@ protected:
    ParLinearForm *pb_u{};        ///< flux r.h.s.
    ParLinearForm *pb_p{};        ///< potential r.h.s.
 
-   void UpdateTOffsets();
    void AllocBlockOp();
 
    void AssembleDivLDGSharedFaces(int skip_zeros);

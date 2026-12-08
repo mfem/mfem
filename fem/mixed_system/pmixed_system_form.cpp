@@ -24,16 +24,6 @@ ParMixedSystemForm::ParMixedSystemForm(ParFiniteElementSpace *fes_u_,
    UpdateTOffsets();
 }
 
-void ParMixedSystemForm::UpdateTOffsets()
-{
-   if (!toffsets.OwnsData()) { toffsets.DeleteAll(); }
-   toffsets.SetSize(3);
-   toffsets[0] = 0;
-   toffsets[1] = pfes_u.GetTrueVSize();
-   toffsets[2] = pfes_p.GetTrueVSize();
-   toffsets.PartialSum();
-}
-
 BilinearForm *ParMixedSystemForm::GetFluxMassForm()
 {
    if (!pM_u)
@@ -570,7 +560,7 @@ void ParMixedSystemForm::AllocBlockOp()
 {
    bool noblock = reduction || hybridization;
 
-   if (!noblock)
+   if (!noblock && (!block_op || block_op->RowOffsets() != toffsets))
    {
       block_op.reset(new BlockOperator(toffsets));
    }
