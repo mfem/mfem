@@ -1975,6 +1975,12 @@ private:
                              const bool use_cached_setup,
                              std::shared_ptr<DerivativeOperator> *derivatives);
 
+   /// The index in the @a n @a derivatives of each derivative id, which must
+   /// be unique.
+   std::map<size_t, size_t> CreateOwnersMap(
+      const std::shared_ptr<DerivativeOperator> *derivatives,
+      const size_t n) const;
+
    /// @brief Collective setup of the @a n @a derivatives of one
    /// GetDerivatives() or GetSecondDerivatives() call with use_cached_setup
    /// (PA). The state @a x is prolonged into infields_l and restricted once

@@ -431,6 +431,20 @@ void DifferentiableOperator::SetupStateMF(
    if (lvector_mode) { detail::SyncLVectorAliasMemory(x, infields_l); }
 }
 
+std::map<size_t, size_t> DifferentiableOperator::CreateOwnersMap(
+   const std::shared_ptr<DerivativeOperator> *derivatives,
+   const size_t n) const
+{
+   std::map<size_t, size_t> owners;
+   for (size_t i = 0; i < n; i++)
+   {
+      const size_t id = derivatives[i]->direction.id;
+      MFEM_VERIFY(owners.emplace(id, i).second,
+                  "derivative id " << id << " is requested twice");
+   }
+   return owners;
+}
+
 bool DifferentiableOperator::HasSecondDerivative(size_t gradient_id,
                                                  size_t direction_id) const
 {
