@@ -14,8 +14,11 @@
 #ifdef MFEM_USE_MPI
 
 #include "linalg.hpp"
+#include "../general/forall.hpp"
 #include "../fem/pfespace.hpp"
 #include "../fem/pbilinearform.hpp"
+#include "../fem/lor/lor.hpp"
+#include "../fem/lor/lor_batched.hpp"
 
 namespace mfem
 {
@@ -26,7 +29,7 @@ GeneralAMS::GeneralAMS(const Operator& curlcurl_op_,
                        const Operator& pispacesolver_,
                        const Operator& gspacesolver_,
                        const Operator& smoother_,
-                       const Array<int>& ess_tdof_list_)
+                       const Array<int>& ess_tdof_list_, bool singular_)
    :
    Solver(curlcurl_op_.Height()),
    curlcurl_op(curlcurl_op_),
@@ -35,8 +38,18 @@ GeneralAMS::GeneralAMS(const Operator& curlcurl_op_,
    pispacesolver(pispacesolver_),
    gspacesolver(gspacesolver_),
    smoother(smoother_),
-   ess_tdof_list(ess_tdof_list_)
+   ess_tdof_list(ess_tdof_list_), singular(singular_),
+   residual(height), temp(height),
+   gspacetemp(singular ? 0 : gradient.Width()),
+   gspacecorrection(singular ? 0 : gradient.Width()),
+   pispacetemp(pi.Width()), pispacecorrection(pi.Width())
 {
+   residual.UseDevice(true);
+   temp.UseDevice(true);
+   gspacetemp.UseDevice(true);
+   gspacecorrection.UseDevice(true);
+   pispacetemp.UseDevice(true);
+   pispacecorrection.UseDevice(true);
 }
 
 GeneralAMS::~GeneralAMS()
@@ -46,9 +59,9 @@ GeneralAMS::~GeneralAMS()
 void GeneralAMS::FormResidual(const Vector& rhs, const Vector& x,
                               Vector& residual) const
 {
+   MFEM_PERF_SCOPE("AMS::FormResidual");
    curlcurl_op.Mult(x, residual);
-   residual *= -1.0;
-   residual += rhs;
+   subtract(rhs, residual, residual);
 }
 
 /*
@@ -72,48 +85,61 @@ void GeneralAMS::Mult(const Vector& x, Vector& y) const
    MFEM_ASSERT(x.Size() == y.Size(), "Sizes don't match!");
    MFEM_ASSERT(curlcurl_op.Height() == x.Size(), "Sizes don't match!");
 
-   Vector residual(x.Size());
-   residual = 0.0;
+   MFEM_PERF_SCOPE("AMS::Mult");
+   y.UseDevice(true);
    y = 0.0;
+   {
+      MFEM_PERF_SCOPE("AMS::PreSmooth");
+      smoother.Mult(x, y);
+   }
 
-   // smooth
-   smoother.Mult(x, y);
+   auto CorrectGradient = [&]()
+   {
+      FormResidual(x, y, residual);
+      residual.SetSubVector(ess_tdof_list, 0.0);
+      gradient.MultTranspose(residual, gspacetemp);
+      gspacecorrection = 0.0;
+      gspacesolver.Mult(gspacetemp, gspacecorrection);
+      gradient.Mult(gspacecorrection, residual);
+      residual.SetSubVector(ess_tdof_list, 0.0);
+      y += residual;
+   };
+   if (!singular) { CorrectGradient(); }
 
-   // g-space correction
    FormResidual(x, y, residual);
-   Vector gspacetemp(gradient.Width());
-   gradient.MultTranspose(residual, gspacetemp);
-   Vector gspacecorrection(gradient.Width());
-   gspacecorrection = 0.0;
-   gspacesolver.Mult(gspacetemp, gspacecorrection);
-   gradient.Mult(gspacecorrection, residual);
-   y += residual;
-
-   // pi-space correction
-   FormResidual(x, y, residual);
-   Vector pispacetemp(pi.Width());
-
-   pi.MultTranspose(residual, pispacetemp);
-
-   Vector pispacecorrection(pi.Width());
+   residual.SetSubVector(ess_tdof_list, 0.0);
+   {
+      MFEM_PERF_SCOPE("AMS::PiTranspose");
+      pi.MultTranspose(residual, pispacetemp);
+   }
    pispacecorrection = 0.0;
-   pispacesolver.Mult(pispacetemp, pispacecorrection);
-   pi.Mult(pispacecorrection, residual);
+   {
+      MFEM_PERF_SCOPE("AMS::PiSolve");
+      pispacesolver.Mult(pispacetemp, pispacecorrection);
+   }
+   {
+      MFEM_PERF_SCOPE("AMS::PiForward");
+      pi.Mult(pispacecorrection, residual);
+   }
+   residual.SetSubVector(ess_tdof_list, 0.0);
    y += residual;
 
-   // g-space correction
-   FormResidual(x, y, residual);
-   gradient.MultTranspose(residual, gspacetemp);
-   gspacecorrection = 0.0;
-   gspacesolver.Mult(gspacetemp, gspacecorrection);
-   gradient.Mult(gspacecorrection, residual);
-   y += residual;
+   if (!singular) { CorrectGradient(); }
 
-   // smooth
    FormResidual(x, y, residual);
-   Vector temp(x.Size());
-   smoother.Mult(residual, temp);
+   {
+      MFEM_PERF_SCOPE("AMS::PostSmooth");
+      smoother.Mult(residual, temp);
+   }
    y += temp;
+   // Essential equations of the constrained operator are identity rows.
+   const auto indices = ess_tdof_list.Read();
+   const auto input = x.Read();
+   auto output = y.ReadWrite();
+   mfem::forall(ess_tdof_list.Size(), [=] MFEM_HOST_DEVICE (int i)
+   {
+      output[indices[i]] = input[indices[i]];
+   });
 }
 
 // Pi-space constructor
@@ -342,11 +368,8 @@ public:
    {
       amg_->Mult(x, y);
 
-      auto Y = y.HostReadWrite();
-      for (int k : ess_tdof_list)
-      {
-         Y[k] = 0.0;
-      }
+      y.UseDevice(true);
+      y.SetSubVector(ess_tdof_list, 0.0);
    }
 
    void SetOperator(const Operator&) override { }
@@ -451,7 +474,7 @@ MatrixFreeAMS::MatrixFreeAMS(
    }
 
    // get H1 space
-   FiniteElementCollection *h1_fec = new H1_FECollection(order, dim);
+   h1_fec = new H1_FECollection(order, dim);
    h1_fespace = new ParFiniteElementSpace(mesh, h1_fec);
    h1_fespace_d = new ParFiniteElementSpace(mesh, h1_fec, dim, Ordering::byVDIM);
 
@@ -493,7 +516,181 @@ MatrixFreeAMS::MatrixFreeAMS(
    general_ams = new GeneralAMS(oper, *Pi, *Gradient, *Pispacesolver,
                                 *Gspacesolver, *smoother, ess_tdof_list);
 
-   delete h1_fec;
+}
+
+namespace
+{
+// Identical scalar auxiliary operators share both their matrix and AMG setup.
+// The vector H1 space is byNODES, so each local component is a contiguous block.
+class ComponentLORAMG : public Solver
+{
+   std::unique_ptr<HypreParMatrix> matrix;
+   std::unique_ptr<HypreBoomerAMG> amg;
+   Array<int> offsets, essential;
+   std::unique_ptr<BlockDiagonalPreconditioner> blocks;
+   mutable bool native_setup_ = false;
+   hypre_ParVector *native_rhs_ = nullptr;
+   hypre_ParVector *native_solution_ = nullptr;
+public:
+   ComponentLORAMG(ParFiniteElementSpace &fes, Coefficient &diffusion,
+                   Coefficient *mass, const Array<int> &ess_tdofs,
+                   int components, bool batch_components = false)
+      : Solver(components * fes.GetTrueVSize()), offsets(components + 1)
+   {
+      ParBilinearForm a(&fes);
+      a.AddDomainIntegrator(new DiffusionIntegrator(diffusion));
+      if (mass) { a.AddDomainIntegrator(new MassIntegrator(*mass)); }
+      MFEM_VERIFY(BatchedLORAssembly::FormIsSupported(a),
+                  "MatrixFreeAMS batched auxiliary assembly requires tensor elements, order <= 5");
+      OperatorHandle A;
+      {
+         MFEM_PERF_SCOPE("AMS::AssembleAuxiliaryLOR");
+         BatchedLORAssembly lor(fes);
+         lor.Assemble(a, ess_tdofs, A);
+      }
+      matrix.reset(A.As<HypreParMatrix>());
+      A.SetOperatorOwner(false);
+      amg.reset(new HypreBoomerAMG(*matrix));
+      amg->SetPrintLevel(0);
+      if (components > 1)
+      {
+         // The Gaussian coarse solve only handles one RHS. l1-Jacobi supports
+         // multivectors on CPU and GPU; use it in the scalar reference as well.
+         amg->SetRelaxType(18);
+         MFEM_VERIFY(!HYPRE_BoomerAMGSetCycleRelaxType(*amg, 18, 3),
+                     "Setting auxiliary AMG coarse l1-Jacobi failed");
+         if (batch_components)
+         {
+            native_rhs_ = hypre_ParMultiVectorCreate(matrix->GetComm(),
+                          matrix->GetGlobalNumRows(), matrix->GetRowStarts(),
+                          components);
+            native_solution_ = hypre_ParMultiVectorCreate(matrix->GetComm(),
+                               matrix->GetGlobalNumRows(), matrix->GetRowStarts(),
+                               components);
+         }
+      }
+      const int n = fes.GetTrueVSize();
+      for (int c = 0; c <= components; ++c) { offsets[c] = c * n; }
+      blocks.reset(new BlockDiagonalPreconditioner(offsets));
+      for (int c = 0; c < components; ++c)
+      {
+         blocks->SetDiagonalBlock(c, amg.get());
+         for (int i = 0; i < ess_tdofs.Size(); ++i)
+         {
+            essential.Append(ess_tdofs[i] + c * n);
+         }
+      }
+   }
+
+   ~ComponentLORAMG() override
+   {
+      if (native_rhs_) { hypre_ParVectorDestroy(native_rhs_); }
+      if (native_solution_) { hypre_ParVectorDestroy(native_solution_); }
+   }
+
+   void SetOperator(const Operator &) override
+   {
+      MFEM_ABORT("Reconstruct ComponentLORAMG to update coefficients or geometry");
+   }
+
+   void Mult(const Vector &x, Vector &y) const override
+   {
+      y.UseDevice(true);
+      if (native_rhs_)
+      {
+         MFEM_VERIFY(x.Size() == Width() && y.Size() == Height(),
+                     "Incorrect component auxiliary vector size");
+         auto *rhs = hypre_ParVectorLocalVector(native_rhs_);
+         auto *solution = hypre_ParVectorLocalVector(native_solution_);
+         const auto memory_class = GetHypreMemoryClass();
+         const auto location = GetHypreMemoryLocation();
+         // Rebind borrowed buffers on every call; the hierarchy, multivector
+         // strides and communication workspaces retain the component count.
+         hypre_VectorData(rhs) = const_cast<real_t *>(
+                                   x.GetMemory().Read(memory_class, x.Size()));
+         hypre_VectorData(solution) = y.GetMemory().Write(memory_class, y.Size());
+         hypre_VectorMemoryLocation(rhs) = location;
+         hypre_VectorMemoryLocation(solution) = location;
+         hypre_SeqVectorSetDataOwner(rhs, 0);
+         hypre_SeqVectorSetDataOwner(solution, 0);
+         if (!native_setup_)
+         {
+            MFEM_VERIFY(!hypre_ParVectorInitialize_v2(native_rhs_, location) &&
+                        !hypre_ParVectorInitialize_v2(native_solution_, location),
+                        "Initializing auxiliary AMG multivectors failed");
+            MFEM_VERIFY(!HYPRE_BoomerAMGSetup(*amg, *matrix, native_rhs_,
+                                            native_solution_),
+                        "Setting up auxiliary multivector AMG failed");
+            native_setup_ = true;
+         }
+         MFEM_VERIFY(!HYPRE_ParVectorSetConstantValues(native_solution_, 0.0),
+                     "Zeroing auxiliary AMG initial guess failed");
+         MFEM_VERIFY(!HYPRE_BoomerAMGSolve(*amg, *matrix, native_rhs_,
+                                         native_solution_),
+                     "Applying auxiliary multivector AMG failed");
+      }
+      else { blocks->Mult(x, y); }
+      y.SetSubVector(essential, 0.0);
+   }
+};
+}
+
+MatrixFreeAMS::MatrixFreeAMS(
+   ParBilinearForm &aform, Operator &oper, ParFiniteElementSpace &nd_fespace,
+   ParFiniteElementSpace &h1_fespace_, Coefficient &alpha, Coefficient &beta,
+   const Array<int> &nd_ess_tdofs, const Array<int> &h1_ess_tdofs,
+   bool singular, real_t damping, bool batch_auxiliary)
+   : Solver(oper.Height()), h1_fespace(&h1_fespace_), own_h1_fespace(false)
+{
+   auto *mesh = nd_fespace.GetParMesh();
+   const int dim = mesh->Dimension();
+   const auto *nd_fec = dynamic_cast<const ND_FECollection *>(nd_fespace.FEColl());
+   const auto *h1_fec_ = dynamic_cast<const H1_FECollection *>(h1_fespace->FEColl());
+   MFEM_VERIFY(nd_fec && h1_fec_ && h1_fespace->GetParMesh() == mesh &&
+               h1_fespace->GetVDim() == 1 &&
+               h1_fespace->GetMaxElementOrder() == nd_fespace.GetMaxElementOrder(),
+               "MatrixFreeAMS requires matching scalar H1 and ND spaces");
+   MFEM_VERIFY(nd_fec->GetClosedBasisType() == BasisType::GaussLobatto &&
+               nd_fec->GetOpenBasisType() == BasisType::GaussLegendre &&
+               h1_fec_->GetBasisType() == BasisType::GaussLobatto,
+               "MatrixFreeAMS PA transfers require Lobatto H1 and Lobatto/Legendre ND bases");
+   MFEM_VERIFY(damping > 0.0 && damping <= 1.0, "Invalid Jacobi damping");
+
+   MFEM_PERF_SCOPE("AMS::Setup");
+   {
+      MFEM_PERF_SCOPE("AMS::AssembleDiagonal");
+      smoother = new OperatorJacobiSmoother(aform, nd_ess_tdofs, damping);
+   }
+   {
+      MFEM_PERF_SCOPE("AMS::BuildVectorSpace");
+      h1_fespace_d = new ParFiniteElementSpace(mesh, h1_fespace->FEColl(),
+                                              dim, Ordering::byNODES);
+   }
+   pa_grad = nullptr;
+   if (!singular)
+   {
+      pa_grad = new ParDiscreteLinearOperator(h1_fespace, &nd_fespace);
+      pa_grad->SetAssemblyLevel(AssemblyLevel::PARTIAL);
+      pa_grad->AddDomainInterpolator(new GradientInterpolator);
+      pa_grad->Assemble();
+      pa_grad->FormRectangularSystemMatrix(Gradient);
+   }
+   {
+      MFEM_PERF_SCOPE("AMS::BuildPi");
+      pa_interp = new ParDiscreteLinearOperator(h1_fespace_d, &nd_fespace);
+      pa_interp->SetAssemblyLevel(AssemblyLevel::PARTIAL);
+      pa_interp->AddDomainInterpolator(new IdentityInterpolator);
+      pa_interp->Assemble();
+      pa_interp->FormRectangularSystemMatrix(Pi);
+   }
+
+   Gspacesolver = singular ? nullptr : new ComponentLORAMG(
+      *h1_fespace, beta, nullptr, h1_ess_tdofs, 1);
+   Pispacesolver = new ComponentLORAMG(*h1_fespace, alpha, &beta, h1_ess_tdofs,
+                                      dim, batch_auxiliary);
+   general_ams = new GeneralAMS(oper, *Pi, singular ? *Pi : *Gradient, *Pispacesolver,
+                                singular ? *Pispacesolver : *Gspacesolver,
+                                *smoother, nd_ess_tdofs, singular);
 }
 
 MatrixFreeAMS::~MatrixFreeAMS()
@@ -504,8 +701,9 @@ MatrixFreeAMS::~MatrixFreeAMS()
    delete Gspacesolver;
    delete Pispacesolver;
    delete general_ams;
-   delete h1_fespace;
+   if (own_h1_fespace) { delete h1_fespace; }
    delete h1_fespace_d;
+   delete h1_fec;
 }
 
 } // namespace mfem

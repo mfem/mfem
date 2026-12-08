@@ -27,6 +27,7 @@ class MatrixCoefficient;
 class ParMesh;
 class ParBilinearForm;
 class ParDiscreteLinearOperator;
+class FiniteElementCollection;
 
 /** @brief Auxiliary space solvers for MatrixFreeAMS preconditioner
 
@@ -133,7 +134,7 @@ public:
               const Operator& pispacesolver_,
               const Operator& gspacesolver_,
               const Operator& smoother_,
-              const Array<int>& ess_tdof_list_);
+              const Array<int>& ess_tdof_list_, bool singular_ = false);
    virtual ~GeneralAMS();
 
    /// in principle this should set A_ = op;
@@ -149,6 +150,9 @@ private:
    const Operator& gspacesolver;
    const Operator& smoother;
    const Array<int> ess_tdof_list;
+   const bool singular;
+   mutable Vector residual, temp, gspacetemp, gspacecorrection;
+   mutable Vector pispacetemp, pispacecorrection;
 
    void FormResidual(const Vector& rhs, const Vector& x,
                      Vector& residual) const;
@@ -202,6 +206,27 @@ public:
 
    ~MatrixFreeAMS();
 
+   /** @brief Scalar-coefficient, batched-LOR variant with explicit true DOFs.
+
+       The scalar H1 space must have the same mesh and order as the ND space,
+       with Gauss-Lobatto nodes. ND must use Gauss-Lobatto/Gauss-Legendre bases.
+       The Pi components share one scalar AMG hierarchy. If @a singular is true,
+       omit the G correction (also useful as a preconditioning approximation
+       for nearly insulating regions); the actual mass term is retained.
+       The supplied spaces must outlive this object.
+       The vector auxiliary solve uses l1-Jacobi on all levels, including the
+       coarse level. With @a batch_auxiliary, all component RHSs share one hypre
+       multivector cycle; otherwise they use separate scalar cycles with the
+       same relaxation settings. The scalar G correction is unchanged. */
+   MatrixFreeAMS(ParBilinearForm &aform, Operator &oper,
+                 ParFiniteElementSpace &nd_fespace,
+                 ParFiniteElementSpace &h1_fespace_,
+                 Coefficient &alpha, Coefficient &beta,
+                 const Array<int> &nd_ess_tdofs,
+                 const Array<int> &h1_ess_tdofs,
+                 bool singular = false, real_t damping = 0.25,
+                 bool batch_auxiliary = true);
+
    void SetOperator(const Operator &op) {}
 
    void Mult(const Vector& x, Vector& y) const { general_ams->Mult(x, y); }
@@ -220,6 +245,8 @@ private:
 
    ParFiniteElementSpace * h1_fespace;
    ParFiniteElementSpace * h1_fespace_d;
+   FiniteElementCollection *h1_fec = nullptr;
+   bool own_h1_fespace = true;
 };
 
 } // namespace mfem

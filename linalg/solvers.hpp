@@ -16,6 +16,7 @@
 #include "densemat.hpp"
 #include "handle.hpp"
 #include <memory>
+#include <vector>
 
 #ifdef MFEM_USE_MPI
 #include <mpi.h>
@@ -317,6 +318,13 @@ public:
 
    /// This should be called before SetOperator
    virtual void SetPreconditioner(Solver &pr);
+
+   /// Attach a preconditioner, or detach the current one when @a pr is null.
+   void SetPreconditioner(Solver *pr)
+   {
+      if (pr) { SetPreconditioner(*pr); }
+      else { prec = nullptr; }
+   }
 
    /// Also calls SetOperator for the preconditioner if there is one
    void SetOperator(const Operator &op) override;

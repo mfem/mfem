@@ -101,7 +101,7 @@ void BatchedLORAssembly::FormLORVertexCoordinates(FiniteElementSpace &fes_ho,
    Vector nodal_evec(nodal_restriction->Height());
    nodal_restriction->Mult(*nodal_gf, nodal_evec);
 
-   const IntegrationRule ir = GetLobattoIntRule(
+   const IntegrationRule &ir = GetLORIntRule(
                                  mesh_ho.GetTypicalElementGeometry(), nd1d);
 
    // Map from nodal E-vector to Q-vector at the LOR vertex points
@@ -740,10 +740,17 @@ BatchedLORAssembly::BatchedLORAssembly(FiniteElementSpace &fes_ho_)
    FormLORVertexCoordinates(fes_ho, X_vert);
 }
 
+const IntegrationRule &GetLORIntRule(Geometry::Type geom, int nd1d)
+{
+   // FE basis maps and quadrature interpolators cache the rule's address.
+   // A kernel-local rule leaves dangling cache keys after LOR assembly.
+   static IntegrationRules irs(0, Quadrature1D::GaussLobatto);
+   return irs.Get(geom, 2*nd1d - 3);
+}
+
 IntegrationRule GetLobattoIntRule(Geometry::Type geom, int nd1d)
 {
-   IntegrationRules irs(0, Quadrature1D::GaussLobatto);
-   return irs.Get(geom, 2*nd1d - 3);
+   return GetLORIntRule(geom, nd1d);
 }
 
 IntegrationRule GetCollocatedIntRule(FiniteElementSpace &fes)
