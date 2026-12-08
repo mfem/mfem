@@ -270,16 +270,29 @@ void OptimizationProblem::Finalize()
          upper[id] = role.GetUpper();
       }
    }
-   // reverse the inequality constraints order
-   std::reverse(constraints.begin() + num_eq, constraints.end());
-   std::reverse(constraint_ids.begin() + num_eq, constraint_ids.end());
-   std::reverse(lower.begin() + num_eq, lower.end());
-   std::reverse(upper.begin() + num_eq, upper.end());
-   // drop the gap left by the objective, if any
+   if (obj_id >= 0)
+   {
+      for (int index = num_eq; index < num_eq + num_ineq; ++index)
+      {
+         constraints[index] = constraints[index + 1];
+         constraint_ids[index] = constraint_ids[index + 1];
+         lower[index] = lower[index + 1];
+         upper[index] = upper[index + 1];
+      }
+   }
+
    constraints.SetSize(num_eq + num_ineq);
    constraint_ids.SetSize(num_eq + num_ineq);
    lower.SetSize(num_eq + num_ineq);
    upper.SetSize(num_eq + num_ineq);
+
+   if (num_ineq > 1)
+   {
+      std::reverse(constraints.begin() + num_eq, constraints.end());
+      std::reverse(constraint_ids.begin() + num_eq, constraint_ids.end());
+      std::reverse(lower.begin() + num_eq, lower.end());
+      std::reverse(upper.begin() + num_eq, upper.end());
+   }
 
    // clear cached state-less derivatives
    func_derivatives.clear();
