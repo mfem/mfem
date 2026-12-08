@@ -823,9 +823,10 @@ TEST_CASE("QuadratureInterpolator entity list",
    {
       const real_t *f = q_full.HostRead();
       real_t *r = q_ref.HostWrite();
+      auto h_list = list.HostRead();
       for (int j = 0; j < q_size * n; j++)
       {
-         r[j] = f[j % q_size + q_size * list[j / q_size]];
+         r[j] = f[j % q_size + q_size * h_list[j / q_size]];
       }
    }
    REQUIRE(max_diff(q_list, q_ref) == MFEM_Approx(0.0));
