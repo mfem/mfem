@@ -612,6 +612,20 @@ void MixedSystemHybridization::GetFDofs(int el, Array<int> &fdofs) const
    }
 }
 
+void MixedSystemHybridization::ZeroSharedFDofs(const Array<int> &fdofs,
+                                               Array<bool> &vdof_marker,
+                                               Vector &b_l)
+{
+   // The assembled RHS is split among the elements sharing a VDOF, so only
+   // the first element visiting it gets its value.
+   for (int i = 0; i < fdofs.Size(); i++)
+   {
+      const int vdof = UnsignIndex(fdofs[i]);
+      if (vdof_marker[vdof]) { b_l(i) = 0.; }
+      else { vdof_marker[vdof] = true; }
+   }
+}
+
 void MixedSystemHybridization::GetEDofs(int el, Array<int> &edofs) const
 {
    const int o = hat_offsets[el];
@@ -2852,6 +2866,8 @@ void MixedSystemHybridization::ReduceRHS(const BlockVector &b_t,
    Array<int> faces;
    Vector bu_l, bp_l, u_l, p_l;
    Array<int> u_vdofs, p_dofs;
+   Array<bool> vdof_marker(bu.Size());
+   vdof_marker = false;
 
    for (int el = 0; el < NE; el++)
    {
@@ -2859,6 +2875,7 @@ void MixedSystemHybridization::ReduceRHS(const BlockVector &b_t,
 
       GetFDofs(el, u_vdofs);
       bu.GetSubVector(u_vdofs, bu_l);
+      ZeroSharedFDofs(u_vdofs, vdof_marker, bu_l);
 
       fes_p.GetElementVDofs(el, p_dofs);
       bp.GetSubVector(p_dofs, bp_l);
@@ -3037,6 +3054,8 @@ void MixedSystemHybridization::ComputeSolution(const BlockVector &b_t,
    Array<int> faces;
    Vector bu_l, bp_l, u_l, p_l;
    Array<int> u_vdofs, p_dofs;
+   Array<bool> vdof_marker(bu.Size());
+   vdof_marker = false;
 
    for (int el = 0; el < NE; el++)
    {
@@ -3044,6 +3063,7 @@ void MixedSystemHybridization::ComputeSolution(const BlockVector &b_t,
 
       GetFDofs(el, u_vdofs);
       bu.GetSubVector(u_vdofs, bu_l);
+      ZeroSharedFDofs(u_vdofs, vdof_marker, bu_l);
 
       fes_p.GetElementVDofs(el, p_dofs);
       bp.GetSubVector(p_dofs, bp_l);
