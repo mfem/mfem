@@ -241,7 +241,7 @@ void MixedSystemHybridization::Init(const Array<int> &ess_flux_tdof_list)
    Be_data.SetSize(Be_offsets[NE]); Be_data = 0.;
 #endif //MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
 
-   if (c_bfi_p)
+   if (c_bfi_p || !boundary_constraint_pot_integs.empty())
    {
       AllocEG();
       if (IsNonlinear())
@@ -1324,7 +1324,8 @@ void MixedSystemHybridization::ComputeH(ComputeHMode mode,
          BAiCt.SetSize(B.Height(), Ct1.Width());
          mfem::Mult(B, AiCt, BAiCt);
 
-         if (c_bfi_p || mode == ComputeHMode::Gradient)
+         if (c_bfi_p || !boundary_constraint_pot_integs.empty() ||
+             mode == ComputeHMode::Gradient)
          {
             DenseMatrix E;
             GetEFaceMatrix(faces[f1], el1_1 != el, E);
@@ -1350,7 +1351,8 @@ void MixedSystemHybridization::ComputeH(ComputeHMode mode,
             CAiBt.SetSize(Ct2.Width(), B.Height());
             mfem::MultAtB(Ct2, AiBt, CAiBt);
 
-            if (c_bfi_p || mode == ComputeHMode::Gradient)
+            if (c_bfi_p || !boundary_constraint_pot_integs.empty() ||
+                mode == ComputeHMode::Gradient)
             {
                DenseMatrix G;
                GetGFaceMatrix(faces[f2], el2_1 != el, G);
@@ -2884,7 +2886,7 @@ void MixedSystemHybridization::ReduceRHS(const BlockVector &b_t,
          b_rl.SetSize(Ct_l.Width());
          Ct_l.MultTranspose(u_l, b_rl);
 
-         if (c_bfi_p)
+         if (G_data.Size() > 0)
          {
             DenseMatrix G;
             GetGFaceMatrix(faces[f], el1 != el, G);
@@ -3067,7 +3069,7 @@ void MixedSystemHybridization::ComputeSolution(const BlockVector &b_t,
          Ct_l.AddMult_a(-1., sol_rl, bu_l);
 
          //bp - E sol
-         if (c_bfi_p)
+         if (E_data.Size() > 0)
          {
             DenseMatrix E;
             GetEFaceMatrix(faces[f], el1 != el, E);
@@ -3454,14 +3456,16 @@ void MixedSystemHybridization::Reset()
 
    A_empty = true;
    Bf_data = 0.;
+#ifdef MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
+   Be_data = 0.;
+#endif //MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
    if (Df_data.Size())
    {
       Df_data = 0.;
       D_empty = true;
    }
-#ifdef MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
-   Be_data = 0.;
-#endif //MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
+   E_data = 0.;
+   G_data = 0.;
 }
 
 #ifndef MFEM_MIXED_SYSTEM_HYBRIDIZATION_GRAD_MAT
