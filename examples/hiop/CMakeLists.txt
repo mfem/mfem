@@ -61,7 +61,7 @@ if (MFEM_ENABLE_TESTING)
           ${MPIEXEC_POSTFLAGS})
       else()
         add_test(NAME ${TEST_NAME}_ser
-          COMMAND ${TEST_NAME} ${THIS_TEST_OPTIONS})
+          COMMAND $<TARGET_FILE:${TEST_NAME}> ${THIS_TEST_OPTIONS})
       endif()
     else()
       add_test(NAME ${TEST_NAME}_np=4
