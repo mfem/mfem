@@ -88,4 +88,4 @@ clean-build:
 clean-exec:
 	@rm -f anisodiff*.mesh sol_t*.gf sol_q*.gf mfem-logo.mesh convdiff*.mesh
 	@rm -f panisodiff*.mesh pconvdiff*.mesh
-	@rm -rf Anisodiff* Convdiff* Mfem-logo* PAnisodiff* PConvdiff*
+	@rm -rf Anisodiff* Convdiff* Mfem-logo* PAnisodiff* PConvdiff* ParaView

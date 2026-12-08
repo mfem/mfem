@@ -668,7 +668,7 @@ public:
 
    /// Constructor (compounded integrators)
    template<int N>
-   VectorBlockDiagonalIntegrator(BilinearFormIntegrator *integs_[N])
+   VectorBlockDiagonalIntegrator(BilinearFormIntegrator *(&integs_)[N])
       : numBlocks(N)
    {
       integs.reserve(numBlocks);
@@ -803,6 +803,20 @@ public:
       else
          AssembleFaceMat<>(fx, el1, el1, trace_el, trace_el,
                            elmat, trace_el, el1, el2, Trans);
+   }
+
+   void AssembleHDGFaceMatrix(int side,
+                              const FiniteElement &trace_el,
+                              const FiniteElement &el,
+                              FaceElementTransformations &Trans,
+                              DenseMatrix &elmat) override
+   {
+      using face_fx = void (BilinearFormIntegrator::*)(
+                         int, const FiniteElement &, const FiniteElement &,
+                         FaceElementTransformations &, DenseMatrix &);
+      face_fx fx = &BilinearFormIntegrator::AssembleHDGFaceMatrix;
+      AssembleFaceMat<>(fx, el, el, trace_el, trace_el,
+                        elmat, side, trace_el, el, Trans);
    }
 
    real_t ComputeHDGFaceEnergy(int side,

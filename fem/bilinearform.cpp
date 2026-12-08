@@ -1820,6 +1820,15 @@ void MixedBilinearForm::Assemble(int skip_zeros)
             if (pform && pmesh->FaceIsTrueInterior(i)) { continue; }
 #endif // MFEM_USE_MPI
 
+            // Master faces of non-conforming meshes are integrated through
+            // the slave faces (shared slave faces are skipped above)
+            if (mesh->Nonconforming())
+            {
+               int inf1, inf2, ncface;
+               mesh->GetFaceInfos(i, &inf1, &inf2, &ncface);
+               if (ncface >= 0 && inf2 < 0) { continue; }
+            }
+
             // The test_fe2 object is really a dummy and not used on the
             // boundaries, but we can't dereference a NULL pointer, and we don't
             // want to actually make a fake element.
