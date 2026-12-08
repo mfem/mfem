@@ -1482,9 +1482,8 @@ inline void EAMassAssemble3DSymmetric(const int NE,
                                       Vector &eadata,
                                       const bool add)
 {
-   // Number of unordered basis pairs and tensor-product element dofs.
+   // Number of unordered basis pairs.
    constexpr int NPAIRS = D1D * (D1D + 1) / 2;
-   constexpr int NDOFS = D1D * D1D * D1D;
    // The host processes all x pairs; devices split them into small tiles.
    constexpr int PAIR_TILE = USE_DEVICE ? 4 : NPAIRS;
    constexpr int NTILES = (NPAIRS + PAIR_TILE - 1) / PAIR_TILE;
@@ -1516,6 +1515,12 @@ inline void EAMassAssemble3DSymmetric(const int NE,
    const auto HH = host_hi;
    mfem::forall_3D_grid(NE*NTILES, 128, 1, 1, 0, [=] MFEM_HOST_DEVICE (int tile)
    {
+      // Define constants in the lambda so MSVC does not treat them as
+      // captured values in array bounds and template arguments.
+      constexpr int NPAIRS = D1D * (D1D + 1) / 2;
+      constexpr int NDOFS = D1D * D1D * D1D;
+      constexpr int PAIR_TILE = USE_DEVICE ? 4 : NPAIRS;
+      constexpr int NTILES = (NPAIRS + PAIR_TILE - 1) / PAIR_TILE;
       const int e = tile / NTILES;
       const int start = (tile % NTILES) * PAIR_TILE;
       const int count = NPAIRS - start < PAIR_TILE ? NPAIRS - start : PAIR_TILE;
