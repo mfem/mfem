@@ -40,13 +40,12 @@ int main(int argc, char* argv[])
   }
   FunctionCoefficient u_coefficient(u);
 
-  socketstream stream_interpolation, stream_average, stream_reconstruction;
+  std::array<socketstream, 4> streams;
   {
     const char vishost[] = "localhost";
     const int visport = 19916;
-    stream_average.open(vishost, visport);
-    stream_reconstruction.open(vishost, visport);
-    stream_interpolation.open(vishost, visport);
+    for (socketstream &stream : streams)
+      stream.open(vishost, visport);
   }
 
   // Create the mesh.
@@ -65,42 +64,67 @@ int main(int argc, char* argv[])
   ParFiniteElementSpace fespace_interpolation(&mesh, &fecollection_interpolation);
   ParGridFunction u_interpolation(&fespace_interpolation);
   u_interpolation.ProjectCoefficient(u_coefficient);
-  if (stream_interpolation.is_open())
+  if (streams[0].is_open())
   {
-    stream_interpolation.precision(8);
-    stream_interpolation << "solution\n" << mesh << u_interpolation
-                         << "window_title 'Interpolation'\n" << std::flush;
+    streams[0].precision(8);
+    streams[0] << "solution\n" << mesh << u_interpolation
+               << "window_title 'Interpolation'\n" << std::flush;
   }
+  mfem::out << "Interpolation Error: "
+            << u_interpolation.ComputeL2Error(u_coefficient) << std::endl;
 
   // Element averages
   L2_FECollection fecollection_average(0, mesh.Dimension());
   ParFiniteElementSpace fespace_average(&mesh, &fecollection_average);
   ParGridFunction u_average(&fespace_average);
   u_average.ProjectCoefficientElementL2(u_coefficient);
-  if (stream_average.is_open())
+  if (streams[1].is_open())
   {
-    stream_average.precision(8);
-    stream_average << "solution\n" << mesh << u_average
-                   << "window_title 'Element Averages'\n" << std::flush;
+    streams[1].precision(8);
+    streams[1] << "solution\n" << mesh << u_average
+               << "window_title 'Element Averages'\n" << std::flush;
   }
+  mfem::out << "Averages (no reconstruction) L2 Error: "
+            << u_average.ComputeL2Error(u_coefficient) << std::endl;
 
   // Reconstruction
   H1_FECollection fecollection_reconstruction(reconstruction_order, mesh.Dimension());
   ParFiniteElementSpace fespace_reconstruction(&mesh, &fecollection_reconstruction);
   ParGridFunction u_reconstruction(&fespace_reconstruction);
   Reconstructor reconstructor(mesh.GetComm());
-  reconstructor.Reconstruct(u_average, u_reconstruction, Reconstructor::UNCONSTRAINED);
-  if (stream_reconstruction.is_open())
-  {
-    stream_reconstruction.precision(8);
-    stream_reconstruction << "solution\n" << mesh << u_reconstruction
-                          << "window_title 'Reconstruction'\n" << std::flush;
-  }
+  ParGridFunction error_average(&fespace_average);
 
-  mfem::out << "Interpolation Error: "
-            << u_interpolation.ComputeL2Error(u_coefficient) << std::endl;
-  mfem::out << "Reconstruction Error: "
+  // unconstrained
+  reconstructor.Reconstruct(u_average, u_reconstruction,
+    Reconstructor::UNCONSTRAINED);
+  if (streams[2].is_open())
+  {
+    streams[2].precision(8);
+    streams[2] << "solution\n" << mesh << u_reconstruction
+              << "window_title 'Unconstrained Reconstruction'\n" << std::flush;
+  }
+  mfem::out << "Unconstrained Reconstruction L2 Error: "
             << u_reconstruction.ComputeL2Error(u_coefficient) << std::endl;
+  u_reconstruction.GetElementAverages(error_average);
+  error_average -= u_average;
+  mfem::out << "Unconstrained Reconstruction Element Average Error: "
+            << error_average.Norml2() << std::endl;
+
+  // constrained
+  reconstructor.Reconstruct(u_average, u_reconstruction, Reconstructor::ELEMENT_AVERAGE);
+  if (streams[3].is_open())
+  {
+    streams[3].precision(8);
+    streams[3] << "solution\n" << mesh << u_reconstruction
+              << "window_title 'Constrainted Reconstruction'\n" << std::flush;
+  }
+  mfem::out << "Constrained Reconstruction Error: "
+            << u_reconstruction.ComputeL2Error(u_coefficient) << std::endl;
+  u_reconstruction.GetElementAverages(error_average);
+  error_average -= u_average;
+  mfem::out << "Constrained Reconstruction Element Average Error: "
+            << error_average.Norml2() << std::endl;
+
 
   Mpi::Finalize();
   return 0;
