@@ -15,10 +15,12 @@
 //              mpirun -np 8 ./ElastMaxDisp -umax 2 -mi 300
 //              mpirun -np 8 ./ElastMaxDisp -umax 2 -wq 2 -mi 300 -pv -pvi 20
 //
-// Reference for -umax (-r 5, order 2): the fully solid cantilever has
-// max|u| ≈ 0.80; the stiffest design this driver can reach (-rho0 1, with
-// ρ~ = 0 on the free edges from the filter) has max|u| ≈ 0.89, so
-// -umax ≲ 0.9 is effectively infeasible.
+// Reference for -umax: the fully solid cantilever's max|u| is a lower bound
+// on any feasible -umax (the filter's ρ~ = 0 layer on the free edges makes
+// the reachable minimum somewhat larger).  It depends on the load center in
+// DistToLoad; recheck it after moving the load.  At -r 5, order 2:
+//    center (2.9, 0.5): max|u| ≈ 0.83
+//    center (2.9, 0.1): max|u| ≈ 0.83
 
 #include "mfem.hpp"
 #include "ElastStateConstraint.hpp"
@@ -33,7 +35,9 @@
 using namespace std;
 using namespace mfem;
 
+real_t DistToLoad(const Vector &x);
 void bodyload(const Vector &x, Vector &f);
+bool InSolidRegion(const Vector &x);
 
 int main(int argc, char *argv[])
 {
@@ -104,7 +108,7 @@ int main(int argc, char *argv[])
                 "ParaView output interval must be nonnegative.");
 
     // 2. Build the mesh: 3 x 1 cantilever, clamped at x = 0 (attribute 4),
-    //    downward load on a small disk near the free end (see bodyload).
+    //    downward load on a small disk near the free end (see DistToLoad).
     Mesh mesh = Mesh::MakeCartesian2D(3, 1, Element::QUADRILATERAL, true, 3.0, 1.0);
     const int dim = mesh.Dimension();
     const int clamp_attr = 4;
@@ -116,6 +120,19 @@ int main(int argc, char *argv[])
     }
     ParMesh pmesh(MPI_COMM_WORLD, mesh);
     mesh.Clear();
+
+    // Element attributes: design_attr (1) everywhere except the elements
+    // under the load, which get solid_attr (2) and are fixed solid (rho = 1).
+    const int design_attr = 1, solid_attr = 2;
+    {
+        Vector xc(dim);
+        for (int e = 0; e < pmesh.GetNE(); e++)
+        {
+            pmesh.GetElementCenter(e, xc);
+            pmesh.SetAttribute(e, InSolidRegion(xc) ? solid_attr : design_attr);
+        }
+        pmesh.SetAttributes();
+    }
 
     // 4. Define finite element collections and spaces
     //    u, z: vector space;  α, w: scalar space on the same collection
@@ -213,9 +230,47 @@ int main(int argc, char *argv[])
     }
     filter.Assemble();
 
+    // 6c. Fixed-solid control dofs (as in ../topopt_maxlen/ElastTopOpt_3d.cpp):
+    //     every control dof of a solid_attr element is pinned to rho = 1.  MMA
+    //     needs a nonzero interval, so these get [1 − gap/2, 1 + gap/2] and are
+    //     reset to exactly 1 after every update.
+    Array<int> passive_tdofs;
+    {
+        ParGridFunction solid_mark(&control_fes);
+        solid_mark = 0.0;
+        Array<int> edofs;
+        for (int e = 0; e < pmesh.GetNE(); e++)
+        {
+            if (pmesh.GetAttribute(e) != solid_attr) { continue; }
+            control_fes.GetElementDofs(e, edofs);
+            for (int k = 0; k < edofs.Size(); k++)
+            {
+                solid_mark(edofs[k] < 0 ? -1 - edofs[k] : edofs[k]) = 1.0;
+            }
+        }
+        Vector solid_tv;
+        solid_mark.GetTrueDofs(solid_tv);
+        for (int t = 0; t < solid_tv.Size(); t++)
+        {
+            if (solid_tv(t) > 0.5) { passive_tdofs.Append(t); }
+        }
+    }
+    {
+        int loc = passive_tdofs.Size(), glob;
+        MPI_Allreduce(&loc, &glob, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        if (myid == 0) { cout << "fixed-solid control dofs = " << glob << endl; }
+    }
+    const real_t passive_bound_gap = 1e-4;
+    auto pin_solid = [&](Vector &v) { for (int t : passive_tdofs) { v[t] = 1.0; } };
+
     // 7. Construct the quantity of interest objects
-    // volume of rho~ relative to |Omega|  (vol_fraction = 1 so V* = |Omega|)
-    VolumeResidual vol_qoi(MPI_COMM_WORLD, &filter_fes, &rho_filter_cf, &one_cf, 1.0);
+    // volume of rho~ over the design region only (the fixed solid neither
+    // spends nor dilutes it):  V = ∫_{design} rho~ / |design|
+    Array<int> design_marker(pmesh.attributes.Max());
+    design_marker = 0;
+    design_marker[design_attr - 1] = 1;
+    VolumeResidual vol_qoi(MPI_COMM_WORLD, &filter_fes, &rho_filter_cf, &one_cf, 1.0,
+                           &design_marker);
 
     // max-displacement constraint residual:  1/(2 u_max^4 |Ω|) ||w − α||^2
     MaxDispResidual disp_residual(u, alpha, u_max, &rho_filter, w_q);
@@ -232,6 +287,8 @@ int main(int argc, char *argv[])
     Vector rho_tv(n), rho_old(n), alpha_tv(m);
     Vector rho_filter_tv(filter_fes.GetTrueVSize());
     rho.GetTrueDofs(rho_tv);
+    pin_solid(rho_tv);
+    rho.SetFromTrueDofs(rho_tv);
     {
         filter.Mult(rho_tv, rho_filter_tv);
         rho_filter.SetFromTrueDofs(rho_filter_tv);
@@ -338,7 +395,7 @@ int main(int argc, char *argv[])
     if (myid == 0)
     {
         csv.open("convergence_maxdisp.csv");
-        csv << "it,volume,res,maxU,eps,iterErr,iter_time\n";
+        csv << "it,volume,res,maxU,maxUs,eps,iterErr,iter_time\n";
     }
 
     // 10. Optimization loop.
@@ -357,6 +414,7 @@ int main(int argc, char *argv[])
 
         // (1) forward filter:  (r_f^2 K + M) ρ~ = M_fc ρ
         rho.GetTrueDofs(rho_tv);
+        pin_solid(rho_tv);
         alpha.GetTrueDofs(alpha_tv);
         filter.Mult(rho_tv, rho_filter_tv);
         rho_filter.SetFromTrueDofs(rho_filter_tv);
@@ -385,6 +443,7 @@ int main(int argc, char *argv[])
 
         real_t dres  = disp_residual.Eval();
         real_t maxU  = disp_residual.MaxDisp();           // max |u| over all nodes
+        real_t maxUs = disp_residual.MaxSolidDisp();      // max |u| over nodes with ρ~ >= 0.5
         disp_residual.GetGrad(dGdu, dgdisp.GetBlock(1));
 
         Vector adj_rhs(dGdu);
@@ -425,6 +484,11 @@ int main(int argc, char *argv[])
             tx_min[i] = std::max(real_t(0), rho_tv[i] - move);
             tx_max[i] = std::min(real_t(1), rho_tv[i] + move);
         }
+        for (int t : passive_tdofs)      // fixed solid: nonzero interval around 1
+        {
+            tx_min[t] = 1.0 - 0.5 * passive_bound_gap;
+            tx_max[t] = 1.0 + 0.5 * passive_bound_gap;
+        }
         for (int i = 0; i < m; i++)
         {
             tx_min[n+i] = std::max(real_t(0), alpha_tv[i] - move * u_max2);
@@ -440,6 +504,7 @@ int main(int argc, char *argv[])
         double mma_runtime = MPI_Wtime();
         mma.Update(tx_local, df0dx, vol, fival, dfidx, tx_min, tx_max);
         mma_runtime = MPI_Wtime() - mma_runtime;
+        pin_solid(tx_local.GetBlock(0));
         rho.SetFromTrueDofs(tx_local.GetBlock(0));
         alpha.SetFromTrueDofs(tx_local.GetBlock(1));
 
@@ -461,13 +526,15 @@ int main(int argc, char *argv[])
                     << setw(cw) << "eps"
                     << setw(cw) << "fival"
                     << setw(cw) << "maxU"
+                    << setw(cw) << "maxUs"
                     << setw(cw) << "iterErr" << '\n'
-                    << string(6*cw, '=') << '\n'
+                    << string(7*cw, '=') << '\n'
                     << fixed      << setprecision(4) << setw(cw) << vol
                     << scientific << setprecision(3) << setw(cw) << dres
                     <<               setprecision(3) << setw(cw) << epsilon
                     <<               setprecision(3) << setw(cw) << fival(0)
                     << fixed      << setprecision(4) << setw(cw) << maxU
+                    <<                                  setw(cw) << maxUs
                     << scientific << setprecision(4) << setw(cw) << iterationError << "\n\n";
 
             // runtime outputs
@@ -485,6 +552,7 @@ int main(int argc, char *argv[])
                 << scientific << setprecision(8) << vol << ','
                 << dres << ','
                 << maxU << ','
+                << maxUs << ','
                 << epsilon << ','
                 << iterationError << ','
                 << fixed << setprecision(4) << iter_runtime << '\n';
@@ -533,6 +601,7 @@ int main(int argc, char *argv[])
         const real_t vol   = vol_qoi.Eval();
         const real_t dres  = disp_residual.Eval();
         const real_t maxU  = disp_residual.MaxDisp();
+        const real_t maxUs = disp_residual.MaxSolidDisp();
 
         if (myid == 0)
         {
@@ -542,7 +611,8 @@ int main(int argc, char *argv[])
                       << "  eps    = " << epsilon << '\n'
                       << "  fival  = " << dres / epsilon - 1.0 << '\n'
                       << "  maxU   = " << fixed      << setprecision(4) << maxU
-                      << "  (u_max = " << u_max << ")" << endl;
+                      << "  (u_max = " << u_max << ")\n"
+                      << "  maxUs  = " << maxUs << "  (solid nodes, rho~ >= 0.5)" << endl;
         }
 
         if (paraview)
@@ -558,11 +628,23 @@ int main(int argc, char *argv[])
     return 0;
 }
 
-// Downward load on a disk of radius 0.05 centered at (2.85, 0.5).
+// Distance to the load center.
+real_t DistToLoad(const Vector &x)
+{
+    const real_t xcenter = 2.9, ycenter = 0.5;
+    const real_t dx = x[0] - xcenter, dy = x[1] - ycenter;
+    return std::sqrt(dx*dx + dy*dy);
+}
+
+// Downward load on a disk of radius 0.05 around the load center.
 void bodyload(const Vector &x, Vector &f)
 {
-    const real_t xcenter = 2.85, ycenter = 0.5, radius = 0.05;
     f = 0.0;
-    const real_t dx = x[0] - xcenter, dy = x[1] - ycenter;
-    if (std::sqrt(dx*dx + dy*dy) < radius) { f[x.Size()-1] = -1.0; }
+    if (DistToLoad(x) < 0.05) { f[x.Size()-1] = -1.0; }
+}
+
+// Fixed-solid region
+bool InSolidRegion(const Vector &x)
+{
+    return DistToLoad(x) <= 0.075;
 }

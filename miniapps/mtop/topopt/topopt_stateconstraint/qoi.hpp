@@ -592,4 +592,18 @@ public:
         Update();
         return std::sqrt(GlobalMax(n2.Size() > 0 ? n2.Max() : 0.0));
     }
+
+    // max_j |u(x_j)| over the solid nodes ρ~_j >= threshold (global; 0 if none)
+    real_t MaxSolidDisp(real_t threshold = 0.5)
+    {
+        Update();
+        Vector rf_tv;
+        rho_filter->GetTrueDofs(rf_tv);
+        real_t loc = 0.0;
+        for (int j = 0; j < n2.Size(); j++)
+        {
+            if (rf_tv[j] >= threshold) { loc = std::max(loc, n2[j]); }
+        }
+        return std::sqrt(GlobalMax(loc));
+    }
 };
