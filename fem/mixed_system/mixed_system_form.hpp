@@ -124,7 +124,7 @@ protected:
    mutable std::unique_ptr<MixedBilinearForm> M_p_src;
 
    void UpdateOffsetsAndSize();
-   void UpdateTOffsetsAndSize();
+   void UpdateTOffsets();
    void EnableReduction(const Array<int> &ess_flux_tdof_list,
                         MixedSystemReduction *reduction);
 

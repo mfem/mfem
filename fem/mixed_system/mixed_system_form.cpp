@@ -41,7 +41,7 @@ void MixedSystemForm::UpdateOffsetsAndSize()
    if (block_b) { block_b->Update(offsets); *block_b = 0.; }
 }
 
-void MixedSystemForm::UpdateTOffsetsAndSize()
+void MixedSystemForm::UpdateTOffsets()
 {
    if (!toffsets.OwnsData()) { toffsets.DeleteAll(); }
    toffsets.SetSize(3);
@@ -49,11 +49,6 @@ void MixedSystemForm::UpdateTOffsetsAndSize()
    toffsets[1] = fes_u->GetTrueVSize();
    toffsets[2] = fes_p->GetVSize();
    toffsets.PartialSum();
-
-   width = height = toffsets.Last();
-
-   block_op.reset();
-   block_grad.reset();
 }
 
 BilinearForm* MixedSystemForm::GetFluxMassForm()
@@ -2063,7 +2058,7 @@ void MixedSystemForm::AssemblePotHDGFaces(int skip_zeros)
 
 void MixedSystemForm::AllocBlockOp(bool nonconforming)
 {
-   if (nonconforming) { UpdateTOffsetsAndSize(); }
+   if (nonconforming) { UpdateTOffsets(); }
 
    bool noblock = false;
 #ifdef MFEM_MIXED_SYSTEM_REDUCTION_ELIM_BCS
@@ -2073,10 +2068,14 @@ void MixedSystemForm::AllocBlockOp(bool nonconforming)
    noblock = noblock || hybridization;
 #endif //MFEM_MIXED_SYSTEM_HYBRIDIZATION_ELIM_BCS
 
-   if (!noblock)
+   if (!noblock && (!block_op || block_op->RowOffsets() != toffsets))
    {
       block_op.reset(new BlockOperator(toffsets));
+      block_grad.reset();
+      width = height = toffsets.Last();
    }
+
+   if (block_grad && block_grad->RowOffsets() != toffsets) { block_grad.reset(); }
 }
 
 void MixedSystemForm::AllocRHS()
