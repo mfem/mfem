@@ -747,10 +747,15 @@ void FillSparseMatrix(const Vector &ea_data, const EntityDofMap &test,
    MFEM_VERIFY(mat.Height() == test.vdim*test.ndofs &&
                mat.Width() == trial.vdim*trial.ndofs,
                "the size of mat does not match the test and trial spaces");
-   mat.GetMemoryI().New(mat.Height()+1, mat.GetMemoryI().GetMemoryType());
+   const MemoryType memory_i = mat.GetMemoryI().GetMemoryType();
+   const MemoryType memory_j = mat.GetMemoryJ().GetMemoryType();
+   const MemoryType memory_data = mat.GetMemoryData().GetMemoryType();
+   mat.Clear();
+   mat.OverrideSize(test.vdim*test.ndofs, trial.vdim*trial.ndofs);
+   mat.GetMemoryI().New(mat.Height()+1, memory_i);
    const int nnz = FillEntityI(test, trial, mat);
-   mat.GetMemoryJ().New(nnz, mat.GetMemoryJ().GetMemoryType());
-   mat.GetMemoryData().New(nnz, mat.GetMemoryData().GetMemoryType());
+   mat.GetMemoryJ().New(nnz, memory_j);
+   mat.GetMemoryData().New(nnz, memory_data);
    FillEntityJAndData(ea_data, test, trial, mat);
 }
 
