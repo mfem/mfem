@@ -222,6 +222,8 @@ private:
 #endif
 
    void GetFDofs(int el, Array<int> &fdofs) const;
+   static void ZeroSharedFDofs(const Array<int> &fdofs,
+                               Array<bool> &vdof_marker, Vector &b_l);
    void GetEDofs(int el, Array<int> &edofs) const;
    FaceElementTransformations *GetFaceTransformation(int f) const;
    void AssembleCtFaceMatrix(int face, const DenseMatrix &elmat);
