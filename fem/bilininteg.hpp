@@ -4209,6 +4209,7 @@ public:
                            real_t a, real_t b)
       : rho(&rho_), u(&u_), alpha(a), beta(b) { }
 
+   using BilinearFormIntegrator::AssembleFaceMatrix;
    void AssembleFaceMatrix(const FiniteElement &trial_fe1,
                            const FiniteElement &test_fe1,
                            const FiniteElement &trial_fe2,
@@ -4260,6 +4261,7 @@ public:
                             real_t a, real_t b)
    { rho = &rho_; u = &u_; alpha = a; beta = b; }
 
+   using BilinearFormIntegrator::AssembleFaceMatrix;
    void AssembleFaceMatrix(const FiniteElement &trial_fe1,
                            const FiniteElement &test_fe1,
                            const FiniteElement &trial_fe2,
