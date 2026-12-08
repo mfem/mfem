@@ -9,7 +9,7 @@
 // terms of the BSD-3 license. We welcome feedback and contributions, see file
 // CONTRIBUTING.md for details.
 //            ------------------------------------------------
-//            Optimization miniapp: OptProblem / SubOptProblem
+//            Optimization miniapp: OptimizationProblem / SubOptimizationProblem
 //            ------------------------------------------------
 //
 // Unit test of the optimization problem interface in this directory:
@@ -22,7 +22,6 @@
 // Sample run:   optproblem_test
 
 #include "mfem.hpp"
-#include "optproblem.hpp"
 #include <cmath>
 #include <iostream>
 
@@ -68,7 +67,7 @@ static void TestProblem(SparseMatrix &M)
    const int n = M.Height();
    FunctionalWrapper F = MassFunctional(M);
 
-   OptProblem prob;
+   OptimizationProblem prob;
    const int u = prob.RegisterField(n);
    const int v = prob.RegisterField(3);
    Vector lb(n), ub(n);
@@ -123,7 +122,7 @@ static void TestSubProblem(SparseMatrix &M)
    FunctionalWrapper F = MassFunctional(M);
    GFunctional g(n, 3);
 
-   OptProblem prob;
+   OptimizationProblem prob;
    const int u = prob.RegisterField(n, Array<int>({0, n-1}));
    const int v = prob.RegisterField(3);
    Vector lb(n), ub(n);
@@ -146,7 +145,7 @@ static void TestSubProblem(SparseMatrix &M)
 
    // 1) keep essential dofs; the inactive field v comes from a copy of X
    {
-      SubOptProblem s = prob.MakeSubProblem(Array<int>({u}),
+      SubOptimizationProblem s = prob.MakeSubProblem(Array<int>({u}),
                                             Array<int>({f_obj, f_g}), &X, true);
       xv = 100.0; // must not affect s (X was copied)
       Vector xu1(xu);
@@ -168,7 +167,7 @@ static void TestSubProblem(SparseMatrix &M)
 
    // 2) remove the essential dofs of u; their values come from X (shared)
    {
-      SubOptProblem s = prob.MakeSubProblem(Array<int>({u}),
+      SubOptimizationProblem s = prob.MakeSubProblem(Array<int>({u}),
                                             Array<int>({f_obj, f_g}), &X,
                                             false, true);
       Vector xr(n-2);
@@ -191,7 +190,7 @@ static void TestSubProblem(SparseMatrix &M)
 
    // 3) both fields active in a different order, constraint only
    {
-      SubOptProblem s = prob.MakeSubProblem(Array<int>({v, u}),
+      SubOptimizationProblem s = prob.MakeSubProblem(Array<int>({v, u}),
                                             Array<int>({f_g}));
       MultiVector Xs(xv, xu);
       MFEM_VERIFY(!s.HasObjective() && Near(s.EvalConstraint(0, Xs), g_full),
