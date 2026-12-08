@@ -168,7 +168,7 @@ public:
         S(S_),
         prec(fes.GetTypicalFE()->GetDof(),
              BlockILU::Reordering::MINIMUM_DISCARDED_FILL),
-        dt(1.0)
+        dt(-1.0)
    {
       linear_solver.iterative_mode = false;
       linear_solver.SetRelTol(1e-9);
@@ -240,7 +240,7 @@ public:
         c_fes(mixed_system_.GetHybridization()->ConstraintFESpace()),
         prec(c_fes->GetTypicalTraceElement()->GetDof(),
              BlockILU::Reordering::MINIMUM_DISCARDED_FILL),
-        dt(1.0),
+        dt(-1.0),
         idt_coeff([this](const Vector&) { return 1./dt; })
    {
       linear_solver.iterative_mode = false;

@@ -166,7 +166,7 @@ public:
       : M(M_),
         S(S_),
         linear_solver(M.GetComm()),
-        dt(1.0)
+        dt(-1.0)
    {
       linear_solver.iterative_mode = false;
       linear_solver.SetRelTol(1e-9);
@@ -243,7 +243,7 @@ public:
       : mixed_system(mixed_system_),
         ess_tdof_list(ess_tdof_list_),
         linear_solver(mixed_system.ParFluxFESpace()->GetComm()),
-        dt(1.0),
+        dt(-1.0),
         idt_coeff([this](const Vector&) { return 1./dt; })
    {
       linear_solver.iterative_mode = false;

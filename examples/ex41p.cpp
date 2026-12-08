@@ -161,7 +161,7 @@ public:
       : M(M_),
         S(S_),
         linear_solver(M.GetComm()),
-        dt(1.0)
+        dt(-1.0)
    {
       linear_solver.iterative_mode = false;
       linear_solver.SetRelTol(1e-9);

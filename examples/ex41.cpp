@@ -164,7 +164,7 @@ public:
         S(S_),
         prec(fes.GetTypicalFE()->GetDof(),
              BlockILU::Reordering::MINIMUM_DISCARDED_FILL),
-        dt(1.0)
+        dt(-1.0)
    {
       linear_solver.iterative_mode = false;
       linear_solver.SetRelTol(1e-9);
