@@ -744,6 +744,9 @@ void MixedSystemFluxReduction::ComputeS()
 void MixedSystemFluxReduction::ReduceRHS(const BlockVector &b,
                                          Vector &b_tr) const
 {
+   // Synchronize the memory flags of the blocks with the block vectors
+   b.SyncToBlocks();
+
    Mesh *mesh = fes_u.GetMesh();
    const int NE = mesh->GetNE();
    Vector bu_l, bp_l;
@@ -758,7 +761,7 @@ void MixedSystemFluxReduction::ReduceRHS(const BlockVector &b,
    if (!Parallel() && !(tr_cP = fes_p.GetConformingProlongation()))
    {
       b_tr.SetSize(fes_p.GetVSize());
-      b_r.SetDataAndSize(b_tr.GetData(), b_tr.Size());
+      b_r.MakeRef(b_tr, 0, b_tr.Size());
    }
    else
    {
@@ -829,6 +832,10 @@ void MixedSystemFluxReduction::ReduceRHS(const BlockVector &b,
          b_tr.SetSize(tr_cP->Width());
          tr_cP->MultTranspose(b_r, b_tr);
       }
+      else
+      {
+         b_r.SyncAliasMemory(b_tr);
+      }
    }
    else
    {
@@ -849,6 +856,10 @@ void MixedSystemFluxReduction::ComputeSolution(const BlockVector &b,
                                                const Vector &sol_tr,
                                                BlockVector &sol) const
 {
+   // Synchronize the memory flags of the blocks with the block vectors
+   b.SyncToBlocks();
+   sol.SyncToBlocks();
+
    Mesh *mesh = fes_u.GetMesh();
    const int NE = mesh->GetNE();
    Vector bu_l, p_l, p_f;
@@ -864,7 +875,7 @@ void MixedSystemFluxReduction::ComputeSolution(const BlockVector &b,
       const SparseMatrix *tr_cP = fes_p.GetConformingProlongation();
       if (!tr_cP)
       {
-         sol_r.SetDataAndSize(sol_tr.GetData(), sol_tr.Size());
+         sol_r.MakeRef(const_cast<Vector&>(sol_tr), 0, sol_tr.Size());
       }
       else
       {
@@ -935,6 +946,8 @@ void MixedSystemFluxReduction::ComputeSolution(const BlockVector &b,
       LU_A.Solve(u_vdofs.Size(), 1, bu_l.GetData());
       u.SetSubVector(u_vdofs, bu_l);
    }
+
+   sol.SyncFromBlocks();
 }
 
 MixedSystemPotentialReduction::MixedSystemPotentialReduction(
@@ -1013,13 +1026,15 @@ void MixedSystemPotentialReduction::Init(const Array<int> &ess_flux_tdof_list)
       }
    }
 
+   // The marker may be valid only on device (e.g. after BooleanMult)
+   const int *h_free_vdofs_marker = free_vdofs_marker.HostRead();
    for (int i = 0; i < NE; i++)
    {
       fes_u.GetElementVDofs(i, vdofs);
       FiniteElementSpace::AdjustVDofs(vdofs);
       for (int j = 0; j < vdofs.Size(); j++)
       {
-         hat_dofs_marker[hat_offsets[i]+j] = ! free_vdofs_marker[vdofs[j]];
+         hat_dofs_marker[hat_offsets[i]+j] = ! h_free_vdofs_marker[vdofs[j]];
       }
    }
 
@@ -1227,6 +1242,10 @@ void MixedSystemPotentialReduction::EliminateVDofsInRHS(
    const Array<int> &vdofs_flux,
    const BlockVector &x, BlockVector &b)
 {
+   // Synchronize the memory flags of the blocks with the block vectors
+   x.SyncToBlocks();
+   b.SyncToBlocks();
+
    MFEM_ASSERT(x.Size() == fes_u.GetVSize() + fes_p.GetVSize(),
                "Wrong size of the solution vector!");
    MFEM_ASSERT(b.Size() == fes_u.GetVSize() + fes_p.GetVSize(),
@@ -1273,15 +1292,25 @@ void MixedSystemPotentialReduction::EliminateVDofsInRHS(
       bp.AddElementVector(p_dofs, bp_e);
    }
 
-   for (int vdof : vdofs_flux)
    {
-      bu(vdof) = xu(vdof);//<--can be arbitrary as it is ignored
+      bu.HostReadWrite();
+      xu.HostRead();
+      for (int vdof : vdofs_flux)
+      {
+         bu(vdof) = xu(vdof);//<--can be arbitrary as it is ignored
+      }
    }
+
+   b.SyncFromBlocks();
 }
 
 void MixedSystemPotentialReduction::EliminateTrueDofsInRHS(
    const Array<int> &tdofs_flux, const BlockVector &x, BlockVector &b)
 {
+   // Synchronize the memory flags of the blocks with the block vectors
+   x.SyncToBlocks();
+   b.SyncToBlocks();
+
    const int NE = fes_u.GetNE();
    Vector u_e, bu_e, bp_e;
    Array<int> u_vdofs, p_dofs, edofs;
@@ -1296,8 +1325,8 @@ void MixedSystemPotentialReduction::EliminateTrueDofsInRHS(
       const SparseMatrix *tr_cP = fes_u.GetConformingProlongation();
       if (!tr_cP)
       {
-         xu.SetDataAndSize(xu_t.GetData(), xu_t.Size());
-         bu.SetDataAndSize(bu_t.GetData(), bu_t.Size());
+         xu.MakeRef(const_cast<Vector&>(xu_t), 0, xu_t.Size());
+         bu.MakeRef(bu_t, 0, bu_t.Size());
       }
       else
       {
@@ -1355,21 +1384,34 @@ void MixedSystemPotentialReduction::EliminateTrueDofsInRHS(
       {
          tr_cP->AddMultTranspose(bu, bu_t);
       }
+      else
+      {
+         bu.SyncAliasMemory(bu_t);
+      }
    }
    else
    {
       fes_u.GetProlongationMatrix()->AddMultTranspose(bu, bu_t);
    }
 
-   for (int tdof : tdofs_flux)
    {
-      bu_t(tdof) = xu_t(tdof);//<--can be arbitrary as it is ignored
+      bu_t.HostReadWrite();
+      xu_t.HostRead();
+      for (int tdof : tdofs_flux)
+      {
+         bu_t(tdof) = xu_t(tdof);//<--can be arbitrary as it is ignored
+      }
    }
+
+   b.SyncFromBlocks();
 }
 
 void MixedSystemPotentialReduction::ReduceRHS(const BlockVector &b,
                                               Vector &b_tr) const
 {
+   // Synchronize the memory flags of the blocks with the block vectors
+   b.SyncToBlocks();
+
    const int NE = fes_u.GetNE();
    Vector bu_l, bp_l;
    Array<int> u_vdofs, p_dofs;
@@ -1385,7 +1427,7 @@ void MixedSystemPotentialReduction::ReduceRHS(const BlockVector &b,
       if (!tr_cR)
       {
          b_tr.SetSize(fes_u.GetVSize());
-         b_r.SetDataAndSize(b_tr.GetData(), b_tr.Size());
+         b_r.MakeRef(b_tr, 0, b_tr.Size());
          b_r = bu;
       }
       else
@@ -1434,6 +1476,10 @@ void MixedSystemPotentialReduction::ReduceRHS(const BlockVector &b,
          b_tr.SetSize(tr_cP->Width());
          tr_cP->MultTranspose(b_r, b_tr);
       }
+      else
+      {
+         b_r.SyncAliasMemory(b_tr);
+      }
    }
    else
    {
@@ -1447,6 +1493,10 @@ void MixedSystemPotentialReduction::ComputeSolution(const BlockVector &b,
                                                     const Vector &sol_tr,
                                                     BlockVector &sol) const
 {
+   // Synchronize the memory flags of the blocks with the block vectors
+   b.SyncToBlocks();
+   sol.SyncToBlocks();
+
    const int NE = fes_u.GetNE();
    Vector bp_l, u_l;
    Array<int> u_vdofs, p_dofs;
@@ -1462,7 +1512,7 @@ void MixedSystemPotentialReduction::ComputeSolution(const BlockVector &b,
       const SparseMatrix *tr_cP = fes_u.GetConformingProlongation();
       if (!tr_cP)
       {
-         sol_r.SetDataAndSize(sol_tr.GetData(), sol_tr.Size());
+         sol_r.MakeRef(const_cast<Vector&>(sol_tr), 0, sol_tr.Size());
       }
       else
       {
@@ -1508,6 +1558,8 @@ void MixedSystemPotentialReduction::ComputeSolution(const BlockVector &b,
 
       p.SetSubVector(p_dofs, bp_l);
    }
+
+   sol.SyncFromBlocks();
 }
 
 void MixedSystemPotentialReduction::Reset()
