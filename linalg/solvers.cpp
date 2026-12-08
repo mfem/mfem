@@ -15,6 +15,7 @@
 #include "../general/forall.hpp"
 #include "../general/globals.hpp"
 #include "../fem/bilinearform.hpp"
+#include "optimizationproblem.hpp"
 #include <iostream>
 #include <iomanip>
 #include <algorithm>
@@ -2568,59 +2569,15 @@ int aGMRES(const Operator &A, Vector &x, const Vector &b,
    return 1;
 }
 
-OptimizationProblem::OptimizationProblem(const int insize,
-                                         const Operator *C_,
-                                         const Operator *D_)
-   : C(C_), D(D_), c_e(NULL), d_lo(NULL), d_hi(NULL), x_lo(NULL), x_hi(NULL),
-     input_size(insize)
-{
-   if (C) { MFEM_VERIFY(C->Width() == input_size, "Wrong width of C."); }
-   if (D) { MFEM_VERIFY(D->Width() == input_size, "Wrong width of D."); }
-}
-
-void OptimizationProblem::SetEqualityConstraint(const Vector &c)
-{
-   MFEM_VERIFY(C, "The C operator is unspecified -- can't set constraints.");
-   MFEM_VERIFY(c.Size() == C->Height(), "Wrong size of the constraint.");
-
-   c_e = &c;
-}
-
-void OptimizationProblem::SetInequalityConstraint(const Vector &dl,
-                                                  const Vector &dh)
-{
-   MFEM_VERIFY(D, "The D operator is unspecified -- can't set constraints.");
-   MFEM_VERIFY(dl.Size() == D->Height() && dh.Size() == D->Height(),
-               "Wrong size of the constraint.");
-
-   d_lo = &dl; d_hi = &dh;
-}
-
-void OptimizationProblem::SetSolutionBounds(const Vector &xl, const Vector &xh)
-{
-   MFEM_VERIFY(xl.Size() == input_size && xh.Size() == input_size,
-               "Wrong size of the constraint.");
-
-   x_lo = &xl; x_hi = &xh;
-}
-
-int OptimizationProblem::GetNumConstraints() const
-{
-   int m = 0;
-   if (C) { m += C->Height(); }
-   if (D) { m += D->Height(); }
-   return m;
-}
-
 void SLBQPOptimizer::SetOptimizationProblem(const OptimizationProblem &prob)
 {
    if (print_options.warnings)
    {
-      MFEM_WARNING("Objective functional is ignored as SLBQP always minimizes"
+      MFEM_WARNING("Objective functional is ignored as SLBQP always minimizes "
                    "the l2 norm of (x - x_target).");
    }
-   MFEM_VERIFY(prob.GetC(), "Linear constraint is not set.");
-   MFEM_VERIFY(prob.GetC()->Height() == 1, "Solver expects scalar constraint.");
+   MFEM_VERIFY(prob.GetNumEqualities() > 0, "Linear constraint is not set.");
+   MFEM_VERIFY(prob.GetNumConstraints() == 1, "Solver expects scalar constraint.");
 
    problem = &prob;
 }
@@ -2645,6 +2602,25 @@ inline void SLBQPOptimizer::print_iteration(int it, real_t r, real_t l) const
                 << ", lambda = " << l << '\n';
    }
 }
+
+   real_t SLBQPOptimizer::solve(real_t l, const Vector &xt, Vector &x, int &nclip) const
+   {
+      add(xt, l, w, x);
+      if (problem == NULL) { x.median(lo,hi); }
+      else
+      {
+         x.median(problem->GetFieldLowerBounds(0),
+                  problem->GetFieldUpperBounds(0));
+      }
+      nclip++;
+      if (problem == NULL) { return Dot(w, x) - a; }
+      else
+      {
+         const MultiVector fields(x);
+         return problem->EvalConstraint(0, fields) -
+                problem->GetConstraintsLowerBounds().HostRead()[0];
+      }
+   }
 
 void SLBQPOptimizer::Mult(const Vector& xt, Vector& x) const
 {
@@ -2678,7 +2654,6 @@ void SLBQPOptimizer::Mult(const Vector& xt, Vector& x) const
    // Solve QP with fixed Lagrange multiplier
    r = initial_norm = solve(l,xt,x,nclip);
    print_iteration(nclip, r, l);
-
 
    // If x=xt was already within bounds and satisfies the linear
    // constraint, then we already have the solution.

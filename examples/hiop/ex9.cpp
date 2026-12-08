@@ -104,7 +104,14 @@ public:
    }
 };
 
-/// Nonlinear monotone bounded operator to test nonlinear inequality constraints
+/** Monotone and conservative a posteriori correction for transport solutions:
+ *  Find x that minimizes 0.5 || x - x_HO ||^2, subject to
+ *  sum w_i x_i = mass,
+ *  tanh(sum(x_i_min)) <= tanh(sum(x_i)) <= tanh(sum(x_i_max)),
+ *  x_i_min <= x_i <= x_i_max,
+ */
+
+ /// Nonlinear monotone bounded operator to test nonlinear inequality constraints
 /// Computes D(x) = tanh(sum(x_i)).
 class TanhSumOperator : public Operator
 {
@@ -112,74 +119,77 @@ private:
    mutable DenseMatrix grad;
 
 public:
-   TanhSumOperator(int size) : Operator(1, size), grad(1, width) { }
+   TanhSumOperator(int size)
+      : Operator(1, size), grad(1, width) { }
 
-   virtual void Mult(const Vector &x, Vector &y) const
+   void Mult(const Vector &state, Vector &value) const override
    {
-      y(0) = std::tanh(x.Sum());
+      value(0) = std::tanh(state.Sum());
    }
 
-   virtual Operator &GetGradient(const Vector &x) const
+   Operator &GetGradient(const Vector &state) const override
    {
-      const double ts = std::tanh(x.Sum());
-      const double dtanh = 1.0 - ts * ts;
-      for (int i = 0; i < width; i++) { grad(0, i) = dtanh; }
+      const double tanh_sum = std::tanh(state.Sum());
+      grad = 1.0 - tanh_sum * tanh_sum;
       return grad;
    }
 };
 
-/** Monotone and conservative a posteriori correction for transport solutions:
- *  Find x that minimizes 0.5 || x - x_HO ||^2, subject to
- *  sum w_i x_i = mass,
- *  tanh(sum(x_i_min)) <= tanh(sum(x_i)) <= tanh(sum(x_i_max)),
- *  x_i_min <= x_i <= x_i_max,
- */
-class OptimizedTransportProblem : public OptimizationProblem
+class TransportObjectiveDerivative : public Operator
 {
 private:
-   const Vector &x_HO;
-   Vector massvec, d_lo, d_hi;
-   const LinearScaleOperator LSoper;
-   const TanhSumOperator TSoper;
+   const Vector &high_order;
 
 public:
-   OptimizedTransportProblem(const Vector &xho, const Vector &w, double mass,
-                             const Vector &xmin, const Vector &xmax)
-      : OptimizationProblem(xho.Size(), NULL, NULL),
-        x_HO(xho), massvec(1), d_lo(1), d_hi(1),
-        LSoper(w), TSoper(w.Size())
+   TransportObjectiveDerivative(const Vector &high_order_)
+      : Operator(high_order_.Size()), high_order(high_order_) { }
+
+   void Mult(const Vector &state, Vector &derivative) const override
    {
-      C = &LSoper;
-      massvec(0) = mass;
-      SetEqualityConstraint(massvec);
-
-      D = &TSoper;
-      d_lo(0) = std::tanh(xmin.Sum());
-      d_hi(0) = std::tanh(xmax.Sum());
-      MFEM_ASSERT(d_lo(0) < d_hi(0),
-                  "The bounds produce an infeasible optimization problem");
-      SetInequalityConstraint(d_lo, d_hi);
-
-      SetSolutionBounds(xmin, xmax);
+      subtract(state, high_order, derivative);
    }
 
-   virtual double CalcObjective(const Vector &x) const
+   void MultMV(const MultiVector &state, MultiVector &derivative) const override
    {
-      double res = 0.0;
-      for (int i = 0; i < input_size; i++)
-      {
-         const double d = x(i) - x_HO(i);
-         res += d * d;
-      }
-      return 0.5 * res;
-   }
-
-   virtual void CalcObjectiveGrad(const Vector &x, Vector &grad) const
-   {
-      for (int i = 0; i < input_size; i++) { grad(i) = x(i) - x_HO(i); }
+      Mult(state[0], derivative[0]);
    }
 };
 
+
+class ScalarOperatorDerivative : public Operator
+{
+private:
+   const Operator &oper;
+
+public:
+   ScalarOperatorDerivative(const Operator &oper_)
+      : Operator(oper_.Width()), oper(oper_) { }
+
+   void Mult(const Vector &state, Vector &derivative) const override
+   {
+      Vector unit(1);
+      unit = 1.0;
+      oper.GetGradient(state).MultTranspose(unit, derivative);
+   }
+
+   void MultMV(const MultiVector &state, MultiVector &derivative) const override
+   {
+      Mult(state[0], derivative[0]);
+   }
+};
+
+
+static FunctionalWrapper ConstraintFunctional(const Operator &constraint)
+{
+   auto eval = [&constraint](const MultiVector &state)
+   {
+      Vector value(1);
+      constraint.Mult(state[0], value);
+      return value(0);
+   };
+   return FunctionalWrapper(Array<int>({constraint.Width()}), eval,
+                            new ScalarOperatorDerivative(constraint), true);
+}
 
 /** A time-dependent operator for the right-hand side of the ODE. The DG weak
     form of du/dt = -v.grad(u) is M du/dt = K u + b, where M and K are the mass
@@ -531,9 +541,39 @@ void FE_Evolution::Mult(const Vector &x, Vector &y) const
    const double rtol = 1.e-7;
    double atol = 1.e-7;
 
+   TransportObjectiveDerivative objective_derivative(y);
+   auto objective_value = [&y](const MultiVector &state)
+   {
+      Vector difference(state[0].Size());
+      subtract(state[0], y, difference);
+      return 0.5 * (difference * difference);
+   };
+   FunctionalWrapper objective(Array<int>({y.Size()}), objective_value,
+                               &objective_derivative);
+
+   LinearScaleOperator mass_operator(M_rowsums);
+   TanhSumOperator tanh_operator(y.Size());
+   FunctionalWrapper mass_constraint = ConstraintFunctional(mass_operator);
+   FunctionalWrapper tanh_constraint = ConstraintFunctional(tanh_operator);
+
+   OptimizationProblem opt_problem;
+   const int field_id = opt_problem.RegisterField(y.Size());
+   const Array<int> field_ids({field_id});
+
+   opt_problem.SetFieldBounds(field_id, y_min, y_max, false);
+   opt_problem.RegisterFunctional(FunctionalRole::Objective(), field_ids,
+                                  &objective);
+   opt_problem.RegisterFunctional(FunctionalRole::Equality(mass_y),
+                                  field_ids, &mass_constraint);
+   const real_t lower = tanh_constraint.Eval(MultiVector(y_min));
+   const real_t upper = tanh_constraint.Eval(MultiVector(y_max));
+
    OptimizationSolver *optsolver = NULL;
    if (optimizer_type == 2)
    {
+      opt_problem.RegisterFunctional(FunctionalRole::Inequality(lower, upper),
+                                     field_ids, &tanh_constraint);
+
 #ifdef MFEM_USE_HIOP
       HiopNlpOptimizer *tmp_opt_ptr = new HiopNlpOptimizer();
       optsolver = tmp_opt_ptr;
@@ -549,9 +589,9 @@ void FE_Evolution::Mult(const Vector &x, Vector &y) const
       atol = 1.e-15;
       optsolver = slbqp;
    }
+   opt_problem.Finalize();
 
-   OptimizedTransportProblem ot_prob(y, M_rowsums, mass_y, y_min, y_max);
-   optsolver->SetOptimizationProblem(ot_prob);
+   optsolver->SetOptimizationProblem(opt_problem);
 
    optsolver->SetMaxIter(max_iter);
    optsolver->SetAbsTol(atol);

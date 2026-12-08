@@ -11,6 +11,7 @@
 
 #include "../config/config.hpp"
 #include "hiop.hpp"
+#include <cstring>
 
 #ifdef MFEM_USE_HIOP
 #include <iostream>
@@ -25,32 +26,42 @@ namespace mfem
 bool HiopOptimizationProblem::get_prob_sizes(size_type &n, size_type &m)
 {
    n = ntdofs_glob;
-   m = problem.GetNumConstraints();
+   m = m_total;
 
    return true;
 }
 
-bool HiopOptimizationProblem::get_starting_point(const size_type &n, double *x0)
+bool HiopOptimizationProblem::get_starting_point(const size_type &, double *x0)
 {
    MFEM_ASSERT(x_start != NULL && ntdofs_loc == x_start->Size(),
                "Starting point is not set properly.");
 
-   memcpy(x0, x_start->GetData(), ntdofs_loc * sizeof(double));
+   std::memcpy(x0, x_start->HostRead(), ntdofs_loc * sizeof(double));
 
    return true;
 }
 
-bool HiopOptimizationProblem::get_vars_info(const size_type &n,
+bool HiopOptimizationProblem::get_vars_info(const size_type &,
                                             double *xlow, double *xupp,
                                             NonlinearityType *type)
 {
-   MFEM_ASSERT(n == ntdofs_glob, "Global input mismatch.");
-   MFEM_ASSERT(problem.GetBoundsVec_Lo() && problem.GetBoundsVec_Hi(),
-               "Solution bounds are not set!");
-
-   const int s = ntdofs_loc * sizeof(double);
-   std::memcpy(xlow, problem.GetBoundsVec_Lo()->GetData(), s);
-   std::memcpy(xupp, problem.GetBoundsVec_Hi()->GetData(), s);
+   const Array<int> &field_sizes = problem.GetFieldSizes();
+   for (int field = 0, offset = 0; field < field_sizes.Size(); field++)
+   {
+      const real_t *lower = nullptr;
+      const real_t *upper = nullptr;
+      if (problem.HasFieldBounds(field))
+      {
+         lower = problem.GetFieldLowerBounds(field).HostRead();
+         upper = problem.GetFieldUpperBounds(field).HostRead();
+      }
+      for (int dof = 0; dof < field_sizes[field]; dof++, offset++)
+      {
+         xlow[offset] = lower ? lower[dof] : -1e20;
+         xupp[offset] = upper ? upper[dof] : 1e20;
+         type[offset] = hiopNonlinear;
+      }
+   }
 
    return true;
 }
@@ -61,77 +72,66 @@ bool HiopOptimizationProblem::get_cons_info(const size_type &m,
 {
    MFEM_ASSERT(m == m_total, "Global constraint size mismatch.");
 
-   int csize = 0;
-   if (problem.GetC())
+   const real_t *lower = problem.GetConstraintsLowerBounds().HostRead();
+   const real_t *upper = problem.GetConstraintsUpperBounds().HostRead();
+   for (int constraint = 0; constraint < m_total; constraint++)				  
    {
-      csize = problem.GetEqualityVec()->Size();
-      const int s = csize * sizeof(double);
-      std::memcpy(clow, problem.GetEqualityVec()->GetData(), s);
-      std::memcpy(cupp, problem.GetEqualityVec()->GetData(), s);
-   }
-   if (problem.GetD())
-   {
-      const int s = problem.GetInequalityVec_Lo()->Size() * sizeof(double);
-      std::memcpy(clow + csize, problem.GetInequalityVec_Lo()->GetData(), s);
-      std::memcpy(cupp + csize, problem.GetInequalityVec_Hi()->GetData(), s);
+      clow[constraint] = lower[constraint];
+      cupp[constraint] = upper[constraint];
+      type[constraint] = hiopNonlinear;															
    }
 
    return true;
 }
 
-bool HiopOptimizationProblem::eval_f(const size_type &n, const double *x,
-                                     bool new_x, double &obj_value)
+bool HiopOptimizationProblem::eval_f(const size_type &n, const double *values,
+                                     bool, double &objective)
 {
    MFEM_ASSERT(n == ntdofs_glob, "Global input mismatch.");
 
-   if (new_x) { constr_info_is_current = false; }
-
-   Vector x_vec(ntdofs_loc);
-   x_vec = x;
-   problem.new_x = new_x;
-   obj_value = problem.CalcObjective(x_vec);
+   Vector state(const_cast<double *>(values), ntdofs_loc);
+   const MultiVector fields(state, problem.GetFieldSizes());
+   objective = problem.EvalObjective(fields);
 
    return true;
 }
 
-bool HiopOptimizationProblem::eval_grad_f(const size_type &n, const double *x,
-                                          bool new_x, double *gradf)
+bool HiopOptimizationProblem::eval_grad_f(const size_type &n, const double *values,
+                                          bool, double *gradient)
 {
    MFEM_ASSERT(n == ntdofs_glob, "Global input mismatch.");
 
-   if (new_x) { constr_info_is_current = false; }
-
-   Vector x_vec(ntdofs_loc), gradf_vec(ntdofs_loc);
-   x_vec = x;
-   problem.new_x = new_x;
-   problem.CalcObjectiveGrad(x_vec, gradf_vec);
-   std::memcpy(gradf, gradf_vec.GetData(), ntdofs_loc * sizeof(double));
+   Vector state(const_cast<double *>(values), ntdofs_loc);
+   const MultiVector fields(state, problem.GetFieldSizes());
+   Vector gradient_values(gradient, ntdofs_loc);
+   MultiVector derivative(gradient_values, problem.GetFieldSizes());
+   problem.EvalObjectiveDerivative(fields, derivative);
+   for (int field = 0; field < derivative.NumBlocks(); field++)
+   {
+      derivative[field].HostRead();
+   }
 
    return true;
 }
 
 bool HiopOptimizationProblem::eval_cons(const size_type &n, const size_type &m,
-                                        const size_type &num_cons,
+                                        const size_type &num_constraints,
                                         const index_type *idx_cons,
-                                        const double *x, bool new_x,
-                                        double *cons)
+                                        const double *x, bool,
+                                        double *constraints)
 {
    MFEM_ASSERT(n == ntdofs_glob, "Global input mismatch.");
    MFEM_ASSERT(m == m_total, "Constraint size mismatch.");
-   MFEM_ASSERT(num_cons <= m, "num_cons should be at most m = " << m);
+   MFEM_ASSERT(num_constraints <= m, "num_constraints should be at most m = " << m);
 
-   if (num_cons == 0) { return true; }
+   if (num_constraints == 0) { return true; }
 
-   if (new_x) { constr_info_is_current = false; }
-   Vector x_vec(ntdofs_loc);
-   x_vec = x;
-   problem.new_x = new_x;
-   UpdateConstrValsGrads(x_vec);
-
-   for (int c = 0; c < num_cons; c++)
+   Vector state(const_cast<double *>(x), ntdofs_loc);
+   const MultiVector fields(state, problem.GetFieldSizes());
+   for (int constraint = 0; constraint < num_constraints; constraint++)									 
    {
-      MFEM_ASSERT(idx_cons[c] < m_total, "Constraint index is out of bounds.");
-      cons[c] = constr_vals(idx_cons[c]);
+      constraints[constraint] =
+         problem.EvalConstraint(idx_cons[constraint], fields);
    }
 
    return true;
@@ -139,30 +139,29 @@ bool HiopOptimizationProblem::eval_cons(const size_type &n, const size_type &m,
 
 bool HiopOptimizationProblem::eval_Jac_cons(const size_type &n,
                                             const size_type &m,
-                                            const size_type &num_cons,
+                                            const size_type &num_constraints,
                                             const index_type *idx_cons,
-                                            const double *x, bool new_x,
-                                            double *Jac)
+                                            const double *x, bool,
+                                            double *jacobian)
 {
    MFEM_ASSERT(n == ntdofs_glob, "Global input mismatch.");
    MFEM_ASSERT(m == m_total, "Constraint size mismatch.");
-   MFEM_ASSERT(num_cons <= m, "num_cons should be at most m = " << m);
+   MFEM_ASSERT(num_constraints <= m, "num_constraints should be at most m = " << m);
 
-   if (num_cons == 0) { return true; }
+   if (num_constraints == 0) { return true; }
 
-   if (new_x) { constr_info_is_current = false; }
-   Vector x_vec(ntdofs_loc);
-   x_vec = x;
-   problem.new_x = new_x;
-   UpdateConstrValsGrads(x_vec);
-
-   for (int c = 0; c < num_cons; c++)
+   Vector state(const_cast<double *>(x), ntdofs_loc);
+   const MultiVector fields(state, problem.GetFieldSizes());
+   Vector jacobian_values(jacobian, num_constraints * ntdofs_loc);
+   for (int constraint = 0; constraint < num_constraints; constraint++)
    {
-      MFEM_ASSERT(idx_cons[c] < m_total, "Constraint index is out of bounds.");
-      for (int j = 0; j < ntdofs_loc; j++)
+      Vector row(jacobian_values, constraint * ntdofs_loc, ntdofs_loc);
+      MultiVector derivative(row, problem.GetFieldSizes());
+      problem.EvalConstraintDerivative(idx_cons[constraint], fields,
+                                       derivative);
+      for (int field = 0; field < derivative.NumBlocks(); field++)
       {
-         // The matrix is stored by rows.
-         Jac[c * ntdofs_loc + j] = constr_grads(idx_cons[c], j);
+         derivative[field].HostRead();														
       }
    }
 
@@ -235,63 +234,6 @@ bool HiopOptimizationProblem::iterate_callback(int iter,
                               onenorm_pr_, mu, alpha_du, alpha_pr, ls_trials);
 }
 
-void HiopOptimizationProblem::UpdateConstrValsGrads(const Vector x)
-{
-   if (constr_info_is_current) { return; }
-
-   // If needed (e.g. for CG spaces), communication should be handled by the
-   // operators' Mult() and GetGradient() methods.
-
-   int cheight = 0;
-   if (problem.GetC())
-   {
-      cheight = problem.GetC()->Height();
-
-      // Values of C.
-      Vector vals_C(constr_vals.GetData(), cheight);
-      problem.GetC()->Mult(x, vals_C);
-
-      // Gradients C.
-      const Operator &oper_C = problem.GetC()->GetGradient(x);
-      const DenseMatrix *grad_C = dynamic_cast<const DenseMatrix *>(&oper_C);
-      MFEM_VERIFY(grad_C, "Hiop expects DenseMatrices as operator gradients.");
-      MFEM_ASSERT(grad_C->Height() == cheight && grad_C->Width() == ntdofs_loc,
-                  "Incorrect dimensions of the C constraint gradient.");
-      for (int i = 0; i < cheight; i++)
-      {
-         for (int j = 0; j < ntdofs_loc; j++)
-         {
-            constr_grads(i, j) = (*grad_C)(i, j);
-         }
-      }
-   }
-
-   if (problem.GetD())
-   {
-      const int dheight = problem.GetD()->Height();
-
-      // Values of D.
-      Vector vals_D(constr_vals.GetData() + cheight, dheight);
-      problem.GetD()->Mult(x, vals_D);
-
-      // Gradients of D.
-      const Operator &oper_D = problem.GetD()->GetGradient(x);
-      const DenseMatrix *grad_D = dynamic_cast<const DenseMatrix *>(&oper_D);
-      MFEM_VERIFY(grad_D, "Hiop expects DenseMatrices as operator gradients.");
-      MFEM_ASSERT(grad_D->Height() == dheight && grad_D->Width() == ntdofs_loc,
-                  "Incorrect dimensions of the D constraint gradient.");
-      for (int i = 0; i < dheight; i++)
-      {
-         for (int j = 0; j < ntdofs_loc; j++)
-         {
-            constr_grads(i + cheight, j) = (*grad_D)(i, j);
-         }
-      }
-   }
-
-   constr_info_is_current = true;
-}
-
 HiopNlpOptimizer::HiopNlpOptimizer() : OptimizationSolver(), hiop_problem(NULL)
 {
 #ifdef MFEM_USE_MPI
@@ -319,15 +261,14 @@ HiopNlpOptimizer::~HiopNlpOptimizer()
 
 void HiopNlpOptimizer::SetOptimizationProblem(const OptimizationProblem &prob)
 {
-   problem = &prob;
-   height = width = problem->input_size;
+   height = width = prob.GetFieldSizes().Sum();
 
-   if (hiop_problem) { delete hiop_problem; }
+   delete hiop_problem;
 
 #ifdef MFEM_USE_MPI
-   hiop_problem = new HiopOptimizationProblem(comm, *problem);
+   hiop_problem = new HiopOptimizationProblem(comm, prob);
 #else
-   hiop_problem = new HiopOptimizationProblem(*problem);
+   hiop_problem = new HiopOptimizationProblem(prob);
 #endif
 }
 
@@ -367,7 +308,7 @@ void HiopNlpOptimizer::Mult(const Vector &xt, Vector &x) const
    else { converged = true; }
 
    // Copy the final solution in x.
-   solver.getSolution(x.GetData());
+   solver.getSolution(x.HostWrite());
 }
 
 } // mfem namespace

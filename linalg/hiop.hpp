@@ -16,6 +16,7 @@
 
 #ifdef MFEM_USE_HIOP
 #include "../general/globals.hpp"
+#include "optimizationproblem.hpp"
 #include "solvers.hpp"
 
 #ifdef MFEM_USE_MPI
@@ -47,19 +48,12 @@ private:
    // Initial guess.
    const Vector *x_start;
 
-   Vector constr_vals;
-   DenseMatrix constr_grads;
-   bool constr_info_is_current;
-   void UpdateConstrValsGrads(const Vector x);
-
 public:
    HiopOptimizationProblem(const OptimizationProblem &prob)
       : problem(prob),
-        ntdofs_loc(prob.input_size), m_total(prob.GetNumConstraints()),
+        ntdofs_loc(prob.GetFieldSizes().Sum()), m_total(prob.GetNumConstraints()),
         ntdofs_glob(ntdofs_loc),
-        x_start(NULL),
-        constr_vals(m_total), constr_grads(m_total, ntdofs_loc),
-        constr_info_is_current(false)
+        x_start(NULL)
    {
 #ifdef MFEM_USE_MPI
       // Used when HiOp with MPI support is called by a serial driver.
@@ -72,11 +66,9 @@ public:
                            const OptimizationProblem &prob)
       : comm(comm_),
         problem(prob),
-        ntdofs_loc(prob.input_size), m_total(prob.GetNumConstraints()),
+        ntdofs_loc(prob.GetFieldSizes().Sum()), m_total(prob.GetNumConstraints()),
         ntdofs_glob(0),
-        x_start(NULL),
-        constr_vals(m_total), constr_grads(m_total, ntdofs_loc),
-        constr_info_is_current(false)
+        x_start(NULL)
    {
       MPI_Allreduce(&ntdofs_loc, &ntdofs_glob, 1, MPI_HIOP_SIZE_TYPE, MPI_SUM, comm);
    }
@@ -100,7 +92,7 @@ public:
    /** bounds on the constraints
     *  (clow<=-1e20 means no lower bound, cupp>=1e20 means no upper bound) */
    virtual bool get_cons_info(const hiop::size_type &m, double *clow, double *cupp,
-                              NonlinearityType* type);
+                              NonlinearityType *type);
 
    /** Objective function evaluation.
     *  Each rank returns the global objective value. */
@@ -151,7 +143,8 @@ public:
     *  When MPI enabled, each rank computes only the local columns of the
     *  Jacobian, that is the partials with respect to local variables.
     */
-   virtual bool eval_Jac_cons(const hiop::size_type &n, const hiop::size_type &m,
+   virtual bool eval_Jac_cons(const hiop::size_type &n,
+                              const hiop::size_type &m,
                               const hiop::size_type &num_cons,
                               const hiop::index_type *idx_cons,
                               const double *x, bool new_x, double *Jac);
@@ -210,9 +203,6 @@ public:
 class HiOpProblem : public OptimizationProblem
 {
 public:
-   HiOpProblem(int insize, const Operator *C_, const Operator *D_)
-      : OptimizationProblem(insize, C_, D_) { }
-
    /// See hiopInterfaceBase::solution_callback(...).
    virtual void SolutionCallback(hiop::hiopSolveStatus status,
                                  hiop::size_type n,
