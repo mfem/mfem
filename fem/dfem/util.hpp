@@ -68,6 +68,13 @@ constexpr auto to_array(const std::tuple<Ts...>& tuple)
    return std::apply(get_array, tuple);
 }
 
+template<typename T, T... values>
+constexpr std::array<T, sizeof...(values)> to_array(
+   std::integer_sequence<T, values...>)
+{
+   return {{values...}};
+}
+
 namespace detail
 {
 
@@ -294,39 +301,59 @@ constexpr bool any_input_has_field_id()
              std::make_index_sequence<std::tuple_size_v<std::decay_t<InputsTuple>>> {});
 }
 
-// @brief Compile-time dependency tuple for the derivative w.r.t. field ID
-// DerFieldId.
+// Whether input J of InputsTuple is attached to one of the field IDs
+// DerFieldIds.
+template <typename InputsTuple, size_t J, size_t... DerFieldIds>
+constexpr bool input_has_any_field_id =
+   ((std::decay_t<std::tuple_element_t<J, InputsTuple>>::GetFieldId() ==
+     static_cast<int>(DerFieldIds)) || ...);
+
+// @brief Compile-time dependency tuple for the derivatives w.r.t. the field
+// IDs DerFieldIds.
 //
 // Returns tuple<..., N> where entry j is Active iff input j is attached to
-// field ID DerFieldId, otherwise Const.
+// one of the field IDs DerFieldIds, otherwise Const.
 //
-// @note DerFieldId is a field ID, not a position in InputsTuple. The same
+// @note DerFieldIds are field IDs, not positions in InputsTuple. The same
 // field can appear in several inputs (e.g. Value<U> and Gradient<U>), and its
 // ID is unrelated to where those inputs sit in the tuple.
-template <size_t DerFieldId, typename InputsTuple, size_t... Js>
-constexpr auto make_dependency_tuple_ct_impl(std::index_sequence<Js...>)
+template <typename InputsTuple, size_t... DerFieldIds, size_t... Js>
+constexpr auto make_dependency_tuple_ct_impl(std::integer_sequence<size_t,
+                                             DerFieldIds...>,
+                                             std::index_sequence<Js...>)
 {
-   constexpr int field_id = static_cast<int>(DerFieldId);
-
    return tuple<
           std::conditional_t<
-          std::decay_t<std::tuple_element_t<Js, InputsTuple>>::GetFieldId() == field_id,
+          input_has_any_field_id<InputsTuple, Js, DerFieldIds...>,
           Active,
           Const
           >...
           > {};
 }
 
-template <size_t DerFieldId, typename InputsTuple>
-constexpr auto make_dependency_tuple_ct()
+/// The activity of the inputs for the derivatives w.r.t. all the field IDs
+/// @a DerFieldIds at once (input is Active if it is attached to any of them)
+template <typename InputsTuple, size_t... DerFieldIds>
+constexpr auto make_dependency_tuple_ct(std::integer_sequence<size_t,
+                                        DerFieldIds...> derivative_ids)
 {
    static_assert(
-      any_input_has_field_id<static_cast<int>(DerFieldId), InputsTuple>(),
+      (any_input_has_field_id<static_cast<int>(DerFieldIds), InputsTuple>() &&
+       ...),
       "no quadrature function input is attached to the requested derivative "
       "field ID; the derivative would be identically zero");
 
-   return make_dependency_tuple_ct_impl<DerFieldId, InputsTuple>(
+   return make_dependency_tuple_ct_impl<InputsTuple>(
+             derivative_ids,
              std::make_index_sequence<std::tuple_size_v<std::decay_t<InputsTuple>>> {});
+}
+
+// Convenience wrapper for a single derivative field ID
+template <size_t DerFieldId, typename InputsTuple>
+constexpr auto make_dependency_tuple_ct()
+{
+   return make_dependency_tuple_ct<InputsTuple>(
+             std::integer_sequence<size_t, DerFieldId> {});
 }
 
 // NOTE: `qf_param_uses_dual` and the activity/dual query built on it
@@ -391,41 +418,51 @@ struct tuple_cat_type<tuple<Ts...>, tuple<Us...>, Rest...>
 template <typename... Tuples>
 using tuple_cat_type_t = typename tuple_cat_type<Tuples...>::type;
 
-// @brief Outputs of the first derivative of a functional w.r.t. field ID
-// DerFieldId.
+// @brief Outputs of the first derivatives of a functional w.r.t. the field
+// IDs DerFieldIds.
 //
-// Every input attached to DerFieldId contributes one output, which is
+// Every input attached to one of DerFieldIds contributes one output, which is
 // integrated against the basis functions of that FieldOperator. For example,
 // differentiating w.r.t. a field entering as both Value<U> and Gradient<U>
 // yields tuple<Value<U>, Gradient<U>>.
 //
-// @note DerFieldId is a field ID, not a position in InputsTuple.
-template <size_t DerFieldId, typename InputsTuple, size_t... Js>
-constexpr auto make_first_derivative_outputs_impl(std::index_sequence<Js...>)
+// @note DerFieldIds are field IDs, not positions in InputsTuple.
+template <typename InputsTuple, size_t... Js, size_t... DerFieldIds>
+constexpr auto make_first_derivative_outputs_impl(
+   std::index_sequence<Js...>, std::integer_sequence<size_t, DerFieldIds...>)
 {
-   constexpr int field_id = static_cast<int>(DerFieldId);
-
    using outputs_t = tuple_cat_type_t<
                      std::conditional_t<
-                     std::decay_t<std::tuple_element_t<Js, InputsTuple>>::GetFieldId() == field_id,
+                     input_has_any_field_id<InputsTuple, Js, DerFieldIds...>,
                      tuple<std::decay_t<std::tuple_element_t<Js, InputsTuple>>>,
                      tuple<>
                      >...
                      >;
-
    return outputs_t {};
 }
 
+/// The outputs of the first derivatives of a functional w.r.t. all the field
+/// IDs @a DerFieldIds at once, in the order of the inputs like the shadows of
+/// the reverse-mode q-function
+template <typename InputsTuple, size_t... DerFieldIds>
+constexpr auto make_first_derivative_outputs(
+   std::integer_sequence<size_t, DerFieldIds...> ids)
+{
+   static_assert((any_input_has_field_id<static_cast<int>(DerFieldIds),
+                  InputsTuple>() && ...),
+                 "no quadrature function input is attached to one of the "
+                 "requested derivative field IDs");
+   return make_first_derivative_outputs_impl<InputsTuple>(
+             std::make_index_sequence<std::tuple_size_v<std::decay_t<InputsTuple>>> {},
+             ids);
+}
+
+// Convenience wrapper for a single derivative field ID
 template <size_t DerFieldId, typename InputsTuple>
 constexpr auto make_first_derivative_outputs()
 {
-   static_assert(
-      any_input_has_field_id<static_cast<int>(DerFieldId), InputsTuple>(),
-      "no quadrature function input is attached to the requested derivative "
-      "field ID; the derivative would be identically zero");
-
-   return make_first_derivative_outputs_impl<DerFieldId, InputsTuple>(
-             std::make_index_sequence<std::tuple_size_v<std::decay_t<InputsTuple>>> {});
+   return make_first_derivative_outputs<InputsTuple>(
+             std::integer_sequence<size_t, DerFieldId> {});
 }
 
 
