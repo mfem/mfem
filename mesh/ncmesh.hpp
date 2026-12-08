@@ -73,7 +73,7 @@ struct Embedding
    /** The (geom, matrix) pair determines the sub-element transformation for the
        fine element: CoarseFineTransformations::point_matrices[geom](matrix) is
        the point matrix of the region within the coarse element reference
-       domain.*/
+       domain. @a geom is the geometry of the coarse parent. */
    unsigned geom : 4;
    unsigned matrix : 27;
 
@@ -92,8 +92,14 @@ struct CoarseFineTransformations
    Array<Embedding> embeddings;
 
    /** A "dictionary" of matrices for IsoparametricTransformation. Use
-       Embedding::{geom,matrix} to access a fine element point matrix. */
-   DenseTensor point_matrices[Geometry::NumGeom];
+       Embedding::{geom,matrix} to access a fine element point matrix. Matrix
+       widths may differ when one parent produces multiple child geometries. */
+   DenseMatrixStack point_matrices[Geometry::NumGeom];
+
+   /** Return the distinct coarse-parent geometries referenced by embeddings.
+       If @a want_ghosts is false, parallel ghost fine elements are ignored. */
+   void GetParentGeometries(Array<Geometry::Type> &parent_geometries,
+                            bool want_ghosts = false) const;
 
    /** Invert the 'embeddings' array: create a Table with coarse elements as
        rows and fine elements as columns. If 'want_ghosts' is false, parallel
@@ -489,30 +495,26 @@ public:
        parent. */
    int GetEdgeMaster(int v1, int v2) const;
 
-   /** Get a list of vertices (2D/3D), edges (3D) and faces (3D) that coincide
-       with boundary elements with the specified attributes (marked in
-       'bdr_attr_is_ess'). In 3D this function also reveals "hidden" boundary
-       edges. In parallel it helps identifying boundary vertices/edges/faces
-       affected by non-local boundary elements. Hidden faces can occur for an
-       internal boundary coincident to a processor boundary.
-       */
-
    /**
-    * @brief Get a list of vertices (2D/3D), edges (3D) and faces (3D) that
+    * @brief Get a list of vertices (2D/3D), edges (2D/3D) and faces (3D) that
     * coincide with boundary elements with the specified attributes (marked in
-    * 'bdr_attr_is_ess').
+    * 'bdr_attr_marked').
     *
-    * @details In 3D this function also reveals "hidden" boundary edges. In
-    * parallel it helps identifying boundary vertices/edges/faces affected by
-    * non-local boundary elements. Hidden faces can occur for an internal
-    * boundary coincident to a processor boundary.
+    * @details The lists also include "hidden" boundary entities, which are not
+    * boundary elements or their edges/vertices: the master edges (2D) or faces
+    * (3D) of slave boundary elements, e.g. on an internal boundary refined on
+    * one side only, and in 3D, the master edges of the edges of boundary
+    * elements, e.g. in re-entrant corners. In parallel it helps identifying
+    * boundary vertices/edges/faces affected by non-local boundary elements.
+    * Hidden faces can also occur for an internal boundary coincident to a
+    * processor boundary.
     *
-    * @param bdr_attr_is_ess Indicator if a given attribute is essential.
-    * @param bdr_vertices Array of vertices that are essential.
-    * @param bdr_edges Array of edges that are essential.
-    * @param bdr_faces Array of faces that are essential.
+    * @param bdr_attr_marked Indicator if a given boundary attribute is marked.
+    * @param bdr_vertices Array of vertices on the marked boundary.
+    * @param bdr_edges Array of edges on the marked boundary.
+    * @param bdr_faces Array of faces on the marked boundary.
     */
-   virtual void GetBoundaryClosure(const Array<int> &bdr_attr_is_ess,
+   virtual void GetBoundaryClosure(const Array<int> &bdr_attr_marked,
                                    Array<int> &bdr_vertices,
                                    Array<int> &bdr_edges, Array<int> &bdr_faces);
 
@@ -620,7 +622,7 @@ protected: // implementation
        off" its nodes by decrementing the ref counts. */
    struct Node : public Hashed2
    {
-      char vert_refc, edge_refc;
+      std::uint16_t vert_refc, edge_refc;
       int vert_index, edge_index;
 
       Node() : vert_refc(0), edge_refc(0), vert_index(-1), edge_index(-1),
@@ -936,8 +938,6 @@ protected:
                    int attr, int eattr0, int eattr1, int eattr2);
 
    int NewSegment(int n0, int n1, int attr, int vattr1, int vattr2);
-
-   mfem::Element* NewMeshElement(int geom) const;
 
    /**
     * @brief Given a quad face defined by four vertices, establish which edges
