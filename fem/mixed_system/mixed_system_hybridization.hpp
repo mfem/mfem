@@ -826,7 +826,12 @@ public:
    { MFEM_ABORT("Use BlockVector version instead"); }
 
    /// Hybridize r.h.s. of the mixed system.
-   /** @param b      r.h.s. of the mixed system (VDOFs)
+   /** The hybridization reduces the r.h.s. of the mixed system @p b to @p b_r
+       of the hybridized system. The latter does not need to be initialized
+       before the call, in which case the vector is resized and initialized by
+       zeros. If @p b_r is of the trace TDOF size, the reduction is performed
+       additively to the custom r.h.s. values provided.
+       @param b      r.h.s. of the mixed system (VDOFs)
        @param b_r    r.h.s of the hybridized system (TDOFs)
     */
    void ReduceRHS(const BlockVector &b, Vector &b_r) const;
