@@ -816,7 +816,7 @@ public:
 
    /// Return the eliminated part of the hybridized matrix.
    /** See EliminateTraceTrueDofs() for generation of this matrix. */
-   SparseMatrix& GetMatrixElim() const { return *He; };
+   SparseMatrix& GetMatrixElim() const { return *He; }
 
 #ifdef MFEM_USE_MPI
    /// Return the parallel hybridized operator.
