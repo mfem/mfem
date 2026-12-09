@@ -107,38 +107,78 @@ void MixedSystemOperator::SetupLinearSolver(real_t rtol_, real_t atol_,
 
 MixedSystemOperator::MixedSystemOperator(const Array<int> &ess_flux_tdofs_list_,
                                          MixedSystemForm *mixed_system_,
-                                         std::vector<LinearForm*> rhs,
+                                         BlockVector &rhs_,
+                                         std::vector<LinearForm*> forms,
                                          std::vector<std::variant<Coefficient*,VectorCoefficient*>> coeffs_,
                                          bool btime_u_, bool btime_p_)
    : TimeDependentOperator(0, 0., IMPLICIT),
      ess_flux_tdofs_list(ess_flux_tdofs_list_), mixed_system(mixed_system_),
+     b(&rhs_), coeffs(coeffs_), btime_u(btime_u_), btime_p(btime_p_)
+{
+   MFEM_VERIFY(forms.size() >= 2 && forms.size() <= 3,
+               "The flux, potential and optionally trace forms are expected");
+   g = forms[0];
+   f = forms[1];
+   if (forms.size() >= 3) { h = forms[2]; }
+   MFEM_VERIFY(g && f, "The flux and potential forms must be provided");
+   Init();
+   MFEM_VERIFY(b->Size() == offsets.Last(), "Incompatible r.h.s. size");
+}
+
+MixedSystemOperator::MixedSystemOperator(const Array<int> &ess_flux_tdofs_list_,
+                                         MixedSystemForm *mixed_system_,
+                                         LinearForm *hform,
+                                         std::vector<std::variant<Coefficient*,VectorCoefficient*>> coeffs_,
+                                         bool btime_u_, bool btime_p_)
+   : TimeDependentOperator(0, 0., IMPLICIT),
+     ess_flux_tdofs_list(ess_flux_tdofs_list_), mixed_system(mixed_system_),
+     b(mixed_system_->GetRHS()), g(mixed_system_->GetFluxRHS()),
+     f(mixed_system_->GetPotentialRHS()), h(hform),
      coeffs(coeffs_), btime_u(btime_u_), btime_p(btime_p_)
+{
+   Init();
+}
+
+#ifdef MFEM_USE_MPI
+MixedSystemOperator::MixedSystemOperator(const Array<int> &ess_flux_tdofs_list,
+                                         ParMixedSystemForm *mixed_system_,
+                                         BlockVector &rhs_,
+                                         std::vector<ParLinearForm*> forms,
+                                         std::vector<std::variant<Coefficient*,VectorCoefficient*>> coeffs,
+                                         bool btime_u, bool btime_p)
+   : MixedSystemOperator(ess_flux_tdofs_list, (MixedSystemForm*) mixed_system_,
+                         rhs_, std::vector<LinearForm*>(forms.begin(), forms.end()),
+                         coeffs, btime_u, btime_p)
+{
+   pmixed_system = mixed_system_;
+   pg = static_cast<ParLinearForm*>(g);
+   pf = static_cast<ParLinearForm*>(f);
+   ph = static_cast<ParLinearForm*>(h);
+}
+
+MixedSystemOperator::MixedSystemOperator(const Array<int> &ess_flux_tdofs_list,
+                                         ParMixedSystemForm *mixed_system_,
+                                         ParLinearForm *hform,
+                                         std::vector<std::variant<Coefficient*,VectorCoefficient*>> coeffs,
+                                         bool btime_u, bool btime_p)
+   : MixedSystemOperator(ess_flux_tdofs_list, (MixedSystemForm*) mixed_system_,
+                         hform, coeffs, btime_u, btime_p)
+{
+   pmixed_system = mixed_system_;
+   pg = static_cast<ParLinearForm*>(g);
+   pf = static_cast<ParLinearForm*>(f);
+   ph = hform;
+}
+#endif //MFEM_USE_MPI
+
+void MixedSystemOperator::Init()
 {
    offsets = ConstructOffsets(*mixed_system);
    width = height = offsets.Last();
 
-   if (rhs.size() >= 1 && rhs[0])
-   {
-      g = rhs[0];
-   }
-   else
-   {
-      g = mixed_system->GetFluxRHS();
-   }
-
-   if (rhs.size() >= 2 && rhs[1])
-   {
-      f = rhs[1];
-   }
-   else
-   {
-      f = mixed_system->GetPotentialRHS();
-   }
-
    if (mixed_system->GetHybridization())
    {
       trace_space = mixed_system->GetHybridization()->ConstraintFESpace();
-      if (rhs.size() >= 3) { h = rhs[2]; }
    }
 
    if (btime_u || btime_p)
@@ -198,23 +238,6 @@ MixedSystemOperator::MixedSystemOperator(const Array<int> &ess_flux_tdofs_list_,
    }
 }
 
-#ifdef MFEM_USE_MPI
-MixedSystemOperator::MixedSystemOperator(const Array<int> &ess_flux_tdofs_list,
-                                         ParMixedSystemForm *mixed_system_,
-                                         std::vector<ParLinearForm*> rhs,
-                                         std::vector<std::variant<Coefficient*,VectorCoefficient*>> coeffs,
-                                         bool bflux_u, bool btime_p)
-   : MixedSystemOperator(ess_flux_tdofs_list, (MixedSystemForm*) mixed_system_,
-                         std::vector<LinearForm*>(rhs.begin(), rhs.end()), coeffs,
-                         bflux_u, btime_p)
-{
-   pmixed_system = mixed_system_;
-
-   pg = static_cast<ParLinearForm*>(g);
-   pf = static_cast<ParLinearForm*>(f);
-   ph = static_cast<ParLinearForm*>(h);
-}
-#endif //MFEM_USE_MPI
 
 MixedSystemOperator::~MixedSystemOperator()
 {
@@ -249,9 +272,8 @@ void MixedSystemOperator::ImplicitSolve(const real_t dt, const Vector &x_v,
 
    //form the linear system
 
-   rhs.Update(g->GetData(), mixed_system->GetOffsets());
-   x.Update(dx_v, mixed_system->GetOffsets());
    dx_v = x_v;
+   x.Update(dx_v, mixed_system->GetOffsets());
 
    //set time
 
@@ -267,26 +289,9 @@ void MixedSystemOperator::ImplicitSolve(const real_t dt, const Vector &x_v,
       }
    }
 
-   //assemble rhs
-
    StopWatch chrono;
    chrono.Clear();
    chrono.Start();
-
-#ifdef MFEM_USE_MPI
-   if (pmixed_system)
-   {
-      pg->Assemble();
-      pf->Assemble();
-      if (ph) { ph->Assemble(); }
-   }
-   else
-#endif //MFEM_USE_MPI
-   {
-      g->Assemble();
-      f->Assemble();
-      if (h) { h->Assemble(); }
-   }
 
    //check if the operator has to be reassembled
 
@@ -326,6 +331,23 @@ void MixedSystemOperator::ImplicitSolve(const real_t dt, const Vector &x_v,
       }
    }
 
+   //assemble rhs
+
+#ifdef MFEM_USE_MPI
+   if (pmixed_system)
+   {
+      pg->Assemble();
+      pf->Assemble();
+      if (ph) { ph->Assemble(); }
+   }
+   else
+#endif //MFEM_USE_MPI
+   {
+      g->Assemble();
+      f->Assemble();
+      if (h) { h->Assemble(); }
+   }
+
    if (Mq0)
    {
       GridFunction u_h;
@@ -339,6 +361,14 @@ void MixedSystemOperator::ImplicitSolve(const real_t dt, const Vector &x_v,
       p_h.MakeRef(mixed_system->PotentialFESpace(), x.GetBlock(1), 0);
       Mt0->AddMult(p_h, *f, -1.);
    }
+
+   // Synchronize the memory flags of the r.h.s. forms (aliases) with the
+   // r.h.s. vector and make a sub-view of it
+
+   g->SyncAliasMemory(*b);
+   f->SyncAliasMemory(*b);
+   rhs.Update(*b, mixed_system->GetOffsets());
+
 #if 0
    if (Mq0 && Mt0)
    {
@@ -417,6 +447,13 @@ void MixedSystemOperator::ImplicitSolve(const real_t dt, const Vector &x_v,
 
    mixed_system->RecoverFEMSolution(X, rhs, x);
 
+   // Synchronize the memory flags of the solution blocks (aliases) with the
+   // state vector
+   for (int i = 0; i < x.NumBlocks(); i++)
+   {
+      x.GetBlock(i).SyncAliasMemory(dx_v);
+   }
+
    if (trace_space)
    {
 #ifdef MFEM_USE_MPI
@@ -424,6 +461,7 @@ void MixedSystemOperator::ImplicitSolve(const real_t dt, const Vector &x_v,
       {
          Vector x_r(dx_v, offsets[2], trace_space->GetVSize());
          trace_space->GetProlongationMatrix()->Mult(X, x_r);
+         x_r.SyncAliasMemory(dx_v);
       }
       else
 #endif
@@ -432,6 +470,12 @@ void MixedSystemOperator::ImplicitSolve(const real_t dt, const Vector &x_v,
             Vector x_r(dx_v, offsets[2], trace_space->GetVSize());
             auto *cP = trace_space->GetConformingProlongation();
             cP->Mult(X, x_r);
+            x_r.SyncAliasMemory(dx_v);
+         }
+         else
+         {
+            // X is an alias of the trace part of dx_v
+            X.SyncAliasMemory(dx_v);
          }
    }
 

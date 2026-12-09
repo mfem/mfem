@@ -806,7 +806,7 @@ int main(int argc, char *argv[])
 
    // 14. Construct the spatial operator
 
-   MixedSystemOperator op(ess_flux_tdofs_list, mixed_system.get(),
+   MixedSystemOperator op(ess_flux_tdofs_list, mixed_system.get(), rhs,
    {gform.get(), fform.get(), hform.get()},
    {&gcoeff, &fcoeff, &qtcoeff},
    false, btime);
