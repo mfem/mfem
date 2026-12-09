@@ -247,6 +247,17 @@ public:
 
    ///@}
 
+   /// Get the block right-hand-side vector (non-const)
+   /** The flux and potential right-hand-side forms (see GetFluxRHS() and
+       GetPotentialRHS()) reference the blocks of this vector.
+       @note The vector is constructed if it has not been already. */
+   BlockVector *GetRHS() { AllocRHS(); return block_b.get(); }
+
+   /// Get the block right-hand-side vector (const)
+   /** The flux and potential right-hand-side forms (see GetFluxRHS() and
+       GetPotentialRHS()) reference the blocks of this vector. */
+   const BlockVector *GetRHS() const { return block_b.get(); }
+
    /// Set the desired assembly level.
    /** Valid choices are:
 

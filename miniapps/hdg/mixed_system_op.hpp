@@ -79,9 +79,11 @@ private:
    Array<int> offsets;
    const Array<int> &ess_flux_tdofs_list;
    MixedSystemForm *mixed_system;
+   BlockVector *b{};
    LinearForm *g{};
    LinearForm *f{};
    LinearForm *h{};
+
 #ifdef MFEM_USE_MPI
    ParMixedSystemForm *pmixed_system {};
    ParLinearForm *pg{};
@@ -253,14 +255,22 @@ private:
    };
 #endif //MFEM_USE_MPI
 
+   void Init();
    void SetupNonlinearSolver(real_t rtol, real_t atol, int iters);
    void SetupLinearSolver(real_t rtol, real_t atol, int iters);
 
 public:
-   /// Constructor
+   /// Constructor with external right hand side
    /** @param ess_flux_tdofs_list      list of essential TDOFs for the flux
        @param mixed_system             discretization of the mixed system
-       @param rhs                      right hand sides
+       @param rhs                      right hand side block vector with
+                                       offsets given by GetOffsets()
+       @param forms                    right hand side linear forms {flux,
+                                       potential, trace}, where the flux and
+                                       potential forms are required and must
+                                       reference the blocks 0 and 1 of @a rhs,
+                                       while the trace form is optional (only
+                                       for hybridization)
        @param coeffs                   array of time-dependent coefficients
                                        that need to be updated for assembly
                                        of the right-hand-side linear forms
@@ -270,16 +280,20 @@ public:
     */
    MixedSystemOperator(const Array<int> &ess_flux_tdofs_list,
                        MixedSystemForm *mixed_system,
-                       std::vector<LinearForm*> rhs,
+                       BlockVector &rhs,
+                       std::vector<LinearForm*> forms,
                        std::vector<std::variant<Coefficient*,VectorCoefficient*>> coeffs,
                        SolverType stype = SolverType::LBFGS,  bool btime_u = false,
                        bool btime_p = false);
 
-#ifdef MFEM_USE_MPI
-   /// Constructor (parallel)
-   /** @param ess_flux_tdofs_list      list of essential TDOFs for the flux
+   /// Constructor with internal right hand side
+   /** The flux and potential right hand sides are given by the forms of
+       @a mixed_system (see MixedSystemForm::GetFluxRHS() and
+       MixedSystemForm::GetPotentialRHS()).
+       @param ess_flux_tdofs_list      list of essential TDOFs for the flux
        @param mixed_system             discretization of the mixed system
-       @param rhs                      right hand side
+       @param hform                    trace right hand side form (optional,
+                                       only for hybridization)
        @param coeffs                   array of time-dependent coefficients
                                        that need to be updated for assembly
                                        of the right-hand-side linear forms
@@ -288,8 +302,35 @@ public:
        @param btime_p                  flag for time evolving potential
     */
    MixedSystemOperator(const Array<int> &ess_flux_tdofs_list,
+                       MixedSystemForm *mixed_system,
+                       LinearForm *hform,
+                       std::vector<std::variant<Coefficient*,VectorCoefficient*>> coeffs,
+                       SolverType stype = SolverType::LBFGS,  bool btime_u = false,
+                       bool btime_p = false);
+
+#ifdef MFEM_USE_MPI
+   /// Constructor with external right hand side (parallel)
+   /** @see MixedSystemOperator(const Array<int> &, MixedSystemForm *,
+       BlockVector &, std::vector<LinearForm*>,
+       std::vector<std::variant<Coefficient*,VectorCoefficient*>>, SolverType,
+       bool, bool)
+    */
+   MixedSystemOperator(const Array<int> &ess_flux_tdofs_list,
                        ParMixedSystemForm *mixed_system,
-                       std::vector<ParLinearForm*> rhs,
+                       BlockVector &rhs,
+                       std::vector<ParLinearForm*> forms,
+                       std::vector<std::variant<Coefficient*,VectorCoefficient*>> coeffs,
+                       SolverType stype = SolverType::LBFGS,  bool btime_u = false,
+                       bool btime_p = false);
+
+   /// Constructor with internal right hand side (parallel)
+   /** @see MixedSystemOperator(const Array<int> &, MixedSystemForm *,
+       LinearForm *, std::vector<std::variant<Coefficient*,VectorCoefficient*>>,
+       SolverType, bool, bool)
+    */
+   MixedSystemOperator(const Array<int> &ess_flux_tdofs_list,
+                       ParMixedSystemForm *mixed_system,
+                       ParLinearForm *hform,
                        std::vector<std::variant<Coefficient*,VectorCoefficient*>> coeffs,
                        SolverType stype = SolverType::LBFGS,  bool btime_u = false,
                        bool btime_p = false);
