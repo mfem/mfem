@@ -827,7 +827,7 @@ void HDGDiffusionIntegrator::AssembleHDGFaceMatrix(
       // For interior faces: q_e/h_e=(q1/h1+q2/h2)/2.
 
       // calculate the stabilization coefficient on side 2
-      real_t wq2;
+      real_t wq2 = 0.;
       if (ndof2)
       {
          el2.CalcPhysShape(*Trans.Elem2, shape2);

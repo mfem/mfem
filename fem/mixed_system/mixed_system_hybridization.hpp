@@ -222,6 +222,8 @@ private:
 #endif
 
    void GetFDofs(int el, Array<int> &fdofs) const;
+   static void ZeroSharedFDofs(const Array<int> &fdofs,
+                               Array<bool> &vdof_marker, Vector &b_l);
    void GetEDofs(int el, Array<int> &edofs) const;
    FaceElementTransformations *GetFaceTransformation(int f) const;
    void AssembleCtFaceMatrix(int face, const DenseMatrix &elmat);
@@ -503,14 +505,19 @@ public:
 
    /// Return the eliminated part of the hybridized matrix.
    /** See EliminateTraceTrueDofs() for generation of this matrix. */
-   SparseMatrix& GetMatrixElim() const { return *He; };
+   SparseMatrix& GetMatrixElim() const { return *He; }
 
    /// Not available, use ReduceRHS(const BlockVector &, Vector &) instead.
    void ReduceRHS(const Vector &b, Vector &b_r) const override
    { MFEM_ABORT("Use BlockVector version instead"); }
 
    /// Hybridize r.h.s. of the mixed system.
-   /** @param b      r.h.s. of the mixed system (VDOFs)
+   /** The hybridization reduces the r.h.s. of the mixed system @p b to @p b_r
+       of the hybridized system. The latter does not need to be initialized
+       before the call, in which case the vector is resized and initialized by
+       zeros. If @p b_r is of the trace TDOF size, the reduction is performed
+       additively to the custom r.h.s. values provided.
+       @param b      r.h.s. of the mixed system (VDOFs)
        @param b_r    r.h.s of the hybridized system (TDOFs)
     */
    void ReduceRHS(const BlockVector &b, Vector &b_r) const;

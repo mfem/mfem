@@ -118,7 +118,7 @@ protected:
    mutable std::unique_ptr<MixedBilinearForm> M_p_src;
 
    void UpdateOffsetsAndSize();
-   void UpdateTOffsetsAndSize();
+   void UpdateTOffsets();
    void EnableReduction(const Array<int> &ess_flux_tdof_list,
                         MixedSystemReduction *reduction);
 
@@ -217,6 +217,17 @@ public:
 
    ///@}
 
+   /// Get the block right-hand-side vector (non-const)
+   /** The flux and potential right-hand-side forms (see GetFluxRHS() and
+       GetPotentialRHS()) reference the blocks of this vector.
+       @note The vector is constructed if it has not been already. */
+   BlockVector *GetRHS() { AllocRHS(); return block_b.get(); }
+
+   /// Get the block right-hand-side vector (const)
+   /** The flux and potential right-hand-side forms (see GetFluxRHS() and
+       GetPotentialRHS()) reference the blocks of this vector. */
+   const BlockVector *GetRHS() const { return block_b.get(); }
+
    /// Set the desired assembly level.
    /** Valid choices are:
 
@@ -281,7 +292,7 @@ public:
        @a x and all other entries are set to zero (@a copy_interior == 0) or
        copied from @a x (@a copy_interior != 0). For hybridization or
        reduction, the values of @a x are not used, but the initial guess can
-       be provided in @a X directly (with @a copy_interior == 0).
+       be provided in @a X directly (with @a copy_interior != 0).
 
        This method can be called multiple times (with the same @a ess_tdof_list
        array) to initialize different right-hand sides and boundary condition

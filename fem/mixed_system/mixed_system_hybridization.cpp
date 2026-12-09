@@ -110,13 +110,15 @@ void MixedSystemHybridization::Init(const Array<int> &ess_flux_tdof_list)
       }
    }
 
+   // The marker may be valid only on device (e.g. after BooleanMult)
+   const int *h_free_vdofs_marker = free_vdofs_marker.HostRead();
    for (int i = 0; i < NE; i++)
    {
       fes.GetElementVDofs(i, vdofs);
       FiniteElementSpace::AdjustVDofs(vdofs);
       for (int j = 0; j < vdofs.Size(); j++)
       {
-         hat_dofs_marker[hat_offsets[i]+j] = ! free_vdofs_marker[vdofs[j]];
+         hat_dofs_marker[hat_offsets[i]+j] = ! h_free_vdofs_marker[vdofs[j]];
       }
    }
 
@@ -175,7 +177,7 @@ void MixedSystemHybridization::Init(const Array<int> &ess_flux_tdof_list)
    Ae_data.SetSize(Ae_offsets[NE]);
    Be_data.SetSize(Be_offsets[NE]); Be_data = 0.;
 
-   if (c_bfi_p)
+   if (c_bfi_p || !boundary_constraint_pot_integs.empty())
    {
       AllocEG();
    }
@@ -505,6 +507,20 @@ void MixedSystemHybridization::GetFDofs(int el, Array<int> &fdofs) const
       {
          fdofs.Append(vdofs[i]);
       }
+   }
+}
+
+void MixedSystemHybridization::ZeroSharedFDofs(const Array<int> &fdofs,
+                                               Array<bool> &vdof_marker,
+                                               Vector &b_l)
+{
+   // The assembled RHS is split among the elements sharing a VDOF, so only
+   // the first element visiting it gets its value.
+   for (int i = 0; i < fdofs.Size(); i++)
+   {
+      const int vdof = UnsignIndex(fdofs[i]);
+      if (vdof_marker[vdof]) { b_l(i) = 0.; }
+      else { vdof_marker[vdof] = true; }
    }
 }
 
@@ -1126,7 +1142,7 @@ void MixedSystemHybridization::ComputeH(std::unique_ptr<SparseMatrix> &H_) const
          BAiCt.SetSize(B.Height(), Ct1.Width());
          mfem::Mult(B, AiCt, BAiCt);
 
-         if (c_bfi_p)
+         if (E_data.Size() > 0)
          {
             DenseMatrix E;
             GetEFaceMatrix(faces[f1], el1_1 != el, E);
@@ -1152,7 +1168,7 @@ void MixedSystemHybridization::ComputeH(std::unique_ptr<SparseMatrix> &H_) const
             CAiBt.SetSize(Ct2.Width(), B.Height());
             mfem::MultAtB(Ct2, AiBt, CAiBt);
 
-            if (c_bfi_p)
+            if (G_data.Size() > 0)
             {
                DenseMatrix G;
                GetGFaceMatrix(faces[f2], el2_1 != el, G);
@@ -1323,6 +1339,10 @@ void MixedSystemHybridization::Finalize()
 void MixedSystemHybridization::EliminateVDofsInRHS(const Array<int> &vdofs_flux,
                                                    const BlockVector &x, BlockVector &b)
 {
+   // Synchronize the memory flags of the blocks with the block vectors
+   x.SyncToBlocks();
+   b.SyncToBlocks();
+
    MFEM_ASSERT(x.Size() == fes.GetVSize() + fes_p.GetVSize(),
                "Wrong size of the solution vector!");
    MFEM_ASSERT(b.Size() == fes.GetVSize() + fes_p.GetVSize(),
@@ -1370,15 +1390,25 @@ void MixedSystemHybridization::EliminateVDofsInRHS(const Array<int> &vdofs_flux,
       bp.AddElementVector(p_dofs, bp_e);
    }
 
-   for (int vdof : vdofs_flux)
    {
-      bu(vdof) = xu(vdof);//<--can be arbitrary as it is ignored
+      bu.HostReadWrite();
+      xu.HostRead();
+      for (int vdof : vdofs_flux)
+      {
+         bu(vdof) = xu(vdof);//<--can be arbitrary as it is ignored
+      }
    }
+
+   b.SyncFromBlocks();
 }
 
 void MixedSystemHybridization::EliminateTrueDofsInRHS(
    const Array<int> &tdofs_flux, const BlockVector &x_t, BlockVector &b_t)
 {
+   // Synchronize the memory flags of the blocks with the block vectors
+   x_t.SyncToBlocks();
+   b_t.SyncToBlocks();
+
    Vector xu, bu;
 
    if (!ParallelU())
@@ -1460,16 +1490,28 @@ void MixedSystemHybridization::EliminateTrueDofsInRHS(
       {
          cP->MultTranspose(bu, b_t.GetBlock(0));
       }
+      else
+      {
+         bu.SyncAliasMemory(b_t.GetBlock(0));
+      }
    }
    else
    {
       fes.GetProlongationMatrix()->MultTranspose(bu, b_t.GetBlock(0));
    }
 
-   for (int tdof : tdofs_flux)
+   Vector &bu_t = b_t.GetBlock(0);
+   const Vector &xu_t = x_t.GetBlock(0);
    {
-      b_t(tdof) = x_t(tdof);//<--can be arbitrary as it is ignored
+      bu_t.HostReadWrite();
+      xu_t.HostRead();
+      for (int tdof : tdofs_flux)
+      {
+         bu_t(tdof) = xu_t(tdof);//<--can be arbitrary as it is ignored
+      }
    }
+
+   b_t.SyncFromBlocks();
 }
 
 void MixedSystemHybridization::EliminateTraceTrueDofs(const Array<int> &tdofs,
@@ -1578,6 +1620,9 @@ void MixedSystemHybridization::MultInv(int el, const Vector &bu,
 void MixedSystemHybridization::ReduceRHS(const BlockVector &b_t,
                                          Vector &b_tr) const
 {
+   // Synchronize the memory flags of the blocks with the block vectors
+   b_t.SyncToBlocks();
+
    const Operator *tr_cP = NULL;
    Vector bu;
 
@@ -1626,6 +1671,8 @@ void MixedSystemHybridization::ReduceRHS(const BlockVector &b_t,
    Array<int> faces;
    Vector bu_l, bp_l, u_l, p_l;
    Array<int> u_vdofs, p_dofs;
+   Array<bool> vdof_marker(bu.Size());
+   vdof_marker = false;
 
    for (int el = 0; el < NE; el++)
    {
@@ -1633,6 +1680,7 @@ void MixedSystemHybridization::ReduceRHS(const BlockVector &b_t,
 
       GetFDofs(el, u_vdofs);
       bu.GetSubVector(u_vdofs, bu_l);
+      ZeroSharedFDofs(u_vdofs, vdof_marker, bu_l);
 
       fes_p.GetElementVDofs(el, p_dofs);
       bp.GetSubVector(p_dofs, bp_l);
@@ -1660,7 +1708,7 @@ void MixedSystemHybridization::ReduceRHS(const BlockVector &b_t,
          b_rl.SetSize(Ct_l.Width());
          Ct_l.MultTranspose(u_l, b_rl);
 
-         if (c_bfi_p)
+         if (G_data.Size() > 0)
          {
             DenseMatrix G;
             GetGFaceMatrix(faces[f], el1 != el, G);
@@ -1687,6 +1735,10 @@ void MixedSystemHybridization::ReduceRHS(const BlockVector &b_t,
             tr_cP->AddMultTranspose(b_r, b_tr);
          }
       }
+      else
+      {
+         b_r.SyncAliasMemory(b_tr);
+      }
    }
    else
    {
@@ -1707,6 +1759,9 @@ void MixedSystemHybridization::ReduceRHS(const BlockVector &b_t,
 void MixedSystemHybridization::ProjectSolution(const BlockVector &sol,
                                                Vector &sol_r) const
 {
+   // Synchronize the memory flags of the blocks with the block vectors
+   sol.SyncToBlocks();
+
    MFEM_VERIFY(c_fes.FEColl()->GetContType() !=
                FiniteElementCollection::CONTINUOUS,
                "Continuous trace collections are not supported in projection!");
@@ -1750,13 +1805,17 @@ void MixedSystemHybridization::ProjectSolution(const BlockVector &sol,
 void MixedSystemHybridization::ComputeSolution(const BlockVector &b_t,
                                                const Vector &sol_tr, BlockVector &sol_t) const
 {
+   // Synchronize the memory flags of the blocks with the block vectors
+   b_t.SyncToBlocks();
+   sol_t.SyncToBlocks();
+
    Vector sol_r;
    if (!ParallelC())
    {
       const SparseMatrix *tr_cP = c_fes.GetConformingProlongation();
       if (!tr_cP)
       {
-         sol_r.SetDataAndSize(sol_tr.GetData(), sol_tr.Size());
+         sol_r.MakeRef(const_cast<Vector&>(sol_tr), 0, sol_tr.Size());
       }
       else
       {
@@ -1805,6 +1864,8 @@ void MixedSystemHybridization::ComputeSolution(const BlockVector &b_t,
    Array<int> faces;
    Vector bu_l, bp_l, u_l, p_l;
    Array<int> u_vdofs, p_dofs;
+   Array<bool> vdof_marker(bu.Size());
+   vdof_marker = false;
 
    for (int el = 0; el < NE; el++)
    {
@@ -1812,6 +1873,7 @@ void MixedSystemHybridization::ComputeSolution(const BlockVector &b_t,
 
       GetFDofs(el, u_vdofs);
       bu.GetSubVector(u_vdofs, bu_l);
+      ZeroSharedFDofs(u_vdofs, vdof_marker, bu_l);
 
       fes_p.GetElementVDofs(el, p_dofs);
       bp.GetSubVector(p_dofs, bp_l);
@@ -1837,7 +1899,7 @@ void MixedSystemHybridization::ComputeSolution(const BlockVector &b_t,
          Ct_l.AddMult_a(-1., sol_rl, bu_l);
 
          //bp - E sol
-         if (c_bfi_p)
+         if (E_data.Size() > 0)
          {
             DenseMatrix E;
             GetEFaceMatrix(faces[f], el1 != el, E);
@@ -1860,17 +1922,26 @@ void MixedSystemHybridization::ComputeSolution(const BlockVector &b_t,
       {
          cR->Mult(u, sol_t.GetBlock(0));
       }
+      else
+      {
+         u.SyncAliasMemory(sol_t.GetBlock(0));
+      }
    }
    else
    {
       fes.GetRestrictionOperator()->Mult(u, sol_t.GetBlock(0));
    }
+
+   sol_t.SyncFromBlocks();
 }
 
 void MixedSystemHybridization::ReconstructTotalFlux(
    const BlockVector &sol, const Vector &x, total_flux_fun ut_fx,
    GridFunction &ut) const
 {
+   // Synchronize the memory flags of the blocks with the block vectors
+   sol.SyncToBlocks();
+
    const Vector &sol_u = sol.GetBlock(0);
    const Vector &sol_p = sol.GetBlock(1);
 
@@ -2212,12 +2283,14 @@ void MixedSystemHybridization::Reset()
 
    A_empty = true;
    Bf_data = 0.;
+   Be_data = 0.;
    if (Df_data.Size())
    {
       Df_data = 0.;
       D_empty = true;
    }
-   Be_data = 0.;
+   E_data = 0.;
+   G_data = 0.;
 }
 
 } // namespace mfem

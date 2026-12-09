@@ -24,16 +24,6 @@ ParMixedSystemForm::ParMixedSystemForm(ParFiniteElementSpace *fes_u_,
    UpdateTOffsets();
 }
 
-void ParMixedSystemForm::UpdateTOffsets()
-{
-   if (!toffsets.OwnsData()) { toffsets.DeleteAll(); }
-   toffsets.SetSize(3);
-   toffsets[0] = 0;
-   toffsets[1] = pfes_u.GetTrueVSize();
-   toffsets[2] = pfes_p.GetTrueVSize();
-   toffsets.PartialSum();
-}
-
 BilinearForm *ParMixedSystemForm::GetFluxMassForm()
 {
    if (!pM_u)
@@ -244,6 +234,10 @@ void ParMixedSystemForm::FormLinearSystem(
    const Array<int> &ess_flux_tdof_list, BlockVector &x, BlockVector &b,
    OperatorHandle &A, Vector &X_, Vector &B_, int copy_interior)
 {
+   // Synchronize the memory flags of the blocks with the block vectors
+   x.SyncToBlocks();
+   b.SyncToBlocks();
+
    if (assembly != AssemblyLevel::LEGACY)
    {
       AllocBlockOp();
@@ -258,8 +252,11 @@ void ParMixedSystemForm::FormLinearSystem(
       // flux
       if (pM_u)
       {
+         Vector Xu, Bu;
          pM_u->FormLinearSystem(ess_flux_tdof_list, x.GetBlock(0), b.GetBlock(0), opM_u,
-                                X_b.GetBlock(0), B_b.GetBlock(0), copy_interior);
+                                Xu, Bu, copy_interior);
+         X_b.GetBlock(0) = Xu;
+         B_b.GetBlock(0) = Bu;
          block_op->SetDiagonalBlock(0, opM_u.Ptr());
       }
       else
@@ -298,11 +295,11 @@ void ParMixedSystemForm::FormLinearSystem(
       // divergence
       if (pB)
       {
-         Vector bp(fes_p->GetVSize()), Bp;
+         Vector bp(fes_p->GetVSize()), Xu, Bp;
          bp = 0.;
 
          pB->FormRectangularLinearSystem(ess_flux_tdof_list, ess_pot_tdof_list,
-                                         x.GetBlock(0), bp, opB, X_b.GetBlock(0), Bp);
+                                         x.GetBlock(0), bp, opB, Xu, Bp);
 
          if (bsym)
          {
@@ -319,6 +316,11 @@ void ParMixedSystemForm::FormLinearSystem(
          block_op->SetBlock(0, 1, opBt.Ptr(), (bsym)?(-1.):(+1.));
          block_op->SetBlock(1, 0, opB.Ptr(), (bsym)?(-1.):(+1.));
       }
+
+      x.SyncFromBlocks();
+      b.SyncFromBlocks();
+      X_b.SyncFromBlocks();
+      B_b.SyncFromBlocks();
 
       A.Reset(block_op.get(), false);
 
@@ -345,11 +347,14 @@ void ParMixedSystemForm::FormLinearSystem(
 
       true_B.GetBlock(1) = b.GetBlock(1);
       true_X.GetBlock(1) = x.GetBlock(1);
+      true_B.SyncFromBlocks();
+      true_X.SyncFromBlocks();
 
       ParallelEliminateTDofsInRHS(ess_flux_tdof_list, true_X, true_B);
 
       R.MultTranspose(true_B.GetBlock(0), b.GetBlock(0));
       b.GetBlock(1) = true_B.GetBlock(1);
+      b.SyncFromBlocks();
 
       if (hybridization)
       {
@@ -365,13 +370,17 @@ void ParMixedSystemForm::FormLinearSystem(
          X_.SetSize(B_.Size());
          X_ = 0.0;
       }
-      else if (!copy_interior)
-      {
-         X_ = 0.0;
-      }
       else if (hybridization)
       {
          hybridization->EliminateTraceTrueDofsInRHS(X_, B_);
+         if (!copy_interior)
+         {
+            X_.SetSubVectorComplement(hybridization->GetEssentialTrueDofs(), 0.0);
+         }
+      }
+      else if (!copy_interior)
+      {
+         X_ = 0.0;
       }
    }
    else
@@ -388,6 +397,8 @@ void ParMixedSystemForm::FormLinearSystem(
 
       block_B.GetBlock(1) = b.GetBlock(1);
       block_X.GetBlock(1) = x.GetBlock(1);
+      block_B.SyncFromBlocks();
+      block_X.SyncFromBlocks();
 
       ParallelEliminateTDofsInRHS(ess_flux_tdof_list, block_X, block_B);
       if (!copy_interior)
@@ -395,6 +406,8 @@ void ParMixedSystemForm::FormLinearSystem(
          block_X.GetBlock(0).SetSubVectorComplement(ess_flux_tdof_list, 0.0);
          block_X.GetBlock(1) = 0.;
       }
+      block_X.SyncFromBlocks();
+      block_B.SyncFromBlocks();
    }
 }
 
@@ -459,6 +472,10 @@ void ParMixedSystemForm::RecoverFEMSolution(const Vector &X_,
                                             const BlockVector &b,
                                             BlockVector &x)
 {
+   // Synchronize the memory flags of the blocks with the block vectors
+   b.SyncToBlocks();
+   x.SyncToBlocks();
+
    if (reduction || hybridization)
    {
       // Primal unknowns recovery
@@ -471,6 +488,8 @@ void ParMixedSystemForm::RecoverFEMSolution(const Vector &X_,
 
       true_B.GetBlock(1) = b.GetBlock(1);
       true_X.GetBlock(1) = x.GetBlock(1);
+      true_B.SyncFromBlocks();
+      true_X.SyncFromBlocks();
 
       if (hybridization)
       {
@@ -507,6 +526,8 @@ void ParMixedSystemForm::RecoverFEMSolution(const Vector &X_,
          x.GetBlock(1) = X.GetBlock(1);
       }
    }
+
+   x.SyncFromBlocks();
 }
 
 void ParMixedSystemForm::RecoverFEMSolution(const Vector &X, BlockVector &x)
@@ -530,6 +551,11 @@ void ParMixedSystemForm::ParallelEliminateTDofsInRHS(const Array<int>
       reduction->EliminateTrueDofsInRHS(tdofs_flux, x, b);
       return;
    }
+
+   // Synchronize the memory flags of the blocks with the block vectors
+   x.SyncToBlocks();
+   b.SyncToBlocks();
+
    if (pB)
    {
       if (bsym)
@@ -549,6 +575,8 @@ void ParMixedSystemForm::ParallelEliminateTDofsInRHS(const Array<int>
    {
       pM_u->ParallelEliminateTDofsInRHS(tdofs_flux, x.GetBlock(0), b.GetBlock(0));
    }
+
+   b.SyncFromBlocks();
 }
 
 void ParMixedSystemForm::Mult(const Vector &x, Vector &y) const
@@ -566,7 +594,7 @@ void ParMixedSystemForm::AllocBlockOp()
 {
    bool noblock = reduction || hybridization;
 
-   if (!noblock)
+   if (!noblock && (!block_op || block_op->RowOffsets() != toffsets))
    {
       block_op.reset(new BlockOperator(toffsets));
    }

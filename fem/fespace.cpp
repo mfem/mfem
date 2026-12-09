@@ -1757,6 +1757,8 @@ SparseMatrix *FiniteElementSpace::VariableOrderRefinementMatrix(
       const FiniteElement *coarse_fe = fec->GetFE(
                                           Geometry::Type(emb.geom),
                                           GetElementOrder(k));
+      MFEM_VERIFY(fine_fe &&
+                  coarse_fe, "Finite elements do not exist for this geometry!");
       isotr.SetIdentityTransformation(geom);
       lP.SetSize(fine_fe->GetDof(), coarse_fe->GetDof());
       const DenseMatrixStack &pmats = rtrans.point_matrices[emb.geom];
@@ -2024,6 +2026,7 @@ void FiniteElementSpace::RefinementOperator::Mult(const Vector &x,
          const FiniteElement *coarse_fe = fespace->FEColl()->GetFE(
                                              Geometry::Type(emb.geom),
                                              fespace->GetElementOrder(k));
+         MFEM_VERIFY(fe && coarse_fe, "Finite elements do not exist for this geometry!");
          eP.SetSize(fe->GetDof(), coarse_fe->GetDof());
          const DenseMatrixStack &pmats = trans_ref.point_matrices[emb.geom];
          isotr.SetPointMat(pmats(emb.matrix));
@@ -2112,6 +2115,7 @@ void FiniteElementSpace::RefinementOperator::MultTranspose(const Vector &x,
          const FiniteElement *coarse_fe = fespace->FEColl()->GetFE(
                                              Geometry::Type(emb.geom),
                                              fespace->GetElementOrder(k));
+         MFEM_VERIFY(fe && coarse_fe, "Finite elements do not exist for this geometry!");
          eP.SetSize(fe->GetDof(), coarse_fe->GetDof());
          const DenseMatrixStack &pmats = trans_ref.point_matrices[emb.geom];
          isotr.SetPointMat(pmats(emb.matrix));

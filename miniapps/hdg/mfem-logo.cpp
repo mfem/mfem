@@ -472,13 +472,14 @@ int main(int argc, char *argv[])
 
    // 12. Construct the spatial operator
 
-   MixedSystemOperator op(ess_flux_tdofs_list, mixed_system.get(), {}, {&fcoeff});
+   MixedSystemOperator op(ess_flux_tdofs_list, mixed_system.get(), nullptr,
+   {&fcoeff});
 
    op.SetTolerance(1e-8);
 
    // 13. Solve the steady/asymptotic problem
 
-   Vector dx(x.Size()); dx = 0.;
+   Vector dx(x.Size(), mt); dx = 0.;
    op.SetTime(1.);
    op.ImplicitSolve(1., x, dx);
    x += dx;

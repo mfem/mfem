@@ -779,7 +779,7 @@ int main(int argc, char *argv[])
 
    // 11. Construct the spatial operator
 
-   MixedSystemOperator op(ess_flux_tdofs_list, mixed_system.get(),
+   MixedSystemOperator op(ess_flux_tdofs_list, mixed_system.get(), rhs,
    {gform.get(), fform.get(), hform.get()},
    {&gcoeff, &fcoeff, &qtcoeff},
    false, btime);
@@ -794,7 +794,7 @@ int main(int argc, char *argv[])
       case 3: ode_solver = make_unique<SDIRK23Solver>(); break;
       case 4: ode_solver = make_unique<SDIRK34Solver>(); break;
       default:
-         MFEM_ABORT("Unknown solver");
+         cerr << "Unknown solver!" << endl;
          return 1;
    }
 

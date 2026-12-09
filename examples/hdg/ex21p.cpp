@@ -282,8 +282,7 @@ int main(int argc, char *argv[])
 
       HypreParMatrix A;
       Vector B, X;
-      const int copy_interior = 1;
-      mixed_system.FormLinearSystem(ess_stress_tdofs_list, x, A, X, B, copy_interior);
+      mixed_system.FormLinearSystem(ess_stress_tdofs_list, x, A, X, B);
 
       // 16. Define and apply a parallel PCG solver for AX=B with the BoomerAMG
       //     preconditioner from hypre.
