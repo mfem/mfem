@@ -27,6 +27,7 @@
 
 #include <string>
 #include <map>
+#include <numeric>
 #include <sstream>
 
 // These macros control output of Blueprint debugging files.
@@ -1613,6 +1614,22 @@ ConduitDataCollection::BlueprintMeshToMesh(const conduit::Node &n_mesh,
    //         << num_mesh_atts_entires << endl
    //         << "Number of Boundary Attribute Entries: "
    //         << num_bndry_atts_entires << endl);
+
+   std::vector<int> mesh_atts_storage;
+   if (mesh_atts == NULL && num_mesh_ele > 0)
+   {
+      mesh_atts_storage.resize(num_mesh_ele);
+      std::iota(mesh_atts_storage.begin(), mesh_atts_storage.end(), 1);
+      mesh_atts = mesh_atts_storage.data();
+   }
+
+   std::vector<int> bndry_atts_storage;
+   if (bndry_atts == NULL && num_bndry_ele > 0)
+   {
+      bndry_atts_storage.resize(num_bndry_ele);
+      std::iota(bndry_atts_storage.begin(), bndry_atts_storage.end(), 1);
+      bndry_atts = bndry_atts_storage.data();
+   }
 
    // Construct MFEM Mesh Object with externally owned data
    // Note: if we don't have a gf, we need to provide the proper space dim
