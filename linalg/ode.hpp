@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -65,7 +65,7 @@ public:
       data.resize(smax);
       idx.SetSize(smax);
       ss = 0;
-   };
+   }
 
    /// Set the number of stages and the size of the vectors
    void  SetSize(int vsize, MemoryType mem_type);
@@ -74,26 +74,26 @@ public:
    inline void ShiftStages()
    {
       for (int i = 0; i < smax; i++) { idx[i] = (++idx[i])%smax; }
-   };
+   }
 
    /// Increment the stage counter
-   void Increment() { ss++; ss = std::min(ss,smax); };
+   void Increment() { ss++; ss = std::min(ss,smax); }
 
    /// Reset the stage counter
-   void Reset() { ss = 0; };
+   void Reset() { ss = 0; }
 
    /// Reference access to the ith vector.
-   inline Vector & operator[](int i) { return data[idx[i]]; };
+   inline Vector & operator[](int i) { return data[idx[i]]; }
 
    /// Const reference access to the ith vector.
-   inline const Vector &operator[](int i) const { return data[idx[i]]; };
+   inline const Vector &operator[](int i) const { return data[idx[i]]; }
 
    /// Print state data
-   void Print(std::ostream &os = mfem::out) const ;
+   void Print(std::ostream &os = mfem::out) const;
 
-   int  MaxSize() const override { return smax; };
+   int  MaxSize() const override { return smax; }
 
-   int  Size() const override { return ss; };
+   int  Size() const override { return ss; }
 
    const Vector &Get(int i) const override;
    Vector &Get(int i) override;
@@ -191,13 +191,32 @@ public:
    }
 
    /// Returns how many State vectors the ODE requires
-   virtual int GetStateSize() { return 0; };
+   virtual int GetStateSize() { return 0; }
 
    ///@brief Returns @a true if the ODESolver supports the given
    /// #ImplicitVariableType, @a var, and returns @a false otherwise.
-   ///@note Should be overriden in ODESolver that calls TimeDependentOperator::ImplicitSolve().
+   /// Default implementation returns @a true if @a var is
+   /// ImplicitVariableType::SLOPE and @a false otherwise.
+   ///@warning Should be overridden in ODESolver that calls TimeDependentOperator::ImplicitSolve().
    virtual bool SupportsImplicitVariableType(ImplicitVariableType var) const
-   { return false; };
+   { return (var == ImplicitVariableType::SLOPE); }
+
+   /** @brief Sets the #ImplicitVariableType for the TimeDependentOperator, if supported.
+       @note This should be called after Init().
+   */
+   void SetImplicitVariableType(const ImplicitVariableType variable_type)
+   {
+      if (!f)
+      {
+         MFEM_ABORT("TimeDependentOperator is not set. Call Init() first.");
+      }
+      if (!SupportsImplicitVariableType(variable_type))
+      {
+         MFEM_ABORT("The ODE solver does not support the implicit variable type.");
+      }
+      f->SetImplicitVariableType(variable_type);
+   }
+
 
    /** @brief Compute the finite-difference slope, @a $\frac{du}{dt} \approx \frac{u(t+dt)-u(t)}{dt}$,
     * and store it in @a k.
@@ -253,7 +272,7 @@ public:
    virtual const ODEStateData& GetState() const = 0;
 
    /// Returns how many State vectors the ODE requires
-   virtual int GetStateSize() { return GetState().MaxSize(); };
+   virtual int GetStateSize() { return GetState().MaxSize(); }
 };
 
 
@@ -303,7 +322,7 @@ public:
 };
 
 
-/// The classical explicit forth-order Runge-Kutta method, RK4
+/// The classical explicit fourth-order Runge-Kutta method, RK4
 class RK4Solver : public ODESolver
 {
 private:
@@ -549,7 +568,7 @@ protected:
    void PrintProperties(std::ostream &os = mfem::out);
 public:
 
-   GeneralizedAlphaSolver(real_t rho = 1.0) : state(1) { SetRhoInf(rho); };
+   GeneralizedAlphaSolver(real_t rho = 1.0) : state(1) { SetRhoInf(rho); }
    void Init(TimeDependentOperator &f_) override;
    void Step(Vector &x, real_t &t, real_t &dt) override;
 
@@ -885,7 +904,7 @@ public:
    const ODEStateData&  GetState() const { return state; }
 
    /// Returns how many State vectors the ODE requires
-   int GetStateSize() { return GetState().MaxSize(); };
+   int GetStateSize() { return GetState().MaxSize(); }
 
    /// Help info for SecondOrderODESolver options
    static MFEM_EXPORT std::string Types;
@@ -911,7 +930,7 @@ public:
       beta = beta_;
       gamma = gamma_;
       no_mult = no_mult_;
-   };
+   }
 
    void PrintProperties(std::ostream &os = mfem::out);
 
@@ -921,19 +940,19 @@ public:
 class LinearAccelerationSolver : public NewmarkSolver
 {
 public:
-   LinearAccelerationSolver() : NewmarkSolver(1.0/6.0, 0.5) { };
+   LinearAccelerationSolver() : NewmarkSolver(1.0/6.0, 0.5) { }
 };
 
 class CentralDifferenceSolver : public NewmarkSolver
 {
 public:
-   CentralDifferenceSolver() : NewmarkSolver(0.0, 0.5) { };
+   CentralDifferenceSolver() : NewmarkSolver(0.0, 0.5) { }
 };
 
 class FoxGoodwinSolver : public NewmarkSolver
 {
 public:
-   FoxGoodwinSolver() : NewmarkSolver(1.0/12.0, 0.5) { };
+   FoxGoodwinSolver() : NewmarkSolver(1.0/12.0, 0.5) { }
 };
 
 /// Generalized-alpha ODE solver
@@ -960,7 +979,7 @@ public:
       alpha_f = 1.0/(1.0 + rho_inf);
       beta    = 0.25*pow(1.0 + alpha_m - alpha_f,2);
       gamma   = 0.5 + alpha_m - alpha_f;
-   };
+   }
 
    void PrintProperties(std::ostream &os = mfem::out);
 
@@ -980,7 +999,7 @@ public:
       alpha_f = 0.5;
       beta    = 0.25;
       gamma   = 0.5;
-   };
+   }
 };
 
 /// HHT-alpha ODE solver
@@ -1001,7 +1020,7 @@ public:
       alpha_f = alpha;
       beta    = (2-alpha)*(2-alpha)/4;
       gamma   = 0.5 + alpha_m - alpha_f;
-   };
+   }
 
 };
 
@@ -1022,7 +1041,7 @@ public:
       alpha_m = 2.0/(1.0 + rho_inf);
       beta    = 0.25*pow(1.0 + alpha_m - alpha_f,2);
       gamma   = 0.5 + alpha_m - alpha_f;
-   };
+   }
 
 };
 
@@ -1035,11 +1054,14 @@ public:
    void Init(TimeDependentOperator &f_) override;
 
    void Step(Vector &x, real_t &t, real_t &dt) override;
+
+   bool SupportsImplicitVariableType(ImplicitVariableType var) const override
+   { return (var == ImplicitVariableType::SLOPE); }
 };
 
 /// Second order, two-stage implicit-explicit (IMEX) Runge-Kutta (RK) method
 /** L-stable IMEX RK2 method adopted from "On the Stability of IMEX Upwind gSBP
-    Schemes for 1D Linear Advection‑Difusion Equations" by Sigrun Ortleb. Same
+    Schemes for 1D Linear Advection‑Diffusion Equations" by Sigrun Ortleb. Same
     as (2,2,2) from "Implicit-explicit Runge-Kutta methods for time-dependent
     partial differential equations" by Ascher, Ruuth and Spiteri, Applied
     Numerical Mathematics (1997). */
@@ -1053,6 +1075,9 @@ public:
    void Init(TimeDependentOperator &f_) override;
 
    void Step(Vector &x, real_t &t, real_t &dt) override;
+
+   bool SupportsImplicitVariableType(ImplicitVariableType var) const override
+   { return (var == ImplicitVariableType::SLOPE); }
 };
 
 /// Second order, 2/3-stage implicit-explicit (IMEX) Runge-Kutta (RK) method
@@ -1070,6 +1095,9 @@ public:
    void Init(TimeDependentOperator &f_) override;
 
    void Step(Vector &x, real_t &t, real_t &dt) override;
+
+   bool SupportsImplicitVariableType(ImplicitVariableType var) const override
+   { return (var == ImplicitVariableType::SLOPE); }
 };
 
 /// Third order, 3/4-stage implicit-explicit (IMEX) Runge-Kutta (RK) method
@@ -1087,6 +1115,9 @@ public:
    void Init(TimeDependentOperator &f_) override;
 
    void Step(Vector &x, real_t &t, real_t &dt) override;
+
+   bool SupportsImplicitVariableType(ImplicitVariableType var) const override
+   { return (var == ImplicitVariableType::SLOPE); }
 };
 
 

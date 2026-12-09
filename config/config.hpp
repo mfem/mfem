@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -44,8 +44,13 @@ namespace mfem
 
 #ifdef MFEM_USE_SINGLE
 typedef float real_t;
+// Macro to simplify the selection of different values, e.g. tolerances, based
+// on the selected build-time precision, double or single. The first parameter
+// is the value for double precision, the second -- for single.
+#define MFEM_PRECISION_SWITCH(dbl,flt) (flt)
 #elif defined MFEM_USE_DOUBLE
 typedef double real_t;
+#define MFEM_PRECISION_SWITCH(dbl,flt) (dbl)
 #else
 #error "Either DOUBLE or SINGLE precision must be specified"
 #endif
@@ -80,6 +85,20 @@ constexpr real_t operator""_r(unsigned long long v)
 #else
 #pragma message("WARNING: You need to implement MFEM_DEPRECATED for this compiler")
 #define MFEM_DEPRECATED
+#endif
+
+// MFEM_FORCE_INLINE: request that a function be inlined regardless of the
+// optimization level, including debug builds (unlike MFEM_ALWAYS_INLINE in
+// config/tconfig.hpp which is disabled in debug builds). Intended for small
+// accessors, e.g. in class tensor, where the call overhead would otherwise
+// dominate at -O0, in particular when used with Enzyme. Use together with
+// 'inline' or on functions defined in-class (which are implicitly inline).
+#if defined(__GNUC__) || defined(__clang__)
+#define MFEM_FORCE_INLINE __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#define MFEM_FORCE_INLINE __forceinline
+#else
+#define MFEM_FORCE_INLINE
 #endif
 
 // Common configuration macros
@@ -139,6 +158,9 @@ constexpr real_t operator""_r(unsigned long long v)
 #endif
 #ifdef MFEM_USE_MUMPS
 #error Building with MUMPS (MFEM_USE_MUMPS=YES) requires MPI (MFEM_USE_MPI=YES)
+#endif
+#ifdef MFEM_USE_COMPLEX_MUMPS
+#error Building with COMPLEX_MUMPS (MFEM_USE_COMPLEX_MUMPS=YES) requires MPI (MFEM_USE_MPI=YES)
 #endif
 #ifdef MFEM_USE_STRUMPACK
 #error Building with STRUMPACK (MFEM_USE_STRUMPACK=YES) requires MPI (MFEM_USE_MPI=YES)

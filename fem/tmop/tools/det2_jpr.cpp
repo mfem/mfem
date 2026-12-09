@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -35,7 +35,7 @@ void TMOP_MinDetJpr_2D(const int NE,
    {
       MFEM_SHARED real_t smem[MQ1][MQ1];
       MFEM_SHARED real_t sB[MD1][MQ1], sG[MD1][MQ1];
-      kernels::internal::vd_regs2d_t<2, 2, MQ1> r0, r1;
+      kernels::internal::m_regs2d_t<2, 2, MQ1> r0, r1;
 
       kernels::internal::LoadMatrix(D1D, Q1D, b, sB);
       kernels::internal::LoadMatrix(D1D, Q1D, g, sG);
@@ -58,8 +58,8 @@ void TMOP_MinDetJpr_2D(const int NE,
    });
 }
 
-MFEM_TMOP_MDQ_REGISTER(TMOPMinDetJpr2D, TMOP_MinDetJpr_2D);
-MFEM_TMOP_MDQ_SPECIALIZE(TMOPMinDetJpr2D);
+MFEM_TMOP_MDQ_REGISTER(TMOPMinDetJpr2D, TMOP_MinDetJpr_2D)
+MFEM_TMOP_MDQ_SPECIALIZE(TMOPMinDetJpr2D)
 
 real_t TMOPNewtonSolver::MinDetJpr_2D(const FiniteElementSpace *fes,
                                       const Vector &D) const

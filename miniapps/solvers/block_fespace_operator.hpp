@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -54,11 +54,11 @@ public:
    BlockFESpaceOperator(const FESVector &fespaces);
    const Operator* GetProlongation () const override;
    const Operator* GetRestriction () const override;
-   void Mult(const Vector &x, Vector &y) const override {A.Mult(x,y);};
+   void Mult(const Vector &x, Vector &y) const override {A.Mult(x,y);}
    /// @brief Wraps BlockOperator::SetBlock. Eventually would like this class to inherit
    /// from BlockOperator instead, but can't easily due to ownership of offset data
    /// in BlockOperator being by reference.
-   void SetBlock(int iRow, int iCol, Operator *op, real_t c = 1.0) { A.SetBlock(iRow, iCol, op, c); };
+   void SetBlock(int iRow, int iCol, Operator *op, real_t c = 1.0) { A.SetBlock(iRow, iCol, op, c); }
 };
 
 } // namespace mfem
