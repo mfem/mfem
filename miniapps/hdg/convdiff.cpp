@@ -794,7 +794,7 @@ int main(int argc, char *argv[])
       case 3: ode_solver = make_unique<SDIRK23Solver>(); break;
       case 4: ode_solver = make_unique<SDIRK34Solver>(); break;
       default:
-         MFEM_ABORT("Unknown solver");
+         cerr << "Unknown solver!" << endl;
          return 1;
    }
 

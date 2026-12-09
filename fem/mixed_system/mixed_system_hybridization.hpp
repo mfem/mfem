@@ -505,7 +505,7 @@ public:
 
    /// Return the eliminated part of the hybridized matrix.
    /** See EliminateTraceTrueDofs() for generation of this matrix. */
-   SparseMatrix& GetMatrixElim() const { return *He; };
+   SparseMatrix& GetMatrixElim() const { return *He; }
 
    /// Not available, use ReduceRHS(const BlockVector &, Vector &) instead.
    void ReduceRHS(const Vector &b, Vector &b_r) const override
