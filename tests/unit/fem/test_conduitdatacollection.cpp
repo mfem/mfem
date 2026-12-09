@@ -23,7 +23,75 @@
 
 using namespace mfem;
 
-#if defined(MFEM_USE_MPI) && defined(MFEM_USE_CONDUIT)
+#ifdef MFEM_USE_CONDUIT
+
+namespace
+{
+
+void SetBoundaryAttributes(Mesh &mesh, real_t sx, real_t sy)
+{
+   const real_t scale = std::max<real_t>(1.0, std::max(sx, sy));
+   const real_t tol = 1.0e-12 * scale;
+   Array<int> vertices;
+
+   for (int be = 0; be < mesh.GetNBE(); ++be)
+   {
+      mesh.GetBdrElementVertices(be, vertices);
+
+      real_t xc = 0.0;
+      real_t yc = 0.0;
+      for (int j = 0; j < vertices.Size(); ++j)
+      {
+         const real_t *v = mesh.GetVertex(vertices[j]);
+         xc += v[0];
+         yc += v[1];
+      }
+      xc /= vertices.Size();
+      yc /= vertices.Size();
+
+      const bool on_left = std::abs(xc) <= tol;
+      const bool on_bottom = std::abs(yc) <= tol;
+      const bool on_right = std::abs(xc - sx) <= tol;
+      const bool on_top = std::abs(yc - sy) <= tol;
+
+      const bool on_boundary = on_left || on_bottom || on_right || on_top;
+      REQUIRE(on_boundary);
+      mesh.SetBdrAttribute(be, (on_left || on_bottom) ? 1 : 2);
+   }
+
+   mesh.SetAttributes();
+}
+
+} // namespace
+
+TEST_CASE("ConduitDataCollectionSerialBoundaryGeneration",
+          "[Conduit][Blueprint][ConduitDataCollection]")
+{
+   Mesh mesh = Mesh::MakeCartesian2D(3, 3, Element::QUADRILATERAL,
+                                     true, 1.0, 1.0);
+
+   conduit::Node n_full;
+   ConduitDataCollection::MeshToBlueprintMesh(&mesh, n_full);
+   REQUIRE(n_full.has_path("topologies/main/boundary_topology"));
+
+   conduit::Node n_mesh;
+   n_mesh["coordsets"].set_external(n_full["coordsets"]);
+   n_mesh["topologies/main/type"] =
+      n_full["topologies/main/type"].as_string();
+   n_mesh["topologies/main/coordset"] =
+      n_full["topologies/main/coordset"].as_string();
+   n_mesh["topologies/main/elements"].set_external(
+      n_full["topologies/main/elements"]);
+   n_mesh["fields/element_attribute"].set_external(
+      n_full["fields/element_attribute"]);
+
+   std::unique_ptr<Mesh> imported(
+      ConduitDataCollection::BlueprintMeshToMesh(n_mesh, "main", false));
+   REQUIRE(imported != nullptr);
+   REQUIRE(imported->GetNBE() == mesh.GetNBE());
+}
+
+#ifdef MFEM_USE_MPI
 
 namespace
 {
@@ -61,40 +129,6 @@ int SignatureToken(const std::string &text)
       hash *= 16777619u;
    }
    return static_cast<int>(hash & 0x7fffffff);
-}
-
-void SetBoundaryAttributes(Mesh &mesh, real_t sx, real_t sy)
-{
-   const real_t scale = std::max<real_t>(1.0, std::max(sx, sy));
-   const real_t tol = 1.0e-12 * scale;
-   Array<int> vertices;
-
-   for (int be = 0; be < mesh.GetNBE(); ++be)
-   {
-      mesh.GetBdrElementVertices(be, vertices);
-
-      real_t xc = 0.0;
-      real_t yc = 0.0;
-      for (int j = 0; j < vertices.Size(); ++j)
-      {
-         const real_t *v = mesh.GetVertex(vertices[j]);
-         xc += v[0];
-         yc += v[1];
-      }
-      xc /= vertices.Size();
-      yc /= vertices.Size();
-
-      const bool on_left = std::abs(xc) <= tol;
-      const bool on_bottom = std::abs(yc) <= tol;
-      const bool on_right = std::abs(xc - sx) <= tol;
-      const bool on_top = std::abs(yc - sy) <= tol;
-
-      const bool on_boundary = on_left || on_bottom || on_right || on_top;
-      REQUIRE(on_boundary);
-      mesh.SetBdrAttribute(be, (on_left || on_bottom) ? 1 : 2);
-   }
-
-   mesh.SetAttributes();
 }
 
 void BuildCartesianPartitioning(Mesh &mesh, Array<int> &partitioning)
@@ -519,4 +553,6 @@ TEST_CASE("ConduitDataCollectionParMeshRoundTrip",
    REQUIRE(original_assembly == roundtrip_assembly);
 }
 
-#endif // MFEM_USE_MPI && MFEM_USE_CONDUIT
+#endif // MFEM_USE_MPI
+
+#endif // MFEM_USE_CONDUIT

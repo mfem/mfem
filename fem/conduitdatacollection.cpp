@@ -1312,11 +1312,11 @@ constexpr conduit::index_t mfem_precision_conduit_id =
 // begin static public methods
 //------------------------------
 
-//---------------------------------------------------------------------------//
 mfem::Mesh *
 ConduitDataCollection::BlueprintMeshToMesh(const conduit::Node &n_mesh,
                                            const std::string &main_topology_name,
-                                           bool zero_copy)
+                                           bool zero_copy,
+                                           bool generate_bdr)
 {
    // n_conv holds converted data (when necessary for mfem api)
    // if n_conv is used ( !n_conv.dtype().empty() ) we
@@ -1652,7 +1652,7 @@ ConduitDataCollection::BlueprintMeshToMesh(const conduit::Node &n_mesh,
       num_bndry_ele,
       ndims, // dim
       ndims, // space dim
-      false); // generate_bdr
+      generate_bdr);
 
    // Attach Nodes Grid Function, if it exists
    if (n_mesh_topo.has_child("grid_function"))
@@ -1662,8 +1662,7 @@ ConduitDataCollection::BlueprintMeshToMesh(const conduit::Node &n_mesh,
       // fetch blueprint field for the nodes gf
       const Node &n_mesh_gf = n_mesh["fields"][nodes_gf_name];
       // create gf
-      mfem::GridFunction *nodes = BlueprintFieldToGridFunction(mesh,
-                                                               n_mesh_gf);
+      mfem::GridFunction *nodes = BlueprintFieldToGridFunction(mesh, n_mesh_gf);
       // attach to mesh
       mesh->NewNodes(*nodes,true);
    }
@@ -1691,6 +1690,14 @@ ConduitDataCollection::BlueprintMeshToMesh(const conduit::Node &n_mesh,
 
    return res;
 }
+//---------------------------------------------------------------------------//
+mfem::Mesh *
+ConduitDataCollection::BlueprintMeshToMesh(const conduit::Node &n_mesh,
+                                           const std::string &main_topology_name,
+                                           bool zero_copy)
+{
+   return BlueprintMeshToMesh(n_mesh, main_topology_name, zero_copy, true);
+}
 
 //---------------------------------------------------------------------------//
 #ifdef MFEM_USE_MPI
@@ -1702,10 +1709,8 @@ ConduitDataCollection::BlueprintMeshToMesh(MPI_Comm comm,
 {
    const std::string topo_name =
       ResolveTopologyName(n_mesh, main_topology_name);
-   mfem::Mesh *res = BlueprintMeshToMesh(n_mesh, topo_name, zero_copy);
 
-   // If an adjset is found for the topology then we will try to make a ParMesh
-   // from the Mesh.
+   const conduit::Node *adjset = nullptr;
    if (n_mesh.has_path("adjsets"))
    {
       const conduit::Node &n_adjsets = n_mesh["adjsets"];
@@ -1713,14 +1718,27 @@ ConduitDataCollection::BlueprintMeshToMesh(MPI_Comm comm,
       {
          if (n_adjsets[i]["topology"].as_string() == topo_name)
          {
-            auto *pmesh = ConduitParMeshBuilder::Build(comm, *res, n_adjsets[i]);
-            if (pmesh != nullptr)
-            {
-               delete res;
-               res = pmesh;
-            }
+            adjset = &n_adjsets[i];
             break;
          }
+      }
+   }
+
+   // Preserve serial boundary generation unless a matching adjset will be used
+   // immediately to rebuild the distributed topology, in which case generated
+   // local boundary elements would create artificial partition boundaries.
+   mfem::Mesh *res = BlueprintMeshToMesh(n_mesh, topo_name, zero_copy,
+                                         adjset == nullptr);
+
+   // If an adjset is found for the topology then we will try to make a ParMesh
+   // from the Mesh.
+   if (adjset != nullptr)
+   {
+      auto *pmesh = ConduitParMeshBuilder::Build(comm, *res, *adjset);
+      if (pmesh != nullptr)
+      {
+         delete res;
+         res = pmesh;
       }
    }
 

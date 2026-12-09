@@ -254,6 +254,12 @@ public:
                                                                  bool zero_copy = false);
 
 private:
+   /// Shared mesh import implementation with boundary generation control.
+   static Mesh *BlueprintMeshToMesh(const conduit::Node &n_mesh,
+                                    const std::string &main_topology_name,
+                                    bool zero_copy,
+                                    bool generate_bdr);
+
    /// Returns the requested topology name or the first topology when empty.
    static std::string ResolveTopologyName(const conduit::Node &n_mesh,
                                           const std::string &main_topology_name);
