@@ -160,7 +160,7 @@ int OptimizationProblem::RegisterField(int size)
 }
 
 int OptimizationProblem::RegisterField(int size, const Array<int> &ess_dofs,
-                              bool copy_ess)
+                                       bool copy_ess)
 {
    finalized = false;
    int id = RegisterField(0);
@@ -182,7 +182,7 @@ void OptimizationProblem::UpdateFieldSize(int field_id, int new_size)
 }
 
 void OptimizationProblem::UpdateFieldSize(int field_id, int new_size,
-                                 const Array<int> &new_ess_dofs, bool copy_ess)
+                                          const Array<int> &new_ess_dofs, bool copy_ess)
 {
    finalized = false;
    const int n_ess = new_ess_dofs.Size();
@@ -200,23 +200,24 @@ void OptimizationProblem::UpdateFieldSize(int field_id, int new_size,
    field_ess_dofs[field_id] = ShareOrCopy(new_ess_dofs, copy_ess);
 }
 
-void OptimizationProblem::SetFieldBounds(int field_id, const Vector &lower,
-                                const Vector &upper,
-                                bool copy_bounds)
+void OptimizationProblem::SetFieldBounds(int field_id,
+                                         const Vector &lower_bound,
+                                         const Vector &upper_bound,
+                                         bool copy_bounds)
 {
    finalized = false;
    MFEM_VERIFY(field_id >= 0 && field_id < field_sizes.Size(),
                "Field index out of range.");
-   MFEM_VERIFY(lower.Size() == field_sizes[field_id]
-               && lower.Size() == upper.Size(),
+   MFEM_VERIFY(lower_bound.Size() == field_sizes[field_id]
+               && lower_bound.Size() == upper_bound.Size(),
                "Lower and upper bounds must have the same size as the field.");
-   field_lower_bounds[field_id] = ShareOrCopy(lower, copy_bounds);
-   field_upper_bounds[field_id] = ShareOrCopy(upper, copy_bounds);
+   field_lower_bounds[field_id] = ShareOrCopy(lower_bound, copy_bounds);
+   field_upper_bounds[field_id] = ShareOrCopy(upper_bound, copy_bounds);
 }
 
 int OptimizationProblem::RegisterFunctional(FunctionalRole role,
-                                   const Array<int> &field_ids,
-                                   Functional *f, bool take_ownership)
+                                            const Array<int> &field_ids,
+                                            Functional *f, bool take_ownership)
 {
    finalized = false;
 
@@ -333,7 +334,7 @@ real_t OptimizationProblem::Eval(int i, const MultiVector &X) const
 }
 
 void OptimizationProblem::EvalDerivative(int i, const MultiVector &X,
-                                MultiVector &dfdX) const
+                                         MultiVector &dfdX) const
 {
    MFEM_VERIFY(finalized,
                "OptProblem must be finalized before evaluating functionals.");
@@ -353,7 +354,7 @@ void OptimizationProblem::EvalDerivative(int i, const MultiVector &X,
 }
 
 void OptimizationProblem::EvalDerivativeCompact(int i, const MultiVector &X,
-                                       MultiVector &dfdXin) const
+                                                MultiVector &dfdXin) const
 {
    MultiVector Xin;
    SubMultiVector(X, func_input_ids[i], Xin, false);
@@ -372,7 +373,7 @@ real_t OptimizationProblem::EvalObjective(const MultiVector &X) const
 }
 
 void OptimizationProblem::EvalObjectiveDerivative(const MultiVector &X,
-                                         MultiVector &dfdX) const
+                                                  MultiVector &dfdX) const
 {
    MFEM_VERIFY(finalized,
                "OptProblem must be finalized before evaluating the objective.");
@@ -382,7 +383,7 @@ void OptimizationProblem::EvalObjectiveDerivative(const MultiVector &X,
 }
 
 void OptimizationProblem::EvalConstraintJacobianTranspose(const MultiVector &X,
-                                                 DenseMatrix &JT, int start, int end) const
+                                                          DenseMatrix &JT, int start, int end) const
 {
    if (end == -1) { end = constraints.Size(); }
    MFEM_VERIFY(finalized,
@@ -420,7 +421,7 @@ const Array<const Functional*> &OptimizationProblem::GetConstraints() const
 }
 
 void OptimizationProblem::EvalConstraintDerivative(int i, const MultiVector &X,
-                                          MultiVector &dc_dX) const
+                                                   MultiVector &dc_dX) const
 {
    MFEM_VERIFY(finalized,
                "OptProblem must be finalized before evaluating constraints.");
@@ -429,20 +430,23 @@ void OptimizationProblem::EvalConstraintDerivative(int i, const MultiVector &X,
    EvalDerivative(constraint_ids[i], X, dc_dX);
 }
 
-SubOptimizationProblem OptimizationProblem::MakeSubProblem(const Array<int> &active_field_ids,
-                                         const Array<int> &active_func_ids,
-                                         const MultiVector *X, bool copy_X,
-                                         bool remove_ess_dofs) const
+SubOptimizationProblem OptimizationProblem::MakeSubProblem(
+   const Array<int> &active_field_ids,
+   const Array<int> &active_func_ids,
+   const MultiVector *X, bool copy_X,
+   bool remove_ess_dofs) const
 {
-   return SubOptimizationProblem(*this, active_field_ids, active_func_ids, X, copy_X,
-                        remove_ess_dofs);
+   return SubOptimizationProblem(*this, active_field_ids, active_func_ids, X,
+                                 copy_X,
+                                 remove_ess_dofs);
 }
 
-SubOptimizationProblem::SubOptimizationProblem(const OptimizationProblem &parent,
-                             const Array<int> &active_field_ids,
-                             const Array<int> &active_func_ids,
-                             const MultiVector *X0_, bool copy_X,
-                             bool remove_ess_dofs_)
+SubOptimizationProblem::SubOptimizationProblem(const OptimizationProblem
+                                               &parent,
+                                               const Array<int> &active_field_ids,
+                                               const Array<int> &active_func_ids,
+                                               const MultiVector *X0_, bool copy_X,
+                                               bool remove_ess_dofs_)
    : parent_field_ids(active_field_ids),
      parent_field_sizes(parent.field_sizes),
      parent_ess_dofs(parent.field_ess_dofs),
@@ -543,7 +547,7 @@ void SubOptimizationProblem::ValidateFunctionalInputs(int func_id) const
 }
 
 void SubOptimizationProblem::BuildInput(int i, const MultiVector &X,
-                               MultiVector &Xin) const
+                                        MultiVector &Xin) const
 {
    MFEM_VERIFY(X.NumBlocks() == field_sizes.Size(),
                "Input must have one block per subproblem field.");
@@ -576,7 +580,7 @@ real_t SubOptimizationProblem::Eval(int i, const MultiVector &X) const
 }
 
 void SubOptimizationProblem::EvalDerivativeCompact(int i, const MultiVector &X,
-                                          MultiVector &dfdXin) const
+                                                   MultiVector &dfdXin) const
 {
    const Array<int> &pids = parent_input_ids[i];
    MultiVector Xin;

@@ -392,7 +392,8 @@ public:
        If @a copy_bounds is true, the vectors are copied; otherwise they are
        borrowed and must outlive this problem and all copies or subproblems
        using them. */
-   void SetFieldBounds(int field_id, const Vector &lower, const Vector &upper,
+   void SetFieldBounds(int field_id, const Vector &lower_bound,
+                       const Vector &upper_bound,
                        bool copy_bounds=true);
 
    /// Return whether the valid field id @a field_id has dofwise bounds.
@@ -633,10 +634,10 @@ public:
        blocks are borrowed and must outlive this object and its copies.
        Essential-dof removal supports either ownership mode. */
    SubOptimizationProblem(const OptimizationProblem &parent,
-                 const Array<int> &active_field_ids,
-                 const Array<int> &active_func_ids,
-                 const MultiVector *X0_=nullptr, bool copy_X=false,
-                 bool remove_ess_dofs=false);
+                          const Array<int> &active_field_ids,
+                          const Array<int> &active_func_ids,
+                          const MultiVector *X0_=nullptr, bool copy_X=false,
+                          bool remove_ess_dofs=false);
 
    /// Return the parent field id of the valid subproblem field @a i.
    int ParentFieldId(int i) const { return parent_field_ids[i]; }
