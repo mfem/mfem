@@ -7,13 +7,16 @@
 //                 G = 1/(2 u_max^4 |Ω|) ||w − α||^2 ≤ ε
 //                 0 ≤ ρ ≤ 1,   0 ≤ α ≤ u_max^2
 //
-// w_j = ρ~_j^q |u(x_j)|² is the density-weighted squared displacement at node
-// x_j: the bound |u| ≤ u_max holds in solid and is lifted in void (-wq 0 gives
-// the unweighted |u| ≤ u_max).
+// w_j = ρ~_j^p |u(x_j)|² is the density-weighted squared displacement at node
+// x_j, weighted with the SIMP interpolation ρ~^p (p the SIMP exponent): the
+// bound |u| ≤ u_max holds in solid and is lifted in void.
+//
+// Logged: maxU  = max |u| over all nodes,
+//         maxUs = max |u| over the solid nodes, ρ~ >= 0.5.
 //
 // Sample run:  mpirun -np 8 ./ElastMaxDisp
 //              mpirun -np 8 ./ElastMaxDisp -umax 2 -mi 300
-//              mpirun -np 8 ./ElastMaxDisp -umax 2 -wq 2 -mi 300 -pv -pvi 20
+//              mpirun -np 8 ./ElastMaxDisp -umax 2 -mi 300 -pv -pvi 20
 //
 // Reference for -umax: the fully solid cantilever's max|u| is a lower bound
 // on any feasible -umax (the filter's ρ~ = 0 layer on the free edges makes
@@ -54,7 +57,6 @@ int main(int argc, char *argv[])
     int    order        = 2;
     real_t r_f          = 0.03;       // min filter length
     real_t u_max        = 2.0;        // max displacement
-    real_t w_q          = 1.0;        // density weight exponent, w = ρ~^q |u|^2
     real_t rho0         = 0.9;        // initial design (mean, +/- 0.05 random perturbation)
     const int seed      = 0;          // random perturbation of the initial design
     int    max_it       = 200;
@@ -81,8 +83,6 @@ int main(int argc, char *argv[])
     args.AddOption(&order, "-o", "--order", "finite element order");
     args.AddOption(&r_f, "-rf", "--r_fwidth", "min filter width");
     args.AddOption(&u_max, "-umax", "--u-max", "maximum allowed displacement");
-    args.AddOption(&w_q, "-wq", "--weight-exponent",
-                    "density weight exponent q, w = rho~^q |u|^2 (0 = unweighted, else >= 1)");
     args.AddOption(&rho0, "-rho0", "--rho0", "initial design (mean)");
     args.AddOption(&epsilon, "-e", "--epsilon", "w - alpha tolerance (initial)");
     args.AddOption(&decay, "-d", "--decay", "decay rate of epsilon");
@@ -273,7 +273,8 @@ int main(int argc, char *argv[])
                            &design_marker);
 
     // max-displacement constraint residual:  1/(2 u_max^4 |Ω|) ||w − α||^2
-    MaxDispResidual disp_residual(u, alpha, u_max, &rho_filter, w_q);
+    // weight w = ρ~^p |u|^2 with the SIMP exponent p
+    MaxDispResidual disp_residual(u, alpha, u_max, &rho_filter, exponent);
 
     // 8. MMA optimizer and its per-iteration work vectors.
     const int n = control_fes.GetTrueVSize();
@@ -294,6 +295,7 @@ int main(int argc, char *argv[])
         rho_filter.SetFromTrueDofs(rho_filter_tv);
         elast.SetNeedsAssembly();
         elast.Solve(u);
+        disp_residual.Update();
         const Vector &w0 = disp_residual.GetWeightedNorm2();
         for (int i = 0; i < m; i++)
         {
@@ -366,7 +368,7 @@ int main(int argc, char *argv[])
 
     // 9b. Paraview
     std::ostringstream run_tag;
-    run_tag << "maxdisp_umax" << u_max << "_q" << w_q;
+    run_tag << "maxdisp_umax" << u_max;
     ParaViewDataCollection paraview_dc(run_tag.str(), &pmesh);
 
     if (paraview) {
@@ -441,6 +443,7 @@ int main(int argc, char *argv[])
         elast.Solve(u);
         elast_runtime = MPI_Wtime() - elast_runtime;
 
+        disp_residual.Update();                           // u, α, ρ~ fixed until the MMA update
         real_t dres  = disp_residual.Eval();
         real_t maxU  = disp_residual.MaxDisp();           // max |u| over all nodes
         real_t maxUs = disp_residual.MaxSolidDisp();      // max |u| over nodes with ρ~ >= 0.5
@@ -597,6 +600,7 @@ int main(int argc, char *argv[])
 
         elast.SetNeedsAssembly();
         elast.Solve(u);
+        disp_residual.Update();
 
         const real_t vol   = vol_qoi.Eval();
         const real_t dres  = disp_residual.Eval();

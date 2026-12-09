@@ -461,6 +461,10 @@ inline void NodalDispNorm2(const Vector &u_tv, int dim, Vector &w)
 //     dG/du_{k,j}  = 2 χ(ρ~_j) u_{k,j} g_j
 //     ∂G/∂ρ~_j     = χ'(ρ~_j) |u(x_j)|² g_j    (direct term; add to the adjoint
 //                                               term before the backward filter)
+//
+// Usage: call Update() once after u, α and ρ~ change (i.e. after every
+// elasticity solve); every other method reads the state cached by the last
+// Update() and does not recompute it.
 class MaxDispResidual : public QuantityOfInterest
 {
 protected:
@@ -470,17 +474,26 @@ protected:
     int dim;
     std::unique_ptr<HypreParMatrix> M;         // scalar mass matrix (true dofs)
     real_t scale;                              // s = u_max⁴ |Ω|
-    Vector u_tv;                               // true dofs of u
+    Vector u_tv, rf_tv;                        // true dofs of u and ρ~
     Vector n2, chi, dchi;                      // |u|², χ(ρ~), χ'(ρ~) at the nodes
     Vector w, r, Mr;                           // w = χ |u|²,  r = w − α,  M r
 
+    real_t GlobalMax(real_t loc) const
+    {
+        real_t glob;
+        MPI_Allreduce(&loc, &glob, 1, MPITypeMap<real_t>::mpi_type, MPI_MAX, comm);
+        return glob;
+    }
+
+public:
+    // Recompute |u|², χ(ρ~), χ'(ρ~), w, r = w − α and M r from the current
+    // u, α, ρ~.  Collective (one parallel mat-vec).
     void Update()
     {
         u->GetTrueDofs(u_tv);
         NodalDispNorm2(u_tv, dim, n2);
         const int ms = n2.Size();
 
-        Vector rf_tv;
         rho_filter->GetTrueDofs(rf_tv);
         chi.SetSize(ms);  dchi.SetSize(ms);
         for (int j = 0; j < ms; j++)
@@ -506,14 +519,6 @@ protected:
         M->Mult(r, Mr);
     }
 
-    real_t GlobalMax(real_t loc) const
-    {
-        real_t glob;
-        MPI_Allreduce(&loc, &glob, 1, MPITypeMap<real_t>::mpi_type, MPI_MAX, comm);
-        return glob;
-    }
-
-public:
     MaxDispResidual(ParGridFunction &u_, ParGridFunction &alpha_, real_t u_max,
                     ParGridFunction *rho_filter_, real_t q_)
     : comm(u_.ParFESpace()->GetComm()), u(&u_), alpha(&alpha_),
@@ -554,14 +559,12 @@ public:
     // G = 1/(2s) (w − α)ᵀ M (w − α)
     real_t Eval() override
     {
-        Update();
         return 0.5 * InnerProduct(comm, r, Mr) / scale;
     }
 
     // dG/du (true dofs on u's space),  dG/dα (true dofs on α's space)
     void GetGrad(Vector &dGdu, Vector &dGdalpha) override
     {
-        Update();
         const int ms = w.Size();
         dGdu.SetSize(u_tv.Size());
         for (int k = 0; k < dim; k++)
@@ -578,27 +581,22 @@ public:
     // direct term ∂G/∂ρ~ = χ'(ρ~) |u|² M r / s  (true dofs on ρ~'s space)
     void GetGradRhoFilter(Vector &dGdrf)
     {
-        Update();
         dGdrf.SetSize(w.Size());
         for (int j = 0; j < w.Size(); j++) { dGdrf[j] = dchi[j] * n2[j] * Mr[j] / scale; }
     }
 
     // w = χ |u|² at the nodes (true dofs on α's space)
-    const Vector &GetWeightedNorm2() { Update(); return w; }
+    const Vector &GetWeightedNorm2() const { return w; }
 
     // max_j |u(x_j)| over all nodes (global)
-    real_t MaxDisp()
+    real_t MaxDisp() const
     {
-        Update();
         return std::sqrt(GlobalMax(n2.Size() > 0 ? n2.Max() : 0.0));
     }
 
     // max_j |u(x_j)| over the solid nodes ρ~_j >= threshold (global; 0 if none)
-    real_t MaxSolidDisp(real_t threshold = 0.5)
+    real_t MaxSolidDisp(real_t threshold = 0.5) const
     {
-        Update();
-        Vector rf_tv;
-        rho_filter->GetTrueDofs(rf_tv);
         real_t loc = 0.0;
         for (int j = 0; j < n2.Size(); j++)
         {
