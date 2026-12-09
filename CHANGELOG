@@ -100,9 +100,7 @@ New and updated examples and miniapps
 
 Miscellaneous
 -------------
-- Documented the Conduit requirement for parallel Blueprint adjset import and
-  added a CMake configure-time check for the Conduit APIs introduced in
-  version 0.9.5.
+- Updated the documented minimum supported Conduit version to 0.9.5.
 
 - Added continuous benchmarking of selected tests/benchmarks in GitHub CI
   using CodSpeed (https://codspeed.io), enabled by the new CMake option
