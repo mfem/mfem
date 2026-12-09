@@ -111,7 +111,7 @@ public:
  *  x_i_min <= x_i <= x_i_max,
  */
 
- /// Nonlinear monotone bounded operator to test nonlinear inequality constraints
+/// Nonlinear monotone bounded operator to test nonlinear inequality constraints
 /// Computes D(x) = tanh(sum(x_i)).
 class TanhSumOperator : public Operator
 {

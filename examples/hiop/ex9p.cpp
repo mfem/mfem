@@ -659,7 +659,7 @@ void FE_Evolution::Mult(const Vector &x, Vector &y) const
    const int max_iter = 500;
    const real_t rtol = 1.e-7;
    real_t atol = 1.e-7;
-   
+
    // definition of optimization problem
    TransportObjectiveDerivative objective_derivative(y);
    auto objective_value = [&y](const MultiVector &state)
@@ -669,7 +669,7 @@ void FE_Evolution::Mult(const Vector &x, Vector &y) const
       return 0.5 * InnerProduct(MPI_COMM_WORLD, difference, difference);
    };
    FunctionalWrapper objective(Array<int>({y.Size()}), objective_value,
-                                  &objective_derivative);
+                               &objective_derivative);
 
    LinearScaleOperator mass_operator(*pfes, M_rowsums);
    TanhSumOperator tanh_operator(*pfes);
@@ -691,7 +691,7 @@ void FE_Evolution::Mult(const Vector &x, Vector &y) const
    if (optimizer_type == 2)
    {
       opt_problem.RegisterFunctional(FunctionalRole::Inequality(lower, upper),
-                                 field_ids, &tanh_constraint);
+                                     field_ids, &tanh_constraint);
 #ifdef MFEM_USE_HIOP
       HiopNlpOptimizer *tmp_opt_ptr = new HiopNlpOptimizer(MPI_COMM_WORLD);
       optsolver = tmp_opt_ptr;

@@ -74,11 +74,11 @@ bool HiopOptimizationProblem::get_cons_info(const size_type &m,
 
    const real_t *lower = problem.GetConstraintsLowerBounds().HostRead();
    const real_t *upper = problem.GetConstraintsUpperBounds().HostRead();
-   for (int constraint = 0; constraint < m_total; constraint++)				  
+   for (int constraint = 0; constraint < m_total; constraint++)
    {
       clow[constraint] = lower[constraint];
       cupp[constraint] = upper[constraint];
-      type[constraint] = hiopNonlinear;															
+      type[constraint] = hiopNonlinear;
    }
 
    return true;
@@ -96,7 +96,8 @@ bool HiopOptimizationProblem::eval_f(const size_type &n, const double *values,
    return true;
 }
 
-bool HiopOptimizationProblem::eval_grad_f(const size_type &n, const double *values,
+bool HiopOptimizationProblem::eval_grad_f(const size_type &n,
+                                          const double *values,
                                           bool, double *gradient)
 {
    MFEM_ASSERT(n == ntdofs_glob, "Global input mismatch.");
@@ -122,13 +123,14 @@ bool HiopOptimizationProblem::eval_cons(const size_type &n, const size_type &m,
 {
    MFEM_ASSERT(n == ntdofs_glob, "Global input mismatch.");
    MFEM_ASSERT(m == m_total, "Constraint size mismatch.");
-   MFEM_ASSERT(num_constraints <= m, "num_constraints should be at most m = " << m);
+   MFEM_ASSERT(num_constraints <= m,
+               "num_constraints should be at most m = " << m);
 
    if (num_constraints == 0) { return true; }
 
    Vector state(const_cast<double *>(x), ntdofs_loc);
    const MultiVector fields(state, problem.GetFieldSizes());
-   for (int constraint = 0; constraint < num_constraints; constraint++)									 
+   for (int constraint = 0; constraint < num_constraints; constraint++)
    {
       constraints[constraint] =
          problem.EvalConstraint(idx_cons[constraint], fields);
@@ -146,7 +148,8 @@ bool HiopOptimizationProblem::eval_Jac_cons(const size_type &n,
 {
    MFEM_ASSERT(n == ntdofs_glob, "Global input mismatch.");
    MFEM_ASSERT(m == m_total, "Constraint size mismatch.");
-   MFEM_ASSERT(num_constraints <= m, "num_constraints should be at most m = " << m);
+   MFEM_ASSERT(num_constraints <= m,
+               "num_constraints should be at most m = " << m);
 
    if (num_constraints == 0) { return true; }
 
@@ -161,7 +164,7 @@ bool HiopOptimizationProblem::eval_Jac_cons(const size_type &n,
                                        derivative);
       for (int field = 0; field < derivative.NumBlocks(); field++)
       {
-         derivative[field].HostRead();														
+         derivative[field].HostRead();
       }
    }
 

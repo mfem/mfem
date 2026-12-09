@@ -2624,24 +2624,25 @@ inline void SLBQPOptimizer::print_iteration(int it, real_t r, real_t l) const
    }
 }
 
-   real_t SLBQPOptimizer::solve(real_t l, const Vector &xt, Vector &x, int &nclip) const
+real_t SLBQPOptimizer::solve(real_t l, const Vector &xt, Vector &x,
+                             int &nclip) const
+{
+   add(xt, l, w, x);
+   if (problem == NULL) { x.median(lo,hi); }
+   else
    {
-      add(xt, l, w, x);
-      if (problem == NULL) { x.median(lo,hi); }
-      else
-      {
-         x.median(problem->GetFieldLowerBounds(0),
-                  problem->GetFieldUpperBounds(0));
-      }
-      nclip++;
-      if (problem == NULL) { return Dot(w, x) - a; }
-      else
-      {
-         const MultiVector fields(x);
-         return problem->EvalConstraint(0, fields) -
-                problem->GetConstraintsLowerBounds().HostRead()[0];
-      }
+      x.median(problem->GetFieldLowerBounds(0),
+               problem->GetFieldUpperBounds(0));
    }
+   nclip++;
+   if (problem == NULL) { return Dot(w, x) - a; }
+   else
+   {
+      const MultiVector fields(x);
+      return problem->EvalConstraint(0, fields) -
+             problem->GetConstraintsLowerBounds().HostRead()[0];
+   }
+}
 
 void SLBQPOptimizer::Mult(const Vector& xt, Vector& x) const
 {

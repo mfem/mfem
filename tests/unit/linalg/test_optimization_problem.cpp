@@ -35,7 +35,7 @@ class GFunctional : public Functional
 public:
    GFunctional(int nu, int nv)
       : Functional(Array<int>({nu, nv})),
-        d(std::make_shared<GDerivative>(nu + nv)) {}
+   d(std::make_shared<GDerivative>(nu + nv)) {}
    real_t Eval(const MultiVector &X) const override
    { return 0.5*(X[0]*X[0]) + 2.0*X[1].Sum(); }
    std::shared_ptr<Operator> Derivative() const override { return d; }
@@ -46,8 +46,8 @@ static FunctionalWrapper MassFunctional(SparseMatrix &M)
 {
    return FunctionalWrapper(
              Array<int>({M.Height()}),
-             [&M](const MultiVector &X) { return 0.5*M.InnerProduct(X[0], X[0]); },
-             new LinearMVOperator(&M), true);
+   [&M](const MultiVector &X) { return 0.5*M.InnerProduct(X[0], X[0]); },
+   new LinearMVOperator(&M), true);
 }
 
 /// Derivative of W(x) = w.x: dW = w.
@@ -70,7 +70,7 @@ class WFunctional : public Functional
 public:
    WFunctional(const Vector &w)
       : Functional(Array<int>({w.Size()})), w(w),
-        d(std::make_shared<WDerivative>(w)) {}
+   d(std::make_shared<WDerivative>(w)) {}
    real_t Eval(const MultiVector &X) const override { return w*X[0]; }
    std::shared_ptr<Operator> Derivative() const override { return d; }
 };
@@ -277,7 +277,7 @@ TEST_CASE("SubOptimizationProblem", "[OptimizationProblem]")
    SECTION("Essential dofs kept, inactive field copied")
    {
       SubOptimizationProblem s = prob.MakeSubProblem(Array<int>({u}),
-                                            Array<int>({f_obj, f_g}), &X, true);
+                                                     Array<int>({f_obj, f_g}), &X, true);
       xv = 100.0; // must not affect s (X was copied)
       Vector xu1(xu);
       MultiVector Xs(xu1);
@@ -301,8 +301,8 @@ TEST_CASE("SubOptimizationProblem", "[OptimizationProblem]")
    SECTION("Essential dofs removed, values shared")
    {
       SubOptimizationProblem s = prob.MakeSubProblem(Array<int>({u}),
-                                            Array<int>({f_obj, f_g}), &X,
-                                            false, true);
+                                                     Array<int>({f_obj, f_g}), &X,
+                                                     false, true);
       Vector xr(n-2);
       for (int i = 0; i < n-2; i++) { xr(i) = xu(i+1); }
       MultiVector Xs(xr);
@@ -323,7 +323,7 @@ TEST_CASE("SubOptimizationProblem", "[OptimizationProblem]")
    SECTION("Fields reordered, constraint only")
    {
       SubOptimizationProblem s = prob.MakeSubProblem(Array<int>({v, u}),
-                                            Array<int>({f_g}));
+                                                     Array<int>({f_g}));
       MultiVector Xs(xv, xu);
       REQUIRE_FALSE(s.HasObjective());
       REQUIRE(s.EvalConstraint(0, Xs) == MFEM_Approx(g_full));
