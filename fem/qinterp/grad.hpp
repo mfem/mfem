@@ -237,6 +237,7 @@ void Derivatives3D(const int NE, const real_t *b_, const real_t *g_,
 
    mfem::forall_3D(NE, Q1D, Q1D, Q1D, [=] MFEM_HOST_DEVICE (int e)
    {
+      const kernels::internal::ThreadLoopStrides<T_Q1D, T_Q1D, T_Q1D> strides;
       const int D1D = T_D1D ? T_D1D : d1d;
       const int Q1D = T_Q1D ? T_Q1D : q1d;
       const int VDIM = T_VDIM ? T_VDIM : vdim;
@@ -244,7 +245,7 @@ void Derivatives3D(const int NE, const real_t *b_, const real_t *g_,
       constexpr int MD1 = T_D1D ? T_D1D : DofQuadLimits::MAX_INTERP_1D;
 
       MFEM_SHARED real_t BG[2][MQ1*MD1];
-      kernels::internal::LoadBG<MD1,MQ1>(D1D,Q1D,b,g,BG);
+      kernels::internal::LoadBG<MD1,MQ1>(D1D,Q1D,b,g,BG, strides);
       DeviceMatrix B(BG[0], D1D, Q1D);
       DeviceMatrix G(BG[1], D1D, Q1D);
 
@@ -260,12 +261,12 @@ void Derivatives3D(const int NE, const real_t *b_, const real_t *g_,
 
       for (int c = 0; c < VDIM; ++c)
       {
-         kernels::internal::LoadX(e,D1D,c,x,X);
-         MFEM_FOREACH_THREAD(dz,z,D1D)
+         kernels::internal::LoadX(e,D1D,c,x,X, strides);
+         MFEM_FOREACH_THREAD_STRIDE(dz, z, D1D, Q1D)
          {
-            MFEM_FOREACH_THREAD(dy,y,D1D)
+            MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, Q1D)
             {
-               MFEM_FOREACH_THREAD(qx,x,Q1D)
+               MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Q1D)
                {
                   real_t u = 0.0;
                   real_t v = 0.0;
@@ -281,11 +282,11 @@ void Derivatives3D(const int NE, const real_t *b_, const real_t *g_,
             }
          }
          MFEM_SYNC_THREAD;
-         MFEM_FOREACH_THREAD(dz,z,D1D)
+         MFEM_FOREACH_THREAD_STRIDE(dz, z, D1D, Q1D)
          {
-            MFEM_FOREACH_THREAD(qy,y,Q1D)
+            MFEM_FOREACH_THREAD_STRIDE(qy, y, Q1D, Q1D)
             {
-               MFEM_FOREACH_THREAD(qx,x,Q1D)
+               MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Q1D)
                {
                   real_t u = 0.0;
                   real_t v = 0.0;
@@ -303,11 +304,11 @@ void Derivatives3D(const int NE, const real_t *b_, const real_t *g_,
             }
          }
          MFEM_SYNC_THREAD;
-         MFEM_FOREACH_THREAD(qz,z,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(qz, z, Q1D, Q1D)
          {
-            MFEM_FOREACH_THREAD(qy,y,Q1D)
+            MFEM_FOREACH_THREAD_STRIDE(qy, y, Q1D, Q1D)
             {
-               MFEM_FOREACH_THREAD(qx,x,Q1D)
+               MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Q1D)
                {
                   real_t u = 0.0;
                   real_t v = 0.0;

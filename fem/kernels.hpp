@@ -740,20 +740,33 @@ inline MFEM_HOST_DEVICE void GradTranspose3d(const int d1d, const int q1d,
    Grad3d<VDIM, DIM, MQ1, true>(d1d, q1d, smem, B, G, X, Y, c);
 }
 
+// Optional GPU launch dimensions; zero preserves runtime-stride callers.
+template<int BX = 0, int BY = 0, int BZ = 0>
+struct ThreadLoopStrides
+{
+   static_assert(BX >= 0 && BY >= 0 && BZ >= 0,
+                 "Thread-loop strides must be nonnegative");
+   MFEM_HOST_DEVICE static int X() { return BX ? BX : MFEM_THREAD_SIZE(x); }
+   MFEM_HOST_DEVICE static int Y() { return BY ? BY : MFEM_THREAD_SIZE(y); }
+   MFEM_HOST_DEVICE static int Z() { return BZ ? BZ : MFEM_THREAD_SIZE(z); }
+};
+
 /// Load B1d matrix into shared memory
-template<int MD1, int MQ1>
+template<int MD1, int MQ1, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void LoadB(const int D1D, const int Q1D,
                                    const ConstDeviceMatrix &b,
-                                   real_t (&sB)[MQ1*MD1])
+                                   real_t (&sB)[MQ1*MD1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    const int tidz = MFEM_THREAD_ID(z);
    DeviceMatrix B(sB, D1D, Q1D);
 
    if (tidz == 0)
    {
-      MFEM_FOREACH_THREAD(d,y,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(d, y, D1D, Strides::Y())
       {
-         MFEM_FOREACH_THREAD(q,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(q, x, Q1D, Strides::X())
          {
             B(d,q) = b(q,d);
          }
@@ -785,21 +798,23 @@ MFEM_HOST_DEVICE inline void LoadBt(const int D1D, const int Q1D,
 }
 
 /// Load B1d & G1d matrices into shared memory
-template<int MD1, int MQ1>
+template<int MD1, int MQ1, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void LoadBG(const int D1D, const int Q1D,
                                     const ConstDeviceMatrix &b,
                                     const ConstDeviceMatrix &g,
-                                    real_t (&sBG)[2][MQ1*MD1])
+                                    real_t (&sBG)[2][MQ1*MD1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    const int tidz = MFEM_THREAD_ID(z);
    DeviceMatrix B(sBG[0], D1D, Q1D);
    DeviceMatrix G(sBG[1], D1D, Q1D);
 
    if (tidz == 0)
    {
-      MFEM_FOREACH_THREAD(d,y,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(d, y, D1D, Strides::Y())
       {
-         MFEM_FOREACH_THREAD(q,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(q, x, Q1D, Strides::X())
          {
             B(d,q) = b(q,d);
             G(d,q) = g(q,d);
@@ -835,13 +850,16 @@ MFEM_HOST_DEVICE inline void LoadBGt(const int D1D, const int Q1D,
 }
 
 /// Load 2D input scalar into given DeviceMatrix
+template<typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D,
                                    const DeviceTensor<3, const real_t> &x,
-                                   DeviceMatrix &DD)
+                                   DeviceMatrix &DD,
+                                   const Strides strides = {})
 {
-   MFEM_FOREACH_THREAD(dy,y,D1D)
+   MFEM_CONTRACT_VAR(strides);
+   MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, Strides::Y())
    {
-      MFEM_FOREACH_THREAD(dx,x,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dx, x, D1D, Strides::X())
       {
          DD(dx,dy) = x(dx,dy,e);
       }
@@ -851,24 +869,29 @@ MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D,
 
 
 /// Load 2D input scalar into shared memory
-template<int MD1, int NBZ>
+template<int MD1, int NBZ, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D,
                                    const DeviceTensor<3, const real_t> &x,
-                                   real_t (&sX)[NBZ][MD1*MD1])
+                                   real_t (&sX)[NBZ][MD1*MD1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    const int tidz = MFEM_THREAD_ID(z);
    DeviceMatrix X(sX[tidz], D1D, D1D);
-   LoadX(e, D1D, x, X);
+   LoadX(e, D1D, x, X, strides);
 }
 
 /// Load 2D input scalar into shared memory, with comp
+template<typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D, const int c,
                                    const DeviceTensor<4, const real_t> &x,
-                                   DeviceMatrix &DD)
+                                   DeviceMatrix &DD,
+                                   const Strides strides = {})
 {
-   MFEM_FOREACH_THREAD(dy,y,D1D)
+   MFEM_CONTRACT_VAR(strides);
+   MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, Strides::Y())
    {
-      MFEM_FOREACH_THREAD(dx,x,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dx, x, D1D, Strides::X())
       {
          DD(dx,dy) = x(dx,dy,c,e);
       }
@@ -876,25 +899,30 @@ MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D, const int c,
    MFEM_SYNC_THREAD;
 }
 
-template<int MD1, int NBZ>
+template<int MD1, int NBZ, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D, const int c,
                                    const DeviceTensor<4, const real_t> &x,
-                                   real_t (&sm)[NBZ][MD1*MD1])
+                                   real_t (&sm)[NBZ][MD1*MD1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    const int tidz = MFEM_THREAD_ID(z);
    DeviceMatrix DD(sm[tidz], D1D, D1D);
-   LoadX(e,D1D,c,x,DD);
+   LoadX(e,D1D,c,x,DD, strides);
 }
 
 /// 2D Scalar Evaluation, 1/2
+template<typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void EvalX(const int D1D, const int Q1D,
                                    ConstDeviceMatrix &B,
                                    DeviceMatrix &DD,
-                                   DeviceMatrix &DQ)
+                                   DeviceMatrix &DQ,
+                                   const Strides strides = {})
 {
-   MFEM_FOREACH_THREAD(dy,y,D1D)
+   MFEM_CONTRACT_VAR(strides);
+   MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, Strides::Y())
    {
-      MFEM_FOREACH_THREAD(qx,x,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Strides::X())
       {
          real_t u = 0.0;
          for (int dx = 0; dx < D1D; ++dx)
@@ -907,28 +935,33 @@ MFEM_HOST_DEVICE inline void EvalX(const int D1D, const int Q1D,
    MFEM_SYNC_THREAD;
 }
 
-template<int MD1, int MQ1, int NBZ>
+template<int MD1, int MQ1, int NBZ, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void EvalX(const int D1D, const int Q1D,
                                    const real_t (&sB)[MQ1*MD1],
                                    real_t (&sDD)[NBZ][MD1*MD1],
-                                   real_t (&sDQ)[NBZ][MD1*MQ1])
+                                   real_t (&sDQ)[NBZ][MD1*MQ1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    const int tidz = MFEM_THREAD_ID(z);
    ConstDeviceMatrix B(sB, D1D, Q1D);
    DeviceMatrix DD(sDD[tidz], D1D, D1D);
    DeviceMatrix DQ(sDQ[tidz], D1D, Q1D);
-   EvalX(D1D,Q1D,B,DD,DQ);
+   EvalX(D1D,Q1D,B,DD,DQ, strides);
 }
 
 /// 2D Scalar Evaluation, 2/2
+template<typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void EvalY(const int D1D, const int Q1D,
                                    ConstDeviceMatrix &B,
                                    DeviceMatrix &DQ,
-                                   DeviceMatrix &QQ)
+                                   DeviceMatrix &QQ,
+                                   const Strides strides = {})
 {
-   MFEM_FOREACH_THREAD(qy,y,Q1D)
+   MFEM_CONTRACT_VAR(strides);
+   MFEM_FOREACH_THREAD_STRIDE(qy, y, Q1D, Strides::Y())
    {
-      MFEM_FOREACH_THREAD(qx,x,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Strides::X())
       {
          real_t u = 0.0;
          for (int dy = 0; dy < D1D; ++dy)
@@ -941,17 +974,19 @@ MFEM_HOST_DEVICE inline void EvalY(const int D1D, const int Q1D,
    MFEM_SYNC_THREAD;
 }
 
-template<int MD1, int MQ1, int NBZ>
+template<int MD1, int MQ1, int NBZ, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void EvalY(const int D1D, const int Q1D,
                                    const real_t (&sB)[MQ1*MD1],
                                    real_t (&sDQ)[NBZ][MD1*MQ1],
-                                   real_t (&sQQ)[NBZ][MQ1*MQ1])
+                                   real_t (&sQQ)[NBZ][MQ1*MQ1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    const int tidz = MFEM_THREAD_ID(z);
    ConstDeviceMatrix B(sB, D1D, Q1D);
    DeviceMatrix DQ(sDQ[tidz], D1D, Q1D);
    DeviceMatrix QQ(sQQ[tidz], Q1D, Q1D);
-   EvalY(D1D,Q1D,B,DQ,QQ);
+   EvalY(D1D,Q1D,B,DQ,QQ, strides);
 }
 
 /// Pull 2D Scalar Evaluation
@@ -974,18 +1009,20 @@ MFEM_HOST_DEVICE inline void PullEval(const int Q1D,
 }
 
 /// Load 2D input vector into shared memory
-template<int MD1, int NBZ>
+template<int MD1, int NBZ, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D,
                                    const DeviceTensor<4, const real_t> &X,
-                                   real_t (&sX)[2][NBZ][MD1*MD1])
+                                   real_t (&sX)[2][NBZ][MD1*MD1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    const int tidz = MFEM_THREAD_ID(z);
    DeviceMatrix X0(sX[0][tidz], D1D, D1D);
    DeviceMatrix X1(sX[1][tidz], D1D, D1D);
 
-   MFEM_FOREACH_THREAD(dy,y,D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, Strides::Y())
    {
-      MFEM_FOREACH_THREAD(dx,x,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dx, x, D1D, Strides::X())
       {
          X0(dx,dy) = X(dx,dy,0,e);
          X1(dx,dy) = X(dx,dy,1,e);
@@ -995,12 +1032,14 @@ MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D,
 }
 
 /// 2D Evaluation, 1/2 (only B)
-template<int MD1, int MQ1, int NBZ>
+template<int MD1, int MQ1, int NBZ, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void EvalX(const int D1D, const int Q1D,
                                    const real_t (&sB)[MQ1*MD1],
                                    const real_t (&sX)[2][NBZ][MD1*MD1],
-                                   real_t (&sDQ)[2][NBZ][MD1*MQ1])
+                                   real_t (&sDQ)[2][NBZ][MD1*MQ1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    const int tidz = MFEM_THREAD_ID(z);
    ConstDeviceMatrix B(sB, D1D, Q1D);
    ConstDeviceMatrix X0(sX[0][tidz], D1D, D1D);
@@ -1008,9 +1047,9 @@ MFEM_HOST_DEVICE inline void EvalX(const int D1D, const int Q1D,
    DeviceMatrix DQ0(sDQ[0][tidz], Q1D, D1D);
    DeviceMatrix DQ1(sDQ[1][tidz], Q1D, D1D);
 
-   MFEM_FOREACH_THREAD(dy,y,D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, Strides::Y())
    {
-      MFEM_FOREACH_THREAD(qx,x,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Strides::X())
       {
          real_t u[2] = {0.0, 0.0};
          for (int dx = 0; dx < D1D; ++dx)
@@ -1028,12 +1067,14 @@ MFEM_HOST_DEVICE inline void EvalX(const int D1D, const int Q1D,
 }
 
 /// 2D Evaluation, 2/2 (only B)
-template<int MD1, int MQ1, int NBZ>
+template<int MD1, int MQ1, int NBZ, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void EvalY(const int D1D, const int Q1D,
                                    const real_t (&sB)[MQ1*MD1],
                                    const real_t (&sDQ)[2][NBZ][MD1*MQ1],
-                                   real_t (&sQQ)[2][NBZ][MQ1*MQ1])
+                                   real_t (&sQQ)[2][NBZ][MQ1*MQ1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    const int tidz = MFEM_THREAD_ID(z);
    ConstDeviceMatrix B(sB, D1D, Q1D);
    ConstDeviceMatrix DQ0(sDQ[0][tidz], Q1D, D1D);
@@ -1041,9 +1082,9 @@ MFEM_HOST_DEVICE inline void EvalY(const int D1D, const int Q1D,
    DeviceMatrix QQ0(sQQ[0][tidz], Q1D, Q1D);
    DeviceMatrix QQ1(sQQ[1][tidz], Q1D, Q1D);
 
-   MFEM_FOREACH_THREAD(qy,y,Q1D)
+   MFEM_FOREACH_THREAD_STRIDE(qy, y, Q1D, Strides::Y())
    {
-      MFEM_FOREACH_THREAD(qx,x,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Strides::X())
       {
          real_t u[2] = {0.0, 0.0};
          for (int dy = 0; dy < D1D; ++dy)
@@ -1150,12 +1191,14 @@ MFEM_HOST_DEVICE inline void EvalYt(const int D1D, const int Q1D,
 }
 
 /// 2D Gradient, 1/2
-template<int MD1, int MQ1, int NBZ>
+template<int MD1, int MQ1, int NBZ, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void GradX(const int D1D, const int Q1D,
                                    const real_t (&sBG)[2][MQ1*MD1],
                                    const real_t (&sX)[2][NBZ][MD1*MD1],
-                                   real_t (&sDQ)[4][NBZ][MD1*MQ1])
+                                   real_t (&sDQ)[4][NBZ][MD1*MQ1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    const int tidz = MFEM_THREAD_ID(z);
    ConstDeviceMatrix B(sBG[0], D1D, Q1D);
    ConstDeviceMatrix G(sBG[1], D1D, Q1D);
@@ -1166,9 +1209,9 @@ MFEM_HOST_DEVICE inline void GradX(const int D1D, const int Q1D,
    DeviceMatrix X1B(sDQ[2][tidz], Q1D, D1D);
    DeviceMatrix X1G(sDQ[3][tidz], Q1D, D1D);
 
-   MFEM_FOREACH_THREAD(dy,y,D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, Strides::Y())
    {
-      MFEM_FOREACH_THREAD(qx,x,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Strides::X())
       {
          real_t u[2] = {0.0, 0.0};
          real_t v[2] = {0.0, 0.0};
@@ -1193,12 +1236,14 @@ MFEM_HOST_DEVICE inline void GradX(const int D1D, const int Q1D,
 }
 
 /// 2D Gradient, 2/2
-template<int MD1, int MQ1, int NBZ>
+template<int MD1, int MQ1, int NBZ, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void GradY(const int D1D, const int Q1D,
                                    const real_t (&sBG)[2][MQ1*MD1],
                                    const real_t (&sDQ)[4][NBZ][MD1*MQ1],
-                                   real_t (&sQQ)[4][NBZ][MQ1*MQ1])
+                                   real_t (&sQQ)[4][NBZ][MQ1*MQ1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    const int tidz = MFEM_THREAD_ID(z);
    ConstDeviceMatrix B(sBG[0], D1D, Q1D);
    ConstDeviceMatrix G(sBG[1], D1D, Q1D);
@@ -1211,9 +1256,9 @@ MFEM_HOST_DEVICE inline void GradY(const int D1D, const int Q1D,
    DeviceMatrix X1GB(sQQ[2][tidz], Q1D, Q1D);
    DeviceMatrix X1BG(sQQ[3][tidz], Q1D, Q1D);
 
-   MFEM_FOREACH_THREAD(qy,y,Q1D)
+   MFEM_FOREACH_THREAD_STRIDE(qy, y, Q1D, Strides::Y())
    {
-      MFEM_FOREACH_THREAD(qx,x,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Strides::X())
       {
          real_t u[2] = {0.0, 0.0};
          real_t v[2] = {0.0, 0.0};
@@ -1351,15 +1396,18 @@ MFEM_HOST_DEVICE inline void GradXt(const int D1D, const int Q1D,
 }
 
 /// Load 3D scalar input vector into shared memory
+template<typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D,
                                    const DeviceTensor<4, const real_t> &x,
-                                   DeviceCube &X)
+                                   DeviceCube &X,
+                                   const Strides strides = {})
 {
-   MFEM_FOREACH_THREAD(dz,z,D1D)
+   MFEM_CONTRACT_VAR(strides);
+   MFEM_FOREACH_THREAD_STRIDE(dz, z, D1D, Strides::Z())
    {
-      MFEM_FOREACH_THREAD(dy,y,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, Strides::Y())
       {
-         MFEM_FOREACH_THREAD(dx,x,D1D)
+         MFEM_FOREACH_THREAD_STRIDE(dx, x, D1D, Strides::X())
          {
             X(dx,dy,dz) = x(dx,dy,dz,e);
          }
@@ -1368,25 +1416,30 @@ MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D,
    MFEM_SYNC_THREAD;
 }
 
-template<int MD1>
+template<int MD1, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D,
                                    const DeviceTensor<4, const real_t> &x,
-                                   real_t (&sm)[MD1*MD1*MD1])
+                                   real_t (&sm)[MD1*MD1*MD1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    DeviceCube X(sm, D1D,D1D,D1D);
-   LoadX(e,D1D,x,X);
+   LoadX(e,D1D,x,X, strides);
 }
 
 /// Load 3D scalar input vector into shared memory, with comp & DeviceTensor
+template<typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D, const int c,
                                    const DeviceTensor<5, const real_t> &x,
-                                   DeviceTensor<3> &X)
+                                   DeviceTensor<3> &X,
+                                   const Strides strides = {})
 {
-   MFEM_FOREACH_THREAD(dz,z,D1D)
+   MFEM_CONTRACT_VAR(strides);
+   MFEM_FOREACH_THREAD_STRIDE(dz, z, D1D, Strides::Z())
    {
-      MFEM_FOREACH_THREAD(dy,y,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, Strides::Y())
       {
-         MFEM_FOREACH_THREAD(dx,x,D1D)
+         MFEM_FOREACH_THREAD_STRIDE(dx, x, D1D, Strides::X())
          {
             X(dx,dy,dz) = x(dx,dy,dz,c,e);
          }
@@ -1396,26 +1449,31 @@ MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D, const int c,
 }
 
 /// Load 3D scalar input vector into shared memory, with comp & pointer
-template<int MD1>
+template<int MD1, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D, const int c,
                                    const DeviceTensor<5, const real_t> &x,
-                                   real_t (&sm)[MD1*MD1*MD1])
+                                   real_t (&sm)[MD1*MD1*MD1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    DeviceCube X(sm, D1D, D1D, D1D);
-   return LoadX<MD1>(e,D1D,c,x,X);
+   return LoadX(e,D1D,c,x,X, strides);
 }
 
 /// 3D Scalar Evaluation, 1/3
+template<typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void EvalX(const int D1D, const int Q1D,
                                    ConstDeviceMatrix &B,
                                    const DeviceCube &DDD,
-                                   DeviceCube &DDQ)
+                                   DeviceCube &DDQ,
+                                   const Strides strides = {})
 {
-   MFEM_FOREACH_THREAD(dz,z,D1D)
+   MFEM_CONTRACT_VAR(strides);
+   MFEM_FOREACH_THREAD_STRIDE(dz, z, D1D, Strides::Z())
    {
-      MFEM_FOREACH_THREAD(dy,y,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, Strides::Y())
       {
-         MFEM_FOREACH_THREAD(qx,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Strides::X())
          {
             real_t u = 0.0;
             for (int dx = 0; dx < D1D; ++dx)
@@ -1430,29 +1488,34 @@ MFEM_HOST_DEVICE inline void EvalX(const int D1D, const int Q1D,
    MFEM_SYNC_THREAD;
 }
 
-template<int MD1, int MQ1>
+template<int MD1, int MQ1, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void EvalX(const int D1D, const int Q1D,
                                    const real_t (&sB)[MQ1*MD1],
                                    const real_t (&sDDD)[MD1*MD1*MD1],
-                                   real_t (&sDDQ)[MD1*MD1*MQ1])
+                                   real_t (&sDDQ)[MD1*MD1*MQ1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    ConstDeviceMatrix B(sB, D1D, Q1D);
    const DeviceCube DDD(sDDD, D1D, D1D, D1D);
    DeviceCube DDQ(sDDQ, Q1D, D1D, D1D);
-   EvalX(D1D,Q1D,B,DDD,DDQ);
+   EvalX(D1D,Q1D,B,DDD,DDQ, strides);
 }
 
 /// 3D Scalar Evaluation, 2/3
+template<typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void EvalY(const int D1D, const int Q1D,
                                    ConstDeviceMatrix &B,
                                    const DeviceCube &DDQ,
-                                   DeviceCube &DQQ)
+                                   DeviceCube &DQQ,
+                                   const Strides strides = {})
 {
-   MFEM_FOREACH_THREAD(dz,z,D1D)
+   MFEM_CONTRACT_VAR(strides);
+   MFEM_FOREACH_THREAD_STRIDE(dz, z, D1D, Strides::Z())
    {
-      MFEM_FOREACH_THREAD(qy,y,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qy, y, Q1D, Strides::Y())
       {
-         MFEM_FOREACH_THREAD(qx,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Strides::X())
          {
             real_t u = 0.0;
             for (int dy = 0; dy < D1D; ++dy)
@@ -1467,29 +1530,34 @@ MFEM_HOST_DEVICE inline void EvalY(const int D1D, const int Q1D,
    MFEM_SYNC_THREAD;
 }
 
-template<int MD1, int MQ1>
+template<int MD1, int MQ1, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void EvalY(const int D1D, const int Q1D,
                                    const real_t (&sB)[MQ1*MD1],
                                    const real_t (&sDDQ)[MD1*MD1*MQ1],
-                                   real_t (&sDQQ)[MD1*MQ1*MQ1])
+                                   real_t (&sDQQ)[MD1*MQ1*MQ1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    ConstDeviceMatrix B(sB, D1D, Q1D);
    const DeviceCube DDQ(sDDQ, Q1D, D1D, D1D);
    DeviceCube DQQ(sDQQ, Q1D, Q1D, D1D);
-   EvalY(D1D,Q1D,B,DDQ,DQQ);
+   EvalY(D1D,Q1D,B,DDQ,DQQ, strides);
 }
 
 /// 3D Scalar Evaluation, 3/3
+template<typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void EvalZ(const int D1D, const int Q1D,
                                    ConstDeviceMatrix &B,
                                    const DeviceCube &DQQ,
-                                   DeviceCube &QQQ)
+                                   DeviceCube &QQQ,
+                                   const Strides strides = {})
 {
-   MFEM_FOREACH_THREAD(qz,z,Q1D)
+   MFEM_CONTRACT_VAR(strides);
+   MFEM_FOREACH_THREAD_STRIDE(qz, z, Q1D, Strides::Z())
    {
-      MFEM_FOREACH_THREAD(qy,y,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qy, y, Q1D, Strides::Y())
       {
-         MFEM_FOREACH_THREAD(qx,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Strides::X())
          {
             real_t u = 0.0;
             for (int dz = 0; dz < D1D; ++dz)
@@ -1504,16 +1572,18 @@ MFEM_HOST_DEVICE inline void EvalZ(const int D1D, const int Q1D,
    MFEM_SYNC_THREAD;
 }
 
-template<int MD1, int MQ1>
+template<int MD1, int MQ1, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void EvalZ(const int D1D, const int Q1D,
                                    const real_t (&sB)[MQ1*MD1],
                                    const real_t (&sDQQ)[MD1*MQ1*MQ1],
-                                   real_t (&sQQQ)[MQ1*MQ1*MQ1])
+                                   real_t (&sQQQ)[MQ1*MQ1*MQ1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    ConstDeviceMatrix B(sB, D1D, Q1D);
    const DeviceCube DQQ(sDQQ, Q1D, Q1D, D1D);
    DeviceCube QQQ(sQQQ, Q1D, Q1D, Q1D);
-   EvalZ(D1D,Q1D,B,DQQ,QQQ);
+   EvalZ(D1D,Q1D,B,DQQ,QQQ, strides);
 }
 
 /// Pull 3D Scalar Evaluation
@@ -1535,20 +1605,22 @@ MFEM_HOST_DEVICE inline void PullEval(const int Q1D,
 }
 
 /// Load 3D input vector into shared memory
-template<int MD1>
+template<int MD1, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D,
                                    const DeviceTensor<5, const real_t> &X,
-                                   real_t (*sm)[MD1*MD1*MD1])
+                                   real_t (*sm)[MD1*MD1*MD1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    DeviceCube Xx(sm[0], D1D, D1D, D1D);
    DeviceCube Xy(sm[1], D1D, D1D, D1D);
    DeviceCube Xz(sm[2], D1D, D1D, D1D);
 
-   MFEM_FOREACH_THREAD(dz,z,D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dz, z, D1D, Strides::Z())
    {
-      MFEM_FOREACH_THREAD(dy,y,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, Strides::Y())
       {
-         MFEM_FOREACH_THREAD(dx,x,D1D)
+         MFEM_FOREACH_THREAD_STRIDE(dx, x, D1D, Strides::X())
          {
             Xx(dx,dy,dz) = X(dx,dy,dz,0,e);
             Xy(dx,dy,dz) = X(dx,dy,dz,1,e);
@@ -1560,12 +1632,14 @@ MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D,
 }
 
 /// 3D Vector Evaluation, 1/3 (only B)
-template<int MD1, int MQ1>
+template<int MD1, int MQ1, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void EvalX(const int D1D, const int Q1D,
                                    const real_t (&sB)[MQ1*MD1],
                                    const real_t (&sDDD)[3][MD1*MD1*MD1],
-                                   real_t (&sDDQ)[3][MD1*MD1*MQ1])
+                                   real_t (&sDDQ)[3][MD1*MD1*MQ1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    ConstDeviceMatrix B(sB, D1D, Q1D);
    ConstDeviceCube Xx(sDDD[0], D1D, D1D, D1D);
    ConstDeviceCube Xy(sDDD[1], D1D, D1D, D1D);
@@ -1574,11 +1648,11 @@ MFEM_HOST_DEVICE inline void EvalX(const int D1D, const int Q1D,
    DeviceCube XyB(sDDQ[1], Q1D, D1D, D1D);
    DeviceCube XzB(sDDQ[2], Q1D, D1D, D1D);
 
-   MFEM_FOREACH_THREAD(dz,z,D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dz, z, D1D, Strides::Z())
    {
-      MFEM_FOREACH_THREAD(dy,y,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, Strides::Y())
       {
-         MFEM_FOREACH_THREAD(qx,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Strides::X())
          {
             real_t u[3] = {0.0, 0.0, 0.0};
             for (int dx = 0; dx < D1D; ++dx)
@@ -1598,12 +1672,14 @@ MFEM_HOST_DEVICE inline void EvalX(const int D1D, const int Q1D,
 }
 
 /// 3D Vector Evaluation, 2/3 (only B)
-template<int MD1, int MQ1>
+template<int MD1, int MQ1, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void EvalY(const int D1D, const int Q1D,
                                    const real_t (&sB)[MQ1*MD1],
                                    const real_t (&sDDQ)[3][MD1*MD1*MQ1],
-                                   real_t (&sDQQ)[3][MD1*MQ1*MQ1])
+                                   real_t (&sDQQ)[3][MD1*MQ1*MQ1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    ConstDeviceMatrix B(sB, D1D, Q1D);
    ConstDeviceCube XxB(sDDQ[0], Q1D, D1D, D1D);
    ConstDeviceCube XyB(sDDQ[1], Q1D, D1D, D1D);
@@ -1612,11 +1688,11 @@ MFEM_HOST_DEVICE inline void EvalY(const int D1D, const int Q1D,
    DeviceCube XyBB(sDQQ[1], Q1D, Q1D, D1D);
    DeviceCube XzBB(sDQQ[2], Q1D, Q1D, D1D);
 
-   MFEM_FOREACH_THREAD(dz,z,D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dz, z, D1D, Strides::Z())
    {
-      MFEM_FOREACH_THREAD(qy,y,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qy, y, Q1D, Strides::Y())
       {
-         MFEM_FOREACH_THREAD(qx,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Strides::X())
          {
             real_t u[3] = {0.0, 0.0, 0.0};
             for (int dy = 0; dy < D1D; ++dy)
@@ -1636,12 +1712,14 @@ MFEM_HOST_DEVICE inline void EvalY(const int D1D, const int Q1D,
 }
 
 /// 3D Vector Evaluation, 3/3 (only B)
-template<int MD1, int MQ1>
+template<int MD1, int MQ1, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void EvalZ(const int D1D, const int Q1D,
                                    const real_t (&sB)[MQ1*MD1],
                                    const real_t (&sDQQ)[3][MD1*MQ1*MQ1],
-                                   real_t (&sQQQ)[3][MQ1*MQ1*MQ1])
+                                   real_t (&sQQQ)[3][MQ1*MQ1*MQ1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    ConstDeviceMatrix B(sB, D1D, Q1D);
    ConstDeviceCube XxBB(sDQQ[0], Q1D, Q1D, D1D);
    ConstDeviceCube XyBB(sDQQ[1], Q1D, Q1D, D1D);
@@ -1650,11 +1728,11 @@ MFEM_HOST_DEVICE inline void EvalZ(const int D1D, const int Q1D,
    DeviceCube XyBBB(sQQQ[1], Q1D, Q1D, Q1D);
    DeviceCube XzBBB(sQQQ[2], Q1D, Q1D, Q1D);
 
-   MFEM_FOREACH_THREAD(qz,z,Q1D)
+   MFEM_FOREACH_THREAD_STRIDE(qz, z, Q1D, Strides::Z())
    {
-      MFEM_FOREACH_THREAD(qy,y,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qy, y, Q1D, Strides::Y())
       {
-         MFEM_FOREACH_THREAD(qx,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Strides::X())
          {
             real_t u[3] = {0.0, 0.0, 0.0};
             for (int dz = 0; dz < D1D; ++dz)
@@ -1818,12 +1896,14 @@ MFEM_HOST_DEVICE inline void EvalZt(const int D1D, const int Q1D,
 }
 
 /// 3D Gradient, 1/3
-template<int MD1, int MQ1>
+template<int MD1, int MQ1, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void GradX(const int D1D, const int Q1D,
                                    const real_t (*sBG)[MQ1*MD1],
                                    const real_t (*sDDD)[MD1*MD1*MD1],
-                                   real_t (*sDDQ)[MD1*MD1*MQ1])
+                                   real_t (*sDDQ)[MD1*MD1*MQ1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    ConstDeviceMatrix B(sBG[0], D1D, Q1D);
    ConstDeviceMatrix G(sBG[1], D1D, Q1D);
    ConstDeviceCube Xx(sDDD[0], D1D, D1D, D1D);
@@ -1836,11 +1916,11 @@ MFEM_HOST_DEVICE inline void GradX(const int D1D, const int Q1D,
    DeviceCube XzB(sDDQ[4], Q1D, D1D, D1D);
    DeviceCube XzG(sDDQ[5], Q1D, D1D, D1D);
 
-   MFEM_FOREACH_THREAD(dz,z,D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dz, z, D1D, Strides::Z())
    {
-      MFEM_FOREACH_THREAD(dy,y,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, Strides::Y())
       {
-         MFEM_FOREACH_THREAD(qx,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Strides::X())
          {
             real_t u[3] = {0.0, 0.0, 0.0};
             real_t v[3] = {0.0, 0.0, 0.0};
@@ -1873,12 +1953,14 @@ MFEM_HOST_DEVICE inline void GradX(const int D1D, const int Q1D,
 }
 
 /// 3D Gradient, 2/3
-template<int MD1, int MQ1>
+template<int MD1, int MQ1, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void GradY(const int D1D, const int Q1D,
                                    const real_t (*sBG)[MQ1*MD1],
                                    const real_t (*sDDQ)[MD1*MD1*MQ1],
-                                   real_t (*sDQQ)[MD1*MQ1*MQ1])
+                                   real_t (*sDQQ)[MD1*MQ1*MQ1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    ConstDeviceMatrix B(sBG[0], D1D, Q1D);
    ConstDeviceMatrix G(sBG[1], D1D, Q1D);
    ConstDeviceCube XxB(sDDQ[0], Q1D, D1D, D1D);
@@ -1897,11 +1979,11 @@ MFEM_HOST_DEVICE inline void GradY(const int D1D, const int Q1D,
    DeviceCube XzBG(sDQQ[7], Q1D, Q1D, D1D);
    DeviceCube XzGB(sDQQ[8], Q1D, Q1D, D1D);
 
-   MFEM_FOREACH_THREAD(dz,z,D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dz, z, D1D, Strides::Z())
    {
-      MFEM_FOREACH_THREAD(qy,y,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qy, y, Q1D, Strides::Y())
       {
-         MFEM_FOREACH_THREAD(qx,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Strides::X())
          {
             real_t u[3] = {0.0, 0.0, 0.0};
             real_t v[3] = {0.0, 0.0, 0.0};
@@ -1941,12 +2023,14 @@ MFEM_HOST_DEVICE inline void GradY(const int D1D, const int Q1D,
 }
 
 /// 3D Gradient, 3/3
-template<int MD1, int MQ1>
+template<int MD1, int MQ1, typename Strides = ThreadLoopStrides<>>
 MFEM_HOST_DEVICE inline void GradZ(const int D1D, const int Q1D,
                                    const real_t (*sBG)[MQ1*MD1],
                                    const real_t (*sDQQ)[MD1*MQ1*MQ1],
-                                   real_t (*sQQQ)[MQ1*MQ1*MQ1])
+                                   real_t (*sQQQ)[MQ1*MQ1*MQ1],
+                                   const Strides strides = {})
 {
+   MFEM_CONTRACT_VAR(strides);
    ConstDeviceMatrix B(sBG[0], D1D, Q1D);
    ConstDeviceMatrix G(sBG[1], D1D, Q1D);
    ConstDeviceCube XxBB(sDQQ[0], Q1D, Q1D, D1D);
@@ -1968,11 +2052,11 @@ MFEM_HOST_DEVICE inline void GradZ(const int D1D, const int Q1D,
    DeviceCube XzBGB(sQQQ[7], Q1D, Q1D, Q1D);
    DeviceCube XzGBB(sQQQ[8], Q1D, Q1D, Q1D);
 
-   MFEM_FOREACH_THREAD(qz,z,Q1D)
+   MFEM_FOREACH_THREAD_STRIDE(qz, z, Q1D, Strides::Z())
    {
-      MFEM_FOREACH_THREAD(qy,y,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qy, y, Q1D, Strides::Y())
       {
-         MFEM_FOREACH_THREAD(qx,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Strides::X())
          {
             real_t u[3] = {0.0, 0.0, 0.0};
             real_t v[3] = {0.0, 0.0, 0.0};

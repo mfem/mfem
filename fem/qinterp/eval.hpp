@@ -177,6 +177,7 @@ void ImplValues3D(const int NE, const real_t *b_, const real_t *detJ_,
 
    mfem::forall_3D(NE, Q1D, Q1D, Q1D, [=] MFEM_HOST_DEVICE(int e)
    {
+      const kernels::internal::ThreadLoopStrides<T_Q1D, T_Q1D, T_Q1D> strides;
       const auto x = Reshape(x_, D1D, D1D, D1D, VDIM, NE);
       const auto detJ = Reshape(detJ_, Q1D, Q1D, Q1D, NE);
       auto y = Q_LAYOUT == QVectorLayout::byNODES
@@ -193,7 +194,7 @@ void ImplValues3D(const int NE, const real_t *b_, const real_t *detJ_,
       MFEM_SHARED real_t sm0[MDQ*MDQ*MDQ];
       MFEM_SHARED real_t sm1[MDQ*MDQ*MDQ];
 
-      kernels::internal::LoadB<MD1,MQ1>(D1D,Q1D,b,sB);
+      kernels::internal::LoadB<MD1,MQ1>(D1D,Q1D,b,sB, strides);
 
       ConstDeviceMatrix B(sB, D1D,Q1D);
       DeviceCube DDD(sm0, MD1,MD1,MD1);
@@ -203,25 +204,25 @@ void ImplValues3D(const int NE, const real_t *b_, const real_t *detJ_,
 
       for (int c = 0; c < VDIM; c++)
       {
-         MFEM_FOREACH_THREAD(dz, z, D1D)
+         MFEM_FOREACH_THREAD_STRIDE(dz, z, D1D, Q1D)
          {
-            MFEM_FOREACH_THREAD(dy, y, D1D)
+            MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, Q1D)
             {
-               MFEM_FOREACH_THREAD(dx, x, D1D)
+               MFEM_FOREACH_THREAD_STRIDE(dx, x, D1D, Q1D)
                {
                   DDD(dx, dy, dz) = x(dx, dy, dz, c, e);
                }
             }
          }
          MFEM_SYNC_THREAD;
-         kernels::internal::EvalX(D1D,Q1D,B,DDD,DDQ);
-         kernels::internal::EvalY(D1D,Q1D,B,DDQ,DQQ);
-         kernels::internal::EvalZ(D1D,Q1D,B,DQQ,QQQ);
-         MFEM_FOREACH_THREAD(qz,z,Q1D)
+         kernels::internal::EvalX(D1D,Q1D,B,DDD,DDQ, strides);
+         kernels::internal::EvalY(D1D,Q1D,B,DDQ,DQQ, strides);
+         kernels::internal::EvalZ(D1D,Q1D,B,DQQ,QQQ, strides);
+         MFEM_FOREACH_THREAD_STRIDE(qz, z, Q1D, Q1D)
          {
-            MFEM_FOREACH_THREAD(qy,y,Q1D)
+            MFEM_FOREACH_THREAD_STRIDE(qy, y, Q1D, Q1D)
             {
-               MFEM_FOREACH_THREAD(qx,x,Q1D)
+               MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Q1D)
                {
                   real_t u = QQQ(qz,qy,qx);
                   if constexpr (Integral)

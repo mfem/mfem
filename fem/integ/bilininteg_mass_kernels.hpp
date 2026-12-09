@@ -351,20 +351,20 @@ inline void SmemPAMassAssembleDiagonal3D(const int NE,
       MFEM_SHARED real_t QDD[MQ1][MD1][MD1];
       if (tidz == 0)
       {
-         MFEM_FOREACH_THREAD(d,y,D1D)
+         MFEM_FOREACH_THREAD_STRIDE(d, y, D1D, Q1D)
          {
-            MFEM_FOREACH_THREAD(q,x,Q1D)
+            MFEM_FOREACH_THREAD_STRIDE(q, x, Q1D, Q1D)
             {
                B[q][d] = b(q,d);
             }
          }
       }
       MFEM_SYNC_THREAD;
-      MFEM_FOREACH_THREAD(qx,x,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Q1D)
       {
-         MFEM_FOREACH_THREAD(qy,y,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(qy, y, Q1D, Q1D)
          {
-            MFEM_FOREACH_THREAD(dz,z,D1D)
+            MFEM_FOREACH_THREAD_STRIDE(dz, z, D1D, Q1D)
             {
                QQD[qx][qy][dz] = 0.0;
                for (int qz = 0; qz < Q1D; ++qz)
@@ -375,11 +375,11 @@ inline void SmemPAMassAssembleDiagonal3D(const int NE,
          }
       }
       MFEM_SYNC_THREAD;
-      MFEM_FOREACH_THREAD(qx,x,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Q1D)
       {
-         MFEM_FOREACH_THREAD(dz,z,D1D)
+         MFEM_FOREACH_THREAD_STRIDE(dz, z, D1D, Q1D)
          {
-            MFEM_FOREACH_THREAD(dy,y,D1D)
+            MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, Q1D)
             {
                QDD[qx][dy][dz] = 0.0;
                for (int qy = 0; qy < Q1D; ++qy)
@@ -390,11 +390,11 @@ inline void SmemPAMassAssembleDiagonal3D(const int NE,
          }
       }
       MFEM_SYNC_THREAD;
-      MFEM_FOREACH_THREAD(dz,z,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dz, z, D1D, Q1D)
       {
-         MFEM_FOREACH_THREAD(dy,y,D1D)
+         MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, Q1D)
          {
-            MFEM_FOREACH_THREAD(dx,x,D1D)
+            MFEM_FOREACH_THREAD_STRIDE(dx, x, D1D, Q1D)
             {
                real_t t = 0.0;
                for (int qx = 0; qx < Q1D; ++qx)
@@ -805,16 +805,23 @@ void PAMassApply3D_Element(const int e,
    }
 }
 
-template <int T_D1D, int T_Q1D, int TBATCH, bool ACCUMULATE = true>
+// Positive T_BX/T_BY must match the GPU launch dimensions; zero uses the
+// runtime block dimensions. Host execution always uses serial thread loops.
+template <int T_D1D, int T_Q1D, int TBATCH, bool ACCUMULATE = true,
+          int T_BX = 0, int T_BY = 0>
 MFEM_HOST_DEVICE inline void
 SmemPAMassApply3D_Element(const int e, const int NE, const real_t *b_,
                           const real_t *d_, const real_t *x_, real_t *y_,
                           int d1d = 0, int q1d = 0)
 {
    static_assert(TBATCH > 0, "TBATCH must be positive");
+   static_assert(T_BX >= 0 && T_BY >= 0,
+                 "Thread block dimensions must be nonnegative");
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
    constexpr int tbatch = TBATCH;
    const int tidz = MFEM_THREAD_ID(z);
+   const int stride_x = T_BX ? T_BX : MFEM_THREAD_SIZE(x);
+   const int stride_y = T_BY ? T_BY : MFEM_THREAD_SIZE(y);
 #else
    // host always batch size 1
    constexpr int tbatch = 1;
@@ -842,9 +849,9 @@ SmemPAMassApply3D_Element(const int e, const int NE, const real_t *b_,
    real_t (*QQQ)[MQ1][MQ1] = (real_t (*)[MQ1][MQ1]) (sm1+tidz);
    real_t (*QQD)[MQ1][MD1] = (real_t (*)[MQ1][MD1]) (sm0+tidz);
    real_t (*QDD)[MD1][MD1] = (real_t (*)[MD1][MD1]) (sm1+tidz);
-   MFEM_FOREACH_THREAD(dy, y, D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, stride_y)
    {
-      MFEM_FOREACH_THREAD(dx, x, D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dx, x, D1D, stride_x)
       {
          MFEM_UNROLL(MD1)
          for (int dz = 0; dz < D1D; ++dz)
@@ -852,19 +859,25 @@ SmemPAMassApply3D_Element(const int e, const int NE, const real_t *b_,
             X[dz][dy][dx] = x(dx, dy, dz, e);
          }
       }
-      MFEM_FOREACH_THREAD(dx, x, Q1D) { B[dx][dy] = b(dx, dy); }
+      MFEM_FOREACH_THREAD_STRIDE(dx, x, Q1D, stride_x)
+      {
+         B[dx][dy] = b(dx, dy);
+      }
    }
    if (tidz == 0)
    {
-      MFEM_FOREACH_THREAD(dy, y, D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, stride_y)
       {
-         MFEM_FOREACH_THREAD(dx, x, Q1D) { B[dx][dy] = b(dx, dy); }
+         MFEM_FOREACH_THREAD_STRIDE(dx, x, Q1D, stride_x)
+         {
+            B[dx][dy] = b(dx, dy);
+         }
       }
    }
    MFEM_SYNC_THREAD;
-   MFEM_FOREACH_THREAD(dy, y, D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, stride_y)
    {
-      MFEM_FOREACH_THREAD(qx, x, Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, stride_x)
       {
          real_t u[D1D];
          MFEM_UNROLL(MD1)
@@ -889,9 +902,9 @@ SmemPAMassApply3D_Element(const int e, const int NE, const real_t *b_,
       }
    }
    MFEM_SYNC_THREAD;
-   MFEM_FOREACH_THREAD(qy, y, Q1D)
+   MFEM_FOREACH_THREAD_STRIDE(qy, y, Q1D, stride_y)
    {
-      MFEM_FOREACH_THREAD(qx, x, Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, stride_x)
       {
          real_t u[D1D];
          MFEM_UNROLL(MD1)
@@ -916,9 +929,9 @@ SmemPAMassApply3D_Element(const int e, const int NE, const real_t *b_,
       }
    }
    MFEM_SYNC_THREAD;
-   MFEM_FOREACH_THREAD(qy, y, Q1D)
+   MFEM_FOREACH_THREAD_STRIDE(qy, y, Q1D, stride_y)
    {
-      MFEM_FOREACH_THREAD(qx, x, Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, stride_x)
       {
          real_t u[Q1D];
          MFEM_UNROLL(MQ1)
@@ -945,15 +958,18 @@ SmemPAMassApply3D_Element(const int e, const int NE, const real_t *b_,
    MFEM_SYNC_THREAD;
    if (tidz == 0)
    {
-      MFEM_FOREACH_THREAD(di, y, D1D)
+      MFEM_FOREACH_THREAD_STRIDE(di, y, D1D, stride_y)
       {
-         MFEM_FOREACH_THREAD(q, x, Q1D) { Bt[di][q] = b(q, di); }
+         MFEM_FOREACH_THREAD_STRIDE(q, x, Q1D, stride_x)
+         {
+            Bt[di][q] = b(q, di);
+         }
       }
    }
    MFEM_SYNC_THREAD;
-   MFEM_FOREACH_THREAD(qy, y, Q1D)
+   MFEM_FOREACH_THREAD_STRIDE(qy, y, Q1D, stride_y)
    {
-      MFEM_FOREACH_THREAD(dx, x, D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dx, x, D1D, stride_x)
       {
          real_t u[Q1D];
          MFEM_UNROLL(MQ1)
@@ -978,9 +994,9 @@ SmemPAMassApply3D_Element(const int e, const int NE, const real_t *b_,
       }
    }
    MFEM_SYNC_THREAD;
-   MFEM_FOREACH_THREAD(dy, y, D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, stride_y)
    {
-      MFEM_FOREACH_THREAD(dx, x, D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dx, x, D1D, stride_x)
       {
          real_t u[Q1D];
          MFEM_UNROLL(MQ1)
@@ -1005,9 +1021,9 @@ SmemPAMassApply3D_Element(const int e, const int NE, const real_t *b_,
       }
    }
    MFEM_SYNC_THREAD;
-   MFEM_FOREACH_THREAD(dy, y, D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dy, y, D1D, stride_y)
    {
-      MFEM_FOREACH_THREAD(dx, x, D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dx, x, D1D, stride_x)
       {
          real_t u[D1D];
          MFEM_UNROLL(MD1)
@@ -1149,11 +1165,13 @@ inline void SmemPAMassApply3D(const int NE,
    const auto d = d_.Read();
    const auto x = x_.Read();
    auto y = y_.ReadWrite();
+   // Pass the known launch dimensions so device thread strides are constant.
    mfem::forall_2D_batch<T_Q1D * T_Q1D * TBATCH>(NE, Q1D, Q1D, TBATCH,
                                                  [=] MFEM_HOST_DEVICE(int e)
    {
-      internal::SmemPAMassApply3D_Element<T_D1D, T_Q1D, TBATCH>(e, NE, b, d, x,
-                                                                y, d1d, q1d);
+      internal::SmemPAMassApply3D_Element<T_D1D, T_Q1D, TBATCH, true,
+                                        T_Q1D, T_Q1D>(
+                                           e, NE, b, d, x, y, d1d, q1d);
    });
 }
 
