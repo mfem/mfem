@@ -48,18 +48,18 @@ setup:
   extends: .job_on_dane
   stage: jobs-stage-2
   variables:
-    # Dane has 224 threads/node and we run 7 separate jobs: 224=7*32
-    THREADS: 28
+    # Dane has 224 threads/node and we run 8 separate jobs: 224=8*28
+    THREADS: 24
 
 debug_ser_gcc_10:
   extends: .mfem_job_on_dane
   variables:
-    SPEC: "%gcc@10.3.1 +debug~mpi"
+    SPEC: "%gcc@10.3.1 +debug~mpi cxxflags='-g -O2'"
 
 debug_par_gcc_10:
   extends: .mfem_job_on_dane
   variables:
-    SPEC: "%gcc@10.3.1 +debug+mpi"
+    SPEC: "%gcc@10.3.1 +debug+mpi cxxflags='-g -O2'"
 
 opt_ser_gcc_10:
   extends: .mfem_job_on_dane
