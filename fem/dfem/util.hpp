@@ -958,6 +958,47 @@ constexpr bool second_derivative_gradients_available(
    return (contains_field_id(Pairs::gradient_id, derivative_ids) && ...);
 }
 
+// Call f(D) for the direction D of each requested block d/dD (grad_G f) of the
+// gradient G.
+template <size_t GradientId, typename... Pairs, size_t... FieldIds,
+          typename F>
+void for_each_second_derivative_direction(
+   SecondDerivatives<Pairs...> pairs, std::integer_sequence<size_t, FieldIds...>,
+   F &&f)
+{
+   for_constexpr_with_arg_host([&](auto, auto pair)
+   {
+      using pair_t = decltype(pair);
+      if constexpr (pair_t::gradient_id == GradientId)
+      {
+         f(std::integral_constant<size_t, pair_t::direction_id> {});
+      }
+   }, pairs);
+}
+
+// Pairs::None has no blocks.
+template <size_t GradientId, size_t... FieldIds, typename F>
+void for_each_second_derivative_direction(
+   SecondDerivatives<Pairs::None>, std::integer_sequence<size_t, FieldIds...>,
+   F &&) { }
+
+// Pairs::All differentiates in the direction of every requested derivative.
+template <size_t GradientId, size_t... FieldIds, typename F>
+void for_each_second_derivative_direction(
+   SecondDerivatives<Pairs::All>,
+   std::integer_sequence<size_t, FieldIds...> derivative_ids, F &&f)
+{
+   for_constexpr_host(f, derivative_ids);
+}
+
+// Pairs::Diagonal differentiates only in the direction of G.
+template <size_t GradientId, size_t... FieldIds, typename F>
+void for_each_second_derivative_direction(
+   SecondDerivatives<Pairs::Diagonal>, std::integer_sequence<size_t, FieldIds...>,
+   F &&f)
+{
+   f(std::integral_constant<size_t, GradientId> {});
+}
 
 
 template <typename T>

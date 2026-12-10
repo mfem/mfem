@@ -2649,29 +2649,9 @@ void DifferentiableOperator::AddIntegrator(
                              first_derivative_outputs);
          };
 
-         if constexpr (all_second_derivatives)
-         {
-            // Every block formed from the requested derivatives.
-            for_constexpr_host(create_second_derivative_callbacks,
-                               derivative_ids);
-         }
-         else if constexpr (diagonal_second_derivatives)
-         {
-            // Only d/d(idx) grad_idx J, no mixed derivatives.
-            create_second_derivative_callbacks(i);
-         }
-         else if constexpr (!no_second_derivatives)
-         {
-            for_constexpr_with_arg_host([&](auto, auto pair)
-            {
-               using pair_t = decltype(pair);
-               if constexpr (pair_t::gradient_id == decltype(i)::value)
-               {
-                  create_second_derivative_callbacks(
-                     std::integral_constant<size_t, pair_t::direction_id> {});
-               }
-            }, second_derivative_ids);
-         }
+         for_each_second_derivative_direction<decltype(i)::value>(
+            second_derivative_ids, derivative_ids,
+            create_second_derivative_callbacks);
 
          // The first derivative (gradient) of the functional is the plain
          // action of the reverse-mode-differentiated energy dqfunc. Register
