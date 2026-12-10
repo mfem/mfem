@@ -74,16 +74,7 @@ void MFBilinearFormExtension::AssembleDiagonal(Vector &y) const
       {
          integrators[i]->AssembleDiagonalMF(localY);
       }
-      const ElementRestriction* H1elem_restrict =
-         dynamic_cast<const ElementRestriction*>(elem_restrict);
-      if (H1elem_restrict)
-      {
-         H1elem_restrict->AbsMultTranspose(localY, y);
-      }
-      else
-      {
-         elem_restrict->MultTranspose(localY, y);
-      }
+      elem_restrict->AbsMultTranspose(localY, y);
    }
    else
    {
@@ -383,6 +374,30 @@ void PABilinearFormExtension::Assemble()
    SetupRestrictionOperators(L2FaceValues::DoubleValued);
 }
 
+// Add marked element or face contributions.
+static void AddWithMarkers_(
+   const int ne,
+   const int nd,
+   const Vector &x,
+   const Array<int> &markers,
+   const Array<int> &attributes,
+   Vector &y)
+{
+   const auto d_x = Reshape(x.Read(), nd, ne);
+   const auto d_m = Reshape(markers.Read(), markers.Size());
+   const auto d_attr = Reshape(attributes.Read(), ne);
+   auto d_y = Reshape(y.ReadWrite(), nd, ne);
+   mfem::forall(ne, [=] MFEM_HOST_DEVICE (int e)
+   {
+      const int attr = d_attr[e];
+      if (attr <= 0 || d_m[attr - 1] == 0) { return; }
+      for (int i = 0; i < nd; ++i)
+      {
+         d_y(i, e) += d_x(i, e);
+      }
+   });
+}
+
 void PABilinearFormExtension::AssembleDiagonal(Vector &y) const
 {
    Array<BilinearFormIntegrator*> &integrators = *a->GetDBFI();
@@ -392,26 +407,21 @@ void PABilinearFormExtension::AssembleDiagonal(Vector &y) const
                                              const Array<int> &attributes,
                                              Vector &d)
    {
-      integ.AssembleDiagonalPA(d);
-      if (markers)
+      if (!markers)
       {
-         const int ne = attributes.Size();
-         const int nd = d.Size() / ne;
-         const auto d_attr = Reshape(attributes.Read(), ne);
-         const auto d_m = Reshape(markers->Read(), markers->Size());
-         auto d_d = Reshape(d.ReadWrite(), nd, ne);
-         mfem::forall(ne, [=] MFEM_HOST_DEVICE (int e)
-         {
-            const int attr = d_attr[e];
-            if (attr <= 0 || d_m[attr - 1] == 0)
-            {
-               for (int i = 0; i < nd; ++i)
-               {
-                  d_d(i, e) = 0.0;
-               }
-            }
-         });
+         integ.AssembleDiagonalPA(d);
+         return;
       }
+      if (attributes.Size() == 0) { return; }
+      // Apply markers to this integrator's contribution, preserving the
+      // diagonal contributions accumulated by earlier integrators.
+      tmp_evec.SetSize(d.Size());
+      tmp_evec.UseDevice(true);
+      tmp_evec = 0.0;
+      integ.AssembleDiagonalPA(tmp_evec);
+      const int ne = attributes.Size();
+      const int nd = d.Size() / ne;
+      AddWithMarkers_(ne, nd, tmp_evec, *markers, attributes, d);
    };
 
    const int iSz = integrators.Size();
@@ -427,16 +437,7 @@ void PABilinearFormExtension::AssembleDiagonal(Vector &y) const
             assemble_diagonal_with_markers(*integrators[i], elem_markers[i],
                                            *elem_attributes, localY);
          }
-         const ElementRestriction* H1elem_restrict =
-            dynamic_cast<const ElementRestriction*>(elem_restrict);
-         if (H1elem_restrict)
-         {
-            H1elem_restrict->AbsMultTranspose(localY, y);
-         }
-         else
-         {
-            elem_restrict->MultTranspose(localY, y);
-         }
+         elem_restrict->AbsMultTranspose(localY, y);
          for (int i = 0; i < iSz; ++i)
          {
             if (!integrators[i]->HasCeedOp()) { continue; }
@@ -555,11 +556,9 @@ void PABilinearFormExtension::MultInternal(const Vector &x, Vector &y,
       if (iSz)
       {
          Array<Array<int>*> &elem_markers = *a->GetDBFI_Marker();
-         auto H1elem_restrict =
-            dynamic_cast<const ElementRestriction*>(elem_restrict);
-         if (H1elem_restrict && useAbs)
+         if (useAbs)
          {
-            H1elem_restrict->AbsMult(x, localX);
+            elem_restrict->AbsMult(x, localX);
          }
          else
          {
@@ -572,9 +571,9 @@ void PABilinearFormExtension::MultInternal(const Vector &x, Vector &y,
             AddMultWithMarkers(*integrators[i], localX, elem_markers[i],
                                *elem_attributes, false, localY, useAbs);
          }
-         if (H1elem_restrict && useAbs)
+         if (useAbs)
          {
-            H1elem_restrict->AbsMultTranspose(localY, y);
+            elem_restrict->AbsMultTranspose(localY, y);
          }
          else
          {
@@ -778,31 +777,6 @@ void PABilinearFormExtension::MultTranspose(const Vector &x, Vector &y) const
    }
 }
 
-// Compute kernels for PABilinearFormExtension::AddMultWithMarkers.
-// Cannot be in member function with non-public visibility.
-static void AddWithMarkers_(
-   const int ne,
-   const int nd,
-   const Vector &x,
-   const Array<int> &markers,
-   const Array<int> &attributes,
-   Vector &y)
-{
-   const auto d_x = Reshape(x.Read(), nd, ne);
-   const auto d_m = Reshape(markers.Read(), markers.Size());
-   const auto d_attr = Reshape(attributes.Read(), ne);
-   auto d_y = Reshape(y.ReadWrite(), nd, ne);
-   mfem::forall(ne, [=] MFEM_HOST_DEVICE (int e)
-   {
-      const int attr = d_attr[e];
-      if (attr <= 0 || d_m[attr - 1] == 0) { return; }
-      for (int i = 0; i < nd; ++i)
-      {
-         d_y(i, e) += d_x(i, e);
-      }
-   });
-}
-
 void PABilinearFormExtension::AddMultNormalDerivativesWithMarkers(
    const BilinearFormIntegrator &integ,
    const Vector &x,
@@ -972,7 +946,7 @@ void EABilinearFormExtension::Assemble()
          else
          {
             ea_data_tmp.SetSize(ea_data_bdr.Size());
-            bdr_integs[i]->AssembleEABoundary(*a->FESpace(), ea_data_tmp, add);
+            bdr_integs[i]->AssembleEABoundary(*a->FESpace(), ea_data_tmp, false);
             add_with_markers(ea_data_tmp, ea_data_bdr, nf_bdr, *markers,
                              *bdr_face_attributes, add);
          }
@@ -1021,7 +995,7 @@ void EABilinearFormExtension::Assemble()
             ea_data_tmp.SetSize(ea_data_bdr.Size());
             bdr_face_integs[i]->AssembleEABoundaryFaces(*a->FESpace(),
                                                         ea_data_tmp,
-                                                        add);
+                                                        false);
             add_with_markers(ea_data_tmp, ea_data_bdr, nf_bdr, *markers,
                              *bdr_face_attributes, add);
          }
@@ -1044,9 +1018,6 @@ void EABilinearFormExtension::MultInternal(const Vector &x, Vector &y,
                                            const bool useTranspose,
                                            const bool useAbs) const
 {
-   auto elemRest = dynamic_cast<const ElementRestriction*>(elem_restrict);
-   MFEM_ASSERT(useAbs?(elemRest!=nullptr):true,
-               "elem_restrict is not ElementRestriction*!")
    // Apply the Element Restriction
    const bool useRestrict = !DeviceCanUseCeed() && elem_restrict;
    if (!useRestrict)
@@ -1056,7 +1027,7 @@ void EABilinearFormExtension::MultInternal(const Vector &x, Vector &y,
    }
    else if (useAbs)
    {
-      elemRest->AbsMult(x, localX);
+      elem_restrict->AbsMult(x, localX);
       localY = 0.0;
    }
    else
@@ -1109,7 +1080,7 @@ void EABilinearFormExtension::MultInternal(const Vector &x, Vector &y,
       {
          if (useAbs)
          {
-            elemRest->AbsMultTranspose(localY, y);
+            elem_restrict->AbsMultTranspose(localY, y);
          }
          else
          {
@@ -1937,16 +1908,7 @@ void PAMixedBilinearFormExtension::AssembleDiagonal_ADAt(const Vector &D,
 
    if (elem_restrict_trial)
    {
-      const ElementRestriction* H1elem_restrict_trial =
-         dynamic_cast<const ElementRestriction*>(elem_restrict_trial);
-      if (H1elem_restrict_trial)
-      {
-         H1elem_restrict_trial->AbsMult(D, localTrial);
-      }
-      else
-      {
-         elem_restrict_trial->Mult(D, localTrial);
-      }
+      elem_restrict_trial->AbsMult(D, localTrial);
    }
 
    if (elem_restrict_test)
@@ -1963,16 +1925,7 @@ void PAMixedBilinearFormExtension::AssembleDiagonal_ADAt(const Vector &D,
             integrators[i]->AssembleDiagonalPA_ADAt(D, localTest);
          }
       }
-      const ElementRestriction* H1elem_restrict_test =
-         dynamic_cast<const ElementRestriction*>(elem_restrict_test);
-      if (H1elem_restrict_test)
-      {
-         H1elem_restrict_test->AbsMultTranspose(localTest, diag);
-      }
-      else
-      {
-         elem_restrict_test->MultTranspose(localTest, diag);
-      }
+      elem_restrict_test->AbsMultTranspose(localTest, diag);
    }
    else
    {

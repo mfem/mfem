@@ -140,6 +140,16 @@ static PetscErrorCode MakeShellPCWithFactory(PC,
 #endif
 #endif
 
+#if defined(_USE_DEVICE)
+// Return true if memory of type mt is compatible with the device vectors and
+// matrices of PETSc on all systems: all the memory types of MemoryClass::DEVICE
+// (including the Umpire ones), except DEVICE_DEBUG, which is host memory.
+static bool __mfem_IsPetscDeviceCompatibleMemory(mfem::MemoryType mt)
+{
+   return mfem::IsDeviceMemory(mt) && mt != mfem::MemoryType::DEVICE_DEBUG;
+}
+#endif
+
 #if defined(PETSC_HAVE_DEVICE)
 static PetscErrorCode __mfem_VecSetOffloadMask(Vec,PetscOffloadMask);
 #endif
@@ -396,15 +406,13 @@ void PetscParVector::SetVecType_()
    MFEM_VERIFY(x,"Missing Vec");
    ierr = VecGetType(x,&vectype); PCHKERRQ(x,ierr);
 #if defined(_USE_DEVICE)
-   switch (Device::GetDeviceMemoryType())
+   if (__mfem_IsPetscDeviceCompatibleMemory(Device::GetDeviceMemoryType()))
    {
-      case MemoryType::DEVICE:
-      case MemoryType::MANAGED:
-         ierr = VecSetType(x,PETSC_VECDEVICE); PCHKERRQ(x,ierr);
-         break;
-      default:
-         ierr = VecSetType(x,VECSTANDARD); PCHKERRQ(x,ierr);
-         break;
+      ierr = VecSetType(x,PETSC_VECDEVICE); PCHKERRQ(x,ierr);
+   }
+   else
+   {
+      ierr = VecSetType(x,VECSTANDARD); PCHKERRQ(x,ierr);
    }
 #else
    if (!vectype)
@@ -1382,7 +1390,7 @@ void PetscParMatrix::MakeWrapper(MPI_Comm comm, const Operator* op, Mat *A)
 #endif
 #if defined(_USE_DEVICE)
    MemoryType mt = GetMemoryType(op->GetMemoryClass());
-   if (mt == MemoryType::DEVICE || mt == MemoryType::MANAGED)
+   if (__mfem_IsPetscDeviceCompatibleMemory(mt))
    {
       ierr = MatShellSetVecType(*A,PETSC_VECDEVICE); PCHKERRQ(A,ierr);
       ierr = MatBindToCPU(*A,PETSC_FALSE); PCHKERRQ(A,ierr);
@@ -3525,14 +3533,17 @@ void PetscBDDCSolver::BDDCSolverConstructor(const PetscBDDCSolverParams &opts)
                PetscScalar *larray;
 
                ierr = VecGetArrayRead(pvec_coords,&garray); CCHKERRQ(PETSC_COMM_SELF,ierr);
+               // Intel LLVM complains if we pass the const 'garray', so we pass
+               // in 'ga_mut':
+               PetscScalar *ga_mut = const_cast<PetscScalar *>(garray);
                ierr = VecGetArray(lvec_coords,&larray); CCHKERRQ(PETSC_COMM_SELF,ierr);
 #if PETSC_VERSION_LT(3,15,0)
-               ierr = PetscSFBcastBegin(sf,MPIU_SCALAR,garray,larray); CCHKERRQ(comm,ierr);
-               ierr = PetscSFBcastEnd(sf,MPIU_SCALAR,garray,larray); CCHKERRQ(comm,ierr);
+               ierr = PetscSFBcastBegin(sf,MPIU_SCALAR,ga_mut,larray); CCHKERRQ(comm,ierr);
+               ierr = PetscSFBcastEnd(sf,MPIU_SCALAR,ga_mut,larray); CCHKERRQ(comm,ierr);
 #else
-               ierr = PetscSFBcastBegin(sf,MPIU_SCALAR,garray,larray,MPI_REPLACE);
+               ierr = PetscSFBcastBegin(sf,MPIU_SCALAR,ga_mut,larray,MPI_REPLACE);
                CCHKERRQ(comm,ierr);
-               ierr = PetscSFBcastEnd(sf,MPIU_SCALAR,garray,larray,MPI_REPLACE);
+               ierr = PetscSFBcastEnd(sf,MPIU_SCALAR,ga_mut,larray,MPI_REPLACE);
                CCHKERRQ(comm,ierr);
 #endif
                ierr = VecRestoreArrayRead(pvec_coords,&garray); CCHKERRQ(PETSC_COMM_SELF,ierr);

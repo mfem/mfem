@@ -284,13 +284,13 @@ void PANonlinearFormExtension::Gradient::AssembleDiagonal(Vector &diag) const
    ext.ye = 0.0;
    ext.AddDomain([](const NonlinearFormIntegrator &di, Vector &out)
    { di.AssembleGradDiagonalPA(out); }, ext.ye);
-   ext.elemR->MultTranspose(ext.ye, diag);
+   ext.elemR->AbsMultTranspose(ext.ye, diag);
 
    if (!ext.bdrR) { return; }
    ext.bdr_ye = 0.0;
    ext.AddBdr([](const NonlinearFormIntegrator &bi, Vector &out)
    { bi.AssembleGradDiagonalPA(out); }, ext.bdr_ye);
-   ext.bdrR->AddMultTranspose(ext.bdr_ye, diag);
+   ext.bdrR->AddAbsMultTranspose(ext.bdr_ye, diag);
 }
 
 void PANonlinearFormExtension::Gradient::Update()

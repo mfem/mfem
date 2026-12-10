@@ -148,7 +148,7 @@ void TMOP_AssembleGradPA_AdaptLim_2D(const int NE,
       kernels::internal::LoadMatrix(D1D, Q1D, B, sB_q);
 
       // Compute the physical Jacobian at DOF nodes.
-      kernels::internal::vd_regs2d_t<2, 2, MD1> r_X, r_J;
+      kernels::internal::m_regs2d_t<2, 2, MD1> r_X, r_J;
       kernels::internal::LoadDofs2d(e, D1D, X, r_X);
       kernels::internal::Grad2d(D1D, D1D, smem.d, sB_nodes, sG_nodes, r_X, r_J);
 
@@ -167,7 +167,7 @@ void TMOP_AssembleGradPA_AdaptLim_2D(const int NE,
       kernels::internal::s_regs2d_t<MQ1> r0, r1;
 
       // Precompute the inverse of the physical Jacobian.
-      kernels::internal::vd_regs2d_t<2, 2, MD1> Jpr_inv;
+      kernels::internal::m_regs2d_t<2, 2, MD1> Jpr_inv;
       MFEM_FOREACH_THREAD_DIRECT(dy, y, D1D)
       {
          MFEM_FOREACH_THREAD_DIRECT(dx, x, D1D)
@@ -287,8 +287,8 @@ void TMOP_AssembleGradPA_AdaptLim_2D(const int NE,
    });
 }
 
-MFEM_TMOP_MDQ_REGISTER(TMOPAssembleGradCoef2D, TMOP_AssembleGradPA_C0_2D);
-MFEM_TMOP_MDQ_SPECIALIZE(TMOPAssembleGradCoef2D);
+MFEM_TMOP_MDQ_REGISTER(TMOPAssembleGradCoef2D, TMOP_AssembleGradPA_C0_2D)
+MFEM_TMOP_MDQ_SPECIALIZE(TMOPAssembleGradCoef2D)
 
 void TMOP_Integrator::AssembleGradPA_C0_2D(const Vector &x) const
 {
@@ -318,8 +318,8 @@ void TMOP_Integrator::AssembleGradPA_C0_2D(const Vector &x) const
 }
 
 MFEM_TMOP_MDQ_REGISTER(TMOPAssembleGradAdaptLim2D,
-                       TMOP_AssembleGradPA_AdaptLim_2D);
-MFEM_TMOP_MDQ_SPECIALIZE(TMOPAssembleGradAdaptLim2D);
+                       TMOP_AssembleGradPA_AdaptLim_2D)
+MFEM_TMOP_MDQ_SPECIALIZE(TMOPAssembleGradAdaptLim2D)
 
 void TMOP_Integrator::AssembleGradPA_AdaptLim_2D(const Vector &x) const
 {
