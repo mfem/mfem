@@ -82,7 +82,7 @@ public:
 /** @brief Adapt a linear Operator to single-block MultiVector inputs.
 
     MultMV() applies the wrapped operator to the only block; GetGradientMV()
-    returns the wrapped operator. This can represent the gradient x -> A x of
+    returns this operator, so that the result also supports MultMV(). This can represent the gradient x -> A x of
     a quadratic functional 1/2 x^T A x with symmetric A. */
 class LinearMVOperator : public Operator
 {
@@ -121,8 +121,9 @@ public:
 
    /// Return a borrowed reference to the wrapped operator; ignore the input.
    Operator &GetGradient(const Vector &) const override { return *op; }
-   /// Return a borrowed reference to the wrapped operator; ignore the input.
-   Operator &GetGradientMV(const MultiVector &) const override { return *op; }
+   /// Return this operator, which is its own derivative; ignore the input.
+   Operator &GetGradientMV(const MultiVector &) const override
+   { return const_cast<LinearMVOperator &>(*this); }
 };
 
 /** @brief Functional defined by a callable and an optional gradient operator.
