@@ -186,16 +186,17 @@ void OptimizationProblem::UpdateFieldSize(int field_id, int new_size,
 {
    finalized = false;
    const int n_ess = new_ess_dofs.Size();
-   MFEM_VERIFY(n_ess == 0
-               || (new_ess_dofs.Min() >= 0 && new_ess_dofs.Max() < new_size),
-               "Essential dofs must be in the range [0, " << new_size << ").");
-   // scatter/gather of essential dofs rely on this
    const int *ess = new_ess_dofs.HostRead();
+#ifdef MFEM_DEBUG
+   // scatter/gather of essential dofs rely on this
    for (int i = 1; i < n_ess; i++)
    {
-      MFEM_VERIFY(ess[i-1] < ess[i],
+      MFEM_ASSERT(ess[i-1] < ess[i],
                   "Essential dofs must be sorted in ascending order and unique.");
    }
+#endif
+   MFEM_VERIFY(n_ess == 0 || (ess[0] >= 0 && ess[n_ess-1] < new_size),
+               "Essential dofs must be in the range [0, " << new_size << ").");
    UpdateFieldSize(field_id, new_size);
    field_ess_dofs[field_id] = ShareOrCopy(new_ess_dofs, copy_ess);
 }
