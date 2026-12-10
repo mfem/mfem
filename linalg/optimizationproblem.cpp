@@ -247,6 +247,9 @@ void OptimizationProblem::Finalize()
    constraint_ids.SetSize(n_funcs);
    lower.SetSize(n_funcs);
    upper.SetSize(n_funcs);
+   // filled on the host below
+   lower.HostWrite();
+   upper.HostWrite();
    num_eq = 0;
    int num_ineq = 0;
    obj_id = -1;
