@@ -11,44 +11,386 @@
 
 #include "doperator.hpp"
 
+#include <algorithm>
+
 #ifdef MFEM_USE_MPI
 
 using namespace mfem;
 using namespace mfem::future;
 
-void DifferentiableOperator::SetParameters(std::vector<Vector *> p) const
+namespace
 {
-   MFEM_ASSERT(parameters.size() == p.size(),
-               "number of parameters doesn't match descriptors");
-   for (size_t i = 0; i < parameters.size(); i++)
+int GetTotalVSize(const std::vector<FieldDescriptor> &fds, bool lvector_mode)
+{
+   int size = 0;
+   for (const auto &fd : fds)
    {
-      p[i]->Read();
-      parameters_l[i] = *p[i];
+      size += lvector_mode ? mfem::future::GetVSize(fd)
+              : mfem::future::GetTrueVSize(fd);
    }
+   return size;
+}
+
+template <typename map_t>
+const typename map_t::mapped_type &FindOrDefault(
+   const map_t &map, const typename map_t::key_type &id,
+   const typename map_t::mapped_type &fallback)
+{
+   const auto it = map.find(id);
+   return it == map.end() ? fallback : it->second;
+}
+
+/// The integrators of every entity type and the output fields of the
+/// derivatives keyed by @a key_t, see detail::OperatorCallbacks.
+template <typename key_t>
+struct DerivativeCallbackSet
+{
+   const future::detail::OperatorIntegrators &domain_integrators;
+   const future::detail::OperatorIntegrators &boundary_integrators;
+   const std::shared_ptr<future::detail::QpCachePool> &qp_cache_pool;
+   const DerivativeMap<key_t, FieldDescriptor> &outfds;
+};
+
+/// The id of the field a derivative is applied to.
+size_t DirectionId(size_t derivative_id) { return derivative_id; }
+
+size_t DirectionId(const second_derivative_key_t &key) { return key.second; }
+
+/// Build the DerivativeOperator of the derivative @a key in the direction
+/// of the field DirectionId(@a key), at the state @a x, or without a state
+/// if @a x is null.
+template <typename key_t, typename vector_t>
+std::shared_ptr<DerivativeOperator> MakeDerivativeOperator(
+   const key_t &key,
+   const vector_t *x,
+   const std::vector<FieldDescriptor> &infds,
+   const std::vector<FieldDescriptor> &default_outfds,
+   const DerivativeCallbackSet<key_t> &callbacks,
+   bool use_cached_setup,
+   bool lvector_mode,
+   bool functional_gradient = false)
+{
+   const size_t dfidx = FindIdx(DirectionId(key), infds);
+   MFEM_VERIFY(dfidx != SIZE_MAX,
+               "can't differentiate in the direction of field id "
+               << DirectionId(key) << ", it is not an input field");
+   const auto &doutfds = FindOrDefault(callbacks.outfds, key, default_outfds);
+   const int height = GetTotalVSize(doutfds, lvector_mode);
+   const int width = GetTotalVSize({infds[dfidx]}, lvector_mode);
+   if (x == nullptr)
+   {
+      return std::make_shared<DerivativeOperator>(
+                height, width,
+                callbacks.domain_integrators, callbacks.boundary_integrators,
+                callbacks.qp_cache_pool, key, doutfds == default_outfds,
+                infds[dfidx], infds, doutfds, lvector_mode,
+                functional_gradient, use_cached_setup);
+   }
+   return std::make_shared<DerivativeOperator>(
+             height, width,
+             callbacks.domain_integrators, callbacks.boundary_integrators,
+             callbacks.qp_cache_pool, key, doutfds == default_outfds,
+             infds[dfidx], *x, infds, doutfds, lvector_mode,
+             functional_gradient, use_cached_setup);
+}
 }
 
 DifferentiableOperator::DifferentiableOperator(
-   const std::vector<FieldDescriptor> &solutions,
-   const std::vector<FieldDescriptor> &parameters,
+   const std::vector<FieldDescriptor> &infds,
+   const std::vector<FieldDescriptor> &outfds,
    const ParMesh &mesh) :
+   Operator(),
    mesh(mesh),
-   solutions(solutions),
-   parameters(parameters)
+   infds(infds),
+   outfds(outfds),
+   domain_integrators(
+      detail::MakeEntityIntegrators<Entity::Element, detail::OperatorCallbacks>(
+         infds.size(), outfds.size())),
+   boundary_integrators(
+      detail::MakeEntityIntegrators<Entity::BoundaryElement,
+      detail::OperatorCallbacks>(infds.size(), outfds.size()))
 {
-   fields.resize(solutions.size() + parameters.size());
-   fields_e.resize(fields.size());
-   solutions_l.resize(solutions.size());
-   parameters_l.resize(parameters.size());
+   unionfds.clear();
+   unionfds.insert(unionfds.end(), infds.begin(), infds.end());
+   unionfds.insert(unionfds.end(), outfds.begin(), outfds.end());
+   std::sort(unionfds.begin(), unionfds.end());
+   auto last = std::unique(unionfds.begin(), unionfds.end());
+   unionfds.erase(last, unionfds.end());
 
-   for (size_t i = 0; i < solutions.size(); i++)
+   infields_l.resize(infds.size());
+   for (size_t i = 0; i < infds.size(); i++)
    {
-      fields[i] = solutions[i];
+      infields_l[i] = new Vector(GetVSize(infds[i]));
+      infields_l[i]->UseDevice(true);
+   }
+}
+
+void DifferentiableOperator::SetMultLevel(MultLevel level)
+{
+   mult_level = level;
+}
+
+void DifferentiableOperator::Mult(const Vector &x, Vector &y) const
+{
+   MFEM_ASSERT(HasCallbacks(&detail::OperatorCallbacks::actions),
+               "no integrators have been set");
+
+   MFEM_ASSERT(dynamic_cast<const BlockVector*>(&x),
+               "x needs to be a BlockVector");
+
+   MFEM_ASSERT(dynamic_cast<const BlockVector*>(&y),
+               "y needs to be a BlockVector");
+
+   const auto &bx = static_cast<const BlockVector &>(x);
+   auto &by = static_cast<BlockVector &>(y);
+
+   Mult(bx, by);
+}
+
+void DifferentiableOperator::DisableTensorProductStructure(bool disable)
+{
+   use_tensor_product_structure = !disable;
+}
+
+std::shared_ptr<DerivativeOperator> DifferentiableOperator::GetDerivative(
+   size_t derivative_id, const Vector &x)
+{
+   return MakeDerivativeOperator(
+             derivative_id, &x, infds, outfds,
+             DerivativeCallbackSet<size_t>
+   {
+      domain_integrators, boundary_integrators, qp_cache_pool,
+      derivative_outfds
+   },
+   false,
+   mult_level == MultLevel::LVECTOR,
+   IsFunctionalDerivative(derivative_id));
+}
+
+std::shared_ptr<DerivativeOperator> DifferentiableOperator::GetDerivative(
+   size_t derivative_id, const MultiVector &x, const bool use_cached_setup)
+{
+   return MakeDerivativeOperator(
+             derivative_id, &x, infds, outfds,
+             DerivativeCallbackSet<size_t>
+   {
+      domain_integrators, boundary_integrators, qp_cache_pool,
+      derivative_outfds
+   },
+   use_cached_setup,
+   mult_level == MultLevel::LVECTOR,
+   IsFunctionalDerivative(derivative_id));
+}
+
+std::shared_ptr<DerivativeOperator> DifferentiableOperator::GetDerivative(
+   size_t derivative_id)
+{
+   MFEM_ASSERT(HasFunctionalIntegrator(),
+               "stateless GetDerivative is available only for functionals");
+
+   const size_t dfidx = FindIdx(derivative_id, infds);
+   MFEM_VERIFY(dfidx != SIZE_MAX,
+               "can't differentiate with respect to field id "
+               << derivative_id << ", it is not an input field");
+   const auto &doutfds =
+      FindOrDefault(derivative_outfds, derivative_id, outfds);
+
+   return std::make_shared<DerivativeOperator>(
+             GetTotalVSize(doutfds, mult_level == MultLevel::LVECTOR),
+             GetTotalVSize({infds[dfidx]}, mult_level == MultLevel::LVECTOR),
+             domain_integrators,
+             boundary_integrators,
+             qp_cache_pool,
+             derivative_id,
+             doutfds == outfds,
+             infds,
+             doutfds,
+             mult_level == MultLevel::LVECTOR);
+}
+
+std::shared_ptr<DerivativeOperator> DifferentiableOperator::GetSecondDerivative(
+   size_t derivative_id, const Vector &x)
+{
+   return GetSecondDerivative(derivative_id, derivative_id, x);
+}
+
+std::shared_ptr<DerivativeOperator> DifferentiableOperator::GetSecondDerivative(
+   size_t gradient_id, size_t direction_id, const Vector &x)
+{
+   MFEM_ASSERT(HasFunctionalIntegrator(),
+               "second derivatives are available only for functionals");
+
+   return MakeDerivativeOperator(
+             second_derivative_key_t{gradient_id, direction_id}, &x,
+             infds, outfds,
+             DerivativeCallbackSet<second_derivative_key_t>
+   {
+      domain_integrators, boundary_integrators, qp_cache_pool,
+      second_derivative_outfds
+   },
+   false,
+   mult_level == MultLevel::LVECTOR);
+}
+
+std::shared_ptr<DerivativeOperator> DifferentiableOperator::GetSecondDerivative(
+   size_t derivative_id, const MultiVector &x, const bool use_cached_setup)
+{
+   return GetSecondDerivative(derivative_id, derivative_id, x, use_cached_setup);
+}
+
+std::shared_ptr<DerivativeOperator> DifferentiableOperator::GetSecondDerivative(
+   size_t gradient_id, size_t direction_id, const MultiVector &x,
+   const bool use_cached_setup)
+{
+   MFEM_ASSERT(HasFunctionalIntegrator(),
+               "second derivatives are available only for functionals");
+
+   return MakeDerivativeOperator(
+             second_derivative_key_t{gradient_id, direction_id}, &x,
+             infds, outfds,
+             DerivativeCallbackSet<second_derivative_key_t>
+   {
+      domain_integrators, boundary_integrators, qp_cache_pool,
+      second_derivative_outfds
+   },
+   use_cached_setup,
+   mult_level == MultLevel::LVECTOR);
+}
+
+void DifferentiableOperator::GetDerivatives(
+   const size_t *derivative_ids, const size_t n, const MultiVector &x,
+   const bool use_cached_setup,
+   std::shared_ptr<DerivativeOperator> *derivatives)
+{
+   // Matrix-free: the same as GetDerivative() for each ID, as the direct
+   // actions need the state of each derivative.
+   if (!use_cached_setup)
+   {
+      for (size_t i = 0; i < n; i++)
+      {
+         derivatives[i] = GetDerivative(derivative_ids[i], x, false);
+      }
+      return;
    }
 
-   for (size_t i = 0; i < parameters.size(); i++)
+   // Cached: the derivatives get no state, their caches are filled together.
+   const MultiVector *no_state = nullptr;
+   const DerivativeCallbackSet<size_t> callbacks
    {
-      fields[i + solutions.size()] = parameters[i];
+      domain_integrators, boundary_integrators, qp_cache_pool,
+      derivative_outfds
+   };
+
+   // Build the derivatives, without setting them up yet.
+   for (size_t i = 0; i < n; i++)
+   {
+      derivatives[i] = MakeDerivativeOperator(
+                          derivative_ids[i], no_state, infds, outfds,
+                          callbacks, true,
+                          mult_level == MultLevel::LVECTOR,
+                          IsFunctionalDerivative(derivative_ids[i]));
    }
+
+   // Fill the caches of all of them at once.
+   EnsureQpCaches(derivatives, n, x);
+}
+
+void DifferentiableOperator::GetSecondDerivatives(
+   const second_derivative_key_t *keys, const size_t n, const MultiVector &x,
+   const bool use_cached_setup,
+   std::shared_ptr<DerivativeOperator> *derivatives)
+{
+   // Matrix-free: the same as GetSecondDerivative() for each block, as the
+   // direct actions need the state of each derivative.
+   if (!use_cached_setup)
+   {
+      for (size_t i = 0; i < n; i++)
+      {
+         derivatives[i] =
+            GetSecondDerivative(keys[i].first, keys[i].second, x, false);
+      }
+      return;
+   }
+
+   MFEM_ASSERT(HasFunctionalIntegrator(),
+               "second derivatives are available only for functionals");
+
+   // Cached: the derivatives get no state, their caches are filled together.
+   const MultiVector *no_state = nullptr;
+   const DerivativeCallbackSet<second_derivative_key_t> callbacks
+   {
+      domain_integrators, boundary_integrators, qp_cache_pool,
+      second_derivative_outfds
+   };
+
+   // Build the derivatives, without setting them up yet.
+   for (size_t i = 0; i < n; i++)
+   {
+      derivatives[i] = MakeDerivativeOperator(
+                          keys[i], no_state, infds, outfds, callbacks, true,
+                          mult_level == MultLevel::LVECTOR);
+   }
+
+   // Fill the caches of all of them at once.
+   EnsureQpCaches(derivatives, n, x);
+}
+
+void DifferentiableOperator::EnsureQpCaches(
+   const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
+   const MultiVector &x)
+{
+   const bool lvector_mode = mult_level == MultLevel::LVECTOR;
+
+   // Prolong the state once.
+   prolongation(infds, x, infields_l, lvector_mode);
+
+   // Restrict it once per entity type, on first use.
+   std::array<bool, 2> restricted {};
+
+   // Take the caches of each derivative and run its setups.
+   for (size_t i = 0; i < n; i++)
+   {
+      const auto &d = derivatives[i];
+      for (auto *k : d->AllIntegrators())
+      {
+         if (k->callbacks.setup.empty()) { continue; }
+         // The entity type of k, in the order of AllIntegrators().
+         const size_t t = (k == &d->domain_integrators) ? 0 : 1;
+         auto &ev = AllIntegrators()[t]->ev;
+         if (!restricted[t])
+         {
+            ev.RestrictInputs(infds, infields_l);
+            restricted[t] = true;
+         }
+         for (size_t slot : k->callbacks.cache_slots)
+         {
+            qp_cache_pool->Take(slot, d->qp_caches[slot]);
+         }
+         for (const auto &setup_callback : k->callbacks.setup)
+         {
+            setup_callback(ev.in_e, d->qp_caches);
+         }
+      }
+      d->qp_cache_filled = true;
+   }
+
+   // Under LVECTOR, sync the user's state the L-vectors alias.
+   if (lvector_mode) { detail::SyncLVectorAliasMemory(x, infields_l); }
+}
+
+bool DifferentiableOperator::HasSecondDerivative(size_t gradient_id,
+                                                 size_t direction_id) const
+{
+   const second_derivative_key_t derivative_key{gradient_id, direction_id};
+   for (const auto *k : AllIntegrators())
+   {
+      if (detail::FindNonEmpty(k->callbacks.second_derivative_kernels,
+                               derivative_key))
+      {
+         return true;
+      }
+   }
+   return false;
 }
 
 
