@@ -1194,15 +1194,15 @@ public:
       // Every functional integrator registers its gradient as an action,
       // whatever kernels were requested, so there is no kernel to check.
       // The action ignores the direction.
-      ApplyActions(nullptr, daction_l);
       if (lvector_mode)
       {
-         g = *daction_l[0];
+         // Apply transposed restriction straight into g.
+         MultiVector g_l(g);
+         ApplyActions(nullptr, g_l);
+         return;
       }
-      else
-      {
-         prolongation_transpose(outfds[0], *daction_l[0], g);
-      }
+      ApplyActions(nullptr, daction_l);
+      prolongation_transpose(outfds[0], *daction_l[0], g);
    }
 
    /// @brief Assemble the diagonal of one row block of the derivative

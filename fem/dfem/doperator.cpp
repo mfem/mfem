@@ -587,11 +587,18 @@ void DifferentiableOperator::Assemble(
    for (size_t i = 0; i < n; i++)
    {
       const DerivativeOperator &d = *derivatives[i];
+      if (d.lvector_mode)
+      {
+         MultiVector g_l(*g[i]);
+         detail::TransposeOutputs(d.AllIntegrators(),
+                                  &detail::DerivativeCallbacks::actions,
+                                  d.outfds, g_l);
+         continue;
+      }
       detail::TransposeOutputs(d.AllIntegrators(),
                                &detail::DerivativeCallbacks::actions,
                                d.outfds, d.daction_l);
-      prolongation_transpose(d.outfds[0], *d.daction_l[0], *g[i],
-                             d.lvector_mode);
+      prolongation_transpose(d.outfds[0], *d.daction_l[0], *g[i]);
    }
 }
 
