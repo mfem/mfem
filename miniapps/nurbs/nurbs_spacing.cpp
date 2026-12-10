@@ -17,7 +17,6 @@
 //
 // Sample runs:  nurbs_spacing -ex 1
 //               nurbs_spacing -ex 2
-//               nurbs_spacing -m ../../data/nc3-nurbs.mesh
 //
 // Description:  This miniapp inputs a NURBS mesh and modifies its control points
 //               (degrees of freedom) so that the relative physical element
@@ -68,6 +67,7 @@ int main(int argc, char *argv[])
    }
    args.PrintOptions(cout);
 
+   MFEM_VERIFY(0 <= example && example < 3, "Invalid example");
    const ExampleMesh example_type = static_cast<ExampleMesh>(example);
 
    Mesh *mesh;
