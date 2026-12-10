@@ -106,47 +106,6 @@ void SubMultiVector(MultiVector &X, const Array<int> &ids,
    }
 }
 
-/** @brief Internal host-only scatter into the nonessential entries of @a x.
-
-    Preserve essential entries. @a ess_dofs must be sorted, unique indices into
-    pre-sized @a x. @a xsub must have x.Size() - ess_dofs.Size() entries. */
-void ScatterVector(const Vector &xsub, const Array<int> &ess_dofs, Vector &x)
-{
-   if (ess_dofs.Size() == 0) { x = xsub; return; }
-   const real_t *xsub_data = xsub.HostRead();
-   // essential entries of x are kept, so read-write, not write-only
-   real_t *x_data = x.HostReadWrite();
-   const int* ess = ess_dofs.HostRead();
-   int sub_i = 0;
-   for (int i=0; i<ess_dofs.Size() + 1; i++)
-   {
-      int start = (i == 0) ? 0 : ess[i-1] + 1;
-      int end = (i == ess_dofs.Size()) ? x.Size() : ess[i];
-      MFEM_ASSERT(start <= end, "Essential dofs must be sorted in ascending order.");
-      for (int j=start; j<end; j++) { x_data[j] = xsub_data[sub_i++]; }
-   }
-}
-
-/** @brief Internal host-only gather of nonessential @a x entries into @a xsub.
-
-    @a ess_dofs contains sorted, unique indices into @a x. @a xsub must
-    be pre-sized to x.Size() - ess_dofs.Size() entries. */
-void GatherVector(const Vector &x, const Array<int> &ess_dofs, Vector &xsub)
-{
-   if (ess_dofs.Size() == 0) { xsub = x; return; }
-   const real_t *x_data = x.HostRead();
-   real_t *xsub_data = xsub.HostWrite();
-   const int* ess = ess_dofs.HostRead();
-   int sub_i = 0;
-   for (int i=0; i<ess_dofs.Size() + 1; i++)
-   {
-      int start = (i == 0) ? 0 : ess[i-1] + 1;
-      int end = (i == ess_dofs.Size()) ? x.Size() : ess[i];
-      MFEM_ASSERT(start <= end, "Essential dofs must be sorted in ascending order.");
-      for (int j=start; j<end; j++) { xsub_data[sub_i++] = x_data[j]; }
-   }
-}
-
 } // anonymous namespace
 
 int OptimizationProblem::RegisterField(int size)
@@ -188,7 +147,7 @@ void OptimizationProblem::UpdateFieldSize(int field_id, int new_size,
    const int n_ess = new_ess_dofs.Size();
    const int *ess = new_ess_dofs.HostRead();
 #ifdef MFEM_DEBUG
-   // scatter/gather of essential dofs rely on this
+   // SubOptimizationProblem relies on this to list the remaining dofs
    for (int i = 1; i < n_ess; i++)
    {
       MFEM_ASSERT(ess[i-1] < ess[i],
@@ -483,6 +442,7 @@ SubOptimizationProblem::SubOptimizationProblem(const OptimizationProblem
    // active fields
    sub_field_ids.SetSize(np);
    sub_field_ids = -1;
+   free_dofs.resize(np);
    for (int s = 0; s < parent_field_ids.Size(); s++)
    {
       const int p = parent_field_ids[s];
@@ -495,12 +455,22 @@ SubOptimizationProblem::SubOptimizationProblem(const OptimizationProblem
       {
          MFEM_VERIFY(X0, "X0 is required to supply values at the removed "
                      "essential dofs of field " << p << ".");
-         RegisterField(parent_field_sizes[p] - ess.Size());
+         // ess is sorted, see UpdateFieldSize()
+         Array<int> &dofs = free_dofs[p];
+         dofs.Reserve(parent_field_sizes[p] - ess.Size());
+         const int *e = ess.HostRead();
+         for (int j = 0, k = 0; j < parent_field_sizes[p]; j++)
+         {
+            if (k < ess.Size() && e[k] == j) { k++; }
+            else { dofs.Append(j); }
+         }
+         dofs.UseDevice(true);
+         RegisterField(dofs.Size());
          if (parent.field_lower_bounds[p])
          {
-            Vector lb(field_sizes[s]), ub(field_sizes[s]);
-            GatherVector(*parent.field_lower_bounds[p], ess, lb);
-            GatherVector(*parent.field_upper_bounds[p], ess, ub);
+            Vector lb, ub;
+            parent.field_lower_bounds[p]->GetSubVector(dofs, lb);
+            parent.field_upper_bounds[p]->GetSubVector(dofs, ub);
             SetFieldBounds(s, lb, ub, true);
          }
       }
@@ -566,7 +536,7 @@ void SubOptimizationProblem::BuildInput(int i, const MultiVector &X,
       else if (IsEssRemoved(p))
       {
          xwork[p] = (*X0)[p]; // values at essential dofs
-         ScatterVector(X[s], *parent_ess_dofs[p], xwork[p]);
+         xwork[p].SetSubVector(free_dofs[p], X[s]);
          Xin.MakeRef(k, std::as_const(xwork[p]));
       }
       else { Xin.MakeRef(k, X[s]); }
@@ -617,7 +587,7 @@ void SubOptimizationProblem::EvalDerivativeCompact(int i, const MultiVector &X,
    {
       const int p = parent_field_ids[sids[c]];
       if (IsEssRemoved(p))
-      { GatherVector(dwork[p], *parent_ess_dofs[p], dfdXin[c]); }
+      { dwork[p].GetSubVector(free_dofs[p], dfdXin[c]); }
    }
 }
 

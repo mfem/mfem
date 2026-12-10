@@ -607,8 +607,7 @@ public:
     Inputs contain only active fields. Inactive inputs are supplied from stored
     parent-field values, and their derivatives are discarded. When essential
     dofs are removed, their stored values are restored for evaluation; gradients
-    and dofwise bounds contain only the remaining dofs. This scatter/gather is
-    host-only.
+    and dofwise bounds contain only the remaining dofs.
 
     @note Do not add fields or functionals or resize fields after construction.
     Nested reductions with frozen fields or removed essential dofs are not
@@ -623,6 +622,8 @@ class SubOptimizationProblem : public OptimizationProblem
    Array<int> parent_field_sizes;
    /// Shared or borrowed essential-dof arrays for the parent fields.
    std::vector<std::shared_ptr<const Array<int>>> parent_ess_dofs;
+   /// Remaining dofs of each parent field with removed essential dofs.
+   std::vector<Array<int>> free_dofs;
    /// Parent field ids in each selected functional's original input order.
    std::vector<Array<int>> parent_input_ids;
    /// Parent-field values, copied or borrowed; may be null if not needed.
