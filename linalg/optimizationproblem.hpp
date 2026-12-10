@@ -21,7 +21,12 @@ namespace mfem
 /** @brief Scalar functional with input split into MultiVector blocks.
 
     Inputs must have the block sizes returned by InputSizes(). Derivative()
-    supplies a gradient operator, rather than the usual Operator Jacobian. */
+    supplies a gradient operator, rather than the usual Operator Jacobian.
+
+    In parallel, the input blocks and the gradient blocks hold the true dofs
+    owned by the calling rank, and Eval() must return the same globally
+    reduced value on every rank. The functional does any communication this
+    requires; OptimizationProblem holds no communicator. */
 class Functional : public Operator
 {
 private:
