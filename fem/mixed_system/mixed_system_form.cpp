@@ -620,6 +620,8 @@ void MixedSystemForm::FormLinearSystem(
       // flux
       if (M_u)
       {
+         // Use temporary vectors, as FormLinearSystem() may reallocate X and B,
+         // which would break the aliases of the blocks
          Vector Xu, Bu;
          M_u->FormLinearSystem(ess_flux_tdof_list, x.GetBlock(0), b.GetBlock(0), opM_u,
                                Xu, Bu, copy_interior);
@@ -693,7 +695,10 @@ void MixedSystemForm::FormLinearSystem(
       // divergence
       if (B)
       {
-         Vector bp(fes_p->GetVSize()), Xu, Bp;
+         // Use temporary vectors, as FormRectangularLinearSystem() may
+         // reallocate X and B, which would break the aliases of the blocks
+         Vector Xu, Bp;
+         Vector bp(fes_p->GetVSize());
          bp = 0.;
 
          B->FormRectangularLinearSystem(ess_flux_tdof_list, ess_pot_tdof_list,
@@ -962,22 +967,8 @@ void MixedSystemForm::RecoverFEMSolution(const Vector &X, const BlockVector &b,
       else
       {
          BlockVector X_b(const_cast<Vector&>(X), offsets);
-         if (M_u)
-         {
-            M_u->RecoverFEMSolution(X_b.GetBlock(0), b.GetBlock(0), x.GetBlock(0));
-         }
-         else
-         {
-            x.GetBlock(0).SyncMemory(X_b.GetBlock(0));
-         }
-         if (M_p)
-         {
-            M_p->RecoverFEMSolution(X_b.GetBlock(1), b.GetBlock(1), x.GetBlock(1));
-         }
-         else
-         {
-            x.GetBlock(1).SyncMemory(X_b.GetBlock(1));
-         }
+         x.GetBlock(0) = X_b.GetBlock(0);
+         x.GetBlock(1) = X_b.GetBlock(1);
       }
    }
    else // non-conforming space
