@@ -237,7 +237,7 @@ bool HiopOptimizationProblem::iterate_callback(int iter,
                               onenorm_pr_, mu, alpha_du, alpha_pr, ls_trials);
 }
 
-HiopNlpOptimizer::HiopNlpOptimizer() : OptimizationSolver(), hiop_problem(NULL)
+HiopNlpOptimizer::HiopNlpOptimizer() : OptimizationSolver()
 {
 #ifdef MFEM_USE_MPI
    // Set in case a serial driver uses a parallel MFEM build.
@@ -254,31 +254,33 @@ HiopNlpOptimizer::HiopNlpOptimizer() : OptimizationSolver(), hiop_problem(NULL)
 
 #ifdef MFEM_USE_MPI
 HiopNlpOptimizer::HiopNlpOptimizer(MPI_Comm comm_)
-   : OptimizationSolver(comm_), hiop_problem(NULL), comm(comm_) { }
+   : OptimizationSolver(comm_), comm(comm_) { }
 #endif
-
-HiopNlpOptimizer::~HiopNlpOptimizer()
-{
-   delete hiop_problem;
-}
 
 void HiopNlpOptimizer::SetOptimizationProblem(const OptimizationProblem &prob)
 {
+   MFEM_VERIFY(prob.IsFinalized(), "OptimizationProblem must be finalized "
+               "before being passed to HiOp.");
    height = width = prob.GetFieldSizes().Sum();
 
-   delete hiop_problem;
-
 #ifdef MFEM_USE_MPI
-   hiop_problem = new HiopOptimizationProblem(comm, prob);
+   hiop_problem = std::make_unique<HiopOptimizationProblem>(comm, prob);
 #else
-   hiop_problem = new HiopOptimizationProblem(prob);
+   hiop_problem = std::make_unique<HiopOptimizationProblem>(prob);
 #endif
+   problem = &prob;
 }
 
 void HiopNlpOptimizer::Mult(const Vector &xt, Vector &x) const
 {
-   MFEM_ASSERT(hiop_problem != NULL,
+   // validity check
+   MFEM_VERIFY(problem != nullptr,
                "Unspecified OptimizationProblem that must be solved.");
+   MFEM_VERIFY(problem->IsFinalized(), "OptimizationProblem must be finalized "
+               "before being passed to HiOp.");
+   MFEM_VERIFY(problem->GetVersion() == hiop_problem->GetVersion(),
+               "OptimizationProblem has changed since being passed to HiOp. "
+               "Call SetOptimizationProblem() again.");
 
    hiop_problem->setStartingPoint(xt);
 

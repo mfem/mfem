@@ -300,6 +300,7 @@ void OptimizationProblem::Finalize()
    func_derivatives.resize(funcs.size());
 
    finalized = true;
+   version++;
 }
 
 const Vector &OptimizationProblem::GetConstraintsLowerBounds() const

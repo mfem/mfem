@@ -298,6 +298,8 @@ class OptimizationProblem
    friend class HiopOptimizationProblem;
 #endif
 protected:
+   /// Version number, incremented each time Finalize() rebuilds the problem.
+   int version = 0;
    /// Sizes of the registered fields, in registration order.
    Array<int> field_sizes;
    /// Shared or borrowed essential-dof arrays; non-null, empty if none.
@@ -450,6 +452,14 @@ public:
    virtual void Finalize();
    /// Return whether Finalize() has been called since the last setup change.
    bool IsFinalized() const { return finalized; }
+   /** @brief Return the problem version, incremented each time Finalize()
+       rebuilds the problem. */
+   int GetVersion() const
+   {
+      MFEM_VERIFY(IsFinalized(),
+                  "OptProblem must be finalized before checking version.");
+      return version;
+   }
 
    /// Return whether the finalized problem has an objective.
    bool HasObjective() const

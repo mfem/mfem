@@ -40,6 +40,8 @@ private:
 
    // Problem info.
    const OptimizationProblem &problem;
+   // Version number of the OptimizationProblem that was passed to this object.
+   int version;
 
    // Local and global number of variables and constraints.
    const hiop::size_type ntdofs_loc, m_total;
@@ -51,6 +53,7 @@ private:
 public:
    HiopOptimizationProblem(const OptimizationProblem &prob)
       : problem(prob),
+        version(prob.GetVersion()),
         ntdofs_loc(prob.GetFieldSizes().Sum()), m_total(prob.GetNumConstraints()),
         ntdofs_glob(ntdofs_loc),
         x_start(NULL)
@@ -66,6 +69,7 @@ public:
                            const OptimizationProblem &prob)
       : comm(comm_),
         problem(prob),
+        version(prob.GetVersion()),
         ntdofs_loc(prob.GetFieldSizes().Sum()), m_total(prob.GetNumConstraints()),
         ntdofs_glob(0),
         x_start(NULL)
@@ -75,6 +79,8 @@ public:
 #endif
 
    void setStartingPoint(const Vector &x0) { x_start = &x0; }
+   /// Return the version number of the OptimizationProblem that was passed to this
+   int GetVersion() const { return version; }
 
    /** Extraction of problem dimensions:
     *  n is the number of variables, m is the number of constraints. */
@@ -242,7 +248,7 @@ public:
 class HiopNlpOptimizer : public OptimizationSolver
 {
 protected:
-   HiopOptimizationProblem *hiop_problem;
+   std::unique_ptr<HiopOptimizationProblem> hiop_problem;
 
 #ifdef MFEM_USE_MPI
    MPI_Comm comm;
@@ -253,7 +259,6 @@ public:
 #ifdef MFEM_USE_MPI
    HiopNlpOptimizer(MPI_Comm comm_);
 #endif
-   ~HiopNlpOptimizer() override;
 
    void SetOptimizationProblem(const OptimizationProblem &prob) override;
 
