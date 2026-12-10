@@ -356,6 +356,11 @@ public:
    /// Release shared data without deleting borrowed objects.
    virtual ~OptimizationProblem() = default;
 
+   /// A subproblem copied into an OptimizationProblem would lose its reduction.
+   OptimizationProblem(const SubOptimizationProblem &) = delete;
+   /// A subproblem copied into an OptimizationProblem would lose its reduction.
+   OptimizationProblem &operator=(const SubOptimizationProblem &) = delete;
+
    /** @brief Register a field of nonnegative @a size with no essential dofs.
        @return The new field id. */
    int RegisterField(int size);
