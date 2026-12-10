@@ -40,6 +40,9 @@ Discretization improvements
 
 Meshing improvements
 --------------------
+- Fixed missing parent shared-DOF sign conversion in parallel ND/RT submesh
+  transfers with nonconforming parent mesh representations.
+
 - Fixed the essential DOFs on interior boundaries of 2D non-conforming meshes
   refined on one side only: on parallel meshes, the edges on the unrefined side
   of essential boundaries were not essential, and on serial meshes, those of

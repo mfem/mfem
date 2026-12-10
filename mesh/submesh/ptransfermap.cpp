@@ -175,18 +175,18 @@ void ParTransferMap::Transfer(const ParGridFunction &src,
       CorrectFaceOrientations(*sub_fes_, src, dst,
                               &sub_to_parent_map_);
 
-      // For NC spaces, GroupCommunicator stores shared ND/RT dofs in a
-      // canonical orientation. Convert the parent vector to that orientation
-      // before reducing it and restore its usual local representation
-      // afterwards. The conforming path is already handled by
-      // CorrectFaceOrientations above.
+      // NC meshes need the shared sign convention for reduction; restore the
+      // parent vector's local representation afterwards. Element dof tables
+      // on conforming meshes already include these signs. LOR spaces can
+      // report Nonconforming() because of their prolongation even though their
+      // mesh and element tables are conforming.
       auto *parent_fes = dst.ParFESpace();
-      if (parent_fes->Nonconforming())
+      if (parent_fes->GetParMesh()->Nonconforming())
       {
          parent_fes->ApplyDofSigns(dst.HostReadWrite());
       }
       CommunicateSharedVdofs(dst);
-      if (parent_fes->Nonconforming())
+      if (parent_fes->GetParMesh()->Nonconforming())
       {
          parent_fes->ApplyDofSigns(dst.HostReadWrite());
       }

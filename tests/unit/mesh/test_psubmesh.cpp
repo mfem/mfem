@@ -936,6 +936,50 @@ TEST_CASE("Non-Contiguous ParSubMesh Transfers", "[Parallel],[SubMesh]")
    delete fec;
 }
 
+TEST_CASE("RT LOR ParSubMesh transfer", "[Parallel],[SubMesh],[LOR]")
+{
+   constexpr int dim = 3;
+   Mesh serial_mesh = Mesh::MakeCartesian3D(2, 2, 2, Element::HEXAHEDRON,
+                                            1.0, 1.0, 1.0, false);
+   for (int e = 0; e < serial_mesh.GetNE(); e++)
+   {
+      Vector center;
+      serial_mesh.GetElementCenter(e, center);
+      serial_mesh.SetAttribute(e, center(0) < 0.5 ? 1 : 2);
+   }
+   serial_mesh.SetAttributes();
+
+   ParMesh high_order_mesh(MPI_COMM_WORLD, serial_mesh);
+   RT_FECollection high_order_fec(1, dim, BasisType::GaussLobatto,
+                                  BasisType::IntegratedGLL);
+   ParFiniteElementSpace high_order_fes(&high_order_mesh, &high_order_fec);
+   ParLORDiscretization lor(high_order_fes);
+   ParFiniteElementSpace &parent_fes = lor.GetParFESpace();
+   ParMesh &parent_mesh = *parent_fes.GetParMesh();
+
+   // LOR uses a copied prolongation even when its mesh has no NC interfaces.
+   REQUIRE(parent_fes.Nonconforming());
+   REQUIRE_FALSE(parent_mesh.Nonconforming());
+
+   Array<int> subdomain_attributes(1);
+   subdomain_attributes[0] = 1;
+   ParSubMesh submesh =
+      ParSubMesh::CreateFromDomain(parent_mesh, subdomain_attributes);
+   ParFiniteElementSpace sub_fes(&submesh, parent_fes.FEColl());
+
+   VectorFunctionCoefficient vcoeff(dim, TransferTestVectorCoefficient);
+   ParGridFunction parent_exact(&parent_fes), parent_transferred(&parent_fes);
+   ParGridFunction sub_exact(&sub_fes);
+   parent_exact.ProjectCoefficient(vcoeff);
+   sub_exact.ProjectCoefficient(vcoeff);
+
+   parent_transferred = parent_exact;
+   ParSubMesh::Transfer(sub_exact, parent_transferred);
+   Vector difference = parent_transferred;
+   difference -= parent_exact;
+   CHECK_GLOBAL_NORM(difference);
+}
+
 /**
  * @brief Helper class for testing a ParNCMesh
  *
