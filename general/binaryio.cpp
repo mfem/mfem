@@ -26,13 +26,20 @@ void WriteBase64(std::ostream &out, const void *bytes, size_t nbytes)
 {
    const unsigned char *in = static_cast<const unsigned char *>(bytes);
    const unsigned char *end = in + nbytes;
+   // Encode in chunks, one stream write per chunk: inserting characters one
+   // at a time into the stream costs more than the encoding.
+   char chunk[4 * 4096];
    while (end - in >= 3)
    {
-      out << b64str[in[0] >> 2];
-      out << b64str[((in[0] & 0x03) << 4) | (in[1] >> 4)];
-      out << b64str[((in[1] & 0x0f) << 2) | (in[2] >> 6)];
-      out << b64str[in[2] & 0x3f];
-      in += 3;
+      size_t n = 0;
+      for (; n < sizeof(chunk) && end - in >= 3; n += 4, in += 3)
+      {
+         chunk[n] = b64str[in[0] >> 2];
+         chunk[n + 1] = b64str[((in[0] & 0x03) << 4) | (in[1] >> 4)];
+         chunk[n + 2] = b64str[((in[1] & 0x0f) << 2) | (in[2] >> 6)];
+         chunk[n + 3] = b64str[in[2] & 0x3f];
+      }
+      out.write(chunk, n);
    }
    if (end - in > 0) // Padding
    {
