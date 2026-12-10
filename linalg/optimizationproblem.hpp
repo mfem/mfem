@@ -372,17 +372,21 @@ public:
 
    /** @brief Resize field @a field_id to nonnegative @a new_size.
 
-       Essential dofs and bounds are cleared. The caller must update any
-       affected functionals separately before calling Finalize(). */
+       Essential dofs and bounds are cleared; references previously returned
+       by GetEssDofs(), GetFieldLowerBounds() and GetFieldUpperBounds() for
+       this field are invalidated. The caller must update any affected
+       functionals separately before calling Finalize(). */
    void UpdateFieldSize(int field_id, int new_size);
 
    /** @brief Resize field @a field_id and replace its essential dofs.
 
        @a new_size must be nonnegative; @a new_ess_dofs must be sorted, unique
-       indices in [0, new_size). Bounds are cleared. Update affected functionals
-       separately before Finalize(). If @a copy_ess is true, copy the array;
-       otherwise it must outlive this problem and all copies or subproblems
-       using it. */
+       indices in [0, new_size). Bounds are cleared, and references previously
+       returned by GetEssDofs(), GetFieldLowerBounds() and GetFieldUpperBounds()
+       for this field are invalidated, so @a new_ess_dofs must not be one of
+       them. Update affected functionals separately before Finalize(). If
+       @a copy_ess is true, copy the array; otherwise it must outlive this
+       problem and all copies or subproblems using it. */
    void UpdateFieldSize(int field_id, int new_size,
                         const Array<int> &new_ess_dofs, bool copy_ess=true);
 
