@@ -113,13 +113,14 @@ SimplexQPoint::SimplexQPoint(const FiniteElementSpace &fes,
                              const IntegrationRule &ir)
 {
    SetupBasis(fes, ir);
-   // InvJ and w det(J) from the mesh GeometricFactors, kept here since the
-   // mesh may delete its factors (Mesh::NodesUpdated).
-   const GeometricFactors *gf = mesh->GetGeometricFactors(ir, JacobianFlags);
+   // InvJ and w det(J) from geometric factors of our own: the mesh may
+   // delete its factors (Mesh::NodesUpdated), and its cache would keep J and
+   // det(J) alive next to InvJ and w det(J) for the whole run.
+   const GeometricFactors gf(mesh, ir, JacobianFlags);
    auto factors = std::make_shared<GeomFactors>();
    factors->InvJ.UseDevice(true);
    factors->WDetJ.UseDevice(true);
-   InverseJacobians(dim, nq, ne, ir.GetWeights(), gf->J, gf->detJ,
+   InverseJacobians(dim, nq, ne, ir.GetWeights(), gf.J, gf.detJ,
                     factors->InvJ, factors->WDetJ);
    geom = std::move(factors);
 }
@@ -131,6 +132,7 @@ SimplexQPoint::SimplexQPoint(const FiniteElementSpace &fes,
                " factors need the same mesh");
    SetupBasis(fes, *other.maps->IntRule);
    geom = other.geom;
+   scratch = other.scratch;
 }
 
 void SimplexQPoint::CopyJacobians() const
@@ -450,6 +452,7 @@ void SimplexQPoint::Mult(const Vector &x, unsigned flags, Vector &u,
    real_t *pdu = Output(want_du, nq * vdim * dim * ne, du);
    real_t *plap = Output(want_lap, nq * vdim * ne, lap);
    const auto Ji = Reshape(geom->InvJ.Read(), nq, dim, dim, ne);
+   Vector &U = *scratch;
 
    if (!Device::Allows(Backend::DEVICE_MASK))
    {
@@ -507,6 +510,7 @@ void SimplexQPoint::AddMultTranspose(const Vector &dv, const Vector &dg,
    const real_t *pv = has_v ? dv.Read() : nullptr;
    const real_t *pg = has_g ? dg.Read() : nullptr;
    const auto Ji = Reshape(geom->InvJ.Read(), nq, dim, dim, ne);
+   Vector &V = *scratch;
 
    if (!Device::Allows(Backend::DEVICE_MASK))
    {

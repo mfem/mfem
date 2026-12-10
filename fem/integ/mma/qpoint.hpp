@@ -206,8 +206,10 @@ private:
    std::shared_ptr<const GeomFactors> geom;
    mutable Vector J, DetJ; ///< filled by GetJ() and GetDetJ()
    /// Quadrature scratch, (NQ * planes, VDIM NE) on the device, a batch of
-   /// elements on the host.
-   mutable Vector U, V;
+   /// elements on the host: the interpolated planes of Mult, the pulled-back
+   /// data of AddMultTranspose. Neither outlives its call, so one buffer
+   /// serves both, shared with the points built from this one.
+   std::shared_ptr<Vector> scratch = std::make_shared<Vector>();
 };
 
 } // namespace mfem
