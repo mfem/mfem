@@ -376,6 +376,7 @@ void LORBase::AssembleSystem(BilinearForm &a_ho, const Array<int> &ess_dofs)
       {
          batched_lor = new BatchedLORAssembly(fes_ho);
       }
+      batched_lor->UseSubelementGaussQuadrature(subelement_gauss);
       batched_lor->Assemble(a_ho, ess_dofs, A);
    }
    else
@@ -406,8 +407,13 @@ void LORBase::LegacyAssembleSystem(BilinearForm &a_ho,
    }
 
    a->UseExternalIntegrators();
+   // The 2-point Gauss-Legendre rule in each direction (exact to order 3) in
+   // place of the vertex rule, see UseSubelementGaussQuadrature
+   const IntegrationRule *ir_dom = subelement_gauss
+      ? &IntRules.Get(fes_ho.GetMesh()->GetTypicalElementGeometry(), 3)
+      : ir_el;
    AddIntegrators(a_ho, *a, &BilinearForm::GetDBFI,
-                  &BilinearForm::AddDomainIntegrator, ir_el);
+                  &BilinearForm::AddDomainIntegrator, ir_dom);
    AddIntegrators(a_ho, *a, &BilinearForm::GetFBFI,
                   &BilinearForm::AddInteriorFaceIntegrator, ir_face);
    AddIntegratorsAndMarkers(a_ho, *a, &BilinearForm::GetBBFI,
@@ -426,6 +432,14 @@ void LORBase::LegacyAssembleSystem(BilinearForm &a_ho,
    ResetIntegrationRules(&BilinearForm::GetFBFI);
    ResetIntegrationRules(&BilinearForm::GetBBFI);
    ResetIntegrationRules(&BilinearForm::GetBFBFI);
+}
+
+void LORBase::UseSubelementGaussQuadrature(bool use)
+{
+   MFEM_VERIFY(!use || (GetFESpaceType() == ND && ir_el),
+               "Subelement Gauss quadrature is only supported for ND spaces on "
+               "tensor-product meshes.");
+   subelement_gauss = use;
 }
 
 LORBase::~LORBase()

@@ -54,6 +54,10 @@ protected:
    /// nonzero).
    Array<int> sparse_mapping;
 
+   /// Whether ND subelements use the Gauss-Legendre rule, see
+   /// UseSubelementGaussQuadrature.
+   bool subelement_gauss = false;
+
 public:
    /// Construct the batched assembly object corresponding to @a fes_ho_.
    BatchedLORAssembly(FiniteElementSpace &fes_ho_);
@@ -66,6 +70,14 @@ public:
    /// In serial, the result will be a SparseMatrix. In parallel, the result
    /// will be a HypreParMatrix.
    void Assemble(BilinearForm &a, const Array<int> ess_dofs, OperatorHandle &A);
+
+   /// @brief Integrate each LOR subelement with the 2-point Gauss-Legendre rule
+   /// in each direction instead of the vertex (2-point Gauss-Lobatto) rule.
+   ///
+   /// Coefficients are then evaluated at the points of
+   /// GetLORSubelementGaussIntRule, so a QuadratureFunctionCoefficient must be
+   /// defined on that rule. Only supported for ND spaces.
+   void UseSubelementGaussQuadrature(bool use = true);
 
    /// Compute the vertices of the LOR mesh and place the result in @a X_vert.
    static void FormLORVertexCoordinates(FiniteElementSpace &fes_ho,
@@ -87,8 +99,11 @@ protected:
    /// @brief Fill in @a sparse_ij and @a sparse_mapping using one of the
    /// specialized LOR assembly kernel classes.
    ///
+   /// Any @a args are passed to the kernel constructor after the common ones.
+   ///
    /// @sa Specialization classes: BatchedLOR_H1, BatchedLOR_ND, BatchedLOR_RT
-   template <typename LOR_KERNEL> void AssemblyKernel(BilinearForm &a);
+   template <typename LOR_KERNEL, typename... Args>
+   void AssemblyKernel(BilinearForm &a, Args... args);
 
 public:
    /// @name GPU kernel functions
@@ -171,6 +186,14 @@ IntegrationRule GetLobattoIntRule(Geometry::Type geom, int nd1d);
 /// Assumes @a fes uses Gauss-Lobatto basis.
 IntegrationRule GetCollocatedIntRule(FiniteElementSpace &fes);
 
+/// @brief Return the 2-point Gauss-Legendre rule in each direction of every
+/// LOR subelement, in the reference element of @a fes.
+///
+/// The subelements are those of BatchedLORAssembly::FormLORVertexCoordinates,
+/// bounded by the Gauss-Lobatto points of the order of @a fes. The points are
+/// ordered lexicographically, x fastest. Assumes a tensor-product mesh.
+IntegrationRule GetLORSubelementGaussIntRule(FiniteElementSpace &fes);
+
 /// @brief Return the Gauss-Lobatto rule collocated with face nodes.
 ///
 /// Assumes @a fes uses Gauss-Lobatto basis.
@@ -200,18 +223,27 @@ protected:
    Vector &X_vert; ///< Mesh coordinate vector.
    Vector &sparse_ij; ///< Local element sparsity matrix data.
    Array<int> &sparse_mapping; ///< Local element sparsity pattern.
-   IntegrationRule ir; ///< Collocated integration rule.
+   IntegrationRule ir; ///< Points at which the coefficients are given.
    QuadratureSpace qs; ///< Quadrature space for coefficients.
    CoefficientVector c1; ///< Coefficient of first integrator.
    CoefficientVector c2; ///< Coefficient of second integrator.
    BatchedLORKernel(FiniteElementSpace &fes_ho_,
                     Vector &X_vert_,
                     Vector &sparse_ij_,
-                    Array<int> &sparse_mapping_)
+                    Array<int> &sparse_mapping_,
+                    const IntegrationRule &ir_)
       : fes_ho(fes_ho_), X_vert(X_vert_), sparse_ij(sparse_ij_),
-        sparse_mapping(sparse_mapping_), ir(GetCollocatedIntRule(fes_ho)),
+        sparse_mapping(sparse_mapping_), ir(ir_),
         qs(*fes_ho.GetMesh(), ir), c1(qs, CoefficientStorage::CONSTANTS),
         c2(qs, CoefficientStorage::CONSTANTS)
+   { }
+   /// Coefficients at the points of the collocated rule (subelement vertices)
+   BatchedLORKernel(FiniteElementSpace &fes_ho_,
+                    Vector &X_vert_,
+                    Vector &sparse_ij_,
+                    Array<int> &sparse_mapping_)
+      : BatchedLORKernel(fes_ho_, X_vert_, sparse_ij_, sparse_mapping_,
+                         GetCollocatedIntRule(fes_ho_))
    { }
 };
 

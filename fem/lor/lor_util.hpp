@@ -206,25 +206,52 @@ MFEM_HOST_DEVICE inline void Get2DSurfaceMatrixCoeff(
    }
 }
 
+/// @brief Coordinate in [0,1] of point @a i (0 or 1) of the two-point rule
+/// that the batched LOR kernels apply in each direction of a subelement.
+///
+/// The vertex (Gauss-Lobatto) rule has points 0 and 1, and the Gauss-Legendre
+/// rule has points 1/2 -+ 1/(2 sqrt(3)). Both have weight 1/2 per point.
+MFEM_HOST_DEVICE inline real_t LORQuadPoint1D(bool gauss, int i)
+{
+   // 1/(2 sqrt(3)), the offset of the 2-point Gauss-Legendre points from the
+   // midpoint of [0,1]
+   constexpr real_t d = 0.28867513459481288225;
+   return gauss ? ((i == 0) ? 0.5 - d : 0.5 + d) : real_t(i);
+}
+
+/// @brief Compute the geometric factors, scaled by the coefficients, at the
+/// quadrature points of subelement (@a kx, @a ky) of element @a iel_ho.
+///
+/// If @a gauss is false, the quadrature points are the subelement vertices
+/// and the coefficients are given at the (ORDER+1)^2 vertices of each element.
+/// If @a gauss is true, the quadrature points are the 2-point Gauss-Legendre
+/// points of each subelement (see LORQuadPoint1D) and the coefficients are
+/// given at the (2*ORDER)^2 points of GetLORSubelementGaussIntRule.
 template <int ORDER, int SDIM, bool RT, bool ND>
 MFEM_HOST_DEVICE inline void SetupLORQuadData2D(
    const real_t *X, bool const_1, ConstDeviceTensor<4> coeff_1,
    bool const_2, ConstDeviceTensor<3> coeff_2,
-   int iel_ho, int kx, int ky, DeviceTensor<3> &Q)
+   int iel_ho, int kx, int ky, DeviceTensor<3> &Q, bool gauss=false)
 {
    real_t vx[4], vy[4], vz[4];
    real_t *v[] = {vx, vy, vz};
    LORVertexCoordinates2D<ORDER,SDIM>(X, iel_ho, kx, ky, v);
 
+   // Stride between subelements in the coefficient arrays
+   const int sq = gauss ? 2 : 1;
+
    for (int iqy=0; iqy<2; ++iqy)
    {
       for (int iqx=0; iqx<2; ++iqx)
       {
-         // c_2 is always a scalar coefficient
-         const real_t c_2 = const_2 ? coeff_2(0,0,0) : coeff_2(kx+iqx, ky+iqy, iel_ho);
+         const int cx = sq*kx + iqx;
+         const int cy = sq*ky + iqy;
 
-         const real_t x = iqx;
-         const real_t y = iqy;
+         // c_2 is always a scalar coefficient
+         const real_t c_2 = const_2 ? coeff_2(0,0,0) : coeff_2(cx, cy, iel_ho);
+
+         const real_t x = LORQuadPoint1D(gauss, iqx);
+         const real_t y = LORQuadPoint1D(gauss, iqy);
          const real_t w = 1.0/4.0;
 
          real_t J_[SDIM*2];
@@ -236,7 +263,7 @@ MFEM_HOST_DEVICE inline void SetupLORQuadData2D(
          {
             // c_1 may be a 2x2 matrix coefficient
             real_t c_1[4];
-            Get2DMatrixCoeff(coeff_1, const_1, kx+iqx, ky+iqy, iel_ho, c_1);
+            Get2DMatrixCoeff(coeff_1, const_1, cx, cy, iel_ho, c_1);
             const real_t e11 = c_1[0];
             const real_t e21 = c_1[1];
             const real_t e12 = c_1[2];
@@ -280,7 +307,7 @@ MFEM_HOST_DEVICE inline void SetupLORQuadData2D(
          {
             // c_1 may be a 3x3 matrix coefficient. Assume symmetry.
             real_t c_1[9];
-            Get2DSurfaceMatrixCoeff(coeff_1, const_1, kx+iqx, ky+iqy, iel_ho, c_1);
+            Get2DSurfaceMatrixCoeff(coeff_1, const_1, cx, cy, iel_ho, c_1);
             const real_t e00 = c_1[0];
             const real_t e01 = c_1[3];
             const real_t e11 = c_1[4];

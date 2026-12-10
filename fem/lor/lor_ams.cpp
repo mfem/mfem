@@ -361,12 +361,13 @@ BatchedLOR_AMS::BatchedLOR_AMS(ParFiniteElementSpace &pfes_ho_,
 }
 
 LORSolver<HypreAMS>::LORSolver(
-   ParBilinearForm &a_ho, const Array<int> &ess_tdof_list, int ref_type)
+   ParBilinearForm &a_ho, const Array<int> &ess_tdof_list, int ref_type, bool subelement_gauss)
 {
    if (BatchedLORAssembly::FormIsSupported(a_ho))
    {
       ParFiniteElementSpace &pfes = *a_ho.ParFESpace();
       BatchedLORAssembly batched_lor(pfes);
+      batched_lor.UseSubelementGaussQuadrature(subelement_gauss);
       batched_lor.Assemble(a_ho, ess_tdof_list, A);
       BatchedLOR_AMS lor_ams(pfes, batched_lor.GetLORVertexCoordinates());
       xyz = lor_ams.StealCoordinateVector();
@@ -378,7 +379,9 @@ LORSolver<HypreAMS>::LORSolver(
    }
    else
    {
-      ParLORDiscretization lor(a_ho, ess_tdof_list, ref_type);
+      ParLORDiscretization lor(*a_ho.ParFESpace(), ref_type);
+      lor.UseSubelementGaussQuadrature(subelement_gauss);
+      lor.AssembleSystem(a_ho, ess_tdof_list);
       // Assume ownership of the system matrix so that `lor` can be safely
       // deleted
       A.Reset(lor.GetAssembledSystem().Ptr());
