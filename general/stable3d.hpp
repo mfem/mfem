@@ -12,34 +12,32 @@
 #ifndef MFEM_STABLE3D
 #define MFEM_STABLE3D
 
-#include "mem_alloc.hpp"
 #include "../general/globals.hpp"
+#include <vector>
 
 namespace mfem
 {
 
-class STable3DNode
-{
-public:
-   STable3DNode *Prev;
-   int Column, Floor, Number;
-};
+/** @brief Symmetric 3D Table: a set of unordered triplets of distinct
+    integers (row, column, floor), each numbered from zero in the order it is
+    first pushed. Only one entry is stored for all 6 permutations of a triplet.
 
-/** @brief Symmetric 3D Table stored as an array of rows each of which has a
-    stack of column, floor, number nodes. The number of the node is assigned by
-    counting the nodes from zero as they are pushed into the table. Diagonals of
-    any kind are not allowed so the row, column and floor must all be different
-    for each node. Only one node is stored for all 6 symmetric entries that are
-    indexable by unique triplets of row, column, and floor. */
+    The entries live in an open-addressing hash table with linear probing, so a
+    lookup touches one or two cache lines instead of walking a linked list of
+    heap nodes. */
 class STable3D
 {
 private:
-   int Size, NElem;
-   STable3DNode **Rows;
+   /// A sorted triplet r < c < f and its number; number < 0 marks a free slot.
+   struct Entry { int r, c, f, number; };
 
-#ifdef MFEM_USE_MEMALLOC
-   MemAlloc <STable3DNode, 1024> NodesMem;
-#endif
+   int Size, NElem;
+   std::vector<Entry> slots; // capacity is a power of two, at most half full
+
+   /// The slot holding the sorted triplet (r,c,f), or the free slot ending
+   /// its probe sequence.
+   std::size_t Find(int r, int c, int f) const;
+   void Grow();
 
 public:
    /// Construct the table with a total of 'nr' rows.

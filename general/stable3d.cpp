@@ -13,22 +13,20 @@
 #include "error.hpp"
 #include "stable3d.hpp"
 
+#include <algorithm>
+#include <cstdint>
+
 using namespace std;
 
 namespace mfem
 {
 
 STable3D::STable3D (int nr)
+   : Size(nr), NElem(0)
 {
-   int i;
-
-   Size = nr;
-   Rows = new STable3DNode *[nr];
-   for (i = 0; i < nr; i++)
-   {
-      Rows[i] = NULL;
-   }
-   NElem = 0;
+   std::size_t capacity = 16;
+   while (capacity < 2*std::size_t(nr)) { capacity *= 2; }
+   slots.assign(capacity, Entry{0, 0, 0, -1});
 }
 
 inline void Sort3 (int &r, int &c, int &f)
@@ -61,80 +59,58 @@ inline void Sort3 (int &r, int &c, int &f)
    }
 }
 
+std::size_t STable3D::Find(int r, int c, int f) const
+{
+   // Pack the keys (exactly while they fit in 21 bits) and scramble them with
+   // the splitmix64 finalizer, so that nearby triplets land in distant slots.
+   std::uint64_t h = (std::uint64_t(r) << 42) ^ (std::uint64_t(c) << 21) ^ f;
+   h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+   h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
+   h ^= h >> 31;
+   const std::size_t mask = slots.size() - 1;
+   for (std::size_t i = h & mask; ; i = (i + 1) & mask)
+   {
+      const Entry &e = slots[i];
+      if (e.number < 0 || (e.r == r && e.c == c && e.f == f)) { return i; }
+   }
+}
+
+void STable3D::Grow()
+{
+   std::vector<Entry> old(2*slots.size(), Entry{0, 0, 0, -1});
+   old.swap(slots);
+   for (const Entry &e : old)
+   {
+      if (e.number >= 0) { slots[Find(e.r, e.c, e.f)] = e; }
+   }
+}
+
 int STable3D::Push (int r, int c, int f)
 {
-   STable3DNode *node;
-
    MFEM_ASSERT(r != c && c != f && f != r,
                "STable3D::Push : r = " << r << ", c = " << c << ", f = " << f);
 
    Sort3 (r, c, f);
 
-   for (node = Rows[r]; node != NULL; node = node->Prev)
-   {
-      if (node->Column == c)
-         if (node->Floor == f)
-         {
-            return node->Number;
-         }
-   }
-
-#ifdef MFEM_USE_MEMALLOC
-   node = NodesMem.Alloc ();
-#else
-   node = new STable3DNode;
-#endif
-   node->Column = c;
-   node->Floor  = f;
-   node->Number = NElem;
-   node->Prev   = Rows[r];
-   Rows[r] = node;
-
-   NElem++;
-   return (NElem-1);
+   Entry &e = slots[Find(r, c, f)];
+   if (e.number >= 0) { return e.number; }
+   e = Entry{r, c, f, NElem};
+   if (2*std::size_t(++NElem) > slots.size()) { Grow(); }
+   return NElem - 1;
 }
 
 int STable3D::operator() (int r, int c, int f) const
 {
-   STable3DNode *node;
-
-   Sort3 (r, c, f);
-
-   for (node = Rows[r]; node != NULL; node = node->Prev)
-   {
-      if (node->Column == c)
-         if (node->Floor == f)
-         {
-            return node->Number;
-         }
-   }
-
-   MFEM_ABORT("(r,c,f) = (" << r << "," << c << "," << f << ")");
-
-   return 0;
+   const int number = Index(r, c, f);
+   if (number < 0) { MFEM_ABORT("(r,c,f) = (" << r << "," << c << "," << f << ")"); }
+   return number;
 }
 
 int STable3D::Index (int r, int c, int f) const
 {
-   STable3DNode *node;
-
-   if (r >= Size)
-   {
-      return -1;
-   }
-
+   if (r >= Size) { return -1; }
    Sort3 (r, c, f);
-
-   for (node = Rows[r]; node != NULL; node = node->Prev)
-   {
-      if (node->Column == c)
-         if (node->Floor == f)
-         {
-            return node->Number;
-         }
-   }
-
-   return -1;
+   return slots[Find(r, c, f)].number;
 }
 
 int STable3D::Push4 (int r, int c, int f, int t)
@@ -188,40 +164,19 @@ int STable3D::operator() (int r, int c, int f, int t) const
    return -1;
 }
 
-STable3D::~STable3D ()
-{
-#ifdef MFEM_USE_MEMALLOC
-   // NodesMem.Clear();  // this is done implicitly
-#else
-   for (int i = 0; i < Size; i++)
-   {
-      STable3DNode *aux, *node_p = Rows[i];
-      while (node_p != NULL)
-      {
-         aux = node_p;
-         node_p = node_p->Prev;
-         delete aux;
-      }
-   }
-#endif
-   delete [] Rows;
-}
+STable3D::~STable3D () = default;
 
 void STable3D::Print(std::ostream & os) const
 {
+   // List the entries row by row, the newest first within a row.
+   std::vector<Entry> entries;
+   for (const Entry &e : slots) { if (e.number >= 0) { entries.push_back(e); } }
+   std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b)
+   { return a.r != b.r ? a.r < b.r : a.number > b.number; });
    os << NElem << endl;
-   for (int row = 0; row < Size; row++)
+   for (const Entry &e : entries)
    {
-      STable3DNode *node_p = Rows[row];
-      while (node_p != NULL)
-      {
-         os << row
-            << ' ' << node_p->Column
-            << ' ' << node_p->Floor
-            << ' ' << node_p->Number
-            << endl;
-         node_p = node_p->Prev;
-      }
+      os << e.r << ' ' << e.c << ' ' << e.f << ' ' << e.number << endl;
    }
 }
 
