@@ -998,7 +998,9 @@ public:
     *  problem; both must then be set, as for a solver without a problem. */
    void SetOptimizationProblem(const OptimizationProblem &prob) override;
 
+   /// Set the bounds manually, invalidating problem if one was set.
    void SetBounds(const Vector &lo_, const Vector &hi_);
+   /// Set the linear constraint manually, invalidating problem if one was set.
    void SetLinearConstraint(const Vector &w_, real_t a_);
 
    /** We let the target values play the role of the initial vector xt, from

@@ -2605,15 +2605,14 @@ void SLBQPOptimizer::SetOptimizationProblem(const OptimizationProblem &prob)
 
 void SLBQPOptimizer::SetBounds(const Vector &lo_, const Vector &hi_)
 {
-   lo.SetDataAndSize(lo_.GetData(), lo_.Size());
-   hi.SetDataAndSize(hi_.GetData(), hi_.Size());
+   lo.MakeRef(const_cast<Vector &>(lo_), 0, lo_.Size());
+   hi.MakeRef(const_cast<Vector &>(hi_), 0, hi_.Size());
    problem = NULL;
 }
 
 void SLBQPOptimizer::SetLinearConstraint(const Vector &w_, real_t a_)
 {
-   w.Destroy(); // weights copied from a problem are owned
-   w.SetDataAndSize(w_.GetData(), w_.Size());
+   w.MakeRef(const_cast<Vector &>(w_), 0, w_.Size());
    a = a_;
    problem = NULL;
 }
