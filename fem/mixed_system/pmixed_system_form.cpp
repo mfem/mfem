@@ -252,6 +252,8 @@ void ParMixedSystemForm::FormLinearSystem(
       // flux
       if (pM_u)
       {
+         // Use temporary vectors, as FormLinearSystem() may reallocate X and B,
+         // which would break the aliases of the blocks
          Vector Xu, Bu;
          pM_u->FormLinearSystem(ess_flux_tdof_list, x.GetBlock(0), b.GetBlock(0), opM_u,
                                 Xu, Bu, copy_interior);
@@ -295,7 +297,10 @@ void ParMixedSystemForm::FormLinearSystem(
       // divergence
       if (pB)
       {
-         Vector bp(fes_p->GetVSize()), Xu, Bp;
+         // Use temporary vectors, as FormRectangularLinearSystem() may
+         // reallocate X and B, which would break the aliases of the blocks
+         Vector Xu, Bp;
+         Vector bp(fes_p->GetVSize());
          bp = 0.;
 
          pB->FormRectangularLinearSystem(ess_flux_tdof_list, ess_pot_tdof_list,
@@ -508,7 +513,11 @@ void ParMixedSystemForm::RecoverFEMSolution(const Vector &X_,
       BlockVector X(const_cast<Vector&>(X_), toffsets);
       if (pM_u)
       {
-         pM_u->RecoverFEMSolution(X.GetBlock(0), b.GetBlock(0), x.GetBlock(0));
+         // Use a temporary vector, as RecoverFEMSolution()  may reallocate x,
+         // which would break the alias of the block
+         Vector xu(x.GetBlock(0));
+         pM_u->RecoverFEMSolution(X.GetBlock(0), b.GetBlock(0), xu);
+         x.GetBlock(0) = xu;
       }
       else
       {
@@ -517,14 +526,7 @@ void ParMixedSystemForm::RecoverFEMSolution(const Vector &X_,
          P.Mult(X.GetBlock(0), x.GetBlock(0));
       }
 
-      if (pM_p)
-      {
-         pM_p->RecoverFEMSolution(X.GetBlock(1), b.GetBlock(1), x.GetBlock(1));
-      }
-      else
-      {
-         x.GetBlock(1) = X.GetBlock(1);
-      }
+      x.GetBlock(1) = X.GetBlock(1);
    }
 
    x.SyncFromBlocks();
