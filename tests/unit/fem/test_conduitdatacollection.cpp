@@ -553,6 +553,93 @@ TEST_CASE("ConduitDataCollectionParMeshRoundTrip",
    REQUIRE(original_assembly == roundtrip_assembly);
 }
 
+TEST_CASE("ConduitDataCollectionAdjsetSharedEdges",
+          "[Parallel][Conduit][Blueprint][ConduitDataCollection]")
+{
+   CAPTURE(Mpi::WorldSize(), Mpi::WorldRank());
+
+   if (Mpi::WorldSize() != 2)
+   {
+      return;
+   }
+
+   static const char *mesh_yaml = R"yaml(
+domain00000:
+  state:
+    domain_id: 0
+    cycle: 0
+    time: 0
+  coordsets:
+    coords:
+      type: explicit
+      values:
+        x: [0.,1.,2.,3.,4.,5., 0.,1.,2.,3.,4.,5., 0.,1.,2.,3.,4.,5., 0.,1.,2.,3.]
+        y: [0.,0.,0.,0.,0.,0., 1.,1.,1.,1.,1.,1., 2.,2.,2.,2.,2.,2., 3.,3.,3.,3.]
+  topologies:
+    mesh:
+      type: unstructured
+      coordset: coords
+      elements:
+        shape: quad
+        connectivity: [0,1,7,6, 1,2,8,7, 2,3,9,8, 3,4,10,9, 4,5,11,10, 6,7,13,12, 7,8,14,13, 10,11,17,16, 12,13,19,18, 13,14,20,19, 14,15,21,20]
+        sizes: [4,4,4,4,4,4,4,4,4,4,4]
+        offsets: [0,4,8,12,16, 20,24,28, 32,36,40]
+  adjsets:
+    adjset:
+      association: vertex
+      topology: mesh
+      groups:
+        group_0_1:
+          neighbors: 1
+          values: [18,19,20,21,15,14,8,9,10,16,17]
+domain00001:
+  state:
+    domain_id: 1
+    cycle: 0
+    time: 0
+  coordsets:
+    coords:
+      type: explicit
+      values:
+        x: [2.,3.,4., 2.,3.,4.,5., 0.,1.,2.,3.,4.,5., 0.,1.,2.,3.,4.,5., 0.,1.,2.,3.,4.,5.]
+        y: [1.,1.,1., 2.,2.,2.,2., 3.,3.,3.,3.,3.,3., 4.,4.,4.,4.,4.,4., 5.,5.,5.,5.,5.,5.]
+  topologies:
+    mesh:
+      type: unstructured
+      coordset: coords
+      elements:
+        shape: quad
+        connectivity: [0,1,4,3, 1,2,5,4, 4,5,11,10, 5,6,12,11, 7,8,14,13, 8,9,15,14, 9,10,16,15, 10,11,17,16, 11,12,18,17, 13,14,20,19, 14,15,21,20, 15,16,22,21, 16,17,23,22, 17,18,24,23]
+        sizes: [4,4, 4,4, 4,4,4,4,4, 4,4,4,4,4]
+        offsets: [0,4, 8,12, 16,20,24,28,32, 36,40,44,48,52]
+  adjsets:
+    adjset:
+      association: vertex
+      topology: mesh
+      groups:
+        group_0_1:
+          neighbors: 0
+          values: [7,8,9,10,4,3,0,1,2,5,6]
+)yaml";
+
+   conduit::Node n_root;
+   n_root.parse(mesh_yaml, "yaml");
+
+   const char *domain_name = (Mpi::WorldRank() == 0) ? "domain00000" : "domain00001";
+   std::unique_ptr<Mesh> imported(
+      ConduitDataCollection::BlueprintMeshToMesh(MPI_COMM_WORLD,
+                                                 n_root[domain_name],
+                                                 "mesh",
+                                                 false));
+   ParMesh *pmesh = dynamic_cast<ParMesh *>(imported.get());
+   REQUIRE(pmesh != nullptr);
+
+   INFO("groups=" << pmesh->GetNGroups());
+   INFO("shared_edges=" << pmesh->GroupNEdges(1));
+   REQUIRE(pmesh->GetNGroups() == 2);
+   REQUIRE(pmesh->GroupNEdges(1) == 10);
+}
+
 #endif // MFEM_USE_MPI
 
 #endif // MFEM_USE_CONDUIT
