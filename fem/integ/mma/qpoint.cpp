@@ -13,7 +13,9 @@
 #include "vector.hpp"
 #include "../../../linalg/kernels.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 
 namespace mfem
@@ -482,15 +484,26 @@ void SimplexQPoint::Mult(const Vector &x, unsigned flags, Vector &u,
       return;
    }
 
+   // Slices of elements, so that U holds no more than the 1 + DIM planes of
+   // all the elements that AddMultTranspose pulls back: with the Hessian
+   // planes, U would be the largest array of the point evaluation. Each
+   // element is interpolated on its own, whatever the slice.
    const internal::mma::SimplexVecGemm in{&P, nq * np, ldp, nd, vdim};
-   internal::mma::SimplexVecInterp(ne, in, x, U);
+   const int nb = int(std::max<int64_t>(1, int64_t(ne) * (1 + dim) / np));
    const int D = dim, NQ = nq, VD = vdim;
-   const auto Uq = Reshape(U.Read(), nq, np, vdim, ne);
-   mfem::forall(nq * vdim * ne, [=] MFEM_HOST_DEVICE (int idx)
+   Vector xs;
+   for (int e0 = 0; e0 < ne; e0 += nb)
    {
-      const int q = idx % NQ, c = (idx / NQ) % VD, e = idx / (NQ * VD);
-      QPointEval(q, c, e, e, D, NQ, VD, Uq, Ji, pu, pdu, plap);
-   });
+      const int n = std::min(nb, ne - e0);
+      xs.MakeRef(const_cast<Vector &>(x), nd * vdim * e0, nd * vdim * n);
+      internal::mma::SimplexVecInterp(n, in, xs, U);
+      const auto Uq = Reshape(U.Read(), nq, np, vdim, n);
+      mfem::forall(nq * vdim * n, [=] MFEM_HOST_DEVICE (int idx)
+      {
+         const int q = idx % NQ, c = (idx / NQ) % VD, b = idx / (NQ * VD);
+         QPointEval(q, c, e0 + b, b, D, NQ, VD, Uq, Ji, pu, pdu, plap);
+      });
+   }
 }
 
 void SimplexQPoint::AddMultTranspose(const Vector &dv, const Vector &dg,
