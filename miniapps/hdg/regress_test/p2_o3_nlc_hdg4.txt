@@ -4,6 +4,8 @@ Options used:
    --ncells-y 10
    --size-x 1
    --size-y 1
+   --ref-levels -1
+   --delta-random 0
    --order 3
    --no-discontinuous
    --no-broken-RT
@@ -18,6 +20,8 @@ Options used:
    --no-bc-neumann
    --no-reduction
    --no-hybridization
+   --trace-DG
+   --no-trace-ess-bc
    --nonlinear
    --no-nonlinear-flux
    --no-nonlinear-pot
@@ -27,6 +31,7 @@ Options used:
    --nonlinear-solver 0
    --no-partial-assembly
    --device cpu
+   --no-reconstruct
    --no-mfem
    --no-visit
    --no-paraview
@@ -38,214 +43,220 @@ Memory configuration: host-std
 
 MFEM Warning: Upwinded flux is implemented only component-wise.
  ... in function: mfem::ComponentwiseUpwindFlux::ComponentwiseUpwindFlux(const mfem::FluxFunction&)
- ... in file: fem/hyperbolic.cpp:904
+ ... in file: fem/hyperbolic.cpp:1463
 
 ***********************************************************
 dim(V) = 3280
 dim(W) = 1600
 dim(V+W) = 4880
 ***********************************************************
-Assembly took 0.179966s.
-Preconditioner took 0.213841s.
-   Pass :  1   Iteration :   0  ||B r|| = 0.022029
-   Pass :  1   Iteration :   1  ||B r|| = 0.022029
-   Pass :  1   Iteration :   2  ||B r|| = 0.020856
-   Pass :  1   Iteration :   3  ||B r|| = 0.0206994
-   Pass :  1   Iteration :   4  ||B r|| = 0.019636
-   Pass :  1   Iteration :   5  ||B r|| = 0.0193498
-   Pass :  1   Iteration :   6  ||B r|| = 0.0193453
-   Pass :  1   Iteration :   7  ||B r|| = 0.0192139
-   Pass :  1   Iteration :   8  ||B r|| = 0.0191179
-   Pass :  1   Iteration :   9  ||B r|| = 0.0183001
-   Pass :  1   Iteration :  10  ||B r|| = 0.0181721
-   Pass :  1   Iteration :  11  ||B r|| = 0.0156068
-   Pass :  1   Iteration :  12  ||B r|| = 0.0155459
-   Pass :  1   Iteration :  13  ||B r|| = 0.014403
-   Pass :  1   Iteration :  14  ||B r|| = 0.0143588
-   Pass :  1   Iteration :  15  ||B r|| = 0.0135545
-   Pass :  1   Iteration :  16  ||B r|| = 0.0135382
-   Pass :  1   Iteration :  17  ||B r|| = 0.0130322
-   Pass :  1   Iteration :  18  ||B r|| = 0.0125354
-   Pass :  1   Iteration :  19  ||B r|| = 0.0122266
-   Pass :  1   Iteration :  20  ||B r|| = 0.0108615
-   Pass :  1   Iteration :  21  ||B r|| = 0.0108614
-   Pass :  1   Iteration :  22  ||B r|| = 0.00970565
-   Pass :  1   Iteration :  23  ||B r|| = 0.00970515
-   Pass :  1   Iteration :  24  ||B r|| = 0.00855939
-   Pass :  1   Iteration :  25  ||B r|| = 0.00836874
-   Pass :  1   Iteration :  26  ||B r|| = 0.00771871
-   Pass :  1   Iteration :  27  ||B r|| = 0.00717169
-   Pass :  1   Iteration :  28  ||B r|| = 0.00696769
-   Pass :  1   Iteration :  29  ||B r|| = 0.00606509
-   Pass :  1   Iteration :  30  ||B r|| = 0.00606296
-   Pass :  1   Iteration :  31  ||B r|| = 0.00520498
-   Pass :  1   Iteration :  32  ||B r|| = 0.00516713
-   Pass :  1   Iteration :  33  ||B r|| = 0.00430612
-   Pass :  1   Iteration :  34  ||B r|| = 0.0040375
-   Pass :  1   Iteration :  35  ||B r|| = 0.00352252
-   Pass :  1   Iteration :  36  ||B r|| = 0.00297273
-   Pass :  1   Iteration :  37  ||B r|| = 0.00288746
-   Pass :  1   Iteration :  38  ||B r|| = 0.00214078
-   Pass :  1   Iteration :  39  ||B r|| = 0.0021383
-   Pass :  1   Iteration :  40  ||B r|| = 0.00163763
-   Pass :  1   Iteration :  41  ||B r|| = 0.0015311
-   Pass :  1   Iteration :  42  ||B r|| = 0.00128619
-   Pass :  1   Iteration :  43  ||B r|| = 0.00101578
-   Pass :  1   Iteration :  44  ||B r|| = 0.000996947
-   Pass :  1   Iteration :  45  ||B r|| = 0.000803315
-   Pass :  1   Iteration :  46  ||B r|| = 0.000797521
-   Pass :  1   Iteration :  47  ||B r|| = 0.000714146
-   Pass :  1   Iteration :  48  ||B r|| = 0.000697919
-   Pass :  1   Iteration :  49  ||B r|| = 0.000655925
-   Pass :  1   Iteration :  50  ||B r|| = 0.000625559
+Assembly took 0.0998449s.
+A linear solver is used for a non-linear problem!
+Preconditioner took 0.171338s.
+   Pass :  1   Iteration :   0  ||B r|| = 0.0220088
+   Pass :  1   Iteration :   1  ||B r|| = 0.0220088
+   Pass :  1   Iteration :   2  ||B r|| = 0.0208363
+   Pass :  1   Iteration :   3  ||B r|| = 0.0206682
+   Pass :  1   Iteration :   4  ||B r|| = 0.0195846
+   Pass :  1   Iteration :   5  ||B r|| = 0.0192577
+   Pass :  1   Iteration :   6  ||B r|| = 0.0192575
+   Pass :  1   Iteration :   7  ||B r|| = 0.0191269
+   Pass :  1   Iteration :   8  ||B r|| = 0.0190404
+   Pass :  1   Iteration :   9  ||B r|| = 0.018121
+   Pass :  1   Iteration :  10  ||B r|| = 0.0180494
+   Pass :  1   Iteration :  11  ||B r|| = 0.0155387
+   Pass :  1   Iteration :  12  ||B r|| = 0.015498
+   Pass :  1   Iteration :  13  ||B r|| = 0.0143724
+   Pass :  1   Iteration :  14  ||B r|| = 0.0143449
+   Pass :  1   Iteration :  15  ||B r|| = 0.0135448
+   Pass :  1   Iteration :  16  ||B r|| = 0.0135103
+   Pass :  1   Iteration :  17  ||B r|| = 0.0130694
+   Pass :  1   Iteration :  18  ||B r|| = 0.012477
+   Pass :  1   Iteration :  19  ||B r|| = 0.0122421
+   Pass :  1   Iteration :  20  ||B r|| = 0.0108075
+   Pass :  1   Iteration :  21  ||B r|| = 0.0108007
+   Pass :  1   Iteration :  22  ||B r|| = 0.00967022
+   Pass :  1   Iteration :  23  ||B r|| = 0.00965288
+   Pass :  1   Iteration :  24  ||B r|| = 0.0086049
+   Pass :  1   Iteration :  25  ||B r|| = 0.00832154
+   Pass :  1   Iteration :  26  ||B r|| = 0.00779749
+   Pass :  1   Iteration :  27  ||B r|| = 0.0071166
+   Pass :  1   Iteration :  28  ||B r|| = 0.00700147
+   Pass :  1   Iteration :  29  ||B r|| = 0.00603722
+   Pass :  1   Iteration :  30  ||B r|| = 0.00603296
+   Pass :  1   Iteration :  31  ||B r|| = 0.00521741
+   Pass :  1   Iteration :  32  ||B r|| = 0.00512813
+   Pass :  1   Iteration :  33  ||B r|| = 0.00437452
+   Pass :  1   Iteration :  34  ||B r|| = 0.00397205
+   Pass :  1   Iteration :  35  ||B r|| = 0.00361492
+   Pass :  1   Iteration :  36  ||B r|| = 0.00296065
+   Pass :  1   Iteration :  37  ||B r|| = 0.00292256
+   Pass :  1   Iteration :  38  ||B r|| = 0.00214757
+   Pass :  1   Iteration :  39  ||B r|| = 0.00212623
+   Pass :  1   Iteration :  40  ||B r|| = 0.00169117
+   Pass :  1   Iteration :  41  ||B r|| = 0.00151787
+   Pass :  1   Iteration :  42  ||B r|| = 0.00134163
+   Pass :  1   Iteration :  43  ||B r|| = 0.00101107
+   Pass :  1   Iteration :  44  ||B r|| = 0.00100954
+   Pass :  1   Iteration :  45  ||B r|| = 0.000819095
+   Pass :  1   Iteration :  46  ||B r|| = 0.000803406
+   Pass :  1   Iteration :  47  ||B r|| = 0.000731842
+   Pass :  1   Iteration :  48  ||B r|| = 0.000704202
+   Pass :  1   Iteration :  49  ||B r|| = 0.000674567
+   Pass :  1   Iteration :  50  ||B r|| = 0.000630271
 Restarting...
-   Pass :  2   Iteration :  51  ||B r|| = 0.000618872
-   Pass :  2   Iteration :  52  ||B r|| = 0.000586465
-   Pass :  2   Iteration :  53  ||B r|| = 0.000586052
-   Pass :  2   Iteration :  54  ||B r|| = 0.000557417
-   Pass :  2   Iteration :  55  ||B r|| = 0.000542206
-   Pass :  2   Iteration :  56  ||B r|| = 0.000509114
-   Pass :  2   Iteration :  57  ||B r|| = 0.000473098
-   Pass :  2   Iteration :  58  ||B r|| = 0.000455139
-   Pass :  2   Iteration :  59  ||B r|| = 0.000398013
-   Pass :  2   Iteration :  60  ||B r|| = 0.000397302
-   Pass :  2   Iteration :  61  ||B r|| = 0.000349938
-   Pass :  2   Iteration :  62  ||B r|| = 0.00034704
-   Pass :  2   Iteration :  63  ||B r|| = 0.000314769
-   Pass :  2   Iteration :  64  ||B r|| = 0.000300538
-   Pass :  2   Iteration :  65  ||B r|| = 0.000285898
-   Pass :  2   Iteration :  66  ||B r|| = 0.000255744
-   Pass :  2   Iteration :  67  ||B r|| = 0.000249283
-   Pass :  2   Iteration :  68  ||B r|| = 0.000215596
-   Pass :  2   Iteration :  69  ||B r|| = 0.00021549
-   Pass :  2   Iteration :  70  ||B r|| = 0.000182327
-   Pass :  2   Iteration :  71  ||B r|| = 0.000180289
-   Pass :  2   Iteration :  72  ||B r|| = 0.00015632
-   Pass :  2   Iteration :  73  ||B r|| = 0.000135838
-   Pass :  2   Iteration :  74  ||B r|| = 0.000123613
-   Pass :  2   Iteration :  75  ||B r|| = 9.43373e-05
-   Pass :  2   Iteration :  76  ||B r|| = 9.42765e-05
-   Pass :  2   Iteration :  77  ||B r|| = 7.18741e-05
-   Pass :  2   Iteration :  78  ||B r|| = 6.97432e-05
-   Pass :  2   Iteration :  79  ||B r|| = 6.07355e-05
-   Pass :  2   Iteration :  80  ||B r|| = 5.63377e-05
-   Pass :  2   Iteration :  81  ||B r|| = 5.12011e-05
-   Pass :  2   Iteration :  82  ||B r|| = 4.2137e-05
-   Pass :  2   Iteration :  83  ||B r|| = 4.16798e-05
-   Pass :  2   Iteration :  84  ||B r|| = 3.46174e-05
-   Pass :  2   Iteration :  85  ||B r|| = 3.42915e-05
-   Pass :  2   Iteration :  86  ||B r|| = 3.08496e-05
-   Pass :  2   Iteration :  87  ||B r|| = 2.91955e-05
-   Pass :  2   Iteration :  88  ||B r|| = 2.74831e-05
-   Pass :  2   Iteration :  89  ||B r|| = 2.55666e-05
-   Pass :  2   Iteration :  90  ||B r|| = 2.46958e-05
-   Pass :  2   Iteration :  91  ||B r|| = 2.20629e-05
-   Pass :  2   Iteration :  92  ||B r|| = 2.20393e-05
-   Pass :  2   Iteration :  93  ||B r|| = 1.98858e-05
-   Pass :  2   Iteration :  94  ||B r|| = 1.95265e-05
-   Pass :  2   Iteration :  95  ||B r|| = 1.8629e-05
-   Pass :  2   Iteration :  96  ||B r|| = 1.76896e-05
-   Pass :  2   Iteration :  97  ||B r|| = 1.7486e-05
-   Pass :  2   Iteration :  98  ||B r|| = 1.66895e-05
-   Pass :  2   Iteration :  99  ||B r|| = 1.64623e-05
-   Pass :  2   Iteration : 100  ||B r|| = 1.52206e-05
+   Pass :  2   Iteration :  51  ||B r|| = 0.000624504
+   Pass :  2   Iteration :  52  ||B r|| = 0.000592321
+   Pass :  2   Iteration :  53  ||B r|| = 0.000591551
+   Pass :  2   Iteration :  54  ||B r|| = 0.000564403
+   Pass :  2   Iteration :  55  ||B r|| = 0.000546579
+   Pass :  2   Iteration :  56  ||B r|| = 0.00051443
+   Pass :  2   Iteration :  57  ||B r|| = 0.000478199
+   Pass :  2   Iteration :  58  ||B r|| = 0.00046442
+   Pass :  2   Iteration :  59  ||B r|| = 0.000401439
+   Pass :  2   Iteration :  60  ||B r|| = 0.000401159
+   Pass :  2   Iteration :  61  ||B r|| = 0.000354086
+   Pass :  2   Iteration :  62  ||B r|| = 0.0003494
+   Pass :  2   Iteration :  63  ||B r|| = 0.000319506
+   Pass :  2   Iteration :  64  ||B r|| = 0.000302255
+   Pass :  2   Iteration :  65  ||B r|| = 0.00028862
+   Pass :  2   Iteration :  66  ||B r|| = 0.000255669
+   Pass :  2   Iteration :  67  ||B r|| = 0.000252894
+   Pass :  2   Iteration :  68  ||B r|| = 0.000216728
+   Pass :  2   Iteration :  69  ||B r|| = 0.000216728
+   Pass :  2   Iteration :  70  ||B r|| = 0.000184083
+   Pass :  2   Iteration :  71  ||B r|| = 0.000178849
+   Pass :  2   Iteration :  72  ||B r|| = 0.000158339
+   Pass :  2   Iteration :  73  ||B r|| = 0.000135015
+   Pass :  2   Iteration :  74  ||B r|| = 0.000126317
+   Pass :  2   Iteration :  75  ||B r|| = 9.51579e-05
+   Pass :  2   Iteration :  76  ||B r|| = 9.50252e-05
+   Pass :  2   Iteration :  77  ||B r|| = 7.24233e-05
+   Pass :  2   Iteration :  78  ||B r|| = 6.9194e-05
+   Pass :  2   Iteration :  79  ||B r|| = 6.13245e-05
+   Pass :  2   Iteration :  80  ||B r|| = 5.58194e-05
+   Pass :  2   Iteration :  81  ||B r|| = 5.21338e-05
+   Pass :  2   Iteration :  82  ||B r|| = 4.18161e-05
+   Pass :  2   Iteration :  83  ||B r|| = 4.17498e-05
+   Pass :  2   Iteration :  84  ||B r|| = 3.48428e-05
+   Pass :  2   Iteration :  85  ||B r|| = 3.40415e-05
+   Pass :  2   Iteration :  86  ||B r|| = 3.1217e-05
+   Pass :  2   Iteration :  87  ||B r|| = 2.88862e-05
+   Pass :  2   Iteration :  88  ||B r|| = 2.75841e-05
+   Pass :  2   Iteration :  89  ||B r|| = 2.52028e-05
+   Pass :  2   Iteration :  90  ||B r|| = 2.47029e-05
+   Pass :  2   Iteration :  91  ||B r|| = 2.18064e-05
+   Pass :  2   Iteration :  92  ||B r|| = 2.18043e-05
+   Pass :  2   Iteration :  93  ||B r|| = 1.98195e-05
+   Pass :  2   Iteration :  94  ||B r|| = 1.9145e-05
+   Pass :  2   Iteration :  95  ||B r|| = 1.85688e-05
+   Pass :  2   Iteration :  96  ||B r|| = 1.72707e-05
+   Pass :  2   Iteration :  97  ||B r|| = 1.71733e-05
+   Pass :  2   Iteration :  98  ||B r|| = 1.63494e-05
+   Pass :  2   Iteration :  99  ||B r|| = 1.62452e-05
+   Pass :  2   Iteration : 100  ||B r|| = 1.49339e-05
 Restarting...
-   Pass :  3   Iteration : 101  ||B r|| = 1.52205e-05
-   Pass :  3   Iteration : 102  ||B r|| = 1.48373e-05
-   Pass :  3   Iteration : 103  ||B r|| = 1.48339e-05
-   Pass :  3   Iteration : 104  ||B r|| = 1.47629e-05
-   Pass :  3   Iteration : 105  ||B r|| = 1.42381e-05
-   Pass :  3   Iteration : 106  ||B r|| = 1.41964e-05
-   Pass :  3   Iteration : 107  ||B r|| = 1.35097e-05
-   Pass :  3   Iteration : 108  ||B r|| = 1.34834e-05
-   Pass :  3   Iteration : 109  ||B r|| = 1.27974e-05
-   Pass :  3   Iteration : 110  ||B r|| = 1.27928e-05
-   Pass :  3   Iteration : 111  ||B r|| = 1.21922e-05
-   Pass :  3   Iteration : 112  ||B r|| = 1.20549e-05
-   Pass :  3   Iteration : 113  ||B r|| = 1.18268e-05
-   Pass :  3   Iteration : 114  ||B r|| = 1.11367e-05
-   Pass :  3   Iteration : 115  ||B r|| = 1.10641e-05
-   Pass :  3   Iteration : 116  ||B r|| = 9.70155e-06
-   Pass :  3   Iteration : 117  ||B r|| = 9.68918e-06
-   Pass :  3   Iteration : 118  ||B r|| = 8.41859e-06
-   Pass :  3   Iteration : 119  ||B r|| = 8.33612e-06
-   Pass :  3   Iteration : 120  ||B r|| = 7.46782e-06
-   Pass :  3   Iteration : 121  ||B r|| = 6.98112e-06
-   Pass :  3   Iteration : 122  ||B r|| = 6.77193e-06
-   Pass :  3   Iteration : 123  ||B r|| = 5.73383e-06
-   Pass :  3   Iteration : 124  ||B r|| = 5.71615e-06
-   Pass :  3   Iteration : 125  ||B r|| = 4.62728e-06
-   Pass :  3   Iteration : 126  ||B r|| = 4.58033e-06
-   Pass :  3   Iteration : 127  ||B r|| = 3.87684e-06
-   Pass :  3   Iteration : 128  ||B r|| = 3.70327e-06
-   Pass :  3   Iteration : 129  ||B r|| = 3.40779e-06
-   Pass :  3   Iteration : 130  ||B r|| = 3.11203e-06
-   Pass :  3   Iteration : 131  ||B r|| = 3.06127e-06
-   Pass :  3   Iteration : 132  ||B r|| = 2.66494e-06
-   Pass :  3   Iteration : 133  ||B r|| = 2.66492e-06
-   Pass :  3   Iteration : 134  ||B r|| = 2.27334e-06
-   Pass :  3   Iteration : 135  ||B r|| = 2.24097e-06
-   Pass :  3   Iteration : 136  ||B r|| = 1.99619e-06
-   Pass :  3   Iteration : 137  ||B r|| = 1.83387e-06
-   Pass :  3   Iteration : 138  ||B r|| = 1.72523e-06
-   Pass :  3   Iteration : 139  ||B r|| = 1.51783e-06
-   Pass :  3   Iteration : 140  ||B r|| = 1.50252e-06
-   Pass :  3   Iteration : 141  ||B r|| = 1.25423e-06
-   Pass :  3   Iteration : 142  ||B r|| = 1.25071e-06
-   Pass :  3   Iteration : 143  ||B r|| = 1.11636e-06
-   Pass :  3   Iteration : 144  ||B r|| = 1.07203e-06
-   Pass :  3   Iteration : 145  ||B r|| = 9.98103e-07
-   Pass :  3   Iteration : 146  ||B r|| = 9.16113e-07
-   Pass :  3   Iteration : 147  ||B r|| = 9.03641e-07
-   Pass :  3   Iteration : 148  ||B r|| = 8.1855e-07
-   Pass :  3   Iteration : 149  ||B r|| = 8.17341e-07
-   Pass :  3   Iteration : 150  ||B r|| = 7.08372e-07
+   Pass :  3   Iteration : 101  ||B r|| = 1.49241e-05
+   Pass :  3   Iteration : 102  ||B r|| = 1.4635e-05
+   Pass :  3   Iteration : 103  ||B r|| = 1.4616e-05
+   Pass :  3   Iteration : 104  ||B r|| = 1.45912e-05
+   Pass :  3   Iteration : 105  ||B r|| = 1.39829e-05
+   Pass :  3   Iteration : 106  ||B r|| = 1.3975e-05
+   Pass :  3   Iteration : 107  ||B r|| = 1.32189e-05
+   Pass :  3   Iteration : 108  ||B r|| = 1.32073e-05
+   Pass :  3   Iteration : 109  ||B r|| = 1.25627e-05
+   Pass :  3   Iteration : 110  ||B r|| = 1.25576e-05
+   Pass :  3   Iteration : 111  ||B r|| = 1.20837e-05
+   Pass :  3   Iteration : 112  ||B r|| = 1.18606e-05
+   Pass :  3   Iteration : 113  ||B r|| = 1.17086e-05
+   Pass :  3   Iteration : 114  ||B r|| = 1.0957e-05
+   Pass :  3   Iteration : 115  ||B r|| = 1.09353e-05
+   Pass :  3   Iteration : 116  ||B r|| = 9.55489e-06
+   Pass :  3   Iteration : 117  ||B r|| = 9.54778e-06
+   Pass :  3   Iteration : 118  ||B r|| = 8.38962e-06
+   Pass :  3   Iteration : 119  ||B r|| = 8.1429e-06
+   Pass :  3   Iteration : 120  ||B r|| = 7.5415e-06
+   Pass :  3   Iteration : 121  ||B r|| = 6.89102e-06
+   Pass :  3   Iteration : 122  ||B r|| = 6.81467e-06
+   Pass :  3   Iteration : 123  ||B r|| = 5.69781e-06
+   Pass :  3   Iteration : 124  ||B r|| = 5.69694e-06
+   Pass :  3   Iteration : 125  ||B r|| = 4.72281e-06
+   Pass :  3   Iteration : 126  ||B r|| = 4.55223e-06
+   Pass :  3   Iteration : 127  ||B r|| = 3.98534e-06
+   Pass :  3   Iteration : 128  ||B r|| = 3.68672e-06
+   Pass :  3   Iteration : 129  ||B r|| = 3.53189e-06
+   Pass :  3   Iteration : 130  ||B r|| = 3.1058e-06
+   Pass :  3   Iteration : 131  ||B r|| = 3.09983e-06
+   Pass :  3   Iteration : 132  ||B r|| = 2.67061e-06
+   Pass :  3   Iteration : 133  ||B r|| = 2.65239e-06
+   Pass :  3   Iteration : 134  ||B r|| = 2.36359e-06
+   Pass :  3   Iteration : 135  ||B r|| = 2.26306e-06
+   Pass :  3   Iteration : 136  ||B r|| = 2.09292e-06
+   Pass :  3   Iteration : 137  ||B r|| = 1.84149e-06
+   Pass :  3   Iteration : 138  ||B r|| = 1.79937e-06
+   Pass :  3   Iteration : 139  ||B r|| = 1.51014e-06
+   Pass :  3   Iteration : 140  ||B r|| = 1.5101e-06
+   Pass :  3   Iteration : 141  ||B r|| = 1.27073e-06
+   Pass :  3   Iteration : 142  ||B r|| = 1.23914e-06
+   Pass :  3   Iteration : 143  ||B r|| = 1.1508e-06
+   Pass :  3   Iteration : 144  ||B r|| = 1.06079e-06
+   Pass :  3   Iteration : 145  ||B r|| = 1.03456e-06
+   Pass :  3   Iteration : 146  ||B r|| = 9.16945e-07
+   Pass :  3   Iteration : 147  ||B r|| = 9.16053e-07
+   Pass :  3   Iteration : 148  ||B r|| = 8.16262e-07
+   Pass :  3   Iteration : 149  ||B r|| = 8.09268e-07
+   Pass :  3   Iteration : 150  ||B r|| = 7.23817e-07
 Restarting...
-   Pass :  4   Iteration : 151  ||B r|| = 6.99448e-07
-   Pass :  4   Iteration : 152  ||B r|| = 6.61008e-07
-   Pass :  4   Iteration : 153  ||B r|| = 6.39231e-07
-   Pass :  4   Iteration : 154  ||B r|| = 6.25043e-07
-   Pass :  4   Iteration : 155  ||B r|| = 5.80258e-07
-   Pass :  4   Iteration : 156  ||B r|| = 5.75183e-07
-   Pass :  4   Iteration : 157  ||B r|| = 5.15028e-07
-   Pass :  4   Iteration : 158  ||B r|| = 5.14995e-07
-   Pass :  4   Iteration : 159  ||B r|| = 4.5915e-07
-   Pass :  4   Iteration : 160  ||B r|| = 4.50864e-07
-   Pass :  4   Iteration : 161  ||B r|| = 4.2472e-07
-   Pass :  4   Iteration : 162  ||B r|| = 3.94848e-07
-   Pass :  4   Iteration : 163  ||B r|| = 3.85486e-07
-   Pass :  4   Iteration : 164  ||B r|| = 3.32015e-07
-   Pass :  4   Iteration : 165  ||B r|| = 3.30713e-07
-   Pass :  4   Iteration : 166  ||B r|| = 2.82884e-07
-   Pass :  4   Iteration : 167  ||B r|| = 2.81608e-07
-   Pass :  4   Iteration : 168  ||B r|| = 2.49132e-07
-   Pass :  4   Iteration : 169  ||B r|| = 2.38284e-07
-   Pass :  4   Iteration : 170  ||B r|| = 2.22343e-07
-   Pass :  4   Iteration : 171  ||B r|| = 1.98031e-07
-   Pass :  4   Iteration : 172  ||B r|| = 1.94992e-07
-   Pass :  4   Iteration : 173  ||B r|| = 1.59718e-07
-   Pass :  4   Iteration : 174  ||B r|| = 1.59438e-07
-   Pass :  4   Iteration : 175  ||B r|| = 1.29137e-07
-   Pass :  4   Iteration : 176  ||B r|| = 1.22967e-07
-   Pass :  4   Iteration : 177  ||B r|| = 1.09611e-07
-   Pass :  4   Iteration : 178  ||B r|| = 9.5634e-08
-   Pass :  4   Iteration : 179  ||B r|| = 9.23188e-08
-   Pass :  4   Iteration : 180  ||B r|| = 7.39099e-08
-   Pass :  4   Iteration : 181  ||B r|| = 7.38795e-08
-   Pass :  4   Iteration : 182  ||B r|| = 5.85346e-08
-   Pass :  4   Iteration : 183  ||B r|| = 5.75933e-08
-   Pass :  4   Iteration : 184  ||B r|| = 4.90044e-08
-   Pass :  4   Iteration : 185  ||B r|| = 4.51497e-08
-   Pass :  4   Iteration : 186  ||B r|| = 4.22566e-08
-   Pass :  4   Iteration : 187  ||B r|| = 3.67448e-08
-   Pass :  4   Iteration : 188  ||B r|| = 3.66463e-08
-   Pass :  4   Iteration : 189  ||B r|| = 3.09553e-08
-   Pass :  4   Iteration : 190  ||B r|| = 3.07377e-08
-   Pass :  4   Iteration : 191  ||B r|| = 2.61137e-08
-   Pass :  4   Iteration : 192  ||B r|| = 2.47554e-08
-   Pass :  4   Iteration : 193  ||B r|| = 2.24693e-08
-   Pass :  4   Iteration : 194  ||B r|| = 2.04221e-08
-GMRES+GS converged in 194 iterations with a residual norm of 2.04221e-08.
-solver took 34.7799s.
-|| q_h - q_ex || / || q_ex || = 8.71533e-07
-|| t_h - t_ex || / || t_ex || = 8.70766e-07
+   Pass :  4   Iteration : 151  ||B r|| = 6.99108e-07
+   Pass :  4   Iteration : 152  ||B r|| = 6.8195e-07
+   Pass :  4   Iteration : 153  ||B r|| = 6.4363e-07
+   Pass :  4   Iteration : 154  ||B r|| = 6.40555e-07
+   Pass :  4   Iteration : 155  ||B r|| = 5.84198e-07
+   Pass :  4   Iteration : 156  ||B r|| = 5.84198e-07
+   Pass :  4   Iteration : 157  ||B r|| = 5.22727e-07
+   Pass :  4   Iteration : 158  ||B r|| = 5.19502e-07
+   Pass :  4   Iteration : 159  ||B r|| = 4.76136e-07
+   Pass :  4   Iteration : 160  ||B r|| = 4.51977e-07
+   Pass :  4   Iteration : 161  ||B r|| = 4.40105e-07
+   Pass :  4   Iteration : 162  ||B r|| = 3.95644e-07
+   Pass :  4   Iteration : 163  ||B r|| = 3.9429e-07
+   Pass :  4   Iteration : 164  ||B r|| = 3.34484e-07
+   Pass :  4   Iteration : 165  ||B r|| = 3.31121e-07
+   Pass :  4   Iteration : 166  ||B r|| = 2.90532e-07
+   Pass :  4   Iteration : 167  ||B r|| = 2.79719e-07
+   Pass :  4   Iteration : 168  ||B r|| = 2.62621e-07
+   Pass :  4   Iteration : 169  ||B r|| = 2.3747e-07
+   Pass :  4   Iteration : 170  ||B r|| = 2.32698e-07
+   Pass :  4   Iteration : 171  ||B r|| = 1.99758e-07
+   Pass :  4   Iteration : 172  ||B r|| = 1.99734e-07
+   Pass :  4   Iteration : 173  ||B r|| = 1.6391e-07
+   Pass :  4   Iteration : 174  ||B r|| = 1.5843e-07
+   Pass :  4   Iteration : 175  ||B r|| = 1.35571e-07
+   Pass :  4   Iteration : 176  ||B r|| = 1.19196e-07
+   Pass :  4   Iteration : 177  ||B r|| = 1.14667e-07
+   Pass :  4   Iteration : 178  ||B r|| = 9.47835e-08
+   Pass :  4   Iteration : 179  ||B r|| = 9.47155e-08
+   Pass :  4   Iteration : 180  ||B r|| = 7.44848e-08
+   Pass :  4   Iteration : 181  ||B r|| = 7.24879e-08
+   Pass :  4   Iteration : 182  ||B r|| = 6.15084e-08
+   Pass :  4   Iteration : 183  ||B r|| = 5.68199e-08
+   Pass :  4   Iteration : 184  ||B r|| = 5.28487e-08
+   Pass :  4   Iteration : 185  ||B r|| = 4.67336e-08
+   Pass :  4   Iteration : 186  ||B r|| = 4.63097e-08
+   Pass :  4   Iteration : 187  ||B r|| = 3.99562e-08
+   Pass :  4   Iteration : 188  ||B r|| = 3.96076e-08
+   Pass :  4   Iteration : 189  ||B r|| = 3.48135e-08
+   Pass :  4   Iteration : 190  ||B r|| = 3.34378e-08
+   Pass :  4   Iteration : 191  ||B r|| = 3.03757e-08
+   Pass :  4   Iteration : 192  ||B r|| = 2.79632e-08
+   Pass :  4   Iteration : 193  ||B r|| = 2.73083e-08
+   Pass :  4   Iteration : 194  ||B r|| = 2.46544e-08
+   Pass :  4   Iteration : 195  ||B r|| = 2.4636e-08
+   Pass :  4   Iteration : 196  ||B r|| = 2.3096e-08
+   Pass :  4   Iteration : 197  ||B r|| = 2.25486e-08
+   Pass :  4   Iteration : 198  ||B r|| = 2.20582e-08
+   Pass :  4   Iteration : 199  ||B r|| = 2.14767e-08
+GMRES+GS converged in 199 iterations with a residual norm of 2.14767e-08.
+Solver took 11.0348s.
+|| q_h - q_ex || / || q_ex || = 1.08864e-06
+|| t_h - t_ex || / || t_ex || = 1.09497e-06
