@@ -2009,6 +2009,19 @@ private:
    void SetupStateMF(const std::shared_ptr<DerivativeOperator> *derivatives,
                      const size_t n, const MultiVector &x);
 
+   /// Zero the outputs of the @a n @a derivatives with actions on the entity
+   /// type @a t and mark those actions in @a run, false if there are none.
+   static bool ZeroActionOutputs(
+      const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
+      const size_t t, std::vector<std::vector<bool>> &run);
+
+   /// Run the actions of the @a n @a derivatives on the entity type @a t still
+   /// marked in @a run, in the directions @a dir, none if null.
+   static void RunActions(
+      const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
+      const size_t t, const std::vector<std::vector<bool>> &run,
+      const Vector *const *dir);
+
    /// @brief DerivativeOperator::Assemble(Vector &) of the @a n functional
    /// gradients @a derivatives into the @a n vectors @a g.
    void Assemble(const std::shared_ptr<DerivativeOperator> *derivatives,

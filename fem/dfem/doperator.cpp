@@ -445,6 +445,41 @@ std::map<size_t, size_t> DifferentiableOperator::CreateOwnersMap(
    return owners;
 }
 
+bool DifferentiableOperator::ZeroActionOutputs(
+   const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
+   const size_t t, std::vector<std::vector<bool>> &run)
+{
+   bool has_actions = false;
+   for (size_t i = 0; i < n; i++)
+   {
+      auto *k = derivatives[i]->AllIntegrators()[t];
+      run[i].assign(k->callbacks.actions.size(), true);
+      if (k->callbacks.actions.empty()) { continue; }
+      has_actions = true;
+      k->ev.ZeroOutputs(derivatives[i]->outfds);
+   }
+   return has_actions;
+}
+
+void DifferentiableOperator::RunActions(
+   const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
+   const size_t t, const std::vector<std::vector<bool>> &run,
+   const Vector *const *dir)
+{
+   for (size_t i = 0; i < n; i++)
+   {
+      auto &d = *derivatives[i];
+      auto *k = d.AllIntegrators()[t];
+      const auto &callbacks = k->callbacks;
+      for (size_t j = 0; j < callbacks.actions.size(); j++)
+      {
+         if (!run[i][j]) { continue; }
+         callbacks.actions[j](k->ev.in_e, dir ? dir[i] : nullptr, k->ev.out_e,
+                              d.qp_caches);
+      }
+   }
+}
+
 void DifferentiableOperator::Assemble(
    const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
    Vector *const *g) const
@@ -475,17 +510,8 @@ void DifferentiableOperator::Assemble(
       // 2a. Zero the outputs of the gradients with actions on the entity
       // type, skip it if there are none. All their actions run unless a fused
       // action applies them.
-      bool has_actions = false;
       std::vector<std::vector<bool>> run(n);
-      for (size_t i = 0; i < n; i++)
-      {
-         auto *k = derivatives[i]->AllIntegrators()[t];
-         run[i].assign(k->callbacks.actions.size(), true);
-         if (k->callbacks.actions.empty()) { continue; }
-         has_actions = true;
-         k->ev.ZeroOutputs(derivatives[i]->outfds);
-      }
-      if (!has_actions) { continue; }
+      if (!ZeroActionOutputs(derivatives, n, t, run)) { continue; }
 
       // 2b. Fused actions, of the integrators whose derivative ids are a
       // subset of the requested ones.
@@ -518,18 +544,7 @@ void DifferentiableOperator::Assemble(
 
       // 2c. Remaining actions not covered by fused actions.
       // These use the registered individual actions of each integrator.
-      for (size_t i = 0; i < n; i++)
-      {
-         auto &d = *derivatives[i];
-         auto *k = d.AllIntegrators()[t];
-         const auto &callbacks = k->callbacks;
-         for (size_t j = 0; j < callbacks.actions.size(); j++)
-         {
-            if (!run[i][j]) { continue; }
-            callbacks.actions[j](k->ev.in_e, nullptr, k->ev.out_e,
-                                 d.qp_caches);
-         }
-      }
+      RunActions(derivatives, n, t, run, nullptr);
    }
 
    // 3. Sum the outputs of each gradient into its vector, as in
