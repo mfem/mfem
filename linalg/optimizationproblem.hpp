@@ -542,6 +542,8 @@ public:
    /// Resize @a c and fill it with constraint values at @a X, equalities first.
    void EvalConstraints(const MultiVector &X, Vector &c) const
    {
+      MFEM_VERIFY(finalized,
+                  "OptProblem must be finalized before evaluating constraints.");
       c.SetSize(constraints.Size());
       real_t *c_data = c.HostWrite();
       for (int i=0; i<constraints.Size(); i++)
@@ -551,6 +553,8 @@ public:
    /// Resize @a c and fill it with equality-constraint values at @a X.
    void EvalEqualityConstraints(const MultiVector &X, Vector &c) const
    {
+      MFEM_VERIFY(finalized,
+                  "OptProblem must be finalized before evaluating constraints.");
       c.SetSize(num_eq);
       real_t *c_data = c.HostWrite();
       for (int i=0; i<num_eq; i++)
