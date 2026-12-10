@@ -2635,13 +2635,7 @@ real_t SLBQPOptimizer::solve(real_t l, const Vector &xt, Vector &x,
                problem->GetFieldUpperBounds(0));
    }
    nclip++;
-   if (problem == NULL) { return Dot(w, x) - a; }
-   else
-   {
-      const MultiVector fields(x);
-      return problem->EvalConstraint(0, fields) -
-             problem->GetConstraintsLowerBounds().HostRead()[0];
-   }
+   return Dot(w, x) - a;
 }
 
 void SLBQPOptimizer::Mult(const Vector& xt, Vector& x) const
