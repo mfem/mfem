@@ -686,21 +686,13 @@ public:
       const size_t deriv_idx = FindIdx(direction.id, infds);
       for (auto *k : AllIntegrators()) { k->ev.MarkResult(deriv_idx); }
 
-      // Determine if any actions or transposes are registered
-      // and zero the corresponding E-vectors if needed
+      // Determine if any actions or transposes are registered; their
+      // E-vectors are zeroed for the warm-up below or on first use.
       bool has_actions = false, has_transpose = false;
       for (auto *k : AllIntegrators())
       {
-         if (!k->callbacks.actions.empty())
-         {
-            has_actions = true;
-            k->ev.ZeroOutputs(outfds);
-         }
-         if (!k->callbacks.transpose.empty())
-         {
-            has_transpose = true;
-            k->ev.ZeroInputResults(infds);
-         }
+         if (!k->callbacks.actions.empty()) { has_actions = true; }
+         if (!k->callbacks.transpose.empty()) { has_transpose = true; }
       }
 
       // Allocate working storage for the actions and transposes
@@ -710,6 +702,10 @@ public:
          direction_l.SetSize(GetVSize(direction));
          direction_l.UseDevice(true);
          direction_l.Write();
+         for (auto *k : AllIntegrators())
+         {
+            if (!k->callbacks.actions.empty()) { k->ev.ZeroOutputs(outfds); }
+         }
          detail::TransposeOutputs(AllIntegrators(),
                                   &detail::DerivativeCallbacks::actions,
                                   outfds, daction_l);
@@ -728,6 +724,13 @@ public:
 
          if (!lvector_mode)
          {
+            for (auto *k : AllIntegrators())
+            {
+               if (!k->callbacks.transpose.empty())
+               {
+                  k->ev.ZeroInputResults(infds);
+               }
+            }
             detail::TransposeInputResults(
                AllIntegrators(), &detail::DerivativeCallbacks::transpose,
                infds, transpose_result_l);
