@@ -814,6 +814,7 @@ void ParMesh::BuildSharedEdgeElems(int nedges, Mesh& mesh,
 
    shared_edges.SetSize(nedges);
    sedge_ledge. SetSize(nedges);
+   if (nedges == 0) { return; } // e.g. on a single rank: skip the v_to_v table
 
    {
       DSTable v_to_v(NumOfVertices);

@@ -29,6 +29,7 @@
 #include <fstream>
 #include <limits>
 #include <cmath>
+#include <algorithm>
 #include <cstring>
 #include <ctime>
 #include <functional>
@@ -9256,20 +9257,18 @@ int *Mesh::GeneratePartitioning(int nparts, int part_method)
    }
 #endif
 
-   int i, *partitioning;
-
-   ElementToElementTable();
-
-   partitioning = new int[NumOfElements];
+   int i, *partitioning = new int[NumOfElements];
 
    if (nparts == 1)
    {
-      for (i = 0; i < NumOfElements; i++)
-      {
-         partitioning[i] = 0;
-      }
+      // One part needs no element connectivity.
+      std::fill_n(partitioning, NumOfElements, 0);
+      return partitioning;
    }
-   else if (NumOfElements <= nparts)
+
+   ElementToElementTable();
+
+   if (NumOfElements <= nparts)
    {
       for (i = 0; i < NumOfElements; i++)
       {
