@@ -168,7 +168,7 @@ type mu55_ad(const std::vector<type> &T, const std::vector<type> &W)
 {
    auto det = det_2D(T);
    return (det-1.0)*(det-1.0);
-};
+}
 
 // W = |T-T'|^2, where T'= |T|*I/sqrt(2).
 template <typename type>
@@ -298,7 +298,7 @@ type nu14_ad(const std::vector<type> &T, const std::vector<type> &W)
 
    auto d = sqalpha/sqomega - sqomega/sqalpha;
    return 0.5*d*d;
-};
+}
 
 // (1/alpha) | A - W |^2
 template <typename type>
