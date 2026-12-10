@@ -33,10 +33,15 @@ private:
    /// Sizes of the input blocks, in functional input order.
    Array<int> input_sizes;
 public:
-   /// Construct a functional with nonnegative block sizes @a input_sizes.
+   /** @brief Construct a functional.
+
+       @param[in] input_sizes  Nonnegative sizes of the input blocks. */
    Functional(Array<int> input_sizes)
       : Operator(1, input_sizes.Sum()), input_sizes(std::move(input_sizes)) {}
-   /// Return the functional value at the input blocks @a x.
+   /** @brief Evaluate the functional.
+
+       @param[in] x  Input blocks with sizes InputSizes().
+       @return The functional value. */
    virtual real_t Eval(const MultiVector &x) const = 0;
 
    /** @brief Return a shared handle to the gradient operator.
@@ -45,15 +50,23 @@ public:
        input and output blocks. GetGradientMV() may supply the Hessian. The
        operator is not tied to a particular evaluation point. Ownership is
        implementation-dependent; borrowed operators and their dependencies
-       must remain valid while the handle is used. The default aborts. */
+       must remain valid while the handle is used. The default aborts.
+
+       @return Shared handle to the gradient operator. */
    virtual std::shared_ptr<Operator> Derivative() const
    { MFEM_ABORT("Derivative not implemented for this functional."); }
 
-   /// Evaluate at @a X, resizing @a Y to one block containing one value.
+   /** @brief Evaluate the functional through the MultiVector interface.
+
+       @param[in]  X  Input blocks with sizes InputSizes().
+       @param[out] Y  Resized to one block containing one value. */
    void MultMV(const MultiVector &X, MultiVector &Y) const override final
    { Y.SetNumBlocks(1); Y[0].SetSize(1); Y[0].HostWrite()[0] = Eval(X); }
 
-   /// Evaluate the concatenated input @a x, resizing @a y to one value.
+   /** @brief Evaluate the functional at a concatenated input.
+
+       @param[in]  x  Concatenated input blocks, of size Width().
+       @param[out] y  Resized to one value. */
    void Mult(const Vector &x, Vector &y) const override final
    {
       MFEM_VERIFY(x.Size() == Width(), "x must be of size " << Width());
@@ -73,10 +86,12 @@ public:
    /// Return a borrowed reference to the stored input block sizes.
    const Array<int> &InputSizes() const { return input_sizes; }
 
-   /** @brief Replace the input block sizes with nonnegative @a new_sizes.
+   /** @brief Replace the input block sizes.
 
        Only the layout and Width() are updated. Derived classes must update
-       any other size-dependent data, including derivative operators. */
+       any other size-dependent data, including derivative operators.
+
+       @param[in] new_sizes  Nonnegative sizes of the input blocks. */
    void SetSizes(Array<int> new_sizes)
    {
       input_sizes = std::move(new_sizes);
@@ -87,22 +102,27 @@ public:
 /** @brief Adapt a linear Operator to single-block MultiVector inputs.
 
     MultMV() applies the wrapped operator to the only block; GetGradientMV()
-    returns this operator, so that the result also supports MultMV(). This can represent the gradient x -> A x of
-    a quadratic functional 1/2 x^T A x with symmetric A. */
+    returns this operator, so that the result also supports MultMV(). This can
+    represent the gradient x -> A x of a quadratic functional 1/2 x^T A x with
+    symmetric A. */
 class LinearMVOperator : public Operator
 {
    /// Shared or non-owning handle to the wrapped linear operator.
    std::shared_ptr<Operator> op;
 public:
-   /// Wrap non-null @a op_ using its existing shared-pointer ownership policy.
+   /** @brief Wrap an operator held by a shared pointer.
+
+       @param[in] op_  Non-null operator; its ownership policy is kept. */
    explicit LinearMVOperator(std::shared_ptr<Operator> op_)
       : Operator(op_ ? op_->Height() : 0, op_ ? op_->Width() : 0),
         op(std::move(op_))
    { MFEM_VERIFY(op, "Operator must not be null."); }
-   /** @brief Wrap non-null @a op_, optionally taking ownership.
+   /** @brief Wrap an operator, optionally taking ownership.
 
-       If @a take_ownership is true, ownership is transferred; otherwise @a op_
-       is borrowed and must outlive this wrapper and all its copies. */
+       @param[in] op_             Non-null operator.
+       @param[in] take_ownership  If true, ownership is transferred; otherwise
+                                  @a op_ is borrowed and must outlive this
+                                  wrapper and all its copies. */
    LinearMVOperator(Operator *op_, bool take_ownership = false)
       : Operator(op_ ? op_->Height() : 0, op_ ? op_->Width() : 0)
    {
@@ -111,10 +131,16 @@ public:
       else { op = std::shared_ptr<Operator>(op_, [](Operator*) {}); }
    }
 
-   /// Apply the wrapped operator to @a x, writing to pre-sized @a y.
+   /** @brief Apply the wrapped operator.
+
+       @param[in]  x  Input vector.
+       @param[out] y  Pre-sized output vector. */
    void Mult(const Vector &x, Vector &y) const override { op->Mult(x, y); }
 
-   /// Apply to the only block of @a X; resize @a Y to one Height()-sized block.
+   /** @brief Apply the wrapped operator to a single-block input.
+
+       @param[in]  X  Input with one block.
+       @param[out] Y  Resized to one block of size Height(). */
    void MultMV(const MultiVector &X, MultiVector &Y) const override
    {
       MFEM_VERIFY(X.NumBlocks() == 1,
@@ -147,9 +173,12 @@ protected:
    /// Shared or borrowed gradient operator; null if no derivative is supplied.
    std::shared_ptr<Operator> df;
 protected:
-   /** @brief Initialize block sizes @a input_sizes and callable @a eval_func_.
+   /** @brief Construct a wrapper without a gradient operator.
 
-       For derived classes installing a gradient later with SetDerivative(). */
+       For derived classes installing a gradient later with SetDerivative().
+
+       @param[in] input_sizes  Nonnegative sizes of the input blocks.
+       @param[in] eval_func_   Callable evaluating the functional. */
    FunctionalWrapper(Array<int> input_sizes, EvalFunc eval_func_)
       : Functional(std::move(input_sizes)), eval_func(std::move(eval_func_))
    {
@@ -157,11 +186,14 @@ protected:
       { MFEM_VERIFY(s >= 0, "Input sizes must be non-negative."); }
    }
 
-   /** @brief Set a non-null gradient operator of size Width() by Width().
+   /** @brief Set the gradient operator.
 
-       If @a own is true, ownership of @a derivative_op is transferred to this
-       wrapper. Otherwise it is borrowed and must outlive this wrapper, its
-       copies, and any handles returned by Derivative(). */
+       @param[in] derivative_op  Non-null operator of size Width() by Width().
+       @param[in] own            If true, ownership of @a derivative_op is
+                                 transferred to this wrapper. Otherwise it is
+                                 borrowed and must outlive this wrapper, its
+                                 copies, and any handles returned by
+                                 Derivative(). */
    void SetDerivative(Operator* derivative_op, bool own)
    {
       MFEM_VERIFY(derivative_op, "Derivative operator must not be null.");
@@ -174,12 +206,17 @@ protected:
       else { df = std::shared_ptr<Operator>(derivative_op, [](Operator*) {}); }
    }
 public:
-   /** @brief Wrap @a eval_func_ with input block sizes @a input_sizes.
+   /** @brief Construct a wrapper from a callable and a gradient operator.
 
-       @a derivative_op may be null for evaluation-only use. Otherwise it must
-       satisfy SetDerivative()'s requirements. If @a take_ownership is true,
-       ownership is transferred; otherwise the operator is borrowed and must
-       outlive this wrapper, its copies, and returned derivative handles. */
+       @param[in] input_sizes     Nonnegative sizes of the input blocks.
+       @param[in] eval_func_      Callable evaluating the functional.
+       @param[in] derivative_op   Gradient operator satisfying
+                                  SetDerivative()'s requirements, or null for
+                                  evaluation-only use.
+       @param[in] take_ownership  If true, ownership of @a derivative_op is
+                                  transferred; otherwise it is borrowed and
+                                  must outlive this wrapper, its copies, and
+                                  returned derivative handles. */
    FunctionalWrapper(Array<int> input_sizes, EvalFunc eval_func_,
                      Operator *derivative_op, bool take_ownership = false)
       : FunctionalWrapper(std::move(input_sizes), std::move(eval_func_))
@@ -187,7 +224,10 @@ public:
       if (derivative_op) { SetDerivative(derivative_op, take_ownership); }
    }
 
-   /// Evaluate the stored callable at @a x; abort if the callable is empty.
+   /** @brief Evaluate the stored callable; abort if the callable is empty.
+
+       @param[in] x  Input blocks with sizes InputSizes().
+       @return The functional value. */
    real_t Eval(const MultiVector &x) const override
    {
       MFEM_VERIFY(eval_func, "Eval function must not be null.");
@@ -227,7 +267,11 @@ private:
    /// Upper constraint bound; equal to the target for an equality.
    real_t upper;
 
-   /// Internal constructor for @a role with bounds @a lower_ and @a upper_.
+   /** @brief Internal constructor.
+
+       @param[in] role    Kind of functional.
+       @param[in] lower_  Lower bound.
+       @param[in] upper_  Upper bound. */
    FunctionalRole(Role role, real_t lower_, real_t upper_)
       : role(role), lower(lower_), upper(upper_) {}
 public:
@@ -235,11 +279,16 @@ public:
    static FunctionalRole Objective()
    { return FunctionalRole(Role::OBJ, -infinity(), infinity()); }
 
-   /// Return an equality role with functional value equal to @a target.
+   /** @brief Return an equality role.
+
+       @param[in] target  Required functional value. */
    static FunctionalRole Equality(real_t target)
    { return FunctionalRole(Role::EQ, target, target); }
 
-   /// Return an inequality role with inclusive bounds @a lower <= @a upper.
+   /** @brief Return an inequality role.
+
+       @param[in] lower  Inclusive lower bound.
+       @param[in] upper  Inclusive upper bound, not smaller than @a lower. */
    static FunctionalRole Inequality(real_t lower, real_t upper)
    {
       MFEM_VERIFY(lower <= upper, "Inequality constraint lower bound "
@@ -339,20 +388,35 @@ protected:
    /// Cached gradient handles, obtained on first use after finalization.
    mutable std::vector<std::shared_ptr<Operator>> func_derivatives;
 
-   /// Check functional @a func_id's field mapping against its input sizes.
-   virtual void ValidateFunctionalInputs(int func_id) const;
-   /// Evaluate functional @a i at the full field input @a X after Finalize().
-   virtual real_t Eval(int i, const MultiVector &X) const;
-   /** @brief Evaluate functional @a i's gradient at the full field input @a X.
+   /** @brief Check a functional's field mapping against its input sizes.
 
-       Internal evaluation after Finalize(). @a dfdXin must have one pre-sized,
-       writable block per func_input_ids[i], in that order. */
+       @param[in] func_id  Functional id. */
+   virtual void ValidateFunctionalInputs(int func_id) const;
+   /** @brief Evaluate a functional after Finalize().
+
+       @param[in] i  Functional id.
+       @param[in] X  Input with one block per field.
+       @return The functional value. */
+   virtual real_t Eval(int i, const MultiVector &X) const;
+   /** @brief Evaluate a functional's gradient on the fields it uses.
+
+       Internal evaluation after Finalize().
+
+       @param[in]  i       Functional id.
+       @param[in]  X       Input with one block per field.
+       @param[out] dfdXin  One pre-sized, writable block per
+                           func_input_ids[i], in that order. */
    virtual void EvalDerivativeCompact(int i, const MultiVector &X,
                                       MultiVector &dfdXin) const;
-   /** @brief Evaluate functional @a i's gradient at @a X over all fields.
+   /** @brief Evaluate a functional's gradient over all fields.
 
-       Resize @a dfdX to GetFieldSizes(), zero unused fields, and fill the other
-       blocks with EvalDerivativeCompact(). Requires Finalize(). */
+       Requires Finalize().
+
+       @param[in]  i     Functional id.
+       @param[in]  X     Input with one block per field.
+       @param[out] dfdX  Resized to GetFieldSizes(); unused fields are zero,
+                         the other blocks are filled with
+                         EvalDerivativeCompact(). */
    void EvalDerivative(int i, const MultiVector &X, MultiVector &dfdX) const;
 
 public:
@@ -366,15 +430,20 @@ public:
    /// A subproblem copied into an OptimizationProblem would lose its reduction.
    OptimizationProblem &operator=(const SubOptimizationProblem &) = delete;
 
-   /** @brief Register a field of nonnegative @a size with no essential dofs.
+   /** @brief Register a field with no essential dofs.
+
+       @param[in] size  Nonnegative field size.
        @return The new field id. */
    int RegisterField(int size);
 
-   /** @brief Register a field of nonnegative @a size and return its field id.
+   /** @brief Register a field with essential dofs.
 
-       @a ess_dofs must be sorted, unique indices in [0, size). If @a copy_ess
-       is true, the array is copied; otherwise it is borrowed and must outlive
-       this problem and any copies or subproblems using it. */
+       @param[in] size      Nonnegative field size.
+       @param[in] ess_dofs  Sorted, unique indices in [0, size).
+       @param[in] copy_ess  If true, @a ess_dofs is copied; otherwise it is
+                            borrowed and must outlive this problem and any
+                            copies or subproblems using it.
+       @return The new field id. */
    int RegisterField(int size, const Array<int> &ess_dofs, bool copy_ess=true);
 
    /// Return the stored field sizes in registration order.
@@ -383,50 +452,67 @@ public:
       return field_sizes;
    }
 
-   /** @brief Resize field @a field_id to nonnegative @a new_size.
+   /** @brief Resize a field.
 
        Essential dofs and bounds are cleared; references previously returned
        by GetEssDofs(), GetFieldLowerBounds() and GetFieldUpperBounds() for
        this field are invalidated. The caller must update any affected
-       functionals separately before calling Finalize(). */
+       functionals separately before calling Finalize().
+
+       @param[in] field_id  Field id.
+       @param[in] new_size  Nonnegative field size. */
    void UpdateFieldSize(int field_id, int new_size);
 
-   /** @brief Resize field @a field_id and replace its essential dofs.
+   /** @brief Resize a field and replace its essential dofs.
 
-       @a new_size must be nonnegative; @a new_ess_dofs must be sorted, unique
-       indices in [0, new_size). Bounds are cleared, and references previously
-       returned by GetEssDofs(), GetFieldLowerBounds() and GetFieldUpperBounds()
-       for this field are invalidated, so @a new_ess_dofs must not be one of
-       them. Update affected functionals separately before Finalize(). If
-       @a copy_ess is true, copy the array; otherwise it must outlive this
-       problem and all copies or subproblems using it. */
+       Bounds are cleared, and references previously returned by GetEssDofs(),
+       GetFieldLowerBounds() and GetFieldUpperBounds() for this field are
+       invalidated. Update affected functionals separately before Finalize().
+
+       @param[in] field_id      Field id.
+       @param[in] new_size      Nonnegative field size.
+       @param[in] new_ess_dofs  Sorted, unique indices in [0, new_size); it
+                                must not be a reference returned by
+                                GetEssDofs() for this field.
+       @param[in] copy_ess      If true, @a new_ess_dofs is copied; otherwise
+                                it must outlive this problem and all copies or
+                                subproblems using it. */
    void UpdateFieldSize(int field_id, int new_size,
                         const Array<int> &new_ess_dofs, bool copy_ess=true);
 
-   /** @brief Set dofwise bounds @a lower and @a upper for field @a field_id.
+   /** @brief Set dofwise bounds for a field.
 
-       Both vectors must match the field size, with lower <= upper entrywise.
-       If @a copy_bounds is true, the vectors are copied; otherwise they are
-       borrowed and must outlive this problem and all copies or subproblems
-       using them. */
+       @param[in] field_id     Field id.
+       @param[in] lower_bound  Lower bounds, of the field size.
+       @param[in] upper_bound  Upper bounds, of the field size, with
+                               lower_bound <= upper_bound entrywise.
+       @param[in] copy_bounds  If true, the vectors are copied; otherwise they
+                               are borrowed and must outlive this problem and
+                               all copies or subproblems using them. */
    void SetFieldBounds(int field_id, const Vector &lower_bound,
                        const Vector &upper_bound,
                        bool copy_bounds=true);
 
-   /// Return whether the valid field id @a field_id has dofwise bounds.
+   /** @brief Return whether a field has dofwise bounds.
+
+       @param[in] field_id  Valid field id. */
    bool HasFieldBounds(int field_id) const
    {
       return field_lower_bounds[field_id] != nullptr;
    }
 
-   /// Return field @a field_id's lower bounds; requires HasFieldBounds().
+   /** @brief Return a field's lower bounds; requires HasFieldBounds().
+
+       @param[in] field_id  Field id. */
    const Vector& GetFieldLowerBounds(int field_id) const
    {
       MFEM_VERIFY(field_id >= 0 && field_id < field_sizes.Size(),
                   "Field index out of range.");
       return *field_lower_bounds[field_id];
    }
-   /// Return field @a field_id's upper bounds; requires HasFieldBounds().
+   /** @brief Return a field's upper bounds; requires HasFieldBounds().
+
+       @param[in] field_id  Field id. */
    const Vector& GetFieldUpperBounds(int field_id) const
    {
       MFEM_VERIFY(field_id >= 0 && field_id < field_sizes.Size(),
@@ -434,7 +520,9 @@ public:
       return *field_upper_bounds[field_id];
    }
 
-   /// Return the stored essential-dof indices for @a field_id; empty if none.
+   /** @brief Return a field's essential-dof indices; empty if none.
+
+       @param[in] field_id  Field id. */
    const Array<int> &GetEssDofs(int field_id) const
    {
       MFEM_VERIFY(field_id >= 0 && field_id < field_sizes.Size(),
@@ -442,16 +530,24 @@ public:
       return *field_ess_dofs[field_id];
    }
 
-   /** @brief Register non-null @a f with @a role and return its functional id.
+   /** @brief Register a functional.
 
-       @a field_ids must be valid and unique. Their sizes must match
-       f->InputSizes() in the given order. If @a take_ownership is true,
-       ownership is transferred; otherwise @a f is borrowed and must outlive
-       this problem and all copies or subproblems using it. */
+       @param[in] role            Role of the functional.
+       @param[in] field_ids       Valid, unique field ids; their sizes must
+                                  match f->InputSizes() in the given order.
+       @param[in] f               Non-null functional.
+       @param[in] take_ownership  If true, ownership is transferred; otherwise
+                                  @a f is borrowed and must outlive this
+                                  problem and all copies or subproblems using
+                                  it.
+       @return The new functional id. */
    int RegisterFunctional(FunctionalRole role, const Array<int> &field_ids,
                           Functional *f, bool take_ownership=false);
 
-   /// Change functional @a func_id to @a role; requires finalization again.
+   /** @brief Change the role of a functional; requires finalization again.
+
+       @param[in] func_id  Functional id.
+       @param[in] role     New role. */
    void ChangeRole(int func_id, FunctionalRole role);
    /// Return handles in registration order with their existing ownership.
    std::vector<std::shared_ptr<Functional>> GetFunctionals() const { return funcs; }
@@ -509,38 +605,59 @@ public:
       return num_eq;
    }
 
-   /// Return the objective value at @a X; requires a registered objective.
-   real_t EvalObjective(const MultiVector &X) const;
-   /** @brief Fill @a dfdX with the objective gradient at @a X.
+   /** @brief Evaluate the objective; requires a registered objective.
 
-       Requires an objective. Resize @a dfdX to GetFieldSizes(), zeroing fields
-       not used by the objective. */
+       @param[in] X  Input with one block per field.
+       @return The objective value. */
+   real_t EvalObjective(const MultiVector &X) const;
+   /** @brief Evaluate the objective gradient; requires an objective.
+
+       @param[in]  X     Input with one block per field.
+       @param[out] dfdX  Resized to GetFieldSizes(); fields not used by the
+                         objective are zero. */
    void EvalObjectiveDerivative(const MultiVector &X, MultiVector &dfdX) const;
 
-   /** @brief Fill @a dc_dX with constraint @a i's gradient at @a X.
+   /** @brief Evaluate the gradient of one constraint.
 
-       Resize @a dc_dX to GetFieldSizes(), zeroing fields not used by the
-       constraint. */
+       @param[in]  i      Constraint index.
+       @param[in]  X      Input with one block per field.
+       @param[out] dc_dX  Resized to GetFieldSizes(); fields not used by the
+                          constraint are zero. */
    void EvalConstraintDerivative(int i, const MultiVector &X,
                                  MultiVector &dc_dX) const;
 
-   /** @brief Evaluate constraint gradients at @a X as columns of @a JT.
+   /** @brief Evaluate constraint gradients as the columns of a matrix.
 
-       Use constraint indices in [start, end); @a end = -1 selects all remaining
-       constraints. Resize @a JT to GetFieldSizes().Sum() rows and end - start
-       columns, with rows in concatenated field order. Requires Finalize(). */
+       Requires Finalize().
+
+       @param[in]  X      Input with one block per field.
+       @param[out] JT     Resized to GetFieldSizes().Sum() rows and end - start
+                          columns, with rows in concatenated field order.
+       @param[in]  start  First constraint index.
+       @param[in]  end    One past the last constraint index; -1 selects all
+                          remaining constraints. */
    void EvalConstraintJacobianTranspose(const MultiVector &X,
                                         DenseMatrix &JT, int start=0, int end=-1) const;
-   /// Resize @a JT and fill its columns with equality gradients at @a X.
+   /** @brief Evaluate the equality-constraint gradients as matrix columns.
+
+       @param[in]  X   Input with one block per field.
+       @param[out] JT  Resized; one column per equality constraint. */
    void EvalEqualityConstraintJacobianTranspose(const MultiVector &X,
                                                 DenseMatrix &JT) const
    { EvalConstraintJacobianTranspose(X, JT, 0, num_eq); }
-   /// Resize @a JT and fill its columns with inequality gradients at @a X.
+   /** @brief Evaluate the inequality-constraint gradients as matrix columns.
+
+       @param[in]  X   Input with one block per field.
+       @param[out] JT  Resized; one column per inequality constraint. */
    void EvalInequalityConstraintJacobianTranspose(const MultiVector &X,
                                                   DenseMatrix &JT) const
    { EvalConstraintJacobianTranspose(X, JT, num_eq, constraints.Size()); }
 
-   /// Return constraint @a i's value at @a X; do not subtract its bounds.
+   /** @brief Evaluate one constraint; its bounds are not subtracted.
+
+       @param[in] i  Constraint index.
+       @param[in] X  Input with one block per field.
+       @return The constraint value. */
    real_t EvalConstraint(int i, const MultiVector &X) const
    {
       MFEM_VERIFY(finalized,
@@ -550,7 +667,10 @@ public:
       return Eval(constraint_ids[i], X);
    }
 
-   /// Resize @a c and fill it with constraint values at @a X, equalities first.
+   /** @brief Evaluate all constraints, equalities first.
+
+       @param[in]  X  Input with one block per field.
+       @param[out] c  Resized to the number of constraints. */
    void EvalConstraints(const MultiVector &X, Vector &c) const
    {
       MFEM_VERIFY(finalized,
@@ -561,7 +681,10 @@ public:
       { c_data[i] = EvalConstraint(i, X); }
    }
 
-   /// Resize @a c and fill it with equality-constraint values at @a X.
+   /** @brief Evaluate the equality constraints.
+
+       @param[in]  X  Input with one block per field.
+       @param[out] c  Resized to the number of equality constraints. */
    void EvalEqualityConstraints(const MultiVector &X, Vector &c) const
    {
       MFEM_VERIFY(finalized,
@@ -572,7 +695,10 @@ public:
       { c_data[i] = EvalConstraint(i, X); }
    }
 
-   /// Resize @a c and fill it with inequality-constraint values at @a X.
+   /** @brief Evaluate the inequality constraints.
+
+       @param[in]  X  Input with one block per field.
+       @param[out] c  Resized to the number of inequality constraints. */
    void EvalInequalityConstraints(const MultiVector &X, Vector &c) const
    {
       MFEM_VERIFY(finalized,
@@ -585,12 +711,21 @@ public:
 
    /** @brief Return a finalized problem with selected fields and functionals.
 
-       @a active_field_ids and @a active_func_ids list unique registration ids
-       in the desired order. @a X supplies parent-field values for frozen inputs
-       and, if @a remove_ess_dofs is true, removed essential dofs. Values are
-       copied if @a copy_X is true; otherwise @a X and its blocks must outlive
-       the returned problem and its copies. See SubOptimizationProblem for
-       input requirements and current restrictions. */
+       See SubOptimizationProblem for input requirements and current
+       restrictions.
+
+       @param[in] active_field_ids  Unique field ids, in the desired order.
+       @param[in] active_func_ids   Unique functional ids, in the desired
+                                    order.
+       @param[in] X                 Parent-field values for frozen inputs and,
+                                    if @a remove_ess_dofs is true, removed
+                                    essential dofs.
+       @param[in] copy_X            If true, the values are copied; otherwise
+                                    @a X and its blocks must outlive the
+                                    returned problem and its copies.
+       @param[in] remove_ess_dofs   Whether essential dofs are removed from the
+                                    active fields.
+       @return The reduced problem. */
    SubOptimizationProblem MakeSubProblem(
       const Array<int> &active_field_ids,
       const Array<int> &active_func_ids,
@@ -634,42 +769,69 @@ class SubOptimizationProblem : public OptimizationProblem
    /// Work vectors per parent field for reconstructed inputs and derivatives.
    mutable std::vector<Vector> xwork, dwork;
 
-   /// Return whether essential dofs are removed from parent field @a p.
+   /** @brief Return whether essential dofs are removed from a parent field.
+
+       @param[in] p  Parent field id. */
    bool IsEssRemoved(int p) const
    { return remove_ess_dofs && parent_ess_dofs[p]->Size() > 0; }
-   /** @brief Reconstruct functional @a i's input from active fields @a X.
+   /** @brief Reconstruct a functional's input from the active fields.
 
-       Resize @a Xin to parent_input_ids[i].Size() blocks borrowing vectors from
-       @a X, X0, or work storage. The source data and buffers must remain valid
-       while these references are used. */
+       The source data and buffers must remain valid while the references in
+       @a Xin are used.
+
+       @param[in]  i    Functional id.
+       @param[in]  X    Input with one block per subproblem field.
+       @param[out] Xin  Resized to parent_input_ids[i].Size() blocks borrowing
+                        vectors from @a X, X0, or work storage. */
    void BuildInput(int i, const MultiVector &X, MultiVector &Xin) const;
 
 protected:
-   /// Check functional @a func_id's layout against its parent-field mapping.
+   /** @brief Check a functional's layout against its parent-field mapping.
+
+       @param[in] func_id  Functional id. */
    void ValidateFunctionalInputs(int func_id) const override;
-   /// Evaluate functional @a i at @a X using the reconstructed parent input.
+   /** @brief Evaluate a functional using the reconstructed parent input.
+
+       @param[in] i  Functional id.
+       @param[in] X  Input with one block per subproblem field.
+       @return The functional value. */
    real_t Eval(int i, const MultiVector &X) const override;
-   /// Fill pre-sized @a dfdXin with functional @a i's gradient at @a X.
+   /** @brief Evaluate a functional's gradient on the active fields it uses.
+
+       @param[in]  i       Functional id.
+       @param[in]  X       Input with one block per subproblem field.
+       @param[out] dfdXin  Pre-sized blocks, one per active input field. */
    void EvalDerivativeCompact(int i, const MultiVector &X,
                               MultiVector &dfdXin) const override;
 
 public:
    /** @brief Construct a finalized reduction of @a parent.
 
-       @a active_field_ids and @a active_func_ids contain unique parent
-       registration ids, in the desired order. @a X0_ must match the parent's
-       field layout; it is required if selected functionals use inactive fields
-       or if @a remove_ess_dofs is true and active fields have essential dofs.
-       When @a copy_X is true, the values are copied; otherwise @a X0_ and its
-       blocks are borrowed and must outlive this object and its copies.
-       Essential-dof removal supports either ownership mode. */
+       Essential-dof removal supports either ownership mode of @a X0_.
+
+       @param[in] parent            Problem to reduce.
+       @param[in] active_field_ids  Unique parent field ids, in the desired
+                                    order.
+       @param[in] active_func_ids   Unique parent functional ids, in the
+                                    desired order.
+       @param[in] X0_               Values matching the parent's field layout;
+                                    required if selected functionals use
+                                    inactive fields or if @a remove_ess_dofs is
+                                    true and active fields have essential dofs.
+       @param[in] copy_X            If true, the values are copied; otherwise
+                                    @a X0_ and its blocks are borrowed and must
+                                    outlive this object and its copies.
+       @param[in] remove_ess_dofs   Whether essential dofs are removed from the
+                                    active fields. */
    SubOptimizationProblem(const OptimizationProblem &parent,
                           const Array<int> &active_field_ids,
                           const Array<int> &active_func_ids,
                           const MultiVector *X0_=nullptr, bool copy_X=false,
                           bool remove_ess_dofs=false);
 
-   /// Return the parent field id of the valid subproblem field @a i.
+   /** @brief Return the parent field id of a subproblem field.
+
+       @param[in] i  Valid subproblem field id. */
    int ParentFieldId(int i) const { return parent_field_ids[i]; }
 };
 }
