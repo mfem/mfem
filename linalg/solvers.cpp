@@ -2584,7 +2584,7 @@ void SLBQPOptimizer::SetOptimizationProblem(const OptimizationProblem &prob)
                prob.GetFieldUpperBounds(0).Size() == field_size,
                "Field bounds must match the field size.");
 
-   if (print_options.warnings)
+   if (print_options.warnings && prob.HasObjective())
    {
       MFEM_WARNING("Objective functional is ignored as SLBQP always minimizes "
                    "the l2 norm of (x - x_target).");
