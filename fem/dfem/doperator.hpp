@@ -932,17 +932,21 @@ public:
       }
       if (cached_apply) { EnsureQpCache(); }
       prolongation(direction, x, direction_l, lvector_mode);
+      // Under LVECTOR, the direction the L-vector aliases is synced after use.
+      const bool alias = lvector_mode && direction_l.Size() == x.Size();
       if constexpr (std::is_same_v<vector_t, MultiVector>)
       {
          if (lvector_mode)
          {
             // Apply transposed restriction straight into the output vector.
             ApplyActions(&direction_l, y);
+            if (alias) { x.SyncMemory(direction_l); }
             return;
          }
       }
       ApplyActions(&direction_l, daction_l);
       prolongation_transpose(outfds, daction_l, y, lvector_mode);
+      if (alias) { x.SyncMemory(direction_l); }
    }
 
    /// @brief Apply the derivative operator to a full input state.

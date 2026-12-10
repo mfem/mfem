@@ -716,6 +716,13 @@ void DifferentiableOperator::MultSecondDerivatives(
       prolongation_transpose(d->outfds[0], *d->daction_l[0], *y_i,
                              d->lvector_mode);
    }
+
+   // Under LVECTOR, sync the directions the L-vectors alias.
+   if (mult_level != MultLevel::LVECTOR) { return; }
+   for (const auto &[key, d_l] : prolonged)
+   {
+      if (d_l->Size() == key.first->Size()) { key.first->SyncMemory(*d_l); }
+   }
 }
 
 void DifferentiableOperator::MultSecondDerivatives(
