@@ -20,6 +20,8 @@ Options used:
    --bc-neumann
    --no-reduction
    --hybridization
+   --trace-DG
+   --no-trace-ess-bc
    --no-nonlinear
    --no-nonlinear-flux
    --no-nonlinear-pot
@@ -38,15 +40,15 @@ Options used:
    --serial-format
 Device configuration: cpu
 Memory configuration: host-std
-Hybridization init took 0.00977131s.
+Hybridization init took 0.0196702s.
 ***********************************************************
 dim(V) = 1896
 dim(W) = 896
 dim(M) = 552
 dim(V+W+M) = 3344
 ***********************************************************
-Assembly took 0.105581s.
-Preconditioner took 3.3045e-05s.
+Assembly took 0.12094s.
+Preconditioner took 8.7954e-05s.
 
 
  Num MPI tasks = 2
@@ -66,10 +68,7 @@ BoomerAMG SETUP PARAMETERS:
  Coarsening Type = Falgout-CLJP 
  measures are determined locally
 
-
- No global partition option chosen.
-
- Interpolation = one-point interpolation 
+ Interpolation = one-point
  Restriction = local approximate ideal restriction (AIR-1.5)
 
 Operator Matrix Information:
@@ -77,7 +76,7 @@ Operator Matrix Information:
              nonzero            entries/row          row sums
 lev    rows  entries sparse   min  max     avg      min         max
 ======================================================================
-  0     928    22080  0.026     1   36    23.8  -3.509e+00   1.712e-01
+  0     928    22080  0.026     1   36    23.8  -3.509e+00   1.000e+00
   1     445    38733  0.196    35  118    87.0  -3.912e+00   6.671e-02
   2     148    11806  0.539    48  112    79.8  -3.892e+00   3.218e-05
   3      53     2729  0.972    43   53    51.5  -2.398e+00  -2.533e-09
@@ -96,9 +95,9 @@ lev  rows x cols  min  max  avgW     weight      weight       min         max
   4    16 x 3       0    1   0.8   1.000e+00   0.000e+00   0.000e+00   1.000e+00
 
 
-     Complexity:    grid = 1.716595
-                operator = 3.424502
-                memory = 3.493116
+     Complexity:   grid = 1.716595
+               operator = 3.424502
+                 memory = 3.493116
 
 
 
@@ -118,12 +117,12 @@ BoomerAMG SOLVER PARAMETERS:
                    Post-CG relaxation (up):  -1  -1   1
                              Coarsest grid:   0
 
-   Pass :  1   Iteration :   0  ||B r|| = 3.47735
-   Pass :  1   Iteration :   1  ||B r|| = 0.0862214
-   Pass :  1   Iteration :   2  ||B r|| = 0.00121861
-   Pass :  1   Iteration :   3  ||B r|| = 7.68026e-05
-   Pass :  1   Iteration :   4  ||B r|| = 2.78383e-06
-GMRES+HypreAMG converged in 4 iterations with a residual norm of 2.78383e-06.
-solver took 0.0110239s.
-|| q_h - q_ex || / || q_ex || = 0.00131682
-|| t_h - t_ex || / || t_ex || = 0.00187368
+   Pass :  1   Iteration :   0  ||B r|| = 3.4791
+   Pass :  1   Iteration :   1  ||B r|| = 0.0869224
+   Pass :  1   Iteration :   2  ||B r|| = 0.00122795
+   Pass :  1   Iteration :   3  ||B r|| = 7.70966e-05
+   Pass :  1   Iteration :   4  ||B r|| = 2.81184e-06
+GMRES+HypreAMG converged in 4 iterations with a residual norm of 2.81184e-06.
+Solver took 0.0283447s.
+|| q_h - q_ex || / || q_ex || = 0.000195011
+|| t_h - t_ex || / || t_ex || = 7.66163e-06

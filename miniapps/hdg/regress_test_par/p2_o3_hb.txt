@@ -4,8 +4,11 @@ Options used:
    --ncells-y 10
    --size-x 1
    --size-y 1
+   --serial-ref-levels -1
+   --parallel-ref-levels 0
    --order 3
    --no-discontinuous
+   --no-broken-RT
    --centered
    --problem 2
    --time-final 1
@@ -17,13 +20,18 @@ Options used:
    --bc-neumann
    --no-reduction
    --hybridization
+   --trace-DG
+   --no-trace-ess-bc
    --no-nonlinear
+   --no-nonlinear-flux
+   --no-nonlinear-pot
    --no-nonlinear-convection
    --no-nonlinear-diffusion
    --hdg_scheme 1
    --nonlinear-solver 0
    --no-partial-assembly
    --device cpu
+   --no-reconstruct
    --no-mfem
    --no-visit
    --no-paraview
@@ -33,15 +41,15 @@ Options used:
 Device configuration: cpu
 Memory configuration: host-std
 Mesh::GeneratePartitioning(...): edgecut = 10
-Hybridization init took 0.0079448s.
+Hybridization init took 0.0413212s.
 ***********************************************************
 dim(V) = 1660
 dim(W) = 800
 dim(M) = 460
 dim(V+W+M) = 2920
 ***********************************************************
-Assembly took 0.119366s.
-Preconditioner took 5.6222e-05s.
+Assembly took 0.221267s.
+Preconditioner took 9.5012e-05s.
 
 
  Num MPI tasks = 2
@@ -61,10 +69,7 @@ BoomerAMG SETUP PARAMETERS:
  Coarsening Type = Falgout-CLJP 
  measures are determined locally
 
-
- No global partition option chosen.
-
- Interpolation = one-point interpolation 
+ Interpolation = one-point
  Restriction = local approximate ideal restriction (AIR-1.5)
 
 Operator Matrix Information:
@@ -91,9 +96,9 @@ lev  rows x cols  min  max  avgW     weight      weight       min         max
   4    16 x 3       1    1   1.0   1.000e+00   0.000e+00   1.000e+00   1.000e+00
 
 
-     Complexity:    grid = 1.761364
-                operator = 3.666186
-                memory = 3.741196
+     Complexity:   grid = 1.761364
+               operator = 3.666186
+                 memory = 3.741196
 
 
 
@@ -113,13 +118,13 @@ BoomerAMG SOLVER PARAMETERS:
                    Post-CG relaxation (up):  -1  -1   1
                              Coarsest grid:   0
 
-   Pass :  1   Iteration :   0  ||B r|| = 3.55781
-   Pass :  1   Iteration :   1  ||B r|| = 0.0421496
-   Pass :  1   Iteration :   2  ||B r|| = 0.00247931
-   Pass :  1   Iteration :   3  ||B r|| = 0.000118906
-   Pass :  1   Iteration :   4  ||B r|| = 6.1347e-06
-   Pass :  1   Iteration :   5  ||B r|| = 5.55952e-07
-GMRES+HypreAMG converged in 5 iterations with a residual norm of 5.55952e-07.
-solver took 0.0146069s.
-|| q_h - q_ex || / || q_ex || = 0.00101992
-|| t_h - t_ex || / || t_ex || = 0.00146001
+   Pass :  1   Iteration :   0  ||B r|| = 3.55899
+   Pass :  1   Iteration :   1  ||B r|| = 0.0421873
+   Pass :  1   Iteration :   2  ||B r|| = 0.00248127
+   Pass :  1   Iteration :   3  ||B r|| = 0.000119017
+   Pass :  1   Iteration :   4  ||B r|| = 6.13746e-06
+   Pass :  1   Iteration :   5  ||B r|| = 5.55718e-07
+GMRES+HypreAMG converged in 5 iterations with a residual norm of 5.55718e-07.
+Solver took 0.0449793s.
+|| q_h - q_ex || / || q_ex || = 0.00013455
+|| t_h - t_ex || / || t_ex || = 4.27264e-06
