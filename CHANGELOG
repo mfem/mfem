@@ -93,6 +93,10 @@ Linear and nonlinear solvers
   which all the process layers hold since SuperLU_DIST 9.0, are now freed on all
   of them.
 
+- Replaced class OptimizationProblem with a new interface based on registered
+  fields and functionals.hpp. This change is not backward compatible. Updated
+  the HiOp examples ex9 and ex9p.
+
 New and updated examples and miniapps
 -------------------------------------
 - Added a new example for solving the biharmonic equation (examples/ex42) based

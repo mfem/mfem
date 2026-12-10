@@ -30,6 +30,7 @@ list(APPEND SRCS
   multivector.cpp
   ode.cpp
   operator.cpp
+  optimizationproblem.cpp
   ordering.cpp
   particlevector.cpp
   solvers.cpp
@@ -67,6 +68,7 @@ list(APPEND HDRS
   multivector.hpp
   ode.hpp
   operator.hpp
+  optimizationproblem.hpp
   ordering.hpp
   particlevector.hpp
   solvers.hpp

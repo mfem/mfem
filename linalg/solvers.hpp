@@ -932,74 +932,7 @@ int aGMRES(const Operator &A, Vector &x, const Vector &b,
            int m_max, int m_min, int m_step, real_t cf,
            real_t &tol, real_t &atol, int printit);
 
-#ifdef MFEM_USE_HIOP
-class HiopOptimizationProblem;
-#endif
-
-/** Defines operators and constraints for the following optimization problem:
- *
- *    Find x that minimizes the objective function F(x), subject to
- *    C(x) = c_e,
- *    d_lo <= D(x) <= d_hi,
- *    x_lo <= x <= x_hi.
- *
- *  The operators F, C, D must take input of the same size (same width).
- *  Gradients of F, C, D might be needed, depending on the OptimizationSolver.
- *  When used with Hiop, gradients of C and D must be DenseMatrices.
- *  F always returns a scalar value, see CalcObjective(), CalcObjectiveGrad().
- *  C and D can have arbitrary heights.
- *  C and D can be NULL, meaning that their constraints are not used.
- *
- *  When used in parallel, all Vectors are assumed to be true dof vectors, and
- *  the operators are expected to be defined for tdof vectors. */
-class OptimizationProblem
-{
-#ifdef MFEM_USE_HIOP
-   friend class HiopOptimizationProblem;
-#endif
-
-private:
-   /// See NewX().
-   mutable bool new_x = true;
-
-protected:
-   /// Not owned, some can remain unused (NULL).
-   const Operator *C, *D;
-   const Vector *c_e, *d_lo, *d_hi, *x_lo, *x_hi;
-
-   /// Implementations of CalcObjective() and CalcObjectiveGrad() can use this
-   /// method to check if the argument Vector x has been changed after the last
-   /// call to CalcObjective() or CalcObjectiveGrad().
-   /// The result is on by default, and gets set by the OptimizationSolver.
-   bool NewX() const { return new_x; }
-
-public:
-   const int input_size;
-
-   /// In parallel, insize is the number of the local true dofs.
-   OptimizationProblem(int insize, const Operator *C_, const Operator *D_);
-
-   /// Objective F(x). In parallel, the result should be reduced over tasks.
-   virtual real_t CalcObjective(const Vector &x) const = 0;
-   /// The result grad is expected to enter with the correct size.
-   virtual void CalcObjectiveGrad(const Vector &x, Vector &grad) const
-   { MFEM_ABORT("The objective gradient is not implemented."); }
-
-   void SetEqualityConstraint(const Vector &c);
-   void SetInequalityConstraint(const Vector &dl, const Vector &dh);
-   void SetSolutionBounds(const Vector &xl, const Vector &xh);
-
-   const Operator *GetC() const { return C; }
-   const Operator *GetD() const { return D; }
-   const Vector *GetEqualityVec() const { return c_e; }
-   const Vector *GetInequalityVec_Lo() const { return d_lo; }
-   const Vector *GetInequalityVec_Hi() const { return d_hi; }
-   const Vector *GetBoundsVec_Lo() const { return x_lo; }
-   const Vector *GetBoundsVec_Hi() const { return x_hi; }
-
-   int GetNumConstraints() const;
-};
-
+class OptimizationProblem;
 /// Abstract solver for OptimizationProblems.
 class OptimizationSolver : public IterativeSolver
 {
@@ -1040,26 +973,7 @@ protected:
    real_t a;
 
    /// Solve QP at fixed lambda
-   inline real_t solve(real_t l, const Vector &xt, Vector &x, int &nclip) const
-   {
-      add(xt, l, w, x);
-      if (problem == NULL) { x.median(lo,hi); }
-      else
-      {
-         x.median(*problem->GetBoundsVec_Lo(),
-                  *problem->GetBoundsVec_Hi());
-      }
-      nclip++;
-      if (problem == NULL) { return Dot(w, x) - a; }
-      else
-      {
-         Vector c(1);
-         // Includes parallel communication.
-         problem->GetC()->Mult(x, c);
-
-         return c(0) - (*problem->GetEqualityVec())(0);
-      }
-   }
+   real_t solve(real_t l, const Vector &xt, Vector &x, int &nclip) const;
 
    inline void print_iteration(int it, real_t r, real_t l) const;
 
@@ -1070,12 +984,23 @@ public:
    SLBQPOptimizer(MPI_Comm comm_) : OptimizationSolver(comm_) { }
 #endif
 
-   /** Setting an OptimizationProblem will overwrite the Vectors given by
-    *  SetBounds and SetLinearConstraint. The objective function remains
-    *  unchanged. */
+   /** Set a finalized problem with one bounded field and exactly one equality
+    *  constraint. The equality must have a constant gradient and implement
+    *  Functional::Derivative(); linearity is required but not checked. Affine
+    *  constraints are supported.
+    *
+    *  The problem supplies the bounds and linear constraint, superseding
+    *  SetBounds() and SetLinearConstraint(). The objective is ignored: SLBQP
+    *  always minimizes the distance to the target passed to Mult(). The problem
+    *  must remain valid during the solve.
+    *
+    *  A later call to SetBounds() or SetLinearConstraint() detaches the
+    *  problem; both must then be set, as for a solver without a problem. */
    void SetOptimizationProblem(const OptimizationProblem &prob) override;
 
+   /// Set the bounds manually, invalidating problem if one was set.
    void SetBounds(const Vector &lo_, const Vector &hi_);
+   /// Set the linear constraint manually, invalidating problem if one was set.
    void SetLinearConstraint(const Vector &w_, real_t a_);
 
    /** We let the target values play the role of the initial vector xt, from
