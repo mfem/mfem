@@ -50,6 +50,10 @@ Discretization improvements
 
 Meshing improvements
 --------------------
+- Added the new nurbs miniapp nurbs_spacing to reparameterize NURBS patches so
+  that arc lengths of edges in physical space approximately match the relative
+  spacing defined in reference space by knot vectors.
+
 - Improved uniform refinement of meshes containing pyramids by supporting
   children with different geometries. Updated finite element space and grid
   transfer operations to handle the resulting pyramid and tetrahedron elements.
