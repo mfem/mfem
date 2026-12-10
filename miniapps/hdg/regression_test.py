@@ -20,14 +20,35 @@ def equal(a, b):
 
 print('Running Regression Testing:')
 parallel = False
+rebase = False
 filenames = []
-if len(sys.argv) > 1:
-	if sys.argv[1] == '-par':
+argi = 1
+while argi < len(sys.argv):
+	if sys.argv[argi] == '-par':
 		parallel = True
-		if len(sys.argv) > 2:
-			filenames = sys.argv[2:]
+	elif sys.argv[argi] == '-rebase':
+		rebase = True
 	else:
-		filenames = sys.argv[1:]
+		break
+	argi += 1
+filenames = sys.argv[argi:]
+
+def confirm_rebase(filename, output):
+	# Ask the user whether to overwrite the reference file with the new output
+	while True:
+		try:
+			answer = input(f"{bcolors.HEADER}REBASE:{bcolors.RESET} overwrite {filename}? [y/N] ")
+		except EOFError:
+			answer = ''
+		answer = answer.strip().lower()
+		if answer in ('y', 'yes'):
+			with open(filename, "w") as f:
+				f.write(output + '\n')
+			print(f"{bcolors.OKGREEN}REBASED:{bcolors.RESET} {filename}")
+			return True
+		if answer in ('', 'n', 'no'):
+			print(f"Keeping the reference {filename}")
+			return False
 
 if parallel:
 	path = 'regress_test_par/'
@@ -40,6 +61,7 @@ if len(filenames) == 0:
 
 failed = 0
 skipped = 0
+rebased = 0
 
 for i, filename in enumerate(filenames):
 	# Parsing reference file
@@ -185,18 +207,26 @@ for i, filename in enumerate(filenames):
 		else:
 			print(f"{bcolors.WARN}DIFFERS:{bcolors.RESET} {command_line} → different number of iterations")
 			print(cmd_out)
-			failed += 1
-	
+			if rebase and confirm_rebase(filename, cmd_out):
+				rebased += 1
+			else:
+				failed += 1
+
 	if fail:
 		print(f"{bcolors.FAIL}FAILING:{bcolors.RESET} {command_line}", flush=True)
 		print(cmd_out)
-		failed += 1
+		if rebase and confirm_rebase(filename, cmd_out):
+			rebased += 1
+		else:
+			failed += 1
 
 print("----------------------------------------------------------------")
 if skipped > 0:
 	skipped_str = f" ({skipped} / {len(filenames)} skipped)"
 else:
 	skipped_str = ""
+if rebased > 0:
+	skipped_str += f" ({rebased} / {len(filenames)} rebased)"
 if failed == 0:
 	print(f"{bcolors.OKGREEN}SUCCESS:{bcolors.RESET} all tests finished succesfully!" + skipped_str)
 else:
