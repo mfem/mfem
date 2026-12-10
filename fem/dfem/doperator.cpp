@@ -498,7 +498,7 @@ bool DifferentiableOperator::ZeroActionOutputs(
 void DifferentiableOperator::RunActions(
    const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
    const size_t t, const std::vector<std::vector<bool>> &run,
-   const Vector *const *dir)
+   const Vector *const *dir, std::vector<Vector *> *const *out)
 {
    for (size_t i = 0; i < n; i++)
    {
@@ -508,8 +508,8 @@ void DifferentiableOperator::RunActions(
       for (size_t j = 0; j < callbacks.actions.size(); j++)
       {
          if (!run[i][j]) { continue; }
-         callbacks.actions[j](k->ev.in_e, dir ? dir[i] : nullptr, k->ev.out_e,
-                              d.qp_caches);
+         callbacks.actions[j](k->ev.in_e, dir ? dir[i] : nullptr,
+                              out ? *out[i] : k->ev.out_e, d.qp_caches);
       }
    }
 }
@@ -641,20 +641,68 @@ void DifferentiableOperator::MultSecondDerivatives(
       dir_l[i] = it->second;
    }
 
+   // 3. Pick the L-vector each vector sums its blocks into.
+   // The first block given each vector.
+   std::map<Vector *, const DerivativeOperator *> first_of;
+   // The fields of each vector already written: the first write overwrites,
+   // the others add.
+   std::map<Vector *, std::vector<bool>> written;
+   for (size_t i = 0; i < n; i++)
+   {
+      const DerivativeOperator &d = *derivatives[i];
+      // Later blocks given the same vector sum into the first one's.
+      if (!first_of.emplace(y[i], &d).second) { continue; }
+      written[y[i]].assign(d.outfds.size(), false);
+      // In L-vector mode, the vector itself.
+      if (d.lvector_mode) { continue; }
+      // Otherwise the first block's L-vector, never an alias of an E-vector
+      // left by an earlier Mult().
+      detail::ForgetEVectorAliases(d.AllIntegrators(), d.daction_l);
+      if (d.daction_l[0] == nullptr)
+      {
+         d.daction_l[0] = new Vector(GetVSize(d.outfds[0]));
+         d.daction_l[0]->UseDevice(true);
+      }
+   }
+
    // Fused action outputs, indexed by input field.
    std::vector<Vector *> ye(infds.size(), nullptr);
 
-   // 3. Apply the actions one entity type at a time (Domain, Boundary)
+   // 4. Apply the actions one entity type at a time (Domain, Boundary)
    for (size_t t = 0; t < detail::num_entity_types; t++)
    {
-      // 3a. Zero the outputs of the blocks with actions on the entity type,
-      // skip it if there are none.
-      // Every action starts marked to run individually;
-      // 3b unmarks those a fused action covers.
+      // 4a. Pick the row E-vector of each block and mark all its actions to
+      // run individually; 4b unmarks those a fused action covers.
       std::vector<std::vector<bool>> run(n);
-      if (!ZeroActionOutputs(derivatives, n, t, run)) { continue; }
+      std::vector<std::vector<Vector *> *> row_e(n, nullptr);
+      // The block whose out_e is the row E-vector of each vector.
+      std::map<Vector *, size_t> owner_of;
+      // The blocks whose out_e is used: zeroed here, transposed in 4d.
+      std::vector<size_t> row_owners;
+      for (size_t i = 0; i < n; i++)
+      {
+         const DerivativeOperator &d = *derivatives[i];
+         auto *k = d.AllIntegrators()[t];
+         run[i].assign(k->callbacks.actions.size(), true);
+         if (k->callbacks.actions.empty()) { continue; }
 
-      // 3b. Fused actions, one per direction of an integrator whose blocks
+         // Blocks given the same vector share the out_e of the first one,
+         // except Identity outputs, which overwrite instead of adding.
+         const auto &space = d.outfds[0].data;
+         const bool overwrites =
+            std::holds_alternative<const VectorQuadratureSpace *>(space);
+         const size_t owner =
+            overwrites ? i : owner_of.emplace(y[i], i).first->second;
+         if (owner == i)
+         {
+            k->ev.ZeroOutputs(d.outfds);
+            row_owners.push_back(i);
+         }
+         row_e[i] = &derivatives[owner]->AllIntegrators()[t]->ev.out_e;
+      }
+      if (row_owners.empty()) { continue; }
+
+      // 4b. Fused actions, one per direction of an integrator whose blocks
       // in that direction are all requested.
       const auto &cbs = AllIntegrators()[t]->callbacks;
       const size_t num_integrators = cbs.fused_second_derivative_action.size();
@@ -666,7 +714,7 @@ void DifferentiableOperator::MultSecondDerivatives(
          {
             // The owners of the column's blocks, if this call requested all of
             // them with one direction vector; otherwise they run individually
-            // in 3c.
+            // in 4c.
             std::vector<size_t> column;
             for (size_t id : ids)
             {
@@ -685,15 +733,15 @@ void DifferentiableOperator::MultSecondDerivatives(
             const DerivativeOperator &first = *derivatives[column[0]];
             const std::vector<Vector *> &xe = first.AllIntegrators()[t]->ev.in_e;
 
-            // The fused action writes each row into the output E-vector
-            // of its owner, column[c].
+            // The fused action adds each row into the row E-vector of its
+            // owner, column[c].
             for (size_t c = 0; c < ids.size(); c++)
             {
                const size_t i = column[c];
                const size_t gradient_id = ids[c];
                const size_t row_idx = FindIdx(gradient_id, infds);
                const second_derivative_key_t key {gradient_id, direction_id};
-               ye[row_idx] = derivatives[i]->AllIntegrators()[t]->ev.out_e[0];
+               ye[row_idx] = (*row_e[i])[0];
                run[i][cbs.DerivativeCallbackIndex(integ, key)] = false;
             }
 
@@ -701,27 +749,31 @@ void DifferentiableOperator::MultSecondDerivatives(
          }
       }
 
-      // 3c. Remaining actions not covered by fused actions.
-      RunActions(derivatives, n, t, run, dir_l.data());
+      // 4c. Remaining actions not covered by fused actions.
+      RunActions(derivatives, n, t, run, dir_l.data(), row_e.data());
+
+      // 4d. Transpose each row E-vector into the L-vector of its vector, as
+      // in DerivativeOperator::Mult().
+      for (size_t i : row_owners)
+      {
+         const DerivativeOperator &d = *derivatives[i];
+         const DerivativeOperator &f = *first_of.at(y[i]);
+         MultiVector y_l(d.lvector_mode ? *y[i] : *f.daction_l[0]);
+         d.AllIntegrators()[t]->ev.TransposeOutputs(d.outfds, y_l,
+                                                    written.at(y[i]));
+      }
    }
 
-   // 4. Sum the outputs of each block into its vector, as in
-   // DerivativeOperator::Mult(). The blocks given the same vector add their
-   // L-vectors into the first one's, which is transposed once.
-   std::map<Vector *, const DerivativeOperator *> first_of;
-   for (size_t i = 0; i < n; i++)
-   {
-      const DerivativeOperator &d = *derivatives[i];
-      detail::TransposeOutputs(d.AllIntegrators(),
-                               &detail::DerivativeCallbacks::actions,
-                               d.outfds, d.daction_l);
-      const auto [it, is_new] = first_of.emplace(y[i], &d);
-      if (!is_new) { *it->second->daction_l[0] += *d.daction_l[0]; }
-   }
+   // 5. Zero the fields of each vector no entity type wrote, and transpose
+   // the L-vector into it once if it is a T-vector.
    for (const auto &[y_i, d] : first_of)
    {
-      prolongation_transpose(d->outfds[0], *d->daction_l[0], *y_i,
-                             d->lvector_mode);
+      MultiVector y_l(d->lvector_mode ? *y_i : *d->daction_l[0]);
+      detail::ZeroUnwritten(d->outfds, written.at(y_i), y_l);
+      if (!d->lvector_mode)
+      {
+         prolongation_transpose(d->outfds[0], *d->daction_l[0], *y_i);
+      }
    }
 
    // Under LVECTOR, sync the directions the L-vectors alias.
