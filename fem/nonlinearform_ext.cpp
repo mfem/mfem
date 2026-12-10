@@ -138,7 +138,7 @@ void PANonlinearFormExtension::Gradient::AssembleDiagonal(Vector &diag) const
    {
       ext.dnfi[i]->AssembleGradDiagonalPA(ext.ye);
    }
-   ext.elemR->MultTranspose(ext.ye, diag);
+   ext.elemR->AbsMultTranspose(ext.ye, diag);
 }
 
 void PANonlinearFormExtension::Gradient::Update()
