@@ -23,6 +23,7 @@
 #include "../general/kdtree.hpp"
 #include "../general/sets.hpp"
 #include "../fem/quadinterpolator.hpp"
+#include "../fem/nodal_values.hpp"
 
 // headers already included by mesh.hpp: <iostream>, <array>, <map>, <memory>
 #include <sstream>
@@ -12930,6 +12931,13 @@ void Mesh::PrintVTU(std::ostream &os, int ref, VTKFormat format,
       else { return GetElementBaseGeometry(i); }
    };
 
+   RefinedGeometry *refined[Geometry::NumGeom] = {}; // looked up once per type
+   auto refine = [&](Geometry::Type geom)
+   {
+      if (!refined[geom]) { refined[geom] = GlobGeometryRefiner.Refine(geom, ref, 1); }
+      return refined[geom];
+   };
+
    int ne = bdr_elements ? GetNBE() : GetNE();
    // count the number of points and cells
    int np = 0, nc_ref = 0;
@@ -12937,7 +12945,7 @@ void Mesh::PrintVTU(std::ostream &os, int ref, VTKFormat format,
    {
       Geometry::Type geom = get_geom(i);
       int nv = Geometries.GetVertices(geom)->GetNPoints();
-      RefG = GlobGeometryRefiner.Refine(geom, ref, 1);
+      RefG = refine(geom);
       np += RefG->RefPts.GetNPoints();
       nc_ref += RefG->RefGeoms.Size() / nv;
    }
@@ -12945,17 +12953,23 @@ void Mesh::PrintVTU(std::ostream &os, int ref, VTKFormat format,
    os << "<Piece NumberOfPoints=\"" << np << "\" NumberOfCells=\""
       << (high_order_output ? ne : nc_ref) << "\">\n";
 
-   // print out the points
+   // print out the points; curved element nodes use bases evaluated once
+   std::unique_ptr<NodalValues> nodes;
+   if (Nodes && !bdr_elements) { nodes.reset(new NodalValues(*Nodes)); }
    os << "<Points>\n";
    os << "<DataArray type=\"" << type_str
       << "\" NumberOfComponents=\"3\" format=\"" << fmt_str << "\">\n";
    for (int i = 0; i < ne; i++)
    {
-      RefG = GlobGeometryRefiner.Refine(get_geom(i), ref, 1);
+      RefG = refine(get_geom(i));
 
       if (bdr_elements)
       {
          GetBdrElementTransformation(i)->Transform(RefG->RefPts, pmat);
+      }
+      else if (nodes && *nodes)
+      {
+         nodes->Values(i, RefG->RefPts, pmat);
       }
       else
       {
@@ -13023,7 +13037,7 @@ void Mesh::PrintVTU(std::ostream &os, int ref, VTKFormat format,
       {
          Geometry::Type geom = get_geom(i);
          int nv = Geometries.GetVertices(geom)->GetNPoints();
-         RefG = GlobGeometryRefiner.Refine(geom, ref, 1);
+         RefG = refine(geom);
          Array<int> &RG = RefG->RefGeoms;
          for (int j = 0; j < RG.Size(); )
          {
@@ -13077,7 +13091,7 @@ void Mesh::PrintVTU(std::ostream &os, int ref, VTKFormat format,
       else
       {
          int nv = Geometries.GetVertices(geom)->GetNPoints();
-         RefG = GlobGeometryRefiner.Refine(geom, ref, 1);
+         RefG = refine(geom);
          Array<int> &RG = RefG->RefGeoms;
          for (int j = 0; j < RG.Size(); j += nv)
          {
@@ -13106,7 +13120,7 @@ void Mesh::PrintVTU(std::ostream &os, int ref, VTKFormat format,
       {
          Geometry::Type geom = get_geom(i);
          int nv = Geometries.GetVertices(geom)->GetNPoints();
-         RefG = GlobGeometryRefiner.Refine(geom, ref, 1);
+         RefG = refine(geom);
          for (int j = 0; j < RefG->RefGeoms.Size(); j += nv)
          {
             WriteBinaryOrASCII(os, buf, attr, "\n", format);

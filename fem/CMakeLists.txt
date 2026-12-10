@@ -327,6 +327,7 @@ set(HDRS
   multigrid.hpp
   nonlinearform.hpp
   nonlinearform_ext.hpp
+  nodal_values.hpp
   nonlininteg.hpp
   normal_deriv_restriction.hpp
   particleset.hpp

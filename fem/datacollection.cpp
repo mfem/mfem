@@ -10,6 +10,7 @@
 // CONTRIBUTING.md for details.
 
 #include "fem.hpp"
+#include "nodal_values.hpp"
 #include "../mesh/nurbs.hpp"
 #include "../mesh/vtk.hpp"
 #include "../mesh/vtkhdf.hpp"
@@ -1190,62 +1191,18 @@ void ParaViewDataCollection::SaveDataVTU(std::ostream &os, int ref)
    os << "</VTKFile>" << std::endl;
 }
 
-// Values of a field with a scalar, VALUE-mapped basis (H1, L2 with VALUE map)
-// at reference points of its elements: the basis is evaluated once per element
-// type, so each element costs only the gather of its dofs and a small product.
-// Other fields are left to GridFunction::GetValues and GetVectorValues.
-class NodalValues
-{
-   const GridFunction &gf;
-   const bool enabled;
-   std::map<std::pair<const FiniteElement *, const IntegrationRule *>,
-       DenseMatrix> shapes;
-   Array<int> vdofs;
-   Vector dofs;
-
-public:
-   explicit NodalValues(const GridFunction &gf_)
-      : gf(gf_),
-        enabled(gf.FESpace()->GetTypicalFE()->GetMapType() ==
-                FiniteElement::VALUE &&
-                gf.FESpace()->GetTypicalFE()->GetRangeType() ==
-                FiniteElement::SCALAR &&
-                gf.FESpace()->GetNURBSext() == nullptr)
-   { if (enabled) { gf.HostRead(); } }
-
-   explicit operator bool() const { return enabled; }
-
-   /// Values (vdim x points) of element @a e at the points @a ir.
-   void Values(int e, const IntegrationRule &ir, DenseMatrix &values)
-   {
-      const FiniteElementSpace &fes = *gf.FESpace();
-      const FiniteElement &fe = *fes.GetFE(e);
-      DenseMatrix &shape = shapes[ {&fe, &ir}];
-      if (shape.Width() != ir.GetNPoints())
-      {
-         Vector column;
-         shape.SetSize(fe.GetDof(), ir.GetNPoints());
-         for (int j = 0; j < ir.GetNPoints(); j++)
-         {
-            shape.GetColumnReference(j, column);
-            fe.CalcShape(ir.IntPoint(j), column);
-         }
-      }
-      fes.GetElementVDofs(e, vdofs);
-      gf.GetSubVector(vdofs, dofs);
-      const DenseMatrix dofs_by_vdim(dofs.GetData(), fe.GetDof(), fes.GetVDim());
-      values.SetSize(fes.GetVDim(), ir.GetNPoints());
-      MultAtB(dofs_by_vdim, shape, values);
-   }
-};
-
 void ParaViewDataCollection::SaveGFieldVTU(std::ostream &os, int ref_,
                                            const FieldMapIterator &it)
 {
-   RefinedGeometry *RefG;
    Vector val;
    DenseMatrix vval, pmat;
    std::vector<char> buf;
+   RefinedGeometry *refined[Geometry::NumGeom] = {}; // looked up once per type
+   auto refine = [&](Geometry::Type geom)
+   {
+      if (!refined[geom]) { refined[geom] = GlobGeometryRefiner.Refine(geom, ref_, 1); }
+      return refined[geom];
+   };
    int vec_dim = it->second->VectorDim();
    int map_type = it->second->FESpace()->GetTypicalFE()->GetMapType();
    NodalValues nodal(*it->second);
@@ -1259,8 +1216,7 @@ void ParaViewDataCollection::SaveGFieldVTU(std::ostream &os, int ref_,
    {
       for (int i = 0; i < mesh->GetNE(); i++)
       {
-         RefG = GlobGeometryRefiner.Refine(
-                   mesh->GetElementBaseGeometry(i), ref_, 1);
+         RefinedGeometry *RefG = refine(mesh->GetElementBaseGeometry(i));
          if (nodal) { nodal.Values(i, RefG->RefPts, vval); }
          else
          {
@@ -1278,8 +1234,7 @@ void ParaViewDataCollection::SaveGFieldVTU(std::ostream &os, int ref_,
       // vector data
       for (int i = 0; i < mesh->GetNE(); i++)
       {
-         RefG = GlobGeometryRefiner.Refine(
-                   mesh->GetElementBaseGeometry(i), ref_, 1);
+         RefinedGeometry *RefG = refine(mesh->GetElementBaseGeometry(i));
          if (nodal) { nodal.Values(i, RefG->RefPts, vval); }
          else { it->second->GetVectorValues(i, RefG->RefPts, vval, pmat); }
          for (int jj = 0; jj < vval.Width(); jj++)
