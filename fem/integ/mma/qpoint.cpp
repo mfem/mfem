@@ -285,13 +285,13 @@ bool SimplexQPoint::IsAffine(const Mesh &mesh)
 
 void SimplexQPoint::Metric(Vector &G) const
 {
-   G.SetSize(nq * dim * dim * ne);
+   G.SetSize(nq * nh * ne);
    G.UseDevice(true);
    // K = c (I + 1 1^T), see the declaration for the vertex-ordering argument
    const real_t c = (dim == 2) ? 1.0 / std::sqrt(3.0) : std::cbrt(2.0) / 2.0;
    const int D = dim, NQ = nq;
    const auto Ji = Reshape(geom->InvJ.Read(), nq, dim, dim, ne);
-   auto Gq = Reshape(G.Write(), nq, dim, dim, ne);
+   auto Gq = Reshape(G.Write(), nq, nh, ne);
    mfem::forall(nq * ne, [=] MFEM_HOST_DEVICE (int idx)
    {
       const int q = idx % NQ, e = idx / NQ;
@@ -302,16 +302,16 @@ void SimplexQPoint::Metric(Vector &G) const
          s[k] = 0.0;
          for (int a = 0; a < D; ++a) { s[k] += Ji(q, a, k, e); }
       }
-      for (int l = 0; l < D; ++l)
+      for (int k = 0, sym = 0; k < D; ++k)
       {
-         for (int k = 0; k < D; ++k)
+         for (int l = k; l < D; ++l, ++sym)
          {
             real_t m = 0.0; // ((dxi/dx)^T (dxi/dx))(k,l), the I part of K
             for (int a = 0; a < D; ++a)
             {
                m += Ji(q, a, k, e) * Ji(q, a, l, e);
             }
-            Gq(q, k, l, e) = c * (m + s[k] * s[l]);
+            Gq(q, sym, e) = c * (m + s[k] * s[l]);
          }
       }
    });

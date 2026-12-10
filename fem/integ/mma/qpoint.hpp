@@ -24,7 +24,7 @@
       E-vector ordering of simplex spaces (see GetEVectorOrdering).
     - values, Laplacians:      (NQ, VDIM, NE)
     - physical gradients:      (NQ, VDIM, DIM, NE), du(q,c,k,e) = du_c/dx_k
-    - J, InvJ, Metric:         (NQ, DIM, DIM, NE), with
+    - J, InvJ:                 (NQ, DIM, DIM, NE), with
                                J(q,i,j,e) = dx_i/dxi_j and
                                InvJ(q,i,j,e) = dxi_i/dx_j
     - DetJ, WeightDetJ:        (NQ, NE)
@@ -136,8 +136,10 @@ public:
    /// Quadrature weights times |J|, (NQ, NE).
    const Vector &GetWeightDetJ() const { return geom->WDetJ; }
 
-   /** @brief Element metric G(q,k,l,e), (NQ, DIM, DIM, NE), of the stabilized
-       methods (tau_m, tau_c, tau_b):
+   /** @brief Element metric G(q,s,e), (NQ, DIM(DIM+1)/2, NE), of the
+       stabilized methods (tau_m, tau_c, tau_b), in the symmetric storage of
+       the Hessians: s = SymmetricIndex(DIM, k, l) for G(k,l) = G(l,k),
+
 
          G = (dxi/dx)^T K (dxi/dx),  K = c (I + 1 1^T),
 
@@ -152,6 +154,14 @@ public:
        vertex 0 and give a numbering-dependent G (the nodal permutation
        caveat of Liu et al., CMAME 2020); do not use it on simplices. */
    void Metric(Vector &G) const;
+
+   /// Position of entry (k,l) = (l,k) in the symmetric storage of a
+   /// DIM x DIM matrix: (00, 01, 11) in 2D, (00, 01, 02, 11, 12, 22) in 3D.
+   MFEM_HOST_DEVICE static inline int SymmetricIndex(int dim, int k, int l)
+   {
+      const int i = k < l ? k : l, j = k < l ? l : k;
+      return i * dim - i * (i - 1) / 2 + j - i;
+   }
 
    /** @brief Interpolate the E-vector @a x (ND, VDIM, NE) at the quadrature
        points: @a u (NQ, VDIM, NE), @a du (NQ, VDIM, DIM, NE) and @a lap
