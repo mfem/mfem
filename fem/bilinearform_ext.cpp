@@ -1690,6 +1690,27 @@ const Operator *MixedBilinearFormExtension::GetOutputRestriction() const
    return a->GetOutputRestriction();
 }
 
+// Accumulate into the E-vector y the contribution of an integrator on the
+// elements whose attribute is marked in markers only. add_contribution adds
+// the contribution on every element to the E-vector it is given, which is a
+// zeroed work vector the size of y. The number of dofs per element is taken
+// from the output E-vector y, since in a mixed form it generally differs from
+// that of the input.
+template <typename AddContribution>
+static void AddMarkedContribution_(const Array<int> &markers,
+                                   const Array<int> &attributes,
+                                   Vector &tmp, Vector &y,
+                                   AddContribution &&add_contribution)
+{
+   const int ne = attributes.Size();
+   if (ne == 0) { return; }
+   tmp.SetSize(y.Size());
+   tmp.UseDevice(true);
+   tmp = 0.0;
+   add_contribution(tmp);
+   AddWithMarkers_(ne, y.Size() / ne, tmp, markers, attributes, y);
+}
+
 // Data and methods for partially-assembled bilinear forms
 
 PAMixedBilinearFormExtension::PAMixedBilinearFormExtension(
@@ -1698,7 +1719,8 @@ PAMixedBilinearFormExtension::PAMixedBilinearFormExtension(
      trial_fes(form->TrialFESpace()),
      test_fes(form->TestFESpace()),
      elem_restrict_trial(NULL),
-     elem_restrict_test(NULL)
+     elem_restrict_test(NULL),
+     elem_attributes(NULL)
 {
    Update();
 }
@@ -1717,6 +1739,23 @@ void PAMixedBilinearFormExtension::Assemble()
                "Partial assembly does not support AddTraceFaceIntegrator yet.");
    MFEM_VERIFY(a->GetBTFBFI()->Size() == 0,
                "Partial assembly does not support AddBdrTraceFaceIntegrator yet.");
+
+   // Gather the attributes of all the elements, for the integrators that are
+   // restricted to the elements with marked attributes
+   const Mesh &mesh = *test_fes->GetMesh();
+   elem_attributes = &mesh.GetElementAttributes();
+   const int max_attr = mesh.attributes.Size() ? mesh.attributes.Max() : 0;
+   Array<Array<int>*> &elem_markers = *a->GetDBFI_Marker();
+   for (int i = 0; i < integratorCount; ++i)
+   {
+      if (elem_markers[i] == NULL) { continue; }
+      MFEM_VERIFY(elem_markers[i]->Size() == max_attr,
+                  "invalid element marker for domain integrator #"
+                  << i << ", counting from zero");
+      MFEM_VERIFY(elem_restrict_trial && elem_restrict_test,
+                  "Element markers require element restrictions for both the "
+                  "trial and test spaces.");
+   }
 }
 
 void PAMixedBilinearFormExtension::Update()
@@ -1816,6 +1855,7 @@ void PAMixedBilinearFormExtension::AddMult(const Vector &x, Vector &y,
                                            const real_t c) const
 {
    Array<BilinearFormIntegrator*> &integrators = *a->GetDBFI();
+   Array<Array<int>*> &elem_markers = *a->GetDBFI_Marker();
    const int iSz = integrators.Size();
 
    // * G operation
@@ -1825,7 +1865,19 @@ void PAMixedBilinearFormExtension::AddMult(const Vector &x, Vector &y,
    // * B^TDB operation
    for (int i = 0; i < iSz; ++i)
    {
-      integrators[i]->AddMultPA(localTrial, localTest);
+      if (elem_markers[i])
+      {
+         auto add_mult = [&](Vector &y_e)
+         {
+            integrators[i]->AddMultPA(localTrial, y_e);
+         };
+         AddMarkedContribution_(*elem_markers[i], *elem_attributes, tmp_evec,
+                                localTest, add_mult);
+      }
+      else
+      {
+         integrators[i]->AddMultPA(localTrial, localTest);
+      }
    }
 
    // * G^T operation
@@ -1848,6 +1900,7 @@ void PAMixedBilinearFormExtension::AddMultTranspose(const Vector &x, Vector &y,
                                                     const real_t c) const
 {
    Array<BilinearFormIntegrator*> &integrators = *a->GetDBFI();
+   Array<Array<int>*> &elem_markers = *a->GetDBFI_Marker();
    const int iSz = integrators.Size();
 
    // * G operation
@@ -1857,7 +1910,19 @@ void PAMixedBilinearFormExtension::AddMultTranspose(const Vector &x, Vector &y,
    // * B^TD^TB operation
    for (int i = 0; i < iSz; ++i)
    {
-      integrators[i]->AddMultTransposePA(localTest, localTrial);
+      if (elem_markers[i])
+      {
+         auto add_mult_transpose = [&](Vector &y_e)
+         {
+            integrators[i]->AddMultTransposePA(localTest, y_e);
+         };
+         AddMarkedContribution_(*elem_markers[i], *elem_attributes, tmp_evec,
+                                localTrial, add_mult_transpose);
+      }
+      else
+      {
+         integrators[i]->AddMultTransposePA(localTest, localTrial);
+      }
    }
 
    // * G^T operation
@@ -1883,16 +1948,23 @@ void PAMixedBilinearFormExtension::AssembleDiagonal_ADAt(const Vector &D,
 
    if (elem_restrict_test)
    {
+      Array<Array<int>*> &elem_markers = *a->GetDBFI_Marker();
+      const Vector &localD = elem_restrict_trial ? localTrial : D;
       localTest = 0.0;
       for (int i = 0; i < iSz; ++i)
       {
-         if (elem_restrict_trial)
+         if (elem_markers[i])
          {
-            integrators[i]->AssembleDiagonalPA_ADAt(localTrial, localTest);
+            auto assemble_diagonal = [&](Vector &diag_e)
+            {
+               integrators[i]->AssembleDiagonalPA_ADAt(localD, diag_e);
+            };
+            AddMarkedContribution_(*elem_markers[i], *elem_attributes, tmp_evec,
+                                   localTest, assemble_diagonal);
          }
          else
          {
-            integrators[i]->AssembleDiagonalPA_ADAt(D, localTest);
+            integrators[i]->AssembleDiagonalPA_ADAt(localD, localTest);
          }
       }
       elem_restrict_test->AbsMultTranspose(localTest, diag);
@@ -1932,8 +2004,15 @@ void PADiscreteLinearOperatorExtension::Assemble()
 {
    Array<BilinearFormIntegrator*> &integrators = *a->GetDBFI();
    const int integratorCount = integrators.Size();
+   Array<Array<int>*> &elem_markers = *a->GetDBFI_Marker();
    for (int i = 0; i < integratorCount; ++i)
    {
+      // The output is set rather than accumulated, so restricting an
+      // interpolator to marked elements would need more than masking the
+      // contributions of the others
+      MFEM_VERIFY(elem_markers[i] == NULL,
+                  "Element markers are not supported for partially assembled "
+                  "discrete linear operators.");
       integrators[i]->AssemblePA(*trial_fes, *test_fes);
    }
 

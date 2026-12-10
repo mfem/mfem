@@ -295,6 +295,9 @@ protected:
    mutable Vector localTrial, localTest, tempY;
    const Operator *elem_restrict_trial; // Not owned
    const Operator *elem_restrict_test;  // Not owned
+   /// Attributes of all mesh elements, gathered by Assemble().
+   const Array<int> *elem_attributes; // Not owned
+   mutable Vector tmp_evec; // Work array
 
    /// Helper function to set up inputs/outputs for Mult or MultTranspose
    void SetupMultInputs(const Operator *elem_restrict_x,

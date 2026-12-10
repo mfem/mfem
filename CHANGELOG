@@ -112,6 +112,13 @@ Miscellaneous
   and EA boundary assembly double-counting contributions from reused scratch
   storage.
 
+- Partially assembled mixed bilinear forms now restrict domain integrators that
+  are given element attribute markers to the marked elements, as partially
+  assembled square bilinear forms do. Previously the markers were ignored and
+  every integrator was applied on every element. Partially assembled discrete
+  linear operators, which do not support markers, now report an error when
+  given them.
+
 - Fixed a bug in the Method of Moving Asymptotes (MMA) solver that would cause
   failure if an MPI rank had no design parameters (aka decision variables).
   Also plugged a MPI communicator leak that would cause memory leaks.
