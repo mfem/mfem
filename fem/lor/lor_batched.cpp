@@ -622,6 +622,7 @@ void BatchedLORAssembly::AssembleWithoutBC(BilinearForm &a, OperatorHandle &A)
          AssemblyKernel<BatchedLOR_DG>(a);
       }
       SparseIJToCSR_DG(A);
+      sparse_ij.Destroy(); // the element matrices now live in A
       return;
    }
 
@@ -648,6 +649,7 @@ void BatchedLORAssembly::AssembleWithoutBC(BilinearForm &a, OperatorHandle &A)
    }
 
    SparseIJToCSR(A);
+   sparse_ij.Destroy(); // the element matrices now live in A
 }
 
 #ifdef MFEM_USE_MPI
