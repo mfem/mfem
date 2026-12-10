@@ -53,8 +53,7 @@ public:
        must remain valid while the handle is used. The default aborts.
 
        @return Shared handle to the gradient operator. */
-   virtual std::shared_ptr<Operator> Derivative() const
-   { MFEM_ABORT("Derivative not implemented for this functional."); }
+   virtual std::shared_ptr<Operator> Derivative() const;
 
    /** @brief Evaluate the functional through the MultiVector interface.
 
@@ -74,15 +73,9 @@ public:
       y.SetSize(1); y.HostWrite()[0] = Eval(X);
    }
    /// Unsupported for any input; aborts. Use Derivative() instead.
-   Operator &GetGradient(const Vector &) const override final
-   {
-      MFEM_ABORT("Functional does not support GetGradient. Use Derivative()");
-   }
+   Operator &GetGradient(const Vector &) const override final;
    /// Unsupported for any input; aborts. Use Derivative() instead.
-   Operator &GetGradientMV(const MultiVector &) const override final
-   {
-      MFEM_ABORT("Functional does not support GetGradientMV. Use Derivative()");
-   }
+   Operator &GetGradientMV(const MultiVector &) const override final;
    /// Return a borrowed reference to the stored input block sizes.
    const Array<int> &InputSizes() const { return input_sizes; }
 

@@ -108,6 +108,21 @@ void SubMultiVector(MultiVector &X, const Array<int> &ids,
 
 } // anonymous namespace
 
+std::shared_ptr<Operator> Functional::Derivative() const
+{
+   MFEM_ABORT("Derivative not implemented for this functional.");
+}
+
+Operator &Functional::GetGradient(const Vector &) const
+{
+   MFEM_ABORT("Functional does not support GetGradient. Use Derivative()");
+}
+
+Operator &Functional::GetGradientMV(const MultiVector &) const
+{
+   MFEM_ABORT("Functional does not support GetGradientMV. Use Derivative()");
+}
+
 int OptimizationProblem::RegisterField(int size)
 {
    finalized = false;
