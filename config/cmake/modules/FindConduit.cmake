@@ -44,3 +44,48 @@ mfem_find_package(Conduit CONDUIT CONDUIT_DIR
     "include;include/conduit" conduit_relay.hpp "lib" conduit_relay
   ADD_COMPONENT relay_mpi
     "include;include/conduit" conduit_relay_mpi.hpp "lib" conduit_relay_mpi)
+
+if (CONDUIT_FOUND AND CONDUIT_LIBRARIES)
+  set(_conduit_other_libs)
+  unset(_conduit_relay_mpi_io)
+  unset(_conduit_blueprint_mpi)
+  unset(_conduit_relay_mpi)
+  unset(_conduit_relay)
+  unset(_conduit_blueprint)
+  unset(_conduit)
+
+  foreach(_lib IN LISTS CONDUIT_LIBRARIES)
+    get_filename_component(_lib_name "${_lib}" NAME_WE)
+    string(REGEX REPLACE "^lib" "" _lib_name "${_lib_name}")
+
+    if (_lib_name STREQUAL "conduit_relay_mpi_io")
+      set(_conduit_relay_mpi_io "${_lib}")
+    elseif (_lib_name STREQUAL "conduit_blueprint_mpi")
+      set(_conduit_blueprint_mpi "${_lib}")
+    elseif (_lib_name STREQUAL "conduit_relay_mpi")
+      set(_conduit_relay_mpi "${_lib}")
+    elseif (_lib_name STREQUAL "conduit_relay")
+      set(_conduit_relay "${_lib}")
+    elseif (_lib_name STREQUAL "conduit_blueprint")
+      set(_conduit_blueprint "${_lib}")
+    elseif (_lib_name STREQUAL "conduit")
+      set(_conduit "${_lib}")
+    else()
+      list(APPEND _conduit_other_libs "${_lib}")
+    endif()
+  endforeach()
+
+  set(CONDUIT_LIBRARIES)
+  foreach(_lib IN ITEMS
+      "${_conduit_relay_mpi_io}"
+      "${_conduit_blueprint_mpi}"
+      "${_conduit_relay_mpi}"
+      "${_conduit_relay}"
+      "${_conduit_blueprint}"
+      "${_conduit}")
+    if (_lib)
+      list(APPEND CONDUIT_LIBRARIES "${_lib}")
+    endif()
+  endforeach()
+  list(APPEND CONDUIT_LIBRARIES ${_conduit_other_libs})
+endif()
