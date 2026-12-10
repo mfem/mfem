@@ -275,10 +275,15 @@ struct OperatorCallbacks
    /// @name Fused callbacks
    /// Indexed by integrator, in the order of registration.
    ///@{
+   /// Utils
    /// The derivative ids each integrator registered, its Derivatives<>.
    std::vector<std::vector<size_t>> integrator_derivative_ids;
-   /// The fused gradient action of each integrator, empty if it has none.
+   std::vector<std::vector<second_derivative_key_t>>
+   integrator_second_derivative_keys;
+   /// Callbacks
    std::vector<action_t> fused_gradient_action;
+   std::vector<std::map<size_t, derivative_action_t>>
+   fused_second_derivative_action;
    ///@}
 
    /// The index of integrator @a g in the callback lists of derivative
@@ -288,14 +293,28 @@ struct OperatorCallbacks
    /// g = 1: Derivatives<U, X>   derivative_action[X] = [g1]
    /// DerivativeCallbackIndex(0, U) == 0
    /// DerivativeCallbackIndex(1, U) == 1, DerivativeCallbackIndex(1, X) == 0
-   size_t DerivativeCallbackIndex(size_t g, size_t id) const
+   ///
+   /// @a id may also be a second derivative key.
+   template <typename key_t>
+   size_t DerivativeCallbackIndex(size_t g, const key_t &id) const
    {
       size_t pos = 0;
       for (size_t h = 0; h < g; h++)
       {
-         for (size_t i : integrator_derivative_ids[h]) { pos += i == id; }
+         for (const key_t &i : IntegratorKeys(id)[h]) { pos += i == id; }
       }
       return pos;
+   }
+
+   /// The derivative ids or second derivative keys each integrator registered.
+   const std::vector<std::vector<size_t>> &IntegratorKeys(size_t) const
+   {
+      return integrator_derivative_ids;
+   }
+   const std::vector<std::vector<second_derivative_key_t>> &IntegratorKeys(
+      const second_derivative_key_t &) const
+   {
+      return integrator_second_derivative_keys;
    }
 
    SecondDerivativeSetupMap second_derivative_setup;
@@ -1252,8 +1271,6 @@ public:
    }
 
 private:
-   /// DifferentiableOperator::SetupStatePA() and SetupStateMF() set the state
-   /// and DifferentiableOperator::Assemble() applies the gradient actions.
    friend class DifferentiableOperator;
 
    /// The single non-null row block of @a blocks, for the scalar Assemble
@@ -1921,6 +1938,24 @@ public:
       Assemble(&derivatives[0], N, g);
    }
 
+   /// Collective Mult of the second derivatives obtained from one
+   /// GetSecondDerivatives() call with keys and without use_cached_setup, in
+   /// the directions @a x, into @a y.
+   /// @note The blocks of an integrator in one direction are computed by one
+   /// fused action, a forward-mode pass over its fused reverse-mode pass.
+   ///
+   /// integrator: Derivatives<U, P>, SecondDerivatives<Pairs::All>
+   /// auto H = op.GetSecondDerivatives({{U, U}, {P, U}, {U, P}}, x);
+   /// op.MultSecondDerivatives(H, {&du, &du, &dp}, {&y_uu, &y_pu, &y_up});
+   /// direction U fused, direction P one action as (P, P) is not requested
+   template <size_t N>
+   void MultSecondDerivatives(
+      const std::array<std::shared_ptr<DerivativeOperator>, N> &derivatives,
+      const Vector *const (&x)[N], Vector *const (&y)[N]) const
+   {
+      MultSecondDerivatives(&derivatives[0], N, x, y);
+   }
+
    /// @brief Returns true if the second derivative block
    /// d/d(direction_id) grad_(gradient_id) has been registered, i.e. if it was
    /// requested through the SecondDerivatives of one of the integrators.
@@ -1986,9 +2021,11 @@ private:
                              const bool use_cached_setup,
                              std::shared_ptr<DerivativeOperator> *derivatives);
 
-   /// The index in the @a n @a derivatives of each derivative id, which must
-   /// be unique.
-   std::map<size_t, size_t> CreateOwnersMap(
+   /// The index in the @a n @a derivatives of each derivative key, which must
+   /// be unique: the derivative id, or the (gradient, direction) pair of a
+   /// second derivative.
+   template <typename key_t>
+   std::map<key_t, size_t> CreateOwnersMap(
       const std::shared_ptr<DerivativeOperator> *derivatives,
       const size_t n) const;
 
@@ -2026,6 +2063,13 @@ private:
    /// gradients @a derivatives into the @a n vectors @a g.
    void Assemble(const std::shared_ptr<DerivativeOperator> *derivatives,
                  const size_t n, Vector *const *g) const;
+
+   /// @brief DerivativeOperator::Mult() of the @a n second derivatives
+   /// @a derivatives in the @a n directions @a x, into the @a n vectors @a y.
+   /// The derivatives given the same vector are summed into it.
+   void MultSecondDerivatives(
+      const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
+      const Vector *const *x, Vector *const *y) const;
 
    bool HasFunctionalIntegrator() const
    {
@@ -2372,10 +2416,14 @@ void DifferentiableOperator::AddIntegrator(
 
    entity_callbacks.actions.push_back(
       backend_t::MakeAction(ctx, qfunc, inputs, outputs));
+
+   // Store the collective derivative ids and initialize fused vectors 
    const auto ids = to_array(derivative_ids);
    entity_callbacks.integrator_derivative_ids.emplace_back(ids.begin(),
                                                            ids.end());
    entity_callbacks.fused_gradient_action.emplace_back();
+   entity_callbacks.integrator_second_derivative_keys.emplace_back();
+   entity_callbacks.fused_second_derivative_action.emplace_back();
 
    [[maybe_unused]] auto make_field_descriptors = [&](auto fops)
    {
@@ -2634,6 +2682,8 @@ void DifferentiableOperator::AddIntegrator(
                                          derivative_all_fds);
 
             auto &cbs = entity_callbacks;
+            cbs.integrator_second_derivative_keys.back().push_back(
+               derivative_key);
             // Record the requested kernels: DerivativeOperator needs them to
             // check that every integrator has the kernel it runs
             cbs.second_derivative_kernels[derivative_key].push_back(kernels);
@@ -2722,6 +2772,37 @@ void DifferentiableOperator::AddIntegrator(
             MakeSharedCallback<action_t>(
                backend_t::MakeAction(fused_ctx, fused_dqfunc, inputs,
                                      fused_outputs));
+
+         // Fused second derivatives in the direction of a field, using one
+         // forward-mode pass over the fused reverse-mode call, for each
+         // direction with a block for every derivative id, see
+         // MultSecondDerivatives()
+         if constexpr (HasAllKernels(kernels, DerivativeKernels::Action))
+         {
+            auto fused_second_dqfunc =
+               make_revdiff<fused_activity_t, RevDiffDualMode::Derivative>(
+                  qfunc);
+            auto &fused_actions =
+               entity_callbacks.fused_second_derivative_action.back();
+            // The row of the first id visits each direction once.
+            // For fusion we check that columns are complete, so we
+            // can use the first id directly.
+            constexpr size_t first_id = to_array(derivative_ids_t {})[0];
+            for_each_second_derivative_direction<first_id>(
+               second_derivative_ids, derivative_ids, [&](auto j)
+            {
+               constexpr size_t direction_idx = decltype(j)::value;
+               if constexpr (second_derivative_column_complete<direction_idx>(
+                                second_derivative_ids_t {}, derivative_ids_t {}))
+               {
+                  fused_actions[direction_idx] =
+                     MakeSharedCallback<derivative_action_t>(
+                        backend_t::template MakeDerivativeAction<direction_idx>(
+                           fused_ctx, fused_second_dqfunc, inputs,
+                           fused_outputs));
+               }
+            });
+         }
       }
    }
 }

@@ -431,16 +431,24 @@ void DifferentiableOperator::SetupStateMF(
    if (lvector_mode) { detail::SyncLVectorAliasMemory(x, infields_l); }
 }
 
-std::map<size_t, size_t> DifferentiableOperator::CreateOwnersMap(
+template <typename key_t>
+std::map<key_t, size_t> DifferentiableOperator::CreateOwnersMap(
    const std::shared_ptr<DerivativeOperator> *derivatives,
    const size_t n) const
 {
-   std::map<size_t, size_t> owners;
+   std::map<key_t, size_t> owners;
    for (size_t i = 0; i < n; i++)
    {
-      const size_t id = derivatives[i]->direction.id;
-      MFEM_VERIFY(owners.emplace(id, i).second,
-                  "derivative id " << id << " is requested twice");
+      const DerivativeOperator &d = *derivatives[i];
+      key_t key {};
+      // Branch for second and first derivatives keys
+      if constexpr (std::is_same_v<key_t, second_derivative_key_t>)
+      {
+         key = {d.outfds[0].id, d.direction.id};
+      }
+      else { key = d.direction.id; }
+      MFEM_VERIFY(owners.emplace(key, i).second,
+                  d.name << " is requested twice");
    }
    return owners;
 }
@@ -499,7 +507,8 @@ void DifferentiableOperator::Assemble(
    }
 
    // 1. Map each derivative id to the index of its owner in derivatives.
-   const std::map<size_t, size_t> owners = CreateOwnersMap(derivatives, n);
+   const std::map<size_t, size_t> owners =
+      CreateOwnersMap<size_t>(derivatives, n);
 
    // Fused action outputs, indexed by input field.
    std::vector<Vector *> ye(infds.size(), nullptr);
@@ -557,6 +566,129 @@ void DifferentiableOperator::Assemble(
                                d.outfds, d.daction_l);
       prolongation_transpose(d.outfds[0], *d.daction_l[0], *g[i],
                              d.lvector_mode);
+   }
+}
+
+void DifferentiableOperator::MultSecondDerivatives(
+   const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
+   const Vector *const *x, Vector *const *y) const
+{
+   // Check that all derivatives have direct actions sharing the state of one
+   // GetSecondDerivatives() call, as the fused actions read it from one.
+   for (size_t i = 0; i < n; i++)
+   {
+      const DerivativeOperator &d = *derivatives[i];
+      MFEM_VERIFY(d.shared_in_e && d.shared_in_e == derivatives[0]->shared_in_e,
+                  d.name << " does not share the state of "
+                  << derivatives[0]->name << ": the derivatives must come "
+                  "from one GetSecondDerivatives() call without "
+                  "use_cached_setup");
+      d.VerifyKernel(DerivativeKernels::Action);
+   }
+
+   // 1. Map each (gradient, direction) block to the index of its owner in
+   // derivatives.
+   const std::map<second_derivative_key_t, size_t> owners =
+      CreateOwnersMap<second_derivative_key_t>(derivatives, n);
+
+   // 2. Prolong the direction of each block, as in DerivativeOperator::Mult(),
+   // once per vector and field. Prolongation is done for the first block given it,
+   // the others reuse its L-vector.
+   std::map<std::pair<const Vector *, size_t>, const Vector *> prolonged;
+   std::vector<const Vector *> dir_l(n);
+   for (size_t i = 0; i < n; i++)
+   {
+      const DerivativeOperator &d = *derivatives[i];
+      const auto [it, is_new] = prolonged.emplace(
+         std::make_pair(x[i], d.direction.id), &d.direction_l);
+      if (is_new)
+      {
+         prolongation(d.direction, *x[i], d.direction_l, d.lvector_mode);
+      }
+      dir_l[i] = it->second;
+   }
+
+   // Fused action outputs, indexed by input field.
+   std::vector<Vector *> ye(infds.size(), nullptr);
+
+   // 3. Apply the actions one entity type at a time (Domain, Boundary)
+   for (size_t t = 0; t < detail::num_entity_types; t++)
+   {
+      // 3a. Zero the outputs of the blocks with actions on the entity type,
+      // skip it if there are none. 
+      // Every action starts marked to run individually; 
+      // 3b unmarks those a fused action covers.
+      std::vector<std::vector<bool>> run(n);
+      if (!ZeroActionOutputs(derivatives, n, t, run)) { continue; }
+
+      // 3b. Fused actions, one per direction of an integrator whose blocks
+      // in that direction are all requested.
+      const auto &cbs = AllIntegrators()[t]->callbacks;
+      const size_t num_integrators = cbs.fused_second_derivative_action.size();
+      for (size_t integ = 0; integ < num_integrators; integ++)
+      {
+         const std::vector<size_t> &ids = cbs.integrator_derivative_ids[integ];
+         for (const auto &[direction_id, fused_action] :
+              cbs.fused_second_derivative_action[integ])
+         {
+            // The owners of the column's blocks, if this call requested all of
+            // them with one direction vector; otherwise they run individually
+            // in 3c.
+            std::vector<size_t> column;
+            for (size_t id : ids)
+            {
+               const auto it = owners.find({id, direction_id});
+               if (it == owners.end() ||
+                   (!column.empty() && x[it->second] != x[column[0]]))
+               {
+                  break;
+               }
+               column.push_back(it->second);
+            }
+            if (column.size() < ids.size()) { continue; }
+
+            // The blocks share the state and the direction, read them from
+            // the first.
+            const DerivativeOperator &first = *derivatives[column[0]];
+            const std::vector<Vector *> &xe = first.AllIntegrators()[t]->ev.in_e;
+
+            // The fused action writes each row into the output E-vector
+            // of its owner, column[c].
+            for (size_t c = 0; c < ids.size(); c++)
+            {
+               const size_t i = column[c];
+               const size_t gradient_id = ids[c];
+               const size_t row_idx = FindIdx(gradient_id, infds);
+               const second_derivative_key_t key {gradient_id, direction_id};
+               ye[row_idx] = derivatives[i]->AllIntegrators()[t]->ev.out_e[0];
+               run[i][cbs.DerivativeCallbackIndex(integ, key)] = false;
+            }
+
+            fused_action(xe, dir_l[column[0]], ye, first.qp_caches);
+         }
+      }
+
+      // 3c. Remaining actions not covered by fused actions.
+      RunActions(derivatives, n, t, run, dir_l.data());
+   }
+
+   // 4. Sum the outputs of each block into its vector, as in
+   // DerivativeOperator::Mult(). The blocks given the same vector add their
+   // L-vectors into the first one's, which is transposed once.
+   std::map<Vector *, const DerivativeOperator *> first_of;
+   for (size_t i = 0; i < n; i++)
+   {
+      const DerivativeOperator &d = *derivatives[i];
+      detail::TransposeOutputs(d.AllIntegrators(),
+                               &detail::DerivativeCallbacks::actions,
+                               d.outfds, d.daction_l);
+      const auto [it, is_new] = first_of.emplace(y[i], &d);
+      if (!is_new) { *it->second->daction_l[0] += *d.daction_l[0]; }
+   }
+   for (const auto &[y_i, d] : first_of)
+   {
+      prolongation_transpose(d->outfds[0], *d->daction_l[0], *y_i,
+                             d->lvector_mode);
    }
 }
 

@@ -958,6 +958,38 @@ constexpr bool second_derivative_gradients_available(
    return (contains_field_id(Pairs::gradient_id, derivative_ids) && ...);
 }
 
+/// @name Utils for fused second derivatives
+///@{
+// True if the block d/dD (grad_G f) of every requested first derivative G is
+// requested, i.e. the column of the direction D is complete.
+template <size_t DirectionId, typename... Pairs, size_t... FieldIds>
+constexpr bool second_derivative_column_complete(
+   SecondDerivatives<Pairs...>, std::integer_sequence<size_t, FieldIds...>)
+{
+   constexpr auto has = [](size_t gradient_id)
+   {
+      return ((Pairs::gradient_id == gradient_id &&
+               Pairs::direction_id == DirectionId) || ...);
+   };
+   return (has(FieldIds) && ...);
+}
+
+// Pairs::All completes every column.
+template <size_t DirectionId, size_t... FieldIds>
+constexpr bool second_derivative_column_complete(
+   SecondDerivatives<Pairs::All>, std::integer_sequence<size_t, FieldIds...>)
+{
+   return true;
+}
+
+// Pairs::Diagonal completes a column only for a single derivative.
+template <size_t DirectionId, size_t... FieldIds>
+constexpr bool second_derivative_column_complete(
+   SecondDerivatives<Pairs::Diagonal>, std::integer_sequence<size_t, FieldIds...>)
+{
+   return sizeof...(FieldIds) == 1;
+}
+
 // Call f(D) for the direction D of each requested block d/dD (grad_G f) of the
 // gradient G.
 template <size_t GradientId, typename... Pairs, size_t... FieldIds,
@@ -999,6 +1031,7 @@ void for_each_second_derivative_direction(
 {
    f(std::integral_constant<size_t, GradientId> {});
 }
+///@}
 
 
 template <typename T>

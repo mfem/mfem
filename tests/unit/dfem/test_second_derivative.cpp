@@ -711,6 +711,46 @@ void mixed_second_derivative(const char *filename, int p)
       delete A_single;
       delete A_block;
    }
+
+   // Test the collective Mult against the products H_b v_b of the single
+   // blocks.
+   const Vector *dirs[] = {&du, &drho, &du, &drho};
+   Vector ref[4];
+   for (int b = 0; b < 4; b++)
+   {
+      ref[b].SetSize(tvsize);
+      MultiVector R{ref[b]};
+      const auto H_b =
+         functional_dop.GetSecondDerivative(keys[b].first, keys[b].second, X);
+      H_b->Mult(*dirs[b], R);
+   }
+   auto check = [](const Vector &expected, const Vector &actual)
+   {
+      REQUIRE(MFEM_Approx(expected.DistanceTo(actual)) == 0.0);
+   };
+   Vector y0(tvsize), y1(tvsize), y2(tvsize), y3(tvsize);
+   Vector *const ys[] = {&y0, &y1, &y2, &y3};
+   const auto H = functional_dop.GetSecondDerivatives(keys, X);
+   auto check_all = [&]()
+   {
+      functional_dop.MultSecondDerivatives(H, dirs, ys);
+      for (int b = 0; b < 4; b++) { check(ref[b], *ys[b]); }
+   };
+
+   // All blocks: one fused action per direction.
+   check_all();
+
+   // A copy of du for (Rho, U): the U blocks run their own actions.
+   const Vector du_copy(du);
+   dirs[2] = &du_copy;
+   check_all();
+
+   // The blocks of grad_U only: no complete direction, no fused action.
+   const second_derivative_key_t u_keys[] = {{U, U}, {U, Rho}};
+   const auto H_u = functional_dop.GetSecondDerivatives(u_keys, X);
+   functional_dop.MultSecondDerivatives(H_u, {&du, &drho}, {&y0, &y1});
+   check(ref[0], y0);
+   check(ref[1], y1);
 }
 
 // Registers the mixed functional with the given second derivative request and
