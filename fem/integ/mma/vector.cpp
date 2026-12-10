@@ -11,6 +11,7 @@
 
 #include "vector.hpp"
 #include "mode/lapack.hpp"
+#include "../../../linalg/batched/gpu_blas.hpp"
 
 namespace mfem
 {
@@ -219,6 +220,20 @@ void SimplexScatterAdd(const int rows, const int ldp, const int nd,
                             y.HostReadWrite());
       return;
    }
+#if defined(MFEM_USE_CUDA) && defined(MFEM_USE_DOUBLE)
+   // A dense product with a long, thin V: cuBLAS streams V near the memory
+   // bandwidth, where one thread per output re-reads V for every row of P^T.
+   if (Device::Allows(Backend::CUDA_MASK))
+   {
+      const real_t one = 1.0;
+      const cublasStatus_t status =
+         cublasDgemm(GPUBlas::Handle(), CUBLAS_OP_T, CUBLAS_OP_N, nd, ncol,
+                     rows, &one, P.Read(), ldp, v.Read(), rows, &one,
+                     y.ReadWrite(), nd);
+      MFEM_VERIFY(status == CUBLAS_STATUS_SUCCESS, "cuBLAS error " << status);
+      return;
+   }
+#endif
    const real_t *Pm = P.Read();
    const auto V = Reshape(v.Read(), rows, ncol);
    auto Y = Reshape(y.ReadWrite(), nd, ncol);
