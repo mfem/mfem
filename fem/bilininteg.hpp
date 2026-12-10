@@ -80,6 +80,14 @@ public:
        called. */
    void AddMultPA(const Vector &x, Vector &y) const override;
 
+   /// Method for partially assembled action that overwrites the output.
+   /** Same as AddMultPA(), except that @a y is overwritten instead of being
+       accumulated into. Returns true if the integrator supports this
+       operation (in which case @a y has been fully written), and false
+       otherwise (in which case @a y is untouched and the caller must fall back
+       to zeroing @a y and calling AddMultPA()). */
+   virtual bool MultPA(const Vector &x, Vector &y) const { return false; }
+
    virtual void AddAbsMultPA(const Vector &x, Vector &y) const;
 
    /// Method for partially assembled action on NURBS patches.
@@ -2488,6 +2496,9 @@ public:
                                        const int);
 
    MFEM_REGISTER_KERNELS(ApplyPAKernels, ApplyKernelType, (int, int, int));
+   /// Non-accumulating (y = M x) tensor kernels, used by MultPA().
+   MFEM_REGISTER_KERNELS(ApplyPAOverwriteKernels, ApplyKernelType,
+                         (int, int, int));
    MFEM_REGISTER_KERNELS(ApplySimplexPAKernels, ApplySimplexKernelType, (int, int,
                                                                          int));
    MFEM_REGISTER_KERNELS(DiagonalPAKernels, DiagonalKernelType, (int, int, int));
@@ -2530,6 +2541,8 @@ public:
 
    void AddMultPA(const Vector&, Vector&) const override;
 
+   bool MultPA(const Vector&, Vector&) const override;
+
    void AddAbsMultPA(const Vector&, Vector&) const override;
 
    void AddMultTransposePA(const Vector&, Vector&) const override;
@@ -2551,6 +2564,10 @@ public:
    static void AddSpecialization()
    {
       ApplyPAKernels::Specialization<DIM,D1D,Q1D>::Add();
+      if constexpr (DIM == 3)
+      {
+         ApplyPAOverwriteKernels::Specialization<DIM,D1D,Q1D>::Add();
+      }
       DiagonalPAKernels::Specialization<DIM,D1D,Q1D>::Add();
       AddSimplexSpecialization<DIM,D1D,Q1D>();
    }

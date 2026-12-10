@@ -1124,8 +1124,9 @@ inline void PAMassApply3D(const int NE,
    });
 }
 
-// Shared memory PA Mass Apply 3D kernel
-template<int T_D1D = 0, int T_Q1D = 0, int TBATCH=1>
+// Shared memory PA Mass Apply 3D kernel. With ACCUMULATE = false the output
+// is overwritten (y = M x) instead of accumulated into (y += M x).
+template<int T_D1D = 0, int T_Q1D = 0, int TBATCH=1, bool ACCUMULATE = true>
 inline void SmemPAMassApply3D(const int NE,
                               const Array<real_t> &b_,
                               const Array<real_t> &bt_,
@@ -1148,12 +1149,12 @@ inline void SmemPAMassApply3D(const int NE,
    const auto b = b_.Read();
    const auto d = d_.Read();
    const auto x = x_.Read();
-   auto y = y_.ReadWrite();
+   auto y = ACCUMULATE ? y_.ReadWrite() : y_.Write();
    mfem::forall_2D_batch<T_Q1D * T_Q1D * TBATCH>(NE, Q1D, Q1D, TBATCH,
                                                  [=] MFEM_HOST_DEVICE(int e)
    {
-      internal::SmemPAMassApply3D_Element<T_D1D, T_Q1D, TBATCH>(e, NE, b, d, x,
-                                                                y, d1d, q1d);
+      internal::SmemPAMassApply3D_Element<T_D1D, T_Q1D, TBATCH, ACCUMULATE>(
+         e, NE, b, d, x, y, d1d, q1d);
    });
 }
 
@@ -1419,6 +1420,23 @@ ApplyKernelType MassIntegrator::ApplyPAKernels::Kernel()
       }
    }
    else { MFEM_ABORT(""); }
+   return nullptr;
+}
+
+template<int DIM, int D1D, int Q1D>
+ApplyKernelType MassIntegrator::ApplyPAOverwriteKernels::Kernel()
+{
+   static_assert(DIM == 3, "only 3D overwrite kernels are registered");
+   constexpr int MDQ = D1D >= Q1D ? D1D : Q1D;
+   return internal::SmemPAMassApply3D<D1D, Q1D,
+          internal::mass::NBZ3D(MDQ), false>;
+}
+
+inline ApplyKernelType MassIntegrator::ApplyPAOverwriteKernels::Fallback(
+   int, int, int)
+{
+   // No generic overwrite kernel: MassIntegrator::MultPA() checks the
+   // dispatch table first and reports "unsupported" instead of calling this.
    return nullptr;
 }
 

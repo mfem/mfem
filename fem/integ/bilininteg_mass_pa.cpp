@@ -207,6 +207,25 @@ void MassIntegrator::AddMultPA(const Vector &x, Vector &y) const
    }
 }
 
+bool MassIntegrator::MultPA(const Vector &x, Vector &y) const
+{
+   // Only the specialized 3D tensor-product kernels support overwriting the
+   // output; every other configuration reports "unsupported" so that the
+   // caller falls back to y = 0; AddMultPA(x, y).
+   if (DeviceCanUseCeed() || dim != 3 || fespace->UsesRaggedTensorBasis())
+   {
+      return false;
+   }
+#ifdef MFEM_USE_OCCA
+   if (DeviceCanUseOcca()) { return false; }
+#endif
+   const auto &table = ApplyPAOverwriteKernels::GetDispatchTable();
+   const auto it = table.find(std::make_tuple(dim, dofs1D, quad1D));
+   if (it == table.end()) { return false; }
+   it->second(ne, maps->B, maps->Bt, pa_data, x, y, dofs1D, quad1D);
+   return true;
+}
+
 void MassIntegrator::AddAbsMultPA(const Vector &x, Vector &y) const
 {
    if (DeviceCanUseCeed())
