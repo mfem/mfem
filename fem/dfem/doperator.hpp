@@ -279,11 +279,11 @@ struct OperatorCallbacks
    /// The derivative ids each integrator registered, its Derivatives<>.
    std::vector<std::vector<size_t>> integrator_derivative_ids;
    std::vector<std::vector<second_derivative_key_t>>
-   integrator_second_derivative_keys;
+                                                  integrator_second_derivative_keys;
    /// Callbacks
    std::vector<action_t> fused_gradient_action;
    std::vector<std::map<size_t, derivative_action_t>>
-   fused_second_derivative_action;
+                                                   fused_second_derivative_action;
    ///@}
 
    /// The index of integrator @a g in the callback lists of derivative
@@ -312,7 +312,7 @@ struct OperatorCallbacks
       return integrator_derivative_ids;
    }
    const std::vector<std::vector<second_derivative_key_t>> &IntegratorKeys(
-      const second_derivative_key_t &) const
+                                                           const second_derivative_key_t &) const
    {
       return integrator_second_derivative_keys;
    }
@@ -1902,7 +1902,7 @@ public:
 
    /// @brief Create the N x N second derivative blocks of a functional at the
    /// state @a x, for the Hessian-vector product MultSecondDerivatives(H, v, y).
-   /// Blocks are in row-major order. 
+   /// Blocks are in row-major order.
    /// Block (r, c), at index r * N + c, is d/d(ids[c]) grad_(ids[r]) f.
    template <size_t N>
    std::array<std::shared_ptr<DerivativeOperator>, N * N> GetSecondDerivatives(
@@ -2475,7 +2475,7 @@ void DifferentiableOperator::AddIntegrator(
    entity_callbacks.actions.push_back(
       backend_t::MakeAction(ctx, qfunc, inputs, outputs));
 
-   // Store the collective derivative ids and initialize fused vectors 
+   // Store the collective derivative ids and initialize fused vectors
    const auto ids = to_array(derivative_ids);
    entity_callbacks.integrator_derivative_ids.emplace_back(ids.begin(),
                                                            ids.end());

@@ -1889,7 +1889,7 @@ MFEM_HOST_DEVICE inline constexpr tensor<T, 3, 3> inv(const tensor<T, 3, 3>& A)
  */
 template <typename T, int n> MFEM_HOST_DEVICE
 std::enable_if_t<(n > 3) && !is_dual_number_v<T>, tensor<T, n, n>>
-inv(const tensor<T, n, n>& A)
+                                                                inv(const tensor<T, n, n>& A)
 {
    auto abs  = [](T x) { return (x < 0) ? -x : x; };
    auto swap = [](tensor<T, n>& x, tensor<T, n>& y)

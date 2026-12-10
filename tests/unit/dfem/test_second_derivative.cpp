@@ -771,9 +771,9 @@ void mixed_second_derivative(const char *filename, int p)
       }
    };
    check_product(functional_dop.GetSecondDerivatives(
-                    {U, Rho}, Pairs::All {}, X), false);
+   {U, Rho}, Pairs::All {}, X), false);
    check_product(functional_dop.GetSecondDerivatives(
-                    {U, Rho}, Pairs::Diagonal {}, X), true);
+   {U, Rho}, Pairs::Diagonal {}, X), true);
 }
 
 // Registers the mixed functional with the given second derivative request and

@@ -626,7 +626,7 @@ void DifferentiableOperator::MultSecondDerivatives(
    {
       const DerivativeOperator &d = *derivatives[i];
       const auto [it, is_new] = prolonged.emplace(
-         std::make_pair(x[i], d.direction.id), &d.direction_l);
+                                   std::make_pair(x[i], d.direction.id), &d.direction_l);
       if (is_new)
       {
          prolongation(d.direction, *x[i], d.direction_l, d.lvector_mode);
@@ -641,8 +641,8 @@ void DifferentiableOperator::MultSecondDerivatives(
    for (size_t t = 0; t < detail::num_entity_types; t++)
    {
       // 3a. Zero the outputs of the blocks with actions on the entity type,
-      // skip it if there are none. 
-      // Every action starts marked to run individually; 
+      // skip it if there are none.
+      // Every action starts marked to run individually;
       // 3b unmarks those a fused action covers.
       std::vector<std::vector<bool>> run(n);
       if (!ZeroActionOutputs(derivatives, n, t, run)) { continue; }
