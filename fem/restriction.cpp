@@ -156,9 +156,58 @@ void ElementRestriction::AbsMult(const Vector& x, Vector& y) const
    });
 }
 
+// Transposed gather of VD-component E-vectors: each L-dof sums the entries it
+// shares. The index of an entry is read and decoded once for all components,
+// which accumulate in registers.
+template <int VD, bool ADD>
+static void GatherTranspose(const int ndofs, const int nd, const int ne,
+                            const bool byvdim, const Array<int> &offsets,
+                            const Array<int> &indices, const Vector &x,
+                            Vector &y)
+{
+   const auto d_offsets = offsets.Read();
+   const auto d_indices = indices.Read();
+   const auto d_x = Reshape(x.Read(), nd, VD, ne);
+   auto d_y = Reshape(ADD ? y.ReadWrite() : y.Write(),
+                      byvdim ? VD : ndofs, byvdim ? ndofs : VD);
+   mfem::forall(ndofs, [=] MFEM_HOST_DEVICE (int i)
+   {
+      real_t sum[VD] = {};
+      for (int j = d_offsets[i]; j < d_offsets[i + 1]; ++j)
+      {
+         const int ij = d_indices[j];
+         const bool plus = ij >= 0;
+         const int idx = plus ? ij : -1 - ij;
+         const int e = idx / nd, l = idx - e * nd;
+         for (int c = 0; c < VD; ++c)
+         {
+            const real_t v = d_x(l, c, e);
+            sum[c] += plus ? v : -v;
+         }
+      }
+      for (int c = 0; c < VD; ++c)
+      {
+         real_t &yc = byvdim ? d_y(c, i) : d_y(i, c);
+         yc = ADD ? yc + sum[c] : sum[c];
+      }
+   });
+}
+
 template <bool ADD>
 void ElementRestriction::TAddMultTranspose(const Vector& x, Vector& y) const
 {
+   switch (vdim)
+   {
+      case 1:
+         return GatherTranspose<1, ADD>(ndofs, dof, ne, byvdim, offsets,
+                                        indices, x, y);
+      case 2:
+         return GatherTranspose<2, ADD>(ndofs, dof, ne, byvdim, offsets,
+                                        indices, x, y);
+      case 3:
+         return GatherTranspose<3, ADD>(ndofs, dof, ne, byvdim, offsets,
+                                        indices, x, y);
+   }
    // Assumes all elements have the same number of dofs
    const int nd = dof;
    const int vd = vdim;
