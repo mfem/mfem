@@ -1,0 +1,78 @@
+Options used:
+   --mesh 
+   --ncells-x 10
+   --ncells-y 10
+   --size-x 1
+   --size-y 1
+   --serial-ref-levels -1
+   --parallel-ref-levels 0
+   --order 3
+   --no-discontinuous
+   --no-broken-RT
+   --centered
+   --problem 2
+   --time-final 1
+   --ntimesteps 0
+   --ode-solver 1
+   --kappa 1
+   --velocity 1
+   --stab_diff 0.5
+   --no-bc-neumann
+   --no-reduction
+   --no-hybridization
+   --trace-DG
+   --no-trace-ess-bc
+   --nonlinear
+   --no-nonlinear-flux
+   --no-nonlinear-pot
+   --nonlinear-convection
+   --no-nonlinear-diffusion
+   --hdg_scheme 3
+   --nonlinear-solver 0
+   --no-partial-assembly
+   --device cpu
+   --no-reconstruct
+   --no-mfem
+   --no-visit
+   --no-paraview
+   --no-visualization
+   --no-analytic
+   --serial-format
+Device configuration: cpu
+Memory configuration: host-std
+Mesh::GeneratePartitioning(...): edgecut = 10
+***********************************************************
+dim(V) = 1660
+dim(W) = 800
+dim(V+W) = 2460
+***********************************************************
+A linear solver is used for a non-linear problem!
+Assembly took 0.0339125s.
+A linear solver is used for a non-linear problem!
+Preconditioner took 0.125673s.
+   Pass :  1   Iteration :   0  ||B r|| = 1.79058
+   Pass :  1   Iteration :   1  ||B r|| = 1.78882
+   Pass :  1   Iteration :   2  ||B r|| = 0.108865
+   Pass :  1   Iteration :   3  ||B r|| = 0.0981362
+   Pass :  1   Iteration :   4  ||B r|| = 0.0148811
+   Pass :  1   Iteration :   5  ||B r|| = 0.0126928
+   Pass :  1   Iteration :   6  ||B r|| = 0.00283099
+   Pass :  1   Iteration :   7  ||B r|| = 0.00190022
+   Pass :  1   Iteration :   8  ||B r|| = 0.00157435
+   Pass :  1   Iteration :   9  ||B r|| = 0.000569425
+   Pass :  1   Iteration :  10  ||B r|| = 0.000471648
+   Pass :  1   Iteration :  11  ||B r|| = 0.000230384
+   Pass :  1   Iteration :  12  ||B r|| = 9.95691e-05
+   Pass :  1   Iteration :  13  ||B r|| = 9.61861e-05
+   Pass :  1   Iteration :  14  ||B r|| = 4.58036e-05
+   Pass :  1   Iteration :  15  ||B r|| = 2.24451e-05
+   Pass :  1   Iteration :  16  ||B r|| = 2.24008e-05
+   Pass :  1   Iteration :  17  ||B r|| = 1.02615e-05
+   Pass :  1   Iteration :  18  ||B r|| = 5.34413e-06
+   Pass :  1   Iteration :  19  ||B r|| = 5.30587e-06
+   Pass :  1   Iteration :  20  ||B r|| = 2.3097e-06
+   Pass :  1   Iteration :  21  ||B r|| = 1.21335e-06
+GMRES+HypreAMG converged in 21 iterations with a residual norm of 1.21335e-06.
+Solver took 1.38281s.
+|| q_h - q_ex || / || q_ex || = 1.21497e-06
+|| t_h - t_ex || / || t_ex || = 3.62545e-07
