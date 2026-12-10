@@ -19,6 +19,7 @@
 #include "globals.hpp"
 #include <ostream>
 #include <istream>
+#include <vector>
 
 namespace mfem
 {
@@ -256,6 +257,14 @@ private:
 #ifdef MFEM_USE_MEMALLOC
    MemAlloc <Node, 1024> NodesMem;
 #endif
+
+   /// Hash index over the nodes, so that a lookup does not walk a row list.
+   struct Slot { int r, c; Node *node; }; // node == NULL marks a free slot
+   std::vector<Slot> slots; // capacity is a power of two, at most half full
+
+   /// The slot holding (r,c), or the free slot ending its probe sequence.
+   std::size_t Find(int r, int c) const;
+   void Grow();
 
    int Push_(int r, int c);
    int Index(int r, int c) const;

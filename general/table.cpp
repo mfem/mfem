@@ -13,6 +13,7 @@
 
 #include "array.hpp"
 #include "table.hpp"
+#include <cstdint>
 #include "error.hpp"
 
 #include "../general/mem_manager.hpp"
@@ -618,29 +619,53 @@ DSTable::DSTable(int nrows)
    }
    NumRows = nrows;
    NumEntries = 0;
+   std::size_t capacity = 16;
+   while (capacity < 2*std::size_t(nrows)) { capacity *= 2; }
+   slots.assign(capacity, Slot{0, 0, NULL});
+}
+
+std::size_t DSTable::Find(int r, int c) const
+{
+   // Scramble the packed pair with the splitmix64 finalizer.
+   std::uint64_t h = (std::uint64_t(std::uint32_t(r)) << 32) | std::uint32_t(c);
+   h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+   h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
+   h ^= h >> 31;
+   const std::size_t mask = slots.size() - 1;
+   for (std::size_t i = h & mask; ; i = (i + 1) & mask)
+   {
+      const Slot &s = slots[i];
+      if (s.node == NULL || (s.r == r && s.c == c)) { return i; }
+   }
+}
+
+void DSTable::Grow()
+{
+   std::vector<Slot> old(2*slots.size(), Slot{0, 0, NULL});
+   old.swap(slots);
+   for (const Slot &s : old)
+   {
+      if (s.node) { slots[Find(s.r, s.c)] = s; }
+   }
 }
 
 int DSTable::Push_(int r, int c)
 {
    MFEM_ASSERT(r >= 0 && r < NumRows,
                "Row out of bounds: r = " << r << ", NumRows = " << NumRows);
-   Node *n;
-   for (n = Rows[r]; n != NULL; n = n->Prev)
-   {
-      if (n->Column == c)
-      {
-         return (n->Index);
-      }
-   }
+   Slot &s = slots[Find(r, c)];
+   if (s.node) { return s.node->Index; }
 #ifdef MFEM_USE_MEMALLOC
-   n = NodesMem.Alloc ();
+   Node *n = NodesMem.Alloc ();
 #else
-   n = new Node;
+   Node *n = new Node;
 #endif
    n->Column = c;
    n->Index  = NumEntries;
    n->Prev   = Rows[r];
    Rows[r]   = n;
+   s = Slot{r, c, n};
+   if (2*std::size_t(NumEntries + 1) > slots.size()) { Grow(); }
    return (NumEntries++);
 }
 
@@ -651,14 +676,8 @@ int DSTable::Index(int r, int c) const
    {
       return (-1);
    }
-   for (Node *n = Rows[r]; n != NULL; n = n->Prev)
-   {
-      if (n->Column == c)
-      {
-         return (n->Index);
-      }
-   }
-   return (-1);
+   const Node *n = slots[Find(r, c)].node;
+   return n ? n->Index : -1;
 }
 
 DSTable::~DSTable()
