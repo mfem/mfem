@@ -314,7 +314,6 @@ struct build_args_reg_tuple_impl<backend_t, qfunc_t, inputs_t, outputs_t, MQ1, K
 {
    using type = tuple<Acc...>;
    static_assert(sizeof...(Acc) == N - K0);
-   static_assert(sizeof...(Acc) <= 9);
 };
 
 template <
