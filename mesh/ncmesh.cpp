@@ -3506,6 +3506,25 @@ void NCMesh::TraverseQuadFace(int vn0, int vn1, int vn2, int vn3,
    // check for a prism edge constrained by the master face
    if (HavePrisms() && mid[4] >= 0)
    {
+      // In parallel, a rank can touch an edge on the line splitting the face
+      // without owning a slave face: the middle children of a refined prism
+      // touch its quadrilateral faces only along such edges. Visit every edge
+      // on the line so all ranks discover the same relations.
+      if (IsParallel())
+      {
+         if (split == 1)
+         {
+            TraverseTetEdge(mid[0], mid[2], Point(pm(0), pm(1)),
+                            Point(pm(2), pm(3)), matrix_map, Geometry::SQUARE);
+         }
+         else
+         {
+            TraverseTetEdge(mid[1], mid[3], Point(pm(1), pm(2)),
+                            Point(pm(3), pm(0)), matrix_map, Geometry::SQUARE);
+         }
+         return;
+      }
+
       Node& enode = nodes[mid[4]];
       if (enode.HasEdge())
       {
@@ -3557,7 +3576,7 @@ void NCMesh::TraverseQuadFace(int vn0, int vn1, int vn2, int vn3,
 }
 
 void NCMesh::TraverseTetEdge(int vn0, int vn1, const Point &p0, const Point &p1,
-                             MatrixMap &matrix_map)
+                             MatrixMap &matrix_map, Geometry::Type geom)
 {
    int mid = nodes.FindId(vn0, vn1);
    if (mid < 0) { return; }
@@ -3574,14 +3593,17 @@ void NCMesh::TraverseTetEdge(int vn0, int vn1, const Point &p0, const Point &p1,
          // non-slave edge is really a (face-)slave itself.
          const MeshId &eid = *eid_and_type.id;
          face_list.slaves.Append(
-            Slave(FlipIndexSign(eid.index), eid.element, eid.local, Geometry::TRIANGLE));
+            Slave(FlipIndexSign(eid.index), eid.element, eid.local, geom));
 
          int v0index = nodes[vn0].vert_index;
          int v1index = nodes[vn1].vert_index;
+         const Point &q0 = (v0index < v1index) ? p0 : p1;
+         const Point &q1 = (v0index < v1index) ? p1 : p0;
 
          face_list.slaves.Last().matrix =
-            matrix_map.GetIndex((v0index < v1index) ? PointMatrix(p0, p1, p0)
-                                /*               */ : PointMatrix(p1, p0, p1));
+            matrix_map.GetIndex((geom == Geometry::TRIANGLE) ?
+                                PointMatrix(q0, q1, q0) :
+                                PointMatrix(q0, q1, q1, q0));
 
          return; // no need to continue deeper
       }
@@ -3589,8 +3611,8 @@ void NCMesh::TraverseTetEdge(int vn0, int vn1, const Point &p0, const Point &p1,
 
    // recurse deeper
    Point pmid(p0, p1);
-   TraverseTetEdge(vn0, mid, p0, pmid, matrix_map);
-   TraverseTetEdge(mid, vn1, pmid, p1, matrix_map);
+   TraverseTetEdge(vn0, mid, p0, pmid, matrix_map, geom);
+   TraverseTetEdge(mid, vn1, pmid, p1, matrix_map, geom);
 }
 
 NCMesh::TriFaceTraverseResults NCMesh::TraverseTriFace(int vn0, int vn1,

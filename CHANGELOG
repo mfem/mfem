@@ -58,6 +58,14 @@ Meshing improvements
   refined on one side only: on parallel meshes, the edges on the unrefined side
   of essential boundaries were not essential, and on serial meshes, those of
   all interior boundaries were.
+
+- Fixed missing constraints of parallel finite element spaces on 3D
+  non-conforming meshes with prisms: an edge in the interior of a master face
+  can belong to prisms which touch the face only along this edge, and when these
+  prisms were on another rank than the slave faces, and owned the edge, the
+  edge DOFs were not constrained. The space was then not conforming, and its
+  number of true DOFs depended on the partition.
+
 - Fixed deadlocks and corrupted face neighbor data in
   ParMesh::ExchangeFaceNbrData on 3D parallel non-conforming meshes where only
   some ranks have face neighbors with triangular faces. The face neighbor
