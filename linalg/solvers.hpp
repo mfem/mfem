@@ -992,7 +992,10 @@ public:
     *  The problem supplies the bounds and linear constraint, superseding
     *  SetBounds() and SetLinearConstraint(). The objective is ignored: SLBQP
     *  always minimizes the distance to the target passed to Mult(). The problem
-    *  must remain valid during the solve. */
+    *  must remain valid during the solve.
+    *
+    *  A later call to SetBounds() or SetLinearConstraint() detaches the
+    *  problem; both must then be set, as for a solver without a problem. */
    void SetOptimizationProblem(const OptimizationProblem &prob) override;
 
    void SetBounds(const Vector &lo_, const Vector &hi_);
