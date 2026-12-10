@@ -726,6 +726,8 @@ void mixed_second_derivative(const char *filename, int p)
    }
    auto check = [](const Vector &expected, const Vector &actual)
    {
+      expected.HostRead();
+      actual.HostRead();
       REQUIRE(MFEM_Approx(expected.DistanceTo(actual)) == 0.0);
    };
    Vector y0(tvsize), y1(tvsize), y2(tvsize), y3(tvsize);
