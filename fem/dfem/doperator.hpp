@@ -1900,6 +1900,34 @@ public:
       return derivatives;
    }
 
+   /// @brief Create the N x N second derivative blocks of a functional at the
+   /// state @a x, for the Hessian-vector product MultSecondDerivatives(H, v, y).
+   /// Blocks are in row-major order. 
+   /// Block (r, c), at index r * N + c, is d/d(ids[c]) grad_(ids[r]) f.
+   template <size_t N>
+   std::array<std::shared_ptr<DerivativeOperator>, N * N> GetSecondDerivatives(
+      const size_t (&ids)[N], Pairs::All, const MultiVector &x,
+      const bool use_cached_setup = false)
+   {
+      std::array<std::shared_ptr<DerivativeOperator>, N * N> derivatives;
+      GetSecondDerivatives(ids, N, false, x, use_cached_setup,
+                           derivatives.data());
+      return derivatives;
+   }
+
+   /// The N x N blocks with only the diagonal ones (ids[r], ids[r]), the
+   /// others null, see above.
+   template <size_t N>
+   std::array<std::shared_ptr<DerivativeOperator>, N * N> GetSecondDerivatives(
+      const size_t (&ids)[N], Pairs::Diagonal, const MultiVector &x,
+      const bool use_cached_setup = false)
+   {
+      std::array<std::shared_ptr<DerivativeOperator>, N * N> derivatives;
+      GetSecondDerivatives(ids, N, true, x, use_cached_setup,
+                           derivatives.data());
+      return derivatives;
+   }
+
    /// Collective Mult of the derivatives obtained from GetDerivatives().
    template <size_t N>
    void MultDerivatives(const std::array<std::shared_ptr<DerivativeOperator>, N>
@@ -1954,6 +1982,22 @@ public:
       const Vector *const (&x)[N], Vector *const (&y)[N]) const
    {
       MultSecondDerivatives(&derivatives[0], N, x, y);
+   }
+
+   /// The Hessian-vector product of the N x N blocks @a H obtained from one
+   /// GetSecondDerivatives() call with ids and without use_cached_setup, with
+   /// one block of @a v and @a y per id: y_r = sum_c H_rc v_c, with H_rc the
+   /// block (r, c) as GetSecondDerivatives() lays it out.
+   ///
+   /// auto H = op.GetSecondDerivatives({U, P}, Pairs::All {}, x);
+   /// op.MultSecondDerivatives(H, v, y);   // v = {du, dp}, y = {y_u, y_p}
+   /// y_u = H_UU du + H_UP dp, y_p = H_PU du + H_PP dp
+   template <size_t M>
+   void MultSecondDerivatives(
+      const std::array<std::shared_ptr<DerivativeOperator>, M> &H,
+      const MultiVector &v, MultiVector &y) const
+   {
+      MultSecondDerivatives(H.data(), M, v, y);
    }
 
    /// @brief Returns true if the second derivative block
@@ -2021,6 +2065,14 @@ private:
                              const bool use_cached_setup,
                              std::shared_ptr<DerivativeOperator> *derivatives);
 
+   /// GetSecondDerivatives() for the @a n x @a n blocks of @a ids, or only the
+   /// @a diagonal ones, into the @a n x @a n row-major operators
+   /// @a derivatives.
+   void GetSecondDerivatives(const size_t *ids, const size_t n,
+                             const bool diagonal, const MultiVector &x,
+                             const bool use_cached_setup,
+                             std::shared_ptr<DerivativeOperator> *derivatives);
+
    /// The index in the @a n @a derivatives of each derivative key, which must
    /// be unique: the derivative id, or the (gradient, direction) pair of a
    /// second derivative.
@@ -2070,6 +2122,12 @@ private:
    void MultSecondDerivatives(
       const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
       const Vector *const *x, Vector *const *y) const;
+
+   /// @brief The Hessian-vector product of the @a m row-major blocks @a H,
+   /// with @a v and @a y holding one block per row, see the public overload.
+   void MultSecondDerivatives(
+      const std::shared_ptr<DerivativeOperator> *H, const size_t m,
+      const MultiVector &v, MultiVector &y) const;
 
    bool HasFunctionalIntegrator() const
    {

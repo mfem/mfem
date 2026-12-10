@@ -751,6 +751,29 @@ void mixed_second_derivative(const char *filename, int p)
    functional_dop.MultSecondDerivatives(H_u, {&du, &drho}, {&y0, &y1});
    check(ref[0], y0);
    check(ref[1], y1);
+
+   // The Hessian-vector product y_r = sum_c H_rc v_c of the blocks of all
+   // pairs, or of the diagonal ones, with keys row-major.
+   MultiVector V{du, drho}, Y{y0, y1};
+   auto check_product = [&](const auto &H_rc, bool diagonal)
+   {
+      functional_dop.MultSecondDerivatives(H_rc, V, Y);
+      for (int r = 0; r < 2; r++)
+      {
+         Vector expected(tvsize);
+         expected = 0.0;
+         for (int c = 0; c < 2; c++)
+         {
+            if (diagonal && r != c) { continue; }
+            expected += ref[2 * r + c];
+         }
+         check(expected, Y[r]);
+      }
+   };
+   check_product(functional_dop.GetSecondDerivatives(
+                    {U, Rho}, Pairs::All {}, X), false);
+   check_product(functional_dop.GetSecondDerivatives(
+                    {U, Rho}, Pairs::Diagonal {}, X), true);
 }
 
 // Registers the mixed functional with the given second derivative request and

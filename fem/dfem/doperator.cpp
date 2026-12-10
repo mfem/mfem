@@ -314,6 +314,32 @@ void DifferentiableOperator::GetSecondDerivatives(
    else { SetupStateMF(derivatives, n, x); }
 }
 
+void DifferentiableOperator::GetSecondDerivatives(
+   const size_t *ids, const size_t n, const bool diagonal, const MultiVector &x,
+   const bool use_cached_setup,
+   std::shared_ptr<DerivativeOperator> *derivatives)
+{
+   // Position b of the row-major n x n layout holds the block
+   // (ids[b / n], ids[b % n]). Keep the key and position of each selected
+   // block that an integrator registered; the other positions stay null.
+   std::vector<second_derivative_key_t> keys;
+   std::vector<size_t> index;
+   for (size_t b = 0; b < n * n; b++)
+   {
+      const second_derivative_key_t key {ids[b / n], ids[b % n]};
+      if ((diagonal && key.first != key.second) ||
+          !HasSecondDerivative(key.first, key.second)) { continue; }
+      keys.push_back(key);
+      index.push_back(b);
+   }
+
+   // Build them in one call, the others stay null.
+   std::vector<std::shared_ptr<DerivativeOperator>> blocks(keys.size());
+   GetSecondDerivatives(keys.data(), keys.size(), x, use_cached_setup,
+                        blocks.data());
+   for (size_t k = 0; k < keys.size(); k++) { derivatives[index[k]] = blocks[k]; }
+}
+
 void DifferentiableOperator::SetupStatePA(
    const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
    const MultiVector &x)
@@ -690,6 +716,36 @@ void DifferentiableOperator::MultSecondDerivatives(
       prolongation_transpose(d->outfds[0], *d->daction_l[0], *y_i,
                              d->lvector_mode);
    }
+}
+
+void DifferentiableOperator::MultSecondDerivatives(
+   const std::shared_ptr<DerivativeOperator> *H, const size_t m,
+   const MultiVector &v, MultiVector &y) const
+{
+   const int n = v.NumBlocks();
+   MFEM_VERIFY(static_cast<size_t>(n * n) == m && y.NumBlocks() == n,
+               "the Hessian-vector product of " << m << " blocks needs "
+               "one block of v and y per id");
+
+   // Each non-null block (r, c) maps v[c] into y[r].
+   // If a row is all empty we set teh output vector to zero.
+   std::vector<std::shared_ptr<DerivativeOperator>> blocks;
+   std::vector<const Vector *> x;
+   std::vector<Vector *> ys;
+   for (int r = 0; r < n; r++)
+   {
+      bool empty_row = true;
+      for (int c = 0; c < n; c++)
+      {
+         if (!H[r * n + c]) { continue; }
+         blocks.push_back(H[r * n + c]);
+         x.push_back(&v[c]);
+         ys.push_back(&y[r]);
+         empty_row = false;
+      }
+      if (empty_row) { y[r] = 0.0; }
+   }
+   MultSecondDerivatives(blocks.data(), blocks.size(), x.data(), ys.data());
 }
 
 bool DifferentiableOperator::HasSecondDerivative(size_t gradient_id,
