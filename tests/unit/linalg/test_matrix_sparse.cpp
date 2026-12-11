@@ -725,6 +725,45 @@ TEST_CASE("SparseMatrix Mult into an operand", "[SparseMatrix]")
    equal(alias, *expected);
 }
 
+TEST_CASE("SparseMatrix Mult with shifted overlapping value buffers",
+          "[SparseMatrix]")
+{
+   int rows[] = {0, 2, 4};
+   int columns[] = {0, 1, 0, 1};
+   real_t left_values[] = {1.0, 2.0, 3.0, 4.0};
+   real_t right_values[] = {5.0, 6.0, 7.0, 8.0};
+   const real_t expected[] = {19.0, 22.0, 43.0, 50.0};
+   SparseMatrix left(rows, columns, left_values, 2, 2, false, false, true);
+   SparseMatrix right(rows, columns, right_values, 2, 2, false, false, true);
+
+   for (bool overlap_left : {true, false})
+   {
+      for (int input_offset : {0, 1})
+      {
+         CAPTURE(overlap_left, input_offset);
+         real_t shared_values[5] = {};
+         const real_t *input_values = overlap_left ? left_values : right_values;
+         for (int entry = 0; entry < 4; entry++)
+         {
+            shared_values[input_offset + entry] = input_values[entry];
+         }
+         SparseMatrix input(rows, columns, shared_values + input_offset,
+                            2, 2, false, false, true);
+         SparseMatrix output(rows, columns, shared_values + 1 - input_offset,
+                             2, 2, false, false, true);
+
+         REQUIRE(Mult(overlap_left ? input : left,
+                      overlap_left ? right : input, &output) == &output);
+         const real_t *result = output.HostReadData();
+         for (int entry = 0; entry < 4; entry++)
+         {
+            CAPTURE(entry);
+            CHECK(result[entry] == MFEM_Approx(expected[entry]));
+         }
+      }
+   }
+}
+
 TEST_CASE("SparseMatrix empty managed product is device-valid",
           "[SparseMatrix]")
 {

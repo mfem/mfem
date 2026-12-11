@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <limits>
 #include <cstring>
+#include <functional>
 #include <memory>
 
 #if defined(MFEM_USE_CUDA)
@@ -4248,15 +4249,22 @@ SparseMatrix *Mult (const SparseMatrix &A, const SparseMatrix &B,
       // The row clear below overwrites C before A and B are read. Copy an
       // input that uses C's value array, including a matrix that aliases it.
       const real_t *const C_values = C->HostReadData();
+      const int C_nnz = C->NumNonZeroElems();
+      auto overlaps_output = [C_values, C_nnz](const real_t *values, int nnz)
+      {
+         const std::less<const real_t *> less;
+         return nnz > 0 && C_nnz > 0 &&
+                less(values, C_values + C_nnz) && less(C_values, values + nnz);
+      };
       Vector A_saved, B_saved;
-      if (A_data == C_values)
+      if (overlaps_output(A_data, A.NumNonZeroElems()))
       {
          const int nnz = A.NumNonZeroElems();
          A_saved.SetSize(nnz);
          for (int i = 0; i < nnz; i++) { A_saved(i) = A_data[i]; }
          A_data = A_saved.GetData();
       }
-      if (B_data == C_values)
+      if (overlaps_output(B_data, B.NumNonZeroElems()))
       {
          const int nnz = B.NumNonZeroElems();
          B_saved.SetSize(nnz);
