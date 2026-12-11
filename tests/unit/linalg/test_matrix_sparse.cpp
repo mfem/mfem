@@ -578,4 +578,51 @@ TEST_CASE("SparseMatrix Mult into an operand", "[SparseMatrix]")
    equal(alias, *expected);
 }
 
+TEST_CASE("SparseMatrix empty managed product is device-valid",
+          "[SparseMatrix]")
+{
+   std::unique_ptr<Device> device;
+#if defined(MFEM_USE_HIP) || (defined(MFEM_USE_CUDA) && CUDA_VERSION >= 11000)
+   if (!Device::IsConfigured() && Device::GetDeviceCount() > 0)
+   {
+#ifdef MFEM_USE_CUDA
+      device.reset(new Device("cuda:uvm"));
+#else
+      device.reset(new Device("hip:uvm"));
+#endif
+   }
+#endif
+
+   // Nonempty factors whose rows and columns do not meet, so A*B is empty.
+   const int m = 5, k = 3, n = 4;
+   SparseMatrix A(m, k), B(k, n);
+   for (int i = 0; i < m; i++) { A.Set(i, 0, 1.0 + i); }
+   for (int i = 1; i < k; i++)
+   {
+      B.Set(i, (i + 1) % n, -0.5);
+      B.Set(i, i % n, 2.0);
+   }
+   A.Finalize();
+   B.Finalize();
+
+   const bool managed = Device::IsConfigured() &&
+                        Device::GetDeviceMemoryType() == MemoryType::MANAGED &&
+                        Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK);
+   if (managed)
+   {
+      A.ReadI(); A.ReadJ(); A.ReadData();
+      B.ReadI(); B.ReadJ(); B.ReadData();
+   }
+
+   std::unique_ptr<SparseMatrix> C(Mult(A, B));
+   REQUIRE(C);
+   REQUIRE(C->NumNonZeroElems() == 0);
+   if (managed)
+   {
+      REQUIRE(C->GetMemoryI().DeviceIsValid());
+      REQUIRE(C->GetMemoryJ().DeviceIsValid());
+      REQUIRE(C->GetMemoryData().DeviceIsValid());
+   }
+}
+
 } // namespace mfem

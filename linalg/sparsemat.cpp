@@ -3895,6 +3895,9 @@ static SparseMatrix *DeviceMult(const SparseMatrix &A, const SparseMatrix &B,
    else
    {
       int *d_CI = C->WriteI();
+      // Managed memory starts host-only. Mark J and the values too.
+      C->WriteJ();
+      C->WriteData();
       mfem::forall(m + 1, [=] MFEM_HOST_DEVICE (int i) { d_CI[i] = 0; });
    }
    MFEM_STREAM_SYNC;
