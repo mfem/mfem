@@ -244,6 +244,13 @@ static MFEM_HOST_DEVICE bool reject_prior_step_q(findptsElementPoint_t *out_pt,
       }
       if (pred<dist2*tol)
       {
+         /* the restored r may be a seed node on the element boundary, whose
+            flags are 0; mark the components of r that lie on a constraint */
+         for (int d=0; d<rDIM; ++d)
+         {
+            if (out_pt->r[d] == -1.0) { out_pt->flags |= 1u << (2*d); }
+            else if (out_pt->r[d] == 1.0) { out_pt->flags |= 2u << (2*d); }
+         }
          out_pt->flags |= CONVERGED_FLAG;
       }
       return true;
