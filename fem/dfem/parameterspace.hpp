@@ -20,7 +20,11 @@ namespace mfem::future
 class ParameterSpace
 {
 public:
-   ParameterSpace(int vdim = 1) : vdim(vdim) { dtq.FE = nullptr; dtq.IntRule = nullptr; }
+   ParameterSpace(int vdim = 1) : vdim(vdim)
+   {
+      dtq.FE = nullptr; dtq.IntRule = nullptr;
+      dtq.mode = DofToQuad::FULL; dtq.nqpt = dtq.ndof = 0;
+   }
 
    /// @brief Get vector dimension at each point
    ///
@@ -90,30 +94,36 @@ class UniformParameterSpace : public ParameterSpace
 public:
    /// @brief Constructor for a uniform parameter space
    ///
-   /// @param mesh The mesh to determine dimension and number of elements.
-   /// @param ir The integration rule to determine the number of quadrature points.
+   /// @param ir The integration rule of the integrator that reads the space.
+   /// @param entity_dim The reference dimension of its entities, e.g.
+   /// EntityTraits<entity_t>::Dimension(mesh).
+   /// @param nentities The number of its entities, e.g.
+   /// EntityTraits<entity_t>::Count(mesh).
    /// @param vdim The vector dimension at each point.
-   /// @param used_in_tensor_product If true, the number of quadrature points is
-   /// calculated as the nth root of the number of points in the integration rule,
-   /// where n is the mesh dimension. If false, the number of quadrature points is
-   /// taken directly from the integration rule.
-   UniformParameterSpace(Mesh &mesh, const IntegrationRule &ir, int vdim,
+   /// @param used_in_tensor_product If true, the DofToQuad holds the points per
+   /// axis, as the LocalQF backend needs, else all points of an entity.
+   UniformParameterSpace(const IntegrationRule &ir, int entity_dim,
+                         int nentities, int vdim,
                          bool used_in_tensor_product = true) :
       ParameterSpace(vdim)
    {
-      // Setup DofToQuad information
-      dtq.nqpt = (int)floor(std::pow(ir.GetNPoints(), 1.0 / mesh.Dimension()) + 0.5);
-      dtq.ndof = dtq.nqpt;
+      const int nq = ir.GetNPoints();
+      dtq.IntRule = &ir;
       dtq.mode = used_in_tensor_product ? DofToQuad::TENSOR : DofToQuad::FULL;
+      dtq.nqpt = used_in_tensor_product ?
+                 (int)floor(std::pow(nq, 1.0 / entity_dim) + 0.5) : nq;
+      dtq.ndof = dtq.nqpt;
 
-      // Calculate sizes
-      const int num_qp = used_in_tensor_product ?
-                         static_cast<int>(std::pow(dtq.nqpt, mesh.Dimension())) :
-                         ir.GetNPoints();
-
-      tsize = vdim * num_qp * mesh.GetNE();
+      tsize = vdim * nq * nentities;
       lsize = tsize;
    }
+
+   /// @brief Constructor for a uniform parameter space on the elements of
+   /// @a mesh, see above.
+   UniformParameterSpace(Mesh &mesh, const IntegrationRule &ir, int vdim,
+                         bool used_in_tensor_product = true) :
+      UniformParameterSpace(ir, mesh.Dimension(), mesh.GetNE(), vdim,
+                            used_in_tensor_product) {}
 
    int GetTrueVSize() const override
    {
@@ -123,6 +133,19 @@ public:
    int GetVSize() const override
    {
       return lsize;
+   }
+
+   /// The data is at the points: E to Q is the identity.
+   const Operator* GetB() const override
+   {
+      if (!B) { B.reset(new IdentityOperator(GetVSize())); }
+      return B.get();
+   }
+
+   const Operator* GetBt() const override
+   {
+      if (!Bt) { Bt.reset(new IdentityOperator(GetVSize())); }
+      return Bt.get();
    }
 
 private:

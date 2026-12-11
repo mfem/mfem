@@ -196,23 +196,6 @@ public:
       mu = new IsoElasticityShearCoeff(E, nu);
    }
 
-   class NqptUniformParameterSpace : public
-      mfem::future::UniformParameterSpace
-   {
-   public:
-      NqptUniformParameterSpace(mfem::ParMesh &mesh,
-                                const mfem::IntegrationRule &ir,
-                                int vdim) :
-         mfem::future::UniformParameterSpace(mesh, ir, vdim, false)
-      {
-         dtq.nqpt = ir.GetNPoints();
-      }
-
-      const Operator* GetB() const override { return nullptr; }
-
-      const Operator* GetBt() const override { return nullptr; }
-   };
-
    // creates a list with essential dofs
    // sets the values in the bsol vector
    // the list is written in ess_dofs
@@ -307,7 +290,7 @@ private:
    mfem::Array<int> domain_attributes;
    const mfem::IntegrationRule &ir;
    mfem::QuadratureSpace qs;
-   NqptUniformParameterSpace Lambda_ps, Mu_ps;
+   mfem::future::UniformParameterSpace Lambda_ps, Mu_ps;
    std::unique_ptr<mfem::CoefficientVector> Lambda_cv, Mu_cv;
    std::unique_ptr<mfem::future::DifferentiableOperator> dop;
    // end of dFEM definitions

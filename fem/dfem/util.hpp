@@ -2039,16 +2039,31 @@ std::array<DofToQuadMap, N> create_dtq_maps_impl(
          auto [dtq, value_dim, grad_dim] = get_dtq_dims(idx);
 
          const auto &fd = fds[field_map[idx]];
+         int q1d = -1;
          int mesh_dimension = -1;
          if (std::holds_alternative<const VectorQuadratureSpace *>(fd.data))
          {
             const auto *vqs = std::get<const VectorQuadratureSpace *>(fd.data);
             mesh_dimension =
                EntityTraits<entity_t>::Dimension(*vqs->GetSpace()->GetMesh());
+            q1d = tensor_1d_size(ir.GetNPoints(), mesh_dimension);
+         }
+         else if (std::holds_alternative<const ParameterSpace *>(fd.data))
+         {
+            // The space gives its points per axis in its DofToQuad
+            MFEM_VERIFY(dtq->mode == DofToQuad::TENSOR && dtq->nqpt > 0,
+                        "identity/sum on a ParameterSpace needs the points per "
+                        "axis in a TENSOR DofToQuad");
+            MFEM_VERIFY(!dtq->IntRule ||
+                        (dtq->IntRule->GetNPoints() == ir.GetNPoints() &&
+                         dtq->IntRule->GetOrder() == ir.GetOrder()),
+                        "ParameterSpace built for another integration rule");
+            q1d = dtq->nqpt;
          }
          else
          {
-            MFEM_ABORT("identity/sum only implemented for VectorQuadratureSpace");
+            MFEM_ABORT("identity/sum only implemented for VectorQuadratureSpace "
+                       "and ParameterSpace");
          }
 
          // bool use_tensor_dtq = false;
@@ -2063,16 +2078,10 @@ std::array<DofToQuadMap, N> create_dtq_maps_impl(
 
          // TODO: force tensor dtq rn, figure out a better way to handle this
 
-         int nqpt = ir.GetNPoints();
-         int ndof = nqpt;
-         const int q1d = tensor_1d_size(ir.GetNPoints(), mesh_dimension);
-         nqpt = q1d;
-         ndof = q1d;
-
          return DofToQuadMap
          {
-            DeviceTensor<3, const real_t>(nullptr, nqpt, value_dim, ndof),
-            DeviceTensor<3, const real_t>(nullptr, nqpt, grad_dim, ndof),
+            DeviceTensor<3, const real_t>(nullptr, q1d, value_dim, q1d),
+            DeviceTensor<3, const real_t>(nullptr, q1d, grad_dim, q1d),
             -1
          };
       }
