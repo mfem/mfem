@@ -55,6 +55,10 @@ public:
    /// @brief Get the vector dimension (number of components)
    /// of the FieldOperator.
    int vdim = -1;
+
+   /// @brief Components per vdim component: the entity dimension for
+   /// Gradient (dim - 1 on boundary faces), 1 otherwise.
+   int op_dim = -1;
 };
 
 /// @brief Identity FieldOperator.

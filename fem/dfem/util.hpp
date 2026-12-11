@@ -1826,6 +1826,26 @@ int GetSizeOnQP(const field_operator_t &, const FieldDescriptor &f)
    return 0; // Unreachable, but avoids compiler warning
 }
 
+/// @brief Get the components per vdim component for a field operator type
+/// and FieldDescriptor combination, see FieldOperator::op_dim.
+///
+/// @tparam entity_t the entity type (see Entity).
+/// @tparam field_operator_t the field operator type.
+/// @param f the field descriptor.
+/// @returns the entity dimension for Gradient, 1 otherwise.
+template <typename entity_t, typename field_operator_t>
+int GetOpDim(const field_operator_t &, const FieldDescriptor &f)
+{
+   if constexpr (is_gradient_fop<field_operator_t>::value)
+   {
+      return GetDimension<entity_t>(f);
+   }
+   else
+   {
+      return 1;
+   }
+}
+
 /// @brief Create a map from field operator types to FieldDescriptor indices.
 ///
 /// @param fields the vector of field descriptors.
@@ -1863,6 +1883,7 @@ create_descriptors_to_fields_map(
          // TODO-bug: stealing dimension from the first field
          fop.dim = GetDimension<entity_t>(fields[0]);
          fop.vdim = 1;
+         fop.op_dim = 1;
          fop.size_on_qp = 1;
          map = SIZE_MAX;
       }
@@ -1873,6 +1894,7 @@ create_descriptors_to_fields_map(
          {
             fop.dim = GetDimension<entity_t>(fields[i]);
             fop.vdim = GetVDim(fields[i]);
+            fop.op_dim = GetOpDim<entity_t>(fop, fields[i]);
             fop.size_on_qp = GetSizeOnQP<entity_t>(fop, fields[i]);
             map = i;
          }
@@ -1938,18 +1960,6 @@ struct DofToQuadMap
    /// Reverse mapping indicating which input this map belongs to.
    int which_input = -1;
 };
-
-/// @brief Get the size on quadrature point for a given set of inputs.
-///
-/// @param inputs the inputs tuple.
-/// @returns an array containing the size on quadrature point for each input.
-template <typename input_t, std::size_t... i>
-std::array<int, sizeof...(i)> get_input_size_on_qp(
-   const input_t &inputs,
-   std::index_sequence<i...>)
-{
-   return {get<i>(inputs).size_on_qp...};
-}
 
 
 template <
