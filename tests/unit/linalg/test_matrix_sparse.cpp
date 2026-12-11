@@ -725,6 +725,67 @@ TEST_CASE("SparseMatrix Mult into an operand", "[SparseMatrix]")
    equal(alias, *expected);
 }
 
+TEST_CASE("SparseMatrix Mult preserves shared value validity",
+          "[SparseMatrix]")
+{
+   std::unique_ptr<Device> device;
+   if (!Device::IsConfigured())
+   {
+      device.reset(new Device("debug"));
+   }
+
+   SparseMatrix left(2, 2), right(2, 2);
+   left.Set(0, 0, 1.0);
+   left.Set(0, 1, 2.0);
+   left.Set(1, 0, 3.0);
+   left.Set(1, 1, 4.0);
+   right.Set(0, 0, 5.0);
+   right.Set(0, 1, 6.0);
+   right.Set(1, 0, 7.0);
+   right.Set(1, 1, 8.0);
+   left.Finalize();
+   right.Finalize();
+   left.SortColumnIndices();
+   right.SortColumnIndices();
+
+   const bool share_left = GENERATE(true, false);
+   CAPTURE(share_left);
+   SparseMatrix &owner = share_left ? left : right;
+   owner.ReadWriteData();
+   REQUIRE(owner.GetMemoryData().DeviceIsValid());
+   REQUIRE_FALSE(owner.GetMemoryData().HostIsValid());
+   SparseMatrix output;
+   output.MakeRef(owner);
+
+   real_t scale = 1.0;
+   SECTION("Device-valid owner") { }
+   SECTION("Host-updated owner with a stale output alias")
+   {
+      real_t *values = owner.HostReadWriteData();
+      for (int entry = 0; entry < owner.NumNonZeroElems(); entry++)
+      {
+         values[entry] *= 2.0;
+      }
+      scale = 2.0;
+   }
+
+   REQUIRE(Mult(left, right, &output) == &output);
+   const real_t expected[] = {19.0, 22.0, 43.0, 50.0};
+   const real_t *result = output.HostReadData();
+   for (int entry = 0; entry < 4; entry++)
+   {
+      CAPTURE(entry);
+      CHECK(result[entry] == MFEM_Approx(scale * expected[entry]));
+   }
+
+   Vector input(2), action(2);
+   input = 1.0;
+   owner.Mult(input, action);
+   const real_t *owner_action = action.HostRead();
+   CHECK(owner_action[0] == MFEM_Approx(scale * 41.0));
+   CHECK(owner_action[1] == MFEM_Approx(scale * 93.0));
+}
+
 TEST_CASE("SparseMatrix Mult with shifted overlapping value buffers",
           "[SparseMatrix]")
 {

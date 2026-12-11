@@ -4248,7 +4248,8 @@ SparseMatrix *Mult (const SparseMatrix &A, const SparseMatrix &B,
       const int *C_columns = C->HostReadJ();
       // The row clear below overwrites C before A and B are read. Copy an
       // input that uses C's value array, including a matrix that aliases it.
-      const real_t *const C_values = C->HostReadData();
+      C_data = C->HostWriteData();
+      const real_t *const C_values = C_data;
       const int C_nnz = C->NumNonZeroElems();
       auto overlaps_output = [C_values, C_nnz](const real_t *values, int nnz)
       {
@@ -4257,22 +4258,22 @@ SparseMatrix *Mult (const SparseMatrix &A, const SparseMatrix &B,
                 less(values, C_values + C_nnz) && less(C_values, values + nnz);
       };
       Vector A_saved, B_saved;
-      if (overlaps_output(A_data, A.NumNonZeroElems()))
+      const bool overlaps_A = overlaps_output(A_data, A.NumNonZeroElems());
+      const bool overlaps_B = overlaps_output(B_data, B.NumNonZeroElems());
+      if (overlaps_A)
       {
          const int nnz = A.NumNonZeroElems();
          A_saved.SetSize(nnz);
          for (int i = 0; i < nnz; i++) { A_saved(i) = A_data[i]; }
          A_data = A_saved.GetData();
       }
-      if (overlaps_output(B_data, B.NumNonZeroElems()))
+      if (overlaps_B)
       {
          const int nnz = B.NumNonZeroElems();
          B_saved.SetSize(nnz);
          for (int i = 0; i < nnz; i++) { B_saved(i) = B_data[i]; }
          B_data = B_saved.GetData();
       }
-      C_data = C->HostWriteData();
-
       for (ic = 0; ic < nrowsA; ic++)
       {
          for (int entry = C_rows[ic]; entry < C_rows[ic+1]; entry++)
@@ -4293,6 +4294,8 @@ SparseMatrix *Mult (const SparseMatrix &A, const SparseMatrix &B,
             }
          }
       }
+      if (overlaps_A) { A.GetMemoryData().Sync(C->GetMemoryData()); }
+      if (overlaps_B) { B.GetMemoryData().Sync(C->GetMemoryData()); }
       return C;
    }
 
