@@ -754,21 +754,19 @@ TEST_CASE("GSLIBFindPointsNearElementBoundary",
    ref.HostRead();
 
    int wrong_elem = 0, wrong_code = 0;
-   double max_ref_err = 0.0;
    for (int i = 0; i < npt; i++)
    {
       wrong_code += (code[i] != 0); // points are inside the elements
       wrong_elem += ((int)elem[i] != ref_els[i]);
       for (int d = 0; d < dim; d++)
       {
-         max_ref_err = std::max(max_ref_err,
-                                std::abs(ref(i*dim + d) - ref_pts[i*dim + d]));
+         // std::max drops a NaN, so test this component on its own.
+         REQUIRE(std::abs(ref(i*dim + d) - ref_pts[i*dim + d]) < 1e-8);
       }
    }
-   CAPTURE(npt, wrong_code, wrong_elem, max_ref_err);
+   CAPTURE(npt, wrong_code, wrong_elem);
    REQUIRE(wrong_code == 0);
    REQUIRE(wrong_elem == 0);
-   REQUIRE(max_ref_err < 1e-8);
 
    finder.FreeData();
 #endif
