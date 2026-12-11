@@ -192,6 +192,11 @@ void MomentFittingIntRules::ComputeFaceWeights(ElementTransformation& Tr)
          MomentFittingIntRules FaceRules(Order, level_set, level_set_sign);
          IntegrationRule FaceRule;
          FaceRules.GetVolumeIntegrationRule(faceTrafo, FaceRule);
+         if (!FaceRule.GetNPoints())
+         {
+            ir.SetSize(0);
+            return;
+         }
          if (FaceIP.Size() != FaceRule.Size())
          {
             FaceIP.SetSize(FaceRule.Size());
@@ -221,42 +226,123 @@ void MomentFittingIntRules::ComputeFaceWeights(ElementTransformation& Tr)
    mesh->GetElementTransformation(elem, &Trafo);
 }
 
+bool MomentFittingIntRules::
+FindBracketedRoot(ElementTransformation &transformation,
+                  const Vector &positive, const Vector &negative,
+                  Vector &root) const
+{
+   IntegrationPoint point;
+   transformation.TransformBack(positive, point);
+   const real_t positive_value = Eval(transformation, point);
+   transformation.TransformBack(negative, point);
+   const real_t negative_value = Eval(transformation, point);
+   if (!std::isfinite(positive_value) ||
+       !std::isfinite(negative_value))
+   {
+      return false;
+   }
+
+   const real_t scale = std::max(real_t(1),
+                                 std::max(std::abs(positive_value),
+                                          std::abs(negative_value)));
+   const real_t tolerance = tol_1 * scale;
+   if (std::abs(positive_value) <= tolerance)
+   {
+      root = positive;
+      return true;
+   }
+   if (std::abs(negative_value) <= tolerance)
+   {
+      root = negative;
+      return true;
+   }
+   if (positive_value <= 0. || negative_value >= 0.)
+   {
+      return false;
+   }
+
+   Vector positive_point(positive);
+   Vector negative_point(negative);
+   const int maximum_iterations =
+      std::numeric_limits<real_t>::digits + 1;
+   for (int iteration = 0; iteration < maximum_iterations; ++iteration)
+   {
+      root = positive_point;
+      root += negative_point;
+      root *= 0.5;
+
+      bool equals_positive = true;
+      bool equals_negative = true;
+      for (int component = 0; component < root.Size(); ++component)
+      {
+         equals_positive =
+            equals_positive && root(component) == positive_point(component);
+         equals_negative =
+            equals_negative && root(component) == negative_point(component);
+      }
+      if (equals_positive || equals_negative)
+      {
+         return false;
+      }
+
+      transformation.TransformBack(root, point);
+      const real_t value = Eval(transformation, point);
+      if (!std::isfinite(value))
+      {
+         return false;
+      }
+      if (std::abs(value) <= tolerance)
+      {
+         return true;
+      }
+      if (value > 0.)
+      {
+         positive_point = root;
+      }
+      else
+      {
+         negative_point = root;
+      }
+   }
+
+   return false;
+}
+
 void MomentFittingIntRules::ComputeSurfaceWeights1D(ElementTransformation& Tr)
 {
    IntegrationPoint& intp = ir.IntPoint(0);
-
    IntegrationPoint ip0;
    ip0.x = 0.;
    IntegrationPoint ip1;
    ip1.x = 1.;
+   const real_t value0 = Eval(Tr, ip0);
+   const real_t value1 = Eval(Tr, ip1);
    Tr.SetIntPoint(&ip0);
-   if (Eval(Tr, ip0) * Eval(Tr, ip1) < 0.)
+   if (value0 * value1 < 0.)
    {
-      IntegrationPoint ip2;
-      ip2.x = .5;
-      while (Eval(Tr, ip2) > tol_1
-             || Eval(Tr, ip2) < -tol_1)
+      Vector point0(Tr.GetSpaceDim());
+      Vector point1(Tr.GetSpaceDim());
+      Tr.Transform(ip0, point0);
+      Tr.Transform(ip1, point1);
+      Vector root(Tr.GetSpaceDim());
+      const bool converged =
+         value0 > 0. ?
+         FindBracketedRoot(Tr, point0, point1, root) :
+         FindBracketedRoot(Tr, point1, point0, root);
+      if (!converged)
       {
-         if (Eval(Tr, ip0) * Eval(Tr, ip2) < 0.)
-         {
-            ip1.x = ip2.x;
-         }
-         else
-         {
-            ip0.x = ip2.x;
-         }
-
-         ip2.x = (ip1.x + ip0.x) / 2.;
+         ir.SetSize(0);
+         return;
       }
-      intp.x = ip2.x;
+      Tr.TransformBack(root, intp);
       intp.weight = 1. / Tr.Weight();
    }
-   else if (Eval(Tr, ip0) > 0. && Eval(Tr, ip1) <= tol_1)
+   else if (value0 > 0. && value1 <= tol_1)
    {
       intp.x = 1.;
       intp.weight = 1. / Tr.Weight();
    }
-   else if (Eval(Tr, ip1) > 0. && Eval(Tr, ip0) <= tol_1)
+   else if (value1 > 0. && value0 <= tol_1)
    {
       intp.x = 0.;
       intp.weight = 1. / Tr.Weight();
@@ -266,55 +352,6 @@ void MomentFittingIntRules::ComputeSurfaceWeights1D(ElementTransformation& Tr)
       intp.x = .5;
       intp.weight = 0.;
    }
-}
-
-real_t MomentFittingIntRules::Bisect(ElementTransformation &Tr) const
-{
-   IntegrationPoint intp;
-
-   IntegrationPoint ip0;
-   ip0.x = 0.;
-   IntegrationPoint ip1;
-   ip1.x = 1.;
-   Tr.SetIntPoint(&ip0);
-   if (Eval(Tr, ip0) * Eval(Tr, ip1) < 0.)
-   {
-      IntegrationPoint ip2;
-      ip2.x = .5;
-      while (Eval(Tr, ip2) > 1e-12
-             || Eval(Tr, ip2) < -1e-12)
-      {
-         if (Eval(Tr, ip0) * Eval(Tr, ip2) < 0.)
-         {
-            ip1.x = ip2.x;
-         }
-         else
-         {
-            ip0.x = ip2.x;
-         }
-
-         ip2.x = (ip1.x + ip0.x) / 2.;
-      }
-      intp.x = ip2.x;
-      intp.weight = 1. / Tr.Weight();
-   }
-   else if (Eval(Tr, ip0) > 0. && Eval(Tr, ip1) <= 1e-12)
-   {
-      intp.x = 1.;
-      intp.weight = 1. / Tr.Weight();
-   }
-   else if (Eval(Tr, ip1) > 0. && Eval(Tr, ip0) <= 1e-12)
-   {
-      intp.x = 0.;
-      intp.weight = 1. / Tr.Weight();
-   }
-   else
-   {
-      intp.x = .5;
-      intp.weight = 0.;
-   }
-
-   return intp.x;
 }
 
 void MomentFittingIntRules::ComputeVolumeWeights1D(ElementTransformation& Tr)
@@ -326,14 +363,31 @@ void MomentFittingIntRules::ComputeVolumeWeights1D(ElementTransformation& Tr)
    ip0.x = 0.;
    IntegrationPoint ip1;
    ip1.x = 1.;
+   const real_t value0 = Eval(Tr, ip0);
+   const real_t value1 = Eval(Tr, ip1);
    Tr.SetIntPoint(&ip0);
-   if (Eval(Tr, ip0) * Eval(Tr, ip1) < 0.)
+   if (value0 * value1 < 0.)
    {
-      Vector tempX(ir.GetNPoints());
-      real_t length;
-      if (Eval(Tr, ip0) > 0.)
+      Vector point0(Tr.GetSpaceDim());
+      Vector point1(Tr.GetSpaceDim());
+      Tr.Transform(ip0, point0);
+      Tr.Transform(ip1, point1);
+      Vector root(Tr.GetSpaceDim());
+      const bool converged =
+         value0 > 0. ?
+         FindBracketedRoot(Tr, point0, point1, root) :
+         FindBracketedRoot(Tr, point1, point0, root);
+      if (!converged)
       {
-         length = Bisect(Tr);
+         ir.SetSize(0);
+         return;
+      }
+      IntegrationPoint root_point;
+      Tr.TransformBack(root, root_point);
+      const real_t length = value0 > 0. ?
+                            root_point.x : 1. - root_point.x;
+      if (value0 > 0.)
+      {
          for (int ip = 0; ip < ir.GetNPoints(); ip++)
          {
             IntegrationPoint &intp = ir.IntPoint(ip);
@@ -343,17 +397,15 @@ void MomentFittingIntRules::ComputeVolumeWeights1D(ElementTransformation& Tr)
       }
       else
       {
-         length = 1. - Bisect(Tr);
          for (int ip = 0; ip < ir.GetNPoints(); ip++)
          {
             IntegrationPoint &intp = ir.IntPoint(ip);
-            intp.x = Bisect(Tr) + ir2.IntPoint(ip).x * length;
+            intp.x = root_point.x + ir2.IntPoint(ip).x * length;
             intp.weight = ir2.IntPoint(ip).weight * length;
          }
       }
    }
-   else if (Eval(Tr, ip0) <= -tol_1
-            || Eval(Tr, ip1) <= -tol_1)
+   else if (value0 <= -tol_1 || value1 <= -tol_1)
    {
       for (int ip = 0; ip < ir.GetNPoints(); ip++)
       {
@@ -451,34 +503,13 @@ void MomentFittingIntRules::ComputeSurfaceWeights2D(ElementTransformation& Tr)
       // Store the end points of the (1D) intersected edge.
       if (layout == Layout::intersected)
       {
-         Vector pointC(pointA.Size());
-         Vector mid(pointA.Size());
-         pointC = pointA;
-         mid = pointC;
-         mid += pointB;
-         mid /= 2.;
-
-         IntegrationPoint ip;
-         Trafo.TransformBack(mid, ip);
-
-         while (Eval(Trafo, ip) > tol_1
-                || Eval(Trafo, ip) < -tol_1)
+         Vector root(pointA.Size());
+         if (!FindBracketedRoot(Trafo, pointA, pointB, root))
          {
-            if (Eval(Trafo, ip) > tol_1)
-            {
-               pointC = mid;
-            }
-            else
-            {
-               pointB = mid;
-            }
-
-            mid = pointC;
-            mid += pointB;
-            mid /= 2.;
-            Trafo.TransformBack(mid, ip);
+            ir.SetSize(0);
+            return;
          }
-         pointB = mid;
+         pointB = root;
       }
       PointA.SetRow(edge, pointA);
       PointB.SetRow(edge, pointB);
@@ -677,34 +708,13 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
 
       if (layout == Layout::intersected)
       {
-         Vector pointC(pointA.Size());
-         Vector mid(pointA.Size());
-         pointC = pointA;
-         mid = pointC;
-         mid += pointB;
-         mid /= 2.;
-
-         IntegrationPoint ip;
-         Trafo.TransformBack(mid, ip);
-
-         while (Eval(Trafo, ip) > tol_1
-                || Eval(Trafo, ip) < -tol_1)
+         Vector root(pointA.Size());
+         if (!FindBracketedRoot(Trafo, pointA, pointB, root))
          {
-            if (Eval(Trafo, ip) > tol_1)
-            {
-               pointC = mid;
-            }
-            else
-            {
-               pointB = mid;
-            }
-
-            mid = pointC;
-            mid += pointB;
-            mid /= 2.;
-            Trafo.TransformBack(mid, ip);
+            ir.SetSize(0);
+            return;
          }
-         pointB = mid;
+         pointB = root;
       }
 
       PointA.SetRow(edge, pointA);
@@ -852,6 +862,7 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
 void MomentFittingIntRules::ComputeSurfaceWeights3D(ElementTransformation& Tr)
 {
    ComputeFaceWeights(Tr);
+   if (!ir.GetNPoints()) { return; }
 
    int elem = Tr.ElementNo;
    const Mesh* mesh = Tr.mesh;
@@ -1017,6 +1028,7 @@ void MomentFittingIntRules::ComputeVolumeWeights3D(ElementTransformation& Tr,
    Order++;
    ComputeFaceWeights(Tr);
    Order--;
+   if (!ir.GetNPoints()) { return; }
 
    int elem = Tr.ElementNo;
    const Mesh* mesh = Tr.mesh;
@@ -1516,6 +1528,13 @@ void MomentFittingIntRules::GetVolumeIntegrationRule(ElementTransformation& Tr,
    }
    else { SIR = *sir; }
 
+   if (Tr.GetDimension() > 1 && !SIR.GetNPoints())
+   {
+      ir.SetSize(0);
+      result.SetSize(0);
+      return;
+   }
+
    if (Tr.GetDimension() == 1)
    {
       ComputeVolumeWeights1D(Tr);
@@ -1707,14 +1726,14 @@ public:
       else
       {
          rules.GetVolumeIntegrationRule(transformation, output.rule);
-         if (!output.GetNPoints())
-         {
-            output.Clear();
-            report.status = CutQuadratureReport::Status::NumericalFailure;
-            report.message = "Moment-fitting residual exceeds tolerance.";
-            report.moment_degree = order;
-            return report;
-         }
+      }
+      if (!output.GetNPoints())
+      {
+         output.Clear();
+         report.status = CutQuadratureReport::Status::NumericalFailure;
+         report.message = "Moment-rule construction failed to converge.";
+         report.moment_degree = order;
+         return report;
       }
       output.region = HasNonzeroWeight(output.rule) ?
                       CutQuadrature::Region::Cut :

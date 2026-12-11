@@ -93,7 +93,10 @@ protected:
                const IntegrationPoint &point) const;
    void EvalGradient(ElementTransformation &transformation,
                      const IntegrationPoint &point, Vector &gradient) const;
-   real_t Bisect(ElementTransformation &transformation) const;
+   /// Find a zero between physical points of opposite level-set sign.
+   bool FindBracketedRoot(ElementTransformation &transformation,
+                          const Vector &positive, const Vector &negative,
+                          Vector &root) const;
 
    /// Clear stored data of the MomentFittingIntRules.
    void Clear();
