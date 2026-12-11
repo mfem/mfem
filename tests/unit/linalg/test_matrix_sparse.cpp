@@ -474,10 +474,12 @@ TEST_CASE("SparseMatrix device Mult and Transpose", "[SparseMatrix][GPU]")
 TEST_CASE("SparseMatrix device-only product through boundary elimination",
           "[SparseMatrix]")
 {
+   const char *backend = GENERATE("debug", "cpu");
+   CAPTURE(backend);
    std::unique_ptr<Device> device;
    if (!Device::IsConfigured())
    {
-      device.reset(new Device("debug"));
+      device.reset(new Device(backend));
    }
 
    // Full factors, so the product has a structurally symmetric graph.
@@ -502,12 +504,15 @@ TEST_CASE("SparseMatrix device-only product through boundary elimination",
    C->ReadWriteI();
    C->ReadWriteJ();
    C->ReadWriteData();
-   REQUIRE(C->GetMemoryI().DeviceIsValid());
-   REQUIRE(C->GetMemoryJ().DeviceIsValid());
-   REQUIRE(C->GetMemoryData().DeviceIsValid());
-   REQUIRE_FALSE(C->GetMemoryI().HostIsValid());
-   REQUIRE_FALSE(C->GetMemoryJ().HostIsValid());
-   REQUIRE_FALSE(C->GetMemoryData().HostIsValid());
+   if (Device::GetDeviceMemoryClass() == MemoryClass::DEVICE)
+   {
+      REQUIRE(C->GetMemoryI().DeviceIsValid());
+      REQUIRE(C->GetMemoryJ().DeviceIsValid());
+      REQUIRE(C->GetMemoryData().DeviceIsValid());
+      REQUIRE_FALSE(C->GetMemoryI().HostIsValid());
+      REQUIRE_FALSE(C->GetMemoryJ().HostIsValid());
+      REQUIRE_FALSE(C->GetMemoryData().HostIsValid());
+   }
 
    SparseMatrix Ae(C->Height(), C->Width());
    C->EliminateRowCol(0, Ae, Operator::DIAG_ONE);
@@ -535,10 +540,12 @@ TEST_CASE("SparseMatrix device-only product through boundary elimination",
 
 TEST_CASE("SparseMatrix GetRow edits reach device matvec", "[SparseMatrix]")
 {
+   const char *backend = GENERATE("debug", "cpu");
+   CAPTURE(backend);
    std::unique_ptr<Device> device;
    if (!Device::IsConfigured())
    {
-      device.reset(new Device("debug"));
+      device.reset(new Device(backend));
    }
 
    SparseMatrix matrix(2, 2);
@@ -552,8 +559,11 @@ TEST_CASE("SparseMatrix GetRow edits reach device matvec", "[SparseMatrix]")
    matrix.Mult(input, output);
    REQUIRE(output.HostRead()[0] == MFEM_Approx(6.0));
    REQUIRE(output.HostRead()[1] == MFEM_Approx(20.0));
-   REQUIRE(matrix.GetMemoryJ().DeviceIsValid());
-   REQUIRE(matrix.GetMemoryData().DeviceIsValid());
+   if (Device::GetDeviceMemoryClass() == MemoryClass::DEVICE)
+   {
+      REQUIRE(matrix.GetMemoryJ().DeviceIsValid());
+      REQUIRE(matrix.GetMemoryData().DeviceIsValid());
+   }
 
    Array<int> columns;
    Vector values;
@@ -580,10 +590,12 @@ TEST_CASE("SparseMatrix GetRow edits reach device matvec", "[SparseMatrix]")
 
 TEST_CASE("SparseMatrix host operations with a device-only product", "[SparseMatrix]")
 {
+   const char *backend = GENERATE("debug", "cpu");
+   CAPTURE(backend);
    std::unique_ptr<Device> device;
    if (!Device::IsConfigured())
    {
-      device.reset(new Device("debug"));
+      device.reset(new Device(backend));
    }
 
    SparseMatrix left(2, 2), right(2, 2);
@@ -602,12 +614,15 @@ TEST_CASE("SparseMatrix host operations with a device-only product", "[SparseMat
    product->ReadWriteI();
    product->ReadWriteJ();
    product->ReadWriteData();
-   REQUIRE(product->GetMemoryI().DeviceIsValid());
-   REQUIRE(product->GetMemoryJ().DeviceIsValid());
-   REQUIRE(product->GetMemoryData().DeviceIsValid());
-   REQUIRE_FALSE(product->GetMemoryI().HostIsValid());
-   REQUIRE_FALSE(product->GetMemoryJ().HostIsValid());
-   REQUIRE_FALSE(product->GetMemoryData().HostIsValid());
+   if (Device::GetDeviceMemoryClass() == MemoryClass::DEVICE)
+   {
+      REQUIRE(product->GetMemoryI().DeviceIsValid());
+      REQUIRE(product->GetMemoryJ().DeviceIsValid());
+      REQUIRE(product->GetMemoryData().DeviceIsValid());
+      REQUIRE_FALSE(product->GetMemoryI().HostIsValid());
+      REQUIRE_FALSE(product->GetMemoryJ().HostIsValid());
+      REQUIRE_FALSE(product->GetMemoryData().HostIsValid());
+   }
 
    DenseMatrix expected({{4.0, 0.25}, {11.0, -1.75}});
    SECTION("ScaleRows")
@@ -728,10 +743,12 @@ TEST_CASE("SparseMatrix Mult into an operand", "[SparseMatrix]")
 TEST_CASE("SparseMatrix Mult preserves shared value validity",
           "[SparseMatrix]")
 {
+   const char *backend = GENERATE("debug", "cpu");
+   CAPTURE(backend);
    std::unique_ptr<Device> device;
    if (!Device::IsConfigured())
    {
-      device.reset(new Device("debug"));
+      device.reset(new Device(backend));
    }
 
    SparseMatrix left(2, 2), right(2, 2);
@@ -752,8 +769,11 @@ TEST_CASE("SparseMatrix Mult preserves shared value validity",
    CAPTURE(share_left);
    SparseMatrix &owner = share_left ? left : right;
    owner.ReadWriteData();
-   REQUIRE(owner.GetMemoryData().DeviceIsValid());
-   REQUIRE_FALSE(owner.GetMemoryData().HostIsValid());
+   if (Device::GetDeviceMemoryClass() == MemoryClass::DEVICE)
+   {
+      REQUIRE(owner.GetMemoryData().DeviceIsValid());
+      REQUIRE_FALSE(owner.GetMemoryData().HostIsValid());
+   }
    SparseMatrix output;
    output.MakeRef(owner);
 
@@ -830,10 +850,7 @@ TEST_CASE("SparseMatrix Mult with wide unsorted operands", "[SparseMatrix][GPU]"
    std::unique_ptr<Device> device;
    if (!Device::IsConfigured())
    {
-#ifdef MFEM_USE_HIP
-      if (Device::GetDeviceCount() > 0) { device.reset(new Device("hip")); }
-#endif
-      if (!device) { device.reset(new Device("debug")); }
+      device.reset(new Device("debug"));
    }
 
    const int width = GENERATE(4097, 8193);
@@ -885,20 +902,8 @@ TEST_CASE("SparseMatrix Mult with wide unsorted operands", "[SparseMatrix][GPU]"
 }
 
 TEST_CASE("SparseMatrix empty managed product is device-valid",
-          "[SparseMatrix]")
+          "[SparseMatrix][GPU]")
 {
-   std::unique_ptr<Device> device;
-#if defined(MFEM_USE_HIP) || (defined(MFEM_USE_CUDA) && CUDA_VERSION >= 11000)
-   if (!Device::IsConfigured() && Device::GetDeviceCount() > 0)
-   {
-#ifdef MFEM_USE_CUDA
-      device.reset(new Device("cuda:uvm"));
-#else
-      device.reset(new Device("hip:uvm"));
-#endif
-   }
-#endif
-
    // Nonempty factors whose rows and columns do not meet, so A*B is empty.
    const int m = 5, k = 3, n = 4;
    SparseMatrix A(m, k), B(k, n);
