@@ -606,6 +606,9 @@ void SparseMatrix::MoveDiagonalFirst()
 {
    MFEM_VERIFY(Finalized(), "Matrix is not Finalized!");
 
+   HostReadWriteI();
+   HostReadWriteJ();
+   HostReadWriteData();
    for (int row = 0, end = 0; row < height; row++)
    {
       int start = end, j;
@@ -1077,6 +1080,12 @@ void SparseMatrix::PartAddMult(
 {
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   HostReadI();
+   HostReadJ();
+   HostReadData();
+   rows.HostRead();
+   x.HostRead();
+   y.HostReadWrite();
    for (int i = 0; i < rows.Size(); i++)
    {
       int r = rows[i];
@@ -1229,6 +1238,11 @@ void SparseMatrix::AbsMultTranspose(const Vector &x, Vector &y) const
    }
    else
    {
+      HostReadI();
+      HostReadJ();
+      HostReadData();
+      x.HostRead();
+      y.HostReadWrite();
       for (int i = 0; i < height; i++)
       {
          const real_t xi = x[i];
@@ -1320,8 +1334,10 @@ real_t SparseMatrix::GetRowNorml1(int irow) const
                "row " << irow << " not in matrix with height " << height);
 
    real_t a = 0.0;
-   if (A)
+   if (Finalized())
    {
+      HostReadI();
+      HostReadData();
       for (int j = I[irow], end = I[irow+1]; j < end; j++)
       {
          a += fabs(A[j]);
@@ -1341,6 +1357,9 @@ real_t SparseMatrix::GetRowNorml1(int irow) const
 void SparseMatrix::Threshold(real_t tol, bool fix_empty_rows)
 {
    MFEM_ASSERT(Finalized(), "Matrix must be finalized.");
+   HostReadWriteI();
+   HostReadWriteJ();
+   HostReadWriteData();
    real_t atol;
    atol = std::abs(tol);
 
@@ -1516,6 +1535,12 @@ void SparseMatrix::Finalize(int skip_zeros, bool fix_empty_rows)
 
 void SparseMatrix::GetBlocks(Array2D<SparseMatrix *> &blocks) const
 {
+   if (Finalized())
+   {
+      HostReadI();
+      HostReadJ();
+      HostReadData();
+   }
    int br = blocks.NumRows(), bc = blocks.NumCols();
    int nr = (height + br - 1)/br, nc = (width + bc - 1)/bc;
 
@@ -2065,8 +2090,13 @@ void SparseMatrix::EliminateRowColMultipleRHS(int rc, const Vector &sol,
                << ") must match rhs width (" << rhs.Width() << ")");
 
    const int num_rhs = rhs.Width();
+   sol.HostRead();
+   rhs.HostReadWrite();
    if (Rows == NULL)
    {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
       for (int j = I[rc]; j < I[rc+1]; j++)
       {
          const int col = J[j];
@@ -2471,6 +2501,8 @@ void SparseMatrix::EliminateBC(const Array<int> &ess_dofs,
 
 void SparseMatrix::SetDiagIdentity()
 {
+   HostReadWriteI();
+   HostReadWriteData();
    for (int i = 0; i < height; i++)
    {
       if (I[i+1] == I[i]+1 && fabs(A[I[i]]) < 1e-16)
@@ -2482,6 +2514,9 @@ void SparseMatrix::SetDiagIdentity()
 
 void SparseMatrix::EliminateZeroRows(const real_t threshold)
 {
+   HostReadWriteI();
+   HostReadWriteJ();
+   HostReadWriteData();
    for (int i = 0; i < height; i++)
    {
       real_t zero = 0.0;
@@ -2887,6 +2922,12 @@ void SparseMatrix::AddSubMatrix(const Array<int> &rows, const Array<int> &cols,
 
 void SparseMatrix::Set(const int i, const int j, const real_t val)
 {
+   if (Finalized())
+   {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
+   }
    real_t a = val;
    int gi, gj, s, t;
 
@@ -2906,6 +2947,12 @@ void SparseMatrix::Set(const int i, const int j, const real_t val)
 
 void SparseMatrix::Add(const int i, const int j, const real_t val)
 {
+   if (Finalized())
+   {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
+   }
    int gi, gj, s, t;
    real_t a = val;
 
@@ -2926,6 +2973,12 @@ void SparseMatrix::Add(const int i, const int j, const real_t val)
 void SparseMatrix::SetSubMatrix(const Array<int> &rows, const Array<int> &cols,
                                 const DenseMatrix &subm, int skip_zeros)
 {
+   if (Finalized())
+   {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
+   }
    int i, j, gi, gj, s, t;
    real_t a;
 
@@ -2967,6 +3020,12 @@ void SparseMatrix::SetSubMatrixTranspose(const Array<int> &rows,
                                          const DenseMatrix &subm,
                                          int skip_zeros)
 {
+   if (Finalized())
+   {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
+   }
    int i, j, gi, gj, s, t;
    real_t a;
 
@@ -3006,6 +3065,12 @@ void SparseMatrix::SetSubMatrixTranspose(const Array<int> &rows,
 void SparseMatrix::GetSubMatrix(const Array<int> &rows, const Array<int> &cols,
                                 DenseMatrix &subm) const
 {
+   if (Finalized())
+   {
+      HostReadI();
+      HostReadJ();
+      HostReadData();
+   }
    int i, j, gi, gj, s, t;
    real_t a;
 
@@ -3048,6 +3113,7 @@ bool SparseMatrix::RowIsEmpty(const int row) const
    }
    else
    {
+      HostReadI();
       return (I[gi] == I[gi+1]);
    }
 }
@@ -3128,6 +3194,9 @@ void SparseMatrix::SetRow(const int row, const Array<int> &cols,
       MFEM_ASSERT(cols.Size() == RowSize(gi), "");
       MFEM_ASSERT(cols.Size() == srow.Size(), "");
 
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
       for (int i = I[gi], j = 0; j < cols.Size(); j++, i++)
       {
          if ((gj=cols[j]) < 0) { gj = -1-gj, t = -s; }
@@ -3193,6 +3262,8 @@ void SparseMatrix::ScaleRow(const int row, const real_t scale)
    }
    else
    {
+      HostReadWriteI();
+      HostReadWriteData();
       int j, end = I[i+1];
 
       for (j = I[i]; j < end; j++)
@@ -3204,6 +3275,7 @@ void SparseMatrix::ScaleRow(const int row, const real_t scale)
 
 void SparseMatrix::ScaleRows(const Vector & sl)
 {
+   sl.HostRead();
    real_t scale;
    if (Rows != NULL)
    {
@@ -3219,6 +3291,8 @@ void SparseMatrix::ScaleRows(const Vector & sl)
    }
    else
    {
+      HostReadWriteI();
+      HostReadWriteData();
       int j, end;
 
       for (int i=0; i < height; ++i)
@@ -3235,6 +3309,7 @@ void SparseMatrix::ScaleRows(const Vector & sl)
 
 void SparseMatrix::ScaleColumns(const Vector & sr)
 {
+   sr.HostRead();
    if (Rows != NULL)
    {
       RowNode *aux;
@@ -3248,6 +3323,9 @@ void SparseMatrix::ScaleColumns(const Vector & sr)
    }
    else
    {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
       int j, end;
 
       for (int i=0; i < height; ++i)
@@ -3268,6 +3346,18 @@ SparseMatrix &SparseMatrix::operator+=(const SparseMatrix &B)
                << height << ", width = " << width << ", B.height = "
                << B.height << ", B.width = " << B.width);
 
+   if (Finalized())
+   {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
+   }
+   if (B.Finalized())
+   {
+      B.HostReadI();
+      B.HostReadJ();
+      B.HostReadData();
+   }
    for (int i = 0; i < height; i++)
    {
       SetColPtr(i);
@@ -3293,6 +3383,18 @@ SparseMatrix &SparseMatrix::operator+=(const SparseMatrix &B)
 
 void SparseMatrix::Add(const real_t a, const SparseMatrix &B)
 {
+   if (Finalized())
+   {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
+   }
+   if (B.Finalized())
+   {
+      B.HostReadI();
+      B.HostReadJ();
+      B.HostReadData();
+   }
    for (int i = 0; i < height; i++)
    {
       B.SetColPtr(i);
@@ -3695,8 +3797,10 @@ void SparseMatrix::Destroy()
 int SparseMatrix::ActualWidth() const
 {
    int awidth = 0;
-   if (A)
+   if (Finalized())
    {
+      HostReadI();
+      HostReadJ();
       const int *start_j = J;
       const int *end_j = J + I[height];
       for (const int *jptr = start_j; jptr != end_j; ++jptr)

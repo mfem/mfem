@@ -533,6 +533,108 @@ TEST_CASE("SparseMatrix device-only product through boundary elimination",
    equal(Ae, Ae_ref);
 }
 
+TEST_CASE("SparseMatrix host operations with a device-only product", "[SparseMatrix]")
+{
+   std::unique_ptr<Device> device;
+   if (!Device::IsConfigured())
+   {
+      device.reset(new Device("debug"));
+   }
+
+   SparseMatrix left(2, 2), right(2, 2);
+   left.Set(0, 0, 2.0);
+   left.Set(0, 1, 0.5);
+   left.Set(1, 0, -1.0);
+   left.Set(1, 1, 3.0);
+   right.Set(0, 0, 1.0);
+   right.Set(0, 1, 0.25);
+   right.Set(1, 0, 4.0);
+   right.Set(1, 1, -0.5);
+   left.Finalize();
+   right.Finalize();
+
+   std::unique_ptr<SparseMatrix> product(Mult(left, right));
+   product->ReadWriteI();
+   product->ReadWriteJ();
+   product->ReadWriteData();
+   REQUIRE(product->GetMemoryI().DeviceIsValid());
+   REQUIRE(product->GetMemoryJ().DeviceIsValid());
+   REQUIRE(product->GetMemoryData().DeviceIsValid());
+   REQUIRE_FALSE(product->GetMemoryI().HostIsValid());
+   REQUIRE_FALSE(product->GetMemoryJ().HostIsValid());
+   REQUIRE_FALSE(product->GetMemoryData().HostIsValid());
+
+   DenseMatrix expected({{4.0, 0.25}, {11.0, -1.75}});
+   SECTION("ScaleRows")
+   {
+      Vector scales(2);
+      scales(0) = 2.0;
+      scales(1) = -3.0;
+      scales.ReadWrite();
+      product->ScaleRows(scales);
+      expected = DenseMatrix({{8.0, 0.5}, {-33.0, 5.25}});
+   }
+   SECTION("GetRowNorml1")
+   {
+      CHECK(product->GetRowNorml1(0) == MFEM_Approx(4.25));
+      CHECK(product->GetRowNorml1(1) == MFEM_Approx(12.75));
+   }
+   SECTION("Threshold")
+   {
+      product->Threshold(1.0);
+      CHECK(product->NumNonZeroElems() == 3);
+      expected(0, 1) = 0.0;
+   }
+   SECTION("EliminateRowColMultipleRHS")
+   {
+      Vector sol(2);
+      sol(0) = 2.0;
+      sol(1) = -1.0;
+      DenseMatrix rhs({{3.0, 4.0}, {5.0, 6.0}});
+      sol.ReadWrite();
+      rhs.ReadWrite();
+      product->EliminateRowColMultipleRHS(0, sol, rhs);
+      CHECK(rhs(0, 0) == MFEM_Approx(2.0));
+      CHECK(rhs(0, 1) == MFEM_Approx(-1.0));
+      CHECK(rhs(1, 0) == MFEM_Approx(-17.0));
+      CHECK(rhs(1, 1) == MFEM_Approx(17.0));
+      expected = DenseMatrix({{1.0, 0.0}, {0.0, -1.75}});
+   }
+   SECTION("ScaleRow")
+   {
+      product->ScaleRow(0, 2.0);
+      expected = DenseMatrix({{8.0, 0.5}, {11.0, -1.75}});
+   }
+   SECTION("ScaleColumns")
+   {
+      Vector scales(2);
+      scales(0) = 2.0;
+      scales(1) = -3.0;
+      scales.ReadWrite();
+      product->ScaleColumns(scales);
+      expected = DenseMatrix({{8.0, -0.75}, {22.0, 5.25}});
+   }
+
+   Vector input(2), output(2);
+   input = 1.0;
+   product->Mult(input, output);
+   const real_t *output_values = output.HostRead();
+   for (int row = 0; row < 2; row++)
+   {
+      CHECK(output_values[row] ==
+            MFEM_Approx(expected(row, 0) + expected(row, 1)));
+   }
+   const SparseMatrix &result = *product;
+   for (int row = 0; row < 2; row++)
+   {
+      for (int column = 0; column < 2; column++)
+      {
+         CAPTURE(row, column);
+         CHECK(result(row, column) == MFEM_Approx(expected(row, column)));
+      }
+   }
+}
+
 TEST_CASE("SparseMatrix Mult into an operand", "[SparseMatrix]")
 {
    SparseMatrix A(3, 3), B(3, 3);
