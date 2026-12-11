@@ -487,9 +487,14 @@ void ParBlockNonlinearForm::SetGradientType(Operator::Type tid)
 }
 
 void ParBlockNonlinearForm::GradientSharedFaces(const BlockVector &xs,
-                                                int skip_zeros) const
+                                                int skip_zeros,
+                                                const Array2D<int> &mask) const
 {
    // Terms over shared interior faces in parallel.
+   Array<int> active;
+   if (!MarkActiveGradientIntegrators(fnfi, mask, active)) { return; }
+   SetIntegratorGradientBlockMask(mask);
+
    ParMesh *pmesh = ParFESpace(0)->GetParMesh();
    FaceElementTransformations *tr;
 
@@ -558,19 +563,22 @@ void ParBlockNonlinearForm::GradientSharedFaces(const BlockVector &xs,
 
       for (int k = 0; k < fnfi.Size(); ++k)
       {
+         if (!active[k]) { continue; }
          fnfi[k]->AssembleFaceGrad(fe, fe2, *tr, el_x_const, elmats);
 
          for (int s1=0; s1<fes.Size(); ++s1)
          {
             for (int s2=0; s2<fes.Size(); ++s2)
             {
-               if (elmats(s1,s2)->Height() == 0) { continue; }
+               if (!mask(s1,s2) || elmats(s1,s2)->Height() == 0) { continue; }
                Grads(s1,s2)->AddSubMatrix(*vdofs[s1], *vdofs_all[s2],
                                           *elmats(s1,s2), skip_zeros);
             }
          }
       }
    }
+
+   SetIntegratorGradientBlockMask(Array2D<int>());
 
    for (int s1=0; s1<fes.Size(); ++s1)
    {
@@ -588,8 +596,36 @@ void ParBlockNonlinearForm::GradientSharedFaces(const BlockVector &xs,
 
 BlockOperator & ParBlockNonlinearForm::GetGradient(const Vector &x) const
 {
-   if (pBlockGrad == NULL)
+   Array2D<int> mask(fes.Size(), fes.Size());
+   mask = 1;
+   return GetGradient(x, mask);
+}
+
+BlockOperator &ParBlockNonlinearForm::GetGradient(const Vector &x,
+                                                  const Array2D<int> &mask) const
+{
+   MFEM_VERIFY(mask.NumRows() == fes.Size() && mask.NumCols() == fes.Size(),
+               "Gradient block mask must match number of fields");
+   // The returned operator holds only the requested blocks. BlockOperator
+   // cannot unset a block, so it is rebuilt unless it already holds exactly
+   // the requested ones. The matrices of the other blocks, owned by
+   // phBlockGrad, are left untouched: a block returned earlier stays valid
+   // until it is requested again.
+   bool reuse = (pBlockGrad != NULL);
+   for (int s1=0; reuse && s1<fes.Size(); ++s1)
    {
+      for (int s2=0; s2<fes.Size(); ++s2)
+      {
+         if ((mask(s1,s2) != 0) == (pBlockGrad->IsZeroBlock(s1,s2) != 0))
+         {
+            reuse = false;
+            break;
+         }
+      }
+   }
+   if (!reuse)
+   {
+      delete pBlockGrad;
       pBlockGrad = new BlockOperator(block_trueOffsets);
    }
 
@@ -601,7 +637,7 @@ BlockOperator & ParBlockNonlinearForm::GetGradient(const Vector &x) const
 
       for (int s2=0; s2<fes.Size(); ++s2)
       {
-         phBlockGrad(s1,s2)->Clear();
+         if (mask(s1,s2)) { phBlockGrad(s1,s2)->Clear(); }
       }
    }
 
@@ -628,6 +664,7 @@ BlockOperator & ParBlockNonlinearForm::GetGradient(const Vector &x) const
       {
          for (int s2=0; s2<fes.Size(); ++s2)
          {
+            if (!mask(s1,s2)) { continue; }
             if (Grads(s1,s2) == NULL)
             {
                int nbr_size = pfes[s2]->GetFaceNbrVSize();
@@ -638,21 +675,23 @@ BlockOperator & ParBlockNonlinearForm::GetGradient(const Vector &x) const
       }
 
       // (re)assemble Grad without b.c. into 'Grads'
-      BlockNonlinearForm::ComputeGradientBlocked(xs, false);
+      BlockNonlinearForm::ComputeGradientBlocked(xs, mask, false);
 
-      GradientSharedFaces(xs, skip_zeros);
+      GradientSharedFaces(xs, skip_zeros, mask);
 
       // finalize the gradients
       for (int s1=0; s1<fes.Size(); ++s1)
          for (int s2=0; s2<fes.Size(); ++s2)
          {
-            Grads(s1,s2)->Finalize(skip_zeros);
+            if (mask(s1,s2) && !Grads(s1,s2)->Finalized())
+            { Grads(s1,s2)->Finalize(skip_zeros); }
          }
 
       for (int s1=0; s1<fes.Size(); ++s1)
       {
          for (int s2=0; s2<fes.Size(); ++s2)
          {
+            if (!mask(s1,s2)) { continue; }
             OperatorHandle hdA;
             OperatorHandle dA(phBlockGrad(s1,s2)->Type()),
                            Ph(phBlockGrad(s1,s2)->Type()),
@@ -715,12 +754,13 @@ BlockOperator & ParBlockNonlinearForm::GetGradient(const Vector &x) const
    else
    {
       // (re)assemble Grad without b.c. into 'Grads'
-      BlockNonlinearForm::ComputeGradientBlocked(xs);
+      BlockNonlinearForm::ComputeGradientBlocked(xs, mask);
 
       for (int s1=0; s1<fes.Size(); ++s1)
       {
          for (int s2=0; s2<fes.Size(); ++s2)
          {
+            if (!mask(s1,s2)) { continue; }
             OperatorHandle dA(phBlockGrad(s1,s2)->Type()),
                            Ph(phBlockGrad(s1,s2)->Type()),
                            Rh(phBlockGrad(s1,s2)->Type());

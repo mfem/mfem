@@ -83,7 +83,8 @@ protected:
    mutable Array2D<OperatorHandle *> phBlockGrad;
    mutable BlockOperator *pBlockGrad;
 
-   void GradientSharedFaces(const BlockVector &xs, int skip_zeros) const;
+   void GradientSharedFaces(const BlockVector &xs, int skip_zeros,
+                            const Array2D<int> &mask) const;
 
 public:
    /// Computes the energy of the system
@@ -147,6 +148,8 @@ public:
    const BlockOperator &GetLocalGradient(const Vector &x) const;
 
    BlockOperator &GetGradient(const Vector &x) const override;
+   BlockOperator &GetGradient(const Vector &x,
+                              const Array2D<int> &mask) const override;
 
    /** @brief Set the operator type id for the blocks of the parallel gradient
        matrix/operator. The default type is Operator::Hypre_ParCSR. */
