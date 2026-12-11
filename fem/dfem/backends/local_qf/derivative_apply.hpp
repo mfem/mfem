@@ -85,19 +85,12 @@ public:
                   "operator has");
       VerifyQpCacheLayout(qp_cache_layout, inputs, outputs);
 
-      int direction_field_idx = -1;
-      for (size_t uf = 0; uf < nfields; uf++)
-      {
-         if (static_cast<int>(ctx.unionfds[uf].id) == derivative_id)
-         {
-            direction_field_idx = static_cast<int>(uf);
-            break;
-         }
-      }
-      MFEM_ASSERT(direction_field_idx != -1,
+      const size_t direction_field_idx =
+         find_union_field_index(ctx, derivative_id);
+      MFEM_ASSERT(direction_field_idx != SIZE_MAX,
                   "DerivativeApply: derivative direction field not found");
 
-      direction_fd = ctx.unionfds[static_cast<size_t>(direction_field_idx)];
+      direction_fd = ctx.unionfds[direction_field_idx];
    }
 
    /// Tile size the kernel must be built at: the shared B/G arrays are square

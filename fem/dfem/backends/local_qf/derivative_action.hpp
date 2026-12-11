@@ -125,19 +125,12 @@ public:
                   "Derivative ID not found in dependency map");
 
       // Find direction field index
-      int direction_field_idx = -1;
-      for (size_t uf = 0; uf < nfields; uf++)
-      {
-         if (static_cast<int>(ctx.unionfds[uf].id) == derivative_id)
-         {
-            direction_field_idx = static_cast<int>(uf);
-            break;
-         }
-      }
+      const size_t direction_field_idx =
+         find_union_field_index(ctx, derivative_id);
       MFEM_ASSERT(
-         direction_field_idx != -1,
+         direction_field_idx != SIZE_MAX,
          "LocalQFBackend: derivative direction field not found in unionfds");
-      direction_fd = ctx.unionfds[static_cast<size_t>(direction_field_idx)];
+      direction_fd = ctx.unionfds[direction_field_idx];
    }
 
    /// Tile size the kernel must be built at: the shared B/G arrays are square

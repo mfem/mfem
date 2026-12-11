@@ -403,9 +403,10 @@ inline void check_consistency(
 
       if constexpr (is_identity_fop<input_t>::value)
       {
-         MFEM_ASSERT(std::holds_alternative<const VectorQuadratureSpace *>(fd.data),
+         MFEM_ASSERT(std::holds_alternative<const VectorQuadratureSpace *>(fd.data) ||
+                     std::holds_alternative<const ParameterSpace *>(fd.data),
                      "Identity FieldOperator requested on non "
-                     "VectorQuadratureSpace");
+                     "VectorQuadratureSpace or ParameterSpace");
       }
       else if constexpr (is_weight_fop<input_t>::value ||
                          is_orientation_fop<input_t>::value)
