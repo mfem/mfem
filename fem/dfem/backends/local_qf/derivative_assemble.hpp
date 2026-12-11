@@ -333,7 +333,7 @@ void assemble_element_mat_sumfact(
    // qpdc shape: (nq, trial_vdim, total_trial_op_dim, output_size_on_qp, ne),
    // where output_size_on_qp spans every output FieldOperator (multi-output mode).
    // The columns are vdim fastest, see derivative_cache_col. The rows of one
-   // output start at @a row_offset and are laid out as i * test_op_dim + k,
+   // output start at @a row_offset and are laid out as i + test_vdim * k,
    // matching how DerivativeSetup writes the cache.
    const int trial_vdim = qpdc.GetShape()[1];
    const int num_test_dof = Ae.GetShape()[0];
@@ -399,7 +399,7 @@ void assemble_element_mat_sumfact(
                   for (int k = 0; k < test_op_dim; k++)
                   {
                      if (tod_only >= 0 && k != tod_only) { continue; }
-                     const real_t f = qpdc(q, j, m + m_offset, row_offset + tv * test_op_dim + k, e);
+                     const real_t f = qpdc(q, j, m + m_offset, row_offset + tv + test_vdim * k, e);
                      if constexpr (grad_out && !ident_out)
                      {
                         fhat_storage[k * nq + q] += f * w;
@@ -426,7 +426,7 @@ void assemble_element_mat_sumfact(
                      if (tod_only >= 0 && k != tod_only) { continue; }
                      const real_t f =
                         qpdc(q, j, m + m_offset,
-                             row_offset + tv * test_op_dim + k, e);
+                             row_offset + tv + test_vdim * k, e);
                      if constexpr (grad_out && !ident_out)
                      {
                         fhat_storage[k * nq + q] += f * w;
@@ -505,7 +505,7 @@ void assemble_element_mat_sumfact(
                                  for (int k = 0; k < test_op_dim; k++)
                                  {
                                     const real_t f =
-                                       qpdc(q, j, m + m_offset, row_offset + i * test_op_dim + k, e);
+                                       qpdc(q, j, m + m_offset, row_offset + i + test_vdim * k, e);
                                     fhat(i, k, q) += f * w;
                                  }
                               }
@@ -527,7 +527,7 @@ void assemble_element_mat_sumfact(
                                  {
                                     const real_t f =
                                        qpdc(q, j, m + m_offset,
-                                            row_offset + i * test_op_dim + k,
+                                            row_offset + i + test_vdim * k,
                                             e);
                                     fhat(i, k, q) += f * w;
                                  }

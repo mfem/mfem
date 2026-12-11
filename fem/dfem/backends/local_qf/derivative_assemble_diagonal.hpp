@@ -446,7 +446,7 @@ public:
                   for (int k = 0; k < test_op_dim; k++)
                   {
                      const int row = out_offsets[static_cast<int>(o)] +
-                                     vd * test_op_dim + k;
+                                     vd + test_vdim * k;
                      int m_offset = 0;
                      for_constexpr<n_inputs>([&](auto s)
                      {

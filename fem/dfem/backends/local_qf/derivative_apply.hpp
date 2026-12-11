@@ -293,8 +293,17 @@ public:
                      {
                         using SARG =
                            typename qf_param_slot<qfunc_t, s>::qf_reg_param_t;
-                        get<s>(dvecs) = backend_t::template qp_pull<SARG>(
-                           get<s>(sargs), qx, qy, qz);
+                        if constexpr (is_identity_fop_v<
+                                      tuple_element_t<s, inputs_t>>)
+                        {
+                           get<s>(dvecs) = qf_identity_pull_value<SARG>(
+                                              in_XE_dir[s], qx, qy, qz, e);
+                        }
+                        else
+                        {
+                           get<s>(dvecs) = backend_t::template qp_pull<SARG>(
+                              get<s>(sargs), qx, qy, qz);
+                        }
                      }
                   });
 
@@ -316,7 +325,7 @@ public:
                         MFEM_UNROLL(to)
                         for (int k = 0; k < to; k++)
                         {
-                           const int row = offset_o + i * to + k;
+                           const int row = offset_o + i + tv * k;
                            const int cache_row =
                               row * Layout::StaticCacheColumns();
                            real_t sum = 0.0;

@@ -56,7 +56,7 @@ store_cache_column(const DeviceTensor<3, real_t> &cache, const int q,
          MFEM_UNROLL(to)
          for (int k = 0; k < to; k++)
          {
-            const int row = offset_o + i * to + k;
+            const int row = offset_o + i + tv * k;
             cache(q, row * Layout::StaticCacheColumns() + col, e) =
                tangent(oc, i, k);
          }

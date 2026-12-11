@@ -39,8 +39,7 @@ static void store_cache_columns(const int gnqp_local,
                                 const int trial_vdim_local,
                                 const int total_trial_op_dim_local,
                                 const int residual_size_local,
-                                const std::array<int, noutputs> out_vdim,
-                                const std::array<int, noutputs> out_op_dim,
+                                const std::array<int, noutputs> out_size,
                                 const int col,
                                 const int *d_entities,
                                 const real_t *yq_d,
@@ -58,14 +57,11 @@ static void store_cache_columns(const int gnqp_local,
       int out_offset = 0;
       for (size_t o = 0; o < noutputs; o++)
       {
-         const int yq_out_size = out_vdim[o] * out_op_dim[o];
+         const int yq_out_size = out_size[o];
          for (int c_out = 0; c_out < yq_out_size; c_out++)
          {
-            const int out_comp = out_offset +
-                                 (c_out % out_vdim[o]) * out_op_dim[o] +
-                                 c_out / out_vdim[o];
-            const int cache_idx =
-               out_comp * trial_vdim_local * total_trial_op_dim_local + col;
+            const int cache_idx = (out_offset + c_out) * trial_vdim_local *
+                                  total_trial_op_dim_local + col;
             cache_d[q + num_qp_local *
                       (cache_idx + residual_size_local * entity)] =
                        yq_d[gnqp_local * out_offset + c_out + yq_out_size * gq];
@@ -179,8 +175,7 @@ struct DerivativeSetup
       constexpr_for<0, noutputs>([&](auto o)
       {
          total_out_size_on_qp += get<o>(outputs).size_on_qp;
-         out_vdim[o] = get<o>(outputs).vdim;
-         out_op_dim[o] = get<o>(outputs).size_on_qp / get<o>(outputs).vdim;
+         out_size[o] = get<o>(outputs).size_on_qp;
       });
 
       activity_map = detail::make_activity_map<derivative_id>(inputs_t {});
@@ -308,8 +303,8 @@ struct DerivativeSetup
                yq.SyncFromBlocks();
                store_cache_columns(
                   gnqp_local, num_qp_local, trial_vdim_local,
-                  total_trial_op_dim_local, residual_size_local, out_vdim,
-                  out_op_dim, col, d_entities, yq.Read(), cache_d, shadow_ptr,
+                  total_trial_op_dim_local, residual_size_local, out_size,
+                  col, d_entities, yq.Read(), cache_d, shadow_ptr,
                   c_shadow, input_size_s);
             }
             c_offset += input_size_s;
@@ -367,8 +362,7 @@ struct DerivativeSetup
    int total_trial_op_dim = 0;
    int residual_size_on_qp = 0;
 
-   std::array<int, noutputs> out_vdim {};
-   std::array<int, noutputs> out_op_dim {};
+   std::array<int, noutputs> out_size {};
    std::array<int, ninputs>  input_size_on_qp_arr {};
    std::array<bool, ninputs> activity_map {};
 };

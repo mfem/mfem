@@ -350,7 +350,7 @@ public:
                                  for (int k = 0; k < to; k++)
                                  {
                                     const int cache_idx =
-                                       (offset_o + i * to + k) *
+                                       (offset_o + i + tv * k) *
                                        Layout::StaticCacheColumns() +
                                        c_offset_s + c;
                                     real_t w;
@@ -368,8 +368,21 @@ public:
                            });
                            qf_set_flat_value(fhat, c, sum);
                         }
-                        backend_t::template qp_push<SARG>(
-                           get<s>(iargs), qx, qy, qz, fhat);
+                        if constexpr (is_identity_fop_v<
+                                      tuple_element_t<s, inputs_t>>)
+                        {
+                           // Identity component c is flat component c
+                           MFEM_UNROLL(ncomp_s)
+                           for (int c = 0; c < ncomp_s; c++)
+                           {
+                              ye_XE(c, qx, qy, qz, e) += qf_flat_value(fhat, c);
+                           }
+                        }
+                        else
+                        {
+                           backend_t::template qp_push<SARG>(
+                              get<s>(iargs), qx, qy, qz, fhat);
+                        }
                      }
                   });
                }
