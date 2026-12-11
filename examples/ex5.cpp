@@ -425,13 +425,13 @@ int main(int argc, char *argv[])
       //int offy = Ww+100; // window offsets y
       socketstream u_sock(vishost, visport);
       u_sock.precision(8);
-      u_sock << "solution\n" << *mesh << u << "window_title 'Velocity'"
+      u_sock << "solution\n" << *mesh << u << "window_title 'Velocity'\n"
              << "window_geometry " << Wx << " " << Wy << " " << Ww << " " << Wh
              << endl;
       Wx += offx;
       socketstream p_sock(vishost, visport);
       p_sock.precision(8);
-      p_sock << "solution\n" << *mesh << p << "window_title 'Pressure'"
+      p_sock << "solution\n" << *mesh << p << "window_title 'Pressure'\n"
              << "window_geometry " << Wx << " " << Wy << " " << Ww << " " << Wh
              << endl;
    }
