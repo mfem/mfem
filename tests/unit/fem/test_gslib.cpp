@@ -761,6 +761,51 @@ TEST_CASE("GSLIBFindPointsNearElementBoundary",
 #endif
 }
 
+// X(s) = (s - 8 s^2, 2 s^2) on one quadratic segment. The query X(1/4) seeds
+// at s = 0 and rejects the trial at s = 1. A live retry has to keep the saved
+// flags: marking the restored endpoint constrained stops on the seed, and the
+// boundary filter then reports the on-curve point not found.
+TEST_CASE("GSLIBCurvedSegmentRejectedStep",
+          "[GSLIBCurvedSegmentRejectedStep][GSLIB]" GSLIB_TEST_TAG)
+{
+   // Every rank holds this mesh so the surface collectives match.
+   Mesh mesh = Mesh::MakeCartesian1D(1);
+   mesh.SetCurvature(2, false, 2);
+
+   GridFunction *nodes = mesh.GetNodes();
+   const FiniteElementSpace *fes = nodes->FESpace();
+   const IntegrationRule &ir = fes->GetFE(0)->GetNodes();
+   Array<int> vdofs;
+   fes->GetElementVDofs(0, vdofs);
+   const int n = ir.GetNPoints();
+   for (int i = 0; i < n; i++)
+   {
+      const double s = ir.IntPoint(i).x;
+      const double xs[2] = {s - 8.0*s*s, 2.0*s*s};
+      for (int d = 0; d < 2; d++)
+      {
+         const int k = vdofs[i + n*d];
+         MFEM_VERIFY(k >= 0, "Unexpected segment node orientation.");
+         (*nodes)(k) = xs[d];
+      }
+   }
+
+   const double s = 0.25;
+   Vector xyz({s - 8.0*s*s, 2.0*s*s});
+
+   FindPointsGSLIB finder;
+   finder.SetupSurf(mesh);
+   finder.FindPoints(xyz, Ordering::byVDIM);
+   const Array<unsigned int> &code = finder.GetCode();
+   const Vector &ref = finder.GetReferencePosition();
+   code.HostRead();
+   ref.HostRead();
+   REQUIRE(code[0] == 0);
+   REQUIRE(std::abs(ref(0) - s) < 1e-8);
+
+   finder.FreeData();
+}
+
 // Generate a 4x4 Quad/Hex Mesh and interpolate point in the center of domain
 // at element boundary. This tests L2 projection with and without averaging.
 TEST_CASE("GSLIBInterpolateL2ElementBoundary",
