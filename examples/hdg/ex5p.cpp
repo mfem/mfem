@@ -629,7 +629,7 @@ int main(int argc, char *argv[])
       socketstream u_sock(vishost, visport);
       u_sock << "parallel " << num_procs << " " << myid << "\n";
       u_sock.precision(8);
-      u_sock << "solution\n" << pmesh << u << "window_title 'Velocity'"
+      u_sock << "solution\n" << pmesh << u << "window_title 'Velocity'\n"
              << "window_geometry " << Wx << " " << Wy << " " << Ww << " " << Wh
              << endl;
       Wx += offx;
@@ -639,7 +639,7 @@ int main(int argc, char *argv[])
       socketstream p_sock(vishost, visport);
       p_sock << "parallel " << num_procs << " " << myid << "\n";
       p_sock.precision(8);
-      p_sock << "solution\n" << pmesh << p << "window_title 'Pressure'"
+      p_sock << "solution\n" << pmesh << p << "window_title 'Pressure'\n"
              << "window_geometry " << Wx << " " << Wy << " " << Ww << " " << Wh
              << endl;
    }
