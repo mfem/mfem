@@ -794,12 +794,19 @@ TEST_CASE("GSLIBCurvedSegmentRejectedStep",
    Vector xyz({s - 8.0*s*s, 2.0*s*s});
 
    FindPointsGSLIB finder;
-   finder.SetupSurf(mesh);
+   // The curve bows outside the oriented box of its nodes. An axis-aligned
+   // box contains X(1/4), so the element is searched.
+   Vector pad(1);
+   pad = 0.0;
+   finder.SetupSurfWithAABBExpansion(mesh, pad);
    finder.FindPoints(xyz, Ordering::byVDIM);
    const Array<unsigned int> &code = finder.GetCode();
    const Vector &ref = finder.GetReferencePosition();
+   const Vector &dist = finder.GetDist();
    code.HostRead();
    ref.HostRead();
+   dist.HostRead();
+   CAPTURE(code[0], ref(0), dist(0));
    REQUIRE(code[0] == 0);
    REQUIRE(std::abs(ref(0) - s) < 1e-8);
 
