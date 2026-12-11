@@ -108,6 +108,13 @@ Miscellaneous
   column so the inner loop vectorizes. This roughly doubles the speed of full
   assembly for DiffusionIntegrator at higher orders.
 
+- Partially assembled nonlinear forms now restrict domain integrators that are
+  given element attribute markers to the marked elements, in the action, the
+  action of the gradient and its diagonal. Previously the markers were ignored
+  and every integrator was applied on every element. GetGridFunctionEnergy,
+  libCEED and AssemblyLevel::NONE, which do not support markers, now report an
+  error when given them. Added NonlinearForm::GetDNFI_Marker().
+
 - Fixed marked PA/EA diagonal assembly erasing earlier integrator contributions
   and EA boundary assembly double-counting contributions from reused scratch
   storage.

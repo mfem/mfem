@@ -128,6 +128,12 @@ public:
    Array<NonlinearFormIntegrator*> *GetDNFI() { return &dnfi; }
    const Array<NonlinearFormIntegrator*> *GetDNFI() const { return &dnfi; }
 
+   /// Access all domain integrator markers added with AddDomainIntegrator().
+   /** A NULL entry means that the corresponding integrator is applied on all
+       the elements. */
+   Array<Array<int>*> *GetDNFI_Marker() { return &dnfi_marker; }
+   const Array<Array<int>*> *GetDNFI_Marker() const { return &dnfi_marker; }
+
    /// Adds new Boundary Integrator.
    void AddBoundaryIntegrator(NonlinearFormIntegrator *nlfi)
    { bnfi.Append(nlfi); bnfi_marker.Append(NULL); }

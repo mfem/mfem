@@ -132,4 +132,83 @@ TEST_CASE("NL Convection PA Gradient",
    }
 }
 
+template<int DIM>
+void test_nl_convection_pa_markers(const char *filename, int p)
+{
+   CAPTURE(filename, DIM, p);
+
+   Mesh mesh(filename);
+   MFEM_VERIFY(mesh.Dimension() == DIM, "Mesh dimension mismatch");
+   for (int i = 0; i < mesh.GetNE(); ++i) { mesh.SetAttribute(i, 1 + i%2); }
+   mesh.SetAttributes();
+
+   // Only the elements with attribute 2 are marked
+   Array<int> marker(2);
+   marker[0] = 0;
+   marker[1] = 1;
+
+   H1_FECollection fec(p, DIM);
+   FiniteElementSpace fes(&mesh, &fec, DIM);
+
+   GridFunction x(&fes), dx(&fes), y_fa(&fes), y_pa(&fes);
+   x.Randomize(0x100001b3);
+   dx.Randomize(0x9e3779b9);
+
+   ConstantCoefficient const_coeff(M_2_SQRTPI);
+
+   // A marked integrator followed by an unmarked one, so that restricting the
+   // first is seen to leave the contribution of the second in place
+   NonlinearForm nlf_fa(&fes);
+   nlf_fa.AddDomainIntegrator(new VectorConvectionNLFIntegrator, marker);
+   nlf_fa.AddDomainIntegrator(new VectorConvectionNLFIntegrator(const_coeff));
+
+   NonlinearForm nlf_pa(&fes);
+   nlf_pa.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+   nlf_pa.AddDomainIntegrator(new VectorConvectionNLFIntegrator, marker);
+   nlf_pa.AddDomainIntegrator(new VectorConvectionNLFIntegrator(const_coeff));
+   nlf_pa.Setup();
+
+   SECTION("Action")
+   {
+      nlf_fa.Mult(x, y_fa), nlf_pa.Mult(x, y_pa);
+      y_fa -= y_pa;
+      REQUIRE(y_fa.Norml2() == MFEM_Approx(0.0));
+   }
+
+   SECTION("Gradient")
+   {
+      Operator &nlf_fa_grad = nlf_fa.GetGradient(x);
+      Operator &nlf_pa_grad = nlf_pa.GetGradient(x);
+      nlf_pa_grad.Mult(dx, y_pa);
+      nlf_fa_grad.Mult(dx, y_fa);
+      y_fa -= y_pa;
+      REQUIRE(y_fa.Norml2() == MFEM_Approx(0.0));
+   }
+
+   SECTION("Diagonal")
+   {
+      Vector diag_fa(fes.GetVSize()), diag_pa(fes.GetVSize());
+      dynamic_cast<SparseMatrix &>(nlf_fa.GetGradient(x)).GetDiag(diag_fa);
+      nlf_pa.GetGradient(x).AssembleDiagonal(diag_pa);
+      diag_fa -= diag_pa;
+      REQUIRE(diag_fa.Norml2() == MFEM_Approx(0.0));
+   }
+}
+
+TEST_CASE("NL Convection PA Markers",
+          "[PartialAssembly][NonlinearPA][GPU][NLConv]")
+{
+   const auto p = GENERATE(1, 2);
+
+   SECTION("2D")
+   {
+      test_nl_convection_pa_markers<2>("../../data/inline-quad.mesh", p);
+   }
+
+   SECTION("3D")
+   {
+      test_nl_convection_pa_markers<3>("../../data/inline-hex.mesh", p);
+   }
+}
+
 } // namespace pa_kernels
