@@ -647,16 +647,19 @@ class VectorBlockDiagonalIntegrator : public BilinearFormIntegrator
       DenseMatrix &elmat, Args&&... args);
 
 public:
+   /// Pointer to a BilinearFormIntegrator
+   /** (Necessary for parsing by SWIG) */
+   using BFIPtr = BilinearFormIntegrator*;
+
    /// Constructor (dimension only)
    VectorBlockDiagonalIntegrator(int n) : numBlocks(n) { integs.resize(n); }
 
    /// Constructor (single repeated integrator)
-   VectorBlockDiagonalIntegrator(int n, BilinearFormIntegrator *integ_)
+   VectorBlockDiagonalIntegrator(int n, BFIPtr integ_)
       : numBlocks(n) { integs.push_back(integ_); }
 
    /// Constructor (compounded integrators)
-   VectorBlockDiagonalIntegrator(const std::vector<BilinearFormIntegrator*>
-                                 &integs_)
+   VectorBlockDiagonalIntegrator(const std::vector<BFIPtr> &integs_)
       : numBlocks(integs_.size())
    {
       integs.reserve(numBlocks);
@@ -668,7 +671,7 @@ public:
 
    /// Constructor (compounded integrators)
    template<int N>
-   VectorBlockDiagonalIntegrator(BilinearFormIntegrator *(&integs_)[N])
+   VectorBlockDiagonalIntegrator(BFIPtr (&integs_)[N])
       : numBlocks(N)
    {
       integs.reserve(numBlocks);
@@ -679,8 +682,7 @@ public:
    }
 
    /// Constructor (compounded integrators)
-   VectorBlockDiagonalIntegrator(
-      std::initializer_list<BilinearFormIntegrator*> integs_)
+   VectorBlockDiagonalIntegrator(std::initializer_list<BFIPtr> integs_)
       : numBlocks(integs_.size())
    {
       integs.reserve(numBlocks);
