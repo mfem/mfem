@@ -4391,6 +4391,8 @@ SparseMatrix *Mult_AtDA (const SparseMatrix &A, const Vector &D,
    At_nnz  = At -> NumNonZeroElems();
    At_j    = At -> HostReadJ();
    At_data = At -> HostReadWriteData();
+   MFEM_ASSERT(D.Size() == A.Height(),
+               "D.Size() = " << D.Size() << ", A.Height() = " << A.Height());
    for (i = 0; i < At_nnz; i++)
    {
       At_data[i] *= D_data[At_j[i]];
