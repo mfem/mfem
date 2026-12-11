@@ -761,8 +761,8 @@ TEST_CASE("GSLIBFindPointsNearElementBoundary",
 #endif
 }
 
-// X(s) = (s - 8 s^2, 2 s^2) on one quadratic segment. The query X(1/4) seeds
-// at s = 0 and rejects the trial at s = 1. A live retry has to keep the saved
+// X(t) = (t - 8 t^2, 2 t^2) with t = r + 1. The query X(1/4) seeds at
+// t = 0 and rejects the trial at t = 1. A live retry has to keep the saved
 // flags: marking the restored endpoint constrained stops on the seed, and the
 // boundary filter then reports the on-curve point not found.
 TEST_CASE("GSLIBCurvedSegmentRejectedStep",
@@ -780,8 +780,8 @@ TEST_CASE("GSLIBCurvedSegmentRejectedStep",
    const int n = ir.GetNPoints();
    for (int i = 0; i < n; i++)
    {
-      const double s = ir.IntPoint(i).x;
-      const double xs[2] = {s - 8.0*s*s, 2.0*s*s};
+      const double t = 2.0*ir.IntPoint(i).x;
+      const double xs[2] = {t - 8.0*t*t, 2.0*t*t};
       for (int d = 0; d < 2; d++)
       {
          const int k = vdofs[i + n*d];
@@ -790,12 +790,13 @@ TEST_CASE("GSLIBCurvedSegmentRejectedStep",
       }
    }
 
-   const double s = 0.25;
-   Vector xyz({s - 8.0*s*s, 2.0*s*s});
+   const double t = 0.25;
+   const double s = 0.5*t;
+   Vector xyz({t - 8.0*t*t, 2.0*t*t});
 
    FindPointsGSLIB finder;
    // The curve bows outside the oriented box of its nodes. An axis-aligned
-   // box contains X(1/4), so the element is searched.
+   // box contains the query, so the element is searched.
    Vector pad(1);
    pad = 0.0;
    finder.SetupSurfWithAABBExpansion(mesh, pad);
