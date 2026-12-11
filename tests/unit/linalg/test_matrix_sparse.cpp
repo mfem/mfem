@@ -293,6 +293,8 @@ TEST_CASE("SparseMatrix cuSPARSE Bug", "[SparseMatrix][GPU]")
 
 static void TestSparseMatrixMultReuse()
 {
+   const bool reuse = GENERATE(false, true);
+   CAPTURE(reuse);
    SparseMatrix left(2, 3), right(3, 3);
    left.Set(0, 0, 2.0);
    left.Set(0, 1, 3.0);
@@ -311,21 +313,24 @@ static void TestSparseMatrixMultReuse()
 
    std::unique_ptr<SparseMatrix> product(Mult(left, right));
    product->SortColumnIndices();
-   *product = 0.0;
-   product->ReadWriteI();
-   product->ReadWriteJ();
-   product->ReadWriteData();
-   if (Device::GetDeviceMemoryClass() == MemoryClass::DEVICE)
+   if (reuse)
    {
-      REQUIRE(product->GetMemoryI().DeviceIsValid());
-      REQUIRE(product->GetMemoryJ().DeviceIsValid());
-      REQUIRE(product->GetMemoryData().DeviceIsValid());
-      REQUIRE_FALSE(product->GetMemoryI().HostIsValid());
-      REQUIRE_FALSE(product->GetMemoryJ().HostIsValid());
-      REQUIRE_FALSE(product->GetMemoryData().HostIsValid());
-   }
+      *product = 0.0;
+      product->ReadWriteI();
+      product->ReadWriteJ();
+      product->ReadWriteData();
+      if (Device::GetDeviceMemoryClass() == MemoryClass::DEVICE)
+      {
+         REQUIRE(product->GetMemoryI().DeviceIsValid());
+         REQUIRE(product->GetMemoryJ().DeviceIsValid());
+         REQUIRE(product->GetMemoryData().DeviceIsValid());
+         REQUIRE_FALSE(product->GetMemoryI().HostIsValid());
+         REQUIRE_FALSE(product->GetMemoryJ().HostIsValid());
+         REQUIRE_FALSE(product->GetMemoryData().HostIsValid());
+      }
 
-   REQUIRE(Mult(left, right, product.get()) == product.get());
+      REQUIRE(Mult(left, right, product.get()) == product.get());
+   }
 
    const int expected_offsets[] = {0, 2, 5};
    const int expected_columns[] = {0, 2, 0, 1, 2};
@@ -359,6 +364,12 @@ TEST_CASE("Parallel SparseMatrix Mult reuses a sorted output graph",
 
 static void TestSparseMatrixMultAtDA()
 {
+   std::unique_ptr<Device> device;
+   if (!Device::IsConfigured())
+   {
+      device.reset(new Device("debug"));
+   }
+
    SparseMatrix matrix(3, 2);
    matrix.Set(0, 0, 1.0);
    matrix.Set(0, 1, 2.0);
@@ -372,6 +383,7 @@ static void TestSparseMatrixMultAtDA()
    diagonal(0) = 2.0;
    diagonal(1) = 3.0;
    diagonal(2) = 5.0;
+   diagonal.ReadWrite();
 
    matrix.ReadWriteI();
    matrix.ReadWriteJ();
@@ -381,6 +393,8 @@ static void TestSparseMatrixMultAtDA()
       REQUIRE(matrix.GetMemoryI().DeviceIsValid());
       REQUIRE(matrix.GetMemoryJ().DeviceIsValid());
       REQUIRE(matrix.GetMemoryData().DeviceIsValid());
+      REQUIRE(diagonal.GetMemory().DeviceIsValid());
+      REQUIRE_FALSE(diagonal.GetMemory().HostIsValid());
    }
 
    std::unique_ptr<SparseMatrix> product(Mult_AtDA(matrix, diagonal));
