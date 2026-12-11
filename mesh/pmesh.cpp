@@ -1456,28 +1456,21 @@ ParMesh ParMesh::MakeSimplicial(ParMesh &orig_mesh)
          mesh.group_svert.AddConnection(gr-1, mesh.svert_lvert.Append(dofs[0])-1);
       }
 
-      // add original shared edges
+      // Use the group's vertex ordering since the local orientations can be
+      // different on different ranks.
       const int orig_n_edges = orig_mesh.GroupNEdges(gr);
       for (int e = 0; e < orig_n_edges; e++)
       {
-         int iedge, o;
-         orig_mesh.GroupEdge(gr, e, iedge, o);
-         Element *elem = mesh.NewElement(Geometry::SEGMENT);
-         Array<int> edge_verts;
-         orig_mesh.GetEdgeVertices(iedge, edge_verts);
-         elem->SetVertices(edge_verts);
+         const int se = orig_mesh.group_sedge.GetRow(gr-1)[e];
+         Element *elem = orig_mesh.shared_edges[se]->Duplicate(&mesh);
          mesh.group_sedge.AddConnection(gr-1, mesh.shared_edges.Append(elem)-1);
       }
       // add original shared triangles
       const int orig_nt = orig_mesh.GroupNTriangles(gr);
       for (int e = 0; e < orig_nt; e++)
       {
-         int itri, o;
-         orig_mesh.GroupTriangle(gr, e, itri, o);
-         const int *v = orig_mesh.GetFace(itri)->GetVertices();
-         mesh.shared_trias.SetSize(mesh.shared_trias.Size()+1);
-         int *v2 = mesh.shared_trias.Last().v;
-         for (int iv=0; iv<nv_tri; ++iv) { v2[iv] = v[iv]; }
+         const int st = orig_mesh.group_stria.GetRow(gr-1)[e];
+         mesh.shared_trias.Append(orig_mesh.shared_trias[st]);
          mesh.group_stria.AddConnection(gr-1, mesh.shared_trias.Size()-1);
       }
       // add triangles from split quads and add resulting diagonal edge
@@ -1493,9 +1486,8 @@ ParMesh ParMesh::MakeSimplicial(ParMesh &orig_mesh)
          static const int diagmap[4] = { 0, 2, 1, 3 };
          for (int f = 0; f < orig_nq; ++f)
          {
-            int iquad, o;
-            orig_mesh.GroupQuadrilateral(gr, f, iquad, o);
-            const int *v = orig_mesh.GetFace(iquad)->GetVertices();
+            const int sq = orig_mesh.group_squad.GetRow(gr-1)[f];
+            const int *v = orig_mesh.shared_quads[sq].v;
             // Split quad according the smallest (global) vertex
             int vg[nv_quad];
             for (int iv=0; iv<nv_quad; ++iv) { vg[iv] = vglobal[v[iv]]; }
