@@ -267,6 +267,11 @@ public:
        a call like this: `IntPoint(i).weight`. */
    const Array<real_t> &GetWeights() const;
 
+   /// Discard the contiguous weight cache after point weights are modified.
+   /// GetWeights() gathers the noncontiguous IntegrationPoint weights lazily,
+   /// so changes to IntPoint(i).weight are not otherwise reflected there.
+   void InvalidateWeights() const { weights.SetSize(0); }
+
    /// @brief Return an integration rule for KnotVector @a kv, defined by
    /// applying this rule on each knot interval.
    IntegrationRule* ApplyToKnotIntervals(KnotVector const& kv) const;

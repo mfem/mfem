@@ -499,6 +499,13 @@ TEST_CASE("Cut generator clears failures and supports simplex conormals",
    REQUIRE(generator.Generate(Geometry::TRIANGLE, domain, 2,
                               output).Succeeded());
    REQUIRE(output.conormals(0)(0, 0) == MFEM_Approx(1));
+   REQUIRE(output.rule.GetWeights()[0] == 1.0);
+   REQUIRE(backend.rule.GetWeights()[0] == 1.0);
+   backend.rule.IntPoint(0).weight = 2.0;
+   REQUIRE(generator.Generate(Geometry::TRIANGLE, domain, 2,
+                              output).Succeeded());
+   REQUIRE(output.rule.GetWeights()[0] == 2.0);
+
    backend.status = CutQuadratureReport::Status::NumericalFailure;
    REQUIRE_FALSE(generator.Generate(Geometry::TRIANGLE, domain, 2,
                                     output).Succeeded());

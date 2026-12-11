@@ -264,11 +264,10 @@ public:
       Geometry::Type geometry, const CutDomain &domain, int order,
       const IntegrationRule *fixed_points = nullptr) const = 0;
 
-   /// Generate the reference rule and region directly in @a output. This method
-   /// validates its inputs independently of CheckSupport. Nonzero-weight nodes
-   /// must lie in the domain closure; surface nodes must lie on the interface,
-   /// and weights may be signed. A prescribed point layout keeps its
-   /// coordinates and order, using zero weights for an empty domain.
+   /// Generate the reference rule and region directly in @a output. This
+   /// method validates its inputs independently of CheckSupport.
+   /// Weights may be signed. A prescribed point layout keeps its coordinates
+   /// and order, using zero weights for an empty domain.
    /// On failure @a output is cleared.
    virtual CutQuadratureReport Generate(
       Geometry::Type geometry, const CutDomain &domain, int order,

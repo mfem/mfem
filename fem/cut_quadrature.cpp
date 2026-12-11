@@ -411,6 +411,9 @@ void CutQuadrature::Clear()
    codimension = 0;
    region = Region::Unknown;
    rule.SetSize(0);
+   // A regenerated rule can have the same size, so discard the gathered
+   // weights rather than letting GetWeights() reuse the previous values.
+   rule.InvalidateWeights();
    rule.SetOrder(-1);
    conormals.SetSize(0, 0, 0);
 }
@@ -468,6 +471,9 @@ CutQuadratureReport CutQuadratureGenerator::Generate(
       output.Clear();
       return report;
    }
+   // Backends can replace point weights without changing the number of nodes.
+   output.rule.InvalidateWeights();
+
    auto fail = [&](CutQuadratureReport::Status status, const char *message)
    {
       output.Clear();

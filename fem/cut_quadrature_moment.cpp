@@ -1686,6 +1686,8 @@ public:
             {
                output.rule.IntPoint(index).weight = 0.0;
             }
+            // Assignment copies the prescribed rule's gathered weight cache.
+            output.rule.InvalidateWeights();
          }
          output.region = CutQuadrature::Region::Empty;
          return report;
