@@ -26,30 +26,31 @@ namespace mfem::future::LocalQFImpl
 /// every trial seed. The q-function writes through its output parameters,
 /// so those slots have to be restored before each call to give every seed
 /// the same starting state a freshly value-initialized tuple would.
-template <typename Layout, typename args_t>
+template <const auto &layout, typename args_t>
 MFEM_HOST_DEVICE inline void reset_output_args(args_t &args)
 {
-   for_constexpr<Layout::n_outputs>([&](auto oc)
+   for_constexpr<layout.out_size.size()>([&](auto oc)
    {
-      constexpr size_t ao = Layout::n_inputs + oc.value;
+      constexpr size_t ao = layout.in_size.size() + oc.value;
       auto &oarg = get<ao>(args);
       oarg = std::remove_reference_t<decltype(oarg)> {};
    });
 }
 
 /// Stores the tangent of every output component, @a tangent(o, i, k), in
-/// cache column @a col, with the row layout DerivativeApply reads.
-template <typename Layout, typename tangent_t>
+/// cache column @a col of @a layout.
+template <const auto &layout, typename tangent_t>
 MFEM_HOST_DEVICE inline MFEM_FORCE_INLINE void
 store_cache_column(const DeviceTensor<3, real_t> &cache, const int q,
                    const int e, const int col, tangent_t &&tangent)
 {
-   for_constexpr<Layout::n_outputs>([&](auto oc)
+   for_constexpr<layout.out_size.size()>([&](auto oc)
    {
       constexpr size_t o = oc.value;
-      constexpr int tv = Layout::template StaticOutputVDim<o>();
-      constexpr int to = Layout::template StaticOutputOpDim<o>();
-      constexpr int offset_o = Layout::template StaticOutputOffset<o>();
+      constexpr int tv = layout.out_vdim[o];
+      constexpr int to = layout.out_op_dim[o];
+      constexpr int offset_o = layout.out_offset[o];
+      constexpr int cols = layout.cols;
       MFEM_UNROLL(tv)
       for (int i = 0; i < tv; i++)
       {
@@ -57,8 +58,7 @@ store_cache_column(const DeviceTensor<3, real_t> &cache, const int q,
          for (int k = 0; k < to; k++)
          {
             const int row = offset_o + i + tv * k;
-            cache(q, row * Layout::StaticCacheColumns() + col, e) =
-               tangent(oc, i, k);
+            cache(q, row * cols + col, e) = tangent(oc, i, k);
          }
       }
    });
@@ -69,40 +69,39 @@ store_cache_column(const DeviceTensor<3, real_t> &cache, const int q,
 /// and stores the tangents in the cache columns of (@a q, @a e), see
 /// QpCacheLayout. One seed per cache column, with compile-time extents, so
 /// the seed and the tangents stay in registers.
-template <typename Layout, typename qfunc_t, typename args_t>
+template <const auto &layout, const auto &activity, typename qfunc_t,
+          typename args_t>
 MFEM_HOST_DEVICE inline MFEM_FORCE_INLINE void
 forward_seeds_at(qfunc_t &qfunc, args_t &args,
                  const DeviceTensor<3, real_t> &cache, const int q,
                  const int e)
 {
-   for_constexpr<Layout::n_inputs>([&](auto sc)
+   constexpr std::size_t n_inputs = layout.in_size.size();
+   using params_seq = std::make_index_sequence<tuple_size<args_t>::value>;
+   for_constexpr<n_inputs>([&](auto sc)
    {
       constexpr size_t s = sc.value;
-      if constexpr (Layout::template StaticInputDep<s>())
+      constexpr int ncomp_s = layout.in_size[s];
+      if constexpr (ncomp_s > 0)
       {
-         constexpr int ncomp_s = Layout::template StaticInputComponents<s>();
-         constexpr int c_offset_s =
-            Layout::template StaticInputCacheOffset<s>();
+         constexpr int c_offset_s = layout.in_offset[s];
 
          MFEM_UNROLL(ncomp_s)
          for (int c = 0; c < ncomp_s; c++)
          {
             // Enzyme writes through the output slots of the primal tuple, so
             // they are reset per seed.
-            reset_output_args<Layout>(args);
+            reset_output_args<layout>(args);
 
             args_t shadow_args {};
             qf_set_flat_value(get<s>(shadow_args), c, 1.0);
 
-            call_fwddiff<Layout::input_activity>(
-               qfunc, args, shadow_args,
-               std::make_index_sequence<Layout::n_inputs +
-               Layout::n_outputs> {});
+            call_fwddiff<activity>(qfunc, args, shadow_args, params_seq {});
 
-            store_cache_column<Layout>(cache, q, e, c_offset_s + c,
+            store_cache_column<layout>(cache, q, e, c_offset_s + c,
                                        [&](auto oc, int i, int k)
             {
-               constexpr size_t ao = Layout::n_inputs + oc.value;
+               constexpr size_t ao = n_inputs + oc.value;
                return qf_value_at(get<ao>(shadow_args), i, k);
             });
          }
@@ -132,7 +131,10 @@ class DerivativeSetup
    static_assert(n_inputs + n_outputs == tuple_size<qf_param_ts>::value,
                  "LocalQF: q-function arity must match inputs + outputs");
 
-   using Layout = QpCacheLayout<derivative_id, qfunc_t, inputs_t, outputs_t>;
+   static constexpr auto qp_cache_layout =
+      MakeStaticQpCacheLayout<derivative_id, qfunc_t, inputs_t, outputs_t>();
+   static constexpr auto input_activity =
+   detail::make_activity_map<derivative_id>(inputs_t {});
 
    qfunc_t qfunc;
    const inputs_t inputs;
@@ -141,11 +143,6 @@ class DerivativeSetup
    const size_t qp_cache_slot;
    // inputs: dtq, idx, B, G, d1d, q1d, vdim
    const FieldMetadata<n_inputs> in_data;
-   // Jacobian cache metadata
-   const int output_size_on_qp;
-   const int trial_vdim;
-   const int total_trial_op_dim;
-   const int residual_size_on_qp;
    // other constants
    const int dim, ne, nq, q1d;
 
@@ -161,21 +158,6 @@ public:
       qfunc(std::move(qfunc)), inputs(inputs), outputs(outputs), ctx(ctx),
       qp_cache_slot(qp_cache_slot),
       in_data(MakeFieldMetadata(ctx, inputs, ctx.infds)),
-      output_size_on_qp(
-         [&]
-   {
-      int s = 0;
-      for_constexpr_host<n_outputs>([&](auto o)
-      { s += get<o>(outputs).size_on_qp; });
-      return s;
-   }()),
-   trial_vdim(compute_trial_vdim(inputs, derivative_id)),
-   total_trial_op_dim(compute_total_trial_op_dim(
-                         inputs,
-                         compute_input_is_dependent(inputs, derivative_id),
-                         get_input_size_on_qp(
-                            inputs, std::make_index_sequence<n_inputs> {}))),
-   residual_size_on_qp(output_size_on_qp * trial_vdim * total_trial_op_dim),
    dim(GetEntityDimension<entity_t>(ctx.mesh)), ne(ctx.nentities),
    nq(ctx.ir.GetNPoints()),
    q1d(tensor_1d_size(nq, dim))
@@ -183,21 +165,23 @@ public:
       MFEM_ASSERT(nfields <= ctx.unionfds.size(),
                   "LocalQFBackend: the q-function uses more fields than the "
                   "operator has");
+      VerifyQpCacheLayout(qp_cache_layout, inputs, outputs);
    }
 
    //////////////////////////////////////////////////////////////////
    void operator()(const std::vector<Vector *> &xe,
                    std::vector<Vector> &qp_caches)
    {
+      constexpr int size_on_qp = qp_cache_layout.SizeOnQP();
       Vector &qp_cache = qp_caches[qp_cache_slot];
-      qp_cache.SetSize(ne * nq * residual_size_on_qp);
+      qp_cache.SetSize(ne * nq * size_on_qp);
       qp_cache.UseDevice(true);
       if (ctx.marked_entities.Size() == 0) { return; }
 
       // Quadrature index is fastest-varying so that adjacent threads (one per
       // quadrature point) touch adjacent addresses.
       auto cache_tensor = DeviceTensor<3, real_t>(
-                             qp_cache.Write(), nq, residual_size_on_qp, ne);
+                             qp_cache.Write(), nq, size_on_qp, ne);
 
       if (tile_size() <= LocalQFLOBackendMQ1())
       {
@@ -227,9 +211,6 @@ public:
                    qfunc,
                    // inputs
                    in_data,
-                   // outputs / cache metadata
-                   trial_vdim,
-                   total_trial_op_dim,
                    // vectors
                    xe,
                    cache_tensor,
@@ -243,9 +224,6 @@ public:
    derivative_setup_callback(const IntegratorContext<entity_t> &ctx,
                              qfunc_t &qfunc,
                              const FieldMetadata<n_inputs> &in,
-                             // outputs / cache metadata
-                             const int trial_vdim,
-                             const int total_trial_op_dim,
                              const std::vector<Vector *> &xe,
                              DeviceTensor<3, real_t> &cache_tensor,
                              // fallback arguments
@@ -254,9 +232,6 @@ public:
       MFEM_VERIFY(backend_t::DIM == GetEntityDimension<entity_t>(ctx.mesh),
                   "Dimension mismatch");
       if (ctx.marked_entities.Size() == 0) { return; }
-
-      MFEM_VERIFY(Layout::StaticCacheColumns() == trial_vdim * total_trial_op_dim,
-                  "DerivativeSetup: derivative cache row width mismatch");
 
       static constexpr int DIM = backend_t::DIM;
       static constexpr auto MQ1 = T_Q1D ? T_Q1D : backend_t::MQ1;
@@ -347,8 +322,8 @@ public:
                      }
                   });
 
-                  forward_seeds_at<Layout>(qfunc, primal_args, cache_tensor,
-                                           q, e);
+                  forward_seeds_at<qp_cache_layout, input_activity>(
+                     qfunc, primal_args, cache_tensor, q, e);
 #else  // MFEM_USE_ENZYME
                   args_tuple_t qargs {};
                   for_constexpr<n_inputs>([&](auto ic)
@@ -396,26 +371,24 @@ public:
                   for_constexpr<n_inputs>([&](auto sc)
                   {
                      constexpr size_t s = sc.value;
-                     if constexpr (Layout::template StaticInputDep<s>())
+                     constexpr int ncomp_s = qp_cache_layout.in_size[s];
+                     if constexpr (ncomp_s > 0)
                      {
-                        constexpr int ncomp_s =
-                           Layout::template StaticInputComponents<s>();
-                        constexpr int c_offset_s =
-                           Layout::template StaticInputCacheOffset<s>();
+                        constexpr int c_offset_s = qp_cache_layout.in_offset[s];
 
                         MFEM_UNROLL(ncomp_s)
                         for (int c = 0; c < ncomp_s; c++)
                         {
                            // The q-function writes through the output slots,
                            // so they are reset per seed.
-                           reset_output_args<Layout>(qargs);
+                           reset_output_args<qp_cache_layout>(qargs);
 
                            qf_set_flat_gradient(get<s>(qargs), c, 1.0);
 
                            call_qfunc_no_move(qfunc, qargs);
 
-                           store_cache_column<Layout>(cache_tensor, q, e,
-                                                      c_offset_s + c,
+                           store_cache_column<qp_cache_layout>(
+                              cache_tensor, q, e, c_offset_s + c,
                                                       [&](auto oc, int i, int k)
                            {
                               constexpr size_t ao = n_inputs + oc.value;

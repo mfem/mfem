@@ -52,15 +52,12 @@ class DerivativeAssembleDiagonal
    const std::vector<const DofToQuad *> dtqs;
    const std::array<DofToQuadMap, n_inputs> input_dtq_maps;
    const std::array<DofToQuadMap, n_outputs> output_dtq_maps;
-   const std::array<bool, n_inputs> input_is_dependent;
    const size_t trial_field_uf;
    /// Column space of every row block; null when the differentiated field is
    /// not an FE space, in which case no block has a diagonal.
    const ParFiniteElementSpace *trial_fes;
-   const std::array<int, n_outputs> out_vdim;
-   const std::array<int, n_outputs> out_op_dim;
-   const std::array<int, n_outputs> out_offsets;
-   const int output_size_on_qp;
+   static constexpr auto qp_cache_layout =
+      MakeStaticQpCacheLayout<derivative_id, qfunc_t, inputs_t, outputs_t>();
    /// Output operators grouped by field in first-appearance order.
    const std::shared_ptr<const OutputFieldGroups<outputs_t>> output_groups;
    const std::vector<int> group_num_test_dof_1d;
@@ -68,9 +65,7 @@ class DerivativeAssembleDiagonal
    /// and has to *be* the trial space, and no output on it may be an Identity.
    const std::vector<bool> group_has_diagonal;
    const int trial_vdim;
-   const int total_trial_op_dim;
    const int num_trial_dof_1d;
-   const int residual_size_on_qp;
    const int dim, ne, nq, q1d;
    const std::array<int, n_inputs> inputs_trial_op_dim;
    mutable std::vector<Vector> group_Ye_mem;
@@ -121,7 +116,6 @@ public:
                       create_union_field_map_for_dtq(ctx_in, outputs),
                       ctx_in.unionfds,
                       ctx_in.ir)),
-   input_is_dependent(compute_input_is_dependent(inputs, derivative_id)),
    trial_field_uf(find_union_field_index(ctx_in, derivative_id)),
    trial_fes(
       [&]() -> const ParFiniteElementSpace *
@@ -130,17 +124,6 @@ public:
       const auto *fes = std::get_if<const ParFiniteElementSpace *>(
          &ctx_in.unionfds[trial_field_uf].data);
       return fes ? *fes : nullptr;
-   }()),
-   out_vdim(get_vdim(outputs)),
-   out_op_dim(compute_out_op_dim(outputs)),
-   out_offsets(compute_out_offsets(out_vdim, out_op_dim)),
-   output_size_on_qp(
-      [&]
-   {
-      int s = 0;
-      for_constexpr_host<n_outputs>([&](auto o)
-      { s += get<o>(outputs).size_on_qp; });
-      return s;
    }()),
    output_groups(std::move(output_groups_in)),
    group_num_test_dof_1d(
@@ -183,20 +166,12 @@ public:
       });
       return v;
    }()),
-   trial_vdim(compute_trial_vdim(inputs, derivative_id)), total_trial_op_dim(
-      [&]
-   {
-      const auto input_size_on_qp =
-      get_input_size_on_qp(inputs, std::make_index_sequence<n_inputs>{});
-      return compute_total_trial_op_dim(
-         inputs, input_is_dependent, input_size_on_qp);
-   }()),
+   trial_vdim(compute_trial_vdim(inputs, derivative_id)),
    num_trial_dof_1d(
       trial_fes ?
       tensor_1d_size(EntityTraits<entity_t>::TypicalFE(*trial_fes)->GetDof(),
                      GetEntityDimension<entity_t>(ctx_in.mesh))
       : 0),
-   residual_size_on_qp(output_size_on_qp * trial_vdim * total_trial_op_dim),
    dim(GetEntityDimension<entity_t>(ctx_in.mesh)), ne(ctx_in.nentities),
    nq(ctx_in.ir.GetNPoints()), q1d(tensor_1d_size(nq, dim)),
    inputs_trial_op_dim(
@@ -205,9 +180,7 @@ public:
       std::array<int, n_inputs> itod{};
       for_constexpr_host<n_inputs>([&](auto i)
       {
-         itod[i] = input_is_dependent[i]
-                   ? get<i>(inputs).size_on_qp / get<i>(inputs).vdim
-                   : 0;
+         itod[i] = qp_cache_layout.in_op_dim[i];
       });
       return itod;
    }()),
@@ -216,17 +189,18 @@ public:
       MFEM_ASSERT(nfields <= ctx.unionfds.size(),
                   "LocalQFBackend: the q-function uses more fields than the "
                   "operator has");
+      VerifyQpCacheLayout(qp_cache_layout, inputs, outputs);
       MFEM_ASSERT(
          trial_field_uf != SIZE_MAX,
          "DerivativeAssembleDiagonal: trial field not found in unionfds");
       MFEM_ASSERT(trial_vdim > 0,
                   "LocalQFBackend: could not determine trial vdim");
-      MFEM_ASSERT(total_trial_op_dim > 0,
+      MFEM_ASSERT(qp_cache_layout.cols > 0,
                   "LocalQFBackend: no dependent inputs found");
       for_constexpr_host<n_outputs>([&](auto o)
       {
          MFEM_ASSERT(
-            out_vdim[o] ==
+            get<o>(outputs).vdim ==
             output_groups->test_vdim[output_groups->output_to_group[o]],
             "DerivativeAssembleDiagonal: outputs on one field must "
             "share its vdim");
@@ -267,14 +241,9 @@ public:
                    output_groups->output_to_group,
                    g,
                    output_groups->test_vdim[g],
-                   out_op_dim,
-                   out_offsets,
-                   output_size_on_qp,
                    output_groups->num_test_dof[g],
                    group_num_test_dof_1d[g],
                    trial_vdim,
-                   total_trial_op_dim,
-                   residual_size_on_qp,
                    inputs_trial_op_dim,
                    nq,
                    ne,
@@ -335,14 +304,9 @@ public:
       const std::array<int, n_outputs> &out_group,
       const int row_group,
       const int test_vdim,
-      const std::array<int, n_outputs> &out_op_dim,
-      const std::array<int, n_outputs> &out_offsets,
-      const int output_size_on_qp,
       const int num_test_dof,
       const int num_test_dof_1d,
       const int trial_vdim,
-      const int total_trial_op_dim,
-      const int residual_size_on_qp,
       const std::array<int, n_inputs> &inputs_trial_op_dim,
       const int nq,
       const int ne,
@@ -358,8 +322,11 @@ public:
 
       const int *d_entities = ctx.marked_entities.Read();
 
+      constexpr int size_on_qp = qp_cache_layout.SizeOnQP();
       auto cache_tensor = DeviceTensor<3, const real_t>(
-                             qp_cache.Read(), nq, residual_size_on_qp, ne);
+                             qp_cache.Read(), nq, size_on_qp, ne);
+      constexpr int total_trial_op_dim = qp_cache_layout.total_in_op_dim;
+      constexpr int rows = qp_cache_layout.rows;
       const int num_dofs_per_elem = num_test_dof * test_vdim;
       auto Ye = Reshape(Ye_mem.ReadWrite(), num_dofs_per_elem, ne);
 
@@ -371,20 +338,18 @@ public:
          MFEM_CONTRACT_VAR(out_group);
          MFEM_CONTRACT_VAR(row_group);
          MFEM_CONTRACT_VAR(output_dtq_maps);
-         MFEM_CONTRACT_VAR(out_op_dim);
-         MFEM_CONTRACT_VAR(out_offsets);
          MFEM_CONTRACT_VAR(inputs_trial_op_dim);
          MFEM_CONTRACT_VAR(input_dtq_maps);
          MFEM_CONTRACT_VAR(q1d);
 
          // The cache is written with the quadrature index fastest, then the
-         // trial vdim, then the trial op index (see derivative_cache_col),
-         // then the (test vdim, test op) rows of all outputs, via out_offsets.
+         // trial vdim, then the trial op index, then the (test vdim, test op)
+         // rows of all outputs, see QpCacheLayout.
          auto qpdc = Reshape(&cache_tensor(0, 0, e),
                              nq,
                              trial_vdim,
                              total_trial_op_dim,
-                             output_size_on_qp);
+                             rows);
 
          // Backend-owned shared scratch for the sum-factorized contraction.
          MFEM_SHARED typename backend_t::Shared s_diag;
@@ -421,7 +386,8 @@ public:
                {
                   if (out_group[static_cast<int>(o)] != row_group) { return; }
                   const auto &out_dtq = output_dtq_maps[o];
-                  const int test_op_dim = out_op_dim[static_cast<int>(o)];
+                  constexpr int test_op_dim = qp_cache_layout.out_op_dim[o];
+                  constexpr int offset_o = qp_cache_layout.out_offset[o];
 
                   // Test-basis factor along a spatial axis
                   const auto eval_test =
@@ -445,8 +411,7 @@ public:
 
                   for (int k = 0; k < test_op_dim; k++)
                   {
-                     const int row = out_offsets[static_cast<int>(o)] +
-                                     vd + test_vdim * k;
+                     const int row = offset_o + vd + test_vdim * k;
                      int m_offset = 0;
                      for_constexpr<n_inputs>([&](auto s)
                      {

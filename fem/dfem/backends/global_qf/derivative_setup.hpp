@@ -33,13 +33,10 @@ static inline void seed_shadow_column(const int gnqp_local,
 // Stores the tangents of all outputs in the cache column col and zeroes the
 // seed of that column.
 // nvcc does not allow extended host/device lambdas inside generic lambdas.
-template<size_t noutputs>
+template<size_t ninputs, size_t noutputs>
 static void store_cache_columns(const int gnqp_local,
                                 const int num_qp_local,
-                                const int trial_vdim_local,
-                                const int total_trial_op_dim_local,
-                                const int residual_size_local,
-                                const std::array<int, noutputs> out_size,
+                                const QpCacheLayout<ninputs, noutputs> layout,
                                 const int col,
                                 const int *d_entities,
                                 const real_t *yq_d,
@@ -54,19 +51,18 @@ static void store_cache_columns(const int gnqp_local,
       // The cache is (q, cache_idx, e), so adjacent threads store adjacent q.
       const int q        = gq % num_qp_local;
       const int entity   = d_entities[gq / num_qp_local];
-      int out_offset = 0;
       for (size_t o = 0; o < noutputs; o++)
       {
-         const int yq_out_size = out_size[o];
+         const int yq_out_size = layout.out_size[o];
          for (int c_out = 0; c_out < yq_out_size; c_out++)
          {
-            const int cache_idx = (out_offset + c_out) * trial_vdim_local *
-                                  total_trial_op_dim_local + col;
+            const int cache_idx =
+               (layout.out_offset[o] + c_out) * layout.cols + col;
             cache_d[q + num_qp_local *
-                      (cache_idx + residual_size_local * entity)] =
-                       yq_d[gnqp_local * out_offset + c_out + yq_out_size * gq];
+                      (cache_idx + layout.SizeOnQP() * entity)] =
+                       yq_d[gnqp_local * layout.out_offset[o] + c_out +
+                                       yq_out_size * gq];
          }
-         out_offset += yq_out_size;
       }
       shadow_ptr[c_shadow + input_size_s * gq] = 0.0;
    });
@@ -83,7 +79,8 @@ qfunc_t, std::void_t<typename qfunc_t::local_qfunc_t>> = true;
 
 /// Fills @a cache for the pointwise @a qfunc, one thread per global point,
 /// see LocalQFImpl::forward_seeds_at().
-template <typename layout_t, typename qfunc_t, typename arrays_t>
+template <const auto &layout, const auto &activity, typename qfunc_t,
+          typename arrays_t>
 static void forward_seeds(const qfunc_t qfunc, const arrays_t a,
                           const int gnqp, const int num_qp,
                           const int *d_entities,
@@ -94,19 +91,20 @@ static void forward_seeds(const qfunc_t qfunc, const arrays_t a,
       using params_t =
          typename get_function_signature<qfunc_t>::type::parameter_ts;
       decay_tuple<params_t> args {};
-      for_constexpr<layout_t::n_inputs>([&](auto ic)
+      for_constexpr<layout.in_size.size()>([&](auto ic)
       {
          get<ic.value>(args) = get<ic.value>(a)(gq);
       });
       qfunc_t qf = qfunc;
-      LocalQFImpl::forward_seeds_at<layout_t>(qf, args, cache, gq % num_qp,
-                                              d_entities[gq / num_qp]);
+      LocalQFImpl::forward_seeds_at<layout, activity>(
+         qf, args, cache, gq % num_qp, d_entities[gq / num_qp]);
    });
 }
 
 template<
    int derivative_id,
    typename qfunc_t,
+   typename shape_qfunc_t,
    typename inputs_t,
    typename outputs_t,
    typename entity_t,
@@ -114,6 +112,14 @@ template<
    size_t noutputs = tuple_size<outputs_t>::value>
 struct DerivativeSetup
 {
+   /// The cache layout, from the per-point q-function that the LocalQF Apply
+   /// and ApplyTranspose read the cache with.
+   static constexpr auto qp_cache_layout =
+      MakeStaticQpCacheLayout<
+      derivative_id, shape_qfunc_t, inputs_t, outputs_t>();
+   static constexpr auto input_activity =
+   detail::make_activity_map<derivative_id>(inputs_t {});
+
    /// Whether the q-function is pointwise, so that one kernel runs all seeds,
    /// see forward_seeds().
    static constexpr bool pointwise = UseEnzyme && runs_local_qfunc_v<qfunc_t>;
@@ -171,31 +177,7 @@ struct DerivativeSetup
       });
       yq_offsets.PartialSum();
 
-      total_out_size_on_qp = 0;
-      constexpr_for<0, noutputs>([&](auto o)
-      {
-         total_out_size_on_qp += get<o>(outputs).size_on_qp;
-         out_size[o] = get<o>(outputs).size_on_qp;
-      });
-
-      activity_map = detail::make_activity_map<derivative_id>(inputs_t {});
-
-      trial_vdim = 0;
-      total_trial_op_dim = 0;
-      constexpr_for<0, ninputs>([&](auto i)
-      {
-         if (!activity_map[i]) { return; }
-         const auto inp = get<i>(inputs);
-         trial_vdim = inp.vdim;
-         total_trial_op_dim += inp.size_on_qp / inp.vdim;
-      });
-
-      constexpr_for<0, ninputs>([&](auto i)
-      {
-         input_size_on_qp_arr[i] = get<i>(inputs).size_on_qp;
-      });
-
-      residual_size_on_qp = total_out_size_on_qp * trial_vdim * total_trial_op_dim;
+      VerifyQpCacheLayout(qp_cache_layout, inputs, outputs);
    }
 
    /// Allocates the quadrature point buffers on the first call, so that the
@@ -220,10 +202,11 @@ struct DerivativeSetup
    void operator()(const std::vector<Vector *> &xe,
                    std::vector<Vector> &qp_caches)
    {
+      constexpr int size_on_qp = qp_cache_layout.SizeOnQP();
       Vector &qp_cache = qp_caches[qp_cache_slot];
       // The cache is indexed by entity, as the LocalQF kernels that read it
       // expect; only the entities of ctx.marked_entities are set.
-      qp_cache.SetSize(residual_size_on_qp * num_qp * ctx.nentities);
+      qp_cache.SetSize(size_on_qp * num_qp * ctx.nentities);
       qp_cache.UseDevice(true);
       if (ctx.marked_entities.Size() == 0) { return; }
       InitBuffers();
@@ -232,13 +215,11 @@ struct DerivativeSetup
 
       if constexpr (pointwise)
       {
-         using layout_t = QpCacheLayout<derivative_id,
-               typename qfunc_t::local_qfunc_t, inputs_t, outputs_t>;
-         forward_seeds<layout_t>(
+         forward_seeds<qp_cache_layout, input_activity>(
             qfunc.qfunc, input_arrays(std::make_index_sequence<ninputs> {}),
             gnqp, num_qp, ctx.marked_entities.Read(),
-            DeviceTensor<3, real_t>(qp_cache.Write(), num_qp,
-                                    residual_size_on_qp, ctx.nentities));
+            DeviceTensor<3, real_t>(qp_cache.Write(), num_qp, size_on_qp,
+                                    ctx.nentities));
          return;
       }
 
@@ -247,29 +228,17 @@ struct DerivativeSetup
 
       const int gnqp_local = gnqp;
       const int num_qp_local = num_qp;
-      const int trial_vdim_local = trial_vdim;
-      const int total_trial_op_dim_local = total_trial_op_dim;
-      const int residual_size_local = residual_size_on_qp;
       const int *d_entities = ctx.marked_entities.Read();
 
-      for (int j = 0; j < trial_vdim; j++)
-      {
-         int c_offset = 0;
+      // One seed per cache column: component c of each dependent input s
          constexpr_for<0, ninputs>([&](auto s)
          {
-            if (!activity_map[s]) { return; }
-
-            const int input_vdim_s  = get<s>(inputs).vdim;
-            const int input_size_s  = input_size_on_qp_arr[s];
-            const int trial_op_dim_s = input_size_s / input_vdim_s;
-
-            for (int m = 0; m < trial_op_dim_s; m++)
+         const int input_size_s = qp_cache_layout.in_size[s];
+         for (int c = 0; c < input_size_s; c++)
             {
-               // Set component (j + input_vdim_s * m) to 1 at all QPs
-               const int c_shadow = j + input_vdim_s * m;
+            // Set component c to 1 at all QPs
                real_t *shadow_ptr = shadow_xq.GetBlock(s.value).ReadWrite();
-               seed_shadow_column(gnqp_local, shadow_ptr, c_shadow,
-                                  input_size_s);
+            seed_shadow_column(gnqp_local, shadow_ptr, c, input_size_s);
 
                if constexpr (detail::qfunc_uses_scratch_v<qfunc_t>)
                {
@@ -296,20 +265,16 @@ struct DerivativeSetup
                shadow_ptr = shadow_xq.GetBlock(s.value).ReadWrite();
                real_t *cache_d = qp_cache.Write();
 
-               // Write yq into the cache column
-               const int col = c_offset + c_shadow;
+            // Write yq into the cache column.
                // The blocks of yq are contiguous so we can sync and
                // pass the contiguous data to the cache writer.
                yq.SyncFromBlocks();
                store_cache_columns(
-                  gnqp_local, num_qp_local, trial_vdim_local,
-                  total_trial_op_dim_local, residual_size_local, out_size,
-                  col, d_entities, yq.Read(), cache_d, shadow_ptr,
-                  c_shadow, input_size_s);
+               gnqp_local, num_qp_local, qp_cache_layout,
+               qp_cache_layout.in_offset[s] + c, d_entities,
+               yq.Read(), cache_d, shadow_ptr, c, input_size_s);
             }
-            c_offset += input_size_s;
          });
-      }
    }
 
    /// The point arrays of the inputs of the global q-function, from xq.
@@ -356,15 +321,6 @@ struct DerivativeSetup
    mutable std::array<Vector, ninputs> dual_input_storage;
    mutable std::array<Vector, noutputs> dual_output_storage;
    bool buffers_ready = false;
-
-   int total_out_size_on_qp = 0;
-   int trial_vdim = 0;
-   int total_trial_op_dim = 0;
-   int residual_size_on_qp = 0;
-
-   std::array<int, noutputs> out_size {};
-   std::array<int, ninputs>  input_size_on_qp_arr {};
-   std::array<bool, ninputs> activity_map {};
 };
 
 } // namespace mfem::future::GlobalQFImpl

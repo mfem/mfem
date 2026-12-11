@@ -254,8 +254,9 @@ struct GlobalQFBackend
       size_t qp_cache_slot)
    {
       return GlobalQFImpl::DerivativeSetup<
-             derivative_id, detail::global_qfunc_t<qfunc_t>, inputs_t,
-             outputs_t, entity_t>(ctx, qfunc, inputs, outputs, qp_cache_slot);
+             derivative_id, detail::global_qfunc_t<qfunc_t>,
+             detail::LocalQFShapeFunctionFor<qfunc_t>, inputs_t, outputs_t,
+             entity_t>(ctx, qfunc, inputs, outputs, qp_cache_slot);
    }
 
    template<
@@ -316,15 +317,17 @@ struct GlobalQFBackend
       typename outputs_t>
    auto static MakeDerivativeAssemble(
       const IntegratorContext<entity_t> &ctx,
-      const qfunc_t &qfunc,
+      const qfunc_t & /*qfunc*/,
       inputs_t inputs,
       outputs_t outputs,
       size_t qp_cache_slot,
       std::shared_ptr<const OutputFieldGroups<outputs_t>> output_groups)
    {
       return LocalQFImpl::DerivativeAssemble<
-             derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>(
-                ctx, qfunc, inputs, outputs, qp_cache_slot, output_groups);
+             derivative_id, detail::LocalQFShapeFunctionFor<qfunc_t>,
+             inputs_t, outputs_t, entity_t>(
+                ctx, detail::LocalQFShapeFunctionFor<qfunc_t> {}, inputs,
+                outputs, qp_cache_slot, output_groups);
    }
 
    template<
@@ -335,15 +338,17 @@ struct GlobalQFBackend
       typename outputs_t>
    auto static MakeDerivativeAssembleDiagonal(
       const IntegratorContext<entity_t> &ctx,
-      const qfunc_t &qfunc,
+      const qfunc_t & /*qfunc*/,
       inputs_t inputs,
       outputs_t outputs,
       size_t qp_cache_slot,
       std::shared_ptr<const OutputFieldGroups<outputs_t>> output_groups)
    {
       return LocalQFImpl::DerivativeAssembleDiagonal<
-             derivative_id, qfunc_t, inputs_t, outputs_t, entity_t>(
-                ctx, qfunc, inputs, outputs, qp_cache_slot, output_groups);
+             derivative_id, detail::LocalQFShapeFunctionFor<qfunc_t>,
+             inputs_t, outputs_t, entity_t>(
+                ctx, detail::LocalQFShapeFunctionFor<qfunc_t> {}, inputs,
+                outputs, qp_cache_slot, output_groups);
    }
 };
 

@@ -111,6 +111,7 @@ struct qf_param_shape
 {
    static constexpr int rank = 0;
    static constexpr std::array<int, 0> extents {};
+   static constexpr int ni = 1, nk = 1; // extent along i and k
 };
 
 template <typename scalar_t, int... Is>
@@ -118,6 +119,8 @@ struct qf_param_shape<tensor<scalar_t, Is...>>
 {
    static constexpr int rank = sizeof...(Is);
    static constexpr std::array<int, sizeof...(Is)> extents {{Is...}};
+   static constexpr int ni = rank > 0 ? extents[0] : 1; ///< extent along i
+   static constexpr int nk = rank > 1 ? extents[1] : 1; ///< extent along k
 };
 
 template <typename scalar_t>
@@ -125,6 +128,7 @@ struct qf_param_shape<tensor<scalar_t>>
 {
    static constexpr int rank = 0;
    static constexpr std::array<int, 0> extents {};
+   static constexpr int ni = 1, nk = 1;
 };
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1008,79 +1012,6 @@ MakeFieldMetadata(const IntegratorContext<entity_t> &ctx, fops_t &fops,
 }
 
 
-/// Column of the derivative qp cache that holds the response to component
-/// (j, m) of a dependent input: vdim index j, operator index m.
-MFEM_HOST_DEVICE inline int derivative_cache_col(const int c_offset,
-                                                 const int vdim,
-                                                 const int j,
-                                                 const int m)
-{
-   return c_offset + j + vdim * m;
-}
-
-///////////////////////////////////////////////////////////////////////////////
-/// Per-output FOP layout metadata (shared by derivative setup / apply kernels).
-
-template<typename outputs_t>
-constexpr auto compute_out_qp_size(const outputs_t &outs)
-{
-   constexpr std::size_t n_outputs = tuple_size<outputs_t>::value;
-   std::array<int, n_outputs> sizes{};
-   for_constexpr<n_outputs>([&](auto o) { sizes[o] = get<o>(outs).size_on_qp; });
-   return sizes;
-}
-
-template<typename outputs_t>
-constexpr auto compute_out_op_dim(const outputs_t &outs)
-{
-   constexpr std::size_t n_outputs = tuple_size<outputs_t>::value;
-   std::array<int, n_outputs> op{};
-   for_constexpr<n_outputs>([&](auto o)
-   {
-      op[o] = get<o>(outs).size_on_qp / get<o>(outs).vdim;
-   });
-   return op;
-}
-
-template<std::size_t N>
-constexpr std::array<int, N> compute_out_offsets(
-   const std::array<int, N> &vdim,
-   const std::array<int, N> &op_dim)
-{
-   std::array<int, N> offsets{};
-   offsets[0] = 0;
-   for (std::size_t o = 1; o < N; o++)
-   {
-      offsets[o] = offsets[o - 1] + vdim[o - 1] * op_dim[o - 1];
-   }
-   return offsets;
-}
-
-template<std::size_t N>
-constexpr std::array<int, N> compute_out_flat_offsets(
-   const std::array<int, N> &vdim,
-   const std::array<int, N> &op_dim,
-   const int num_qp)
-{
-   std::array<int, N> offsets{};
-   offsets[0] = 0;
-   for (std::size_t o = 1; o < N; o++)
-   {
-      offsets[o] = offsets[o - 1] + vdim[o - 1] * op_dim[o - 1] * num_qp;
-   }
-   return offsets;
-}
-
-template<typename inputs_t>
-const auto compute_input_is_dependent(const inputs_t &ins, int deriv_id)
-{
-   auto dependency_map = make_dependency_map(ins);
-   auto it = dependency_map.find(deriv_id);
-   MFEM_ASSERT(it != dependency_map.end(),
-               "Derivative ID not found in dependency map");
-   return it->second;
-}
-
 template<typename inputs_t>
 constexpr int compute_trial_vdim(const inputs_t &ins, int deriv_id)
 {
@@ -1091,21 +1022,6 @@ constexpr int compute_trial_vdim(const inputs_t &ins, int deriv_id)
       if (get<i>(ins).GetFieldId() == deriv_id) { v = get<i>(ins).vdim; }
    });
    return v;
-}
-
-template<typename inputs_t>
-constexpr int compute_total_trial_op_dim(
-   const inputs_t &ins,
-   const std::array<bool, tuple_size<inputs_t>::value> &dep,
-   const std::array<int, tuple_size<inputs_t>::value> &size_on_qp)
-{
-   constexpr std::size_t n_inputs = tuple_size<inputs_t>::value;
-   int total = 0;
-   for_constexpr<n_inputs>([&](auto i)
-   {
-      if (dep[i]) { total += size_on_qp[i] / get<i>(ins).vdim; }
-   });
-   return total;
 }
 
 template<typename entity_t>
@@ -1268,135 +1184,110 @@ inline int compute_kernel_thread_1d(
    return t1d;
 }
 
-/// Compile-time layout of the derivative qp cache.
-/// A cache row holds one output component, and its columns hold the
-/// components of the inputs that depend on @a derivative_id.
-/// Unifies some utils and makes sure Setup/Apply/ApplyTranspose use
-/// the same cache contract.
-template<int derivative_id,
-         typename qfunc_t,
-         typename inputs_t,
-         typename outputs_t>
+/// Layout of the derivative qp cache at one point: row out_offset[o] + r holds
+/// the component r = i + out_vdim[o] * k of output o, column in_offset[s] + c
+/// the component c = i + in_vdim[s] * k of dependent input s, at
+/// row * cols + col.
+template <std::size_t n_inputs, std::size_t n_outputs>
 struct QpCacheLayout
 {
-   static constexpr std::size_t n_inputs = tuple_size<inputs_t>::value;
-   static constexpr std::size_t n_outputs = tuple_size<outputs_t>::value;
+   int rows = 0; ///< components of the outputs
+   int cols = 0; ///< components of the dependent inputs, the row width
+   std::array<int, n_inputs> in_offset {}; ///< first column of each input
+   std::array<int, n_inputs> in_size {};   ///< its components, 0 if inactive
+   std::array<int, n_inputs> in_vdim {};   ///< their extent along i
+   std::array<int, n_inputs> in_op_dim {}; ///< their extent along k
+   int total_in_op_dim = 0; ///< in_op_dim summed over the inputs
+   std::array<int, n_outputs> out_offset {}; ///< first row of each output
+   std::array<int, n_outputs> out_size {};   ///< its components
+   std::array<int, n_outputs> out_vdim {};   ///< their extent along i
+   std::array<int, n_outputs> out_op_dim {}; ///< their extent along k
 
-   template <std::size_t slot>
-   static constexpr int ParamRank()
+   constexpr void AddInput(const std::size_t s, const int vdim,
+                           const int op_dim)
    {
-      using param_t = typename qf_param_slot<qfunc_t, slot>::qf_decay_param_t;
-      return qf_param_shape<param_t>::rank;
+      in_offset[s] = cols; in_vdim[s] = vdim; in_op_dim[s] = op_dim;
+      in_size[s] = vdim * op_dim; cols += in_size[s];
+      total_in_op_dim += op_dim;
    }
 
-   template <std::size_t slot, int dim_idx>
-   static constexpr int ParamExtent()
+   constexpr void AddOutput(const std::size_t o, const int vdim,
+                            const int op_dim)
    {
-      using param_t = typename qf_param_slot<qfunc_t, slot>::qf_decay_param_t;
-      return qf_param_shape<param_t>::extents[dim_idx];
+      out_offset[o] = rows; out_vdim[o] = vdim; out_op_dim[o] = op_dim;
+      out_size[o] = vdim * op_dim; rows += out_size[o];
    }
 
-   template <typename fop_t, std::size_t slot>
-   static constexpr int StaticVDim()
+   /// Size of the cache of one point.
+   MFEM_HOST_DEVICE constexpr int SizeOnQP() const { return rows * cols; }
+};
+
+/// Extents (vdim, op_dim) in the qp cache of the q-function parameter
+/// @a param_t of the field operator @a fop_t; a rank 1 Gradient is (1, n).
+template <typename fop_t, typename param_t>
+constexpr std::array<int, 2> QpCacheExtents()
    {
-      constexpr int rank = ParamRank<slot>();
-      if constexpr (is_gradient_fop_v<fop_t>)
+   using shape = qf_param_shape<param_t>;
+   if constexpr (is_gradient_fop_v<fop_t> && shape::rank == 1)
+   { return {1, shape::ni}; }
+   else { return {shape::ni, shape::nk}; }
+   }
+
+/// QpCacheLayout of the derivative @a derivative_id, known at compile time from
+/// the parameter types of qfunc_t.
+template <int derivative_id, typename qfunc_t, typename inputs_t,
+          typename outputs_t>
+constexpr auto MakeStaticQpCacheLayout()
+   {
+   constexpr std::size_t n_inputs = tuple_size<inputs_t>::value;
+   constexpr std::size_t n_outputs = tuple_size<outputs_t>::value;
+   QpCacheLayout<n_inputs, n_outputs> layout;
+   for_constexpr_host<n_inputs>([&](auto sc)
       {
-         if constexpr (rank <= 1) { return 1; }
-         else { return ParamExtent<slot, 0>(); }
-      }
-      else
-      {
-         if constexpr (rank == 0) { return 1; }
-         else { return ParamExtent<slot, 0>(); }
-      }
-   }
-
-   template <typename fop_t, std::size_t slot>
-   static constexpr int StaticOpDim()
-   {
-      constexpr int rank = ParamRank<slot>();
-      if constexpr (is_gradient_fop_v<fop_t>)
-      {
-         if constexpr (rank == 0) { return 1; }
-         else if constexpr (rank == 1) { return ParamExtent<slot, 0>(); }
-         else { return ParamExtent<slot, 1>(); }
-      }
-      else
-      {
-         if constexpr (rank <= 1) { return 1; }
-         else { return ParamExtent<slot, 1>(); }
-      }
-   }
-
-   /// Which inputs depend on the derivative, see StaticInputDep().
-   static constexpr auto input_activity =
-      detail::make_activity_map<static_cast<std::size_t>(derivative_id)>(
-   inputs_t {});
-
-   template <std::size_t input_slot>
-   static constexpr bool StaticInputDep()
-   {
-      using fop_t = tuple_element_t<input_slot, inputs_t>;
-      return fop_t::GetFieldId() == derivative_id;
-   }
-
-   template <std::size_t input_slot>
-   static constexpr int StaticInputComponents()
-   {
-      using fop_t = tuple_element_t<input_slot, inputs_t>;
-      return StaticVDim<fop_t, input_slot>() * StaticOpDim<fop_t, input_slot>();
-   }
-
-   /// Components of the dependent inputs before @a input_slot, i.e. where the
-   /// columns of that input start in a derivative cache row.
-   template <std::size_t input_slot>
-   static constexpr int StaticInputCacheOffset()
-   {
-      int offset = 0;
-      for_constexpr<input_slot>([&](auto sc)
-      {
-         constexpr size_t s = sc.value;
-         if constexpr (StaticInputDep<s>())
+      constexpr std::size_t s = sc.value;
+      using fop_t = tuple_element_t<s, inputs_t>;
+      if constexpr (fop_t::GetFieldId() == derivative_id)
          {
-            offset += StaticInputComponents<s>();
+         using param_t = typename qf_param_slot<qfunc_t, s>::qf_decay_param_t;
+         constexpr auto ext = QpCacheExtents<fop_t, param_t>();
+         layout.AddInput(s, ext[0], ext[1]);
          }
       });
-      return offset;
+   for_constexpr_host<n_outputs>([&](auto oc)
+   {
+      constexpr std::size_t o = oc.value;
+      using fop_t = tuple_element_t<o, outputs_t>;
+      using param_t =
+         typename qf_param_slot<qfunc_t, n_inputs + o>::qf_decay_param_t;
+      constexpr auto ext = QpCacheExtents<fop_t, param_t>();
+      layout.AddOutput(o, ext[0], ext[1]);
+   });
+   return layout;
    }
 
-   /// Width of a derivative cache row
-   static constexpr int StaticCacheColumns()
+/// Checks the sizes of the field operators @a inputs and @a outputs, set at
+/// registration, against @a layout, from the q-function types.
+template <std::size_t n_inputs, std::size_t n_outputs, typename inputs_t,
+          typename outputs_t>
+void VerifyQpCacheLayout(const QpCacheLayout<n_inputs, n_outputs> &layout,
+                         const inputs_t &inputs, const outputs_t &outputs)
    {
-      return StaticInputCacheOffset<n_inputs>();
-   }
-
-   template <std::size_t output_slot>
-   static constexpr int StaticOutputVDim()
+   for_constexpr_host<n_inputs>([&](auto sc)
    {
-      using fop_t = tuple_element_t<output_slot, outputs_t>;
-      return StaticVDim<fop_t, n_inputs + output_slot>();
-   }
-
-   template <std::size_t output_slot>
-   static constexpr int StaticOutputOpDim()
-   {
-      using fop_t = tuple_element_t<output_slot, outputs_t>;
-      return StaticOpDim<fop_t, n_inputs + output_slot>();
-   }
-
-   template <std::size_t output_slot>
-   static constexpr int StaticOutputOffset()
-   {
-      int offset = 0;
-      for_constexpr<output_slot>([&](auto oc)
+      constexpr std::size_t s = sc.value;
+      MFEM_VERIFY(layout.in_size[s] == 0 ||
+                  layout.in_size[s] == get<s>(inputs).size_on_qp,
+                  "q-function parameter size does not match the field for "
+                  "input " << s);
+   });
+   for_constexpr_host<n_outputs>([&](auto oc)
       {
-         constexpr size_t o = oc.value;
-         offset += StaticOutputVDim<o>() * StaticOutputOpDim<o>();
+      constexpr std::size_t o = oc.value;
+      MFEM_VERIFY(layout.out_size[o] == get<o>(outputs).size_on_qp,
+                  "q-function parameter size does not match the field for "
+                  "output " << o);
       });
-      return offset;
    }
-};
 
 /// Extents along y and z of @a n points per axis on an entity of dimension
 /// @a DIM: @a n inside the entity dimension, 1 beyond it.

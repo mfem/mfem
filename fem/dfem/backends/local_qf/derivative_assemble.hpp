@@ -106,7 +106,7 @@ map_quadrature_data_to_fields(DeviceTensor<2, real_t> &y,
    {
       const auto [q1d, unused, d1d] = B.GetShape();
       MFEM_CONTRACT_VAR(unused);
-      const int test_dim = output.size_on_qp / vdim;
+      const int test_dim = output.op_dim;
       MFEM_CONTRACT_VAR(test_dim);
       const int f_vdim = f_slab ? 1 : vdim;
 
@@ -176,7 +176,7 @@ map_quadrature_data_to_fields(DeviceTensor<2, real_t> &y,
    {
       const auto [q1d, unused, d1d] = G.GetShape();
       MFEM_CONTRACT_VAR(unused);
-      const int test_dim = output.size_on_qp / vdim;
+      const int test_dim = output.op_dim;
       const int f_vdim = f_slab ? 1 : vdim;
 
       if constexpr (DIM == 1)
@@ -332,7 +332,7 @@ void assemble_element_mat_sumfact(
 
    // qpdc shape: (nq, trial_vdim, total_trial_op_dim, output_size_on_qp, ne),
    // where output_size_on_qp spans every output FieldOperator (multi-output mode).
-   // The columns are vdim fastest, see derivative_cache_col. The rows of one
+   // The columns are vdim fastest, see QpCacheLayout. The rows of one
    // output start at @a row_offset and are laid out as i + test_vdim * k,
    // matching how DerivativeSetup writes the cache.
    const int trial_vdim = qpdc.GetShape()[1];
@@ -617,7 +617,6 @@ class DerivativeAssemble
    const std::vector<const DofToQuad *> dtqs;
    const std::array<DofToQuadMap, n_inputs> input_dtq_maps;
    const std::array<DofToQuadMap, n_outputs> output_dtq_maps;
-   const std::array<bool, n_inputs> input_is_dependent;
 
    /// Tile size the kernel must be built at: the shared B/G arrays are square
    /// [MQ1][MQ1] but hold a q1d x d1d matrix, so MQ1 must cover both extents.
@@ -632,10 +631,8 @@ class DerivativeAssemble
    /// Per-output row geometry of the quadrature point cache. DerivativeSetup
    /// lays that cache out over every output FieldOperator, so reading it needs
    /// all of them.
-   const std::array<int, n_outputs> out_vdim;
-   const std::array<int, n_outputs> out_op_dim;
-   const std::array<int, n_outputs> out_offsets;
-   const int output_size_on_qp;
+   static constexpr auto qp_cache_layout =
+      MakeStaticQpCacheLayout<derivative_id, qfunc_t, inputs_t, outputs_t>();
    /// Output operators grouped by field in first-appearance order. Descriptor
    /// indices map those local groups back to the ordering of ctx.outfds.
    const std::shared_ptr<const OutputFieldGroups<outputs_t>> output_groups;
@@ -645,7 +642,6 @@ class DerivativeAssemble
    const int num_trial_dof;
    const int dim, ne, nq, q1d;
    const int num_trial_dof_1d;
-   const int total_trial_op_dim;
    mutable Vector inputs_trial_op_dim;
 public:
    DerivativeAssemble() = delete;
@@ -693,7 +689,6 @@ public:
                       create_union_field_map_for_dtq(ctx_in, outputs),
                       ctx_in.unionfds,
                       ctx_in.ir)),
-   input_is_dependent(compute_input_is_dependent(inputs, derivative_id)),
    trial_field_uf(find_union_field_index(ctx_in, derivative_id)),
    trial_fes(
       [&]() -> const ParFiniteElementSpace *
@@ -706,16 +701,6 @@ public:
       const auto *fes = std::get_if<const ParFiniteElementSpace *>(
          &ctx_in.unionfds[trial_field_uf].data);
       return fes ? *fes : nullptr;
-   }()),
-   out_vdim(get_vdim(outputs)),
-   out_op_dim(compute_out_op_dim(outputs)),
-   out_offsets(compute_out_offsets(out_vdim, out_op_dim)),
-   output_size_on_qp(
-      [&]
-   {
-      int s = 0;
-      for_constexpr_host<n_outputs>([&](auto o) { s += get<o>(outputs).size_on_qp; });
-      return s;
    }()),
    output_groups(std::move(output_groups_in)),
    group_assemblable(
@@ -751,7 +736,7 @@ public:
       {
          if (get<i>(inputs).GetFieldId() == derivative_id)
          {
-            top = get<i>(inputs).size_on_qp / get<i>(inputs).vdim;
+            top = get<i>(inputs).op_dim;
          }
       });
       return top;
@@ -760,16 +745,10 @@ public:
                  EntityTraits<entity_t>::TypicalFE(*trial_fes)->GetDof() : 0),
    dim(GetEntityDimension<entity_t>(ctx_in.mesh)), ne(ctx_in.nentities),
    nq(ctx_in.ir.GetNPoints()), q1d(tensor_1d_size(nq, dim)),
-   num_trial_dof_1d(tensor_1d_size(num_trial_dof, dim)), total_trial_op_dim(
-      [&]
-   {
-      const auto in_qp_sizes =
-      get_input_size_on_qp(inputs, std::make_index_sequence<n_inputs>{});
-      return compute_total_trial_op_dim(
-         inputs, input_is_dependent, in_qp_sizes);
-   }()),
+   num_trial_dof_1d(tensor_1d_size(num_trial_dof, dim)),
    inputs_trial_op_dim()
    {
+      VerifyQpCacheLayout(qp_cache_layout, inputs, outputs);
       MFEM_ASSERT(nfields <= ctx.unionfds.size(),
                   "LocalQFBackend: the q-function uses more fields than the "
                   "operator has");
@@ -778,7 +757,7 @@ public:
 
       MFEM_ASSERT(trial_vdim > 0,
                   "LocalQFBackend: could not determine trial vdim");
-      MFEM_ASSERT(total_trial_op_dim > 0,
+      MFEM_ASSERT(qp_cache_layout.cols > 0,
                   "LocalQFBackend: no dependent inputs found");
 
       inputs_trial_op_dim.UseDevice(true);
@@ -787,9 +766,7 @@ public:
       for_constexpr_host<n_inputs>([&](auto i)
       {
          inputs_trial_op_dim_host[i] =
-            input_is_dependent[i]
-            ? get<i>(inputs).size_on_qp / get<i>(inputs).vdim
-            : 0;
+            qp_cache_layout.in_op_dim[i];
       });
    }
 
@@ -868,19 +845,14 @@ public:
                                    outputs,
                                    input_dtq_maps,
                                    output_dtq_maps,
-                                   out_vdim,
-                                   out_op_dim,
-                                   out_offsets,
                                    output_groups->output_to_group,
                                    static_cast<int>(g),
-                                   output_size_on_qp,
                                    inputs_trial_op_dim,
                                    output_groups->test_vdim[g],
                                    output_groups->num_test_dof[g],
                                    num_trial_dof,
                                    num_trial_dof_1d,
                                    trial_vdim,
-                                   total_trial_op_dim,
                                    nq,
                                    ne,
                                    q1d,
@@ -901,19 +873,14 @@ public:
       const outputs_t &outputs,
       const std::array<DofToQuadMap, n_inputs> &input_dtq_maps,
       const std::array<DofToQuadMap, n_outputs> &output_dtq_maps,
-      const std::array<int, n_outputs> &out_vdim,
-      const std::array<int, n_outputs> &out_op_dim,
-      const std::array<int, n_outputs> &out_offsets,
       const std::array<int, n_outputs> &out_group,
       const int group,
-      const int output_size_on_qp,
       const Vector &inputs_trial_op_dim,
       const int test_vdim,
       const int num_test_dof,
       const int num_trial_dof,
       const int num_trial_dof_1d,
       const int trial_vdim,
-      const int total_trial_op_dim,
       const int nq,
       const int ne,
       const int q1d,
@@ -933,7 +900,8 @@ public:
       for_constexpr_host<n_outputs>([&](auto o)
       {
          if (out_group[o] != group) { return; }
-         MFEM_VERIFY(out_op_dim[o] <= DIM,
+         const auto &out = get<o>(outputs);
+         MFEM_VERIFY(out.op_dim <= DIM,
                      "DerivativeAssemble: test_op_dim exceeds spatial DIM");
       });
       if (ctx.marked_entities.Size() == 0) { return; }
@@ -943,8 +911,8 @@ public:
       const auto qpdc = Reshape(qp_cache.Read(),
                                 nq,
                                 trial_vdim,
-                                total_trial_op_dim,
-                                output_size_on_qp,
+                                qp_cache_layout.total_in_op_dim,
+                                qp_cache_layout.rows,
                                 ne);
       const auto itod = Reshape(inputs_trial_op_dim.Read(), n_inputs);
 
@@ -969,9 +937,6 @@ public:
          MFEM_CONTRACT_VAR(outputs);
          MFEM_CONTRACT_VAR(input_dtq_maps);
          MFEM_CONTRACT_VAR(output_dtq_maps);
-         MFEM_CONTRACT_VAR(out_offsets);
-         MFEM_CONTRACT_VAR(out_vdim);
-         MFEM_CONTRACT_VAR(out_op_dim);
          MFEM_CONTRACT_VAR(q1d);
          MFEM_CONTRACT_VAR(num_trial_dof_1d);
 
@@ -1011,6 +976,7 @@ public:
                // The outputs share fhat_storage, so one has to be done with it
                // before the next zeroes it.
                MFEM_SYNC_THREAD;
+               constexpr int offset_o = qp_cache_layout.out_offset[o];
                detail::assemble_element_mat_sumfact<backend_t::DIM,
                       max_q1d_v<backend_t, T_Q1D>>(Ae,
                                                    qpdc,
@@ -1020,9 +986,9 @@ public:
                                                    get<o>(outputs),
                                                    input_dtq_maps,
                                                    output_dtq_maps[o],
-                                                   out_offsets[o],
-                                                   out_vdim[o],
-                                                   out_op_dim[o],
+                                                   offset_o,
+                                                   get<o>(outputs).vdim,
+                                                   get<o>(outputs).op_dim,
                                                    q1d,
                                                    num_trial_dof_1d,
                                                    fhat_storage,

@@ -44,7 +44,10 @@ class DerivativeApply
    static_assert(n_inputs + n_outputs == tuple_size<qf_param_ts>::value,
                  "LocalQF: q-function arity must match inputs + outputs");
 
-   using Layout = QpCacheLayout<derivative_id, qfunc_t, inputs_t, outputs_t>;
+   static constexpr auto qp_cache_layout =
+      MakeStaticQpCacheLayout<derivative_id, qfunc_t, inputs_t, outputs_t>();
+   static constexpr auto input_activity =
+   detail::make_activity_map<derivative_id>(inputs_t {});
 
    const inputs_t inputs;
    const outputs_t outputs;
@@ -53,13 +56,6 @@ class DerivativeApply
    // inputs/outputs: dtq, idx, B, G, d1d, q1d, vdim
    const FieldMetadata<n_inputs> in_data;
    const FieldMetadata<n_outputs> out_data;
-   // Jacobian cache metadata
-   const std::array<bool, n_inputs> input_is_dependent;
-   const std::array<int, n_inputs> input_size_on_qp;
-   const int output_size_on_qp;
-   const int trial_vdim;
-   const int total_trial_op_dim;
-   const int residual_size_on_qp;
    // other constants
    const int dim, ne, nq, q1d;
    FieldDescriptor direction_fd;
@@ -80,21 +76,6 @@ public:
       inputs(inputs), outputs(outputs), ctx(ctx), qp_cache_slot(qp_cache_slot),
       in_data(MakeFieldMetadata(ctx, inputs, ctx.infds)),
       out_data(MakeFieldMetadata(ctx, outputs, ctx.outfds)),
-      input_is_dependent(compute_input_is_dependent(inputs, derivative_id)),
-      input_size_on_qp(
-         get_input_size_on_qp(inputs, std::make_index_sequence<n_inputs> {})),
-                           output_size_on_qp(
-                              [&]
-   {
-      int s = 0;
-      for_constexpr_host<n_outputs>([&](auto o)
-      { s += get<o>(outputs).size_on_qp; });
-      return s;
-   }()),
-   trial_vdim(compute_trial_vdim(inputs, derivative_id)),
-   total_trial_op_dim(compute_total_trial_op_dim(
-                         inputs, input_is_dependent, input_size_on_qp)),
-   residual_size_on_qp(output_size_on_qp * trial_vdim * total_trial_op_dim),
    dim(GetEntityDimension<entity_t>(ctx.mesh)), ne(ctx.nentities),
    nq(ctx.ir.GetNPoints()),
    q1d(tensor_1d_size(nq, dim))
@@ -102,6 +83,7 @@ public:
       MFEM_ASSERT(nfields <= ctx.unionfds.size(),
                   "LocalQFBackend: the q-function uses more fields than the "
                   "operator has");
+      VerifyQpCacheLayout(qp_cache_layout, inputs, outputs);
 
       int direction_field_idx = -1;
       for (size_t uf = 0; uf < nfields; uf++)
@@ -132,13 +114,8 @@ public:
                    qp_cache,
                    // inputs
                    in_data,
-                   input_size_on_qp,
-                   input_is_dependent,
                    // outputs
                    out_data,
-                   trial_vdim,
-                   total_trial_op_dim,
-                   residual_size_on_qp,
                    direction_e,
                    ye,
                    // fallback arguments
@@ -182,40 +159,14 @@ public:
    derivative_apply_callback(const IntegratorContext<entity_t> &ctx,
                              const Vector &qp_cache,
                              const FieldMetadata<n_inputs> &in,
-                             const std::array<int, n_inputs> &in_size_on_qp,
-                             const std::array<bool, n_inputs> &input_dep,
                              const FieldMetadata<n_outputs> &out,
-                             const int trial_vdim,
-                             const int total_trial_op_dim,
-                             const int residual_size_on_qp,
                              const Vector &direction_e,
                              std::vector<Vector *> &ye,
                              // fallback arguments
                              const int q1d)
    {
-      MFEM_CONTRACT_VAR(input_dep);
-      MFEM_CONTRACT_VAR(in_size_on_qp);
-      MFEM_CONTRACT_VAR(trial_vdim);
-      MFEM_CONTRACT_VAR(total_trial_op_dim);
       MFEM_VERIFY(backend_t::DIM == GetEntityDimension<entity_t>(ctx.mesh),
                   "Dimension mismatch");
-
-      // Check that the q-function parameter size matches the field size for each input
-      for_constexpr_host<n_inputs>([&](auto sc)
-      {
-         constexpr size_t s = sc.value;
-         if constexpr (Layout::template StaticInputDep<s>())
-         {
-            MFEM_ASSERT(Layout::template StaticInputComponents<s>() ==
-                        in_size_on_qp[s],
-                        "DerivativeApply: q-function parameter size does not "
-                        "match the field for input " << s);
-         }
-      });
-
-      MFEM_VERIFY(Layout::StaticCacheColumns() ==
-                  trial_vdim * total_trial_op_dim,
-                  "DerivativeApply: derivative cache row width mismatch");
 
       if (ctx.marked_entities.Size() == 0) { return; }
 
@@ -230,12 +181,14 @@ public:
       // DIRECTION (trial): XE_dir for the dependent inputs
       // OUTPUTS: YE, 3(max DIM) + 1(VDIM) + 1(number of elements)
       // --------------------------------------------------
-      const auto in_XE_dir = TangentViews<DIM, inputs_t>(ctx, direction_e, in,
-                                                         input_dep);
+      const auto in_XE_dir = TangentViews<DIM, inputs_t>(
+                                ctx, direction_e, in,
+                                input_activity);
       const auto out_YE = OutputViews<DIM, outputs_t>(ctx, ye, out);
 
+      constexpr int size_on_qp = qp_cache_layout.SizeOnQP();
       auto cache_tensor = DeviceTensor<3, const real_t>(
-                             qp_cache.Read(), nq, residual_size_on_qp, ne);
+                             qp_cache.Read(), nq, size_on_qp, ne);
 
       const int *d_entities = ctx.marked_entities.Read();
 
@@ -262,7 +215,7 @@ public:
          for_constexpr<n_inputs>([&](auto ic)
          {
             constexpr size_t i = ic.value;
-            if constexpr (!Layout::template StaticInputDep<i>()) { return; }
+            if constexpr (qp_cache_layout.in_size[i] == 0) { return; }
             using FOP = tuple_element_t<i, inputs_t>;
             LoadField<backend_t, qfunc_t, i, FOP>(
                smem, e, q1d, in.dtq[i], in_XE_dir[i], get<i>(sargs));
@@ -289,7 +242,7 @@ public:
                   for_constexpr<n_inputs>([&](auto sc)
                   {
                      constexpr size_t s = sc.value;
-                     if constexpr (Layout::template StaticInputDep<s>())
+                     if constexpr (qp_cache_layout.in_size[s] > 0)
                      {
                         using SARG =
                            typename qf_param_slot<qfunc_t, s>::qf_reg_param_t;
@@ -313,10 +266,10 @@ public:
                      using FOP = tuple_element_t<o, outputs_t>;
                      using ARG =
                         typename qf_param_slot<qfunc_t, ao>::qf_reg_param_t;
-                     constexpr int tv = Layout::template StaticOutputVDim<o>();
-                     constexpr int to = Layout::template StaticOutputOpDim<o>();
-                     constexpr int offset_o =
-                        Layout::template StaticOutputOffset<o>();
+                     constexpr int tv = qp_cache_layout.out_vdim[o];
+                     constexpr int to = qp_cache_layout.out_op_dim[o];
+                     constexpr int offset_o = qp_cache_layout.out_offset[o];
+                     constexpr int cols = qp_cache_layout.cols;
 
                      ARG fhat{};
                      MFEM_UNROLL(tv)
@@ -326,20 +279,17 @@ public:
                         for (int k = 0; k < to; k++)
                         {
                            const int row = offset_o + i + tv * k;
-                           const int cache_row =
-                              row * Layout::StaticCacheColumns();
+                           const int cache_row = row * cols;
                            real_t sum = 0.0;
                            for_constexpr<n_inputs>([&](auto sc)
                            {
                               constexpr size_t s = sc.value;
-                              constexpr bool dep_s =
-                                 Layout::template StaticInputDep<s>();
-                              if constexpr (dep_s)
-                              {
                                  constexpr int ncomp_s =
-                                    Layout::template StaticInputComponents<s>();
+                                 qp_cache_layout.in_size[s];
+                              if constexpr (ncomp_s > 0)
+                              {
                                  constexpr int c_offset_s =
-                                    Layout::template StaticInputCacheOffset<s>();
+                                    qp_cache_layout.in_offset[s];
                                  const auto &dvec = get<s>(dvecs);
                                  MFEM_UNROLL(ncomp_s)
                                  for (int c = 0; c < ncomp_s; c++)
