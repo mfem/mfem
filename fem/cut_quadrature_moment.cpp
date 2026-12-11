@@ -1416,11 +1416,11 @@ void MomentFittingIntRules::BasisAD3D(const IntegrationPoint& ip,
             shape(count, 1) = pow(X(0), (real_t)(expo))
                               * pow(X(1), (real_t)(expo2 + 1))
                               * pow(X(2), (real_t)(c - expo - expo2))
-                              / (6. * (real_t)(expo2 + 1));;
+                              / (6. * (real_t)(expo2 + 1));
             shape(count, 2) = pow(X(0), (real_t)(expo))
                               * pow(X(1), (real_t)(expo2))
                               * pow(X(2), (real_t)(c - expo - expo2 + 1))
-                              / (6. * (real_t)(c - expo + expo2 + 1));;
+                              / (6. * (real_t)(c - expo - expo2 + 1));
             count++;
          }
 }

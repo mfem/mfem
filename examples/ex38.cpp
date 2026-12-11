@@ -81,7 +81,8 @@ real_t LevelSet(IntegrationType type, const Vector &point)
          return 1.0 - point*point;
       case IntegrationType::Volumetric3D:
          return 1.0 - std::pow(point(0)/1.5, 2) -
-                std::pow(point(1)/0.75, 2) - std::pow(point(2)/0.5, 2);
+                std::pow((point(1) - 0.2)/0.75, 2) -
+                std::pow(point(2)/0.5, 2);
    }
    return 0.0;
 }
@@ -98,7 +99,8 @@ real_t Integrand(IntegrationType type, const Vector &point)
          return 4.0 - 3.0*point(0)*point(0) +
                 2.0*point(1)*point(1) - point(2)*point(2);
       case IntegrationType::Volumetric2D:
-      case IntegrationType::Volumetric3D: return 1.0;
+         return 1.0;
+      case IntegrationType::Volumetric3D: return point(1);
    }
    return 0.0;
 }
@@ -112,7 +114,7 @@ real_t ExactSurfaceIntegral(IntegrationType type)
       case IntegrationType::Surface2D:    return 2.0*pi;
       case IntegrationType::Volumetric2D: return 7.26633616541076;
       case IntegrationType::Surface3D:    return 40.0*pi/3.0;
-      case IntegrationType::Volumetric3D: return 9.90182151329315;
+      case IntegrationType::Volumetric3D: return 0.2*9.90182151329315;
    }
    return 0.0;
 }
@@ -124,7 +126,8 @@ real_t ExactVolumeIntegral(IntegrationType type)
    {
       return std::pow(0.55, 3)/3.0;
    }
-   return type == IntegrationType::Volumetric2D ? 9.0*pi/8.0 : 3.0*pi/4.0;
+   return type == IntegrationType::Volumetric2D ?
+          9.0*pi/8.0 : 3.0*pi/20.0;
 }
 
 // Supply element-specific cut rules to MFEM's standard domain integrator.

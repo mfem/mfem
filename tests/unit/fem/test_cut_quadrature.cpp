@@ -375,6 +375,25 @@ TEST_CASE("Moment cut quadrature reproduces polynomial moments",
                                  output).Succeeded());
       REQUIRE(Measure(output.rule) == MFEM_Approx(0.45).margin(2e-10));
    }
+
+   FunctionLevelSet y_plane(
+      Geometry::CUBE,
+   [](const IntegrationPoint &point) { return 0.55 - point.y; },
+   [](const IntegrationPoint &, Vector &gradient)
+   {
+      gradient = 0.;
+      gradient(1) = -1.;
+   });
+   for (bool surface : {false, true})
+   {
+      const auto domain = surface ? CutDomain::Surface(y_plane) :
+                          CutDomain::Positive(y_plane);
+      report = generator.Generate(Geometry::CUBE, domain, 1, output);
+      INFO(report.message);
+      REQUIRE(report.Succeeded());
+      REQUIRE(MonomialMoment(output.rule, 0, 1) ==
+              MFEM_Approx(surface ? 0.55 : 0.55*0.55/2).margin(2e-10));
+   }
 }
 
 TEST_CASE("Moment cut quadrature detects sampled zero level sets",
