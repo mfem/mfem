@@ -5,9 +5,11 @@
 // Sample runs:  ex8 -m ../data/square-disc.mesh
 //               ex8 -m ../data/star.mesh
 //               ex8 -m ../data/star-mixed.mesh
+//               ex8 -m ../data/amr-quad.mesh
 //               ex8 -m ../data/escher.mesh
 //               ex8 -m ../data/fichera.mesh
 //               ex8 -m ../data/fichera-mixed.mesh
+//               ex8 -m ../data/fichera-amr.mesh
 //               ex8 -m ../data/square-disc-p2.vtk
 //               ex8 -m ../data/square-disc-p3.mesh
 //               ex8 -m ../data/star-surf.mesh -o 2
@@ -115,8 +117,8 @@ int main(int argc, char *argv[])
    //    and rhs.
    enum {x0_var, xhat_var, NVAR};
 
-   int s0 = x0_space->GetVSize();
-   int s1 = xhat_space->GetVSize();
+   int s0 = x0_space->GetTrueVSize();
+   int s1 = xhat_space->GetTrueVSize();
    int s_test = test_space->GetVSize();
 
    Array<int> offsets(NVAR+1);
@@ -153,17 +155,20 @@ int main(int argc, char *argv[])
    //    and the stiffness matrix on the continuous trial space, S0.
    Array<int> ess_bdr(mesh->bdr_attributes.Max());
    ess_bdr = 1;
+   Array<int> ess_tdof_list, empty_list;
+   x0_space->GetEssentialTrueDofs(ess_bdr, ess_tdof_list);
+
+   SparseMatrix matB0, matBhat, matS0;
 
    MixedBilinearForm *B0 = new MixedBilinearForm(x0_space,test_space);
    B0->AddDomainIntegrator(new DiffusionIntegrator(one));
    B0->Assemble();
-   B0->EliminateTrialEssentialBC(ess_bdr, x.GetBlock(x0_var), F);
-   B0->Finalize();
+   B0->FormRectangularSystemMatrix(ess_tdof_list, empty_list, matB0);
 
    MixedBilinearForm *Bhat = new MixedBilinearForm(xhat_space,test_space);
    Bhat->AddTraceFaceIntegrator(new TraceJumpIntegrator());
    Bhat->Assemble();
-   Bhat->Finalize();
+   Bhat->FormRectangularSystemMatrix(empty_list, empty_list, matBhat);
 
    BilinearForm *Sinv = new BilinearForm(test_space);
    SumIntegrator *Sum = new SumIntegrator;
@@ -172,17 +177,12 @@ int main(int argc, char *argv[])
    Sinv->AddDomainIntegrator(new InverseIntegrator(Sum));
    Sinv->Assemble();
    Sinv->Finalize();
+   SparseMatrix &matSinv = Sinv->SpMat();
 
    BilinearForm *S0 = new BilinearForm(x0_space);
    S0->AddDomainIntegrator(new DiffusionIntegrator(one));
    S0->Assemble();
-   S0->EliminateEssentialBC(ess_bdr);
-   S0->Finalize();
-
-   SparseMatrix &matB0   = B0->SpMat();
-   SparseMatrix &matBhat = Bhat->SpMat();
-   SparseMatrix &matSinv = Sinv->SpMat();
-   SparseMatrix &matS0   = S0->SpMat();
+   S0->FormSystemMatrix(ess_tdof_list, matS0);
 
    // 8. Set up the 1x2 block Least Squares DPG operator, B = [B0  Bhat],
    //    the normal equation operator, A = B^t Sinv B, and
@@ -245,7 +245,8 @@ int main(int argc, char *argv[])
    }
 
    GridFunction x0;
-   x0.MakeRef(x0_space, x.GetBlock(x0_var), 0);
+   x0.MakeTRef(x0_space, x.GetBlock(x0_var), 0);
+   x0.SetFromTrueVector();
 
    // 11. Save the refined mesh and the solution. This output can be viewed
    //     later using GLVis: "glvis -m refined.mesh -g sol.gf".
