@@ -1514,17 +1514,20 @@ void MomentFittingIntRules::GetVolumeIntegrationRule(ElementTransformation& Tr,
       Clear();
       InitVolume(Order, Tr);
    }
-   else if (sir == NULL)
+   else if (sir == NULL || sir->GetOrder() - 1 != ir.GetOrder())
    {
-      Order++;
-      GetSurfaceIntegrationRule(Tr, SIR);
-      Order--;
-   }
-   else if (sir->GetOrder() - 1 != ir.GetOrder())
-   {
-      Order++;
-      GetSurfaceIntegrationRule(Tr, SIR);
-      Order--;
+      if (fixed_points)
+      {
+         MomentFittingIntRules surface_rules(
+            Order + 1, level_set, level_set_sign);
+         surface_rules.GetSurfaceIntegrationRule(Tr, SIR);
+      }
+      else
+      {
+         Order++;
+         GetSurfaceIntegrationRule(Tr, SIR);
+         Order--;
+      }
    }
    else { SIR = *sir; }
 
