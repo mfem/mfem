@@ -13,13 +13,16 @@
 #include "lapack.hpp"
 #include "../general/annotation.hpp"
 #include "../general/forall.hpp"
+#include "../general/reducers.hpp"
 #include "../general/globals.hpp"
 #include "../fem/bilinearform.hpp"
 #include <iostream>
 #include <iomanip>
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <set>
+#include <typeinfo>
 
 namespace mfem
 {
@@ -1131,17 +1134,126 @@ inline void Update(Vector &x, int k, DenseMatrix &h, Vector &s,
    }
 }
 
+namespace
+{
+// Column j contains only rows 0,...,j+1. Allocate columns as Arnoldi reaches
+// them, rather than allocating/zeroing a (kdim+1)-by-kdim dense matrix.
+class GMRESHessenberg
+{
+   std::vector<real_t> data_;
+
+public:
+   void EnsureColumn(int j)
+   {
+      const size_t count = size_t(j+1)*(j+4)/2;
+      if (count > data_.size()) { data_.resize(count); }
+   }
+
+   real_t &operator()(int i, int j)
+   {
+      return data_[size_t(j)*(j+3)/2 + i];
+   }
+
+   real_t operator()(int i, int j) const
+   {
+      return data_[size_t(j)*(j+3)/2 + i];
+   }
+};
+
+void UpdateGMRES(Vector &x, int k, const GMRESHessenberg &h,
+                 const Array<real_t> &s, const Array<Vector *> &v)
+{
+   MFEM_PERF_SCOPE("GMRES::Update");
+   Vector y(k+1);
+   std::copy_n(s.HostRead(), k+1, y.HostWrite());
+   for (int i = k; i >= 0; i--)
+   {
+      y(i) /= h(i,i);
+      for (int j = i-1; j >= 0; j--) { y(j) -= h(j,i)*y(i); }
+   }
+
+   if (!Device::Allows(Backend::CUDA | Backend::HIP |
+                       Backend::RAJA_CUDA | Backend::RAJA_HIP))
+   {
+      for (int j = 0; j <= k; j++) { x.Add(y(j), *v[j]); }
+      return;
+   }
+
+   // Keep the accumulation order of the separate axpy kernels, but read/write
+   // each solution entry once and launch just one kernel. Only the active
+   // coefficients and device pointers are staged, never the basis vector data.
+   Array<const real_t *> pointers(k+1);
+   auto h_pointers = pointers.HostWrite();
+   for (int j = 0; j <= k; j++) { h_pointers[j] = v[j]->Read(); }
+   const auto d_pointers = pointers.Read();
+   const auto d_y = y.Read();
+   auto d_x = x.ReadWrite();
+   mfem::forall(x.Size(), [=] MFEM_HOST_DEVICE (int i)
+   {
+      real_t value = d_x[i];
+      for (int j = 0; j <= k; j++)
+      {
+         if (d_y[j] != 0.0) { value += d_y[j]*d_pointers[j][i]; }
+      }
+      d_x[i] = value;
+   });
+}
+}
+
 void GMRESSolver::Mult(const Vector &b, Vector &x) const
 {
+   MFEM_PERF_SCOPE("GMRES::Mult");
    // Generalized Minimum Residual method following the algorithm
    // on p. 20 of the SIAM Templates book.
 
-   int n = width;
-
-   DenseMatrix H(m+1, m);
-   Vector s(m+1), cs(m+1), sn(m+1);
-   Vector r(n), w(n), x_monitor;
+   MFEM_VERIFY(m > 0, "GMRES restart dimension must be positive");
+   const int n = width;
+   GMRESHessenberg H;
+   Array<real_t> s, cs, sn;
+   Vector r(n), w(n);
+   Vector monitor_workspace;
+   Vector &x_monitor = ControllerRequiresUpdate() ? monitor_workspace : x;
+   std::deque<Vector> basis;
    Array<Vector *> v;
+   Array<real_t> reduction_workspace;
+
+   // Preserve modified Gram-Schmidt's scalar reductions and their order. Fuse
+   // the previous projection update with the next dot (or the final norm).
+   // Custom inner products, derived solvers (which may override virtual Dot),
+   // and non-CUDA/HIP backends retain the original path.
+   const bool fuse_add_dot = !dot_oper &&
+                            typeid(*this) == typeid(GMRESSolver) &&
+                            Device::Allows(Backend::CUDA | Backend::HIP |
+                                           Backend::RAJA_CUDA | Backend::RAJA_HIP);
+   const auto add_dot = [&](real_t a, const Vector &previous,
+                            const Vector &next)
+   {
+      if (!fuse_add_dot)
+      {
+         w.Add(a, previous);
+         return Dot(w, next);
+      }
+      auto d_w = w.ReadWrite();
+      const auto d_previous = previous.Read();
+      const auto d_next = next.Read();
+      real_t value = 0.0;
+      reduce(n, value, [=] MFEM_HOST_DEVICE (int i, real_t &sum)
+      {
+         if (a != 0.0) { d_w[i] += a*d_previous[i]; }
+         sum += d_w[i]*d_next[i];
+      }, SumReducer<real_t>{}, true, reduction_workspace);
+#ifdef MFEM_USE_MPI
+      const MPI_Comm reduction_comm = GetComm();
+      if (reduction_comm != MPI_COMM_NULL)
+      {
+         real_t global_value;
+         MPI_Allreduce(&value, &global_value, 1, MFEM_MPI_REAL_T, MPI_SUM,
+                       reduction_comm);
+         return global_value;
+      }
+#endif
+      return value;
+   };
 
    b.UseDevice(true);
    x.UseDevice(true);
@@ -1152,10 +1264,6 @@ void GMRESSolver::Mult(const Vector &b, Vector &x) const
    {
       x_monitor.SetSize(n);
       x_monitor.UseDevice(true);
-   }
-   else
-   {
-      x_monitor.MakeRef(x, 0, n);
    }
 
    int i, j, k;
@@ -1214,62 +1322,87 @@ void GMRESSolver::Mult(const Vector &b, Vector &x) const
                 << (print_options.first_and_last ? " ...\n" : "\n");
    }
 
-   v.SetSize(m+1, NULL);
+   // Deque entries stay at stable addresses as the basis grows. All metadata
+   // and scalar workspace grow only to the iterations actually reached.
+   v.Append(nullptr);
 
    for (j = 1; j <= max_iter; )
    {
       if (v[0] == NULL)
       {
-         v[0] = new Vector(n);
-         v[0]->UseDevice(true);
+         basis.emplace_back();
+         v[0] = &basis[0];
       }
+      v[0]->SetSize(n);
+      v[0]->UseDevice(true);
       v[0]->Set(1.0/beta, r);
-      s = 0.0; s(0) = beta;
+      s.SetSize(1);
+      s[0] = beta;
 
       for (i = 0; i < m && j <= max_iter; i++, j++)
       {
+         H.EnsureColumn(i);
+         s.SetSize(i+2);
+         s[i+1] = 0.0;
+         cs.SetSize(i+1);
+         sn.SetSize(i+1);
+         if (v.Size() == i+1) { v.Append(nullptr); }
          if (prec)
          {
-            oper->Mult(*v[i], r);
-            prec->Mult(r, w);        // w = M A v[i]
+            {
+               MFEM_PERF_SCOPE("GMRES::OperatorMult");
+               oper->Mult(*v[i], r);
+            }
+            {
+               MFEM_PERF_SCOPE("GMRES::PreconditionerMult");
+               prec->Mult(r, w);        // w = M A v[i]
+            }
          }
          else
          {
             oper->Mult(*v[i], w);
          }
 
-         for (k = 0; k <= i; k++)
          {
-            H(k,i) = Dot(w, *v[k]);  // H(k,i) = w * v[k]
-            w.Add(-H(k,i), *v[k]);   // w -= H(k,i) * v[k]
+            MFEM_PERF_SCOPE("GMRES::Orthogonalize");
+            H(0,i) = Dot(w, *v[0]);
+            for (k = 0; k < i; k++)
+            {
+               H(k+1,i) = add_dot(-H(k,i), *v[k], *v[k+1]);
+            }
+            H(i+1,i) = sqrt(add_dot(-H(i,i), *v[i], w));
          }
-
-         H(i+1,i) = Norm(w);           // H(i+1,i) = ||w||
          MFEM_VERIFY(IsFinite(H(i+1,i)), "Norm(w) = " << H(i+1,i));
-         if (v[i+1] == NULL) { v[i+1] = new Vector(n); }
+         if (v[i+1] == NULL)
+         {
+            basis.emplace_back();
+            v[i+1] = &basis[i+1];
+         }
+         v[i+1]->SetSize(n);
+         v[i+1]->UseDevice(true);
          v[i+1]->Set(1.0/H(i+1,i), w); // v[i+1] = w / H(i+1,i)
 
          for (k = 0; k < i; k++)
          {
-            ApplyPlaneRotation(H(k,i), H(k+1,i), cs(k), sn(k));
+            ApplyPlaneRotation(H(k,i), H(k+1,i), cs[k], sn[k]);
          }
 
-         GeneratePlaneRotation(H(i,i), H(i+1,i), cs(i), sn(i));
-         ApplyPlaneRotation(H(i,i), H(i+1,i), cs(i), sn(i));
-         ApplyPlaneRotation(s(i), s(i+1), cs(i), sn(i));
+         GeneratePlaneRotation(H(i,i), H(i+1,i), cs[i], sn[i]);
+         ApplyPlaneRotation(H(i,i), H(i+1,i), cs[i], sn[i]);
+         ApplyPlaneRotation(s[i], s[i+1], cs[i], sn[i]);
 
-         const real_t resid = fabs(s(i+1));
+         const real_t resid = fabs(s[i+1]);
          MFEM_VERIFY(IsFinite(resid), "resid = " << resid);
 
          if (ControllerRequiresUpdate())
          {
             x_monitor = x;
-            Update(x_monitor, i, H, s, v);
+            UpdateGMRES(x_monitor, i, H, s, v);
          }
 
          if (Monitor(j, resid, r, x_monitor) || resid <= final_norm)
          {
-            Update(x, i, H, s, v);
+            UpdateGMRES(x, i, H, s, v);
             final_norm = resid;
             final_iter = j;
             converged = true;
@@ -1289,7 +1422,7 @@ void GMRESSolver::Mult(const Vector &b, Vector &x) const
          mfem::out << "Restarting..." << '\n';
       }
 
-      Update(x, i-1, H, s, v);
+      UpdateGMRES(x, i-1, H, s, v);
 
       oper->Mult(x, r);
       if (prec)
@@ -1333,11 +1466,6 @@ finish:
    }
 
    Monitor(final_iter, final_norm, r, x, true);
-
-   for (i = 0; i < v.Size(); i++)
-   {
-      delete v[i];
-   }
 }
 
 void FGMRESSolver::Mult(const Vector &b, Vector &x) const

@@ -60,6 +60,8 @@ set(UNIT_TESTS_SRCS
   linalg/test_complex_operator.cpp
   linalg/test_constrainedsolver.cpp
   linalg/test_direct_solvers.cpp
+  linalg/test_gmres.cpp
+  linalg/test_matrix_free_ams.cpp
   linalg/test_hypre_ilu.cpp
   linalg/test_hypre_prec.cpp
   linalg/test_hypre_vector.cpp
@@ -146,6 +148,7 @@ set(UNIT_TESTS_SRCS
   fem/test_linear_fes.cpp
   fem/test_linearform_ext.cpp
   fem/test_lor_batched.cpp
+  fem/test_lor_ams.cpp
   fem/test_lor_dg.cpp
   fem/test_lor.cpp
   fem/test_mixedsesqform.cpp

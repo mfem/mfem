@@ -166,6 +166,9 @@ T *GetInteriorFaceIntegrator(BilinearForm &a)
 /// points per dimension.
 IntegrationRule GetLobattoIntRule(Geometry::Type geom, int nd1d);
 
+/// Process-lifetime rule for interpolation caches that borrow its address.
+const IntegrationRule &GetLORIntRule(Geometry::Type geom, int nd1d);
+
 /// @brief Return the Gauss-Lobatto rule collocated with the element nodes.
 ///
 /// Assumes @a fes uses Gauss-Lobatto basis.
@@ -200,7 +203,7 @@ protected:
    Vector &X_vert; ///< Mesh coordinate vector.
    Vector &sparse_ij; ///< Local element sparsity matrix data.
    Array<int> &sparse_mapping; ///< Local element sparsity pattern.
-   IntegrationRule ir; ///< Collocated integration rule.
+   const IntegrationRule &ir; ///< Collocated rule with cache-safe lifetime.
    QuadratureSpace qs; ///< Quadrature space for coefficients.
    CoefficientVector c1; ///< Coefficient of first integrator.
    CoefficientVector c2; ///< Coefficient of second integrator.
@@ -209,7 +212,9 @@ protected:
                     Vector &sparse_ij_,
                     Array<int> &sparse_mapping_)
       : fes_ho(fes_ho_), X_vert(X_vert_), sparse_ij(sparse_ij_),
-        sparse_mapping(sparse_mapping_), ir(GetCollocatedIntRule(fes_ho)),
+        sparse_mapping(sparse_mapping_),
+        ir(GetLORIntRule(fes_ho.GetMesh()->GetTypicalElementGeometry(),
+                        fes_ho.GetMaxElementOrder() + 1)),
         qs(*fes_ho.GetMesh(), ir), c1(qs, CoefficientStorage::CONSTANTS),
         c2(qs, CoefficientStorage::CONSTANTS)
    { }
