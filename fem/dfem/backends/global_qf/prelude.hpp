@@ -28,13 +28,13 @@ namespace detail
 {
 
 template <typename T>
-struct LocalQFShapeArg
+struct LocalQFArg
 {
    using type = std::remove_const_t<T>&;
 };
 
 template <typename scalar_t, int ndims, int... tensor_sizes>
-struct LocalQFShapeArg<tensor_ndarray<scalar_t, ndims, tensor_sizes...>>
+struct LocalQFArg<tensor_ndarray<scalar_t, ndims, tensor_sizes...>>
 {
    using scalar_type = std::remove_const_t<scalar_t>;
    using type = std::conditional_t<
@@ -44,7 +44,7 @@ struct LocalQFShapeArg<tensor_ndarray<scalar_t, ndims, tensor_sizes...>>
 };
 
 template <typename scalar_t, int... tensor_sizes>
-struct LocalQFShapeArg<tensor<scalar_t, tensor_sizes...>>
+struct LocalQFArg<tensor<scalar_t, tensor_sizes...>>
 {
    using scalar_type = std::remove_const_t<scalar_t>;
    using type = std::conditional_t<
@@ -53,42 +53,44 @@ struct LocalQFShapeArg<tensor<scalar_t, tensor_sizes...>>
                 tensor<scalar_type, tensor_sizes...>>&;
 };
 
+template <typename arg_t>
+using local_qf_arg_t = typename LocalQFArg<qf_param_decay_t<arg_t>>::type;
+
 template <typename qf_param_ts>
-struct LocalQFShapeFunction;
+struct LocalQFSignature;
 
 template <typename... qf_param_ts>
-struct LocalQFShapeFunction<tuple<qf_param_ts...>>
+struct LocalQFSignature<tuple<qf_param_ts...>>
 {
-   void operator()(
-      typename LocalQFShapeArg<qf_param_decay_t<qf_param_ts>>::type...) const;
+   void operator()(local_qf_arg_t<qf_param_ts>...) const;
 };
 
 template <typename qfunc_t>
-using LocalQFShapeFunctionFor = LocalQFShapeFunction<
-                                typename get_function_signature<qfunc_t>::type::parameter_ts>;
+using local_qf_signature_t = LocalQFSignature<
+                             typename get_function_signature<qfunc_t>::type::parameter_ts>;
 
 // Quadrature point array of a pointwise q-function argument, the inverse of
-// LocalQFShapeArg. Const references and values are inputs, the others outputs.
+// local_qf_arg_t. Const references and values are inputs, the others outputs.
 template <typename arg_t>
 inline constexpr bool is_local_input_v =
    !std::is_lvalue_reference_v<arg_t> ||
    std::is_const_v<std::remove_reference_t<arg_t>>;
 
 template <typename T, bool input>
-struct TensorArray
+struct GlobalQFArg
 {
    using type = tensor_array<std::conditional_t<input, const T, T>>;
 };
 
 template <typename T, int... n, bool input>
-struct TensorArray<tensor<T, n...>, input>
+struct GlobalQFArg<tensor<T, n...>, input>
 {
    using type = tensor_array<std::conditional_t<input, const T, T>, n...>;
 };
 
 template <typename arg_t>
-using tensor_array_t =
-   typename TensorArray<qf_param_decay_t<arg_t>, is_local_input_v<arg_t>>::type;
+using global_qf_arg_t =
+   typename GlobalQFArg<qf_param_decay_t<arg_t>, is_local_input_v<arg_t>>::type;
 
 template <typename T>
 inline constexpr bool is_tensor_array_v = false;
@@ -162,7 +164,7 @@ struct GlobalFromLocalQF<qfunc_t, tuple<args_t...>>
    }
 
    template <std::size_t... i> MFEM_HOST_DEVICE
-   void Local(const int q, const tuple<tensor_array_t<args_t>...> &a,
+   void Local(const int q, const tuple<global_qf_arg_t<args_t>...> &a,
               std::index_sequence<i...>) const
    {
       tuple<qf_param_decay_t<args_t>...> x{Load<args_t>(get<i>(a), q)...};
@@ -170,10 +172,10 @@ struct GlobalFromLocalQF<qfunc_t, tuple<args_t...>>
       (Store<args_t>(get<i>(a), get<i>(x), q), ...);
    }
 
-   void operator()(tensor_array_t<args_t> &...a) const
+   void operator()(global_qf_arg_t<args_t> &...a) const
    {
       const int nq = static_cast<int>((a.size(), ...));
-      ForallLocal(*this, nq, tuple<tensor_array_t<args_t>...> {a...});
+      ForallLocal(*this, nq, tuple<global_qf_arg_t<args_t>...> {a...});
    }
 };
 
@@ -255,7 +257,7 @@ struct GlobalQFBackend
    {
       return GlobalQFImpl::DerivativeSetup<
              derivative_id, detail::global_qfunc_t<qfunc_t>,
-             detail::LocalQFShapeFunctionFor<qfunc_t>, inputs_t, outputs_t,
+             detail::local_qf_signature_t<qfunc_t>, inputs_t, outputs_t,
              entity_t>(ctx, qfunc, inputs, outputs, qp_cache_slot);
    }
 
@@ -274,11 +276,11 @@ struct GlobalQFBackend
    {
       return LocalQFImpl::DerivativeApply<
              derivative_id,
-             detail::LocalQFShapeFunctionFor<qfunc_t>,
+             detail::local_qf_signature_t<qfunc_t>,
              inputs_t,
              outputs_t,
              entity_t>(ctx,
-                       detail::LocalQFShapeFunctionFor<qfunc_t> {},
+                       detail::local_qf_signature_t<qfunc_t> {},
                        inputs,
                        outputs,
                        qp_cache_slot);
@@ -299,11 +301,11 @@ struct GlobalQFBackend
    {
       return LocalQFImpl::DerivativeApplyTranspose<
              derivative_id,
-             detail::LocalQFShapeFunctionFor<qfunc_t>,
+             detail::local_qf_signature_t<qfunc_t>,
              inputs_t,
              outputs_t,
              entity_t>(ctx,
-                       detail::LocalQFShapeFunctionFor<qfunc_t> {},
+                       detail::local_qf_signature_t<qfunc_t> {},
                        inputs,
                        outputs,
                        qp_cache_slot);
@@ -324,9 +326,9 @@ struct GlobalQFBackend
       std::shared_ptr<const OutputFieldGroups<outputs_t>> output_groups)
    {
       return LocalQFImpl::DerivativeAssemble<
-             derivative_id, detail::LocalQFShapeFunctionFor<qfunc_t>,
+             derivative_id, detail::local_qf_signature_t<qfunc_t>,
              inputs_t, outputs_t, entity_t>(
-                ctx, detail::LocalQFShapeFunctionFor<qfunc_t> {}, inputs,
+                ctx, detail::local_qf_signature_t<qfunc_t> {}, inputs,
                 outputs, qp_cache_slot, output_groups);
    }
 
@@ -345,9 +347,9 @@ struct GlobalQFBackend
       std::shared_ptr<const OutputFieldGroups<outputs_t>> output_groups)
    {
       return LocalQFImpl::DerivativeAssembleDiagonal<
-             derivative_id, detail::LocalQFShapeFunctionFor<qfunc_t>,
+             derivative_id, detail::local_qf_signature_t<qfunc_t>,
              inputs_t, outputs_t, entity_t>(
-                ctx, detail::LocalQFShapeFunctionFor<qfunc_t> {}, inputs,
+                ctx, detail::local_qf_signature_t<qfunc_t> {}, inputs,
                 outputs, qp_cache_slot, output_groups);
    }
 };

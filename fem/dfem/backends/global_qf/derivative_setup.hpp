@@ -104,7 +104,7 @@ static void forward_seeds(const qfunc_t qfunc, const arrays_t a,
 template<
    int derivative_id,
    typename qfunc_t,
-   typename shape_qfunc_t,
+   typename local_qf_signature_t,
    typename inputs_t,
    typename outputs_t,
    typename entity_t,
@@ -116,7 +116,7 @@ struct DerivativeSetup
    /// and ApplyTranspose read the cache with.
    static constexpr auto qp_cache_layout =
       MakeStaticQpCacheLayout<
-      derivative_id, shape_qfunc_t, inputs_t, outputs_t>();
+      derivative_id, local_qf_signature_t, inputs_t, outputs_t>();
    static constexpr auto input_activity =
    detail::make_activity_map<derivative_id>(inputs_t {});
 
