@@ -177,7 +177,6 @@ void ImplValues3D(const int NE, const real_t *b_, const real_t *detJ_,
 
    mfem::forall_3D(NE, Q1D, Q1D, Q1D, [=] MFEM_HOST_DEVICE(int e)
    {
-      const kernels::internal::ThreadLoopStrides<T_Q1D, T_Q1D, T_Q1D> strides;
       const auto x = Reshape(x_, D1D, D1D, D1D, VDIM, NE);
       const auto detJ = Reshape(detJ_, Q1D, Q1D, Q1D, NE);
       auto y = Q_LAYOUT == QVectorLayout::byNODES
@@ -194,7 +193,7 @@ void ImplValues3D(const int NE, const real_t *b_, const real_t *detJ_,
       MFEM_SHARED real_t sm0[MDQ*MDQ*MDQ];
       MFEM_SHARED real_t sm1[MDQ*MDQ*MDQ];
 
-      kernels::internal::LoadB<MD1,MQ1>(D1D,Q1D,b,sB, strides);
+      kernels::internal::LoadB<MD1,MQ1,T_Q1D>(D1D,Q1D,b,sB);
 
       ConstDeviceMatrix B(sB, D1D,Q1D);
       DeviceCube DDD(sm0, MD1,MD1,MD1);
@@ -215,9 +214,9 @@ void ImplValues3D(const int NE, const real_t *b_, const real_t *detJ_,
             }
          }
          MFEM_SYNC_THREAD;
-         kernels::internal::EvalX(D1D,Q1D,B,DDD,DDQ, strides);
-         kernels::internal::EvalY(D1D,Q1D,B,DDQ,DQQ, strides);
-         kernels::internal::EvalZ(D1D,Q1D,B,DQQ,QQQ, strides);
+         kernels::internal::EvalX<T_Q1D>(D1D,Q1D,B,DDD,DDQ);
+         kernels::internal::EvalY<T_Q1D>(D1D,Q1D,B,DDQ,DQQ);
+         kernels::internal::EvalZ<T_Q1D>(D1D,Q1D,B,DQQ,QQQ);
          MFEM_FOREACH_THREAD_STRIDE(qz, z, Q1D, Q1D)
          {
             MFEM_FOREACH_THREAD_STRIDE(qy, y, Q1D, Q1D)
