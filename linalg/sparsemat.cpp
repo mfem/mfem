@@ -3150,12 +3150,11 @@ int SparseMatrix::GetRow(const int row, Array<int> &cols, Vector &srow) const
    else
    {
       HostReadI();
-      HostReadJ();
-      HostReadData();
       j = I[gi];
-      cols.MakeRef(const_cast<int*>((const int*)J) + j, I[gi+1]-j);
+      cols.MakeRef(const_cast<SparseMatrix*>(this)->HostReadWriteJ() + j,
+                   I[gi+1]-j);
       srow.NewDataAndSize(
-         const_cast<real_t*>((const real_t*)A) + j, cols.Size());
+         const_cast<SparseMatrix*>(this)->HostReadWriteData() + j, cols.Size());
       MFEM_ASSERT(row >= 0, "Row not valid: " << row << ", height: " << height);
       return 1;
    }

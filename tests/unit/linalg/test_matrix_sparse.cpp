@@ -533,6 +533,51 @@ TEST_CASE("SparseMatrix device-only product through boundary elimination",
    equal(Ae, Ae_ref);
 }
 
+TEST_CASE("SparseMatrix GetRow edits reach device matvec", "[SparseMatrix]")
+{
+   std::unique_ptr<Device> device;
+   if (!Device::IsConfigured())
+   {
+      device.reset(new Device("debug"));
+   }
+
+   SparseMatrix matrix(2, 2);
+   matrix.Set(0, 0, 2.0);
+   matrix.Set(1, 1, 4.0);
+   matrix.Finalize();
+
+   Vector input(2), output(2);
+   input(0) = 3.0;
+   input(1) = 5.0;
+   matrix.Mult(input, output);
+   REQUIRE(output.HostRead()[0] == MFEM_Approx(6.0));
+   REQUIRE(output.HostRead()[1] == MFEM_Approx(20.0));
+   REQUIRE(matrix.GetMemoryJ().DeviceIsValid());
+   REQUIRE(matrix.GetMemoryData().DeviceIsValid());
+
+   Array<int> columns;
+   Vector values;
+   REQUIRE(matrix.GetRow(0, columns, values) == 1);
+   REQUIRE(columns.Size() == 1);
+   REQUIRE(values.Size() == 1);
+
+   real_t expected = 0.0;
+   SECTION("Edit column indices")
+   {
+      columns[0] = 1;
+      expected = 10.0;
+   }
+   SECTION("Edit values")
+   {
+      values(0) = 7.0;
+      expected = 21.0;
+   }
+
+   matrix.Mult(input, output);
+   CHECK(output.HostRead()[0] == MFEM_Approx(expected));
+   CHECK(output.HostRead()[1] == MFEM_Approx(20.0));
+}
+
 TEST_CASE("SparseMatrix host operations with a device-only product", "[SparseMatrix]")
 {
    std::unique_ptr<Device> device;
