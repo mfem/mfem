@@ -311,6 +311,7 @@ static void TestSparseMatrixMultReuse()
 
    std::unique_ptr<SparseMatrix> product(Mult(left, right));
    product->SortColumnIndices();
+   *product = 0.0;
    product->ReadWriteI();
    product->ReadWriteJ();
    product->ReadWriteData();
