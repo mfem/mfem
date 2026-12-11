@@ -16,6 +16,19 @@
 
 using namespace mfem;
 #ifdef MFEM_USE_GSLIB
+// The version macro lives in the GSLIB header. 1.0.7 has no device kernels;
+// the documented minimum is 1.0.9.
+#ifdef MFEM_HAVE_GCC_PRAGMA_DIAGNOSTIC
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+#include "gslib.h"
+#ifndef GSLIB_RELEASE_VERSION //gslib v1.0.7
+#define GSLIB_RELEASE_VERSION 10007
+#endif
+#ifdef MFEM_HAVE_GCC_PRAGMA_DIAGNOSTIC
+#pragma GCC diagnostic pop
+#endif
 namespace gslib_test
 {
 
@@ -668,7 +681,7 @@ TEST_CASE("GSLIBSurfAABBExpansion",
 TEST_CASE("GSLIBFindPointsNearElementBoundary",
           "[GSLIBFindPointsNearElementBoundary][GSLIB][GPU]")
 {
-#if GSLIB_RELEASE_VERSION != 10007
+#if GSLIB_RELEASE_VERSION >= 10009
    if (!Device::IsEnabled()) { return; } // the host version is in gslib
 
    const int dim = GENERATE(2, 3);
