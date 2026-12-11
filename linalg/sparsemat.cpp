@@ -3936,6 +3936,20 @@ static SparseMatrix *DeviceMult(const SparseMatrix &A, const SparseMatrix &B,
    const int m = A.Height(), k = A.Width(), n = B.Width();
    const int nnzA = DeviceNNZ(A), nnzB = DeviceNNZ(B);
    if (nnzA == 0 || nnzB == 0) { return nullptr; }
+#ifdef MFEM_USE_HIP
+   if (!A.ColumnsAreSorted())
+   {
+      SparseMatrix sorted(A);
+      sorted.SortColumnIndices();
+      return DeviceMult(sorted, B, handle);
+   }
+   if (!B.ColumnsAreSorted())
+   {
+      SparseMatrix sorted(B);
+      sorted.SortColumnIndices();
+      return DeviceMult(A, sorted, handle);
+   }
+#endif
    const auto op = MFEM_CU_or_HIP(SPARSE_OPERATION_NON_TRANSPOSE);
    const auto idx = MFEM_CU_or_HIP(SPARSE_INDEX_32I);
    const auto base = MFEM_CU_or_HIP(SPARSE_INDEX_BASE_ZERO);

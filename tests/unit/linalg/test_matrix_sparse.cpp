@@ -825,6 +825,65 @@ TEST_CASE("SparseMatrix Mult with shifted overlapping value buffers",
    }
 }
 
+TEST_CASE("SparseMatrix Mult with wide unsorted operands", "[SparseMatrix][GPU]")
+{
+   std::unique_ptr<Device> device;
+   if (!Device::IsConfigured())
+   {
+#ifdef MFEM_USE_HIP
+      if (Device::GetDeviceCount() > 0) { device.reset(new Device("hip")); }
+#endif
+      if (!device) { device.reset(new Device("debug")); }
+   }
+
+   const int width = GENERATE(4097, 8193);
+   CAPTURE(width);
+   SparseMatrix left(1, 2);
+   left.Set(0, 0, 2.0);
+   left.Set(0, 1, 3.0);
+   left.Finalize();
+   int *right_rows = Memory<int>(3);
+   int *right_columns = Memory<int>(width);
+   real_t *right_values = Memory<real_t>(width);
+   right_rows[0] = 0;
+   right_rows[1] = right_rows[2] = width;
+   for (int entry = 0; entry < width; entry++)
+   {
+      right_columns[entry] = width - 1 - entry;
+      right_values[entry] = width - entry;
+   }
+   SparseMatrix right(right_rows, right_columns, right_values, 2, width);
+   left.ReadI(); left.ReadJ(); left.ReadData();
+   right.ReadI(); right.ReadJ(); right.ReadData();
+
+   std::unique_ptr<SparseMatrix> product(Mult(left, right));
+   REQUIRE(product->Height() == 1);
+   REQUIRE(product->Width() == width);
+   REQUIRE(product->NumNonZeroElems() == width);
+   product->SortColumnIndices();
+   const int *columns = product->HostReadJ();
+   const real_t *values = product->HostReadData();
+   for (int entry = 0; entry < width; entry++)
+   {
+      REQUIRE(columns[entry] == entry);
+      REQUIRE(values[entry] == MFEM_Approx(2.0 * (entry + 1)));
+   }
+
+   REQUIRE_FALSE(left.ColumnsAreSorted());
+   REQUIRE_FALSE(right.ColumnsAreSorted());
+   REQUIRE(left.HostReadJ()[0] == 1);
+   REQUIRE(left.HostReadJ()[1] == 0);
+   REQUIRE(left.HostReadData()[0] == 3.0);
+   REQUIRE(left.HostReadData()[1] == 2.0);
+   const int *original_columns = right.HostReadJ();
+   const real_t *original_values = right.HostReadData();
+   for (int entry = 0; entry < width; entry++)
+   {
+      REQUIRE(original_columns[entry] == width - 1 - entry);
+      REQUIRE(original_values[entry] == width - entry);
+   }
+}
+
 TEST_CASE("SparseMatrix empty managed product is device-valid",
           "[SparseMatrix]")
 {
