@@ -533,4 +533,49 @@ TEST_CASE("SparseMatrix device-only product through boundary elimination",
    equal(Ae, Ae_ref);
 }
 
+TEST_CASE("SparseMatrix Mult into an operand", "[SparseMatrix]")
+{
+   SparseMatrix A(3, 3), B(3, 3);
+   for (int i = 0; i < 3; i++)
+   {
+      A.Set(i, i, 2.0 + i);
+      B.Set(i, i, 0.5 * (i + 1));
+   }
+   A.Finalize();
+   B.Finalize();
+   std::unique_ptr<SparseMatrix> expected(Mult(A, B));
+
+   auto equal = [](const SparseMatrix &X, const SparseMatrix &Y)
+   {
+      REQUIRE(X.Finalized());
+      REQUIRE(Y.Finalized());
+      REQUIRE(X.Height() == Y.Height());
+      REQUIRE(X.Width() == Y.Width());
+      const int *XI = X.HostReadI(), *YI = Y.HostReadI();
+      const int *XJ = X.HostReadJ(), *YJ = Y.HostReadJ();
+      const real_t *XA = X.HostReadData(), *YA = Y.HostReadData();
+      for (int i = 0; i <= X.Height(); i++) { REQUIRE(XI[i] == YI[i]); }
+      for (int j = 0; j < XI[X.Height()]; j++)
+      {
+         REQUIRE(XJ[j] == YJ[j]);
+         REQUIRE(XA[j] == MFEM_Approx(YA[j]));
+      }
+   };
+
+   SparseMatrix into_A(A);
+   REQUIRE(Mult(into_A, B, &into_A) == &into_A);
+   equal(into_A, *expected);
+
+   SparseMatrix into_B(B);
+   REQUIRE(Mult(A, into_B, &into_B) == &into_B);
+   equal(into_B, *expected);
+
+   // Distinct matrices that share A's value storage.
+   SparseMatrix shared(A);
+   SparseMatrix alias;
+   alias.MakeRef(shared);
+   REQUIRE(Mult(shared, B, &alias) == &alias);
+   equal(alias, *expected);
+}
+
 } // namespace mfem

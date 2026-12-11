@@ -4139,6 +4139,24 @@ SparseMatrix *Mult (const SparseMatrix &A, const SparseMatrix &B,
 
       const int *C_rows = C->HostReadI();
       const int *C_columns = C->HostReadJ();
+      // The row clear below overwrites C before A and B are read. Copy an
+      // input that uses C's value array, including a matrix that aliases it.
+      const real_t *const C_values = C->HostReadData();
+      Vector A_saved, B_saved;
+      if (A_data == C_values)
+      {
+         const int nnz = A.NumNonZeroElems();
+         A_saved.SetSize(nnz);
+         for (int i = 0; i < nnz; i++) { A_saved(i) = A_data[i]; }
+         A_data = A_saved.GetData();
+      }
+      if (B_data == C_values)
+      {
+         const int nnz = B.NumNonZeroElems();
+         B_saved.SetSize(nnz);
+         for (int i = 0; i < nnz; i++) { B_saved(i) = B_data[i]; }
+         B_data = B_saved.GetData();
+      }
       C_data = C->HostWriteData();
 
       for (ic = 0; ic < nrowsA; ic++)
