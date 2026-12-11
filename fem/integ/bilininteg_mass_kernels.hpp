@@ -339,10 +339,8 @@ inline void SmemPAMassAssembleDiagonal3D(const int NE,
    auto b = Reshape(b_.Read(), Q1D, D1D);
    auto D = Reshape(d_.Read(), Q1D, Q1D, Q1D, NE);
    auto Y = Reshape(y_.ReadWrite(), D1D, D1D, D1D, NE);
-   // The MFEM_FOREACH_THREAD_DIRECT loops below need the Q1D^3 block to cover
-   // every loop extent.
-   static_assert(T_D1D > 0 && T_Q1D > 0 && T_D1D <= T_Q1D,
-                 "DIRECT thread loops require 0 < T_D1D <= T_Q1D");
+   // Launched with a Q1D^3 block: quadrature-index loops are direct, and DOF-index
+   // loops stride by Q1D so that D1D > Q1D is still covered.
    mfem::forall_3D(NE, Q1D, Q1D, Q1D, [=] MFEM_HOST_DEVICE (int e)
    {
       const int tidz = MFEM_THREAD_ID(z);
@@ -355,7 +353,7 @@ inline void SmemPAMassAssembleDiagonal3D(const int NE,
       MFEM_SHARED real_t QDD[MQ1][MD1][MD1];
       if (tidz == 0)
       {
-         MFEM_FOREACH_THREAD_DIRECT(d,y,D1D)
+         MFEM_FOREACH_THREAD_STRIDE(d,y,D1D,Q1D)
          {
             MFEM_FOREACH_THREAD_DIRECT(q,x,Q1D)
             {
@@ -368,7 +366,7 @@ inline void SmemPAMassAssembleDiagonal3D(const int NE,
       {
          MFEM_FOREACH_THREAD_DIRECT(qy,y,Q1D)
          {
-            MFEM_FOREACH_THREAD_DIRECT(dz,z,D1D)
+            MFEM_FOREACH_THREAD_STRIDE(dz,z,D1D,Q1D)
             {
                QQD[qx][qy][dz] = 0.0;
                for (int qz = 0; qz < Q1D; ++qz)
@@ -381,9 +379,9 @@ inline void SmemPAMassAssembleDiagonal3D(const int NE,
       MFEM_SYNC_THREAD;
       MFEM_FOREACH_THREAD_DIRECT(qx,x,Q1D)
       {
-         MFEM_FOREACH_THREAD_DIRECT(dz,z,D1D)
+         MFEM_FOREACH_THREAD_STRIDE(dz,z,D1D,Q1D)
          {
-            MFEM_FOREACH_THREAD_DIRECT(dy,y,D1D)
+            MFEM_FOREACH_THREAD_STRIDE(dy,y,D1D,Q1D)
             {
                QDD[qx][dy][dz] = 0.0;
                for (int qy = 0; qy < Q1D; ++qy)
@@ -394,11 +392,11 @@ inline void SmemPAMassAssembleDiagonal3D(const int NE,
          }
       }
       MFEM_SYNC_THREAD;
-      MFEM_FOREACH_THREAD_DIRECT(dz,z,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dz,z,D1D,Q1D)
       {
-         MFEM_FOREACH_THREAD_DIRECT(dy,y,D1D)
+         MFEM_FOREACH_THREAD_STRIDE(dy,y,D1D,Q1D)
          {
-            MFEM_FOREACH_THREAD_DIRECT(dx,x,D1D)
+            MFEM_FOREACH_THREAD_STRIDE(dx,x,D1D,Q1D)
             {
                real_t t = 0.0;
                for (int qx = 0; qx < Q1D; ++qx)
@@ -809,8 +807,8 @@ void PAMassApply3D_Element(const int e,
    }
 }
 
-// The device thread loops are MFEM_FOREACH_THREAD_DIRECT: callers must launch
-// a T_Q1D x T_Q1D (x TBATCH) thread block.
+// Callers launch a T_Q1D x T_Q1D (x TBATCH) block: quadrature-index loops are
+// direct, and DOF-index loops stride by Q1D so that D1D > Q1D is still covered.
 template <int T_D1D, int T_Q1D, int TBATCH, bool ACCUMULATE = true>
 MFEM_HOST_DEVICE inline void
 SmemPAMassApply3D_Element(const int e, const int NE, const real_t *b_,
@@ -818,8 +816,6 @@ SmemPAMassApply3D_Element(const int e, const int NE, const real_t *b_,
                           int d1d = 0, int q1d = 0)
 {
    static_assert(TBATCH > 0, "TBATCH must be positive");
-   static_assert(T_D1D > 0 && T_Q1D > 0 && T_D1D <= T_Q1D,
-                 "DIRECT thread loops require 0 < T_D1D <= T_Q1D");
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
    constexpr int tbatch = TBATCH;
    const int tidz = MFEM_THREAD_ID(z);
@@ -850,9 +846,9 @@ SmemPAMassApply3D_Element(const int e, const int NE, const real_t *b_,
    real_t (*QQQ)[MQ1][MQ1] = (real_t (*)[MQ1][MQ1]) (sm1+tidz);
    real_t (*QQD)[MQ1][MD1] = (real_t (*)[MQ1][MD1]) (sm0+tidz);
    real_t (*QDD)[MD1][MD1] = (real_t (*)[MD1][MD1]) (sm1+tidz);
-   MFEM_FOREACH_THREAD_DIRECT(dy,y,D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dy,y,D1D,Q1D)
    {
-      MFEM_FOREACH_THREAD_DIRECT(dx,x,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dx,x,D1D,Q1D)
       {
          MFEM_UNROLL(MD1)
          for (int dz = 0; dz < D1D; ++dz)
@@ -867,7 +863,7 @@ SmemPAMassApply3D_Element(const int e, const int NE, const real_t *b_,
    }
    if (tidz == 0)
    {
-      MFEM_FOREACH_THREAD_DIRECT(dy,y,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dy,y,D1D,Q1D)
       {
          MFEM_FOREACH_THREAD_DIRECT(dx,x,Q1D)
          {
@@ -876,7 +872,7 @@ SmemPAMassApply3D_Element(const int e, const int NE, const real_t *b_,
       }
    }
    MFEM_SYNC_THREAD;
-   MFEM_FOREACH_THREAD_DIRECT(dy,y,D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dy,y,D1D,Q1D)
    {
       MFEM_FOREACH_THREAD_DIRECT(qx,x,Q1D)
       {
@@ -959,7 +955,7 @@ SmemPAMassApply3D_Element(const int e, const int NE, const real_t *b_,
    MFEM_SYNC_THREAD;
    if (tidz == 0)
    {
-      MFEM_FOREACH_THREAD_DIRECT(di,y,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(di,y,D1D,Q1D)
       {
          MFEM_FOREACH_THREAD_DIRECT(q,x,Q1D)
          {
@@ -970,7 +966,7 @@ SmemPAMassApply3D_Element(const int e, const int NE, const real_t *b_,
    MFEM_SYNC_THREAD;
    MFEM_FOREACH_THREAD_DIRECT(qy,y,Q1D)
    {
-      MFEM_FOREACH_THREAD_DIRECT(dx,x,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dx,x,D1D,Q1D)
       {
          real_t u[Q1D];
          MFEM_UNROLL(MQ1)
@@ -995,9 +991,9 @@ SmemPAMassApply3D_Element(const int e, const int NE, const real_t *b_,
       }
    }
    MFEM_SYNC_THREAD;
-   MFEM_FOREACH_THREAD_DIRECT(dy,y,D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dy,y,D1D,Q1D)
    {
-      MFEM_FOREACH_THREAD_DIRECT(dx,x,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dx,x,D1D,Q1D)
       {
          real_t u[Q1D];
          MFEM_UNROLL(MQ1)
@@ -1022,9 +1018,9 @@ SmemPAMassApply3D_Element(const int e, const int NE, const real_t *b_,
       }
    }
    MFEM_SYNC_THREAD;
-   MFEM_FOREACH_THREAD_DIRECT(dy,y,D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dy,y,D1D,Q1D)
    {
-      MFEM_FOREACH_THREAD_DIRECT(dx,x,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dx,x,D1D,Q1D)
       {
          real_t u[D1D];
          MFEM_UNROLL(MD1)
