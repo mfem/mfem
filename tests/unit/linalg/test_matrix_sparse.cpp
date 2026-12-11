@@ -469,4 +469,68 @@ TEST_CASE("SparseMatrix device Mult and Transpose", "[SparseMatrix][GPU]")
    equal(*Ath, *Atd);
 }
 
+// DeviceMult and DeviceTranspose return device-only CSR. In-tree host readers
+// such as EliminateRowCol must bring that CSR back before indexing it.
+TEST_CASE("SparseMatrix device-only product through boundary elimination",
+          "[SparseMatrix]")
+{
+   std::unique_ptr<Device> device;
+   if (!Device::IsConfigured())
+   {
+      device.reset(new Device("debug"));
+   }
+
+   // Full factors, so the product has a structurally symmetric graph.
+   SparseMatrix A(2, 2), B(2, 2);
+   A.Set(0, 0, 2.0);
+   A.Set(0, 1, 0.5);
+   A.Set(1, 0, -1.0);
+   A.Set(1, 1, 3.0);
+   B.Set(0, 0, 1.0);
+   B.Set(0, 1, 0.25);
+   B.Set(1, 0, 4.0);
+   B.Set(1, 1, -0.5);
+   A.Finalize();
+   B.Finalize();
+
+   std::unique_ptr<SparseMatrix> C(Mult(A, B));
+   SparseMatrix Cref(*C);
+   SparseMatrix Ae_ref(Cref.Height(), Cref.Width());
+   Cref.EliminateRowCol(0, Ae_ref, Operator::DIAG_ONE);
+   Ae_ref.Finalize();
+
+   C->ReadWriteI();
+   C->ReadWriteJ();
+   C->ReadWriteData();
+   REQUIRE(C->GetMemoryI().DeviceIsValid());
+   REQUIRE(C->GetMemoryJ().DeviceIsValid());
+   REQUIRE(C->GetMemoryData().DeviceIsValid());
+   REQUIRE_FALSE(C->GetMemoryI().HostIsValid());
+   REQUIRE_FALSE(C->GetMemoryJ().HostIsValid());
+   REQUIRE_FALSE(C->GetMemoryData().HostIsValid());
+
+   SparseMatrix Ae(C->Height(), C->Width());
+   C->EliminateRowCol(0, Ae, Operator::DIAG_ONE);
+   Ae.Finalize();
+
+   auto equal = [](const SparseMatrix &X, const SparseMatrix &Y)
+   {
+      REQUIRE(X.Finalized());
+      REQUIRE(Y.Finalized());
+      REQUIRE(X.Height() == Y.Height());
+      REQUIRE(X.Width() == Y.Width());
+      const int *XI = X.HostReadI(), *YI = Y.HostReadI();
+      const int *XJ = X.HostReadJ(), *YJ = Y.HostReadJ();
+      const real_t *XA = X.HostReadData(), *YA = Y.HostReadData();
+      for (int i = 0; i <= X.Height(); i++) { REQUIRE(XI[i] == YI[i]); }
+      for (int j = 0; j < XI[X.Height()]; j++)
+      {
+         REQUIRE(XJ[j] == YJ[j]);
+         REQUIRE(XA[j] == MFEM_Approx(YA[j]));
+      }
+   };
+   equal(*C, Cref);
+   equal(Ae, Ae_ref);
+}
+
 } // namespace mfem

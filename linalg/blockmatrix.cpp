@@ -581,8 +581,10 @@ SparseMatrix * BlockMatrix::CreateMonolithic() const
          for (int jblock = 0; jblock < nColBlocks; ++jblock)
          {
             if (Aij(iblock,jblock) != NULL)
-               ind += Aij(iblock, jblock)->GetI()[local_row+1]
-                      - Aij(iblock, jblock)->GetI()[local_row];
+            {
+               const int *Bi = Aij(iblock, jblock)->HostReadI();
+               ind += Bi[local_row+1] - Bi[local_row];
+            }
          }
          i_amono_construction[irow+1] = ind;
       }
@@ -596,9 +598,9 @@ SparseMatrix * BlockMatrix::CreateMonolithic() const
          if (Aij(iblock,jblock) != NULL)
          {
             int nrow = row_offsets[iblock+1]-row_offsets[iblock];
-            int * i_aij = Aij(iblock, jblock)->GetI();
-            int * j_aij = Aij(iblock, jblock)->GetJ();
-            real_t * data_aij = Aij(iblock, jblock)->GetData();
+            const int *i_aij = Aij(iblock, jblock)->HostReadI();
+            const int *j_aij = Aij(iblock, jblock)->HostReadJ();
+            const real_t *data_aij = Aij(iblock, jblock)->HostReadData();
             int *i_it = i_amono_construction+row_offsets[iblock];
 
             int loc_start_index = 0;
@@ -606,7 +608,8 @@ SparseMatrix * BlockMatrix::CreateMonolithic() const
             int glob_start_index = 0;
 
             int shift(col_offsets[jblock]);
-            for (int * i_it_aij(i_aij+1); i_it_aij != i_aij+nrow+1; ++i_it_aij)
+            for (const int *i_it_aij(i_aij+1); i_it_aij != i_aij+nrow+1;
+                 ++i_it_aij)
             {
                glob_start_index = *i_it;
 

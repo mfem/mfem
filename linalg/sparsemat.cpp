@@ -374,8 +374,9 @@ int SparseMatrix::RowSize(const int i) const
       gi = -1-gi;
    }
 
-   if (I)
+   if (!I.Empty())
    {
+      HostReadI();
       return I[gi+1]-I[gi];
    }
 
@@ -393,8 +394,9 @@ int SparseMatrix::MaxRowSize() const
 {
    int max_row_size=0;
    int rowSize=0;
-   if (I)
+   if (!I.Empty())
    {
+      HostReadI();
       for (int i=0; i < height; ++i)
       {
          rowSize = I[i+1]-I[i];
@@ -417,6 +419,8 @@ int *SparseMatrix::GetRowColumns(const int row)
 {
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   HostReadWriteI();
+   HostReadWriteJ();
    return J + I[row];
 }
 
@@ -424,6 +428,8 @@ const int *SparseMatrix::GetRowColumns(const int row) const
 {
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   HostReadI();
+   HostReadJ();
    return J + I[row];
 }
 
@@ -431,6 +437,8 @@ real_t *SparseMatrix::GetRowEntries(const int row)
 {
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   HostReadWriteI();
+   HostReadWriteData();
    return A + I[row];
 }
 
@@ -438,6 +446,8 @@ const real_t *SparseMatrix::GetRowEntries(const int row) const
 {
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   HostReadI();
+   HostReadData();
    return A + I[row];
 }
 
@@ -637,6 +647,9 @@ real_t &SparseMatrix::operator()(int i, int j)
 
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   HostReadWriteI();
+   HostReadWriteJ();
+   HostReadWriteData();
    for (int k = I[i], end = I[i+1]; k < end; k++)
    {
       if (J[k] == j)
@@ -1605,6 +1618,9 @@ real_t SparseMatrix::IsSymmetric() const
    }
    else if (Finalized())
    {
+      HostReadI();
+      HostReadJ();
+      HostReadData();
       for (int i = 1; i < height; i++)
       {
          for (int j = I[i]; j < I[i+1]; j++)
@@ -1637,6 +1653,9 @@ void SparseMatrix::Symmetrize()
 {
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   HostReadWriteI();
+   HostReadWriteJ();
+   HostReadWriteData();
    int i, j;
    for (i = 1; i < height; i++)
    {
@@ -1679,8 +1698,10 @@ real_t SparseMatrix::MaxNorm() const
 {
    real_t m = 0.0;
 
-   if (A)
+   if (!A.Empty())
    {
+      HostReadI();
+      HostReadData();
       int nnz = I[height];
       for (int j = 0; j < nnz; j++)
       {
@@ -1704,8 +1725,10 @@ int SparseMatrix::CountSmallElems(real_t tol) const
 {
    int counter = 0;
 
-   if (A)
+   if (!A.Empty())
    {
+      HostReadI();
+      HostReadData();
       const int nz = I[height];
       const real_t *Ap = A;
 
@@ -1736,6 +1759,8 @@ int SparseMatrix::CheckFinite() const
    }
    else if (Finalized())
    {
+      HostReadI();
+      HostReadData();
       return mfem::CheckFinite(A, I[height]);
    }
    else
@@ -1786,6 +1811,9 @@ void SparseMatrix::EliminateRow(int row, DiagonalPolicy dpolicy)
 
    if (Rows == NULL)
    {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
       for (int i=I[row]; i < I[row+1]; ++i)
       {
          A[i]=0.0;
@@ -1816,6 +1844,9 @@ void SparseMatrix::EliminateCol(int col, DiagonalPolicy dpolicy)
 
    if (Rows == NULL)
    {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
       const int nnz = I[height];
       for (int jpos = 0; jpos != nnz; ++jpos)
       {
@@ -1851,6 +1882,9 @@ void SparseMatrix::EliminateCols(const Array<int> &cols, const Vector *x,
 {
    if (Rows == NULL)
    {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
       for (int i = 0; i < height; i++)
       {
          for (int jpos = I[i]; jpos != I[i+1]; ++jpos)
@@ -1904,6 +1938,9 @@ void SparseMatrix::EliminateCols(const Array<int> &col_marker, SparseMatrix &Ae)
    }
    else
    {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
       for (int row = 0; row < height; row++)
       {
          for (int j = I[row]; j < I[row+1]; j++)
@@ -2149,6 +2186,9 @@ void SparseMatrix::EliminateRowCol(int rc, DiagonalPolicy dpolicy)
 
    if (Rows == NULL)
    {
+      HostReadI();
+      HostReadJ();
+      HostReadWriteData();
       const auto &II = this->I; // only use const access for I
       const auto &JJ = this->J; // only use const access for J
       for (int j = II[rc]; j < II[rc+1]; j++)
@@ -2230,6 +2270,9 @@ void SparseMatrix::EliminateRowColDiag(int rc, real_t value)
 
    if (Rows == NULL)
    {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
       for (int j = I[rc]; j < I[rc+1]; j++)
       {
          const int col = J[j];
@@ -2336,6 +2379,9 @@ void SparseMatrix::EliminateRowCol(int rc, SparseMatrix &Ae,
    }
    else
    {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
       for (int j = I[rc]; j < I[rc+1]; j++)
       {
          const int col = J[j];
@@ -2624,6 +2670,9 @@ real_t SparseMatrix::GetJacobiScaling() const
 {
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   HostReadI();
+   HostReadJ();
+   HostReadData();
    real_t sc = 1.0;
    for (int i = 0; i < height; i++)
    {
@@ -2658,6 +2707,9 @@ void SparseMatrix::Jacobi(const Vector &b, const Vector &x0, Vector &x1,
 {
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   HostReadI();
+   HostReadJ();
+   HostReadData();
    for (int i = 0; i < height; i++)
    {
       int d = -1;
@@ -3031,6 +3083,9 @@ int SparseMatrix::GetRow(const int row, Array<int> &cols, Vector &srow) const
    }
    else
    {
+      HostReadI();
+      HostReadJ();
+      HostReadData();
       j = I[gi];
       cols.MakeRef(const_cast<int*>((const int*)J) + j, I[gi+1]-j);
       srow.NewDataAndSize(
@@ -3289,6 +3344,8 @@ SparseMatrix &SparseMatrix::operator*=(real_t a)
 {
    if (Rows == NULL)
    {
+      HostReadWriteI();
+      HostReadWriteData();
       for (int i = 0, nnz = I[height]; i < nnz; i++)
       {
          A[i] *= a;

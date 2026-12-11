@@ -251,14 +251,14 @@ SparseMatrix * ComplexSparseMatrix::GetSystemMatrix() const
    const int  ncols_i = (A_i)?A_i->Width():0;
    const int    ncols = std::max(ncols_r, ncols_i);
 
-   const int     *I_r = (A_r)?A_r->GetI():NULL;
-   const int     *I_i = (A_i)?A_i->GetI():NULL;
+   const int     *I_r = (A_r)?A_r->HostReadI():NULL;
+   const int     *I_i = (A_i)?A_i->HostReadI():NULL;
 
-   const int     *J_r = (A_r)?A_r->GetJ():NULL;
-   const int     *J_i = (A_i)?A_i->GetJ():NULL;
+   const int     *J_r = (A_r)?A_r->HostReadJ():NULL;
+   const int     *J_i = (A_i)?A_i->HostReadJ():NULL;
 
-   const real_t  *D_r = (A_r)?A_r->GetData():NULL;
-   const real_t  *D_i = (A_i)?A_i->GetData():NULL;
+   const real_t  *D_r = (A_r)?A_r->HostReadData():NULL;
+   const real_t  *D_i = (A_i)?A_i->HostReadData():NULL;
 
    const int    nnz_r = (I_r)?I_r[nrows]:0;
    const int    nnz_i = (I_i)?I_i[nrows]:0;
