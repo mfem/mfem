@@ -814,6 +814,86 @@ TEST_CASE("GSLIBCurvedSegmentRejectedStep",
    finder.FreeData();
 }
 
+// The same rejected step on a segment embedded in 3D, and on the extrusion
+// X(t,s) = (t - 8 t^2, 2 t^2, s). Both miss if a live retry is constrained.
+TEST_CASE("GSLIBCurvedSurfaceRejectedStep",
+          "[GSLIBCurvedSurfaceRejectedStep][GSLIB]" GSLIB_TEST_TAG)
+{
+   // Every rank holds this mesh so the surface collectives match.
+   const double tq = 0.25;
+   Vector xyz({tq - 8.0*tq*tq, 2.0*tq*tq, 0.0});
+
+   Mesh seg = Mesh::MakeCartesian1D(1);
+   seg.SetCurvature(2, false, 3);
+   {
+      GridFunction *nodes = seg.GetNodes();
+      const FiniteElementSpace *fes = nodes->FESpace();
+      const IntegrationRule &ir = fes->GetFE(0)->GetNodes();
+      Array<int> vdofs;
+      fes->GetElementVDofs(0, vdofs);
+      const int n = ir.GetNPoints();
+      for (int i = 0; i < n; i++)
+      {
+         const double t = 2.0*ir.IntPoint(i).x;
+         const double xs[3] = {t - 8.0*t*t, 2.0*t*t, 0.0};
+         for (int d = 0; d < 3; d++)
+         {
+            const int k = vdofs[i + n*d];
+            MFEM_VERIFY(k >= 0, "Unexpected segment node orientation.");
+            (*nodes)(k) = xs[d];
+         }
+      }
+   }
+
+   FindPointsGSLIB seg_finder;
+   Vector pad(1);
+   pad = 0.0;
+   seg_finder.SetupSurfWithAABBExpansion(seg, pad);
+   seg_finder.FindPoints(xyz, Ordering::byVDIM);
+   const Array<unsigned int> &seg_code = seg_finder.GetCode();
+   const Vector &seg_ref = seg_finder.GetReferencePosition();
+   seg_code.HostRead();
+   seg_ref.HostRead();
+   REQUIRE(seg_code[0] == 0);
+   REQUIRE(std::abs(seg_ref(0) - 0.5*tq) < 1e-8);
+   seg_finder.FreeData();
+
+   Mesh quad = Mesh::MakeCartesian2D(1, 1, Element::QUADRILATERAL);
+   quad.SetCurvature(2, false, 3);
+   {
+      GridFunction *nodes = quad.GetNodes();
+      const FiniteElementSpace *fes = nodes->FESpace();
+      const IntegrationRule &ir = fes->GetFE(0)->GetNodes();
+      Array<int> vdofs;
+      fes->GetElementVDofs(0, vdofs);
+      const int n = ir.GetNPoints();
+      for (int i = 0; i < n; i++)
+      {
+         const double t = 2.0*ir.IntPoint(i).x;
+         const double sv = 2.0*ir.IntPoint(i).y - 1.0;
+         const double xs[3] = {t - 8.0*t*t, 2.0*t*t, sv};
+         for (int d = 0; d < 3; d++)
+         {
+            const int k = vdofs[i + n*d];
+            MFEM_VERIFY(k >= 0, "Unexpected quad node orientation.");
+            (*nodes)(k) = xs[d];
+         }
+      }
+   }
+
+   FindPointsGSLIB quad_finder;
+   quad_finder.SetupSurfWithAABBExpansion(quad, pad);
+   quad_finder.FindPoints(xyz, Ordering::byVDIM);
+   const Array<unsigned int> &quad_code = quad_finder.GetCode();
+   const Vector &quad_ref = quad_finder.GetReferencePosition();
+   quad_code.HostRead();
+   quad_ref.HostRead();
+   REQUIRE(quad_code[0] == 0);
+   REQUIRE(std::abs(quad_ref(0) - 0.5*tq) < 1e-8);
+   REQUIRE(std::abs(quad_ref(1) - 0.5) < 1e-8);
+   quad_finder.FreeData();
+}
+
 // Generate a 4x4 Quad/Hex Mesh and interpolate point in the center of domain
 // at element boundary. This tests L2 projection with and without averaging.
 TEST_CASE("GSLIBInterpolateL2ElementBoundary",
