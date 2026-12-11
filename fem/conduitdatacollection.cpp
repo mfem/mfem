@@ -300,10 +300,153 @@ void GetExpandedGroupNodes(const conduit::Node &n_adjset,
 }
 
 /**
-  @brief Iterates over all faces for each zone in the input topology where all
-         of the face's nodes are selected in the @a n_selectedNodes array. For these
-         selected faces, a function is invoked that lets the function append to the
-         new topology being created in @a n_output.
+  @brief Iterate over the element faces (or edges in 2D) and invoke a function
+         on the node ids that make up the entity.
+  @param n_topo The topology whose faces/edges we're iterating.
+  @param func The function to call with the ids.
+ */
+template <typename FuncType>
+void iterate_element_faces(const conduit::Node &n_topo, FuncType &&func)
+{
+   // Iterate over the elements in the topology and for each face or edge,
+   // invoke a function.
+   conduit::blueprint::mesh::utils::topology::iterate_elements(
+      n_topo,
+      [&](conduit::blueprint::mesh::utils::topology::entity &e)
+   {
+      if (e.shape.is_polygonal())
+      {
+         for (conduit::index_t i = 0; i < e.element_ids.size(); i++)
+         {
+            conduit::index_t prev_i = (i == 0) ? (e.element_ids.size() - 1) : (i - 1);
+            constexpr int MAX_NODES_PER_EDGE = 2;
+            conduit::index_t thisEdgeIds[MAX_NODES_PER_EDGE] = {e.element_ids[prev_i], e.element_ids[i]};
+            func(e.entity_id, thisEdgeIds, 2);
+         }
+      }
+      else if (e.subelement_ids.empty())
+      {
+         // Iterate over the shapes in the element
+         for (conduit::index_t fi = 0; fi < e.shape.num_faces(); fi++)
+         {
+            conduit::index_t nFaceIds = 0;
+            const auto *faceIds = e.shape.get_face(fi, nFaceIds);
+
+            // Make the face ids.
+            constexpr int MAX_NODES_PER_FACE = 4;
+            conduit::index_t thisFaceIds[MAX_NODES_PER_FACE];
+            for (int i = 0; i < nFaceIds; i++)
+            {
+               thisFaceIds[i] = e.element_ids[faceIds[i]];
+            }
+
+            func(e.entity_id, thisFaceIds, nFaceIds);
+         }
+      }
+      else
+      {
+         // Polyhedral
+         for (const auto &face : e.subelement_ids)
+         {
+            func(e.entity_id, face.data(), static_cast<conduit::index_t>(face.size()));
+         }
+      }
+   });
+}
+
+using KeyType = conduit::uint64;
+using KeyCountMap = std::unordered_map<KeyType, int>;
+
+/**
+  @ Make a key from the list of supplied ids.
+
+  @param ids The list of ids.
+  @param nids The number of ids.
+
+  @return The key produced from the ids.
+ */
+inline KeyType makeKey(const conduit::index_t *ids, conduit::index_t nids)
+{
+   static std::vector<conduit::index_t> sorted;
+   if(static_cast<conduit::index_t>(sorted.size()) < nids)
+   {
+     sorted.resize(nids);
+   }
+
+   // Store the ids into the sorted vector and sort them.
+   for(conduit::index_t i = 0; i < nids; i++)
+   {
+     sorted[i] = ids[i];
+   }
+   std::sort(sorted.data(), sorted.data() + nids);
+
+   return conduit::utils::hash(sorted.data(), nids);
+}
+
+/**
+  @brief Returns a map of counts for face/edge uses in a topology.
+
+  @param n_topo The input topology
+
+  @return A map of keys to counts.
+ */
+template <typename FuncType>
+void iterate_external_faces(const conduit::Node &n_topo, FuncType &&func)
+{
+   KeyCountMap counts;
+
+   // Do a pass over the topology faces (or edges) to count how many times they are used.
+   iterate_element_faces(n_topo, [&](conduit::index_t, const conduit::index_t *ids, conduit::index_t nids)
+   {
+      const auto key = makeKey(ids, nids);
+      auto it = counts.find(key);
+      if(it == counts.end())
+      {
+         counts[key] = 1;
+      }
+      else
+      {
+         it->second++;
+      }
+   });
+   // Now iterate again and only invoke the function on the external faces/edges.
+   iterate_element_faces(n_topo, [&](conduit::index_t element_number, const conduit::index_t *ids, conduit::index_t nids)
+   {
+      const auto key = makeKey(ids, nids);
+      const auto it = counts.find(key);
+      const bool isExternal = (it != counts.end()) ? (it->second == 1) : false;
+
+      if(isExternal)
+      {
+         func(element_number, ids, nids);
+      }
+   });
+}
+
+/**
+  @brief Returns whether all points in \a ids are selected.
+
+  @param pointIsSelected A mask array for all points indicating whether they are selected.
+  @param ids The ids in the shape we're testing.
+  @param nids The number of ids we're testing.
+
+  @return True if all points are selected; false otherwise.
+ */
+inline bool allPointsSelected(const std::vector<int> &pointIsSelected, const conduit::index_t *ids, conduit::index_t nids)
+{
+   bool selected = true;
+   for (int i = 0; i < nids && selected; i++)
+   {
+      selected = selected && pointIsSelected[ids[i]];
+   }
+   return selected;
+}
+
+/**
+  @brief Iterates over all external faces (edges in 2D) for each zone in the input
+         topology where all of the face's nodes are selected in the
+         @a n_selectedNodes array. For these selected faces, a function is invoked
+         that lets the function append to the new topology being created in @a n_output.
 
   @tparam FuncType A callable type that accepts various connectivity-related vectors.
 
@@ -338,84 +481,19 @@ void extract_topology_with_selected_nodes(const conduit::Node &n_topo,
    std::vector<conduit::index_t> originalElement;
    int counts[] = {0, 0, 0 /*line*/, 0 /*tri*/, 0 /*quad*/, 0 /*polygon*/};
    const auto nzones = conduit::blueprint::mesh::topology::length(n_topo);
-   conduit::blueprint::mesh::utils::topology::iterate_elements(
-      n_topo,
-      [&](conduit::blueprint::mesh::utils::topology::entity &e)
+
+   // Iterate over the external faces (or edges in 2D) and if the entity's points
+   // are all selected, call the supplied function on it.
+   iterate_external_faces(n_topo, [&](conduit::index_t element_number, const conduit::index_t *ids, conduit::index_t nids)
    {
-      if (e.shape.is_polygonal())
-      {
-         // We have to handle polygons specially because ShapeType::num_faces(),
-         // ShapeType::get_face() does not do what we need for polygons because of
-         // their dynamic sizes.
-         for (conduit::index_t i = 0; i < e.element_ids.size(); i++)
-         {
-            conduit::index_t prev_i = (i == 0) ? (e.element_ids.size() - 1) : (i - 1);
-            constexpr int MAX_NODES_PER_EDGE = 2;
-            conduit::index_t thisEdgeIds[MAX_NODES_PER_EDGE] = {e.element_ids[prev_i], e.element_ids[i]};
-            bool allPointsSelected = pointIsSelected[thisEdgeIds[0]] &&
-                                     pointIsSelected[thisEdgeIds[1]];
-            // Make a face
-            if (allPointsSelected)
-            {
-               const int index =
-                  func(e.entity_id, thisEdgeIds, MAX_NODES_PER_EDGE, conn, sizes, offsets,
-                       originalElement);
+     // If all of the points are selected, we can add the entity.
+     if(allPointsSelected(pointIsSelected, ids, nids))
+     {
+        const int index = func(element_number, ids, nids,
+                               conn, sizes, offsets, originalElement);
 
-               counts[index]++;
-            }
-         }
-      }
-      else if (e.subelement_ids.empty())
-      {
-         // Iterate over the shapes in the face and determine whether the face gets made.
-         for (conduit::index_t fi = 0; fi < e.shape.num_faces(); fi++)
-         {
-            conduit::index_t nFaceIds = 0;
-            const auto *faceIds = e.shape.get_face(fi, nFaceIds);
-            bool allPointsSelected = true;
-            for (int i = 0; i < nFaceIds && allPointsSelected; i++)
-            {
-               const auto id = e.element_ids[faceIds[i]];
-               allPointsSelected &= pointIsSelected[id];
-            }
-            // Make a face
-            if (allPointsSelected)
-            {
-               constexpr int MAX_NODES_PER_FACE = 4;
-               conduit::index_t thisFaceIds[MAX_NODES_PER_FACE];
-               for (int i = 0; i < nFaceIds; i++)
-               {
-                  thisFaceIds[i] = e.element_ids[faceIds[i]];
-               }
-               const int index =
-                  func(e.entity_id, thisFaceIds, nFaceIds, conn, sizes, offsets, originalElement);
-
-               counts[index]++;
-            }
-         }
-      }
-      else
-      {
-         for (const auto &face : e.subelement_ids)
-         {
-            bool allPointsSelected = true;
-            for (const auto &id : face) { allPointsSelected &= pointIsSelected[id]; }
-
-            // Make a face
-            if (allPointsSelected)
-            {
-               const int index = func(e.entity_id,
-                                      face.data(),
-                                      face.size(),
-                                      conn,
-                                      sizes,
-                                      offsets,
-                                      originalElement);
-
-               counts[index]++;
-            }
-         }
-      }
+        counts[index]++;
+     }
    });
 
    // Look in counts to determine the spatial dimension.
@@ -753,7 +831,7 @@ void ConduitParMeshBuilder::GetSelectedFaceTopologyFromAdjset(
          connectivity.push_back(faceIds[i]);
       }
       originalElement.push_back(elementNumber);
-      return std::max(nFaceIds, conduit::index_t {5});
+      return std::max(nFaceIds, conduit::index_t {5} /*polygon*/);
    });
 }
 
@@ -1099,8 +1177,13 @@ void ConduitParMeshBuilder::BuildTable(mfem::Table &t,
 {
    const auto numGroups = static_cast<int>(values.size());
 
+   // NOTE: We use Memory<int> to allocate memory so it can be deallocated
+   //       successfully when MFEM uses Umpire. The Table will own the allocated
+   //       memory after the call to SetIJ().
+
    // Build I
-   int *I = new int[numGroups + 1];
+   Memory<int> IValues(numGroups + 1);
+   int *I = IValues;
    I[0] = 0;
    for (int g = 0; g < numGroups; ++g)
    {
@@ -1110,7 +1193,8 @@ void ConduitParMeshBuilder::BuildTable(mfem::Table &t,
    const int nnz = I[numGroups];
 
    // Build J
-   int *J = new int[nnz];
+   Memory<int> JValues(nnz);
+   int *J = JValues;
    int pos = 0;
    for (int g = 0; g < numGroups; ++g)
    {
