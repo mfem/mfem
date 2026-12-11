@@ -461,6 +461,9 @@ TEST_CASE("SparseMatrix device Mult and Transpose", "[SparseMatrix][GPU]")
          REQUIRE(X->GetMemoryI().DeviceIsValid());
          REQUIRE(X->GetMemoryJ().DeviceIsValid());
          REQUIRE(X->GetMemoryData().DeviceIsValid());
+         REQUIRE_FALSE(X->GetMemoryI().HostIsValid());
+         REQUIRE_FALSE(X->GetMemoryJ().HostIsValid());
+         REQUIRE_FALSE(X->GetMemoryData().HostIsValid());
       }
    }
 #endif
@@ -485,7 +488,8 @@ TEST_CASE("SparseMatrix device Mult and Transpose", "[SparseMatrix][GPU]")
 }
 
 // DeviceMult and DeviceTranspose return device-only CSR. In-tree host readers
-// such as EliminateRowCol must bring that CSR back before indexing it.
+// must use HostRead before reading; writes, such as EliminateRowCol, need
+// HostReadWrite to invalidate the device copy before modifying the host data.
 TEST_CASE("SparseMatrix device-only product through boundary elimination",
           "[SparseMatrix]")
 {
