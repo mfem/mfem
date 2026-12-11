@@ -35,7 +35,7 @@ real_t MomentFittingIntRules::Eval(
    return level_set_sign * level_set.Eval(reference);
 }
 
-void MomentFittingIntRules::EvalGradient(
+bool MomentFittingIntRules::EvalGradient(
    ElementTransformation &transformation,
    const IntegrationPoint &point, Vector &gradient) const
 {
@@ -45,9 +45,41 @@ void MomentFittingIntRules::EvalGradient(
    reference.Set(coordinates.GetData(), coordinates.Size());
    Vector reference_gradient;
    level_set.EvalGradient(reference, reference_gradient);
+   if (reference_gradient.Size() != transformation.GetSpaceDim())
+   {
+      return false;
+   }
+   for (int component = 0; component < reference_gradient.Size(); ++component)
+   {
+      if (!std::isfinite(reference_gradient(component))) { return false; }
+   }
    transformation.SetIntPoint(&point);
    transformation.Jacobian().MultTranspose(reference_gradient, gradient);
    gradient *= level_set_sign;
+   if (gradient.Size() != transformation.GetDimension())
+   {
+      return false;
+   }
+   for (int component = 0; component < gradient.Size(); ++component)
+   {
+      if (!std::isfinite(gradient(component))) { return false; }
+   }
+   return true;
+}
+
+bool MomentFittingIntRules::EvalUnitNormal(
+   ElementTransformation &transformation,
+   const IntegrationPoint &point, Vector &normal) const
+{
+   if (!EvalGradient(transformation, point, normal)) { return false; }
+   const real_t norm = normal.Norml2();
+   if (!std::isfinite(norm) || norm <= 0.) { return false; }
+   normal *= -1. / norm;
+   for (int component = 0; component < normal.Size(); ++component)
+   {
+      if (!std::isfinite(normal(component))) { return false; }
+   }
+   return true;
 }
 
 void MomentFittingIntRules::InitSurface(int order, ElementTransformation& Tr)
@@ -590,8 +622,11 @@ void MomentFittingIntRules::ComputeSurfaceWeights2D(ElementTransformation& Tr)
 
       for (int ip = 0; ip < ir.GetNPoints(); ip++)
       {
-         EvalGradient(Trafo, ir.IntPoint(ip), normal);
-         normal *= (-1. / normal.Norml2());
+         if (!EvalUnitNormal(Trafo, ir.IntPoint(ip), normal))
+         {
+            ir.SetSize(0);
+            return;
+         }
 
          DenseMatrix shapes;
          OrthoBasis2D(ir.IntPoint(ip), shapes);
@@ -797,8 +832,11 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
 
       for (int ip = 0; interior == false && ip < sir->GetNPoints(); ip++)
       {
-         EvalGradient(Trafo, sir->IntPoint(ip), normal);
-         normal *= (-1. / normal.Norml2());
+         if (!EvalUnitNormal(Trafo, sir->IntPoint(ip), normal))
+         {
+            ir.SetSize(0);
+            return;
+         }
 
          DenseMatrix shapes;
          BasisAD2D(sir->IntPoint(ip), shapes);
@@ -981,8 +1019,11 @@ void MomentFittingIntRules::ComputeSurfaceWeights3D(ElementTransformation& Tr)
       // Form the matrix.
       for (int ip = 0; ip < ir.GetNPoints(); ip++)
       {
-         EvalGradient(Trafo, ir.IntPoint(ip), normal);
-         normal *= (-1. / normal.Norml2());
+         if (!EvalUnitNormal(Trafo, ir.IntPoint(ip), normal))
+         {
+            ir.SetSize(0);
+            return;
+         }
 
          DenseMatrix shapes;
          OrthoBasis3D(ir.IntPoint(ip), shapes);
@@ -1148,8 +1189,11 @@ void MomentFittingIntRules::ComputeVolumeWeights3D(ElementTransformation& Tr,
       // Integrate over the cut surface using the already computed rule.
       for (int ip = 0; interior == false && ip < sir->GetNPoints(); ip++)
       {
-         EvalGradient(Trafo, sir->IntPoint(ip), normal);
-         normal *= (-1. / normal.Norml2());
+         if (!EvalUnitNormal(Trafo, sir->IntPoint(ip), normal))
+         {
+            ir.SetSize(0);
+            return;
+         }
 
          DenseMatrix shapes;
          BasisAD3D(sir->IntPoint(ip), shapes);
@@ -1734,7 +1778,8 @@ public:
       {
          output.Clear();
          report.status = CutQuadratureReport::Status::NumericalFailure;
-         report.message = "Moment-rule construction failed to converge.";
+         report.message = "Moment-rule construction encountered a "
+                          "numerical failure.";
          report.moment_degree = order;
          return report;
       }

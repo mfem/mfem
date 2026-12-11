@@ -91,8 +91,10 @@ protected:
 
    real_t Eval(ElementTransformation &transformation,
                const IntegrationPoint &point) const;
-   void EvalGradient(ElementTransformation &transformation,
+   bool EvalGradient(ElementTransformation &transformation,
                      const IntegrationPoint &point, Vector &gradient) const;
+   bool EvalUnitNormal(ElementTransformation &transformation,
+                       const IntegrationPoint &point, Vector &normal) const;
    /// Find a zero between physical points of opposite level-set sign.
    bool FindBracketedRoot(ElementTransformation &transformation,
                           const Vector &positive, const Vector &negative,
