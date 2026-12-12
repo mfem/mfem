@@ -633,6 +633,9 @@ class DerivativeAssemble
    /// all of them.
    static constexpr auto qp_cache_layout =
       MakeStaticQpCacheLayout<derivative_id, qfunc_t, inputs_t, outputs_t>();
+   static_assert(!has_sparse_input_v<qp_cache_layout>,
+                 "assembly of a derivative w.r.t. a sparse_tensor input is not "
+                 "supported");
    /// Output operators grouped by field in first-appearance order. Descriptor
    /// indices map those local groups back to the ordering of ctx.outfds.
    const std::shared_ptr<const OutputFieldGroups<outputs_t>> output_groups;

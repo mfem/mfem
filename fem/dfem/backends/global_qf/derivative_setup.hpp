@@ -117,6 +117,9 @@ struct DerivativeSetup
    static constexpr auto qp_cache_layout =
       MakeStaticQpCacheLayout<
       derivative_id, local_qf_signature_t, inputs_t, outputs_t>();
+   static_assert(!has_sparse_input_v<qp_cache_layout>,
+                 "GlobalQF derivative w.r.t. a sparse_tensor input is not "
+                 "supported");
    static constexpr auto input_activity =
    detail::make_activity_map<derivative_id>(inputs_t {});
 

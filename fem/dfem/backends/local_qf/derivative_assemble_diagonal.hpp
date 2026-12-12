@@ -58,6 +58,9 @@ class DerivativeAssembleDiagonal
    const ParFiniteElementSpace *trial_fes;
    static constexpr auto qp_cache_layout =
       MakeStaticQpCacheLayout<derivative_id, qfunc_t, inputs_t, outputs_t>();
+   static_assert(!has_sparse_input_v<qp_cache_layout>,
+                 "diagonal assembly of a derivative w.r.t. a sparse_tensor "
+                 "input is not supported");
    /// Output operators grouped by field in first-appearance order.
    const std::shared_ptr<const OutputFieldGroups<outputs_t>> output_groups;
    const std::vector<int> group_num_test_dof_1d;
