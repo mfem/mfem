@@ -541,8 +541,19 @@ void PABilinearFormExtension::MultInternal(const Vector &x, Vector &y,
          {
             elem_restrict->Mult(x, localX);
          }
-         localY = 0.0;
-         for (int i = 0; i < iSz; ++i)
+         // When the first integrator acts on all elements, let it overwrite
+         // localY directly; this avoids a separate pass zeroing the E-vector.
+         int i0 = 0;
+         if (!useAbs && !elem_markers[0] &&
+             integrators[0]->MultPA(localX, localY))
+         {
+            i0 = 1;
+         }
+         else
+         {
+            localY = 0.0;
+         }
+         for (int i = i0; i < iSz; ++i)
          {
             AddMultWithMarkers(*integrators[i], localX, elem_markers[i],
                                *elem_attributes, false, localY, useAbs);
