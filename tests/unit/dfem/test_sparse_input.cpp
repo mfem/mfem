@@ -212,20 +212,36 @@ void sparse_mass(int p)
       }
    }
 
-   SECTION("JVP w.r.t. a sparse input")
+   SECTION("JVP and its transpose w.r.t. a sparse input")
    {
-      constexpr auto kernels = DerivativeKernels::Action;
+      constexpr auto kernels = DerivativeKernels::Action |
+                               DerivativeKernels::Apply |
+                               DerivativeKernels::ApplyTranspose;
       DifferentiableOperator dop(in_fds, out_fds, pmesh);
       dop.AddDomainIntegrator<LocalQFBackend, kernels>(
          qfn, IT {}, OT {}, *ir, all_domain_attr, Derivatives<RHO> {});
 
-      MultiVector MX{X, frac, rho, N}, MZ{Z};
-      auto dRdRho = dop.GetDerivative(RHO, MX, false);
-      dRdRho->Mult(drho, MZ);
-
       // R is linear in rho, so the JVP is R(drho)
+      MultiVector MX{X, frac, rho, N}, MZ{Z};
       legacy_mult(drho, Y);
-      check_result(Y, Z);
+      for (const bool use_cached_setup : {false, true})
+      {
+         CAPTURE(use_cached_setup);
+         Vector R(Y);
+         auto dRdRho = dop.GetDerivative(RHO, MX, use_cached_setup);
+         dRdRho->Mult(drho, MZ);
+         check_result(R, Z);
+      }
+
+      // The transpose gives v . (J drho) = (J^T v) . drho
+      Vector V(tvsize), G(2 * nnz);
+      V.Randomize(5);
+      MultiVector MV{V};
+      auto dRdRho = dop.GetDerivative(RHO, MX, true);
+      dRdRho->MultTranspose(MV, G);
+      const MPI_Comm comm = pmesh.GetComm();
+      REQUIRE(InnerProduct(comm, G, drho) ==
+              MFEM_Approx(InnerProduct(comm, V, Z)));
    }
 }
 
