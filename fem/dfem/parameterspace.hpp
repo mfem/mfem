@@ -156,6 +156,44 @@ private:
    int lsize;
 };
 
+/// @brief Parameter space with a varying number of entries per quadrature
+/// point, read with Identity into a sparse_tensor parameter.
+///
+/// Point p = q + nq * e owns entries offsets[p] to offsets[p + 1] - 1, each
+/// of vdim components and with an optional id, e.g. its material.
+class SparseParameterSpace : public ParameterSpace
+{
+public:
+   /// @param offsets The nq * ne + 1 offsets of the points.
+   /// @param ids The id of each entry, or empty.
+   /// @param vdim The components of one entry.
+   SparseParameterSpace(const Array<int> &offsets, const Array<int> &ids,
+               int vdim = 1) :
+      ParameterSpace(vdim), offsets(offsets), ids(ids)
+   {
+      MFEM_VERIFY(offsets.Size() > 0 && offsets[0] == 0,
+                  "SparseParameterSpace: offsets must start at 0");
+      MFEM_VERIFY(ids.Size() == 0 || ids.Size() == offsets.Last(),
+                  "SparseParameterSpace: one id per entry expected");
+   }
+
+   int GetTrueVSize() const override { return vdim * offsets.Last(); }
+
+   int GetVSize() const override { return vdim * offsets.Last(); }
+
+   /// Entries are read at the points, there is no basis.
+   const Operator* GetB() const override { return nullptr; }
+
+   const Operator* GetBt() const override { return nullptr; }
+
+   const Array<int> &GetOffsets() const { return offsets; }
+
+   const Array<int> &GetIds() const { return ids; }
+
+private:
+   Array<int> offsets, ids;
+};
+
 class ParameterFunction : public Vector
 {
 public:

@@ -1598,6 +1598,13 @@ int GetTrueVSize(const FieldDescriptor &f)
    }, f.data);
 }
 
+/// The SparseParameterSpace of @a f, null if it has another space.
+inline const SparseParameterSpace *GetSparseSpace(const FieldDescriptor &f)
+{
+   const auto *ps = std::get_if<const ParameterSpace *>(&f.data);
+   return ps ? dynamic_cast<const SparseParameterSpace *>(*ps) : nullptr;
+}
+
 /// @brief Get the vdim of a field descriptor.
 ///
 /// @param f the field descriptor.

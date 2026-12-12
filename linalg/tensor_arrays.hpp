@@ -14,6 +14,7 @@
 
 #include "tensor.hpp"
 #include "../general/enzyme.hpp"
+#include "../general/forall.hpp"
 #include <array>       // std::array, std::size_t (indirectly)
 #include <type_traits> /* std::remove_cv_t, std::remove_reference_t,
                           std::is_const_v */
@@ -400,6 +401,69 @@ decltype(auto) make_tensor_array(scalar_t *ptr, dyn_sizes_t... dynamic_sizes)
 /// Short name for one-dimensional tensor_ndarray: tensor_array.
 template <typename scalar_t, int... tensor_sizes>
 using tensor_array = tensor_ndarray<scalar_t, 1, tensor_sizes...>;
+
+/// @brief The entries of one point of a SparseParameterSpace. Entry k is a T,
+/// or a tensor<T, n...> with component (i, j) at i + n0 * j (column-major)
+template <typename T = real_t, int... n>
+struct sparse_tensor
+{
+   /// Rank of an entry
+   static constexpr int rank = sizeof...(n);
+   static_assert(rank <= 2, "sparse_tensor: entries of rank <= 2");
+
+   /// Components of an entry, the vdim of the SparseParameterSpace
+   static constexpr int entry_size = (n * ... * 1);
+
+   const real_t *data = nullptr;
+   const real_t *ddata = nullptr; ///< gradients for a dual T, or null
+   const int *ids = nullptr; ///< null if the SparseParameterSpace has no ids
+   int count = 0; ///< entries at the point
+
+   MFEM_HOST_DEVICE int size() const { return count; }
+
+   /// Id of entry @a k, see SparseParameterSpace.
+   MFEM_HOST_DEVICE int id(const int k) const { return ids[k]; }
+
+   /// Entry @a k.
+   MFEM_HOST_DEVICE auto operator()(const int k) const
+   {
+      const int b = entry_size * k;
+      if constexpr (rank == 0) { return value(b); }
+      else
+      {
+         constexpr int e[] = {n...};
+         tensor<T, n...> t;
+         if constexpr (rank == 1)
+         {
+            MFEM_UNROLL(e[0])
+            for (int i = 0; i < e[0]; i++) { t[i] = value(b + i); }
+         }
+         else
+         {
+            MFEM_UNROLL(e[1])
+            for (int j = 0; j < e[1]; j++)
+            {
+               MFEM_UNROLL(e[0])
+               for (int i = 0; i < e[0]; i++)
+               {
+                  t[i][j] = value(b + i + e[0] * j);
+               }
+            }
+         }
+         return t;
+      }
+   }
+
+private:
+   MFEM_HOST_DEVICE T value(const int i) const
+   {
+      if constexpr (is_dual_number_v<T>)
+      {
+         return T{data[i], ddata ? ddata[i] : real_t(0)};
+      }
+      else { return data[i]; }
+   }
+};
 
 } // namespace mfem::future
 
