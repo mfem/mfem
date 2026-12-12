@@ -13,6 +13,7 @@
 // Compile-time quadrature argument metadata for local q-functions
 
 #include "../../../../linalg/tensor.hpp"
+#include "../../../../linalg/tensor_arrays.hpp"
 
 #include "../../integrator_ctx.hpp"
 #include "../../util.hpp"
@@ -131,6 +132,14 @@ struct qf_param_shape<tensor<scalar_t>>
    static constexpr int ni = 1, nk = 1;
 };
 
+/// A sparse_tensor has no static size, its entry count varies per point.
+template <typename T, int... n>
+struct qf_param_shape<sparse_tensor<T, n...>>
+{
+   static constexpr int rank = 0;
+   static constexpr std::array<int, 0> extents {};
+};
+
 ///////////////////////////////////////////////////////////////////////////////
 /// Type used in quadrature registers for parameter
 template <typename T>
@@ -215,6 +224,40 @@ MFEM_HOST_DEVICE inline void qf_identity_write_value(
       }
    }
    else { as_tensor<ARG>(&YE(0, qx, qy, qz, e)) = arg; }
+}
+
+/// Extents along y and z of @a n points per axis on an entity of dimension
+/// @a DIM: @a n inside the entity dimension, 1 beyond it.
+template <int DIM> MFEM_HOST_DEVICE constexpr int ny(const int n)
+{ return DIM > 1 ? n : 1; }
+
+template <int DIM> MFEM_HOST_DEVICE constexpr int nz(const int n)
+{ return DIM > 2 ? n : 1; }
+
+/// Entries of a field on a SparseParameterSpace
+struct SparseEntries
+{
+   const int *offsets = nullptr;
+   const int *ids = nullptr;
+   int nentries = 0;
+};
+
+/// Pulls the sparse_tensor of point (qx, qy, qz) of entity @a e from @a XE.
+template <int DIM, typename ARG, typename XE_T>
+MFEM_HOST_DEVICE inline ARG qf_sparse_pull(
+   const SparseEntries &s, const XE_T &XE, const real_t *dXE,
+   const int q1d, const int qx, const int qy, const int qz, const int e)
+{
+   const int p = qx + q1d * (qy + ny<DIM>(q1d) * (qz + nz<DIM>(q1d) * e));
+   const int o0 = s.offsets[p], o1 = s.offsets[p + 1];
+   constexpr int v = ARG::entry_size;
+   const real_t *x = XE;
+   ARG arg;
+   arg.data = x + v * o0;
+   arg.ddata = dXE ? dXE + v * o0 : nullptr;
+   arg.ids = s.ids ? s.ids + o0 : nullptr;
+   arg.count = o1 - o0;
+   return arg;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -983,6 +1026,7 @@ struct FieldMetadata
    std::array<DofToQuadMap, N> dtq; ///< 1D basis and gradient
    std::array<size_t, N> idx;       ///< E-vector slot, SIZE_MAX for Weight
    std::array<int, N> vdim;
+   std::array<SparseEntries, N> sparse; ///< empty off a SparseParameterSpace
 
    // d1d and q1d sizes accessor methods
    MFEM_HOST_DEVICE int d1d(const size_t i) const
@@ -991,10 +1035,41 @@ struct FieldMetadata
    MFEM_HOST_DEVICE int q1d(const size_t i) const
    { return dtq[i].B.GetShape()[DofToQuadMap::Index::QP]; }
 
+   /// Whether field i is on a SparseParameterSpace
+   MFEM_HOST_DEVICE bool is_sparse(const size_t i) const
+   { return sparse[i].offsets != nullptr; }
+
    // d1d/q1d arrays accessor methods for all fields
    std::array<int, N> d1ds() const { return get_D1D(dtq); }
    std::array<int, N> q1ds() const { return get_Q1D(dtq); }
 };
+
+/// SparseEntries of each Identity in @a fops_t on a SparseParameterSpace
+template <typename fops_t, typename entity_t, size_t N>
+std::array<SparseEntries, N>
+get_sparse_entries(const IntegratorContext<entity_t> &ctx,
+                   const std::vector<FieldDescriptor> &fds,
+                   const std::array<size_t, N> &idx)
+{
+   std::array<SparseEntries, N> sparse {};
+   for_constexpr_host<N>([&](auto ic)
+   {
+      constexpr size_t i = ic.value;
+      // Only Identity reads a SparseParameterSpace
+      if constexpr (is_identity_fop_v<tuple_element_t<i, fops_t>>)
+      {
+         const SparseParameterSpace *ss = GetSparseSpace(fds[idx[i]]);
+         if (!ss) { return; } // not sparse, entries stay empty
+         const Array<int> &off = ss->GetOffsets();
+         MFEM_VERIFY(off.Size() == ctx.nentities * ctx.ir.GetNPoints() + 1,
+                     "SparseParameterSpace offsets do not match the points");
+         sparse[i].offsets = off.Read();
+         sparse[i].ids = ss->GetIds().Size() ? ss->GetIds().Read() : nullptr;
+         sparse[i].nentries = off.Last();
+      }
+   });
+   return sparse;
+}
 
 /// FieldMetadata of the field operators @a fops, whose E-vectors are indexed
 /// like @a fds (ctx.infds or ctx.outfds). Sets the dimensions of @a fops.
@@ -1008,7 +1083,8 @@ MakeFieldMetadata(const IntegratorContext<entity_t> &ctx, fops_t &fops,
                        fops, dtqs, create_union_field_map_for_dtq(ctx, fops),
                        ctx.unionfds, ctx.ir);
    const auto idx = create_descriptors_to_fields_map<entity_t>(fds, fops);
-   return { dtq, idx, get_vdim(fops) };
+   const auto sparse = get_sparse_entries<fops_t>(ctx, fds, idx);
+   return { dtq, idx, get_vdim(fops), sparse };
 }
 
 
@@ -1227,6 +1303,9 @@ struct QpCacheLayout
 template <typename fop_t, typename param_t>
 constexpr std::array<int, 2> QpCacheExtents()
    {
+   static_assert(!is_sparse_tensor_v<param_t>,
+                 "cached derivative w.r.t. a sparse_tensor input is not "
+                 "supported yet, use DerivativeKernels::Action");
    using shape = qf_param_shape<param_t>;
    if constexpr (is_gradient_fop_v<fop_t> && shape::rank == 1)
    { return {1, shape::ni}; }
@@ -1289,14 +1368,6 @@ void VerifyQpCacheLayout(const QpCacheLayout<n_inputs, n_outputs> &layout,
       });
    }
 
-/// Extents along y and z of @a n points per axis on an entity of dimension
-/// @a DIM: @a n inside the entity dimension, 1 beyond it.
-template <int DIM> MFEM_HOST_DEVICE constexpr int ny(const int n)
-{ return DIM > 1 ? n : 1; }
-
-template <int DIM> MFEM_HOST_DEVICE constexpr int nz(const int n)
-{ return DIM > 2 ? n : 1; }
-
 /// The type of @a Ts for entity dimension @a DIM, counted from 1:
 /// pick_byDIM<DIM, T1D, T2D, T3D>.
 template <int DIM, typename... Ts>
@@ -1307,6 +1378,7 @@ using pick_byDIM = tuple_element_t<DIM - 1, tuple<Ts...>>;
 template <int DIM, typename FOP, size_t N>
 int ESize(const FieldMetadata<N> &m, const size_t i, const int ne)
 {
+   if (m.is_sparse(i)) { return m.vdim[i] * m.sparse[i].nentries; }
    const bool dofs = is_value_fop_v<FOP> || is_gradient_fop_v<FOP>;
    const int n = dofs ? m.d1d(i) : m.q1d(i);
    return n * ny<DIM>(n) * nz<DIM>(n) * m.vdim[i] * ne;
@@ -1314,8 +1386,8 @@ int ESize(const FieldMetadata<N> &m, const size_t i, const int ne)
 
 /// Tensor view of the E-vector @a x of field @a i of @a m, with field operator
 /// @a FOP, on @a ne entities of dimension @a DIM: dofs (d, d, d, v, ne) for
-/// Value and Gradient, quadrature data (v, q, q, q, ne) otherwise. Axes beyond
-/// DIM have extent 1.
+/// Value and Gradient, entries (v, 1, 1, 1, n) on a SparseParameterSpace,
+/// quadrature data (v, q, q, q, ne) otherwise. Axes beyond DIM have extent 1.
 template <int DIM, typename FOP, typename T, size_t N>
 auto ReshapeE(T *x, const FieldMetadata<N> &m, const size_t i, const int ne)
 {
@@ -1329,9 +1401,47 @@ auto ReshapeE(T *x, const FieldMetadata<N> &m, const size_t i, const int ne)
    {
       static_assert(is_identity_fop_v<FOP> || is_functionalvalue_fop_v<FOP>,
                     "Unsupported FieldOperator");
+      if (m.is_sparse(i))
+      { return Reshape(x, v, 1, 1, 1, m.sparse[i].nentries); }
       const int q = m.q1d(i);
       return Reshape(x, v, q, ny<DIM>(q), nz<DIM>(q), ne);
    }
+}
+
+/// Checks the sparse_tensor parameters of @a qfunc_t against their inputs,
+/// and that no output is on a SparseParameterSpace
+template <typename qfunc_t, typename inputs_t, size_t N, size_t M = 0>
+void VerifySparseEntries(const FieldMetadata<N> &in,
+                         const FieldMetadata<M> &out = {})
+{
+   // Outputs check
+   for (size_t o = 0; o < M; o++)
+   {
+      MFEM_VERIFY(!out.is_sparse(o), "output " << o << " on a "
+                  "SparseParameterSpace is not supported");
+   }
+
+   // Inputs check
+   for_constexpr_host<N>([&](auto ic)
+   {
+      constexpr size_t i = ic.value;
+      using param_t = typename qf_param_slot<qfunc_t, i>::qf_decay_param_t;
+      if constexpr (is_sparse_tensor_v<param_t>)
+      {
+         static_assert(is_identity_fop_v<tuple_element_t<i, inputs_t>>,
+                       "a sparse_tensor parameter needs an Identity input");
+         MFEM_VERIFY(in.is_sparse(i), "sparse_tensor input " << i
+                     << " needs a SparseParameterSpace");
+         MFEM_VERIFY(param_t::entry_size == in.vdim[i],
+                     "sparse_tensor entry size does not match the "
+                     "SparseParameterSpace vdim for input " << i);
+      }
+      else
+      {
+         MFEM_VERIFY(!in.is_sparse(i), "input " << i << " on a "
+                     "SparseParameterSpace needs a sparse_tensor parameter");
+      }
+   });
 }
 
 /// Views of the inputs @a inputs_t of an integrator: the E-vectors @a xe of

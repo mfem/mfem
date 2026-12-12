@@ -497,6 +497,15 @@ inline void integrate(
 }
 
 
+template <typename T>
+struct is_sparse_tensor : std::false_type {};
+
+template <typename T, int... n>
+struct is_sparse_tensor<sparse_tensor<T, n...>> : std::true_type {};
+
+template <typename T>
+constexpr bool is_sparse_tensor_v = is_sparse_tensor<T>::value;
+
 namespace detail
 {
 

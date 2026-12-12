@@ -165,6 +165,7 @@ public:
       MFEM_ASSERT(nfields <= ctx.unionfds.size(),
                   "LocalQFBackend: the q-function uses more fields than the "
                   "operator has");
+      VerifySparseEntries<qfunc_t, inputs_t>(in_data);
       VerifyQpCacheLayout(qp_cache_layout, inputs, outputs);
    }
 
@@ -298,7 +299,13 @@ public:
                      using FOP = tuple_element_t<i, inputs_t>;
                      using ARG =
                         typename qf_param_slot<qfunc_t, i>::qf_reg_param_t;
-                     if constexpr (is_identity_fop_v<FOP>)
+                     if constexpr (is_sparse_tensor_v<ARG>)
+                     {
+                        parg = qf_sparse_pull<DIM, ARG>(
+                                  in.sparse[i], XE, nullptr,
+                                  q1d, qx, qy, qz, e);
+                     }
+                     else if constexpr (is_identity_fop_v<FOP>)
                      {
                         parg = qf_identity_pull_value<ARG>(XE, qx, qy, qz, e);
                      }
@@ -334,7 +341,13 @@ public:
                      using FOP = tuple_element_t<i, inputs_t>;
                      using ARG =
                         typename qf_param_slot<qfunc_t, i>::qf_reg_param_t;
-                     if constexpr (is_identity_fop_v<FOP>)
+                     if constexpr (is_sparse_tensor_v<ARG>)
+                     {
+                        qarg = qf_sparse_pull<DIM, ARG>(
+                                  in.sparse[i], XE, nullptr,
+                                  q1d, qx, qy, qz, e);
+                     }
+                     else if constexpr (is_identity_fop_v<FOP>)
                      {
                         using DT =
                            typename qf_param_slot<qfunc_t, i>::qf_decay_param_t;

@@ -86,6 +86,8 @@ class Action
    static MFEM_HOST_DEVICE decltype(auto) direct_input_arg(
       RArgs &rargs,
       const InXEs &in_XE,
+      const FieldMetadata<n_inputs> &in,
+      const int q1d,
       const int qx,
       const int qy,
       const int qz,
@@ -94,7 +96,12 @@ class Action
       const auto &XE = in_XE[I];
       using FOP = tuple_element_t<I, inputs_t>;
       using ARG = typename qf_param_slot<qfunc_t, I>::qf_reg_param_t;
-      if constexpr (is_identity_fop_v<FOP>)
+      if constexpr (is_sparse_tensor_v<ARG>)
+      {
+         return qf_sparse_pull<backend_t::DIM, ARG>(
+                   in.sparse[I], XE, nullptr, q1d, qx, qy, qz, e);
+      }
+      else if constexpr (is_identity_fop_v<FOP>)
       {
          using DT = typename qf_param_slot<qfunc_t, I>::qf_decay_param_t;
          if constexpr (qf_param_uses_dual_v<DT>)
@@ -153,7 +160,9 @@ class Action
       const qfunc_t &qfunc,
       RArgs &rargs,
       const InXEs &in_XE,
+      const FieldMetadata<n_inputs> &in,
       const OutYEs &out_YE,
+      const int q1d,
       const int qx,
       const int qy,
       const int qz,
@@ -161,7 +170,8 @@ class Action
       std::index_sequence<InIs...>,
       std::index_sequence<OutIs...>)
    {
-      qfunc(direct_input_arg<backend_t, InIs>(rargs, in_XE, qx, qy, qz, e)...,
+      qfunc(direct_input_arg<backend_t, InIs>(rargs, in_XE, in, q1d,
+                                              qx, qy, qz, e)...,
             direct_output_arg<OutIs>(out_YE, qx, qy, qz, e)...);
    }
 
@@ -194,6 +204,7 @@ public:
       MFEM_ASSERT(nfields <= ctx.unionfds.size(),
                   "LocalQFBackend: the q-function uses more fields than the "
                   "operator has");
+      VerifySparseEntries<qfunc_t, inputs_t>(in_data, out_data);
    }
 
    /// Tile size the kernel must be built at: the shared B/G arrays are square
@@ -312,7 +323,7 @@ public:
                                 outputs_t>)
                   {
                      call_qfunc_direct<backend_t>(
-                        qfunc, rargs, in_XE, out_YE, qx, qy, qz, e,
+                        qfunc, rargs, in_XE, in, out_YE, q1d, qx, qy, qz, e,
                      std::make_index_sequence<n_inputs> {},
                      std::make_index_sequence<n_outputs> {});
                   }
@@ -331,7 +342,13 @@ public:
                         using FOP = tuple_element_t<i, inputs_t>;
                         using ARG =
                            typename qf_param_slot<qfunc_t, i>::qf_reg_param_t;
-                        if constexpr (is_identity_fop_v<FOP>)
+                        if constexpr (is_sparse_tensor_v<ARG>)
+                        {
+                           qarg = qf_sparse_pull<DIM, ARG>(
+                                     in.sparse[i], XE, nullptr,
+                                     q1d, qx, qy, qz, e);
+                        }
+                        else if constexpr (is_identity_fop_v<FOP>)
                         {
                            using DT =
                               typename qf_param_slot<qfunc_t, i>::qf_decay_param_t;

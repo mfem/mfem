@@ -120,6 +120,7 @@ public:
       MFEM_ASSERT(nfields <= ctx.unionfds.size(),
                   "LocalQFBackend: the q-function uses more fields than the "
                   "operator has");
+      VerifySparseEntries<qfunc_t, inputs_t>(in_data, out_data);
 
       MFEM_ASSERT(make_dependency_map(inputs).count(derivative_id),
                   "Derivative ID not found in dependency map");
@@ -286,7 +287,19 @@ public:
                      typename qf_param_slot<qfunc_t, i>::qf_reg_param_t;
                   MFEM_CONTRACT_VAR(targ);
                   MFEM_CONTRACT_VAR(XEd);
-                  if constexpr (is_identity_fop_v<FOP>)
+                  if constexpr (is_sparse_tensor_v<ARG>)
+                  {
+                     parg = qf_sparse_pull<DIM, ARG>(
+                               in.sparse[i], XE, nullptr,
+                               q1d, qx, qy, qz, e);
+                     if constexpr (input_activity[i])
+                     {
+                        targ = qf_sparse_pull<DIM, ARG>(
+                                  in.sparse[i], XEd, nullptr,
+                                  q1d, qx, qy, qz, e);
+                     }
+                  }
+                  else if constexpr (is_identity_fop_v<FOP>)
                   {
                      parg = qf_identity_pull_value<ARG>(XE, qx, qy, qz, e);
                      if constexpr (input_activity[i])
@@ -371,7 +384,14 @@ public:
                   using FOP = tuple_element_t<i, inputs_t>;
                   using ARG =
                      typename qf_param_slot<qfunc_t, i>::qf_reg_param_t;
-                  if constexpr (is_identity_fop_v<FOP>)
+                  if constexpr (is_sparse_tensor_v<ARG>)
+                  {
+                     const real_t *dXE = XEd;
+                     qarg = qf_sparse_pull<DIM, ARG>(
+                               in.sparse[i], XE, active ? dXE : nullptr,
+                               q1d, qx, qy, qz, e);
+                  }
+                  else if constexpr (is_identity_fop_v<FOP>)
                   {
                      using DT =
                         typename qf_param_slot<qfunc_t, i>::qf_decay_param_t;

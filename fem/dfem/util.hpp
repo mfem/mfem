@@ -2065,6 +2065,11 @@ std::array<DofToQuadMap, N> create_dtq_maps_impl(
                EntityTraits<entity_t>::Dimension(*vqs->GetSpace()->GetMesh());
             q1d = tensor_1d_size(ir.GetNPoints(), mesh_dimension);
          }
+         else if (GetSparseSpace(fd))
+         {
+            // No per-axis layout, entries are read by offsets
+            q1d = 1;
+         }
          else if (std::holds_alternative<const ParameterSpace *>(fd.data))
          {
             // The space gives its points per axis in its DofToQuad

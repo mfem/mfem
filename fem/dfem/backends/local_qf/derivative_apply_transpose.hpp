@@ -103,6 +103,7 @@ public:
                   "LocalQFBackend: the q-function uses more fields than the "
                   "operator has");
       VerifyQpCacheLayout(qp_cache_layout, inputs, outputs);
+      VerifySparseEntries<qfunc_t, inputs_t>(in_data, out_data);
 
       // Size the workspace that holds the output cotangent(s) in element
       // layout.
