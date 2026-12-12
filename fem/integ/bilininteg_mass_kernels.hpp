@@ -856,10 +856,6 @@ SmemPAMassApply3D_Element(const int e, const int NE, const real_t *b_,
             X[dz][dy][dx] = x(dx, dy, dz, e);
          }
       }
-      MFEM_FOREACH_THREAD_DIRECT(dx,x,Q1D)
-      {
-         B[dx][dy] = b(dx, dy);
-      }
    }
    if (tidz == 0)
    {
