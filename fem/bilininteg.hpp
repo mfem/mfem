@@ -2564,10 +2564,7 @@ public:
    static void AddSpecialization()
    {
       ApplyPAKernels::Specialization<DIM,D1D,Q1D>::Add();
-      if constexpr (DIM == 3)
-      {
-         ApplyPAOverwriteKernels::Specialization<DIM,D1D,Q1D>::Add();
-      }
+      ApplyPAOverwriteKernels::Specialization<DIM,D1D,Q1D>::Add();
       DiagonalPAKernels::Specialization<DIM,D1D,Q1D>::Add();
       AddSimplexSpecialization<DIM,D1D,Q1D>();
    }

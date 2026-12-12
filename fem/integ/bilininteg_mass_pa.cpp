@@ -209,10 +209,10 @@ void MassIntegrator::AddMultPA(const Vector &x, Vector &y) const
 
 bool MassIntegrator::MultPA(const Vector &x, Vector &y) const
 {
-   // Only the specialized 3D tensor-product kernels support overwriting the
+   // Only the specialized 2D/3D tensor-product kernels support overwriting the
    // output; every other configuration reports "unsupported" so that the
    // caller falls back to y = 0; AddMultPA(x, y).
-   if (DeviceCanUseCeed() || dim != 3 || fespace->UsesRaggedTensorBasis())
+   if (DeviceCanUseCeed() || fespace->UsesRaggedTensorBasis())
    {
       return false;
    }

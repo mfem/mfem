@@ -1067,8 +1067,9 @@ inline void PAMassApply2D(const int NE,
    });
 }
 
-// Shared memory PA Mass Apply 2D kernel
-template<int T_D1D = 0, int T_Q1D = 0>
+// Shared memory PA Mass Apply 2D kernel. With ACCUMULATE = false the output
+// is overwritten (y = M x) instead of accumulated into (y += M x).
+template<int T_D1D = 0, int T_Q1D = 0, bool ACCUMULATE = true>
 inline void SmemPAMassApply2D(const int NE,
                               const Array<real_t> &b_,
                               const Array<real_t> &bt_,
@@ -1090,10 +1091,10 @@ inline void SmemPAMassApply2D(const int NE,
    const auto b = b_.Read();
    const auto D = d_.Read();
    const auto x = x_.Read();
-   auto Y = y_.ReadWrite();
+   auto Y = ACCUMULATE ? y_.ReadWrite() : y_.Write();
    mfem::forall_2D_batch(NE, Q1D, Q1D, NBZ, [=] MFEM_HOST_DEVICE (int e)
    {
-      internal::SmemPAMassApply2D_Element<T_D1D,T_Q1D,T_NBZ>(
+      internal::SmemPAMassApply2D_Element<T_D1D,T_Q1D,T_NBZ,ACCUMULATE>(
          e, NE, b, D, x, Y, d1d, q1d);
    });
 }
@@ -1426,10 +1427,18 @@ ApplyKernelType MassIntegrator::ApplyPAKernels::Kernel()
 template<int DIM, int D1D, int Q1D>
 ApplyKernelType MassIntegrator::ApplyPAOverwriteKernels::Kernel()
 {
-   static_assert(DIM == 3, "only 3D overwrite kernels are registered");
-   constexpr int MDQ = D1D >= Q1D ? D1D : Q1D;
-   return internal::SmemPAMassApply3D<D1D, Q1D,
-          internal::mass::NBZ3D(MDQ), false>;
+   static_assert(DIM == 2 || DIM == 3,
+                 "overwrite kernels are registered for 2D and 3D only");
+   if constexpr (DIM == 2)
+   {
+      return internal::SmemPAMassApply2D<D1D, Q1D, false>;
+   }
+   else
+   {
+      constexpr int MDQ = D1D >= Q1D ? D1D : Q1D;
+      return internal::SmemPAMassApply3D<D1D, Q1D,
+             internal::mass::NBZ3D(MDQ), false>;
+   }
 }
 
 inline ApplyKernelType MassIntegrator::ApplyPAOverwriteKernels::Fallback(
