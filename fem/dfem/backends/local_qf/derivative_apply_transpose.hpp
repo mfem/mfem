@@ -20,6 +20,35 @@
 namespace mfem::future::LocalQFImpl
 {
 
+/// Contracts cache column @a col of (@a q, @a e) of @a layout with the
+/// cotangent of every output component, @a w(o, i, k).
+template <const auto &layout, typename cotangent_t>
+MFEM_HOST_DEVICE inline MFEM_FORCE_INLINE real_t
+contract_cache_column(const DeviceTensor<3, const real_t> &cache, const int q,
+                      const int e, const int col, cotangent_t &&w)
+{
+   real_t sum = 0.0;
+   for_constexpr<layout.out_size.size()>([&](auto oc)
+   {
+      constexpr size_t o = oc.value;
+      constexpr int tv = layout.out_vdim[o];
+      constexpr int to = layout.out_op_dim[o];
+      constexpr int offset_o = layout.out_offset[o];
+      constexpr int cols = layout.cols;
+      MFEM_UNROLL(tv)
+      for (int i = 0; i < tv; i++)
+      {
+         MFEM_UNROLL(to)
+         for (int k = 0; k < to; k++)
+         {
+            const int row = offset_o + i + tv * k;
+            sum += cache(q, row * cols + col, e) * w(oc, i, k);
+         }
+      }
+   });
+   return sum;
+}
+
 // Cached transposed Jacobian apply: Jᵀ·w from the qp_cache
 template<int derivative_id,
          typename qfunc_t,
@@ -290,6 +319,18 @@ public:
                            get<o>(oargs), qx, qy, qz);
                      }
                   });
+                  // Cotangent of component (i, k) of output o
+                  auto w = [&](auto oc, int i, int k) -> real_t
+                  {
+                     constexpr size_t o = oc.value, ao = n_inputs + o;
+                     constexpr int tv = qp_cache_layout.out_vdim[o];
+                     if constexpr (is_identity_fop_v<
+                                   tuple_element_t<o, outputs_t>>)
+                     {
+                        return out_XE_dir[o](i + tv * k, qx, qy, qz, e);
+                     }
+                     else { return qf_value_at(get<ao>(wvecs), i, k); }
+                  };
 
                   for_constexpr<n_inputs>([&](auto sc)
                   {
@@ -305,39 +346,9 @@ public:
                         MFEM_UNROLL(ncomp_s)
                         for (int c = 0; c < ncomp_s; c++)
                         {
-                           real_t sum = 0.0;
-                           for_constexpr<n_outputs>([&](auto oc)
-                           {
-                              constexpr size_t o = oc.value, ao = n_inputs + o;
-                              using OFOP = tuple_element_t<o, outputs_t>;
-                              constexpr int tv = qp_cache_layout.out_vdim[o];
-                              constexpr int to =
-                                 qp_cache_layout.out_op_dim[o];
-                              constexpr int offset_o =
-                                 qp_cache_layout.out_offset[o];
-                              constexpr int cols = qp_cache_layout.cols;
-                              MFEM_UNROLL(tv)
-                              for (int i = 0; i < tv; i++)
-                              {
-                                 MFEM_UNROLL(to)
-                                 for (int k = 0; k < to; k++)
-                                 {
-                                    const int cache_idx =
-                                       (offset_o + i + tv * k) * cols +
-                                       c_offset_s + c;
-                                    real_t w;
-                                    if constexpr (is_identity_fop_v<OFOP>)
-                                    {
-                                       w = out_XE_dir[o](i + tv * k, qx, qy, qz, e);
-                                    }
-                                    else
-                                    {
-                                       w = qf_value_at(get<ao>(wvecs), i, k);
-                                    }
-                                    sum += cache_tensor(q, cache_idx, e) * w;
-                                 }
-                              }
-                           });
+                           const real_t sum =
+                              contract_cache_column<qp_cache_layout>(
+                                 cache_tensor, q, e, c_offset_s + c, w);
                            qf_set_flat_value(fhat, c, sum);
                         }
                         if constexpr (is_identity_fop_v<
