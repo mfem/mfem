@@ -85,6 +85,175 @@ TEST_CASE("Embedded Surface Diffusion",
    }
 }
 
+TEST_CASE("Embedded Planar Gradient",
+          "[GradientIntegrator]")
+{
+   // Curved elements of a planar curve or surface, embedded in R^sdim by the
+   // linear map A. For u(x) = a.x + 0.3, the tangential gradient is P a, where
+   // P is the orthogonal projection onto range(A). Both u and P a belong to the
+   // discrete spaces, so the L2 projection of (grad u, v) onto [H1]^sdim must
+   // reproduce P a.
+   const int order = 2;
+   const int dim = GENERATE(1, 2);
+   const int sdim = GENERATE_COPY(range(dim + 1, 4));
+
+   DenseMatrix A(sdim, dim);
+   const real_t A_vals[3][2] = {{1.0, 0.3}, {0.2, 1.1}, {-0.5, 0.7}};
+   for (int i = 0; i < sdim; i++)
+   {
+      for (int j = 0; j < dim; j++) { A(i, j) = A_vals[i][j]; }
+   }
+
+   Vector a(sdim);
+   for (int i = 0; i < sdim; i++) { a(i) = 1.0 + 0.5 * i * i - 0.7 * i; }
+
+   // Pa = A (A^t A)^{-1} A^t a
+   Vector Pa(sdim), Ata(dim), c(dim);
+   DenseMatrix AtA(dim);
+   MultAtB(A, A, AtA);
+   AtA.Invert();
+   A.MultTranspose(a, Ata);
+   AtA.Mult(Ata, c);
+   A.Mult(c, Pa);
+
+   const int ntypes = (dim == 1) ? 1 : 2;
+   for (int t = 0; t < ntypes; t++)
+   {
+      const Element::Type type = (dim == 1) ? Element::SEGMENT :
+                                 (t == 0) ? Element::TRIANGLE :
+                                 Element::QUADRILATERAL;
+      INFO("dim = " << dim << ", sdim = " << sdim << ", type = " << type);
+
+      Mesh mesh = (dim == 1) ? Mesh::MakeCartesian1D(4) :
+                  Mesh::MakeCartesian2D(3, 3, type, true);
+      mesh.SetCurvature(order, false, sdim, Ordering::byNODES);
+      mesh.Transform([&](const Vector &x, Vector &y)
+      {
+         // In-plane perturbation that vanishes on the boundary, then embed
+         Vector xi(dim);
+         for (int d = 0; d < dim; d++) { xi(d) = x(d); }
+         real_t bump = sin(M_PI * x(0));
+         if (dim == 2) { bump *= sin(M_PI * x(1)); }
+         xi(0) += 0.05 * bump;
+         if (dim == 2) { xi(1) -= 0.04 * bump; }
+         y.SetSize(sdim);
+         A.Mult(xi, y);
+      });
+      REQUIRE(mesh.SpaceDimension() == sdim);
+
+      const IntegrationRule &ir = IntRules.Get(mesh.GetElementGeometry(0), 10);
+
+      H1_FECollection fec(order, dim);
+      FiniteElementSpace fes(&mesh, &fec);
+      FiniteElementSpace vfes(&mesh, &fec, sdim);
+
+      FunctionCoefficient u_coef([&](const Vector &x) { return a * x + 0.3; });
+      GridFunction u(&fes);
+      u.ProjectCoefficient(u_coef);
+
+      MixedBilinearForm G(&fes, &vfes);
+      BilinearFormIntegrator *gi = new GradientIntegrator();
+      gi->SetIntRule(&ir);
+      G.AddDomainIntegrator(gi);
+      G.Assemble();
+      G.Finalize();
+
+      BilinearForm M(&vfes);
+      BilinearFormIntegrator *mi = new VectorMassIntegrator();
+      mi->SetIntRule(&ir);
+      M.AddDomainIntegrator(mi);
+      M.Assemble();
+      M.Finalize();
+
+      Vector b(vfes.GetVSize());
+      G.Mult(u, b);
+
+      GridFunction g(&vfes);
+      g = 0.0;
+      GSSmoother S(M.SpMat());
+      PCG(M.SpMat(), S, b, g, 0, 1000, 1e-26, 0.0);
+
+      VectorConstantCoefficient Pa_coef(Pa);
+      REQUIRE(g.ComputeL2Error(Pa_coef) < 1e-10);
+   }
+}
+
+TEST_CASE("Embedded Surface Gradient",
+          "[GradientIntegrator]")
+{
+   // On a curved surface, (q grad u, v) for v in [H1]^3 must agree with its
+   // components (q e_i . grad u, v_i), assembled independently with
+   // MixedDirectionalDerivativeIntegrator.
+   const int order = 2;
+   const real_t tol = 1e-12;
+
+   for (int type = (int) Element::TRIANGLE;
+        type <= (int) Element::QUADRILATERAL;
+        type++)
+   {
+      Mesh *mesh = GetCylMesh(type);
+      mesh->SetCurvature(3);
+      mesh->Transform(trans_skew_cyl);
+
+      const int dim = mesh->Dimension();
+      const int sdim = mesh->SpaceDimension();
+      const IntegrationRule &ir = IntRules.Get(mesh->GetElementGeometry(0), 10);
+
+      H1_FECollection fec(order, dim);
+      FiniteElementSpace fes(mesh, &fec);
+      FiniteElementSpace vfes(mesh, &fec, sdim);
+      const int n = fes.GetVSize();
+
+      FunctionCoefficient q([](const Vector &x)
+      {
+         return 1.0 + x(0) * x(0) + 0.5 * x(1) * x(2);
+      });
+
+      MixedBilinearForm G(&fes, &vfes);
+      BilinearFormIntegrator *gi = new GradientIntegrator(q);
+      gi->SetIntRule(&ir);
+      G.AddDomainIntegrator(gi);
+      G.Assemble();
+      G.Finalize();
+
+      Vector x(n), Gx(vfes.GetVSize()), Bx(n);
+      x.Randomize(1);
+      G.Mult(x, Gx);
+      const real_t scale = Gx.Normlinf();
+      REQUIRE(scale > 0.0);
+
+      for (int i = 0; i < sdim; i++)
+      {
+         Vector e(sdim);
+         e = 0.0;
+         e(i) = 1.0;
+         VectorConstantCoefficient e_coef(e);
+         ScalarVectorProductCoefficient qe(q, e_coef);
+
+         MixedBilinearForm B(&fes, &fes);
+         BilinearFormIntegrator *di =
+            new MixedDirectionalDerivativeIntegrator(qe);
+         di->SetIntRule(&ir);
+         B.AddDomainIntegrator(di);
+         B.Assemble();
+         B.Finalize();
+
+         B.Mult(x, Bx);
+         Vector Gx_i(Gx, i * n, n);
+         Bx -= Gx_i;
+         REQUIRE(Bx.Normlinf() < tol * scale);
+      }
+
+      // The tangential gradient of a constant vanishes
+      Vector one(n);
+      one = 1.0;
+      G.Mult(one, Gx);
+      REQUIRE(Gx.Normlinf() < tol * scale);
+
+      delete mesh;
+   }
+}
+
 Mesh * GetCylMesh(int type)
 {
    Mesh * mesh = NULL;

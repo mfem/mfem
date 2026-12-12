@@ -843,16 +843,18 @@ void GradientIntegrator::AssembleElementMatrix2(
    ElementTransformation &Trans,  DenseMatrix &elmat)
 {
    dim = test_fe.GetDim();
+   const int sdim = Trans.GetSpaceDim();
+   const bool square = (dim == sdim);
    int trial_dof = trial_fe.GetDof();
    int test_dof = test_fe.GetDof();
    real_t c;
    Vector d_col;
 
    dshape.SetSize(trial_dof, dim);
-   gshape.SetSize(trial_dof, dim);
-   Jadj.SetSize(dim);
+   gshape.SetSize(trial_dof, sdim);
+   Jadj.SetSize(dim, sdim);
    shape.SetSize(test_dof);
-   elmat.SetSize(dim * test_dof, trial_dof);
+   elmat.SetSize(sdim * test_dof, trial_dof);
 
 
    const IntegrationRule *ir = GetIntegrationRule(trial_fe, test_fe, Trans);
@@ -864,6 +866,9 @@ void GradientIntegrator::AssembleElementMatrix2(
       const IntegrationPoint &ip = ir->IntPoint(i);
       Trans.SetIntPoint(&ip);
 
+      // Jadj = adj(J) if J is square, and adj(J^t J) J^t otherwise. In both
+      // cases, dshape Jadj = w^k (physical gradient), where w = det(J) and
+      // k = 1 if J is square, and w = sqrt(det(J^t J)) and k = 2 otherwise.
       CalcAdjugate(Trans.Jacobian(), Jadj);
 
       test_fe.CalcPhysShape(Trans, shape);
@@ -872,13 +877,14 @@ void GradientIntegrator::AssembleElementMatrix2(
       Mult(dshape, Jadj, gshape);
 
       c = ip.weight;
+      if (!square) { c /= Trans.Weight(); }
       if (Q)
       {
          c *= Q->Eval(Trans, ip);
       }
       shape *= c;
 
-      for (int d = 0; d < dim; ++d)
+      for (int d = 0; d < sdim; ++d)
       {
          gshape.GetColumnReference(d, d_col);
          MultVWt(shape, d_col, elmat_comp);
