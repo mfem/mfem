@@ -439,9 +439,17 @@ void OperatorJacobiSmoother::Mult(const Vector &x, Vector &y) const
    }
    else
    {
-      residual = x;
+      // y = D^{-1} x in a single pass: no copy of x into the residual and no
+      // separate zeroing of y (0 + a*b == a*b, so the result is identical).
       y.UseDevice(true);
-      y = 0.0;
+      auto DI = dinv.Read();
+      auto X = x.Read();
+      auto Y = y.Write();
+      mfem::forall(height, [=] MFEM_HOST_DEVICE (int i)
+      {
+         Y[i] = DI[i] * X[i];
+      });
+      return;
    }
    auto DI = dinv.Read();
    auto R = residual.Read();
