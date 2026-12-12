@@ -1,0 +1,244 @@
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
+// at the Lawrence Livermore National Laboratory. All Rights reserved. See files
+// LICENSE and NOTICE for details. LLNL-CODE-806117.
+//
+// This file is part of the MFEM library. For more information and source code
+// availability visit https://mfem.org.
+//
+// MFEM is free software; you can redistribute it and/or modify it under the
+// terms of the BSD-3 license. We welcome feedback and contributions, see file
+// CONTRIBUTING.md for details.
+
+#include "../unit_tests.hpp"
+
+#include "mfem.hpp"
+
+#ifdef MFEM_USE_MPI
+
+#include "../../../fem/dfem/doperator.hpp"
+#include "../../../fem/dfem/backends/local_qf/prelude.hpp"
+
+using namespace mfem;
+using namespace mfem::future;
+
+#ifdef MFEM_USE_ENZYME
+using dscalar_t = real_t;
+#else
+using dscalar_t = dual<real_t, real_t>;
+#endif
+
+// A mass operator whose density mixes the materials present at each quadrature
+// point. The materials vary per point, and their volume fractions and densities
+// are SparseParameterSpace fields read as sparse_tensor. The result is checked
+// against MassIntegrator with the same density as a QuadratureFunction.
+
+// Mass with the density sum_k frac(k) scale[id(k)] (rho(k)[0] + 2 rho(k)[1])
+// over the materials k at the point
+template <int DIM> struct mixture_mass_qf
+{
+   MFEM_HOST_DEVICE inline
+   void operator()(const dscalar_t &u,
+                   const sparse_tensor<real_t> &frac,
+                   const sparse_tensor<dscalar_t, 2> &rho,
+                   const tensor<real_t, DIM, DIM> &J,
+                   const real_t &w,
+                   dscalar_t &v) const
+   {
+      constexpr real_t scale[] = {1.0, 2.0, 0.5}; // per material id
+      dscalar_t m{};
+      for (int k = 0; k < rho.size(); k++)
+      {
+         const auto r = rho(k);
+         m += frac(k) * scale[rho.id(k)] * (r[0] + 2.0 * r[1]);
+      }
+      v = m * u * w * det(J);
+   }
+};
+
+// Host reference of the mixture density at each point
+static void mixture_density(const Array<int> &offsets, const Array<int> &ids,
+                            const Vector &frac, const Vector &rho,
+                            QuadratureFunction &m)
+{
+   const real_t scale[] = {1.0, 2.0, 0.5};
+   m = 0.0;
+   for (int p = 0; p < m.Size(); p++)
+   {
+      for (int j = offsets[p]; j < offsets[p + 1]; j++)
+      {
+         m(p) += frac(j) * scale[ids[j]] * (rho(2 * j) + 2.0 * rho(2 * j + 1));
+      }
+   }
+}
+
+// Material offsets and ids of @a npts points, 0 to 3 materials per point with
+// ids 0 to 2, some points empty. Point q has (7q + 3) % 4 materials with ids
+// (q + k) % 3, so the counts repeat 3, 2, 1, 0 and the first points are, with
+// Mk the material of id k,
+//
+//   point q   0          1       2    3  4          5
+//   ids       M0 M1 M2 | M1 M2 | M2 |  | M1 M2 M0 | M2 M0 | ...
+//   offsets   0          3       5    6  6          9       11
+//
+// Entry j holds frac[j] and rho[2j], rho[2j + 1] of material ids[j].
+static void BuildMaterials(const int npts, Array<int> &offsets, Array<int> &ids)
+{
+   offsets.SetSize(npts + 1);
+   offsets[0] = 0;
+   ids.SetSize(0);
+   for (int q = 0; q < npts; q++)
+   {
+      const int count = (7 * q + 3) % 4;
+      for (int k = 0; k < count; k++) { ids.Append((q + k) % 3); }
+      offsets[q + 1] = offsets[q] + count;
+   }
+}
+
+template <int DIM>
+void sparse_mass(int p)
+{
+   CAPTURE(DIM, p);
+
+   // Mesh, its nodes and the integration rule
+   Mesh smesh = DIM == 2 ?
+                Mesh::MakeCartesian2D(4, 3, Element::QUADRILATERAL) :
+                Mesh::MakeCartesian3D(3, 2, 2, Element::HEXAHEDRON);
+   ParMesh pmesh(MPI_COMM_WORLD, smesh);
+   smesh.Clear();
+   pmesh.EnsureNodes();
+   auto *nodes = static_cast<ParGridFunction *>(pmesh.GetNodes());
+   ParFiniteElementSpace *mfes = nodes->ParFESpace();
+
+   Array<int> all_domain_attr(pmesh.attributes.Max());
+   all_domain_attr = 1;
+
+   const auto *ir = &IntRules.Get(pmesh.GetTypicalElementGeometry(), 2 * p);
+   const int ne = pmesh.GetNE(), nq = ir->GetNPoints();
+
+   // The FE field u
+   H1_FECollection fec(p, DIM);
+   ParFiniteElementSpace pfes(&pmesh, &fec);
+   const int tvsize = pfes.GetTrueVSize();
+
+   // The materials of each point and their data
+   Array<int> offsets, ids;
+   BuildMaterials(ne * nq, offsets, ids);
+   // Volume fraction (scalar) and density (two components) of each material
+   SparseParameterSpace frac_space(offsets, ids), rho_space(offsets, ids, 2);
+   const int nnz = frac_space.GetTrueVSize();
+
+   Vector frac(nnz), rho(2 * nnz), drho(2 * nnz);
+   frac.Randomize(2);
+   rho.Randomize(3);
+   drho.Randomize(4);
+
+   // Fields and field operators of the dFEM operator
+   static constexpr int U = 0, FRAC = 1, RHO = 2, Coords = 3;
+   const auto in_fds = std::vector
+   {
+      FieldDescriptor{ U, &pfes },
+      FieldDescriptor{ FRAC, &frac_space },
+      FieldDescriptor{ RHO, &rho_space },
+      FieldDescriptor{ Coords, mfes }
+   };
+   const auto out_fds = std::vector{ FieldDescriptor{ U, &pfes } };
+
+   using IT = Inputs<Value<U>, Identity<FRAC>, Identity<RHO>, Gradient<Coords>,
+         Weight>;
+   using OT = Outputs<Value<U>>;
+
+   // Input u, the legacy and dFEM results, and the mesh nodes
+   Vector X(tvsize), Y(tvsize), Z(tvsize), N;
+   X.Randomize(1);
+   nodes->GetTrueDofs(N);
+   ParGridFunction x(&pfes), y(&pfes), z(&pfes);
+   x.SetFromTrueDofs(X);
+   ConstantCoefficient zero(0.0);
+
+   // Legacy mass with the mixture density of @a r as coefficient
+   QuadratureSpace qspace(pmesh, *ir);
+   QuadratureFunction m(qspace);
+   auto legacy_mult = [&](const Vector &r, Vector &R)
+   {
+      mixture_density(offsets, ids, frac, r, m);
+      QuadratureFunctionCoefficient mc(m);
+      ParBilinearForm blf(&pfes);
+      blf.AddDomainIntegrator(new MassIntegrator(mc, ir));
+      blf.Assemble();
+      blf.Finalize();
+      blf.Mult(x, y);
+      pfes.GetProlongationMatrix()->MultTranspose(y, R);
+   };
+
+   // Checks A == B, overwrites A with the difference
+   auto check_result = [&](Vector &A, const Vector &B)
+   {
+      A -= B;
+      z.SetFromTrueDofs(A);
+      REQUIRE(z.ComputeMaxError(zero) == MFEM_Approx(0.0));
+   };
+
+   mixture_mass_qf<DIM> qfn;
+
+   SECTION("Action")
+   {
+      DifferentiableOperator dop(in_fds, out_fds, pmesh);
+      dop.AddDomainIntegrator<LocalQFBackend>(
+         qfn, IT {}, OT {}, *ir, all_domain_attr);
+
+      MultiVector MX{X, frac, rho, N}, MZ{Z};
+      dop.Mult(MX, MZ);
+      legacy_mult(rho, Y);
+      check_result(Y, Z);
+   }
+
+   SECTION("JVP w.r.t. the FE field, sparse inputs inactive")
+   {
+      constexpr auto kernels = DerivativeKernels::Action |
+                               DerivativeKernels::Apply;
+      DifferentiableOperator dop(in_fds, out_fds, pmesh);
+      dop.AddDomainIntegrator<LocalQFBackend, kernels>(
+         qfn, IT {}, OT {}, *ir, all_domain_attr, Derivatives<U> {});
+
+      MultiVector MX{X, frac, rho, N}, MZ{Z};
+      legacy_mult(rho, Y);
+      for (const bool use_cache : {false, true})
+      {
+         CAPTURE(use_cache);
+         Vector R(Y);
+         auto dRdU = dop.GetDerivative(U, MX, use_cache);
+         dRdU->Mult(X, MZ);
+         check_result(R, Z);
+      }
+   }
+
+   SECTION("JVP w.r.t. a sparse input")
+   {
+      constexpr auto kernels = DerivativeKernels::Action;
+      DifferentiableOperator dop(in_fds, out_fds, pmesh);
+      dop.AddDomainIntegrator<LocalQFBackend, kernels>(
+         qfn, IT {}, OT {}, *ir, all_domain_attr, Derivatives<RHO> {});
+
+      MultiVector MX{X, frac, rho, N}, MZ{Z};
+      auto dRdRho = dop.GetDerivative(RHO, MX, false);
+      dRdRho->Mult(drho, MZ);
+
+      // R is linear in rho, so the JVP is R(drho)
+      legacy_mult(drho, Y);
+      check_result(Y, Z);
+   }
+}
+
+TEST_CASE("dFEM sparse input 2D", "[Parallel][dFEM]")
+{
+   const auto p = GENERATE(1, 2, 3);
+   sparse_mass<2>(p);
+}
+
+TEST_CASE("dFEM sparse input 3D", "[Parallel][dFEM]")
+{
+   const auto p = GENERATE(1, 2);
+   sparse_mass<3>(p);
+}
+
+#endif // MFEM_USE_MPI

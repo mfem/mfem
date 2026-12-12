@@ -55,6 +55,7 @@ set(UNIT_TESTS_SRCS
   dfem/test_parameter_space.cpp
   dfem/test_pointwise_qf.cpp
   dfem/test_second_derivative.cpp
+  dfem/test_sparse_input.cpp
   dfem/test_tmop.cpp
   general/test_array.cpp
   general/test_backends.cpp
