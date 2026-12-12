@@ -250,8 +250,13 @@ public:
       auto ye_XE = ReshapeE<DIM, trial_fop_t>(trial_e.ReadWrite(), in, t, ne);
 
       constexpr int size_on_qp = qp_cache_layout.SizeOnQP();
+      constexpr int si = qp_cache_layout.sparse_input_idx;
+      constexpr bool sparse = has_sparse_input_v<qp_cache_layout>;
+      // One block per point, or per entry of a sparse derivative field
+      int cq = nq, cb = ne;
+      if constexpr (sparse) { cq = 1; cb = in.sparse[si].nentries; }
       auto cache_tensor = DeviceTensor<3, const real_t>(
-                             qp_cache.Read(), nq, size_on_qp, ne);
+                             qp_cache.Read(), cq, size_on_qp, cb);
 
       const int *d_entities = ctx.marked_entities.Read();
 
@@ -335,7 +340,7 @@ public:
                   for_constexpr<n_inputs>([&](auto sc)
                   {
                      constexpr size_t s = sc.value;
-                     if constexpr (qp_cache_layout.in_size[s] > 0)
+                     if constexpr (qp_cache_layout.in_size[s] > 0 && !sparse)
                      {
                         using SARG =
                            typename qf_param_slot<qfunc_t, s>::qf_reg_param_t;
@@ -365,6 +370,24 @@ public:
                         {
                            backend_t::template qp_push<SARG>(
                               get<s>(iargs), qx, qy, qz, fhat);
+                        }
+                     }
+                     else if constexpr (qp_cache_layout.in_size[s] > 0 &&
+                                        sparse)
+                     {
+                        constexpr int ncomp_s = qp_cache_layout.in_size[s];
+                        // The blocks of the entries of the point
+                        const int *offsets = in.sparse[s].offsets;
+                        const int p = q + nq * e;
+                        for (int j = offsets[p]; j < offsets[p + 1]; j++)
+                        {
+                           MFEM_UNROLL(ncomp_s)
+                           for (int c = 0; c < ncomp_s; c++)
+                           {
+                              ye_XE(c, 0, 0, 0, j) +=
+                                 contract_cache_column<qp_cache_layout>(
+                                    cache_tensor, 0, j, c, w);
+                           }
                         }
                      }
                   });

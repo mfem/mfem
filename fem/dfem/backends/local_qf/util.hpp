@@ -133,11 +133,14 @@ struct qf_param_shape<tensor<scalar_t>>
 };
 
 /// A sparse_tensor has no static size, its entry count varies per point.
+/// ni and nk are the extents of one entry.
 template <typename T, int... n>
 struct qf_param_shape<sparse_tensor<T, n...>>
 {
    static constexpr int rank = 0;
    static constexpr std::array<int, 0> extents {};
+   static constexpr int ni = qf_param_shape<tensor<T, n...>>::ni;
+   static constexpr int nk = qf_param_shape<tensor<T, n...>>::nk;
 };
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1263,10 +1266,13 @@ inline int compute_kernel_thread_1d(
 /// Layout of the derivative qp cache at one point: row out_offset[o] + r holds
 /// the component r = i + out_vdim[o] * k of output o, column in_offset[s] + c
 /// the component c = i + in_vdim[s] * k of dependent input s, at
-/// row * cols + col.
+/// row * cols + col. For a sparse derivative field the cache holds this block
+/// once per entry instead.
 template <std::size_t n_inputs, std::size_t n_outputs>
 struct QpCacheLayout
 {
+   /// First dependent input on a SparseParameterSpace, -1 if none
+   int sparse_input_idx = -1;
    int rows = 0; ///< components of the outputs
    int cols = 0; ///< components of the dependent inputs, the row width
    std::array<int, n_inputs> in_offset {}; ///< first column of each input
@@ -1298,14 +1304,15 @@ struct QpCacheLayout
    MFEM_HOST_DEVICE constexpr int SizeOnQP() const { return rows * cols; }
 };
 
+/// Whether the derivative field of @a layout is on a SparseParameterSpace
+template <const auto &layout>
+inline constexpr bool has_sparse_input_v = layout.sparse_input_idx >= 0;
+
 /// Extents (vdim, op_dim) in the qp cache of the q-function parameter
 /// @a param_t of the field operator @a fop_t; a rank 1 Gradient is (1, n).
 template <typename fop_t, typename param_t>
 constexpr std::array<int, 2> QpCacheExtents()
    {
-   static_assert(!is_sparse_tensor_v<param_t>,
-                 "cached derivative w.r.t. a sparse_tensor input is not "
-                 "supported yet, use DerivativeKernels::Action");
    using shape = qf_param_shape<param_t>;
    if constexpr (is_gradient_fop_v<fop_t> && shape::rank == 1)
    { return {1, shape::ni}; }
@@ -1328,6 +1335,12 @@ constexpr auto MakeStaticQpCacheLayout()
       if constexpr (fop_t::GetFieldId() == derivative_id)
          {
          using param_t = typename qf_param_slot<qfunc_t, s>::qf_decay_param_t;
+         if constexpr (is_sparse_tensor_v<param_t>)
+         {
+            // The columns are per field entry, so other reads share them
+            if (layout.sparse_input_idx >= 0) { return; }
+            layout.sparse_input_idx = s;
+         }
          constexpr auto ext = QpCacheExtents<fop_t, param_t>();
          layout.AddInput(s, ext[0], ext[1]);
          }

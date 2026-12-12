@@ -181,8 +181,13 @@ public:
       const auto out_YE = OutputViews<DIM, outputs_t>(ctx, ye, out);
 
       constexpr int size_on_qp = qp_cache_layout.SizeOnQP();
+      constexpr int si = qp_cache_layout.sparse_input_idx;
+      constexpr bool sparse = has_sparse_input_v<qp_cache_layout>;
+      // One block per point, or per entry of a sparse derivative field
+      int cq = nq, cb = ne;
+      if constexpr (sparse) { cq = 1; cb = in.sparse[si].nentries; }
       auto cache_tensor = DeviceTensor<3, const real_t>(
-                             qp_cache.Read(), nq, size_on_qp, ne);
+                             qp_cache.Read(), cq, size_on_qp, cb);
 
       const int *d_entities = ctx.marked_entities.Read();
 
@@ -236,10 +241,12 @@ public:
                   for_constexpr<n_inputs>([&](auto sc)
                   {
                      constexpr size_t s = sc.value;
-                     if constexpr (qp_cache_layout.in_size[s] > 0)
+                     using SARG =
+                        typename qf_param_slot<qfunc_t, s>::qf_reg_param_t;
+                     // Sparse entries are read at the point of use
+                     if constexpr (qp_cache_layout.in_size[s] > 0 &&
+                                   !is_sparse_tensor_v<SARG>)
                      {
-                        using SARG =
-                           typename qf_param_slot<qfunc_t, s>::qf_reg_param_t;
                         if constexpr (is_identity_fop_v<
                                       tuple_element_t<s, inputs_t>>)
                         {
@@ -280,7 +287,7 @@ public:
                               constexpr size_t s = sc.value;
                                  constexpr int ncomp_s =
                                  qp_cache_layout.in_size[s];
-                              if constexpr (ncomp_s > 0)
+                              if constexpr (ncomp_s > 0 && !sparse)
                               {
                                  constexpr int c_offset_s =
                                     qp_cache_layout.in_offset[s];
@@ -292,6 +299,22 @@ public:
                                        cache_row + c_offset_s + c;
                                     sum += cache_tensor(q, cache_idx, e) *
                                            qf_flat_value(dvec, c);
+                                 }
+                              }
+                              else if constexpr (ncomp_s > 0 && sparse)
+                              {
+                                 // The blocks of the entries of the point
+                                 const int *offsets = in.sparse[s].offsets;
+                                 const int p = q + nq * e;
+                                 const int j0 = offsets[p], j1 = offsets[p + 1];
+                                 for (int j = j0; j < j1; j++)
+                                 {
+                                    MFEM_UNROLL(ncomp_s)
+                                    for (int c = 0; c < ncomp_s; c++)
+                                    {
+                                       sum += cache_tensor(0, cache_row + c, j)
+                                              * in_XE_dir[s](c, 0, 0, 0, j);
+                                    }
                                  }
                               }
                            });

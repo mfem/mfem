@@ -145,6 +145,8 @@ class DerivativeSetup
    const FieldMetadata<n_inputs> in_data;
    // other constants
    const int dim, ne, nq, q1d;
+   /// Zero tangent of a sparse derivative field, seeded one entry at a time
+   Vector seed_e;
 
 public:
    //////////////////////////////////////////////////////////////////
@@ -167,6 +169,13 @@ public:
                   "operator has");
       VerifySparseEntries<qfunc_t, inputs_t>(in_data);
       VerifyQpCacheLayout(qp_cache_layout, inputs, outputs);
+      if constexpr (has_sparse_input_v<qp_cache_layout>)
+      {
+         constexpr int si = qp_cache_layout.sparse_input_idx;
+         seed_e.SetSize(qp_cache_layout.cols * in_data.sparse[si].nentries);
+         seed_e.UseDevice(true);
+         seed_e = 0.0;
+      }
    }
 
    //////////////////////////////////////////////////////////////////
@@ -174,15 +183,20 @@ public:
                    std::vector<Vector> &qp_caches)
    {
       constexpr int size_on_qp = qp_cache_layout.SizeOnQP();
+      constexpr int si = qp_cache_layout.sparse_input_idx;
+      constexpr bool sparse = has_sparse_input_v<qp_cache_layout>;
+      // One block per point, or per entry of a sparse derivative field
+      int cq = nq, cb = ne;
+      if constexpr (sparse) { cq = 1; cb = in_data.sparse[si].nentries; }
       Vector &qp_cache = qp_caches[qp_cache_slot];
-      qp_cache.SetSize(ne * nq * size_on_qp);
+      qp_cache.SetSize(cq * size_on_qp * cb);
       qp_cache.UseDevice(true);
       if (ctx.marked_entities.Size() == 0) { return; }
 
       // Quadrature index is fastest-varying so that adjacent threads (one per
       // quadrature point) touch adjacent addresses.
       auto cache_tensor = DeviceTensor<3, real_t>(
-                             qp_cache.Write(), nq, size_on_qp, ne);
+                             qp_cache.Write(), cq, size_on_qp, cb);
 
       if (tile_size() <= LocalQFLOBackendMQ1())
       {
@@ -215,6 +229,7 @@ public:
                    // vectors
                    xe,
                    cache_tensor,
+                   seed_e,
                    // fallback arguments
                    q1d);
    }
@@ -227,6 +242,7 @@ public:
                              const FieldMetadata<n_inputs> &in,
                              const std::vector<Vector *> &xe,
                              DeviceTensor<3, real_t> &cache_tensor,
+                             Vector &seed_e,
                              // fallback arguments
                              const int q1d)
    {
@@ -243,6 +259,11 @@ public:
       // INPUTS: XE, 3(max DIM) + 1(VDIM) + 1(number of elements)
       // --------------------------------------------------
       const auto in_XE = InputViews<DIM, inputs_t>(ctx, xe, in);
+      const int nq = ctx.ir.GetNPoints();
+      constexpr int si = qp_cache_layout.sparse_input_idx;
+      // Components of one entry of a sparse derivative field
+      constexpr int entry_size = qp_cache_layout.cols;
+      real_t *d_seed = seed_e.ReadWrite();
 
       const int *d_entities = ctx.marked_entities.Read();
 
@@ -329,8 +350,57 @@ public:
                      }
                   });
 
-                  forward_seeds_at<qp_cache_layout, input_activity>(
-                     qfunc, primal_args, cache_tensor, q, e);
+                  if constexpr (has_sparse_input_v<qp_cache_layout>)
+                  {
+                     // The dependent sparse inputs read their tangent from
+                     // the seed
+                     args_tuple_t shadow_args {};
+                     for_constexpr<n_inputs>([&](auto ic)
+                     {
+                        constexpr size_t i = ic.value;
+                        using ARG =
+                           typename qf_param_slot<qfunc_t, i>::qf_reg_param_t;
+                        if constexpr (input_activity[i] &&
+                                      is_sparse_tensor_v<ARG>)
+                        {
+                           get<i>(shadow_args) = qf_sparse_pull<DIM, ARG>(
+                                                    in.sparse[i], d_seed,
+                                                    nullptr, q1d, qx, qy,
+                                                    qz, e);
+                        }
+                     });
+                     using params_seq =
+                        std::make_index_sequence<n_inputs + n_outputs>;
+                     // Outer loop over the sparse entries for the current qp,
+                     // Inner loop over the components of the sparse entry (vdim)
+                     const int *offsets = in.sparse[si].offsets;
+                     const int p = q + nq * e;
+                     for (int j = offsets[p]; j < offsets[p + 1]; j++)
+                     {
+                        MFEM_UNROLL(entry_size)
+                        for (int c = 0; c < entry_size; c++)
+                        {
+                           reset_output_args<qp_cache_layout>(primal_args);
+                           reset_output_args<qp_cache_layout>(shadow_args);
+                           d_seed[entry_size * j + c] = 1.0;
+                           call_fwddiff<input_activity>(
+                              qfunc, primal_args, shadow_args, params_seq {});
+                           store_cache_column<qp_cache_layout>(
+                              cache_tensor, 0, j, c,
+                              [&](auto oc, int i, int k)
+                           {
+                              constexpr size_t ao = n_inputs + oc.value;
+                              return qf_value_at(get<ao>(shadow_args), i, k);
+                           });
+                           d_seed[entry_size * j + c] = 0.0;
+                        }
+                     }
+                  }
+                  else
+                  {
+                     forward_seeds_at<qp_cache_layout, input_activity>(
+                        qfunc, primal_args, cache_tensor, q, e);
+                  }
 #else  // MFEM_USE_ENZYME
                   args_tuple_t qargs {};
                   for_constexpr<n_inputs>([&](auto ic)
@@ -343,8 +413,12 @@ public:
                         typename qf_param_slot<qfunc_t, i>::qf_reg_param_t;
                      if constexpr (is_sparse_tensor_v<ARG>)
                      {
+                        // A dependent sparse input reads its tangent from
+                        // the seed
+                        const real_t *dXE = nullptr;
+                        if constexpr (input_activity[i]) { dXE = d_seed; }
                         qarg = qf_sparse_pull<DIM, ARG>(
-                                  in.sparse[i], XE, nullptr,
+                                  in.sparse[i], XE, dXE,
                                   q1d, qx, qy, qz, e);
                      }
                      else if constexpr (is_identity_fop_v<FOP>)
@@ -381,11 +455,37 @@ public:
                      }
                   });
 
+                  if constexpr (has_sparse_input_v<qp_cache_layout>)
+                  {
+                     // Outer loop over the sparse entries for the current qp,
+                     // Inner loop over the components of the sparse entry (vdim)
+                     const int *offsets = in.sparse[si].offsets;
+                     const int p = q + nq * e;
+                     for (int j = offsets[p]; j < offsets[p + 1]; j++)
+                     {
+                        MFEM_UNROLL(entry_size)
+                        for (int c = 0; c < entry_size; c++)
+                        {
+                           reset_output_args<qp_cache_layout>(qargs);
+                           d_seed[entry_size * j + c] = 1.0;
+                           call_qfunc_no_move(qfunc, qargs);
+                           store_cache_column<qp_cache_layout>(
+                              cache_tensor, 0, j, c,
+                              [&](auto oc, int i, int k)
+                           {
+                              constexpr size_t ao = n_inputs + oc.value;
+                              return qf_gradient_at(get<ao>(qargs), i, k);
+                           });
+                           d_seed[entry_size * j + c] = 0.0;
+                        }
+                     }
+                  }
                   for_constexpr<n_inputs>([&](auto sc)
                   {
                      constexpr size_t s = sc.value;
                      constexpr int ncomp_s = qp_cache_layout.in_size[s];
-                     if constexpr (ncomp_s > 0)
+                     if constexpr (!has_sparse_input_v<qp_cache_layout> &&
+                                   ncomp_s > 0)
                      {
                         constexpr int c_offset_s = qp_cache_layout.in_offset[s];
 
