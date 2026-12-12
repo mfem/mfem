@@ -48,11 +48,6 @@ Discretization improvements
 - Fixed the assembly of vector delta coefficients in LinearForm with high order
   Nedelec spaces.
 
-- Extended GradientIntegrator to meshes whose space dimension exceeds their
-  dimension, e.g. surface meshes, where it now assembles the tangential
-  gradient against vector test functions with one component per space
-  dimension. Previously, element assembly on such meshes failed in debug builds
-  and wrote out of bounds in optimized builds.
 
 Meshing improvements
 --------------------
