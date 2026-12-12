@@ -14,14 +14,15 @@
 
 #include "../config/config.hpp"
 #include "error.hpp"
+#if defined(MFEM_USE_HIP)
+#include <hip/hip_runtime.h>
+#endif
 
 // HIP block size used by MFEM.
 #define MFEM_HIP_BLOCKS 256
 
 #if defined(MFEM_USE_HIP)
 #define MFEM_USE_CUDA_OR_HIP
-#define MFEM_DEVICE_SYNC MFEM_GPU_CHECK(hipDeviceSynchronize())
-#define MFEM_STREAM_SYNC MFEM_GPU_CHECK(hipStreamSynchronize(0))
 // Define a HIP error check macro, MFEM_GPU_CHECK(x), where x returns/is of
 // type 'hipError_t'. This macro evaluates 'x' and raises an error if the
 // result is not hipSuccess.

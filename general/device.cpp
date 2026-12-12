@@ -440,22 +440,6 @@ int Device::GetDeviceCount()
 #endif
 }
 
-void Device::DeviceSync()
-{
-   if (Allows(Backend::DEVICE_MASK & ~Backend::DEBUG_DEVICE))
-   {
-      MFEM_DEVICE_SYNC;
-   }
-}
-
-void Device::StreamSync()
-{
-   if (Allows(Backend::DEVICE_MASK & ~Backend::DEBUG_DEVICE))
-   {
-      MFEM_STREAM_SYNC;
-   }
-}
-
 static void CudaDeviceSetup(const int dev, int &ngpu)
 {
 #ifdef MFEM_USE_CUDA

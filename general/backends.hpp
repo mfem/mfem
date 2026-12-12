@@ -13,18 +13,10 @@
 #define MFEM_BACKENDS_HPP
 
 #include "../config/config.hpp"
+#include "device.hpp"
 
-#if defined(MFEM_USE_CUDA)
-#include <cusparse.h>
-#include <library_types.h>
-#include <cuda_runtime.h>
-#include <cuda.h>
-#endif
 #include "cuda.hpp"
 
-#if defined(MFEM_USE_HIP)
-#include <hip/hip_runtime.h>
-#endif
 #include "hip.hpp"
 
 #ifdef MFEM_USE_OCCA
@@ -44,12 +36,10 @@
 #endif
 #endif
 
-#if !defined(MFEM_USE_CUDA_OR_HIP)
 // MFEM_DEVICE_SYNC is made available for debugging purposes
-#define MFEM_DEVICE_SYNC
+#define MFEM_DEVICE_SYNC ::mfem::Device::DeviceSync()
 // MFEM_STREAM_SYNC is used for UVM and MPI GPU-Aware kernels
-#define MFEM_STREAM_SYNC
-#endif
+#define MFEM_STREAM_SYNC ::mfem::Device::StreamSync()
 
 #if !defined(MFEM_USE_CUDA_OR_HIP_LANG)
 #define MFEM_DEVICE

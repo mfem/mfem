@@ -14,14 +14,18 @@
 
 #include "../config/config.hpp"
 #include "error.hpp"
+#if defined(MFEM_USE_CUDA)
+#include <cusparse.h>
+#include <library_types.h>
+#include <cuda_runtime.h>
+#include <cuda.h>
+#endif
 
 // CUDA block size used by MFEM.
 #define MFEM_CUDA_BLOCKS 256
 
 #if defined(MFEM_USE_CUDA)
 #define MFEM_USE_CUDA_OR_HIP
-#define MFEM_DEVICE_SYNC MFEM_GPU_CHECK(cudaDeviceSynchronize())
-#define MFEM_STREAM_SYNC MFEM_GPU_CHECK(cudaStreamSynchronize(0))
 // Define a CUDA error check macro, MFEM_GPU_CHECK(x), where x returns/is of
 // type 'cudaError_t'. This macro evaluates 'x' and raises an error if the
 // result is not cudaSuccess.
