@@ -55,9 +55,7 @@ static void ParDerefMultKernelImpl(const ParDerefineMatrixOp &op,
                            : (col * vdims + vdim)];
          }
       });
-      // TODO: is this needed so we can send the packed data correctly?
-      // unclear for GPU-aware MPI, definitely required otherwise
-      MFEM_DEVICE_SYNC;
+      Device::StreamSync();
    }
    // initialize off-diagonal receive and send
    op.requests.clear();
@@ -169,7 +167,7 @@ void ParDerefineMatrixOp::Mult(const Vector &x, Vector &y) const
    MultKernel::Run(fespace->GetOrdering(), is_dg, *this, x, y);
    // use this to prevent xghost* from being re-purposed for subsequent Mult
    // calls
-   MFEM_DEVICE_SYNC;
+   Device::StreamSync();
 }
 
 ParDerefineMatrixOp::ParDerefineMatrixOp(ParFiniteElementSpace &fespace_,

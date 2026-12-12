@@ -527,14 +527,14 @@ public:
    void Dealloc(Memory&) override { }
    void *HtoD(void *dst, const void *src, size_t bytes) override
    {
-      if (dst == src) { MFEM_STREAM_SYNC; return dst; }
+      if (dst == src) { Device::StreamSync(true); return dst; }
       return CuMemcpyHtoD(dst, src, bytes);
    }
    void *DtoD(void* dst, const void* src, size_t bytes) override
    { return CuMemcpyDtoD(dst, src, bytes); }
    void *DtoH(void *dst, const void *src, size_t bytes) override
    {
-      if (dst == src) { MFEM_STREAM_SYNC; return dst; }
+      if (dst == src) { Device::StreamSync(true); return dst; }
       return CuMemcpyDtoH(dst, src, bytes);
    }
 };
@@ -546,14 +546,14 @@ public:
    void Dealloc(Memory&) { }
    void *HtoD(void *dst, const void *src, size_t bytes)
    {
-      if (dst == src) { MFEM_STREAM_SYNC; return dst; }
+      if (dst == src) { Device::StreamSync(true); return dst; }
       return HipMemcpyHtoD(dst, src, bytes);
    }
    void *DtoD(void* dst, const void* src, size_t bytes)
    { return HipMemcpyDtoD(dst, src, bytes); }
    void *DtoH(void *dst, const void *src, size_t bytes)
    {
-      if (dst == src) { MFEM_STREAM_SYNC; return dst; }
+      if (dst == src) { Device::StreamSync(true); return dst; }
       return HipMemcpyDtoH(dst, src, bytes);
    }
 };

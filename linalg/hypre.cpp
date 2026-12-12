@@ -2588,7 +2588,7 @@ void HypreParMatrix::EliminateBC(const Array<int> &ess_dofs,
 #endif
          {
             // ensure int_buf_data has been computed before sending it
-            MFEM_STREAM_SYNC;
+            Device::StreamSync(true);
          }
 #endif
          // Try to use device-aware MPI for the communication if available

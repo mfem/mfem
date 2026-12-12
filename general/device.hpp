@@ -15,6 +15,8 @@
 #include "enzyme.hpp"
 #include "globals.hpp"
 #include "mem_manager.hpp"
+#include "cuda.hpp"
+#include "hip.hpp"
 
 #ifdef MFEM_USE_RAJA
 #include "RAJA/RAJA.hpp"
@@ -271,6 +273,14 @@ public:
    static inline bool Allows(unsigned long b_mask)
    { return Get().backends & b_mask; }
 
+   /** @brief Synchronize the GPU device if a GPU backend is enabled or
+       @a force_sync is true. */
+   static inline void DeviceSync(bool force_sync = false);
+
+   /** @brief Synchronize the default GPU stream if a GPU backend is enabled or
+       @a force_sync is true. */
+   static inline void StreamSync(bool force_sync = false);
+
 #if defined(MFEM_USE_RAJA) &&                                                  \
    (defined(RAJA_ENABLE_CUDA) || defined(RAJA_ENABLE_HIP))
    static inline auto GetRajaResource()
@@ -339,6 +349,38 @@ public:
    /** @brief Gets the @a free and @a total memory on the device. */
    static void DeviceMem(size_t *free, size_t *total);
 };
+
+inline void Device::DeviceSync(bool force_sync)
+{
+#ifdef MFEM_USE_CUDA
+   if (force_sync || Allows(Backend::CUDA_MASK))
+   {
+      MFEM_GPU_CHECK(cudaDeviceSynchronize());
+   }
+#endif
+#ifdef MFEM_USE_HIP
+   if (force_sync || Allows(Backend::HIP_MASK))
+   {
+      MFEM_GPU_CHECK(hipDeviceSynchronize());
+   }
+#endif
+}
+
+inline void Device::StreamSync(bool force_sync)
+{
+#ifdef MFEM_USE_CUDA
+   if (force_sync || Allows(Backend::CUDA_MASK))
+   {
+      MFEM_GPU_CHECK(cudaStreamSynchronize(0));
+   }
+#endif
+#ifdef MFEM_USE_HIP
+   if (force_sync || Allows(Backend::HIP_MASK))
+   {
+      MFEM_GPU_CHECK(hipStreamSynchronize(0));
+   }
+#endif
+}
 
 
 // Inline Memory access functions using the mfem::Device DeviceMemoryClass or

@@ -93,7 +93,7 @@ CuDSSSolver::~CuDSSSolver()
 {
    // Sync the stream to make sure any pending asynchronous operations have
    // completed.
-   MFEM_STREAM_SYNC;
+   Device::StreamSync(true);
    // Destroy the system Matrix, RHS vector and solution vector
    if (Ac)
    {
@@ -264,7 +264,7 @@ void CuDSSSolver::SetMatrixCuDSS(int *csr_offsets, int *csr_columns,
 
    if (cuDSSObjectInitialized && !reorder_reuse)
    {
-      MFEM_STREAM_SYNC;
+      Device::StreamSync(true);
       MFEM_CUDSS_CHECK(cudssMatrixDestroy(*Ac));
    }
 
@@ -348,7 +348,7 @@ void CuDSSSolver::SetMatrixCuDSS(int *csr_offsets, int *csr_columns,
                                  solverData, *Ac, yc, xc));
 
    // In serial, the factorization can execute asynchronously.
-   MFEM_STREAM_SYNC;
+   Device::StreamSync(true);
 }
 
 void CuDSSSolver::SetOperator(const Operator &op)
@@ -383,7 +383,7 @@ void CuDSSSolver::SetNumRHS(int nrhs_) const
       if (nrhs > 0)
       {
          // Destroy the previous RHS vector and solution vector
-         MFEM_STREAM_SYNC;
+         Device::StreamSync(true);
          MFEM_CUDSS_CHECK(cudssMatrixDestroy(xc));
          MFEM_CUDSS_CHECK(cudssMatrixDestroy(yc));
       }

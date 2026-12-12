@@ -25,6 +25,14 @@ GPU computing
 - Fixed the Umpire device memory types, which allocated on the device 0 when
   the configured device was another one.
 
+- The GPU macros MFEM_DEVICE_SYNC and MFEM_STREAM_SYNC now perform the
+  synchronizations only when the MFEM device is configured at runtime to use the
+  GPU. Also, added new methods, mfem::Device::DeviceSync() and
+  mfem::Device::StreamSync(), that can be used directly instead of the macros
+  MFEM_DEVICE_SYNC and MFEM_STREAM_SYNC. These methods can also be used to
+  force the GPU synchronizations regardless the of the currently configured MFEM
+  device.
+
 Discretization improvements
 ---------------------------
 - Fixed H1 transfer in L2ProjectionGridTransfer on non-conforming meshes in
