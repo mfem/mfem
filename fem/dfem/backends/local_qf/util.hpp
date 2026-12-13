@@ -1063,6 +1063,8 @@ get_sparse_entries(const IntegratorContext<entity_t> &ctx,
       {
          const SparseParameterSpace *ss = GetSparseSpace(fds[idx[i]]);
          if (!ss) { return; } // not sparse, entries stay empty
+         MFEM_VERIFY(dynamic_cast<const IdentityOperator *>(ss->GetB()),
+                     "SparseParameterSpace B must be the identity");
          const Array<int> &off = ss->GetOffsets();
          MFEM_VERIFY(off.Size() == ctx.nentities * ctx.ir.GetNPoints() + 1,
                      "SparseParameterSpace offsets do not match the points");

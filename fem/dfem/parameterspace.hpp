@@ -181,10 +181,18 @@ public:
 
    int GetVSize() const override { return vdim * offsets.Last(); }
 
-   /// Entries are read at the points, there is no basis.
-   const Operator* GetB() const override { return nullptr; }
+   /// Entries are read at the points, E to Q is the identity.
+   const Operator* GetB() const override
+   {
+      if (!B) { B.reset(new IdentityOperator(GetVSize())); }
+      return B.get();
+   }
 
-   const Operator* GetBt() const override { return nullptr; }
+   const Operator* GetBt() const override
+   {
+      if (!Bt) { Bt.reset(new IdentityOperator(GetVSize())); }
+      return Bt.get();
+   }
 
    const Array<int> &GetOffsets() const { return offsets; }
 
