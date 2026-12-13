@@ -402,8 +402,10 @@ decltype(auto) make_tensor_array(scalar_t *ptr, dyn_sizes_t... dynamic_sizes)
 template <typename scalar_t, int... tensor_sizes>
 using tensor_array = tensor_ndarray<scalar_t, 1, tensor_sizes...>;
 
-/// @brief The entries of one point of a SparseParameterSpace. Entry k is a T,
-/// or a tensor<T, n...> with component (i, j) at i + n0 * j (column-major)
+/// Sparse entries of one point of a SparseParameterSpace.
+/** The number of entries is dynamic while the entry sizes are static, i.e.
+    template parameters. Entry k is a T or a tensor<T, n...>, stored
+    column-major, with component (i, j) at i + n0 * j. */
 template <typename T = real_t, int... n>
 struct sparse_tensor
 {
@@ -462,6 +464,39 @@ private:
          return T{data[i], ddata ? ddata[i] : real_t(0)};
       }
       else { return data[i]; }
+   }
+};
+
+/// Array of the sparse entries of all points of a SparseParameterSpace.
+/** The number of entries per point is dynamic while the entry sizes are
+    static, i.e. template parameters. Point p owns entries offsets[p] to
+    offsets[p + 1] - 1, returned by operator()(p) as a sparse_tensor. */
+template <typename T = real_t, int... n>
+struct sparse_tensor_array
+{
+   using point_type = sparse_tensor<T, n...>;
+
+   /// Components of an entry
+   static constexpr int entry_size = point_type::entry_size;
+
+   const real_t *data = nullptr;
+   const real_t *ddata = nullptr; ///< gradients for a dual T, or null
+   const int *offsets = nullptr;
+   const int *ids = nullptr; ///< null if the SparseParameterSpace has no ids
+   int npts = 0;
+
+   MFEM_HOST_DEVICE int size() const { return npts; }
+
+   /// The entries of point @a p.
+   MFEM_HOST_DEVICE point_type operator()(const int p) const
+   {
+      const int j = offsets[p];
+      point_type s;
+      s.data = data + entry_size * j;
+      s.ddata = ddata ? ddata + entry_size * j : nullptr;
+      s.ids = ids ? ids + j : nullptr;
+      s.count = offsets[p + 1] - j;
+      return s;
    }
 };
 
