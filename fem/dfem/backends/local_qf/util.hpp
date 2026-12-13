@@ -237,14 +237,6 @@ template <int DIM> MFEM_HOST_DEVICE constexpr int ny(const int n)
 template <int DIM> MFEM_HOST_DEVICE constexpr int nz(const int n)
 { return DIM > 2 ? n : 1; }
 
-/// Entries of a field on a SparseParameterSpace
-struct SparseEntries
-{
-   const int *offsets = nullptr;
-   const int *ids = nullptr;
-   int nentries = 0;
-};
-
 /// Pulls the sparse_tensor of point (qx, qy, qz) of entity @a e from @a XE.
 template <int DIM, typename ARG, typename XE_T>
 MFEM_HOST_DEVICE inline ARG qf_sparse_pull(

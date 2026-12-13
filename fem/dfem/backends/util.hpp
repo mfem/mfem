@@ -62,6 +62,14 @@ inline void InitFromBlocks(std::array<Vector, n> &v, const BlockVector &blocks)
    }
 }
 
+/// Entries of a field on a SparseParameterSpace
+struct SparseEntries
+{
+   const int *offsets = nullptr;
+   const int *ids = nullptr;
+   int nentries = 0;
+};
+
 struct FieldBasis
 {
    // E-vector -> Q-vector
