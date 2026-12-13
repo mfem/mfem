@@ -64,8 +64,10 @@ struct Action
       constexpr_for<0, ninputs>([&](auto i)
       {
          const auto input = get<i>(inputs);
-         xq_offsets[i + 1] =
-            nqp * input.size_on_qp * ctx.marked_entities.Size();
+         const auto &s = input_bases[i].sparse;
+         const int nentries =
+            s ? s->nentries : nqp * ctx.marked_entities.Size();
+         xq_offsets[i + 1] = input.size_on_qp * nentries;
       });
       xq_offsets.PartialSum();
 

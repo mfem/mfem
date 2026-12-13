@@ -165,7 +165,9 @@ struct DerivativeSetup
       xq_offsets[0] = 0;
       constexpr_for<0, ninputs>([&](auto i)
       {
-         xq_offsets[i + 1] = nqp * get<i>(inputs).size_on_qp * nentities;
+         const auto &s = input_bases[i].sparse;
+         const int nentries = s ? s->nentries : nqp * nentities;
+         xq_offsets[i + 1] = get<i>(inputs).size_on_qp * nentries;
       });
       xq_offsets.PartialSum();
 

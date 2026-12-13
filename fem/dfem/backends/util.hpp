@@ -70,6 +70,20 @@ struct SparseEntries
    int nentries = 0;
 };
 
+/// The entries of a SparseParameterSpace field at the points of a Q-vector
+struct SparseQEntries
+{
+   Array<int> offsets; ///< offsets of the Q-vector points
+   Array<int> ids;     ///< empty if the space has no ids
+   Array<int> marked;  ///< entries of the marked entities, empty if all
+   int nentries = 0;
+
+   SparseEntries Read() const
+   {
+      return { offsets.Read(), ids.Size() ? ids.Read() : nullptr, nentries };
+   }
+};
+
 struct FieldBasis
 {
    // E-vector -> Q-vector
@@ -77,6 +91,9 @@ struct FieldBasis
 
    // Q-vector -> E-vector
    std::function<void(const Vector &, Vector &)> transpose;
+
+   /// Entries on a SparseParameterSpace, else null
+   std::shared_ptr<const SparseQEntries> sparse;
 };
 
 /// Copy the blocks of the @a marked entities between a full vector (all
@@ -114,6 +131,25 @@ inline void CopyMarkedEntities(const Vector &x, const Array<int> &marked,
          if (to_compact) { Y[compact + c] = X[full + c]; } // compact <- full
          else { Y[full + c] = X[compact + c]; }            // full <- compact
       }
+   });
+}
+
+/// Copy the entries @a marked, of @a vdim components each, between a vector of
+/// all entries and a compact one, see CopyMarkedEntities().
+///
+///   to_compact = true:   y[j] = x[marked[j]]   all x     -> compact y
+///   to_compact = false:  y[marked[j]] = x[j]   compact x -> all y
+inline void CopySparseEntries(const Vector &x, const Array<int> &marked,
+                              const int vdim, Vector &y, const bool to_compact)
+{
+   const int *M = marked.Read();
+   const real_t *X = x.Read();
+   real_t *Y = to_compact ? y.Write() : y.ReadWrite();
+   mfem::forall(vdim * marked.Size(), [=] MFEM_HOST_DEVICE(int i)
+   {
+      const int c = i % vdim, all = c + vdim * M[i / vdim];
+      if (to_compact) { Y[i] = X[all]; }
+      else { Y[all] = X[i]; }
    });
 }
 
@@ -248,6 +284,64 @@ inline FieldBasis FromPS(const Operator *B, const Operator *Bt,
    };
 }
 
+// SparseParameterSpace identity copy, nq points per entity.
+// The entries are already per quadrature point, so with no entity
+// restriction they are just aliased. If a list is provided, only the entries
+// of the listed entities are copied to the compact Q-vector.
+inline FieldBasis FromSparse(const SparseParameterSpace &s, const int nq,
+                             const Array<int> *entities)
+{
+   MFEM_VERIFY(dynamic_cast<const IdentityOperator *>(s.GetB()),
+               "SparseParameterSpace B must be the identity");
+   auto d = std::make_shared<SparseQEntries>();
+   if (!entities)
+   {
+      // Copies, a shared Memory would keep separate host/device flags
+      d->offsets = s.GetOffsets();
+      d->ids = s.GetIds();
+      d->nentries = s.GetNumEntries();
+      return
+      {
+         [](const Vector &xe, Vector &xq)
+         {
+            xq.NewMemoryAndSize(xe.GetMemory(), xe.Size(), false);
+         },
+         [](const Vector &yq, Vector &ye) { ye = yq; },
+         d
+      };
+   }
+   const int *offsets = s.GetOffsets().HostRead();
+   const int *ids = s.GetIds().HostRead();
+   d->offsets.Append(0);
+   // Loop over the selected entities and mark their corresponding entries in the Q-vector.
+   for (const int e : *entities)
+   {
+      for (int p = nq * e; p < nq * (e + 1); p++)
+      {
+         for (int j = offsets[p]; j < offsets[p + 1]; j++)
+         {
+            d->marked.Append(j);
+            if (ids) { d->ids.Append(ids[j]); }
+         }
+         d->offsets.Append(d->marked.Size());
+      }
+   }
+   d->nentries = d->marked.Size();
+   const int vdim = s.GetVDim();
+   return
+   {
+      [d, vdim](const Vector &xe, Vector &xq)
+      {
+         CopySparseEntries(xe, d->marked, vdim, xq, true);
+      },
+      [d, vdim](const Vector &yq, Vector &ye)
+      {
+         CopySparseEntries(yq, d->marked, vdim, ye, false);
+      },
+      d
+   };
+}
+
 inline FieldBasis FieldBasisFromWeight(const IntegrationRule &ir)
 {
    return
@@ -331,6 +425,10 @@ inline const FieldBasis GetFieldBasis(const FieldDescriptor &f,
       }
       else if constexpr (std::is_same_v<T, const ParameterSpace *>)
       {
+         if (const auto *s = dynamic_cast<const SparseParameterSpace *>(arg))
+         {
+            return FromSparse(*s, ir.GetNPoints(), entities);
+         }
          return FromPS(arg->GetB(), arg->GetBt(), entities);
       }
       else if constexpr (std::is_same_v<T, const IntegrationRule *>)
@@ -371,6 +469,10 @@ inline void create_fieldbases(
          QuadratureInterpolator::VALUES;
       if constexpr (is_identity_fop<fop_t>::value)
       {
+         const SparseParameterSpace *s = GetSparseSpace(fd);
+         MFEM_VERIFY(!s || s->GetOffsets().Size() ==
+                     ctx.nentities * ir.GetNPoints() + 1,
+                     "SparseParameterSpace offsets do not match the points");
          bases[i] = GetFieldBasis<entity_t>(fd, ir, dummy_mode, entities);
       }
       else if constexpr (is_weight_fop<fop_t>::value)
