@@ -43,6 +43,12 @@ struct LocalQFArg<tensor_ndarray<scalar_t, ndims, tensor_sizes...>>
                 tensor<scalar_type, tensor_sizes...>>&;
 };
 
+template <typename T, int... n>
+struct LocalQFArg<sparse_tensor_array<T, n...>>
+{
+   using type = sparse_tensor<T, n...>&;
+};
+
 template <typename scalar_t, int... tensor_sizes>
 struct LocalQFArg<tensor<scalar_t, tensor_sizes...>>
 {
@@ -88,6 +94,13 @@ struct GlobalQFArg<tensor<T, n...>, input>
    using type = tensor_array<std::conditional_t<input, const T, T>, n...>;
 };
 
+template <typename T, int... n, bool input>
+struct GlobalQFArg<sparse_tensor<T, n...>, input>
+{
+   static_assert(input, "a sparse_tensor output is not supported");
+   using type = sparse_tensor_array<T, n...>;
+};
+
 template <typename arg_t>
 using global_qf_arg_t =
    typename GlobalQFArg<qf_param_decay_t<arg_t>, is_local_input_v<arg_t>>::type;
@@ -101,7 +114,8 @@ inline constexpr bool is_tensor_array_v<tensor_ndarray<T, ndims, n...>> = true;
 template <typename... args_t>
 constexpr bool HasNoTensorArray(const tuple<args_t...> *)
 {
-   return !(is_tensor_array_v<qf_param_decay_t<args_t>> || ...);
+   return !((is_tensor_array_v<qf_param_decay_t<args_t>> ||
+             is_sparse_tensor_array_v<qf_param_decay_t<args_t>>) || ...);
 }
 
 // A q-function is local when none of its arguments is a tensor array.

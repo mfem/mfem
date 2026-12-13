@@ -514,6 +514,15 @@ struct is_sparse_tensor<sparse_tensor<T, n...>> : std::true_type {};
 template <typename T>
 constexpr bool is_sparse_tensor_v = is_sparse_tensor<T>::value;
 
+template <typename T>
+struct is_sparse_tensor_array : std::false_type {};
+
+template <typename T, int... n>
+struct is_sparse_tensor_array<sparse_tensor_array<T, n...>> : std::true_type {};
+
+template <typename T>
+constexpr bool is_sparse_tensor_array_v = is_sparse_tensor_array<T>::value;
+
 namespace detail
 {
 
@@ -633,6 +642,12 @@ struct qf_array_rank<tensor_ndarray<scalar_t, ndims, sizes...>>
    static constexpr std::size_t value = ndims;
 };
 
+template <typename T, int... n>
+struct qf_array_rank<sparse_tensor_array<T, n...>>
+{
+   static constexpr std::size_t value = 1;
+};
+
 /// @brief Create the quadrature function view of a Q-vector block.
 ///
 /// @a nscalars is the number of entries in the block, @a gnqp the number of
@@ -690,8 +705,11 @@ struct supports_tensor_array_qfunc
    template <std::size_t... Is>
    static constexpr bool InputsOk(std::index_sequence<Is...>)
    {
-      return (is_tensor_array<std::remove_cv_t<std::remove_reference_t<
-              typename tuple_element<Is, qf_param_ts>::type>>>::value && ...);
+      return ((is_tensor_array<std::remove_cv_t<std::remove_reference_t<
+               typename tuple_element<Is, qf_param_ts>::type>>>::value ||
+               is_sparse_tensor_array_v<std::remove_cv_t<
+               std::remove_reference_t<typename tuple_element<
+               Is, qf_param_ts>::type>>>) && ...);
    }
 
    template <std::size_t... Is>
@@ -766,6 +784,10 @@ struct qp_type_uses_dual<tensor<S, Is...>> : qp_type_uses_dual<S> {};
 template <typename S, int ndims, int... Is>
 struct qp_type_uses_dual<tensor_ndarray<S, ndims, Is...>>
                                                           : qp_type_uses_dual<std::remove_cv_t<S>> {};
+
+template <typename S, int... n>
+struct qp_type_uses_dual<sparse_tensor_array<S, n...>>
+                                                       : qp_type_uses_dual<S> {};
 
 template <typename T>
 inline constexpr bool qp_type_uses_dual_v =
