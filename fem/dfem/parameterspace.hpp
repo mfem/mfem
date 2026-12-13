@@ -173,13 +173,14 @@ public:
    {
       MFEM_VERIFY(offsets.Size() > 0 && offsets[0] == 0,
                   "SparseParameterSpace: offsets must start at 0");
-      MFEM_VERIFY(ids.Size() == 0 || ids.Size() == offsets.Last(),
+      nentries = offsets.Last();
+      MFEM_VERIFY(ids.Size() == 0 || ids.Size() == nentries,
                   "SparseParameterSpace: one id per entry expected");
    }
 
-   int GetTrueVSize() const override { return vdim * offsets.Last(); }
+   int GetTrueVSize() const override { return vdim * nentries; }
 
-   int GetVSize() const override { return vdim * offsets.Last(); }
+   int GetVSize() const override { return vdim * nentries; }
 
    /// Entries are read at the points, E to Q is the identity.
    const Operator* GetB() const override
@@ -198,8 +199,11 @@ public:
 
    const Array<int> &GetIds() const { return ids; }
 
+   int GetNumEntries() const { return nentries; }
+
 private:
    Array<int> offsets, ids;
+   int nentries;
 };
 
 class ParameterFunction : public Vector

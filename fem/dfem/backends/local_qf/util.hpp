@@ -1070,7 +1070,7 @@ get_sparse_entries(const IntegratorContext<entity_t> &ctx,
                      "SparseParameterSpace offsets do not match the points");
          sparse[i].offsets = off.Read();
          sparse[i].ids = ss->GetIds().Size() ? ss->GetIds().Read() : nullptr;
-         sparse[i].nentries = off.Last();
+         sparse[i].nentries = ss->GetNumEntries();
       }
    });
    return sparse;
