@@ -120,7 +120,7 @@ public:
       MFEM_ASSERT(nfields <= ctx.unionfds.size(),
                   "LocalQFBackend: the q-function uses more fields than the "
                   "operator has");
-      VerifySparseEntries<qfunc_t, inputs_t>(in_data, out_data);
+      VerifySparseEntries<qfunc_t>(inputs, in_data.sparse, out_data.sparse);
 
       MFEM_ASSERT(make_dependency_map(inputs).count(derivative_id),
                   "Derivative ID not found in dependency map");

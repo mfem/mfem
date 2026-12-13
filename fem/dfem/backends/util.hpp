@@ -625,6 +625,48 @@ struct is_sparse_tensor_array<sparse_tensor_array<T, n...>> : std::true_type {};
 template <typename T>
 constexpr bool is_sparse_tensor_array_v = is_sparse_tensor_array<T>::value;
 
+/// Checks the sparse parameters of @a qfunc_t against their inputs
+/// @a inputs with entries @a in, and that no output is on a
+/// SparseParameterSpace
+template <typename qfunc_t, typename inputs_t, size_t N, size_t M = 0>
+void VerifySparseEntries(const inputs_t &inputs,
+                         const std::array<SparseEntries, N> &in,
+                         const std::array<SparseEntries, M> &out = {})
+{
+   // Outputs check
+   for (size_t o = 0; o < M; o++)
+   {
+      MFEM_VERIFY(!out[o].offsets, "output " << o << " on a "
+                  "SparseParameterSpace is not supported");
+   }
+
+   // Inputs check
+   using params_t =
+      typename get_function_signature<qfunc_t>::type::parameter_ts;
+   for_constexpr_host<N>([&](auto ic)
+   {
+      constexpr size_t i = ic.value;
+      using param_t = std::remove_cv_t<std::remove_reference_t<
+                      typename tuple_element<i, params_t>::type>>;
+      if constexpr (is_sparse_tensor_v<param_t> ||
+                    is_sparse_tensor_array_v<param_t>)
+      {
+         static_assert(is_identity_fop_v<tuple_element_t<i, inputs_t>>,
+                       "a sparse parameter needs an Identity input");
+         MFEM_VERIFY(in[i].offsets, "sparse input " << i
+                     << " needs a SparseParameterSpace");
+         MFEM_VERIFY(param_t::entry_size == get<i>(inputs).vdim,
+                     "sparse entry size does not match the "
+                     "SparseParameterSpace vdim for input " << i);
+      }
+      else
+      {
+         MFEM_VERIFY(!in[i].offsets, "input " << i << " on a "
+                     "SparseParameterSpace needs a sparse parameter");
+      }
+   });
+}
+
 namespace detail
 {
 

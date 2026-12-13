@@ -1415,42 +1415,6 @@ auto ReshapeE(T *x, const FieldMetadata<N> &m, const size_t i, const int ne)
    }
 }
 
-/// Checks the sparse_tensor parameters of @a qfunc_t against their inputs,
-/// and that no output is on a SparseParameterSpace
-template <typename qfunc_t, typename inputs_t, size_t N, size_t M = 0>
-void VerifySparseEntries(const FieldMetadata<N> &in,
-                         const FieldMetadata<M> &out = {})
-{
-   // Outputs check
-   for (size_t o = 0; o < M; o++)
-   {
-      MFEM_VERIFY(!out.is_sparse(o), "output " << o << " on a "
-                  "SparseParameterSpace is not supported");
-   }
-
-   // Inputs check
-   for_constexpr_host<N>([&](auto ic)
-   {
-      constexpr size_t i = ic.value;
-      using param_t = typename qf_param_slot<qfunc_t, i>::qf_decay_param_t;
-      if constexpr (is_sparse_tensor_v<param_t>)
-      {
-         static_assert(is_identity_fop_v<tuple_element_t<i, inputs_t>>,
-                       "a sparse_tensor parameter needs an Identity input");
-         MFEM_VERIFY(in.is_sparse(i), "sparse_tensor input " << i
-                     << " needs a SparseParameterSpace");
-         MFEM_VERIFY(param_t::entry_size == in.vdim[i],
-                     "sparse_tensor entry size does not match the "
-                     "SparseParameterSpace vdim for input " << i);
-      }
-      else
-      {
-         MFEM_VERIFY(!in.is_sparse(i), "input " << i << " on a "
-                     "SparseParameterSpace needs a sparse_tensor parameter");
-      }
-   });
-}
-
 /// Views of the inputs @a inputs_t of an integrator: the E-vectors @a xe of
 /// its fields, the weights of the integration rule and the entity orientations.
 template <int DIM, typename inputs_t, typename entity_t, size_t N>
