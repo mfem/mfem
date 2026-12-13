@@ -593,6 +593,19 @@ inline void fill_constant_inputs(const std::array<FieldBasis, ninputs> &bases,
    });
 }
 
+/// The entries of the sparse fields of @a bases, empty for the others.
+template <size_t n>
+std::array<SparseEntries, n>
+get_sparse_entries(const std::array<FieldBasis, n> &bases)
+{
+   std::array<SparseEntries, n> s {};
+   for (size_t i = 0; i < n; i++)
+   {
+      if (bases[i].sparse) { s[i] = bases[i].sparse->Read(); }
+   }
+   return s;
+}
+
 template <size_t noutputs>
 inline void integrate(
    const std::array<size_t, noutputs> &output_to_outfd,
@@ -804,17 +817,25 @@ struct qf_array_rank<sparse_tensor_array<T, n...>>
 ///   point extent that is only known at runtime, e.g. the vdim of a field. In
 ///   the default layout the tensor components are fastest, then n, then the
 ///   quadrature point, matching the byVDIM Q-vector layout.
+/// - A sparse_tensor_array reads the entries @a sparse of the points.
 template <typename T, typename ptr_scalar_t>
 decltype(auto) make_qf_tensor_array(ptr_scalar_t *ptr,
                                     const std::vector<int>* layout,
                                     const int gnqp,
-                                    const int nscalars)
+                                    const int nscalars,
+                                    const SparseEntries &sparse = {})
 {
    constexpr std::size_t rank = qf_array_rank<T>::value;
    static_assert(rank == 1 || rank == 2,
                  "quadrature function arguments support one or two dynamic "
                  "dimensions");
-   if constexpr (rank == 1)
+   if constexpr (is_sparse_tensor_array_v<T>)
+   {
+      MFEM_CONTRACT_VAR(layout);
+      MFEM_CONTRACT_VAR(nscalars);
+      return T{ptr, nullptr, sparse.offsets, sparse.ids, gnqp};
+   }
+   else if constexpr (rank == 1)
    {
       MFEM_CONTRACT_VAR(nscalars);
       return make_tensor_array<T>(ptr, layout, gnqp);
@@ -1003,10 +1024,22 @@ decltype(auto) make_native_dual_input(
    const BlockVector &shadow_xq,
    Vector &dual_storage,
    const std::vector<int> &layout,
+   const SparseEntries &sparse,
    const int gnqp,
    const bool active)
 {
-   if constexpr (qp_type_uses_dual_v<decay_t>)
+   if constexpr (is_sparse_tensor_array_v<decay_t>)
+   {
+      // The gradients are read from the shadow, nothing to pack
+      decay_t a = make_qf_tensor_array<decay_t>(
+                     xq.GetBlock(I).Read(), &layout, gnqp, 0, sparse);
+      if constexpr (qp_type_uses_dual_v<decay_t>)
+      {
+         a.ddata = active ? shadow_xq.GetBlock(I).Read() : nullptr;
+      }
+      return a;
+   }
+   else if constexpr (qp_type_uses_dual_v<decay_t>)
    {
       const int sz = xq.GetBlock(I).Size();
       ensure_native_dual_vector(dual_storage, sz);
@@ -1090,6 +1123,7 @@ inline void native_dual_evaluate_qfunc(
    int gnqp,
    const std::array<std::vector<int>, sizeof...(Is)> &in_layouts,
    const std::array<std::vector<int>, sizeof...(Os)> &out_layouts,
+   const std::array<SparseEntries, sizeof...(Is)> &in_sparse,
    const std::array<bool, sizeof...(Is)> *input_active,
    std::array<Vector, sizeof...(Is)> &dual_inputs,
    std::array<Vector, sizeof...(Os)> &dual_outputs,
@@ -1111,7 +1145,7 @@ inline void native_dual_evaluate_qfunc(
       std::make_tuple(
          make_native_dual_input<
          std::tuple_element_t<Is, input_decay_ts>, Is>(
-            xq, shadow_xq, dual_inputs[Is], in_layouts[Is], gnqp,
+            xq, shadow_xq, dual_inputs[Is], in_layouts[Is], in_sparse[Is], gnqp,
             input_active ? (*input_active)[Is] : false)...);
 
    auto outputs =
@@ -1139,6 +1173,7 @@ inline void call_qfunc(
    int gnqp,
    const std::array<std::vector<int>, sizeof...(Is)> &in_layouts,
    const std::array<std::vector<int>, sizeof...(Os)> &out_layouts,
+   const std::array<SparseEntries, sizeof...(Is)> &in_sparse,
    std::array<Vector, sizeof...(Is)> &dual_input_storage,
    std::array<Vector, sizeof...(Os)> &dual_output_storage,
    std::index_sequence<Is...> is,
@@ -1150,7 +1185,7 @@ inline void call_qfunc(
    if constexpr (qf_signature_uses_dual_v<qf_param_ts>)
    {
       native_dual_evaluate_qfunc<true, qfunc_t>(
-         qfunc, xq, xq, yq, gnqp, in_layouts, out_layouts, nullptr,
+         qfunc, xq, xq, yq, gnqp, in_layouts, out_layouts, in_sparse, nullptr,
          dual_input_storage, dual_output_storage, is, os);
    }
    else
@@ -1164,7 +1199,7 @@ inline void call_qfunc(
             make_qf_tensor_array<qf_param_decay_t<
             typename tuple_element<Is, qf_param_ts>::type>>(
                xq.GetBlock(Is).Read(), &in_layouts[Is], gnqp,
-               xq.GetBlock(Is).Size())...);
+               xq.GetBlock(Is).Size(), in_sparse[Is])...);
 
       auto outputs =
          std::make_tuple(
@@ -1193,6 +1228,7 @@ inline void native_dual_fwddiff(
    const int &gnqp,
    const std::array<std::vector<int>, sizeof...(Is)> &in_layouts,
    const std::array<std::vector<int>, sizeof...(Os)> &out_layouts,
+   const std::array<SparseEntries, sizeof...(Is)> &in_sparse,
    std::array<Vector, sizeof...(Is)> &dual_input_storage,
    std::array<Vector, sizeof...(Os)> &dual_output_storage,
    std::index_sequence<Is...> is,
@@ -1200,7 +1236,8 @@ inline void native_dual_fwddiff(
 {
    constexpr auto activity_map = make_activity_map<derivative_id>(inputs_t {});
    native_dual_evaluate_qfunc<false, qfunc_t>(
-      qfunc, xq, shadow_xq, yq, gnqp, in_layouts, out_layouts, &activity_map,
+      qfunc, xq, shadow_xq, yq, gnqp, in_layouts, out_layouts, in_sparse,
+      &activity_map,
       dual_input_storage, dual_output_storage, is, os);
 }
 
@@ -1310,6 +1347,7 @@ inline void enzyme_fwddiff(
    const int &gnqp,
    const std::array<std::vector<int>, sizeof...(Is)>& in_layouts,
    const std::array<std::vector<int>, sizeof...(Os)>& out_layouts,
+   const std::array<SparseEntries, sizeof...(Is)> &in_sparse,
    std::array<Vector, sizeof...(Os)> &primal_storage,
    std::index_sequence<Is...>,
    std::index_sequence<Os...>)
@@ -1327,13 +1365,13 @@ inline void enzyme_fwddiff(
                     make_qf_tensor_array<std::remove_cv_t<std::remove_reference_t<
                     typename tuple_element<Is, qf_param_ts>::type>>>(
                        xq.GetBlock(Is).Read(), &in_layouts[Is], gnqp,
-                       xq.GetBlock(Is).Size())...);
+                       xq.GetBlock(Is).Size(), in_sparse[Is])...);
 
    auto shadows = std::make_tuple(
                      make_qf_tensor_array<std::remove_cv_t<std::remove_reference_t<
                      typename tuple_element<Is, qf_param_ts>::type>>>(
                         shadow_xq.GetBlock(Is).Read(), &in_layouts[Is], gnqp,
-                        shadow_xq.GetBlock(Is).Size())...);
+                        shadow_xq.GetBlock(Is).Size(), in_sparse[Is])...);
 
    ((primal_storage[Os].UseDevice(true)), ...);
    ((primal_storage[Os].SetSize(yq.GetBlock(Os).Size())), ...);
@@ -1403,6 +1441,7 @@ inline void enzyme_fwddiff(
    const int &gnqp,
    const std::array<std::vector<int>, sizeof...(Is)>& in_layouts,
    const std::array<std::vector<int>, sizeof...(Os)>& out_layouts,
+   const std::array<SparseEntries, sizeof...(Is)> &in_sparse,
    std::array<Vector, sizeof...(Os)> &primal_storage,
    std::index_sequence<Is...> is,
    std::index_sequence<Os...> os)
@@ -1412,7 +1451,8 @@ inline void enzyme_fwddiff(
    unused_qfunc_shadow qfunc_shadow;
    enzyme_fwddiff<derivative_id, qfunc_t, unused_qfunc_shadow, inputs_t,
                   outputs_t>(qfunc, qfunc_shadow, xq, shadow_xq, yq, gnqp,
-                             in_layouts, out_layouts, primal_storage, is, os);
+                             in_layouts, out_layouts, in_sparse,
+                             primal_storage, is, os);
 }
 
 #endif // MFEM_USE_ENZYME
@@ -1434,6 +1474,7 @@ inline void fwddiff(
    const int &gnqp,
    const std::array<std::vector<int>, sizeof...(Is)> &in_layouts,
    const std::array<std::vector<int>, sizeof...(Os)> &out_layouts,
+   const std::array<SparseEntries, sizeof...(Is)> &in_sparse,
    std::array<Vector, sizeof...(Os)> &primal_storage,
    std::array<Vector, sizeof...(Is)> &dual_input_storage,
    std::array<Vector, sizeof...(Os)> &dual_output_storage,
@@ -1445,12 +1486,13 @@ inline void fwddiff(
    MFEM_CONTRACT_VAR(dual_output_storage);
    enzyme_fwddiff<derivative_id, qfunc_t, qfunc_shadow_t, inputs_t, outputs_t>(
       qfunc, qfunc_shadow, xq, shadow_xq, yq, gnqp, in_layouts, out_layouts,
+      in_sparse,
       primal_storage, is, os);
 #else
    MFEM_CONTRACT_VAR(qfunc_shadow);
    MFEM_CONTRACT_VAR(primal_storage);
    native_dual_fwddiff<derivative_id, qfunc_t, inputs_t, outputs_t>(
-      qfunc, xq, shadow_xq, yq, gnqp, in_layouts, out_layouts,
+      qfunc, xq, shadow_xq, yq, gnqp, in_layouts, out_layouts, in_sparse,
       dual_input_storage, dual_output_storage, is, os);
 #endif
 }
@@ -1470,6 +1512,7 @@ inline void fwddiff(
    const int &gnqp,
    const std::array<std::vector<int>, sizeof...(Is)> &in_layouts,
    const std::array<std::vector<int>, sizeof...(Os)> &out_layouts,
+   const std::array<SparseEntries, sizeof...(Is)> &in_sparse,
    std::array<Vector, sizeof...(Os)> &primal_storage,
    std::array<Vector, sizeof...(Is)> &dual_input_storage,
    std::array<Vector, sizeof...(Os)> &dual_output_storage,
@@ -1482,11 +1525,12 @@ inline void fwddiff(
    unused_qfunc_shadow qfunc_shadow;
    fwddiff<derivative_id, qfunc_t, unused_qfunc_shadow, inputs_t, outputs_t>(
       qfunc, qfunc_shadow, xq, shadow_xq, yq, gnqp, in_layouts, out_layouts,
+      in_sparse,
       primal_storage, dual_input_storage, dual_output_storage, is, os);
 #else
    MFEM_CONTRACT_VAR(primal_storage);
    native_dual_fwddiff<derivative_id, qfunc_t, inputs_t, outputs_t>(
-      qfunc, xq, shadow_xq, yq, gnqp, in_layouts, out_layouts,
+      qfunc, xq, shadow_xq, yq, gnqp, in_layouts, out_layouts, in_sparse,
       dual_input_storage, dual_output_storage, is, os);
 #endif
 }

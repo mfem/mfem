@@ -53,6 +53,9 @@ struct Action
                                   output_bases);
 
       create_qlayouts(inputs, ctx.in_qlayouts, input_qlayouts);
+      input_sparse = get_sparse_entries(input_bases);
+      VerifySparseEntries<qfunc_t>(inputs, input_sparse,
+                                   get_sparse_entries(output_bases));
       create_qlayouts(outputs, ctx.out_qlayouts, output_qlayouts);
 
       const int nqp = ctx.ir.GetNPoints();
@@ -110,7 +113,7 @@ struct Action
 
       detail::call_qfunc(
          qfunc, xq, yq, gnqp, input_qlayouts, output_qlayouts,
-         dual_input_storage, dual_output_storage,
+         input_sparse, dual_input_storage, dual_output_storage,
          std::make_index_sequence<ninputs> {},
          std::make_index_sequence<noutputs> {});
 
@@ -129,6 +132,7 @@ struct Action
    std::array<size_t, noutputs> output_to_outfd;
 
    std::array<FieldBasis, ninputs> input_bases;
+   std::array<SparseEntries, ninputs> input_sparse;
    std::array<FieldBasis, noutputs> output_bases;
 
    std::array<std::vector<int>, ninputs>  input_qlayouts;
