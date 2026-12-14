@@ -431,33 +431,31 @@ void OperatorJacobiSmoother::Mult(const Vector &x, Vector &y) const
    MFEM_VERIFY(x.Size() == Width(), "invalid input vector");
    MFEM_VERIFY(y.Size() == Height(), "invalid output vector");
 
+   auto DI = dinv.Read();
    if (iterative_mode)
    {
       MFEM_VERIFY(oper, "iterative_mode == true requires the forward operator");
       oper->Mult(y, residual);  // r = A y
       subtract(x, residual, residual); // r = x - A y
+      auto R = residual.Read();
+      auto Y = y.ReadWrite();
+      mfem::forall(height, [=] MFEM_HOST_DEVICE (int i)
+      {
+         Y[i] += DI[i] * R[i];
+      });
    }
    else
    {
       // y = D^{-1} x in a single pass: no copy of x into the residual and no
       // separate zeroing of y (0 + a*b == a*b, so the result is identical).
       y.UseDevice(true);
-      auto DI = dinv.Read();
       auto X = x.Read();
       auto Y = y.Write();
       mfem::forall(height, [=] MFEM_HOST_DEVICE (int i)
       {
          Y[i] = DI[i] * X[i];
       });
-      return;
    }
-   auto DI = dinv.Read();
-   auto R = residual.Read();
-   auto Y = y.ReadWrite();
-   mfem::forall(height, [=] MFEM_HOST_DEVICE (int i)
-   {
-      Y[i] += DI[i] * R[i];
-   });
 }
 
 OperatorChebyshevSmoother::OperatorChebyshevSmoother(const Operator &oper_,
