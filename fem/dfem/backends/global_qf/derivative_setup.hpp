@@ -239,52 +239,58 @@ struct DerivativeSetup
       const int *d_entities = ctx.marked_entities.Read();
 
       // One seed per cache column: component c of each dependent input s
-         constexpr_for<0, ninputs>([&](auto s)
-         {
+      constexpr_for<0, ninputs>([&](auto s)
+      {
          const int input_size_s = qp_cache_layout.in_size[s];
          for (int c = 0; c < input_size_s; c++)
-            {
+         {
             // Set component c to 1 at all QPs
-               real_t *shadow_ptr = shadow_xq.GetBlock(s.value).ReadWrite();
+            real_t *shadow_ptr = shadow_xq.GetBlock(s.value).ReadWrite();
             seed_shadow_column(gnqp_local, shadow_ptr, c, input_size_s);
 
-               if constexpr (detail::qfunc_uses_scratch_v<qfunc_t>)
-               {
-                  detail::fwddiff<derivative_id, qfunc_t, qfunc_shadow_t,
-                         inputs_t, outputs_t>(
-                            qfunc, qfunc_shadow, xq, shadow_xq, yq, gnqp,
-                            input_qlayouts, output_qlayouts,
-                            input_sparse,
-                            primal_output_storage,
-                            dual_input_storage, dual_output_storage,
-                            std::make_index_sequence<ninputs> {},
-                            std::make_index_sequence<noutputs> {});
-               }
-               else
-               {
-                  detail::fwddiff<derivative_id, qfunc_t, inputs_t, outputs_t>(
-                     qfunc, xq, shadow_xq, yq, gnqp,
-                     input_qlayouts, output_qlayouts,
-                     input_sparse,
-                     primal_output_storage,
-                     dual_input_storage, dual_output_storage,
-                     std::make_index_sequence<ninputs> {},
-                     std::make_index_sequence<noutputs> {});
-               }
+            fwddiff();
 
-               shadow_ptr = shadow_xq.GetBlock(s.value).ReadWrite();
-               real_t *cache_d = qp_cache.Write();
+            shadow_ptr = shadow_xq.GetBlock(s.value).ReadWrite();
+            real_t *cache_d = qp_cache.Write();
 
             // Write yq into the cache column.
-               // The blocks of yq are contiguous so we can sync and
-               // pass the contiguous data to the cache writer.
-               yq.SyncFromBlocks();
-               store_cache_columns(
+            // The blocks of yq are contiguous so we can sync and
+            // pass the contiguous data to the cache writer.
+            yq.SyncFromBlocks();
+            store_cache_columns(
                gnqp_local, num_qp_local, qp_cache_layout,
                qp_cache_layout.in_offset[s] + c, d_entities,
                yq.Read(), cache_d, shadow_ptr, c, input_size_s);
-            }
-         });
+         }
+      });
+   }
+
+   /// Forward derivative of the q-function in the direction shadow_xq, into yq.
+   void fwddiff()
+   {
+      if constexpr (detail::qfunc_uses_scratch_v<qfunc_t>)
+      {
+         detail::fwddiff<derivative_id, qfunc_t, qfunc_shadow_t,
+                inputs_t, outputs_t>(
+                   qfunc, qfunc_shadow, xq, shadow_xq, yq, gnqp,
+                   input_qlayouts, output_qlayouts,
+                   input_sparse,
+                   primal_output_storage,
+                   dual_input_storage, dual_output_storage,
+                   std::make_index_sequence<ninputs> {},
+                   std::make_index_sequence<noutputs> {});
+      }
+      else
+      {
+         detail::fwddiff<derivative_id, qfunc_t, inputs_t, outputs_t>(
+            qfunc, xq, shadow_xq, yq, gnqp,
+            input_qlayouts, output_qlayouts,
+            input_sparse,
+            primal_output_storage,
+            dual_input_storage, dual_output_storage,
+            std::make_index_sequence<ninputs> {},
+            std::make_index_sequence<noutputs> {});
+      }
    }
 
    /// The point arrays of the inputs of the global q-function, from xq.
