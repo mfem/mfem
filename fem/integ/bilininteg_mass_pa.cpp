@@ -219,6 +219,13 @@ bool MassIntegrator::MultPA(const Vector &x, Vector &y) const
 #ifdef MFEM_USE_OCCA
    if (DeviceCanUseOcca()) { return false; }
 #endif
+   // The kernels write ne * dofs1D^dim entries. Any other E-vector size (e.g.
+   // vdim > 1 spaces) would leave part of y stale, so fall back in that case.
+   const int elem_dofs = dim == 2 ? dofs1D * dofs1D : dofs1D * dofs1D * dofs1D;
+   if (x.Size() != ne * elem_dofs || y.Size() != ne * elem_dofs)
+   {
+      return false;
+   }
    const auto &table = ApplyPAOverwriteKernels::GetDispatchTable();
    const auto it = table.find(std::make_tuple(dim, dofs1D, quad1D));
    if (it == table.end()) { return false; }
