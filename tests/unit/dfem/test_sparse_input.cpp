@@ -17,6 +17,7 @@
 
 #include "../../../fem/dfem/doperator.hpp"
 #include "../../../fem/dfem/backends/local_qf/prelude.hpp"
+#include "../../../fem/dfem/backends/global_qf/prelude.hpp"
 
 using namespace mfem;
 using namespace mfem::future;
@@ -52,6 +53,27 @@ template <int DIM> struct mixture_mass_qf
          m += frac(k) * scale[rho.id(k)] * (r[0] + 2.0 * r[1]);
       }
       v = m * u * w * det(J);
+   }
+};
+
+// The global q-function of mixture_mass_qf
+template <int DIM> struct mixture_mass_global_qf
+{
+   void operator()(tensor_array<const dscalar_t> &u,
+                   sparse_tensor_array<real_t> &frac,
+                   sparse_tensor_array<dscalar_t, 2> &rho,
+                   tensor_array<const real_t, DIM, DIM> &J,
+                   tensor_array<const real_t> &w,
+                   tensor_array<dscalar_t> &v) const
+   {
+      mfem::forall<UseEnzyme>(w.size(), [=] MFEM_HOST_DEVICE(int q)
+      {
+         const dscalar_t uq = u(q);
+         const real_t wq = w(q);
+         dscalar_t vq{};
+         mixture_mass_qf<DIM> {}(uq, frac(q), rho(q), J(q), wq, vq);
+         v(q) = vq;
+      });
    }
 };
 
@@ -94,7 +116,7 @@ static void BuildMaterials(const int npts, Array<int> &offsets, Array<int> &ids)
    }
 }
 
-template <int DIM>
+template <int DIM, typename backend_t, typename qf_t>
 void sparse_mass(int p)
 {
    CAPTURE(DIM, p);
@@ -178,12 +200,12 @@ void sparse_mass(int p)
       REQUIRE(z.ComputeMaxError(zero) == MFEM_Approx(0.0));
    };
 
-   mixture_mass_qf<DIM> qfn;
+   qf_t qfn;
 
    SECTION("Action")
    {
       DifferentiableOperator dop(in_fds, out_fds, pmesh);
-      dop.AddDomainIntegrator<LocalQFBackend>(
+      dop.AddDomainIntegrator<backend_t>(
          qfn, IT {}, OT {}, *ir, all_domain_attr);
 
       MultiVector MX{X, frac, rho, N}, MZ{Z};
@@ -197,7 +219,7 @@ void sparse_mass(int p)
       constexpr auto kernels = DerivativeKernels::Action |
                                DerivativeKernels::Apply;
       DifferentiableOperator dop(in_fds, out_fds, pmesh);
-      dop.AddDomainIntegrator<LocalQFBackend, kernels>(
+      dop.AddDomainIntegrator<backend_t, kernels>(
          qfn, IT {}, OT {}, *ir, all_domain_attr, Derivatives<U> {});
 
       MultiVector MX{X, frac, rho, N}, MZ{Z};
@@ -218,7 +240,7 @@ void sparse_mass(int p)
                                DerivativeKernels::Apply |
                                DerivativeKernels::ApplyTranspose;
       DifferentiableOperator dop(in_fds, out_fds, pmesh);
-      dop.AddDomainIntegrator<LocalQFBackend, kernels>(
+      dop.AddDomainIntegrator<backend_t, kernels>(
          qfn, IT {}, OT {}, *ir, all_domain_attr, Derivatives<RHO> {});
 
       // R is linear in rho, so the JVP is R(drho)
@@ -248,13 +270,27 @@ void sparse_mass(int p)
 TEST_CASE("dFEM sparse input 2D", "[Parallel][dFEM]")
 {
    const auto p = GENERATE(1, 2, 3);
-   sparse_mass<2>(p);
+   SECTION("LocalQF")
+   {
+      sparse_mass<2, LocalQFBackend, mixture_mass_qf<2>>(p);
+   }
+   SECTION("GlobalQF")
+   {
+      sparse_mass<2, GlobalQFBackend, mixture_mass_global_qf<2>>(p);
+   }
 }
 
 TEST_CASE("dFEM sparse input 3D", "[Parallel][dFEM]")
 {
    const auto p = GENERATE(1, 2);
-   sparse_mass<3>(p);
+   SECTION("LocalQF")
+   {
+      sparse_mass<3, LocalQFBackend, mixture_mass_qf<3>>(p);
+   }
+   SECTION("GlobalQF")
+   {
+      sparse_mass<3, GlobalQFBackend, mixture_mass_global_qf<3>>(p);
+   }
 }
 
 #endif // MFEM_USE_MPI
