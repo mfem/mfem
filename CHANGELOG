@@ -48,6 +48,10 @@ Discretization improvements
 - Fixed the assembly of vector delta coefficients in LinearForm with high order
   Nedelec spaces.
 
+- Fixed PLBound for positive (Bernstein) bases, where the lower bounds of the
+  bases were clipped at zero. This could result in lower bounds larger than the
+  minimum of a GridFunction in H1Pos or L2 Positive spaces, see GetBounds().
+
 Meshing improvements
 --------------------
 - Improved uniform refinement of meshes containing pyramids by supporting
