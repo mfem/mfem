@@ -18,6 +18,7 @@
 // Sample runs:  mpirun -np 4 dfem-runtime-materials
 //               mpirun -np 4 dfem-runtime-materials -nm 13
 //               mpirun -np 4 dfem-runtime-materials -nm 40 -r 3 -o 3
+//               mpirun -np 4 dfem-runtime-materials -lqf
 //
 // Description:  Mass operator on a mesh of M elements with n materials, n
 //               chosen at runtime (-nm). Material m occupies the vertical
@@ -34,26 +35,18 @@
 //               element.
 //
 //               Material data is stored sparsely. A CSR MaterialMap lists, for
-//               every element, the materials present in it, giving nnz
-//               (element, material) pairs with nnz << n M. The densities live on
-//               a SparseMaterialParameterSpace: one value per (element,
-//               material) pair, nnz values in total, local to each rank.
+//               every element, the materials present in it. Every quadrature
+//               point of an element holds the materials of the element, so the
+//               densities live on a SparseParameterSpace with one entry per
+//               (point, material) pair, local to each rank. The material of
+//               each entry is its id.
 //
-//               The space gathers to K slots per quadrature point, where K is
-//               the maximum number of materials in any local element,
-//               determined at runtime. Unused slots are zero, so the gather B
-//               is linear and also maps derivative directions correctly. The
-//               scatter (Bt) sums over the quadrature points of each (element,
-//               material) pair and adds the result to its entry.
-//
-//               A MaterialMaskSpace, which stores nothing, gathers 1 to used
-//               and 0 to unused slots. The quadrature function skips the
-//               unused slots, where 1 / rho would be singular.
-//
-//               Neither n nor K appears in a template argument. The quadrature
-//               function takes the material data as tensor_ndarray<., 2>, a
-//               (slot, point) array whose slot count the global backend derives
-//               from the size of the field at runtime.
+//               The local quadrature function (-lqf) reads the densities of
+//               one point as a sparse_tensor, the global one (-gqf, default)
+//               those of all points as a sparse_tensor_array, the entries of
+//               point q as rho(q). The number of materials per point is a
+//               runtime size, no slots are padded and n appears in no template
+//               argument.
 //
 //               The example checks, for dR/du and dR/drho:
 //
@@ -85,17 +78,13 @@ using dreal_t = dual<real_t, real_t>;
 /// Sparse element -> material incidence in CSR format.
 ///
 /// The materials of element e are mats[offsets[e]] ... mats[offsets[e+1]-1].
-/// Entry i in [0, nnz) is one (element, material) pair; entry_elem[i] is its
-/// element.
 struct MaterialMap
 {
    int nmat = 0;
-   Array<int> offsets;    // size M + 1
-   Array<int> mats;       // size nnz
-   Array<int> entry_elem; // size nnz
+   Array<int> offsets; // size M + 1
+   Array<int> mats;    // size nnz
 
    int NumElements() const { return offsets.Size() - 1; }
-   int NumEntries() const { return mats.Size(); }
    int MaxPerElement() const
    {
       int k = 0;
@@ -105,191 +94,6 @@ struct MaterialMap
       }
       return k;
    }
-};
-
-/// Common gather/scatter for material data.
-///
-/// Q-vector layout: K slots per quadrature point with nparam values each,
-/// c + nparam * (s + K * (q + nqp * e)). Slot s < (number of materials in
-/// e) holds the data of the s-th material of e, the remaining slots are zero.
-/// The zero fill keeps B linear: dFEM applies it to derivative directions as
-/// well as to the state, so a nonzero fill would put spurious tangents into
-/// unused slots.
-///
-/// T-vector layout: nparam values per CSR entry, i.e. per (element, material)
-/// pair, in CSR order.
-class MaterialSpaceBase : public ParameterSpace
-{
-public:
-   /// Number of material slots per quadrature point.
-   int GetNumSlots() const { return K; }
-
-   int GetTrueVSize() const override { return tsize * nparam; }
-
-   int GetVSize() const override { return tsize * nparam; }
-
-   const Operator *GetB() const override
-   {
-      if (!B) { B = std::make_unique<Gather>(*this); }
-      return B.get();
-   }
-
-   const Operator *GetBt() const override
-   {
-      if (!Bt) { Bt = std::make_unique<Scatter>(*this); }
-      return Bt.get();
-   }
-
-protected:
-   /// The number of slots K is the largest number of materials in any local
-   /// element, so the Q-vector is only as wide as this rank needs.
-   MaterialSpaceBase(const MaterialMap &map, const IntegrationRule &ir,
-                     int nparam, int tsize) :
-      ParameterSpace(std::max(1, map.MaxPerElement()) * nparam),
-      map(map), K(std::max(1, map.MaxPerElement())), nparam(nparam),
-      nqp(ir.GetNPoints()), tsize(tsize) {}
-
-   const MaterialMap &map;
-   const int K, nparam, nqp, tsize;
-
-private:
-   /// B: T-entries -> K slots at every quadrature point
-   class Gather : public Operator
-   {
-   public:
-      Gather(const MaterialSpaceBase &s) :
-         Operator(s.K * s.nparam * s.nqp * s.map.NumElements(),
-                  s.tsize * s.nparam), s(s) {}
-
-      void Mult(const Vector &x, Vector &y) const override
-      {
-         const int ns = s.K, np = s.nparam, nq = s.nqp;
-         const auto off = s.map.offsets.Read();
-         const auto xr = x.Read();
-         auto yw = y.Write();
-         mfem::forall(nq * s.map.NumElements(), [=] MFEM_HOST_DEVICE(int qe)
-         {
-            const int e = qe / nq;
-            const int begin = off[e], count = off[e + 1] - begin;
-            for (int slot = 0; slot < ns; slot++)
-            {
-               for (int c = 0; c < np; c++)
-               {
-                  yw[c + np * (slot + ns * qe)] =
-                     (slot < count) ? xr[c + np * (begin + slot)] : 0.0;
-               }
-            }
-         });
-      }
-
-   private:
-      const MaterialSpaceBase &s;
-   };
-
-   /// Bt: K slots at every quadrature point -> T-entries. One thread per
-   /// (element, material) pair sums over the element's quadrature points and
-   /// writes its own entry, so no atomics are needed.
-   class Scatter : public Operator
-   {
-   public:
-      Scatter(const MaterialSpaceBase &s) :
-         Operator(s.tsize * s.nparam,
-                  s.K * s.nparam * s.nqp * s.map.NumElements()), s(s) {}
-
-      void Mult(const Vector &x, Vector &y) const override
-      {
-         const int ns = s.K, np = s.nparam, nq = s.nqp;
-         const auto off = s.map.offsets.Read();
-         const auto elem = s.map.entry_elem.Read();
-         const auto xr = x.Read();
-         auto yw = y.Write();
-         mfem::forall(s.map.NumEntries(), [=] MFEM_HOST_DEVICE(int i)
-         {
-            const int e = elem[i], slot = i - off[e];
-            for (int c = 0; c < np; c++)
-            {
-               real_t sum = 0.0;
-               for (int q = 0; q < nq; q++)
-               {
-                  sum += xr[c + np * (slot + ns * (q + nq * e))];
-               }
-               yw[c + np * i] = sum;
-            }
-         });
-      }
-
-   private:
-      const MaterialSpaceBase &s;
-   };
-};
-
-/// Per-(element, material) data: nnz T-entries, owned by the rank that owns
-/// the element. Prolongation and element restriction are identities.
-class SparseMaterialParameterSpace : public MaterialSpaceBase
-{
-public:
-   SparseMaterialParameterSpace(const MaterialMap &map,
-                                const IntegrationRule &ir, int nparam) :
-      MaterialSpaceBase(map, ir, nparam, map.NumEntries()) {}
-};
-
-/// Slot mask: 1 in slots that hold a material, 0 in unused slots. Stores
-/// nothing (T- and L-vector size 0); its gather ignores its input and writes the
-/// mask from the material map. Use it as a non-differentiated input to let a
-/// quadrature function skip unused slots without relying on data values.
-class MaterialMaskSpace : public MaterialSpaceBase
-{
-public:
-   MaterialMaskSpace(const MaterialMap &map, const IntegrationRule &ir) :
-      MaterialSpaceBase(map, ir, 1, 0) {}
-
-   const Operator *GetB() const override
-   {
-      if (!B) { B = std::make_unique<MaskGather>(*this); }
-      return B.get();
-   }
-
-   const Operator *GetBt() const override
-   {
-      if (!Bt) { Bt = std::make_unique<ZeroScatter>(*this); }
-      return Bt.get();
-   }
-
-private:
-   class MaskGather : public Operator
-   {
-   public:
-      MaskGather(const MaterialMaskSpace &s) :
-         Operator(s.K * s.nqp * s.map.NumElements(), 0), s(s) {}
-
-      void Mult(const Vector &, Vector &y) const override
-      {
-         const int ns = s.K, nq = s.nqp;
-         const auto off = s.map.offsets.Read();
-         auto yw = y.Write();
-         mfem::forall(nq * s.map.NumElements(), [=] MFEM_HOST_DEVICE(int qe)
-         {
-            const int e = qe / nq, count = off[e + 1] - off[e];
-            for (int slot = 0; slot < ns; slot++)
-            {
-               yw[slot + ns * qe] = (slot < count) ? 1.0 : 0.0;
-            }
-         });
-      }
-
-   private:
-      const MaterialMaskSpace &s;
-   };
-
-   /// The mask has no T-entries, so there is nothing to scatter to.
-   class ZeroScatter : public Operator
-   {
-   public:
-      ZeroScatter(const MaterialMaskSpace &s) :
-         Operator(0, s.K * s.nqp * s.map.NumElements()) {}
-
-      void Mult(const Vector &, Vector &) const override {}
-   };
 };
 
 /// Material m occupies the stripe m/n <= x < (m+1)/n. Builds the element ->
@@ -302,7 +106,6 @@ void BuildStripeMaterials(ParMesh &mesh, int nmat, MaterialMap &map)
    map.offsets.SetSize(ne + 1);
    map.offsets[0] = 0;
    map.mats.SetSize(0);
-   map.entry_elem.SetSize(0);
 
    Array<int> verts;
    for (int e = 0; e < ne; e++)
@@ -321,56 +124,89 @@ void BuildStripeMaterials(ParMesh &mesh, int nmat, MaterialMap &map)
          if (overlap > 1e-12 * (x1 - x0))
          {
             map.mats.Append(m);
-            map.entry_elem.Append(e);
          }
       }
       map.offsets[e + 1] = map.mats.Size();
    }
 }
 
-/// sigma u v with 1/sigma = sum_s 1 / rho_s over the material slots of the
-/// point. mask and rho are (slot, point) arrays; the number of slots is a
-/// runtime size. mask is 1 in slots that hold a material and 0 in unused ones,
-/// which are skipped: rho is zero there and 1 / rho singular.
+/// The point offsets and material ids of the SparseParameterSpace of the
+/// densities. The @a nqp points of element e hold the materials of e.
+void BuildPointMaterials(const MaterialMap &map, int nqp, Array<int> &offsets,
+                         Array<int> &ids)
+{
+   offsets.SetSize(map.NumElements() * nqp + 1);
+   offsets[0] = 0;
+   ids.SetSize(0);
+   for (int e = 0; e < map.NumElements(); e++)
+   {
+      for (int q = 0; q < nqp; q++)
+      {
+         for (int i = map.offsets[e]; i < map.offsets[e + 1]; i++)
+         {
+            ids.Append(map.mats[i]);
+         }
+         offsets[q + nqp * e + 1] = ids.Size();
+      }
+   }
+}
+
+/// sigma u v with 1/sigma = sum_k 1 / rho_k over the materials of the point.
 template <int DIM>
-struct MixtureMassQF
+struct MixtureMassLocalQF
+{
+   MFEM_HOST_DEVICE inline
+   void operator()(const dreal_t &u,
+                   const sparse_tensor<const dreal_t> &rho,
+                   const tensor<real_t, DIM, DIM> &J,
+                   const real_t &w,
+                   dreal_t &v) const
+   {
+      dreal_t inv_sigma{};
+      for (std::size_t k = 0; k < rho.size(); k++)
+      {
+         const dreal_t r = rho(k);
+         inv_sigma += 1.0 / r;
+      }
+      v = u / inv_sigma * (det(J) * w);
+   }
+};
+
+/// MixtureMassLocalQF at all points.
+template <int DIM>
+struct MixtureMassGlobalQF
 {
    void operator()(tensor_array<const dreal_t> &u,
-                   tensor_ndarray<const real_t, 2> &mask,
-                   tensor_ndarray<const dreal_t, 2> &rho,
+                   sparse_tensor_array<const dreal_t> &rho,
                    tensor_array<const real_t, DIM, DIM> &J,
                    tensor_array<const real_t> &weights,
                    tensor_array<dreal_t> &v) const
    {
-      const int nslots = static_cast<int>(rho.size(0));
-      mfem::forall(weights.size(), [=] MFEM_HOST_DEVICE(int q)
+      mfem::forall<UseEnzyme>(weights.size(), [=] MFEM_HOST_DEVICE(int q)
       {
-         dreal_t inv_sigma{};
-         for (int s = 0; s < nslots; s++)
-         {
-            const real_t used = mask(s, q);
-            if (used == 0.0) { continue; } // unused slot
-            const dreal_t rs = rho(s, q);
-            inv_sigma += 1.0 / rs;
-         }
-         v(q) = u(q) / inv_sigma * (det(J(q)) * weights(q));
+         const dreal_t uq = u(q);
+         const real_t wq = weights(q);
+         // Reuse the local quadrature function for this point.
+         dreal_t vq{};
+         MixtureMassLocalQF<DIM> {}(uq, rho(q), J(q), wq, vq);
+         v(q) = vq;
       });
    }
 };
 
-/// Reference coefficient for the primal check: sigma on element e, computed
-/// directly from the CSR data.
+/// Reference coefficient for the primal check: sigma at point ip of element
+/// e, computed directly from the CSR data.
 class MixtureCoefficient : public Coefficient
 {
 public:
-   MixtureCoefficient(const MaterialMap &map, const Vector &rho) :
-      map(map), rho(rho) {}
+   MixtureCoefficient(const Array<int> &offsets, int nqp, const Vector &rho) :
+      offsets(offsets), nqp(nqp), rho(rho) {}
 
-   real_t Eval(ElementTransformation &T, const IntegrationPoint &) override
+   real_t Eval(ElementTransformation &T, const IntegrationPoint &ip) override
    {
-      const int e = T.ElementNo;
+      const int p = ip.index + nqp * T.ElementNo;
       real_t inv_sigma = 0.0;
-      for (int i = map.offsets[e]; i < map.offsets[e + 1]; i++)
+      for (int i = offsets[p]; i < offsets[p + 1]; i++)
       {
          inv_sigma += 1.0 / rho(i);
       }
@@ -378,7 +214,8 @@ public:
    }
 
 private:
-   const MaterialMap &map;
+   const Array<int> &offsets;
+   const int nqp;
    const Vector &rho;
 };
 
@@ -396,6 +233,7 @@ int main(int argc, char *argv[])
    int order = 2;
    int refinements = 2;
    real_t fd_eps = std::cbrt(eps); // balances truncation and round-off
+   bool global_qf = true;
 
    OptionsParser args(argc, argv);
    args.AddOption(&nmat, "-nm", "--num-materials", "Number of materials.");
@@ -403,6 +241,8 @@ int main(int argc, char *argv[])
    args.AddOption(&refinements, "-r", "--refine",
                   "Number of uniform serial refinements.");
    args.AddOption(&fd_eps, "-eps", "--fd-eps", "Finite difference step.");
+   args.AddOption(&global_qf, "-gqf", "--global-qf", "-lqf", "--local-qf",
+                  "Use the global or the local quadrature function.");
    args.ParseCheck();
    MFEM_VERIFY(nmat > 0, "need at least one material");
 
@@ -426,11 +266,13 @@ int main(int argc, char *argv[])
    MaterialMap map;
    BuildStripeMaterials(pmesh, nmat, map);
 
-   SparseMaterialParameterSpace rho_space(map, ir, 1);
-   MaterialMaskSpace mask_space(map, ir);
+   const int nqp = ir.GetNPoints();
+   Array<int> offsets, ids;
+   BuildPointMaterials(map, nqp, offsets, ids);
+   SparseParameterSpace rho_space(offsets, ids);
 
    {
-      long long loc[3] = {pmesh.GetNE(), map.NumEntries(), 0}, glob[3];
+      long long loc[3] = {pmesh.GetNE(), ids.Size(), 0}, glob[3];
       for (int e = 0; e < pmesh.GetNE(); e++)
       {
          loc[2] += (map.offsets[e + 1] - map.offsets[e] > 1);
@@ -444,19 +286,18 @@ int main(int argc, char *argv[])
                    << "\nElements M:               " << glob[0]
                    << " (" << glob[2] << " mixed)"
                    << "\nMaterials n:              " << nmat
-                   << "\n(element, material) pairs: " << glob[1]
-                   << " (dense would be n M = " << glob[0] * nmat << ")"
-                   << "\nMax materials per element: " << kmax_glob
-                   << " (runtime slot count)\n";
+                   << "\n(point, material) pairs:   " << glob[1]
+                   << " (dense would be n M nqp = " << glob[0] * nmat * nqp
+                   << ")\nMax materials per element: " << kmax_glob << "\n";
       }
    }
 
    // Field IDs. U and RHO double as indices into the std::array states below.
-   static constexpr int U = 0, RHO = 1, X = 2, MASK = 3;
+   static constexpr int U = 0, RHO = 1, X = 2;
 
    const std::vector<FieldDescriptor> in_fds =
    {
-      {U, &u_fes}, {RHO, &rho_space}, {X, &nfes}, {MASK, &mask_space}
+      {U, &u_fes}, {RHO, &rho_space}, {X, &nfes}
    };
    const std::vector<FieldDescriptor> out_fds = {{U, &u_fes}};
    DifferentiableOperator R(in_fds, out_fds, pmesh);
@@ -466,12 +307,21 @@ int main(int argc, char *argv[])
 
    constexpr auto kernels =
       DerivativeKernels::Action | DerivativeKernels::ApplyTranspose;
-   MixtureMassQF<DIM> qf;
-   R.AddDomainIntegrator<GlobalQFBackend, kernels>(
-      qf,
-      Inputs<Value<U>, Value<MASK>, Value<RHO>, Gradient<X>, Weight> {},
-      Outputs<Value<U>> {},
-      ir, all_attr, Derivatives<U, RHO> {});
+   using inputs = Inputs<Value<U>, Identity<RHO>, Gradient<X>, Weight>;
+   if (global_qf)
+   {
+      MixtureMassGlobalQF<DIM> qf;
+      R.AddDomainIntegrator<GlobalQFBackend, kernels>(
+         qf, inputs {}, Outputs<Value<U>> {}, ir, all_attr,
+         Derivatives<U, RHO> {});
+   }
+   else
+   {
+      MixtureMassLocalQF<DIM> qf;
+      R.AddDomainIntegrator<LocalQFBackend, kernels>(
+         qf, inputs {}, Outputs<Value<U>> {}, ir, all_attr,
+         Derivatives<U, RHO> {});
+   }
 
    // State. rho differs per material and varies from element to element.
    ParGridFunction u_gf(&u_fes);
@@ -481,17 +331,20 @@ int main(int argc, char *argv[])
    });
    u_gf.ProjectCoefficient(u_coef);
    Vector u(u_fes.GetTrueVSize()), x(nfes.GetTrueVSize());
-   Vector mask(mask_space.GetTrueVSize()); // size 0, the mask stores nothing
    u_gf.GetTrueDofs(u);
    nodes->GetTrueDofs(x);
 
    ParameterFunction rho(rho_space);
-   for (int i = 0; i < map.NumEntries(); i++)
+   for (int e = 0; e < pmesh.GetNE(); e++)
    {
       Vector c;
-      pmesh.GetElementCenter(map.entry_elem[i], c);
-      rho(i) = (1.0 + 0.25 * map.mats[i]) *
-               (1.0 + 0.3 * std::sin(2.0 * M_PI * c(0)) * std::cos(M_PI * c(1)));
+      pmesh.GetElementCenter(e, c);
+      const real_t s = 1.0 + 0.3 * std::sin(2.0 * M_PI * c(0)) *
+                       std::cos(M_PI * c(1));
+      for (int j = offsets[nqp * e]; j < offsets[nqp * (e + 1)]; j++)
+      {
+         rho(j) = (1.0 + 0.25 * ids[j]) * s;
+      }
    }
 
    // Exact identities hold up to round-off, central differences up to about
@@ -518,7 +371,7 @@ int main(int argc, char *argv[])
    auto residual = [&](const state_t &st, Vector &r)
    {
       MultiVector res{r};
-      R.Mult(MultiVector{st[U], st[RHO], x, mask}, res);
+      R.Mult(MultiVector{st[U], st[RHO], x}, res);
    };
    const state_t state{u, rho};
 
@@ -527,7 +380,7 @@ int main(int argc, char *argv[])
       Vector r(n), r_ref(n);
       residual(state, r);
 
-      MixtureCoefficient sigma(map, rho);
+      MixtureCoefficient sigma(offsets, nqp, rho);
       ParBilinearForm a(&u_fes);
       a.AddDomainIntegrator(new MassIntegrator(sigma, &ir));
       a.Assemble();
@@ -542,7 +395,7 @@ int main(int argc, char *argv[])
    }
 
    // 2) JVP vs FD and VJP vs JVP for each derivative.
-   MultiVector state_mv{u, rho, x, mask};
+   MultiVector state_mv{u, rho, x};
    Vector lambda(n);
    lambda.Randomize(1234 + myid);
 
