@@ -76,9 +76,9 @@ public:
       inputs(inputs), outputs(outputs), ctx(ctx), qp_cache_slot(qp_cache_slot),
       in_data(MakeFieldMetadata(ctx, inputs, ctx.infds)),
       out_data(MakeFieldMetadata(ctx, outputs, ctx.outfds)),
-   dim(GetEntityDimension<entity_t>(ctx.mesh)), ne(ctx.nentities),
-   nq(ctx.ir.GetNPoints()),
-   q1d(tensor_1d_size(nq, dim))
+      dim(GetEntityDimension<entity_t>(ctx.mesh)), ne(ctx.nentities),
+      nq(ctx.ir.GetNPoints()),
+      q1d(tensor_1d_size(nq, dim))
    {
       MFEM_ASSERT(nfields <= ctx.unionfds.size(),
                   "LocalQFBackend: the q-function uses more fields than the "
@@ -286,7 +286,7 @@ public:
                            for_constexpr<n_inputs>([&](auto sc)
                            {
                               constexpr size_t s = sc.value;
-                                 constexpr int ncomp_s =
+                              constexpr int ncomp_s =
                                  qp_cache_layout.in_size[s];
                               if constexpr (ncomp_s > 0 && !sparse)
                               {

@@ -124,9 +124,9 @@ public:
       inputs(inputs), outputs(outputs), ctx(ctx), qp_cache_slot(qp_cache_slot),
       in_data(MakeFieldMetadata(ctx, inputs, ctx.infds)),
       out_data(MakeFieldMetadata(ctx, outputs, ctx.outfds)),
-   dim(GetEntityDimension<entity_t>(ctx.mesh)), ne(ctx.nentities),
-   nq(ctx.ir.GetNPoints()),
-   q1d(tensor_1d_size(nq, dim)), out_elem_dof_size{}
+      dim(GetEntityDimension<entity_t>(ctx.mesh)), ne(ctx.nentities),
+      nq(ctx.ir.GetNPoints()),
+      q1d(tensor_1d_size(nq, dim)), out_elem_dof_size{}
    {
       MFEM_ASSERT(nfields <= ctx.unionfds.size(),
                   "LocalQFBackend: the q-function uses more fields than the "
@@ -141,8 +141,8 @@ public:
       for_constexpr_host<n_outputs>([&](auto o)
       {
          const int elem_sz = compute_element_dof_sz<entity_t>(
-            ctx.outfds[out_data.idx[o]], ne,
-            ElementDofOrdering::LEXICOGRAPHIC);
+                                ctx.outfds[out_data.idx[o]], ne,
+                                ElementDofOrdering::LEXICOGRAPHIC);
          out_elem_dof_size[o] = elem_sz;
          total_dir_e_size += elem_sz;
       });

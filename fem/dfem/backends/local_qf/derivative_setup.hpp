@@ -160,9 +160,9 @@ public:
       qfunc(std::move(qfunc)), inputs(inputs), outputs(outputs), ctx(ctx),
       qp_cache_slot(qp_cache_slot),
       in_data(MakeFieldMetadata(ctx, inputs, ctx.infds)),
-   dim(GetEntityDimension<entity_t>(ctx.mesh)), ne(ctx.nentities),
-   nq(ctx.ir.GetNPoints()),
-   q1d(tensor_1d_size(nq, dim))
+      dim(GetEntityDimension<entity_t>(ctx.mesh)), ne(ctx.nentities),
+      nq(ctx.ir.GetNPoints()),
+      q1d(tensor_1d_size(nq, dim))
    {
       MFEM_ASSERT(nfields <= ctx.unionfds.size(),
                   "LocalQFBackend: the q-function uses more fields than the "
@@ -502,7 +502,7 @@ public:
 
                            store_cache_column<qp_cache_layout>(
                               cache_tensor, q, e, c_offset_s + c,
-                                                      [&](auto oc, int i, int k)
+                              [&](auto oc, int i, int k)
                            {
                               constexpr size_t ao = n_inputs + oc.value;
                               return qf_gradient_at(get<ao>(qargs), i, k);

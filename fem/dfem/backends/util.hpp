@@ -958,12 +958,12 @@ template <typename S, int... Is>
 struct qp_type_uses_dual<tensor<S, Is...>> : qp_type_uses_dual<S> {};
 
 template <typename S, int ndims, int... Is>
-struct qp_type_uses_dual<tensor_ndarray<S, ndims, Is...>>
-                                                          : qp_type_uses_dual<std::remove_cv_t<S>> {};
+struct qp_type_uses_dual<tensor_ndarray<S, ndims, Is...> >
+   : qp_type_uses_dual<std::remove_cv_t<S> > {};
 
 template <typename S, int... n>
-struct qp_type_uses_dual<sparse_tensor_array<S, n...>>
-   : qp_type_uses_dual<std::remove_cv_t<S>> {};
+struct qp_type_uses_dual<sparse_tensor_array<S, n...> >
+   : qp_type_uses_dual<std::remove_cv_t<S> > {};
 
 template <typename T>
 inline constexpr bool qp_type_uses_dual_v =

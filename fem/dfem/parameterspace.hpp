@@ -168,7 +168,7 @@ public:
    /// @param ids The id of each entry, or empty.
    /// @param vdim The components of one entry.
    SparseParameterSpace(const Array<int> &offsets, const Array<int> &ids,
-               int vdim = 1) :
+                        int vdim = 1) :
       ParameterSpace(vdim), offsets(offsets), ids(ids)
    {
       MFEM_VERIFY(offsets.Size() > 0 && offsets[0] == 0,

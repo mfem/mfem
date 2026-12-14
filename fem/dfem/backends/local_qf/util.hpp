@@ -1309,28 +1309,28 @@ inline constexpr bool has_sparse_input_v = layout.sparse_input_idx >= 0;
 /// @a param_t of the field operator @a fop_t; a rank 1 Gradient is (1, n).
 template <typename fop_t, typename param_t>
 constexpr std::array<int, 2> QpCacheExtents()
-   {
+{
    using shape = qf_param_shape<param_t>;
    if constexpr (is_gradient_fop_v<fop_t> && shape::rank == 1)
    { return {1, shape::ni}; }
    else { return {shape::ni, shape::nk}; }
-   }
+}
 
 /// QpCacheLayout of the derivative @a derivative_id, known at compile time from
 /// the parameter types of qfunc_t.
 template <int derivative_id, typename qfunc_t, typename inputs_t,
           typename outputs_t>
 constexpr auto MakeStaticQpCacheLayout()
-   {
+{
    constexpr std::size_t n_inputs = tuple_size<inputs_t>::value;
    constexpr std::size_t n_outputs = tuple_size<outputs_t>::value;
    QpCacheLayout<n_inputs, n_outputs> layout;
    for_constexpr_host<n_inputs>([&](auto sc)
-      {
+   {
       constexpr std::size_t s = sc.value;
       using fop_t = tuple_element_t<s, inputs_t>;
       if constexpr (fop_t::GetFieldId() == derivative_id)
-         {
+      {
          using param_t = typename qf_param_slot<qfunc_t, s>::qf_decay_param_t;
          if constexpr (is_sparse_tensor_v<param_t>)
          {
@@ -1340,8 +1340,8 @@ constexpr auto MakeStaticQpCacheLayout()
          }
          constexpr auto ext = QpCacheExtents<fop_t, param_t>();
          layout.AddInput(s, ext[0], ext[1]);
-         }
-      });
+      }
+   });
    for_constexpr_host<n_outputs>([&](auto oc)
    {
       constexpr std::size_t o = oc.value;
@@ -1352,7 +1352,7 @@ constexpr auto MakeStaticQpCacheLayout()
       layout.AddOutput(o, ext[0], ext[1]);
    });
    return layout;
-   }
+}
 
 /// Checks the sizes of the field operators @a inputs and @a outputs, set at
 /// registration, against @a layout, from the q-function types.
@@ -1360,7 +1360,7 @@ template <std::size_t n_inputs, std::size_t n_outputs, typename inputs_t,
           typename outputs_t>
 void VerifyQpCacheLayout(const QpCacheLayout<n_inputs, n_outputs> &layout,
                          const inputs_t &inputs, const outputs_t &outputs)
-   {
+{
    for_constexpr_host<n_inputs>([&](auto sc)
    {
       constexpr std::size_t s = sc.value;
@@ -1370,13 +1370,13 @@ void VerifyQpCacheLayout(const QpCacheLayout<n_inputs, n_outputs> &layout,
                   "input " << s);
    });
    for_constexpr_host<n_outputs>([&](auto oc)
-      {
+   {
       constexpr std::size_t o = oc.value;
       MFEM_VERIFY(layout.out_size[o] == get<o>(outputs).size_on_qp,
                   "q-function parameter size does not match the field for "
                   "output " << o);
-      });
-   }
+   });
+}
 
 /// The type of @a Ts for entity dimension @a DIM, counted from 1:
 /// pick_byDIM<DIM, T1D, T2D, T3D>.
