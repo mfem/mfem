@@ -465,10 +465,13 @@ struct sparse_tensor
       const std::array<std::size_t,tensor_rank()> &js)
    {
       std::size_t static_offset = 0, stride = 1;
-      for (std::size_t d = 0; d < tensor_dims; d++)
+      if constexpr (tensor_dims > 0)
       {
-         static_offset += js[d] * stride;
-         stride *= tensor_sizes_array()[d];
+         for (std::size_t d = 0; d < tensor_dims; d++)
+         {
+            static_offset += js[d] * stride;
+            stride *= tensor_sizes_array()[d];
+         }
       }
       return static_offset;
    }
