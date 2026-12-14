@@ -20,6 +20,9 @@
 //               mpirun -np 4 dfem-runtime-materials -nm 40 -r 3 -o 3
 //               mpirun -np 4 dfem-runtime-materials -lqf
 //
+// Device sample runs:
+//               mpirun -np 4 dfem-runtime-materials -d cuda
+//
 // Description:  Mass operator on a mesh of M elements with n materials, n
 //               chosen at runtime (-nm). Material m occupies the vertical
 //               stripe m/n <= x < (m+1)/n, so elements cut by a stripe
@@ -234,6 +237,7 @@ int main(int argc, char *argv[])
    int refinements = 2;
    real_t fd_eps = std::cbrt(eps); // balances truncation and round-off
    bool global_qf = true;
+   const char *device_config = "cpu";
 
    OptionsParser args(argc, argv);
    args.AddOption(&nmat, "-nm", "--num-materials", "Number of materials.");
@@ -243,8 +247,13 @@ int main(int argc, char *argv[])
    args.AddOption(&fd_eps, "-eps", "--fd-eps", "Finite difference step.");
    args.AddOption(&global_qf, "-gqf", "--global-qf", "-lqf", "--local-qf",
                   "Use the global or the local quadrature function.");
+   args.AddOption(&device_config, "-d", "--device",
+                  "Device configuration string, see Device::Configure().");
    args.ParseCheck();
    MFEM_VERIFY(nmat > 0, "need at least one material");
+
+   Device device(device_config);
+   if (myid == 0) { device.Print(); }
 
    constexpr int DIM = 2;
 
