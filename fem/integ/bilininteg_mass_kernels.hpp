@@ -1446,6 +1446,8 @@ inline ApplyKernelType MassIntegrator::ApplyPAOverwriteKernels::Fallback(
 {
    // No generic overwrite kernel: MassIntegrator::MultPA() checks the
    // dispatch table first and reports "unsupported" instead of calling this.
+   MFEM_ABORT("No overwrite PA mass kernel for these parameters; use "
+              "MassIntegrator::MultPA(), which falls back to AddMultPA().");
    return nullptr;
 }
 
