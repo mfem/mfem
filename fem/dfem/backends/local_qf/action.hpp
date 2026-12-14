@@ -55,7 +55,9 @@ struct action_outputs_direct_value_impl<qfunc_t, inputs_t, outputs_t,
           && ...)
       // A rank-two tensor needs packing: its native storage is row-major,
       // while Identity quadrature data has the first tensor index contiguous.
-      && ((qf_param_slot<qfunc_t, n_inputs + Is>::extents.size() != 2) && ...);
+      && ((qf_param_slot<qfunc_t, n_inputs + Is>::extents.size() != 2) && ...)
+      && (!is_sparse_tensor_v<typename qf_param_slot<
+          qfunc_t, n_inputs + Is>::qf_decay_param_t> && ...);
 };
 
 template <typename qfunc_t, typename inputs_t, typename outputs_t>
@@ -204,7 +206,8 @@ public:
       MFEM_ASSERT(nfields <= ctx.unionfds.size(),
                   "LocalQFBackend: the q-function uses more fields than the "
                   "operator has");
-      VerifySparseEntries<qfunc_t>(inputs, in_data.sparse, out_data.sparse);
+      VerifySparseEntries<qfunc_t, true>(inputs, in_data.sparse, outputs,
+                                         out_data.sparse);
    }
 
    /// Tile size the kernel must be built at: the shared B/G arrays are square
@@ -382,6 +385,22 @@ public:
                         }
                      });
 
+                     // Sparse outputs are runtime-sized and cannot be stored in registers.
+                     // Here we set up the sparse outputs to point to their respective
+                     // entries in the E-vector before calling the quadrature function.
+                     for_constexpr<n_outputs>([&](auto ic)
+                     {
+                        constexpr size_t i = ic.value, o = n_inputs + i;
+                        using ARG =
+                           typename qf_param_slot<qfunc_t, o>::qf_reg_param_t;
+                        if constexpr (is_sparse_tensor_v<ARG>)
+                        {
+                           get<o>(qargs) = qf_sparse_pull<DIM, ARG>(
+                                              out.sparse[i], out_YE[i], nullptr,
+                                              q1d, qx, qy, qz, e);
+                        }
+                     });
+
                      // --------------------------------------
                      // Call the quadrature function
                      // --------------------------------------
@@ -398,8 +417,14 @@ public:
                         using FOP = tuple_element_t<i, outputs_t>;
                         using ARG =
                            typename qf_param_slot<qfunc_t, o>::qf_reg_param_t;
-                        if constexpr (is_identity_fop_v<FOP> ||
-                                      is_functionalvalue_fop_v<FOP>)
+                        if constexpr (is_sparse_tensor_v<ARG>)
+                        {
+                           // Already written in place by the q-function
+                           MFEM_CONTRACT_VAR(qarg);
+                           MFEM_CONTRACT_VAR(YE);
+                        }
+                        else if constexpr (is_identity_fop_v<FOP> ||
+                                           is_functionalvalue_fop_v<FOP>)
                         {
                            using DT =
                               typename qf_param_slot<qfunc_t, o>::qf_decay_param_t;

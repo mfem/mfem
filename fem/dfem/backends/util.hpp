@@ -638,45 +638,52 @@ struct is_sparse_tensor_array<sparse_tensor_array<T, n...>> : std::true_type {};
 template <typename T>
 constexpr bool is_sparse_tensor_array_v = is_sparse_tensor_array<T>::value;
 
-/// Checks the sparse parameters of @a qfunc_t against their inputs
-/// @a inputs with entries @a in, and that no output is on a
-/// SparseParameterSpace
-template <typename qfunc_t, typename inputs_t, size_t N, size_t M = 0>
+/// Checks the sparse parameters of @a qfunc_t against the inputs @a inputs
+/// and outputs @a outputs, with entries @a in and @a out. Only the action,
+/// @a sparse_outputs, writes sparse outputs
+template <typename qfunc_t, bool sparse_outputs = false, typename inputs_t,
+          typename outputs_t, size_t N,
+          size_t M = tuple_size<outputs_t>::value>
 void VerifySparseEntries(const inputs_t &inputs,
                          const std::array<SparseEntries, N> &in,
+                         const outputs_t &outputs,
                          const std::array<SparseEntries, M> &out = {})
 {
-   // Outputs check
-   for (size_t o = 0; o < M; o++)
-   {
-      MFEM_VERIFY(!out[o].offsets, "output " << o << " on a "
-                  "SparseParameterSpace is not supported");
-   }
-
-   // Inputs check
    using params_t =
       typename get_function_signature<qfunc_t>::type::parameter_ts;
-   for_constexpr_host<N>([&](auto ic)
+   // Parameter s against its field operator fop with entries e
+   auto check = [](auto sc, const auto &fop, const SparseEntries &e)
    {
-      constexpr size_t i = ic.value;
+      constexpr size_t s = decltype(sc)::value;
       using param_t = std::remove_cv_t<std::remove_reference_t<
-                      typename tuple_element<i, params_t>::type>>;
+                      typename tuple_element<s, params_t>::type>>;
       if constexpr (is_sparse_tensor_v<param_t> ||
                     is_sparse_tensor_array_v<param_t>)
       {
-         static_assert(is_identity_fop_v<tuple_element_t<i, inputs_t>>,
-                       "a sparse parameter needs an Identity input");
-         MFEM_VERIFY(in[i].offsets, "sparse input " << i
+         static_assert(is_identity_fop_v<std::decay_t<decltype(fop)>>,
+                       "a sparse parameter needs an Identity field operator");
+         static_assert(s < N || sparse_outputs,
+                       "a sparse output is only supported in the action");
+         MFEM_VERIFY(e.offsets, "sparse parameter " << s
                      << " needs a SparseParameterSpace");
-         MFEM_VERIFY(param_t::total_tensor_size() == get<i>(inputs).vdim,
+         MFEM_VERIFY(param_t::total_tensor_size() == fop.vdim,
                      "sparse entry size does not match the "
-                     "SparseParameterSpace vdim for input " << i);
+                     "SparseParameterSpace vdim for parameter " << s);
       }
       else
       {
-         MFEM_VERIFY(!in[i].offsets, "input " << i << " on a "
+         MFEM_VERIFY(!e.offsets, "parameter " << s << " on a "
                      "SparseParameterSpace needs a sparse parameter");
       }
+   };
+   for_constexpr_host<N>([&](auto ic)
+   {
+      check(ic, get<ic.value>(inputs), in[ic.value]);
+   });
+   for_constexpr_host<M>([&](auto oc)
+   {
+      constexpr size_t o = oc.value;
+      check(std::integral_constant<size_t, N + o> {}, get<o>(outputs), out[o]);
    });
 }
 
@@ -880,8 +887,12 @@ struct supports_tensor_array_qfunc
    template <std::size_t... Is>
    static constexpr bool OutputsOk(std::index_sequence<Is...>)
    {
-      return (is_tensor_array_mut<std::remove_cv_t<std::remove_reference_t<
-              typename tuple_element<ninputs + Is, qf_param_ts>::type>>>::value && ...);
+      return ((is_tensor_array_mut<std::remove_cv_t<std::remove_reference_t<
+               typename tuple_element<ninputs + Is,
+               qf_param_ts>::type>>>::value ||
+               is_sparse_tensor_array_v<std::remove_cv_t<
+               std::remove_reference_t<typename tuple_element<
+               ninputs + Is, qf_param_ts>::type>>>) && ...);
    }
 
    static constexpr bool value =
@@ -1061,9 +1072,11 @@ decltype(auto) make_native_dual_output(
    BlockVector &yq,
    Vector &dual_storage,
    const std::vector<int> &layout,
+   const SparseEntries &sparse,
    const int gnqp)
 {
-   if constexpr (qp_type_uses_dual_v<decay_t>)
+   if constexpr (qp_type_uses_dual_v<decay_t> &&
+                 !is_sparse_tensor_array_v<decay_t>)
    {
       const int sz = yq.GetBlock(O).Size();
       ensure_native_dual_vector(dual_storage, sz);
@@ -1073,7 +1086,7 @@ decltype(auto) make_native_dual_output(
    else
    {
       return make_qf_tensor_array<decay_t>(yq.GetBlock(O).ReadWrite(), &layout,
-                                           gnqp, yq.GetBlock(O).Size());
+                                           gnqp, yq.GetBlock(O).Size(), sparse);
    }
 }
 
@@ -1082,7 +1095,9 @@ void finish_native_dual_output(
    BlockVector &yq,
    Vector &dual_storage)
 {
-   if constexpr (qp_type_uses_dual_v<decay_t>)
+   // A sparse output is written in place
+   if constexpr (qp_type_uses_dual_v<decay_t> &&
+                 !is_sparse_tensor_array_v<decay_t>)
    {
       unpack_dual_to_real<unpack_primal_values>(
          native_dual_vector_r(dual_storage),
@@ -1124,6 +1139,7 @@ inline void native_dual_evaluate_qfunc(
    const std::array<std::vector<int>, sizeof...(Is)> &in_layouts,
    const std::array<std::vector<int>, sizeof...(Os)> &out_layouts,
    const std::array<SparseEntries, sizeof...(Is)> &in_sparse,
+   const std::array<SparseEntries, sizeof...(Os)> &out_sparse,
    const std::array<bool, sizeof...(Is)> *input_active,
    std::array<Vector, sizeof...(Is)> &dual_inputs,
    std::array<Vector, sizeof...(Os)> &dual_outputs,
@@ -1152,7 +1168,7 @@ inline void native_dual_evaluate_qfunc(
       std::make_tuple(
          make_native_dual_output<
          std::tuple_element_t<Os, output_decay_ts>, Os>(
-            yq, dual_outputs[Os], out_layouts[Os], gnqp)...);
+            yq, dual_outputs[Os], out_layouts[Os], out_sparse[Os], gnqp)...);
 
    std::apply([&](auto &&...args) { qfunc(args...); },
    std::tuple_cat(inputs, outputs));
@@ -1174,6 +1190,7 @@ inline void call_qfunc(
    const std::array<std::vector<int>, sizeof...(Is)> &in_layouts,
    const std::array<std::vector<int>, sizeof...(Os)> &out_layouts,
    const std::array<SparseEntries, sizeof...(Is)> &in_sparse,
+   const std::array<SparseEntries, sizeof...(Os)> &out_sparse,
    std::array<Vector, sizeof...(Is)> &dual_input_storage,
    std::array<Vector, sizeof...(Os)> &dual_output_storage,
    std::index_sequence<Is...> is,
@@ -1185,7 +1202,8 @@ inline void call_qfunc(
    if constexpr (qf_signature_uses_dual_v<qf_param_ts>)
    {
       native_dual_evaluate_qfunc<true, qfunc_t>(
-         qfunc, xq, xq, yq, gnqp, in_layouts, out_layouts, in_sparse, nullptr,
+         qfunc, xq, xq, yq, gnqp, in_layouts, out_layouts, in_sparse,
+         out_sparse, nullptr,
          dual_input_storage, dual_output_storage, is, os);
    }
    else
@@ -1206,7 +1224,7 @@ inline void call_qfunc(
             make_qf_tensor_array<qf_param_decay_t<
             typename tuple_element<ninputs + Os, qf_param_ts>::type>>(
                yq.GetBlock(Os).ReadWrite(), &out_layouts[Os], gnqp,
-               yq.GetBlock(Os).Size())...);
+               yq.GetBlock(Os).Size(), out_sparse[Os])...);
 
       std::apply([&](auto &&...args) { qfunc(args...); },
       std::tuple_cat(inputs, outputs));
@@ -1236,7 +1254,7 @@ inline void native_dual_fwddiff(
 {
    constexpr auto activity_map = make_activity_map<derivative_id>(inputs_t {});
    native_dual_evaluate_qfunc<false, qfunc_t>(
-      qfunc, xq, shadow_xq, yq, gnqp, in_layouts, out_layouts, in_sparse,
+      qfunc, xq, shadow_xq, yq, gnqp, in_layouts, out_layouts, in_sparse, {},
       &activity_map,
       dual_input_storage, dual_output_storage, is, os);
 }

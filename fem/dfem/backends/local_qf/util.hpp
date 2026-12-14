@@ -246,10 +246,13 @@ MFEM_HOST_DEVICE inline ARG qf_sparse_pull(
    const int p = qx + q1d * (qy + ny<DIM>(q1d) * (qz + nz<DIM>(q1d) * e));
    const int o0 = s.offsets[p], o1 = s.offsets[p + 1];
    constexpr int v = ARG::total_tensor_size();
-   const real_t *x = XE;
+   typename ARG::data_type *x = XE;
    ARG arg;
    arg.data = x + v * o0;
-   arg.ddata = dXE ? dXE + v * o0 : nullptr;
+   if constexpr (std::is_const_v<typename ARG::data_type>)
+   {
+      arg.ddata = dXE ? dXE + v * o0 : nullptr;
+   }
    arg.ids = s.ids ? s.ids + o0 : nullptr;
    arg.count = o1 - o0;
    return arg;

@@ -54,8 +54,9 @@ struct Action
 
       create_qlayouts(inputs, ctx.in_qlayouts, input_qlayouts);
       input_sparse = get_sparse_entries(input_bases);
-      VerifySparseEntries<qfunc_t>(inputs, input_sparse,
-                                   get_sparse_entries(output_bases));
+      output_sparse = get_sparse_entries(output_bases);
+      VerifySparseEntries<qfunc_t, true>(inputs, input_sparse, outputs,
+                                         output_sparse);
       create_qlayouts(outputs, ctx.out_qlayouts, output_qlayouts);
 
       const int nqp = ctx.ir.GetNPoints();
@@ -79,8 +80,10 @@ struct Action
       constexpr_for<0, noutputs>([&](auto i)
       {
          const auto output = get<i>(outputs);
-         yq_offsets[i + 1] =
-            nqp * output.size_on_qp * ctx.marked_entities.Size();
+         const auto &s = output_bases[i].sparse;
+         const int nentries =
+            s ? s->nentries : nqp * ctx.marked_entities.Size();
+         yq_offsets[i + 1] = output.size_on_qp * nentries;
       });
       yq_offsets.PartialSum();
    }
@@ -113,7 +116,7 @@ struct Action
 
       detail::call_qfunc(
          qfunc, xq, yq, gnqp, input_qlayouts, output_qlayouts,
-         input_sparse, dual_input_storage, dual_output_storage,
+         input_sparse, output_sparse, dual_input_storage, dual_output_storage,
          std::make_index_sequence<ninputs> {},
          std::make_index_sequence<noutputs> {});
 
@@ -134,6 +137,7 @@ struct Action
    std::array<FieldBasis, ninputs> input_bases;
    std::array<SparseEntries, ninputs> input_sparse;
    std::array<FieldBasis, noutputs> output_bases;
+   std::array<SparseEntries, noutputs> output_sparse;
 
    std::array<std::vector<int>, ninputs>  input_qlayouts;
    std::array<std::vector<int>, noutputs> output_qlayouts;

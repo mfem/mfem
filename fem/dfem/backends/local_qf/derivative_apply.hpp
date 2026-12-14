@@ -84,7 +84,8 @@ public:
                   "LocalQFBackend: the q-function uses more fields than the "
                   "operator has");
       VerifyQpCacheLayout(qp_cache_layout, inputs, outputs);
-      VerifySparseEntries<qfunc_t>(inputs, in_data.sparse, out_data.sparse);
+      VerifySparseEntries<qfunc_t>(inputs, in_data.sparse, outputs,
+                                   out_data.sparse);
 
       const size_t direction_field_idx =
          find_union_field_index(ctx, derivative_id);

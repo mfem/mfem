@@ -167,7 +167,7 @@ public:
       MFEM_ASSERT(nfields <= ctx.unionfds.size(),
                   "LocalQFBackend: the q-function uses more fields than the "
                   "operator has");
-      VerifySparseEntries<qfunc_t>(inputs, in_data.sparse);
+      VerifySparseEntries<qfunc_t>(inputs, in_data.sparse, outputs);
       VerifyQpCacheLayout(qp_cache_layout, inputs, outputs);
       if constexpr (has_sparse_input_v<qp_cache_layout>)
       {

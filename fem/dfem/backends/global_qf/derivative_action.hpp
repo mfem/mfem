@@ -52,7 +52,7 @@ struct DerivativeAction
 
       create_qlayouts(inputs, ctx.in_qlayouts, input_qlayouts);
       input_sparse = get_sparse_entries(input_bases);
-      VerifySparseEntries<qfunc_t>(inputs, input_sparse,
+      VerifySparseEntries<qfunc_t>(inputs, input_sparse, outputs,
                                    get_sparse_entries(output_bases));
       create_qlayouts(outputs, ctx.out_qlayouts, output_qlayouts);
 

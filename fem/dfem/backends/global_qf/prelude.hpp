@@ -97,7 +97,6 @@ struct GlobalQFArg<tensor<T, n...>, input>
 template <typename T, int... n, bool input>
 struct GlobalQFArg<sparse_tensor<T, n...>, input>
 {
-   static_assert(input, "a sparse_tensor output is not supported");
    using type = sparse_tensor_array<T, n...>;
 };
 
@@ -166,7 +165,9 @@ struct GlobalFromLocalQF<qfunc_t, tuple<args_t...>>
    template <typename arg_t, typename array_t> MFEM_HOST_DEVICE static
    qf_param_decay_t<arg_t> Load(const array_t &a, const int q)
    {
-      if constexpr (is_local_input_v<arg_t>) { return a(q); }
+      if constexpr (is_local_input_v<arg_t> ||
+                    is_sparse_tensor_v<qf_param_decay_t<arg_t>>)
+      { return a(q); }
       else { return qf_param_decay_t<arg_t> {}; }
    }
 

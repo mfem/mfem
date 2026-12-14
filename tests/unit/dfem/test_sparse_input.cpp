@@ -78,6 +78,25 @@ template <int DIM> struct mixture_mass_global_qf
    }
 };
 
+// The density frac(k) scale[id(k)] (rho(k)[0] + 2 rho(k)[1]) of each material
+// at the point, a sparse output
+struct material_density_qf
+{
+   MFEM_HOST_DEVICE inline
+   void operator()(const sparse_tensor<const real_t> &frac,
+                   const sparse_tensor<const dscalar_t, 2> &rho,
+                   sparse_tensor<dscalar_t> &d) const
+   {
+      constexpr real_t scale[] = {1.0, 2.0, 0.5}; // per material id
+      for (std::size_t k = 0; k < rho.size(); k++)
+      {
+         const real_t f = frac(k);
+         const auto r = rho(k);
+         d(k) = f * scale[rho.id(k)] * (r[0] + 2.0 * r[1]);
+      }
+   }
+};
+
 // Host reference of the mixture density at each point
 static void mixture_density(const Array<int> &offsets, const Array<int> &ids,
                             const Vector &frac, const Vector &rho,
@@ -213,6 +232,35 @@ void sparse_mass(int p)
       dop.Mult(MX, MZ);
       legacy_mult(rho, Y);
       check_result(Y, Z);
+   }
+
+   SECTION("Sparse output")
+   {
+      static constexpr int D = 4;
+      const auto fds = std::vector
+      {
+         FieldDescriptor{ FRAC, &frac_space },
+         FieldDescriptor{ RHO, &rho_space }
+      };
+      DifferentiableOperator dop(fds, { FieldDescriptor{ D, &frac_space } },
+                                 pmesh);
+      material_density_qf dqf;
+      dop.AddDomainIntegrator<backend_t>(
+         dqf, Inputs<Identity<FRAC>, Identity<RHO>> {},
+         Outputs<Identity<D>> {}, *ir, all_domain_attr);
+
+      Vector d(nnz);
+      MultiVector MX{frac, rho}, MD{d};
+      dop.Mult(MX, MD);
+      Vector dref(nnz);
+      const real_t scale[] = {1.0, 2.0, 0.5};
+      for (int j = 0; j < nnz; j++)
+      {
+         dref(j) = frac(j) * scale[ids[j]] *
+                   (rho(2 * j) + 2.0 * rho(2 * j + 1));
+      }
+      d -= dref;
+      REQUIRE(d.Normlinf() == MFEM_Approx(0.0));
    }
 
    SECTION("JVP w.r.t. the FE field, sparse inputs inactive")
