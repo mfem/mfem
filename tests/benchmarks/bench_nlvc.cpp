@@ -169,7 +169,7 @@ struct VectorConvectionNLFBenchmark
 
    void AssembleGradDiagonal()
    {
-      grad->AssembleDiagonal(ye);
+      grad->AssembleDiagonal(y_pa);
       Device::DeviceSync();
       mdofs += this->MDofs();
    }
