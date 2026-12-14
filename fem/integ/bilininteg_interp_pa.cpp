@@ -1586,9 +1586,9 @@ static bool UseQ2IdentityTransfer(const int closed, const int open,
 }
 
 static void PAHcurlVecH1IdentityApplyQ2(const int NE,
-                                       const Array<real_t> &Bopen,
-                                       const Vector &pa_data,
-                                       const Vector &input, Vector &output)
+                                        const Array<real_t> &Bopen,
+                                        const Vector &pa_data,
+                                        const Vector &input, Vector &output)
 {
    const auto Bo = Reshape(Bopen.Read(), 2, 3);
    const auto x = Reshape(input.Read(), 3, 3, 3, 3, NE);
@@ -1621,9 +1621,9 @@ static void PAHcurlVecH1IdentityApplyQ2(const int NE,
 }
 
 static void PAHcurlVecH1IdentityApplyTransposeQ2(const int NE,
-                                                const Array<real_t> &Bopen,
-                                                const Vector &pa_data,
-                                                const Vector &input, Vector &output)
+                                                 const Array<real_t> &Bopen,
+                                                 const Vector &pa_data,
+                                                 const Vector &input, Vector &output)
 {
    const auto Bo = Reshape(Bopen.Read(), 2, 3);
    const auto x = Reshape(input.Read(), 54, NE);
@@ -2168,7 +2168,7 @@ void IdentityInterpolator::AssemblePA(const FiniteElementSpace &trial_fes,
    const int max_dofs = dim == 3 ? QuadratureInterpolator::MAX_ND3D
                         : QuadratureInterpolator::MAX_ND2D;
    const bool large_geometry = mesh->GetNodes() &&
-      mesh->GetNodes()->FESpace()->GetTypicalFE()->GetDof() > max_dofs;
+                               mesh->GetNodes()->FESpace()->GetTypicalFE()->GetDof() > max_dofs;
    if (ndof_test > max_points || large_geometry)
    {
       auto op = Reshape(pa_data.HostWrite(), dim, ndof_test, ne);
@@ -2193,7 +2193,7 @@ void IdentityInterpolator::AssemblePA(const FiniteElementSpace &trial_fes,
    const GridFunction &nodes = *mesh->GetNodes();
    const FiniteElementSpace &node_fes = *nodes.FESpace();
    const Operator *restriction = node_fes.GetElementRestriction(
-      ElementDofOrdering::NATIVE);
+                                    ElementDofOrdering::NATIVE);
    Vector element_nodes(restriction->Height());
    Vector jacobians(ndof_test * dim * dim * ne);
    restriction->Mult(nodes, element_nodes);

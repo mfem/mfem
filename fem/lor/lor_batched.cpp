@@ -102,7 +102,7 @@ void BatchedLORAssembly::FormLORVertexCoordinates(FiniteElementSpace &fes_ho,
    nodal_restriction->Mult(*nodal_gf, nodal_evec);
 
    const IntegrationRule &ir = GetLORIntRule(
-                                 mesh_ho.GetTypicalElementGeometry(), nd1d);
+                                  mesh_ho.GetTypicalElementGeometry(), nd1d);
 
    // Map from nodal E-vector to Q-vector at the LOR vertex points
    X_vert.SetSize(sdim*ndof_per_el*nel_ho);

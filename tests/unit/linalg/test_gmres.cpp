@@ -64,7 +64,8 @@ protected:
 };
 }
 
-TEST_CASE("GMRES local workspace handles repeated solves and size changes", "[GMRES]")
+TEST_CASE("GMRES local workspace handles repeated solves and size changes",
+          "[GMRES]")
 {
    const bool preconditioned = GENERATE(false, true);
    const bool custom_inner_product = GENERATE(false, true);
@@ -149,7 +150,8 @@ TEST_CASE("GMRES local workspace handles repeated solves and size changes", "[GM
    }
 }
 
-TEST_CASE("GMRES respects the virtual inner product for all projections", "[GMRES]")
+TEST_CASE("GMRES respects the virtual inner product for all projections",
+          "[GMRES]")
 {
    const int n = 16;
    SparseMatrix A(n);
@@ -210,7 +212,8 @@ TEST_CASE("GMRES packed Hessenberg handles long bases and restarts", "[GMRES]")
 }
 
 #ifdef MFEM_USE_MPI
-TEST_CASE("GMRES global reductions handle empty local partitions", "[Parallel][GMRES]")
+TEST_CASE("GMRES global reductions handle empty local partitions",
+          "[Parallel][GMRES]")
 {
    const int rank = Mpi::WorldRank();
    const int n = rank == 0 ? 128 : 0;

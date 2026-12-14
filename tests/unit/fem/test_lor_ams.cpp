@@ -34,11 +34,11 @@ public:
 void CheckLegacyAMS(int dim)
 {
    mfem::Mesh mesh = dim == 2
-      ? mfem::Mesh::MakeCartesian2D(2, 2, mfem::Element::QUADRILATERAL)
-      : mfem::Mesh::MakeCartesian3D(2, 2, 2, mfem::Element::HEXAHEDRON);
+                     ? mfem::Mesh::MakeCartesian2D(2, 2, mfem::Element::QUADRILATERAL)
+                     : mfem::Mesh::MakeCartesian3D(2, 2, 2, mfem::Element::HEXAHEDRON);
    mfem::ParMesh parallel_mesh(MPI_COMM_WORLD, mesh);
    mfem::ND_FECollection collection(2, dim, mfem::BasisType::GaussLobatto,
-                                   mfem::BasisType::IntegratedGLL);
+                                    mfem::BasisType::IntegratedGLL);
    mfem::ParFiniteElementSpace space(&parallel_mesh, &collection);
    mfem::ConstantCoefficient mass_coefficient(1.0), curl_coefficient(0.1);
    mfem::ParBilinearForm form(&space);
@@ -59,7 +59,8 @@ void CheckLegacyAMS(int dim)
    cg.SetAbsTol(0.0);
    cg.SetMaxIter(100);
    cg.SetPrintLevel(0);
-   mfem::Vector input(space.GetTrueVSize()), expected(input.Size()), actual(input.Size());
+   mfem::Vector input(space.GetTrueVSize()), expected(input.Size()),
+        actual(input.Size());
    for (int pass = 0; pass < 2; ++pass)
    {
       for (int i = 0; i < input.Size(); ++i)
@@ -70,7 +71,8 @@ void CheckLegacyAMS(int dim)
       // The temporary LOR form in the constructor has already been destroyed.
       cg.Mult(expected, actual);
       MFEM_VERIFY(cg.GetConverged(), "legacy LOR AMS preconditioned solve failed");
-      MFEM_VERIFY(actual.CheckFinite() == 0, "legacy LOR AMS produced nonfinite values");
+      MFEM_VERIFY(actual.CheckFinite() == 0,
+                  "legacy LOR AMS produced nonfinite values");
       actual -= input;
       const double local_error = actual.Normlinf() / (1.0 + input.Normlinf());
       double error = 0.0;

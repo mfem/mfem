@@ -1222,9 +1222,9 @@ void GMRESSolver::Mult(const Vector &b, Vector &x) const
    // Custom inner products, derived solvers (which may override virtual Dot),
    // and non-CUDA/HIP backends retain the original path.
    const bool fuse_add_dot = !dot_oper &&
-                            typeid(*this) == typeid(GMRESSolver) &&
-                            Device::Allows(Backend::CUDA | Backend::HIP |
-                                           Backend::RAJA_CUDA | Backend::RAJA_HIP);
+                             typeid(*this) == typeid(GMRESSolver) &&
+                             Device::Allows(Backend::CUDA | Backend::HIP |
+                                            Backend::RAJA_CUDA | Backend::RAJA_HIP);
    const auto add_dot = [&](real_t a, const Vector &previous,
                             const Vector &next)
    {
@@ -1241,7 +1241,7 @@ void GMRESSolver::Mult(const Vector &b, Vector &x) const
       {
          if (a != 0.0) { d_w[i] += a*d_previous[i]; }
          sum += d_w[i]*d_next[i];
-      }, SumReducer<real_t>{}, true, reduction_workspace);
+      }, SumReducer<real_t> {}, true, reduction_workspace);
 #ifdef MFEM_USE_MPI
       const MPI_Comm reduction_comm = GetComm();
       if (reduction_comm != MPI_COMM_NULL)

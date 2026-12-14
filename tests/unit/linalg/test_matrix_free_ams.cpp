@@ -26,8 +26,8 @@ void CheckIdentityTransfers()
       for (int order : {1, 2, 3, 4})
       {
          Mesh serial = dim == 2
-            ? Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL)
-            : Mesh::MakeCartesian3D(2, 2, 2, Element::HEXAHEDRON);
+                       ? Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL)
+                       : Mesh::MakeCartesian3D(2, 2, 2, Element::HEXAHEDRON);
          ParMesh mesh(MPI_COMM_WORLD, serial);
          mesh.SetCurvature(2);
          mesh.Transform([](const Vector &x, Vector &y)
@@ -92,8 +92,8 @@ void CheckMatrixFreeAMS(bool singular, bool legacy, int dim = 3)
    } reproducible_coarsening;
 #endif
    Mesh serial = dim == 2
-      ? Mesh::MakeCartesian2D(3, 2, Element::QUADRILATERAL)
-      : Mesh::MakeCartesian3D(3, 2, 2, Element::HEXAHEDRON);
+                 ? Mesh::MakeCartesian2D(3, 2, Element::QUADRILATERAL)
+                 : Mesh::MakeCartesian3D(3, 2, 2, Element::HEXAHEDRON);
    ParMesh mesh(MPI_COMM_WORLD, serial);
    // Exercise nonconstant geometry and rebuild with changed material values.
    mesh.SetCurvature(2);
@@ -181,7 +181,7 @@ void CheckMatrixFreeAMS(bool singular, bool legacy, int dim = 3)
       // The legacy constructor uses an inner CG step: its action is nonlinear.
       // The new fixed V-cycle path is exercised with ordinary GMRES.
       IterativeSolver &solver = legacy ? static_cast<IterativeSolver &>(flexible)
-                               : static_cast<IterativeSolver &>(gmres);
+                                : static_cast<IterativeSolver &>(gmres);
       solver.SetMaxIter(600);
       solver.SetRelTol(1e-11);
       solver.SetAbsTol(1e-13);
@@ -197,7 +197,8 @@ void CheckMatrixFreeAMS(bool singular, bool legacy, int dim = 3)
       MPI_Comm_rank(MPI_COMM_WORLD, &rank);
       if (rank == 0)
       {
-         std::cout << "dimension=" << dim << " singular=" << singular << " legacy=" << legacy
+         std::cout << "dimension=" << dim << " singular=" << singular << " legacy=" <<
+                   legacy
                    << " coefficient=" << value << " iterations=" << solver.GetNumIterations()
                    << " converged=" << solver.GetConverged()
                    << " true relative residual=" << relative_residual << std::endl;

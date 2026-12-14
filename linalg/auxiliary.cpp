@@ -568,11 +568,11 @@ public:
          if (batch_components)
          {
             native_rhs_ = hypre_ParMultiVectorCreate(matrix->GetComm(),
-                          matrix->GetGlobalNumRows(), matrix->GetRowStarts(),
-                          components);
+                                                     matrix->GetGlobalNumRows(), matrix->GetRowStarts(),
+                                                     components);
             native_solution_ = hypre_ParMultiVectorCreate(matrix->GetComm(),
-                               matrix->GetGlobalNumRows(), matrix->GetRowStarts(),
-                               components);
+                                                          matrix->GetGlobalNumRows(), matrix->GetRowStarts(),
+                                                          components);
          }
 #endif
       }
@@ -617,7 +617,7 @@ public:
          // Rebind borrowed buffers on every call; the hierarchy, multivector
          // strides and communication workspaces retain the component count.
          hypre_VectorData(rhs) = const_cast<real_t *>(
-                                   x.GetMemory().Read(memory_class, x.Size()));
+                                    x.GetMemory().Read(memory_class, x.Size()));
          hypre_VectorData(solution) = y.GetMemory().Write(memory_class, y.Size());
          hypre_VectorMemoryLocation(rhs) = location;
          hypre_VectorMemoryLocation(solution) = location;
@@ -629,14 +629,14 @@ public:
                         !hypre_ParVectorInitialize_v2(native_solution_, location),
                         "Initializing auxiliary AMG multivectors failed");
             MFEM_VERIFY(!HYPRE_BoomerAMGSetup(*amg, *matrix, native_rhs_,
-                                            native_solution_),
+                                              native_solution_),
                         "Setting up auxiliary multivector AMG failed");
             native_setup_ = true;
          }
          MFEM_VERIFY(!HYPRE_ParVectorSetConstantValues(native_solution_, 0.0),
                      "Zeroing auxiliary AMG initial guess failed");
          MFEM_VERIFY(!HYPRE_BoomerAMGSolve(*amg, *matrix, native_rhs_,
-                                         native_solution_),
+                                           native_solution_),
                      "Applying auxiliary multivector AMG failed");
       }
       else
@@ -659,7 +659,8 @@ MatrixFreeAMS::MatrixFreeAMS(
    auto *mesh = nd_fespace.GetParMesh();
    const int dim = mesh->Dimension();
    const auto *nd_fec = dynamic_cast<const ND_FECollection *>(nd_fespace.FEColl());
-   const auto *h1_fec_ = dynamic_cast<const H1_FECollection *>(h1_fespace->FEColl());
+   const auto *h1_fec_ = dynamic_cast<const H1_FECollection *>
+                         (h1_fespace->FEColl());
    MFEM_VERIFY(nd_fec && h1_fec_ && h1_fespace->GetParMesh() == mesh &&
                h1_fespace->GetVDim() == 1 &&
                h1_fespace->GetMaxElementOrder() == nd_fespace.GetMaxElementOrder(),
@@ -678,7 +679,7 @@ MatrixFreeAMS::MatrixFreeAMS(
    {
       MFEM_PERF_SCOPE("AMS::BuildVectorSpace");
       h1_fespace_d = new ParFiniteElementSpace(mesh, h1_fespace->FEColl(),
-                                              dim, Ordering::byNODES);
+                                               dim, Ordering::byNODES);
    }
    pa_grad = nullptr;
    if (!singular)
@@ -699,10 +700,11 @@ MatrixFreeAMS::MatrixFreeAMS(
    }
 
    Gspacesolver = singular ? nullptr : new ComponentLORAMG(
-      *h1_fespace, beta, nullptr, h1_ess_tdofs, 1);
+                     *h1_fespace, beta, nullptr, h1_ess_tdofs, 1);
    Pispacesolver = new ComponentLORAMG(*h1_fespace, alpha, &beta, h1_ess_tdofs,
-                                      dim, batch_auxiliary);
-   general_ams = new GeneralAMS(oper, *Pi, singular ? *Pi : *Gradient, *Pispacesolver,
+                                       dim, batch_auxiliary);
+   general_ams = new GeneralAMS(oper, *Pi, singular ? *Pi : *Gradient,
+                                *Pispacesolver,
                                 singular ? *Pispacesolver : *Gspacesolver,
                                 *smoother, nd_ess_tdofs, singular);
 }

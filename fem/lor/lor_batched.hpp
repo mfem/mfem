@@ -214,7 +214,7 @@ protected:
       : fes_ho(fes_ho_), X_vert(X_vert_), sparse_ij(sparse_ij_),
         sparse_mapping(sparse_mapping_),
         ir(GetLORIntRule(fes_ho.GetMesh()->GetTypicalElementGeometry(),
-                        fes_ho.GetMaxElementOrder() + 1)),
+                         fes_ho.GetMaxElementOrder() + 1)),
         qs(*fes_ho.GetMesh(), ir), c1(qs, CoefficientStorage::CONSTANTS),
         c2(qs, CoefficientStorage::CONSTANTS)
    { }
