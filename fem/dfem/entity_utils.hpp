@@ -270,7 +270,15 @@ public:
    void RestrictInputs(const std::vector<FieldDescriptor> &infds,
                        const std::vector<Vector *> &x_l)
    {
-      restriction(infds, in_rcache, x_l, in_e, used_inputs);
+      RestrictInputs(infds, x_l, in_e);
+   }
+
+   /// Restrict the L-vectors @a x_l of the fields @a infds to @a x_e.
+   void RestrictInputs(const std::vector<FieldDescriptor> &infds,
+                       const std::vector<Vector *> &x_l,
+                       std::vector<Vector *> &x_e)
+   {
+      restriction(infds, in_rcache, x_l, x_e, used_inputs);
    }
 
    /// Reports whether restricting the input field @a i of @a infds makes its

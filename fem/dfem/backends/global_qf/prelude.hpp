@@ -104,11 +104,8 @@ constexpr bool HasNoTensorArray(const tuple<args_t...> *)
 
 // A q-function is local when none of its arguments is a tensor array.
 // Q-functions with scratch are left as they are.
-template <typename qfunc_t, typename = void>
-struct IsLocalQF : std::false_type { };
-
 template <typename qfunc_t>
-struct IsLocalQF<qfunc_t, std::void_t<decltype(&qfunc_t::operator())>>
+struct IsLocalQF
 {
    using params_t =
       typename get_function_signature<qfunc_t>::type::parameter_ts;
