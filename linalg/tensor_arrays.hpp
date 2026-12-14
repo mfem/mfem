@@ -403,100 +403,242 @@ template <typename scalar_t, int... tensor_sizes>
 using tensor_array = tensor_ndarray<scalar_t, 1, tensor_sizes...>;
 
 /// Sparse entries of one point of a SparseParameterSpace.
-/** The number of entries is dynamic while the entry sizes are static, i.e.
-    template parameters. Entry k is a T or a tensor<T, n...>, stored
-    column-major, with component (i, j) at i + n0 * j. */
-template <typename T = real_t, int... n>
+/** A tensor_array over the entries of the point, its dynamic size is the
+    number of entries and the tensor sizes are static. Entry k is stored
+    column-major, with component (i, j) at i + n0 * j. The values are in data
+    and the gradients of a dual scalar_t in ddata. As in a tensor_array, the
+    entries are read only for a const scalar_t. */
+template <typename scalar_t = real_t, int... tensor_sizes>
 struct sparse_tensor
 {
-   /// Rank of an entry
-   static constexpr int rank = sizeof...(n);
-   static_assert(rank <= 2, "sparse_tensor: entries of rank <= 2");
+   using scalar_type = scalar_t;
+   using value_type = std::remove_cv_t<scalar_t>;
+   using tensor_type = tensor<value_type, tensor_sizes...>;
+   static constexpr bool is_dual = is_dual_number_v<value_type>;
 
-   /// Components of an entry, the vdim of the SparseParameterSpace
-   static constexpr int entry_size = (n * ... * 1);
+   /// Scalar of data and ddata, const real_t for a const scalar_t
+   using data_type =
+      std::conditional_t<std::is_const_v<scalar_t>, const real_t, real_t>;
 
-   const real_t *data = nullptr;
-   const real_t *ddata = nullptr; ///< gradients for a dual T, or null
+   static constexpr auto tensor_dims = sizeof...(tensor_sizes);
+   static_assert(tensor_dims <= 2, "sparse_tensor: entries of rank <= 2");
+   static constexpr auto tensor_sizes_array() noexcept
+   {
+      return std::array<std::size_t, tensor_dims> {tensor_sizes...};
+   }
+
+   data_type *data = nullptr;
+   data_type *ddata = nullptr; ///< gradients for a dual scalar_t, or null
    const int *ids = nullptr; ///< null if the SparseParameterSpace has no ids
    int count = 0; ///< entries at the point
 
-   MFEM_HOST_DEVICE int size() const { return count; }
+   /// Number of dynamic dimensions, the entries.
+   static constexpr std::size_t rank() { return 1; }
+
+   /// Number of entries at the point.
+   MFEM_HOST_DEVICE std::size_t size() const { return count; }
 
    /// Id of entry @a k, see SparseParameterSpace.
-   MFEM_HOST_DEVICE int id(const int k) const { return ids[k]; }
+   MFEM_HOST_DEVICE int id(const std::size_t k) const { return ids[k]; }
 
-   /// Entry @a k.
-   MFEM_HOST_DEVICE auto operator()(const int k) const
+   /// Number of tensor (static) dimensions.
+   static constexpr std::size_t tensor_rank() { return tensor_dims; }
+
+   /// Tensor size in the @a k-th tensor (static) dimension.
+   static constexpr std::size_t tensor_size(int k = 0)
    {
-      const int b = entry_size * k;
-      if constexpr (rank == 0) { return value(b); }
-      else
-      {
-         constexpr int e[] = {n...};
-         tensor<T, n...> t;
-         if constexpr (rank == 1)
-         {
-            MFEM_UNROLL(e[0])
-            for (int i = 0; i < e[0]; i++) { t[i] = value(b + i); }
-         }
-         else
-         {
-            MFEM_UNROLL(e[1])
-            for (int j = 0; j < e[1]; j++)
-            {
-               MFEM_UNROLL(e[0])
-               for (int i = 0; i < e[0]; i++)
-               {
-                  t[i][j] = value(b + i + e[0] * j);
-               }
-            }
-         }
-         return t;
-      }
+      return tensor_sizes_array()[k];
    }
 
-private:
-   MFEM_HOST_DEVICE T value(const int i) const
+   /// Components of an entry, the vdim of the SparseParameterSpace.
+   static constexpr std::size_t total_tensor_size()
+   { return (tensor_sizes * ... * 1); }
+
+   /// Offset of entry @a k in data.
+   MFEM_HOST_DEVICE static std::size_t get_dynamic_offset(const std::size_t k)
    {
-      if constexpr (is_dual_number_v<T>)
+      return total_tensor_size() * k;
+   }
+
+   /// Offset of the tensor multi-index @a js in an entry.
+   MFEM_HOST_DEVICE static std::size_t get_static_offset(
+      const std::array<std::size_t,tensor_rank()> &js)
+   {
+      std::size_t static_offset = 0, stride = 1;
+      for (std::size_t d = 0; d < tensor_dims; d++)
       {
-         return T{data[i], ddata ? ddata[i] : real_t(0)};
+         static_offset += js[d] * stride;
+         stride *= tensor_sizes_array()[d];
+      }
+      return static_offset;
+   }
+
+   /** @brief Return a local tensor copy of entry @a k. */
+   /** @note Return a const tensor to prevent attempts to assign to the
+       temporary object which is considered a mistake. */
+   MFEM_HOST_DEVICE const tensor_type get_tensor(const std::size_t k) const
+   {
+      tensor_type result;
+      const std::size_t dynamic_offset = get_dynamic_offset(k);
+      for_multiindex<tensor_sizes...>(
+         [&result, this, dynamic_offset](
+            const std::array<std::size_t,tensor_rank()> &js)
+      {
+         if constexpr (tensor_rank() > 0) { MFEM_ENZYME_INTEGER(js); }
+         ::mfem::future::apply(result, js) =
+            value(dynamic_offset + get_static_offset(js));
+      });
+      if constexpr (std::is_same_v<value_type, real_t>)
+      {
+         MFEM_ENZYME_REAL(result);
+      }
+      return result;
+   }
+
+   /** @brief Returns get_tensor(k) iff scalar_t is const, get_accessor(k)
+       otherwise. */
+   MFEM_HOST_DEVICE decltype(auto) operator()(const std::size_t k) const
+   {
+      if constexpr (std::is_const_v<scalar_t>) { return get_tensor(k); }
+      else { return get_accessor(k); }
+   }
+
+   /// @cond Suppress_Doxygen_warnings
+
+   /// Writable dual component, the value in data, the gradient in ddata.
+   struct dual_reference
+   {
+      data_type *value;
+      data_type *gradient; ///< null drops the gradient
+
+      MFEM_HOST_DEVICE operator value_type() const
+      {
+         return {*value, gradient ? *gradient : real_t(0)};
+      }
+
+      MFEM_HOST_DEVICE dual_reference &operator=(const value_type &x)
+      {
+         *value = get_value(x);
+         if (gradient) { *gradient = get_gradient(x); }
+         return *this;
+      }
+
+      MFEM_HOST_DEVICE dual_reference &operator=(const dual_reference &r)
+      {
+         return *this = value_type(r);
+      }
+   };
+
+   /// Writable component, scalar_t & unless scalar_t is a dual.
+   using reference =
+      std::conditional_t<is_dual, dual_reference, scalar_t &>;
+
+   /** @brief Helper class facilitating the reading/writing of local tensor
+       objects to the entries of the sparse_tensor. */
+   class tensor_accessor
+   {
+   private:
+      data_type *offset_data;  /// Not owned
+      data_type *offset_ddata; /// Not owned, null without gradients
+
+   public:
+      /// Construct a tensor_accessor to entry @a k of @a base.
+      MFEM_HOST_DEVICE
+      tensor_accessor(const sparse_tensor &base, const std::size_t k)
+         : offset_data(base.data + get_dynamic_offset(k)),
+           offset_ddata(base.ddata ? base.ddata + get_dynamic_offset(k) :
+                        nullptr) { }
+
+      /// Read-write access to a particular component of the entry.
+      MFEM_HOST_DEVICE
+      reference operator()(const std::array<std::size_t,tensor_rank()> &js)
+      {
+         const std::size_t i = get_static_offset(js);
+         if constexpr (is_dual)
+         {
+            return {offset_data + i, offset_ddata ? offset_ddata + i : nullptr};
+         }
+         else { return offset_data[i]; }
+      }
+
+      /// Write a tensor to the entry.
+      MFEM_HOST_DEVICE
+      tensor_accessor &operator=(const tensor_type &rhs)
+      {
+         for_multiindex<tensor_sizes...>(
+            [&](const std::array<std::size_t,tensor_rank()> &js)
+         {
+            if constexpr (tensor_rank() > 0) { MFEM_ENZYME_INTEGER(js); }
+            operator()(js) = ::mfem::future::apply(rhs, js);
+         });
+         return *this;
+      }
+
+      /** @brief For 0D (scalar) entries, allow direct binding as a scalar
+          reference, or reading the value of a dual scalar_t. */
+      template <bool Enable = (sizeof...(tensor_sizes) == 0),
+                typename = std::enable_if_t<Enable>>
+      MFEM_HOST_DEVICE
+      operator std::conditional_t<is_dual, value_type, scalar_t &>()
+      {
+         return operator()(std::array<std::size_t,0> {});
+      }
+   };
+
+   /** @brief Get a tensor_accessor object referencing entry @a k. This object
+       can be used to write tensor objects into the entries. */
+   MFEM_HOST_DEVICE
+   tensor_accessor get_accessor(const std::size_t k) const
+   {
+      return tensor_accessor(*this, k);
+   }
+
+   /// @endcond
+
+private:
+   MFEM_HOST_DEVICE value_type value(const std::size_t i) const
+   {
+      if constexpr (is_dual)
+      {
+         return {data[i], ddata ? ddata[i] : real_t(0)};
       }
       else { return data[i]; }
    }
 };
 
 /// Array of the sparse entries of all points of a SparseParameterSpace.
-/** The number of entries per point is dynamic while the entry sizes are
+/** The number of entries per point is dynamic while the tensor sizes are
     static, i.e. template parameters. Point p owns entries offsets[p] to
-    offsets[p + 1] - 1, returned by operator()(p) as a sparse_tensor. */
-template <typename T = real_t, int... n>
+    offsets[p + 1] - 1, returned by operator()(p) as a sparse_tensor. As in a
+    tensor_array, the entries are read only for a const scalar_t. */
+template <typename scalar_t = real_t, int... tensor_sizes>
 struct sparse_tensor_array
 {
-   using point_type = sparse_tensor<T, n...>;
+   using scalar_type = scalar_t;
+   using point_type = sparse_tensor<scalar_t, tensor_sizes...>;
+   using tensor_type = typename point_type::tensor_type;
+   using data_type = typename point_type::data_type;
 
-   /// Components of an entry
-   static constexpr int entry_size = point_type::entry_size;
-
-   const real_t *data = nullptr;
-   const real_t *ddata = nullptr; ///< gradients for a dual T, or null
+   data_type *data = nullptr;
+   data_type *ddata = nullptr; ///< gradients for a dual scalar_t, or null
    const int *offsets = nullptr;
    const int *ids = nullptr; ///< null if the SparseParameterSpace has no ids
    int npts = 0;
 
-   MFEM_HOST_DEVICE int size() const { return npts; }
+   /// Number of points.
+   MFEM_HOST_DEVICE std::size_t size() const { return npts; }
+
+   /// Components of an entry, the vdim of the SparseParameterSpace.
+   static constexpr std::size_t total_tensor_size()
+   { return point_type::total_tensor_size(); }
 
    /// The entries of point @a p.
-   MFEM_HOST_DEVICE point_type operator()(const int p) const
+   MFEM_HOST_DEVICE point_type operator()(const std::size_t p) const
    {
       const int j = offsets[p];
-      point_type s;
-      s.data = data + entry_size * j;
-      s.ddata = ddata ? ddata + entry_size * j : nullptr;
-      s.ids = ids ? ids + j : nullptr;
-      s.count = offsets[p + 1] - j;
-      return s;
+      const std::size_t o = total_tensor_size() * j;
+      return {data + o, ddata ? ddata + o : nullptr, ids ? ids + j : nullptr,
+              offsets[p + 1] - j};
    }
 };
 

@@ -39,18 +39,19 @@ template <int DIM> struct mixture_mass_qf
 {
    MFEM_HOST_DEVICE inline
    void operator()(const dscalar_t &u,
-                   const sparse_tensor<real_t> &frac,
-                   const sparse_tensor<dscalar_t, 2> &rho,
+                   const sparse_tensor<const real_t> &frac,
+                   const sparse_tensor<const dscalar_t, 2> &rho,
                    const tensor<real_t, DIM, DIM> &J,
                    const real_t &w,
                    dscalar_t &v) const
    {
       constexpr real_t scale[] = {1.0, 2.0, 0.5}; // per material id
       dscalar_t m{};
-      for (int k = 0; k < rho.size(); k++)
+      for (std::size_t k = 0; k < rho.size(); k++)
       {
+         const real_t f = frac(k);
          const auto r = rho(k);
-         m += frac(k) * scale[rho.id(k)] * (r[0] + 2.0 * r[1]);
+         m += f * scale[rho.id(k)] * (r[0] + 2.0 * r[1]);
       }
       v = m * u * w * det(J);
    }
@@ -60,8 +61,8 @@ template <int DIM> struct mixture_mass_qf
 template <int DIM> struct mixture_mass_global_qf
 {
    void operator()(tensor_array<const dscalar_t> &u,
-                   sparse_tensor_array<real_t> &frac,
-                   sparse_tensor_array<dscalar_t, 2> &rho,
+                   sparse_tensor_array<const real_t> &frac,
+                   sparse_tensor_array<const dscalar_t, 2> &rho,
                    tensor_array<const real_t, DIM, DIM> &J,
                    tensor_array<const real_t> &w,
                    tensor_array<dscalar_t> &v) const

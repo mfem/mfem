@@ -668,7 +668,7 @@ void VerifySparseEntries(const inputs_t &inputs,
                        "a sparse parameter needs an Identity input");
          MFEM_VERIFY(in[i].offsets, "sparse input " << i
                      << " needs a SparseParameterSpace");
-         MFEM_VERIFY(param_t::entry_size == get<i>(inputs).vdim,
+         MFEM_VERIFY(param_t::total_tensor_size() == get<i>(inputs).vdim,
                      "sparse entry size does not match the "
                      "SparseParameterSpace vdim for input " << i);
       }
@@ -952,7 +952,7 @@ struct qp_type_uses_dual<tensor_ndarray<S, ndims, Is...>>
 
 template <typename S, int... n>
 struct qp_type_uses_dual<sparse_tensor_array<S, n...>>
-                                                       : qp_type_uses_dual<S> {};
+   : qp_type_uses_dual<std::remove_cv_t<S>> {};
 
 template <typename T>
 inline constexpr bool qp_type_uses_dual_v =
