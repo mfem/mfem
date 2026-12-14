@@ -184,17 +184,8 @@ void ElementRestriction::TAddMultTranspose(const Vector& x, Vector& y) const
    // backends keep the general loop.
    if (Device::Allows(Backend::DEVICE_MASK) && max_row <= MAX_ROW)
    {
-      // Same arithmetic and summation order as the general loop below, but
-      // all of a dof's indices are loaded first and then all of its E-vector
-      // values, so the loads are independent instead of a serial
-      // index -> value chain (the kernel is latency-bound otherwise). Every
-      // row is non-empty here, so entries past the end of a row (k >= n) are
-      // clamped to the row's first entry: all loads are in bounds and
-      // branch-free, and those values are excluded from the sum.
-      // E-vector layout is (nd, vd, ne): entry (dof, c, e) is at
-      // dof + nd*(c + vd*e). For vd == 1 that is the local index itself, so
-      // the integer division/modulo is only needed when vd > 1 (once per
-      // entry, not per component).
+      // Load all of a dof's indices, then all of its values, so the loads are
+      // independent rather than a serial index -> value chain.
       const real_t *d_xp = x.Read();
       mfem::forall(ndofs, [=] MFEM_HOST_DEVICE (int i)
       {
