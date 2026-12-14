@@ -1136,27 +1136,27 @@ inline void Update(Vector &x, int k, DenseMatrix &h, Vector &s,
 
 namespace
 {
-// Column j contains only rows 0,...,j+1. Allocate columns as Arnoldi reaches
-// them, rather than allocating/zeroing a (kdim+1)-by-kdim dense matrix.
+// Column j contains only rows 0,...,j+1. Grow the packed storage as Arnoldi
+// reaches new columns.
 class GMRESHessenberg
 {
    std::vector<real_t> data_;
 
+   static size_t ColumnOffset(size_t j) { return j*(j+3)/2; }
+
 public:
-   void EnsureColumn(int j)
-   {
-      const size_t count = size_t(j+1)*(j+4)/2;
-      if (count > data_.size()) { data_.resize(count); }
-   }
+   void ReserveColumns(int columns) { data_.reserve(ColumnOffset(columns)); }
+   void Clear() { data_.clear(); }
+   void Append(real_t value) { data_.push_back(value); }
 
    real_t &operator()(int i, int j)
    {
-      return data_[size_t(j)*(j+3)/2 + i];
+      return data_[ColumnOffset(j) + i];
    }
 
    real_t operator()(int i, int j) const
    {
-      return data_[size_t(j)*(j+3)/2 + i];
+      return data_[ColumnOffset(j) + i];
    }
 };
 
@@ -1322,12 +1322,15 @@ void GMRESSolver::Mult(const Vector &b, Vector &x) const
                 << (print_options.first_and_last ? " ...\n" : "\n");
    }
 
-   // Deque entries stay at stable addresses as the basis grows. All metadata
-   // and scalar workspace grow only to the iterations actually reached.
+   // Cover the first few Arnoldi steps with one Hessenberg allocation.
+   if (max_iter > 0) { H.ReserveColumns(std::min({m, max_iter, 16})); }
+
+   // Deque entries stay at stable addresses as the basis grows.
    v.Append(nullptr);
 
    for (j = 1; j <= max_iter; )
    {
+      H.Clear();
       if (v[0] == NULL)
       {
          basis.emplace_back();
@@ -1341,7 +1344,6 @@ void GMRESSolver::Mult(const Vector &b, Vector &x) const
 
       for (i = 0; i < m && j <= max_iter; i++, j++)
       {
-         H.EnsureColumn(i);
          s.SetSize(i+2);
          s[i+1] = 0.0;
          cs.SetSize(i+1);
@@ -1365,12 +1367,14 @@ void GMRESSolver::Mult(const Vector &b, Vector &x) const
 
          {
             MFEM_PERF_SCOPE("GMRES::Orthogonalize");
-            H(0,i) = Dot(w, *v[0]);
+            real_t projection = Dot(w, *v[0]);
+            H.Append(projection);
             for (k = 0; k < i; k++)
             {
-               H(k+1,i) = add_dot(-H(k,i), *v[k], *v[k+1]);
+               projection = add_dot(-projection, *v[k], *v[k+1]);
+               H.Append(projection);
             }
-            H(i+1,i) = sqrt(add_dot(-H(i,i), *v[i], w));
+            H.Append(sqrt(add_dot(-projection, *v[i], w)));
          }
          MFEM_VERIFY(IsFinite(H(i+1,i)), "Norm(w) = " << H(i+1,i));
          if (v[i+1] == NULL)
