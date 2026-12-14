@@ -269,6 +269,8 @@ public:
          MFEM_CONTRACT_VAR(cache_tensor);
          MFEM_CONTRACT_VAR(in);
          MFEM_CONTRACT_VAR(ye_XE);
+         MFEM_CONTRACT_VAR(nq);
+         MFEM_CONTRACT_VAR(sparse);
 
          // -----------------------------------------------
          // Output cotangent (direction) registers live in oargs; the trial

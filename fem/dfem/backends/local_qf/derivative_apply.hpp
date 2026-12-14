@@ -198,6 +198,8 @@ public:
          const int e = d_entities[ek];
 
          MFEM_CONTRACT_VAR(cache_tensor);
+         MFEM_CONTRACT_VAR(nq);
+         MFEM_CONTRACT_VAR(sparse);
 
          // -----------------------------------------------
          // Output integration registers, trial direction (shadow) registers

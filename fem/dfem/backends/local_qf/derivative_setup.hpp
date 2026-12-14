@@ -274,6 +274,10 @@ public:
 
          MFEM_CONTRACT_VAR(qfunc);
          MFEM_CONTRACT_VAR(cache_tensor);
+         MFEM_CONTRACT_VAR(d_seed);
+         MFEM_CONTRACT_VAR(nq);
+         MFEM_CONTRACT_VAR(si);
+         MFEM_CONTRACT_VAR(entry_size);
 
          // -----------------------------------------------
          // Inputs argument registers + shared memory

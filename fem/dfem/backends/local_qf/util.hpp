@@ -1346,8 +1346,8 @@ constexpr auto MakeStaticQpCacheLayout()
    {
       constexpr std::size_t o = oc.value;
       using fop_t = tuple_element_t<o, outputs_t>;
-      using param_t =
-         typename qf_param_slot<qfunc_t, n_inputs + o>::qf_decay_param_t;
+      constexpr std::size_t ao = tuple_size<inputs_t>::value + o;
+      using param_t = typename qf_param_slot<qfunc_t, ao>::qf_decay_param_t;
       constexpr auto ext = QpCacheExtents<fop_t, param_t>();
       layout.AddOutput(o, ext[0], ext[1]);
    });
