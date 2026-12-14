@@ -97,20 +97,24 @@ struct material_density_qf
    }
 };
 
-// Host reference of the mixture density at each point
+// Reference mixture density at each point
 static void mixture_density(const Array<int> &offsets, const Array<int> &ids,
                             const Vector &frac, const Vector &rho,
                             QuadratureFunction &m)
 {
-   const real_t scale[] = {1.0, 2.0, 0.5};
-   m = 0.0;
-   for (int p = 0; p < m.Size(); p++)
+   const int *o = offsets.Read(), *id = ids.Read();
+   const real_t *f = frac.Read(), *r = rho.Read();
+   real_t *M = m.Write();
+   mfem::forall(m.Size(), [=] MFEM_HOST_DEVICE (int p)
    {
-      for (int j = offsets[p]; j < offsets[p + 1]; j++)
+      const real_t scale[] = {1.0, 2.0, 0.5};
+      real_t s = 0.0;
+      for (int j = o[p]; j < o[p + 1]; j++)
       {
-         m(p) += frac(j) * scale[ids[j]] * (rho(2 * j) + 2.0 * rho(2 * j + 1));
+         s += f[j] * scale[id[j]] * (r[2 * j] + 2.0 * r[2 * j + 1]);
       }
-   }
+      M[p] = s;
+   });
 }
 
 // Material offsets and ids of @a npts points, 0 to 3 materials per point with
@@ -316,7 +320,7 @@ void sparse_mass(int p)
    }
 }
 
-TEST_CASE("dFEM sparse input 2D", "[Parallel][dFEM]")
+TEST_CASE("dFEM sparse input 2D", "[Parallel][dFEM][GPU]")
 {
    const auto p = GENERATE(1, 2, 3);
    SECTION("LocalQF")
@@ -329,7 +333,7 @@ TEST_CASE("dFEM sparse input 2D", "[Parallel][dFEM]")
    }
 }
 
-TEST_CASE("dFEM sparse input 3D", "[Parallel][dFEM]")
+TEST_CASE("dFEM sparse input 3D", "[Parallel][dFEM][GPU]")
 {
    const auto p = GENERATE(1, 2);
    SECTION("LocalQF")

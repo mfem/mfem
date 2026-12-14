@@ -109,13 +109,13 @@ void parameter_space_mass(int p)
    REQUIRE(z.ComputeMaxError(zero) == MFEM_Approx(0.0));
 }
 
-TEST_CASE("dFEM Identity on a ParameterSpace 2D", "[Parallel][dFEM]")
+TEST_CASE("dFEM Identity on a ParameterSpace 2D", "[Parallel][dFEM][GPU]")
 {
    const auto p = GENERATE(1, 2, 3);
    parameter_space_mass<2>(p);
 }
 
-TEST_CASE("dFEM Identity on a ParameterSpace 3D", "[Parallel][dFEM]")
+TEST_CASE("dFEM Identity on a ParameterSpace 3D", "[Parallel][dFEM][GPU]")
 {
    const auto p = GENERATE(1, 2);
    parameter_space_mass<3>(p);

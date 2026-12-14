@@ -138,8 +138,8 @@ public:
 
       g.SetSize(local_size);
       g.HostWrite();
-      u.HostRead();
       Vector up(u), um(u);
+      u.HostRead();
 
       // Loop over global DOF indices. Each rank perturbs only when gi falls in
       // its local range [offset, offset+local_size); all ranks call Eval together.
