@@ -2098,7 +2098,7 @@ void DeviceGroupCommunicator::Exchange(const Array<T> &send_buf,
    const bool mpi_gpu_aware = Device::GetGPUAwareMPI();
    auto send_ptr = mpi_gpu_aware ? send_buf.Read() : send_buf.HostRead();
    auto recv_ptr = mpi_gpu_aware ? recv_buf.Write() : recv_buf.HostWrite();
-   if (mpi_gpu_aware) { MFEM_STREAM_SYNC; }
+   if (mpi_gpu_aware) { Device::StreamSync(); }
    num_requests = 0;
    for (int nbr = 1; nbr < gtopo.GetNumNeighbors(); nbr++)
    {
@@ -2143,7 +2143,7 @@ void DeviceGroupCommunicator::ReduceBeginCopy(const Array<T> &x_ldof,
 {
    if (ext_ldof.Size() == 0) { return; }
    internal::ExtractSubArray(ext_ldof, x_ldof, ext_buf_t);
-   if (Device::GetGPUAwareMPI()) { MFEM_STREAM_SYNC; }
+   if (Device::GetGPUAwareMPI()) { Device::StreamSync(); }
 }
 
 template <typename T>
@@ -2170,7 +2170,7 @@ void DeviceGroupCommunicator::BcastBeginCopyTDofs(const Array<T> &x_tdof,
 {
    if (shr_ltdof.Size() == 0) { return; }
    internal::ExtractSubArray(shr_ltdof, x_tdof, shr_buf_t);
-   if (Device::GetGPUAwareMPI()) { MFEM_STREAM_SYNC; }
+   if (Device::GetGPUAwareMPI()) { Device::StreamSync(); }
 }
 
 template <typename T>
@@ -2179,7 +2179,7 @@ void DeviceGroupCommunicator::BcastBeginCopyLDofs(const Array<T> &x_ldof,
 {
    if (shr_ldof.Size() == 0) { return; }
    internal::ExtractSubArray(shr_ldof, x_ldof, shr_buf_t);
-   if (Device::GetGPUAwareMPI()) { MFEM_STREAM_SYNC; }
+   if (Device::GetGPUAwareMPI()) { Device::StreamSync(); }
 }
 
 template <typename T>
