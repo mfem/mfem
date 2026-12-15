@@ -291,8 +291,8 @@ struct ho_ker_backend
 
    template<int VDIM, int SDIM>
    using del_reg_t = pick_byDIM<DIM, void,
-         ker::vd_regs2d_t<VDIM, SDIM, MQ1>,
-         ker::vd_regs3d_t<VDIM, SDIM, MQ1>>;
+         ker::m_regs2d_t<VDIM, SDIM, MQ1>,
+         ker::m_regs3d_t<VDIM, SDIM, MQ1>>;
 
    struct Shared
    {

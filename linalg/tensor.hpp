@@ -123,7 +123,15 @@ struct tensor<T, N0, Ns...>
        tensor<T,3>{1,2,3}, and tensor<T,2,2>{{1,2},{3,4}}.
 
        This constructor allows for tensor initializations to use the exact same
-       format as the initializers for standard c-array variables. */
+       format as the initializers for standard c-array variables.
+
+       @note Some compilers (notably NVCC and GCC < 12) do not work correctly
+       with this constructor, so for better portability one should use the
+       make_tensor() function, e.g.
+       @code
+          auto t = make_tensor<real_t,2,2>({{1,2},{3,4}});
+       @endcode
+   */
    MFEM_HOST_DEVICE constexpr tensor(
       std::initializer_list<c_sub_array_type> ilist)
       : tensor(ilist, std::make_index_sequence<N0> {})
@@ -180,9 +188,6 @@ private:
 
    alloc_sub_tensor_type values[no_zero_dims() ? N0 : 1];
 
-   // auxiliary
-   static constexpr c_sub_array_type zero_c_sub_array = {};
-
    // Helper constructor from c_array_type
    template <std::size_t... Is> MFEM_HOST_DEVICE
    constexpr tensor(const c_array_type &a, std::index_sequence<Is...>)
@@ -193,7 +198,8 @@ private:
    template <std::size_t... Is> MFEM_HOST_DEVICE
    constexpr tensor(std::initializer_list<c_sub_array_type> a,
                     std::index_sequence<Is...>)
-      : values{(Is < a.size() ? a.begin()[Is] : zero_c_sub_array)...} { }
+      : values{(Is < a.size() ? sub_tensor_type(a.begin()[Is]) :
+                sub_tensor_type{})...} { }
 };
 
 
@@ -201,6 +207,15 @@ template <typename T>
 inline constexpr auto tensor<T>::sizes_array()
 {
    return tensor<int,0> {};
+}
+
+
+/// Construct tensors from c arrays
+template <typename T, int N0, int... Ns> MFEM_HOST_DEVICE
+inline constexpr auto make_tensor(
+   const typename tensor<T,N0,Ns...>::c_array_type &a)
+{
+   return tensor<T,N0,Ns...>(a);
 }
 
 
@@ -485,8 +500,8 @@ tensor<decltype(S {} + T{}), n...>
  * @param[in] A The tensor to be scaled
  */
 template <typename S, typename T, int... n,
-          typename = typename std::enable_if<std::is_arithmetic<S>::value ||
-                                             is_dual_number<S>::value>::type>
+          typename = std::enable_if_t<std::is_arithmetic_v<S> ||
+                                      is_dual_number_v<S>, bool>>
 MFEM_HOST_DEVICE
 constexpr auto operator*(S scale, const tensor<T, n...>& A) ->
 tensor<decltype(S {} * T{}), n...>
@@ -509,8 +524,8 @@ tensor<decltype(S {} * T{}), n...>
  * @param[in] scale The scaling factor
  */
 template <typename S, typename T, int... n,
-          typename = typename std::enable_if<std::is_arithmetic<S>::value ||
-                                             is_dual_number<S>::value>::type>
+          typename = std::enable_if_t<std::is_arithmetic_v<S> ||
+                                      is_dual_number_v<S>, bool>>
 MFEM_HOST_DEVICE
 constexpr auto operator*(const tensor<T, n...>& A, S scale) ->
 tensor<decltype(T {} * S{}), n...>
@@ -533,8 +548,8 @@ tensor<decltype(T {} * S{}), n...>
  * @param[in] A The tensor of denominators
  */
 template <typename S, typename T, int... n,
-          typename = typename std::enable_if<std::is_arithmetic<S>::value ||
-                                             is_dual_number<S>::value>::type>
+          typename = std::enable_if_t<std::is_arithmetic_v<S> ||
+                                      is_dual_number_v<S>, bool>>
 MFEM_HOST_DEVICE
 constexpr auto operator/(S scale, const tensor<T, n...>& A) ->
 tensor<decltype(S {} * T{}), n...>
@@ -557,8 +572,8 @@ tensor<decltype(S {} * T{}), n...>
  * @param[in] scale The denominator
  */
 template <typename S, typename T, int... n,
-          typename = typename std::enable_if<std::is_arithmetic<S>::value ||
-                                             is_dual_number<S>::value>::type>
+          typename = std::enable_if_t<std::is_arithmetic_v<S> ||
+                                      is_dual_number_v<S>, bool>>
 MFEM_HOST_DEVICE
 constexpr auto operator/(const tensor<T, n...>& A, S scale) ->
 tensor<decltype(T {} * S{}), n...>
@@ -1583,11 +1598,13 @@ inline tuple<tensor<real_t, 3>, tensor<real_t, 3, 3>> eig_symm(
 
    // sort eigenvalues into ascending order
    auto order = argsort(eta);
-   tensor<real_t, 3> eigvals{{eta[order[0]], eta[order[1]], eta[order[2]]}};
+   auto eigvals = make_tensor<real_t, 3>(
+   {eta[order[0]], eta[order[1]], eta[order[2]]});
    // *INDENT-OFF*
-   tensor<real_t, 3, 3> eigvecs{{{Q[0][order[0]], Q[0][order[1]], Q[0][order[2]]},
-                                 {Q[1][order[0]], Q[1][order[1]], Q[1][order[2]]},
-                                 {Q[2][order[0]], Q[2][order[1]], Q[2][order[2]]}}};
+   auto eigvecs = make_tensor<real_t, 3, 3>(
+      {{Q[0][order[0]], Q[0][order[1]], Q[0][order[2]]},
+       {Q[1][order[0]], Q[1][order[1]], Q[1][order[2]]},
+       {Q[2][order[0]], Q[2][order[1]], Q[2][order[2]]}});
    // *INDENT-ON*
 
    return tuple{eigvals, eigvecs};
@@ -1870,11 +1887,9 @@ MFEM_HOST_DEVICE inline constexpr tensor<T, 3, 3> inv(const tensor<T, 3, 3>& A)
  * @note For N-by-N matrices with N > 3, requires Gaussian elimination
  * with partial pivoting
  */
-template <typename T, int n>
-MFEM_HOST_DEVICE
-typename std::enable_if<(n > 3) && !is_dual_number<T>::value,
-         tensor<T, n, n>>::type
-         inv(const tensor<T, n, n>& A)
+template <typename T, int n> MFEM_HOST_DEVICE
+std::enable_if_t<(n > 3) && !is_dual_number_v<T>, tensor<T, n, n> >
+inv(const tensor<T, n, n>& A)
 {
    auto abs  = [](T x) { return (x < 0) ? -x : x; };
    auto swap = [](tensor<T, n>& x, tensor<T, n>& y)

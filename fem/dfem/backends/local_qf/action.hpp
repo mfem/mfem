@@ -52,7 +52,10 @@ struct action_outputs_direct_value_impl<qfunc_t, inputs_t, outputs_t,
         is_functionalvalue_fop_v<tuple_element_t<Is, outputs_t>>) && ...)
       && ((!qf_param_uses_dual_v<
            typename qf_param_slot<qfunc_t, n_inputs + Is>::qf_decay_param_t>)
-          && ...);
+          && ...)
+      // A rank-two tensor needs packing: its native storage is row-major,
+      // while Identity quadrature data has the first tensor index contiguous.
+      && ((qf_param_slot<qfunc_t, n_inputs + Is>::extents.size() != 2) && ...);
 };
 
 template <typename qfunc_t, typename inputs_t, typename outputs_t>
@@ -101,7 +104,7 @@ class Action
          }
          else
          {
-            return as_tensor<ARG>(&XE(0, qx, qy, qz, e));
+            return qf_identity_pull_value<ARG>(XE, qx, qy, qz, e);
          }
       }
       else if constexpr (is_weight_fop_v<FOP>)
@@ -339,7 +342,7 @@ public:
                            }
                            else
                            {
-                              qarg = as_tensor<ARG>(&XE(0, qx, qy, qz, e));
+                              qarg = qf_identity_pull_value<ARG>(XE, qx, qy, qz, e);
                            }
                         }
                         else if constexpr (is_weight_fop_v<FOP>)
@@ -390,7 +393,7 @@ public:
                            }
                            else
                            {
-                              as_tensor<ARG>(&YE(0, qx, qy, qz, e)) = qarg;
+                              qf_identity_write_value(YE, qx, qy, qz, e, qarg);
                            }
                         }
                         else if constexpr (is_value_fop_v<FOP> ||
