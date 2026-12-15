@@ -47,6 +47,26 @@ if(MFEM_USE_MPI AND MFEM_USE_DOUBLE)
 			$<TARGET_FILE:mtop_ex_linear_elasticity_solver>
 			-m ${PROJECT_SOURCE_DIR}/data/inline-hex.mesh -rp 0 -no-pv
 			${MPIEXEC_POSTFLAGS})
+		foreach(dimension 2 3)
+			if (dimension EQUAL 2)
+				set(lor_test_mesh ${CMAKE_CURRENT_SOURCE_DIR}/sq_2D_9_quad.mesh)
+			else()
+				set(lor_test_mesh ${PROJECT_SOURCE_DIR}/data/inline-hex.mesh)
+			endif()
+			foreach(preconditioner lor-diagonal lor-monolithic)
+				foreach(ordering nodes vdim)
+					if (preconditioner STREQUAL "lor-diagonal" AND ordering STREQUAL "vdim")
+						continue()
+					endif()
+					add_test(NAME mtop_linear_elasticity_solver_${dimension}d_nc_${preconditioner}_${ordering}_np${MFEM_MPI_NP}
+						COMMAND ${MPIEXEC} ${MPIEXEC_NUMPROC_FLAG} ${MFEM_MPI_NP}
+						${MPIEXEC_PREFLAGS}
+						$<TARGET_FILE:mtop_ex_linear_elasticity_solver>
+						-m ${lor_test_mesh} -rp 0 -nc -pc ${preconditioner} -${ordering} -no-pv
+						${MPIEXEC_POSTFLAGS})
+				endforeach()
+			endforeach()
+		endforeach()
 	endif()
 
 endif (MFEM_USE_MPI AND MFEM_USE_DOUBLE)

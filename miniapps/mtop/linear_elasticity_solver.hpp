@@ -313,16 +313,15 @@ private:
    mutable std::unique_ptr<ParBilinearForm> form_;
    mutable OperatorHandle system_operator_;
 
+   mutable std::unique_ptr<ParFiniteElementSpace> lor_ho_fespace_;
    mutable std::unique_ptr<ParLORDiscretization> lor_disc_;
    mutable std::unique_ptr<ParFiniteElementSpace> amg_fespace_;
    mutable std::unique_ptr<ParBilinearForm> amg_form_;
    mutable std::unique_ptr<HypreParMatrix> amg_matrix_;
-   mutable std::unique_ptr<ParFiniteElementSpace> lor_scalar_fespace_;
    mutable std::unique_ptr<ElasticityIntegrator> lor_integrator_;
    mutable std::vector<std::unique_ptr<ParBilinearForm> > lor_forms_;
    mutable std::vector<std::unique_ptr<HypreParMatrix> > lor_blocks_;
    mutable std::vector<std::unique_ptr<HypreBoomerAMG> > lor_amg_blocks_;
-   mutable std::unique_ptr<ParFiniteElementSpace> lor_monolithic_fespace_;
    mutable std::unique_ptr<ParBilinearForm> lor_monolithic_form_;
    mutable std::unique_ptr<HypreParMatrix> lor_monolithic_matrix_;
    mutable Array<int> lor_block_offsets_;

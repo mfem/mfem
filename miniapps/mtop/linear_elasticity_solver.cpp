@@ -411,21 +411,18 @@ void LinearElasticitySolver::BuildLORDiagonalAMG() const
    MFEM_VERIFY(fespace_.GetOrdering() == Ordering::byNODES,
                "Diagonal LOR/AMG requires Ordering::byNODES.");
    const int dim = fespace_.GetVDim();
-   lor_disc_.reset(new ParLORDiscretization(fespace_));
+   lor_ho_fespace_.reset(new ParFiniteElementSpace(
+                           fespace_.GetParMesh(), fespace_.FEColl(), 1,
+                           Ordering::byNODES));
+   lor_disc_.reset(new ParLORDiscretization(*lor_ho_fespace_));
    ParFiniteElementSpace &lor_space = lor_disc_->GetParFESpace();
-   ParMesh &lor_mesh = *lor_space.GetParMesh();
-   lor_scalar_fespace_.reset(new ParFiniteElementSpace(
-                                &lor_mesh, lor_space.FEColl(), 1,
-                                Ordering::byNODES));
    lor_integrator_.reset(new ElasticityIntegrator(*lambda_, *mu_));
-   lor_integrator_->AssemblePA(lor_space);
 
    lor_block_offsets_.SetSize(dim + 1);
    lor_block_offsets_[0] = 0;
    for (int component = 0; component < dim; ++component)
    {
-      lor_forms_.emplace_back(new ParBilinearForm(
-                                 lor_scalar_fespace_.get()));
+      lor_forms_.emplace_back(new ParBilinearForm(&lor_space));
       lor_forms_.back()->SetAssemblyLevel(AssemblyLevel::FULL);
       lor_forms_.back()->EnableSparseMatrixSorting(Device::IsEnabled());
       lor_forms_.back()->AddDomainIntegrator(
@@ -435,7 +432,7 @@ void LinearElasticitySolver::BuildLORDiagonalAMG() const
 
       Array<int> marker, block_ess_tdofs;
       BuildComponentBoundaryMarker(component, marker);
-      lor_scalar_fespace_->GetEssentialTrueDofs(marker, block_ess_tdofs);
+      lor_ho_fespace_->GetEssentialTrueDofs(marker, block_ess_tdofs);
       lor_blocks_.emplace_back(lor_forms_.back()->ParallelAssemble());
       lor_blocks_.back()->EliminateBC(block_ess_tdofs,
                                       Operator::DiagonalPolicy::DIAG_ONE);
@@ -521,18 +518,21 @@ void LinearElasticitySolver::BuildAMG() const
 
 void LinearElasticitySolver::BuildLORMonolithicAMG() const
 {
-   lor_disc_.reset(new ParLORDiscretization(fespace_));
-   ParFiniteElementSpace &base_lor_space = lor_disc_->GetParFESpace();
-   ParMesh &lor_mesh = *base_lor_space.GetParMesh();
-   lor_monolithic_fespace_.reset(new ParFiniteElementSpace(
-                                    &lor_mesh, base_lor_space.FEColl(), fespace_.GetVDim(),
-                                    monolithic_lor_ordering_));
+   ParFiniteElementSpace *high_order_space = &fespace_;
+   if (monolithic_lor_ordering_ != fespace_.GetOrdering())
+   {
+      lor_ho_fespace_.reset(new ParFiniteElementSpace(
+                              fespace_.GetParMesh(), fespace_.FEColl(), fespace_.GetVDim(),
+                              monolithic_lor_ordering_));
+      high_order_space = lor_ho_fespace_.get();
+   }
+   lor_disc_.reset(new ParLORDiscretization(*high_order_space));
+   ParFiniteElementSpace &lor_space = lor_disc_->GetParFESpace();
 
    Array<int> lor_ess_tdofs;
-   BuildAuxiliaryEssentialTrueDofs(*lor_monolithic_fespace_, lor_ess_tdofs);
+   BuildAuxiliaryEssentialTrueDofs(*high_order_space, lor_ess_tdofs);
 
-   lor_monolithic_form_.reset(new ParBilinearForm(
-                                 lor_monolithic_fespace_.get()));
+   lor_monolithic_form_.reset(new ParBilinearForm(&lor_space));
    lor_monolithic_form_->AddDomainIntegrator(
       new ElasticityIntegrator(*lambda_, *mu_));
    lor_monolithic_form_->Assemble();
@@ -545,7 +545,7 @@ void LinearElasticitySolver::BuildLORMonolithicAMG() const
       new HypreBoomerAMG(*lor_monolithic_matrix_));
    if (monolithic_lor_ordering_ == Ordering::byVDIM)
    {
-      amg->SetElasticityOptions(lor_monolithic_fespace_.get());
+      amg->SetElasticityOptions(high_order_space);
    }
    else
    {
@@ -567,12 +567,11 @@ void LinearElasticitySolver::ResetAssembly() const
    lor_amg_blocks_.clear();
    lor_monolithic_matrix_.reset();
    lor_monolithic_form_.reset();
-   lor_monolithic_fespace_.reset();
    lor_blocks_.clear();
    lor_forms_.clear();
    lor_integrator_.reset();
-   lor_scalar_fespace_.reset();
    lor_disc_.reset();
+   lor_ho_fespace_.reset();
    lor_block_offsets_.SetSize(0);
    system_operator_.Clear();
    form_.reset();

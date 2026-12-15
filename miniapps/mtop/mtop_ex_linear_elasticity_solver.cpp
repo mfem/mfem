@@ -37,6 +37,7 @@ int main(int argc, char *argv[])
    int order = 2;
    int serial_refinements = 0;
    int parallel_refinements = 1;
+   bool nonconforming = false;
    bool paraview = false;
    bool use_by_vdim = false;
    const char *preconditioner = "jacobi";
@@ -49,6 +50,9 @@ int main(int argc, char *argv[])
                   "Number of serial refinements.");
    args.AddOption(&parallel_refinements, "-rp", "--parallel-refinements",
                   "Number of parallel refinements.");
+   args.AddOption(&nonconforming, "-nc", "--nonconforming", "-no-nc",
+                  "--no-nonconforming",
+                  "Locally refine the first serial element before partitioning.");
    args.AddOption(&paraview, "-pv", "--paraview", "-no-pv",
                   "--no-paraview", "Write the solution for ParaView.");
    args.AddOption(&use_by_vdim, "-vdim", "--by-vdim", "-nodes",
@@ -93,6 +97,13 @@ int main(int argc, char *argv[])
    {
       mesh.UniformRefinement();
    }
+   if (nonconforming)
+   {
+      mesh.EnsureNCMesh();
+      Array<int> refinement(1);
+      refinement[0] = 0;
+      mesh.GeneralRefinement(refinement);
+   }
    ParMesh pmesh(MPI_COMM_WORLD, mesh);
    for (int i = 0; i < parallel_refinements; ++i)
    {
@@ -136,6 +147,9 @@ int main(int argc, char *argv[])
    // Assemble explicitly so operator and preconditioner costs are measured
    // separately from the first linear solve.
    solver.Assemble();
+   MFEM_VERIFY(solver.GetPreconditioner()->Height() == fes.GetTrueVSize() &&
+               solver.GetPreconditioner()->Width() == fes.GetTrueVSize(),
+               "Preconditioner and high-order true-dof sizes differ.");
    double initial_assembly_time = solver.GetAssemblyTime();
    double initial_prec_time = solver.GetPrecAssemblyTime();
    double initial_assembly_time_max = 0.0;

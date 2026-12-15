@@ -3435,6 +3435,7 @@ private:
    std::unique_ptr<QuadratureSpace> q_space;
    /// Coefficients projected onto q_space
    std::unique_ptr<CoefficientVector> lambda_quad, mu_quad;
+   Vector lambda_snapshot, mu_snapshot;
    /// Compact PA data: inv(J), lambda*det(J)*w, mu*det(J)*w.
    Vector pa_data;
    /// Node sequence of the snapshot in @a pa_data. Negative before setup.

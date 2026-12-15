@@ -333,6 +333,237 @@ TEST_CASE("Elasticity component PA", "[PartialAssembly][ElasticityPA][GPU]")
    }
 }
 
+TEST_CASE("Elasticity component assembly preserves parent PA",
+          "[PartialAssembly][ElasticityPA][GPU]")
+{
+   const int dim = GENERATE(2, 3);
+   const int order = GENERATE(1, 2);
+   const auto assembly_level = GENERATE(AssemblyLevel::PARTIAL,
+                                       AssemblyLevel::ELEMENT);
+   CAPTURE(dim, order, assembly_level);
+
+   Mesh mesh = dim == 2 ?
+               Mesh::MakeCartesian2D(2, 2, Element::TRIANGLE) :
+               Mesh::MakeCartesian3D(1, 1, 1, Element::TETRAHEDRON);
+   REQUIRE(mesh.GetNodes() == nullptr);
+   H1_FECollection fec(order, dim);
+   FiniteElementSpace scalar_fes(&mesh, &fec);
+   FiniteElementSpace vector_fes(&mesh, &fec, dim, Ordering::byNODES);
+   ConstantCoefficient lambda(2.0);
+   ConstantCoefficient mu(3.0);
+
+   BilinearForm parent_form(&vector_fes);
+   parent_form.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+   auto *parent = new ElasticityIntegrator(lambda, mu);
+   parent_form.AddDomainIntegrator(parent);
+   parent_form.Assemble();
+
+   BilinearForm component_form(&scalar_fes);
+   component_form.SetAssemblyLevel(assembly_level);
+   component_form.AddDomainIntegrator(
+      new ElasticityComponentIntegrator(*parent, 0, 0));
+
+   Vector input(vector_fes.GetVSize());
+   Vector scalar_input(scalar_fes.GetVSize());
+   FillVector(input, 3);
+   FillVector(scalar_input, 5);
+   const auto require_actions = [&]()
+   {
+      BilinearForm full_form(&vector_fes);
+      full_form.AddDomainIntegrator(new ElasticityIntegrator(lambda, mu));
+      full_form.Assemble();
+      full_form.Finalize();
+
+      Vector actual(input.Size());
+      Vector expected(input.Size());
+      full_form.Mult(input, expected);
+      parent_form.Mult(input, actual);
+      RequireClose(actual, expected);
+      parent_form.MultTranspose(input, actual);
+      RequireClose(actual, expected);
+      RequireBlockAction(component_form, full_form, scalar_input,
+                         vector_fes, 0, 0);
+   };
+
+   component_form.Assemble();
+   require_actions();
+
+   MoveNodes(mesh, 1.4, 0.1);
+   component_form.Assemble();
+   require_actions();
+}
+
+TEST_CASE("Elasticity PA refinement with shared components",
+          "[PartialAssembly][ElasticityPA][GPU]")
+{
+   const auto type = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL,
+                              Element::TETRAHEDRON, Element::HEXAHEDRON);
+   const int dim = type == Element::TRIANGLE || type == Element::QUADRILATERAL ?
+                   2 : 3;
+   const int order = GENERATE(1, 2);
+   const auto assembly_level = GENERATE(AssemblyLevel::PARTIAL,
+                                       AssemblyLevel::ELEMENT);
+   const bool parent_first = GENERATE(true, false);
+   CAPTURE(type, order, assembly_level, parent_first);
+
+   Mesh mesh = dim == 2 ? Mesh::MakeCartesian2D(1, 1, type) :
+               Mesh::MakeCartesian3D(1, 1, 1, type);
+   H1_FECollection fec(order, dim);
+   FiniteElementSpace scalar_fes(&mesh, &fec);
+   FiniteElementSpace vector_fes(&mesh, &fec, dim, Ordering::byNODES);
+   ConstantCoefficient lambda(2.0);
+   FunctionCoefficient mu(MaterialFunction);
+
+   BilinearForm parent_form(&vector_fes);
+   parent_form.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+   auto *parent = new ElasticityIntegrator(lambda, mu);
+   parent_form.AddDomainIntegrator(parent);
+   parent_form.Assemble();
+
+   BilinearForm diagonal_component(&scalar_fes);
+   diagonal_component.SetAssemblyLevel(assembly_level);
+   diagonal_component.AddDomainIntegrator(
+      new ElasticityComponentIntegrator(*parent, 0, 0));
+   diagonal_component.Assemble();
+
+   BilinearForm off_diagonal_component(&scalar_fes);
+   off_diagonal_component.SetAssemblyLevel(assembly_level);
+   off_diagonal_component.AddDomainIntegrator(
+      new ElasticityComponentIntegrator(*parent, 0, 1));
+   off_diagonal_component.Assemble();
+
+   for (int refinement = 0; refinement < 2; ++refinement)
+   {
+      CAPTURE(refinement);
+      mesh.UniformRefinement();
+      scalar_fes.Update();
+      vector_fes.Update();
+      parent_form.Update();
+      diagonal_component.Update();
+      off_diagonal_component.Update();
+
+      if (parent_first) { parent_form.Assemble(); }
+      diagonal_component.Assemble();
+      off_diagonal_component.Assemble();
+      if (!parent_first) { parent_form.Assemble(); }
+
+      BilinearForm full_form(&vector_fes);
+      full_form.AddDomainIntegrator(new ElasticityIntegrator(lambda, mu));
+      full_form.Assemble();
+      full_form.Finalize();
+
+      Vector actual(vector_fes.GetVSize());
+      Vector expected(vector_fes.GetVSize());
+      parent_form.AssembleDiagonal(actual);
+      full_form.SpMat().GetDiag(expected);
+      RequireClose(actual, expected);
+
+      Vector input(vector_fes.GetVSize());
+      FillVector(input, 3);
+      full_form.Mult(input, expected);
+      parent_form.Mult(input, actual);
+      RequireClose(actual, expected);
+      parent_form.MultTranspose(input, actual);
+      RequireClose(actual, expected);
+
+      Vector scalar_input(scalar_fes.GetVSize());
+      FillVector(scalar_input, 5);
+      RequireBlockAction(diagonal_component, full_form, scalar_input,
+                         vector_fes, 0, 0);
+      RequireBlockAction(off_diagonal_component, full_form, scalar_input,
+                         vector_fes, 0, 1);
+   }
+}
+
+TEST_CASE("Elasticity PA in-place quadrature material updates",
+          "[PartialAssembly][ElasticityPA][GPU]")
+{
+   const auto type = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL,
+                              Element::TETRAHEDRON, Element::HEXAHEDRON);
+   const int dim = type == Element::TRIANGLE || type == Element::QUADRILATERAL ?
+                   2 : 3;
+   const int order = GENERATE(1, 2);
+   const auto assembly_level = GENERATE(AssemblyLevel::PARTIAL,
+                                       AssemblyLevel::ELEMENT);
+   const bool parent_first = GENERATE(true, false);
+   CAPTURE(type, order, assembly_level, parent_first);
+
+   Mesh mesh = dim == 2 ? Mesh::MakeCartesian2D(1, 1, type) :
+               Mesh::MakeCartesian3D(1, 1, 1, type);
+   H1_FECollection fec(order, dim);
+   FiniteElementSpace scalar_fes(&mesh, &fec);
+   FiniteElementSpace vector_fes(&mesh, &fec, dim, Ordering::byNODES);
+   const IntegrationRule &rule = IntRules.Get(mesh.GetTypicalElementGeometry(),
+                                             2*order + 1);
+   QuadratureSpace quadrature_space(mesh, rule);
+   QuadratureFunction lambda_values(quadrature_space);
+   QuadratureFunction mu_values(quadrature_space);
+   lambda_values = 2.0;
+   FunctionCoefficient material(MaterialFunction);
+   material.Project(mu_values);
+   QuadratureFunctionCoefficient lambda(lambda_values), mu(mu_values);
+
+   BilinearForm parent_form(&vector_fes);
+   parent_form.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+   auto *parent = new ElasticityIntegrator(lambda, mu);
+   parent->SetIntRule(&rule);
+   parent_form.AddDomainIntegrator(parent);
+   parent_form.Assemble();
+
+   BilinearForm diagonal_component(&scalar_fes);
+   diagonal_component.SetAssemblyLevel(assembly_level);
+   diagonal_component.AddDomainIntegrator(
+      new ElasticityComponentIntegrator(*parent, 0, 0));
+   diagonal_component.Assemble();
+
+   BilinearForm off_diagonal_component(&scalar_fes);
+   off_diagonal_component.SetAssemblyLevel(assembly_level);
+   off_diagonal_component.AddDomainIntegrator(
+      new ElasticityComponentIntegrator(*parent, 0, 1));
+   off_diagonal_component.Assemble();
+
+   Vector input(vector_fes.GetVSize());
+   Vector scalar_input(scalar_fes.GetVSize());
+   FillVector(input, 3);
+   FillVector(scalar_input, 5);
+
+   for (int update = 0; update < 5; ++update)
+   {
+      CAPTURE(update);
+      if (update == 1 || update == 3) { lambda_values += 0.41; }
+      if (update == 2 || update == 3) { mu_values *= 1.3; }
+
+      if (parent_first) { parent_form.Assemble(); }
+      diagonal_component.Assemble();
+      off_diagonal_component.Assemble();
+      if (!parent_first) { parent_form.Assemble(); }
+
+      BilinearForm full_form(&vector_fes);
+      auto *reference = new ElasticityIntegrator(lambda, mu);
+      reference->SetIntRule(&rule);
+      full_form.AddDomainIntegrator(reference);
+      full_form.Assemble();
+      full_form.Finalize();
+
+      Vector actual(vector_fes.GetVSize());
+      Vector expected(vector_fes.GetVSize());
+      parent_form.AssembleDiagonal(actual);
+      full_form.SpMat().GetDiag(expected);
+      RequireClose(actual, expected);
+
+      full_form.Mult(input, expected);
+      parent_form.Mult(input, actual);
+      RequireClose(actual, expected);
+      parent_form.MultTranspose(input, actual);
+      RequireClose(actual, expected);
+
+      RequireBlockAction(diagonal_component, full_form, scalar_input,
+                         vector_fes, 0, 0);
+      RequireBlockAction(off_diagonal_component, full_form, scalar_input,
+                         vector_fes, 0, 1);
+   }
+}
+
 TEST_CASE("Elasticity component EA", "[PartialAssembly][ElasticityPA][GPU]")
 {
    const int dim = GENERATE(2, 3);

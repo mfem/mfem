@@ -53,7 +53,11 @@ void VerifyElasticityPASpace(const FiniteElementSpace &fes,
 bool SameQuadrature(const QuadratureSpace &qs, const Mesh &mesh,
                     const IntegrationRule &ir)
 {
-   if (qs.GetMesh() != &mesh) { return false; }
+   if (qs.GetMesh() != &mesh ||
+       qs.GetSize() != mesh.GetNE()*ir.GetNPoints())
+   {
+      return false;
+   }
    // An empty partition has no element whose rule can be queried.
    if (mesh.GetNE() == 0) { return true; }
    return &qs.GetIntRule(0) == &ir;
@@ -100,11 +104,11 @@ void ElasticityIntegrator::SetUpQuadratureSpaceAndCoefficients(
 
    Mesh &mesh = *fes.GetMesh();
    // Component QuadratureFunctions keep a raw pointer to this space, so a
-   // refresh replaces it only when the mesh or the rule actually changes.
-   q_vec.reset();
+   // refresh replaces it only when the mesh, rule, or layout changes.
    const bool reuse = q_space && SameQuadrature(*q_space, mesh, *IntRule);
    if (!reuse)
    {
+      q_vec.reset();
       lambda_quad.reset();
       mu_quad.reset();
       q_space = std::make_unique<QuadratureSpace>(mesh, *IntRule);
@@ -125,7 +129,7 @@ void ElasticityIntegrator::EnsureSharedPAData(const FiniteElementSpace &fes)
    const bool same_space = q_space && IntRule != nullptr &&
                            SameQuadrature(*q_space, mesh, *IntRule);
    const int expected =
-      same_space ? (vdim * vdim + 2) * lambda_quad->Size() : -1;
+      same_space ? (vdim * vdim + 2)*mesh.GetNE()*IntRule->GetNPoints() : -1;
    const bool geom_ok =
       same_space && pa_geom_sequence == seq && pa_data.Size() == expected;
 
@@ -135,8 +139,8 @@ void ElasticityIntegrator::EnsureSharedPAData(const FiniteElementSpace &fes)
       CoefficientVector mu_next(*q_space, CoefficientStorage::FULL);
       ProjectCoefficients(lambda_next, mu_next);
       // Same nodes and the same material: the other blocks share pa_data.
-      if (SameValues(*lambda_quad, lambda_next) &&
-          SameValues(*mu_quad, mu_next))
+      if (SameValues(lambda_snapshot, lambda_next) &&
+          SameValues(mu_snapshot, mu_next))
       {
          return;
       }
@@ -153,7 +157,11 @@ void ElasticityIntegrator::EnsureSharedPAData(const FiniteElementSpace &fes)
                                      GeometricFactors::DETERMINANTS);
    internal::ElasticitySetupPAData(vdim, *IntRule, *lambda_quad, *mu_quad,
                                    *geom, pa_data);
-   pa_geom_sequence = seq;
+   lambda_snapshot.UseDevice(true);
+   mu_snapshot.UseDevice(true);
+   lambda_snapshot = *lambda_quad;
+   mu_snapshot = *mu_quad;
+   pa_geom_sequence = mesh.GetNodesSequence();
 }
 
 void ElasticityIntegrator::AssemblePA(const FiniteElementSpace &fes)
