@@ -14,6 +14,7 @@
 
 #include <functional>
 #include <memory>
+#include <utility>
 #include "unit_tests.hpp"
 
 bool launch_all_non_regression_tests = false;
@@ -45,6 +46,121 @@ struct CatchSessionOptions
    // Called after device setup; a nonzero result skips running the session.
    std::function<int()> before_tests;
 };
+
+namespace mfem::internal
+{
+
+using CatchFilterAlternatives = std::vector<std::vector<std::string>>;
+
+static void EscapeCatchNameCommas(std::string &filter)
+{
+   // Catch wraps each name from --input-file in quotes, but still needs
+   // commas within a quoted name to be escaped.
+   if (filter.size() < 2 || filter.front() != '"' || filter.back() != '"')
+   {
+      return;
+   }
+   std::vector<std::size_t> commas;
+   for (std::size_t i = 1; i < filter.size() - 1; ++i)
+   {
+      if (filter[i] == '"') { return; }
+      if (filter[i] == '\\')
+      {
+         if (++i == filter.size() - 1) { return; }
+      }
+      else if (filter[i] == ',') { commas.push_back(i); }
+   }
+   for (auto it = commas.rbegin(); it != commas.rend(); ++it)
+   {
+      filter.insert(*it, 1, '\\');
+   }
+}
+
+static bool SplitCatchFilters(const std::vector<std::string> &filters,
+                              CatchFilterAlternatives &alternatives)
+{
+   const auto &aliases = Catch::ITagAliasRegistry::get();
+   alternatives.emplace_back();
+   for (const auto &filter : filters)
+   {
+      auto arg = Catch::trim(filter);
+      EscapeCatchNameCommas(arg);
+      const auto spec = Catch::parseTestSpec(arg);
+      if (!spec.getInvalidArgs().empty()) { return false; }
+
+      const auto expanded = aliases.expandAliases(arg);
+      auto add_piece = [&](std::string piece)
+      {
+         piece = Catch::trim(piece);
+         const auto last = piece.find_last_not_of('\\');
+         const auto slashes = last == std::string::npos ? piece.size()
+                              : piece.size() - last - 1;
+         if (slashes % 2 != 0) { return false; }
+         // Catch will parse each piece again. Reject a second alias expansion
+         // that could change the alternatives.
+         if (aliases.expandAliases(piece) != piece) { return false; }
+         if (Catch::parseTestSpec(piece).hasFilters())
+         {
+            alternatives.back().push_back(std::move(piece));
+         }
+         return true;
+      };
+
+      std::size_t start = 0;
+      for (std::size_t i = 0; i < expanded.size(); ++i)
+      {
+         if (expanded[i] == '\\')
+         {
+            if (++i == expanded.size()) { return false; }
+         }
+         else if (expanded[i] == ',')
+         {
+            if (!add_piece(expanded.substr(start, i - start))) { return false; }
+            if (!alternatives.back().empty()) { alternatives.emplace_back(); }
+            start = i + 1;
+         }
+      }
+      if (start != 0)
+      {
+         if (!add_piece(expanded.substr(start))) { return false; }
+      }
+      else if (spec.hasFilters())
+      {
+         alternatives.back().push_back(arg);
+      }
+   }
+   if (alternatives.size() > 1 && alternatives.back().empty())
+   {
+      alternatives.pop_back();
+   }
+   return true;
+}
+
+static bool RestrictCatchFilters(std::vector<std::string> &filters,
+                                 const std::vector<std::string> &required)
+{
+   if (required.empty()) { return true; }
+
+   CatchFilterAlternatives selections, restrictions;
+   if (!SplitCatchFilters(filters, selections) ||
+       !SplitCatchFilters(required, restrictions)) { return false; }
+
+   filters.clear();
+   for (const auto &selection : selections)
+   {
+      for (const auto &restriction : restrictions)
+      {
+         if (!filters.empty()) { filters.emplace_back(","); }
+         // Use separate arguments so, for example, a name followed by ~[Tag]
+         // is parsed as a name and an excluded tag.
+         filters.insert(filters.end(), restriction.begin(), restriction.end());
+         filters.insert(filters.end(), selection.begin(), selection.end());
+      }
+   }
+   return true;
+}
+
+} // namespace mfem::internal
 
 static int RunCatchSession(int argc, char *argv[],
                            const std::vector<std::string> &testsOrTags,
@@ -119,17 +235,21 @@ static int RunCatchSession(int argc, char *argv[],
    }
 
    auto cfg = session.configData();
-   cfg.testsOrTags.insert(cfg.testsOrTags.end(), testsOrTags.begin(),
-                          testsOrTags.end());
+   auto required = testsOrTags;
    if (options.enable_parallel)
    {
-      cfg.testsOrTags.push_back(parallel ? "[Parallel]" : "~[Parallel]");
+      required.push_back(parallel ? "[Parallel]" : "~[Parallel]");
    }
    if (device_config != "cpu" && !options.fixed_device)
    {
-      cfg.testsOrTags.push_back("[GPU]");
+      required.push_back("[GPU]");
    }
-   if (mfem_data_dir == "") { cfg.testsOrTags.push_back("~[MFEMData]"); }
+   if (mfem_data_dir.empty()) { required.push_back("~[MFEMData]"); }
+   if (!mfem::internal::RestrictCatchFilters(cfg.testsOrTags, required))
+   {
+      if (root) { std::cerr << "Invalid Catch test filter." << std::endl; }
+      return 1;
+   }
    session.useConfigData(cfg);
 
    if (!verbose_tests && !enable_mfem_out)
@@ -140,7 +260,7 @@ static int RunCatchSession(int argc, char *argv[],
    if (root)
    {
       std::cout << "INFO: Test filter: ";
-      for (std::string &filter : cfg.testsOrTags)
+      for (const auto &filter : cfg.testsOrTags)
       {
          std::cout << filter << " ";
       }

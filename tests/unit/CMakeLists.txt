@@ -232,33 +232,39 @@ add_dependencies(unit_tests copy_miniapps_nurbs_data)
 # The unit tests can be built and run separately from the rest of the tests:
 #   make unit_tests
 #   ctest -R unit_tests [-V]
-set(UNIT_TEST_DEVICES cpu)
-if (MFEM_USE_CUDA OR MFEM_USE_HIP)
-    list(APPEND UNIT_TEST_DEVICES gpu)
-    if (MFEM_USE_RAJA)
-        list(APPEND UNIT_TEST_DEVICES raja-gpu)
-    endif()
-endif()
-if (MFEM_USE_OPENMP)
-  list(APPEND UNIT_TEST_DEVICES omp)
-  if (MFEM_USE_RAJA)
-    # MFEM and RAJA can be built with different OpenMP settings.
+if (MFEM_USE_RAJA)
     include(CMakePushCheckState)
     include(CheckCXXSourceCompiles)
     cmake_push_check_state(RESET)
     set(CMAKE_REQUIRED_LIBRARIES RAJA)
-    check_cxx_source_compiles("
-      #include <RAJA/config.hpp>
-      #ifndef RAJA_ENABLE_OPENMP
-      #error RAJA was built without OpenMP
-      #endif
-      int main() { return 0; }
-      " MFEM_RAJA_USE_OPENMP)
+    foreach(backend CUDA HIP OPENMP)
+        if (MFEM_USE_${backend})
+            # Recheck if the RAJA installation or its configuration changed.
+            unset(MFEM_RAJA_USE_${backend} CACHE)
+            check_cxx_source_compiles("
+              #include <RAJA/config.hpp>
+              #ifndef RAJA_ENABLE_${backend}
+              #error RAJA backend is disabled
+              #endif
+              int main() { return 0; }
+              " MFEM_RAJA_USE_${backend})
+        endif()
+    endforeach()
     cmake_pop_check_state()
-    if (MFEM_RAJA_USE_OPENMP)
-      list(APPEND UNIT_TEST_DEVICES raja-omp)
+endif()
+set(UNIT_TEST_DEVICES cpu)
+if (MFEM_USE_CUDA OR MFEM_USE_HIP)
+    list(APPEND UNIT_TEST_DEVICES gpu)
+    if (MFEM_USE_RAJA AND ((MFEM_USE_CUDA AND MFEM_RAJA_USE_CUDA) OR
+                          (MFEM_USE_HIP AND MFEM_RAJA_USE_HIP)))
+        list(APPEND UNIT_TEST_DEVICES raja-gpu)
     endif()
-  endif()
+endif()
+if (MFEM_USE_OPENMP)
+    list(APPEND UNIT_TEST_DEVICES omp)
+    if (MFEM_USE_RAJA AND MFEM_RAJA_USE_OPENMP)
+        list(APPEND UNIT_TEST_DEVICES raja-omp)
+    endif()
 endif()
 if (MFEM_USE_DOUBLE) # otherwise returns MFEM_SKIP_RETURN_VALUE
     foreach(device IN LISTS UNIT_TEST_DEVICES)

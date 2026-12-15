@@ -161,11 +161,19 @@ unit_tests-test-seq: unit_tests
 
 # Run the same executable with each enabled device backend.
 UNIT_TEST_DEVICES = $(if $(USE_GPU),gpu)
-UNIT_TEST_DEVICES += $(if $(and $(USE_GPU),$(filter YES,$(MFEM_USE_RAJA))),raja-gpu)
+ifeq ($(MFEM_USE_RAJA),YES)
+# Use the backend macros from the RAJA headers on the compiler's include path.
+raja-backend-enabled = $(filter MFEM_RAJA_$1,$(shell \
+   printf '\043include <RAJA/config.hpp>\n\043ifdef RAJA_ENABLE_%s\nMFEM_RAJA_%s\n\043endif\n' $1 $1 \
+   | $(CCC) $(MFEM_FLAGS) -E -x c++ /dev/stdin 2>/dev/null))
+ifneq ($(USE_GPU),)
+RAJA_USE_GPU := $(call raja-backend-enabled,$(if $(USE_HIP),HIP,CUDA))
+UNIT_TEST_DEVICES += $(if $(RAJA_USE_GPU),raja-gpu)
+endif
+endif
 UNIT_TEST_DEVICES += $(if $(filter YES,$(MFEM_USE_OPENMP)),omp)
 ifeq ($(MFEM_USE_OPENMP)$(MFEM_USE_RAJA),YESYES)
-# Inspect RAJA's own configuration rather than assuming it matches MFEM's.
-RAJA_USE_OPENMP := $(filter YES,$(shell printf '\043include <RAJA/config.hpp>\n\043ifdef RAJA_ENABLE_OPENMP\nYES\n\043endif\n' | $(CCC) $(MFEM_FLAGS) -E -x c++ - 2>/dev/null))
+RAJA_USE_OPENMP := $(call raja-backend-enabled,OPENMP)
 UNIT_TEST_DEVICES += $(if $(RAJA_USE_OPENMP),raja-omp)
 endif
 test-par-NO: $(UNIT_TEST_DEVICES:%=unit_tests-test-seq-%)
