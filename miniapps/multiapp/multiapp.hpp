@@ -26,199 +26,10 @@ class DualGraph;
 struct GraphOperation;
 
 
-// Temporary MultiOperator class for block operators management
-// Will be replaced with BlockOperator with updated functionality
-class MultiOperator : public Operator
-{
-protected:
-    Array2D<Operator*> ops;
-    Array2D<bool> own_op;
-    int nrow = 0, ncol = 0; // Number of row and column blocks in the operator
-public:
-    MultiOperator(int nr, int nc) : Operator(nr,nc) { SetSize(nr, nc); }
-    int NumRowBlocks() const { return nrow; }
-    int NumColBlocks() const { return ncol; }
-    Operator& GetBlock(int i, int j) const { return *ops(i, j); }
-    bool IsZeroBlock(int i, int j) const { return ops(i, j) == nullptr; }
-    void SetBlock(int i, int j, Operator* op, bool own = false) { ops(i, j) = op; own_op(i, j) = own; }
-    void SetOwnership(bool own){ own_op = own; }
-    void SetSize(int nr, int nc) {
-        nrow = nr; ncol = nc; ops.SetSize(nr, nc); own_op.SetSize(nr, nc);
-        own_op = false; ops = nullptr;
-    }
-    void Mult(const Vector &x, Vector &y) const override { MFEM_ABORT("MultiOperator::Mult not implemented."); }
-    void DeleteAll()
-    {
-        for (int i = 0; i < nrow; i++)
-        {
-            for (int j = 0; j < ncol; j++)
-            {
-                if (own_op(i, j)) { delete ops(i, j); }
-                ops(i, j) = nullptr;
-                own_op(i, j) = false;
-            }
-        }
-        nrow = 0; ncol = 0;
-        ops.SetSize(0, 0);
-        own_op.SetSize(0, 0);
-    }
-    ~MultiOperator() { DeleteAll(); }
-};
-
-
-namespace MatrixAlgebra
-{
-inline SparseMatrix *MatMult(const SparseMatrix *A, const SparseMatrix *B)
-{ return Mult(*A, *B); }
-inline SparseMatrix *MatAdd(const SparseMatrix *A, const SparseMatrix *B)
-{ return Add(*A, *B); } // Potentially B.Add(1.0, A) but must have same sparsity pattern
-inline SparseMatrix *MatCopy(const SparseMatrix *A)
-{ return new SparseMatrix(*A); }
-inline SparseMatrix *IdentityMatrix(int n)
-{
-    auto *I = new SparseMatrix(n);
-    for (int i = 0; i < n; i++) { I->Add(i, i, 1.0); }
-    I->Finalize();
-    return I;
-}
-#ifdef MFEM_USE_MPI
-inline HypreParMatrix *MatMult(const HypreParMatrix *A, const HypreParMatrix *B)
-{ return ParMult(A, B, true); }
-inline HypreParMatrix *MatAdd(const HypreParMatrix *A, const HypreParMatrix *B)
-{ return ParAdd(A, B); } // Potentially B.Add(1.0, A) but must have same sparsity pattern
-inline HypreParMatrix *MatCopy(const HypreParMatrix *A)
-{ return new HypreParMatrix(*A); }
-#endif
-
-/// TODO: Update to replace MultiOperator with (updated) BlockOperator
-inline bool IsSameType(const MultiOperator &A)
-{
-    const int nrow = A.NumRowBlocks(), ncol = A.NumColBlocks();
-    MFEM_ASSERT(nrow > 0 && ncol > 0, "MultiOperator has no blocks.");
-    Operator::Type type = A.GetBlock(0, 0).GetType();
-    for (int i = 0; i < nrow; i++)
-    {
-        for (int j = 0; j < ncol; j++)
-        {
-            if (A.IsZeroBlock(i, j)) { continue; }
-            const Operator *op = &A.GetBlock(i, j);
-            if (op->GetType() != type)
-            {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-/// Returns sum_k c_ik c_kj A(i,k) B(k,j) as a new MatType (nullptr if all zero).
-/// Nonzero blocks must be of type MatType or IdentityOperator; an identity factor
-/// yields a deep copy of the other factor.
-/// TODO: Update to replace MultiOperator with (updated) BlockOperator
-template <typename MatType>
-MatType *BlockInnerProduct(const MultiOperator &A, const MultiOperator &B,
-                           int arow, int bcol)
-{
-    MatType *sum = nullptr;
-    const int i = arow, j = bcol;
-    for (int k = 0; k < A.NumColBlocks(); k++)
-    {
-        if (A.IsZeroBlock(i, k) || B.IsZeroBlock(k, j)) { continue; }
-
-        const Operator &opa = A.GetBlock(i, k), &opb = B.GetBlock(k, j);
-        const bool ida = dynamic_cast<const IdentityOperator*>(&opa); // Check opa->GetType() == Operator::IDENTITY
-        const bool idb = dynamic_cast<const IdentityOperator*>(&opb); // Check opb->GetType() == Operator::IDENTITY
-        auto *a = dynamic_cast<const MatType*>(&opa); // Use static_cast from template type
-        auto *b = dynamic_cast<const MatType*>(&opb); // Use static_cast from template type
-
-        MFEM_VERIFY((a || ida) && (b || idb),
-                    "Blocks A(" << i << "," << k << ") and B(" << k << "," << j
-                    << ") must be IdentityOperators or of the same matrix type.");
-        MFEM_VERIFY(opa.Width() == opb.Height(), "Block size mismatch in A("
-                    << i << "," << k << ") * B(" << k << "," << j << ").");
-
-        MatType *prod = nullptr;
-        if (ida && idb)
-        {
-            if constexpr (std::is_same_v<MatType, SparseMatrix>)
-            {
-                prod = IdentityMatrix(opa.Height());
-                // Alternatively, we could do something like sum.AddDiag(1.0);
-            }
-            else
-            {
-                MFEM_ABORT("Product of two identity blocks requires SparseMatrix.");
-            }
-        }
-        else if (ida) { prod = MatCopy(b); }
-        else if (idb) { prod = MatCopy(a); }
-        else { prod = MatMult(a, b); }
-
-        // *prod *= (A.GetBlockCoef(i, k) * B.GetBlockCoef(k, j)); // for BlockOperator
-        if (sum)
-        {
-            MatType *tmp = MatAdd(sum, prod);
-            delete sum;
-            delete prod;
-            sum = tmp;
-        }
-        else { sum = prod; }
-    }
-    return sum;
-}
-
-/// @brief Computes C = A * B for BlockOperators whose blocks are SparseMatrix
-/// or HypreParMatrix. it takes ownership of the new blocks.
-/// TODO: Update to replace MultiOperator with (updated) BlockOperator
-inline void MatrixMultiply(const MultiOperator &A, const MultiOperator &B,
-                           MultiOperator &C)
-{
-    MFEM_VERIFY(A.NumColBlocks() == B.NumRowBlocks(),
-                "Block dimension mismatch: A has " << A.NumColBlocks()
-                << " column blocks, B has " << B.NumRowBlocks() << " row blocks.");
-    MFEM_VERIFY(A.Width() == B.Height(),
-                "Column offsets of A do not match row offsets of B.");
-    MFEM_VERIFY((IsSameType(A) && IsSameType(B)),
-                "Blocks of A and B must be of the same type (SparseMatrix or HypreParMatrix).");
-
-    C.SetSize(A.NumRowBlocks(), B.NumColBlocks());
-    C.SetOwnership(true); // C takes ownership of the new blocks
-    for (int i = 0; i < A.NumRowBlocks(); i++)
-    {
-        for (int j = 0; j < B.NumColBlocks(); j++)
-        {
-            // Block type comes from the first non-identity factor (sparse if all are identity)
-            const Operator *first = nullptr;
-            bool has_product = false;
-            for (int k = 0; k < A.NumColBlocks() && !first; k++)
-            {
-                if (A.IsZeroBlock(i, k) || B.IsZeroBlock(k, j)) { continue; }
-                has_product = true;
-                const Operator *a = &A.GetBlock(i, k), *b = &B.GetBlock(k, j);
-                if (!dynamic_cast<const IdentityOperator*>(a)) { first = a; }
-                else if (!dynamic_cast<const IdentityOperator*>(b)) { first = b; }
-            }
-            if (!has_product) { continue; } // Zero block in C
-
-            if (!first || dynamic_cast<const SparseMatrix*>(first))
-            {
-                C.SetBlock(i, j, BlockInnerProduct<SparseMatrix>(A, B, i, j));
-            }
-#ifdef MFEM_USE_MPI
-            else if (dynamic_cast<const HypreParMatrix*>(first))
-            {
-                C.SetBlock(i, j, BlockInnerProduct<HypreParMatrix>(A, B, i, j));
-            }
-#endif
-            else
-            {
-                MFEM_ABORT("Block A(" << i << ",*) is neither a SparseMatrix nor a HypreParMatrix.");
-            }
-        }
-    }
-}
-
-}
+/// Block matrix-matrix multiplication for Array2D of SparseMatrix and HypreParMatrix objects
+/// TODO: Check whether block is identity and handles it accordingly during multiplication
+void Mult(const Array2D<SparseMatrix*> &A, const Array2D<SparseMatrix*> &B, Array2D<SparseMatrix*> &C);
+void Mult(const Array2D<HypreParMatrix*> &A, const Array2D<HypreParMatrix*> &B, Array2D<HypreParMatrix*> &C);
 
 
 // TODO: Should move these to a util namespace or a util file. 
@@ -349,6 +160,12 @@ public:
     virtual StateType* MakeNew() const
     { MFEM_ABORT("MakeNew is not implemented in base class."); }
 
+    void GetIdentity(SparseMatrix* &op)
+    { MFEM_ABORT("GetIdentity is not implemented in base class."); }
+
+    void GetIdentity(HypreParMatrix* &op)
+    { MFEM_ABORT("GetIdentity is not implemented in base class."); }
+
     virtual ~Field() = default;
 };
 
@@ -366,7 +183,7 @@ public:
 
     ///@brief Constructor for a Field of type Type with optional ID
     VectorField(const Vector &v, int id_ = -1) : Field(id_),
-                 size(v.Size()), mt(v.GetMemory().GetMemoryType()){ }
+                 size(v.Size()), mt(v.GetMemory().GetMemoryType()) { }
 
     VectorField(int s, MemoryType mtype, int id_ = -1) : Field(id_),
                 size(s), mt(mtype) { }
@@ -383,13 +200,24 @@ public:
 
     /// Allocate a new state with the same type as this state and transfer ownership.
     Vector* MakeNew() const override { return new Vector(size, mt); }
-};
 
+    void GetIdentity(SparseMatrix* &op)
+    {
+        op = new SparseMatrix(size);
+        for (int i = 0; i < size; i++) { op->Add(i, i, 1.0); }
+        op->Finalize();
+    }
+
+    void GetIdentity(HypreParMatrix* &op)
+    { MFEM_ABORT("GetIdentity is not implemented in base class."); }
+
+};
 
 /// @brief Base class representing a graph operation in the computational graph.
 struct GraphOperation
 {
-    using InputType = std::initializer_list<Field*>;
+    // using InputType = std::initializer_list<Field*>;
+    using InputType = Array<Field*>;
     using OutputType = InputType;
     using ExecuteFunc = std::function<void(const MultiVector&, MultiVector&)>;
     using GradFunc = std::function<void(const MultiVector&, const MultiVector&, MultiVector&)>;
@@ -431,16 +259,54 @@ public:
         execute(x, y);
     }
 
-    virtual void Execute(const MultiOperator &x, MultiOperator &y, bool reverse = false) const
-    { MFEM_ABORT("MultiOperator execution not implemented."); }
+    virtual void Execute(const Array2D<SparseMatrix*> &x, Array2D<SparseMatrix*> &y, bool reverse = false) const
+    { MFEM_ABORT("Array2D<SparseMatrix*> execution not implemented."); }
+
+    virtual void Execute(const Array2D<HypreParMatrix*> &x, Array2D<HypreParMatrix*> &y, bool reverse = false) const
+    { MFEM_ABORT("Array2D<HypreParMatrix*> execution not implemented."); }
 
     virtual GraphOperation *GetGradient() const;
+
+    virtual GraphOperation *GetDerivative(int y, int x) const;
 
     Operator &GetOperator() const { return *op; }
 
     virtual ~GraphOperation() // Do NOT delete op, inputs or outputs - they are not owned;
     { }
 };
+
+
+/// @brief A GraphOperation that represents the gradient of another GraphOperation.
+/// Applies the Jacobian and its transpose to the input vectors.
+struct GraphOperationGradient : GraphOperation
+{
+    GraphOperation *primal_op = nullptr;
+    ExecuteFunc execute_transpose;
+    InputType primal_input;
+    mutable MultiVector primal; // Reference to memory in DAG
+
+    GraphOperationGradient(GraphOperation &primal_op, InputType primal_in, InputType in, OutputType out,
+                           GradFunc grad = nullptr, GradFunc grad_transpose = nullptr);
+
+    void Execute(const MultiVector &x, MultiVector &y, bool reverse = false) const override;
+
+    // Compute y = J * x or y = J^T * x depending on the reverse flag
+    // where x and y are now block matrices (Array2D of SparseMatrix* or HypreParMatrix*)
+    void Execute(const Array2D<SparseMatrix*> &x, Array2D<SparseMatrix*> &y,
+                 bool reverse = false) const override
+    { MFEM_ABORT("Array2D<SparseMatrix*> execution not implemented."); }
+
+    void Execute(const Array2D<HypreParMatrix*> &x, Array2D<HypreParMatrix*> &y,
+                 bool reverse = false) const override
+    { MFEM_ABORT("Array2D<HypreParMatrix*> execution not implemented."); }
+
+    void SetPrimal(MultiVector &x) override;
+
+    ~GraphOperationGradient() { }
+};
+
+
+
 
 // @brief A GraphOperation that stores the internal state of the operator
 // and allows for state-dependent execution. Can be registered with the DAG
@@ -477,29 +343,6 @@ struct AbstractGraphOperation : GraphOperation
         if(execute) { execute(*aux_data, x, y); }
     }
 };
-
-/// @brief A GraphOperation that represents the gradient of another GraphOperation.
-/// Applies the Jacobian and its transpose to the input vectors.
-struct GraphOperationGradient : GraphOperation
-{
-    ExecuteFunc execute_primal, execute_transpose;
-    GraphOperation *primal_op = nullptr;
-    mutable MultiVector primal; // Reference to memory in DAG
-
-    GraphOperationGradient(GraphOperation &oper);
-
-    void Execute(const MultiVector &x, MultiVector &y, bool reverse = false) const override;
-
-    // Compute y = J * x or y = J^T * x depending on the reverse flag
-    // where x and y are now BlockOperators
-    void Execute(const MultiOperator &x, MultiOperator &y, bool reverse = false) const
-    { MFEM_ABORT("MultiOperator execution not implemented."); }
-
-    void SetPrimal(MultiVector &x) override;
-
-    ~GraphOperationGradient() { }
-};
-
 
 class GraphOperator : public Operator
 {
@@ -633,6 +476,7 @@ protected:
 
     Array<Field*> fields;  ///< List of all fields used in operations (not owned)
     IndexMap id_to_field_index; ///< Map from field ID to index in fields array
+    Array<int> field_usage; ///< Usage count or flags for each field
 
     mutable std::vector<Array<StateType*>> state_memory; ///< Owned: use id->field_index to index into this array
                                                          /// nfields x ngrad (to store primal and daul)
@@ -697,6 +541,19 @@ protected:
         MFEM_ABORT("Function not overridden for this class.")
     }
 
+    inline int FieldIndex(const Field &field) const
+    {
+        const bool has_field = id_to_field_index.Has(field.ID());
+        MFEM_ASSERT(has_field, "Field with ID " << field.ID()
+                    << " is not registered in the DAG.");
+        return id_to_field_index.Get(field.ID());
+    }
+
+    inline bool HasField(const Field &field) const
+    {
+        return id_to_field_index.Has(field.ID());
+    }
+
     // Get state memory to copy and store primal in dual graph
     // Get up to the @a igrad-th gradient of the state for a given field
     virtual void GetState(Field &field, MultiVector &state, int igrad = 0) const
@@ -707,11 +564,7 @@ protected:
         // MFEM_ASSERT(state.NumBlocks() > igrad, "State size " << state.NumBlocks()
         //             << " is less than the requested gradient indices " << igrad);
 
-        bool dag_has_field = id_to_field_index.Has(field.ID());
-        MFEM_ASSERT(dag_has_field, "Field with ID " << field.ID()
-                    << " is not registered in the DAG.");
-
-        int idx = id_to_field_index.Get(field.ID());
+        const int idx = FieldIndex(field);
 
         // For now enforce the two are the same fields, instead of just matching IDs
         MFEM_ASSERT(&field == fields[idx], "Field with ID " << field.ID()
@@ -735,7 +588,7 @@ public:
 
 protected:
     /// Users should use Mult instead of calling Execute directly.
-    virtual void Execute(bool reverse = false, int upto_depth = 0) const;
+    virtual void Execute(const Array<bool> &op_mask, bool reverse = false) const;
 public:
     void Mult(const Vector &x, Vector &y) const override;
     void MultMV(const MultiVector &x, MultiVector &y) const override;
@@ -768,15 +621,18 @@ protected:
     mutable Array2D<Operator*> J_ops; ///< Per-field Jacobian w.r.t. DAG inputs, owned
 public:
     DualGraph(const DAGraph &primal_dag);
-    // ~DualGraph(); // TODO: Implement destructor to delete grad_op and J_ops
+    ~DualGraph();
     void Assemble() override;
     void UpdateState(const MultiVector &x) override;
 
-    // Returns gradient of y = J(x0)*x w.r.t. x (i.e., J(x0))
-    Operator& GetGradientMV(const MultiVector &x) const override;
+    template<typename T>
+    void Assemble(Array2D<T*> &dfdx, bool clear_memory = false);
+
 protected:
-    /// Executes each operation with BlockOperator as input and output.
-    virtual void ExecuteOnOperator(bool reverse = false, int upto_depth = 0) const;
+    void ClearMemory();
+
+    template <typename T>
+    void Execute(const Array<bool> &op_mask, bool reverse = false);
 public:
 
 };

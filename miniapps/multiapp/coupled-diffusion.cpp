@@ -4,6 +4,8 @@
 using namespace mfem;
 using namespace std;
 
+
+//mpirun -n 1 ./coupled-diffusion -cp -gm 1
 struct CaseContext
 {
    int ser_ref = 1;         // Serial mesh refinement
@@ -697,6 +699,7 @@ int main(int argc, char *argv[])
       {
          case 0: pv_prefix = "FD"; break;
          case 1: pv_prefix = "MF"; break;
+         case 2: pv_prefix = "ASMB"; break;
          default: pv_prefix = "Unknown"; break;
       }
 

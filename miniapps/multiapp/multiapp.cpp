@@ -29,27 +29,107 @@ void BlockVectorToMultiVector(BlockVector &bv, MultiVector &mv)
     for (int i = 0; i < nblocks; i++) { mv.MakeRef(i, bv.GetBlock(i)); }
 }
 
-GraphOperation *GraphOperation::GetGradient() const
+void Mult(const Array2D<SparseMatrix*> &A, const Array2D<SparseMatrix*> &B, Array2D<SparseMatrix*> &C)
 {
-    return new GraphOperationGradient(const_cast<GraphOperation&>(*this));
+    int nrow = A.NumRows();
+    int ncol = B.NumCols();
+    int k = A.NumCols();
+
+    MFEM_ASSERT(A.NumCols() == B.NumRows(), "Incompatible block matrix dimensions.");
+    C.SetSize(nrow, ncol);
+    for (int i = 0; i < nrow; i++)
+    {
+        for (int j = 0; j < ncol; j++)
+        {
+            SparseMatrix *sum = nullptr;
+            for (int l = 0; l < k; l++)
+            {
+                if (A(i, l) && B(l, j))
+                {
+                    SparseMatrix *prod = Mult(*A(i, l), *B(l, j));
+                    if (sum)
+                    {
+                        SparseMatrix *tmp = Add(*sum, *prod);
+                        delete sum;
+                        delete prod;
+                        sum = tmp;
+                    }
+                    else
+                    {
+                        sum = prod;
+                    }
+                }
+            }
+            C(i, j) = sum;
+        }
+    }
 }
 
-GraphOperationGradient::GraphOperationGradient(GraphOperation &oper):
-                        GraphOperation(nullptr, {}, {}, oper.grad, oper.grad_transpose),
-                        primal_op(&oper)
+void Mult(const Array2D<HypreParMatrix*> &A, const Array2D<HypreParMatrix*> &B, Array2D<HypreParMatrix*> &C)
 {
-    inputs = oper.inputs;
-    outputs = oper.outputs;
-    execute_primal = oper.execute;
+    int nrow = A.NumRows();
+    int ncol = B.NumCols();
+    int k = A.NumCols();
+    MFEM_ASSERT(A.NumCols() == B.NumRows(), "Incompatible block matrix dimensions.");
+    C.SetSize(nrow, ncol);
+    for (int i = 0; i < nrow; i++)
+    {
+        for (int j = 0; j < ncol; j++)
+        {
+            HypreParMatrix *sum = nullptr;
+            for (int l = 0; l < k; l++)
+            {
+                if (A(i, l) && B(l, j))
+                {
+                    HypreParMatrix *prod = ParMult(A(i, l), B(l, j), true);
+                    if (sum)
+                    {
+                        HypreParMatrix *tmp = ParAdd(sum, prod);
+                        delete sum;
+                        delete prod;
+                        sum = tmp;
+                    }
+                    else
+                    {
+                        sum = prod;
+                    }
+                }
+            }
+            C(i, j) = sum;
+        }
+    }
+}
+
+GraphOperation *GraphOperation::GetGradient() const
+{
+    return new GraphOperationGradient(const_cast<GraphOperation&>(*this), inputs, inputs, outputs,
+                                      grad, grad_transpose);
+}
+
+GraphOperation *GraphOperation::GetDerivative(int y, int x) const
+{
+    auto fy = outputs[y];
+    auto fx = inputs[x];
+    return new GraphOperationGradient(const_cast<GraphOperation&>(*this), inputs,
+                                      Array<Field*>({fx}), Array<Field*>({fy}),
+                                      grad, grad_transpose);
+}
+
+GraphOperationGradient::GraphOperationGradient(GraphOperation &primal_op, InputType primal_in,
+                                               InputType in, OutputType out,
+                                               GradFunc grad, GradFunc grad_transpose) :
+                                               GraphOperation(nullptr, in, out, nullptr, nullptr),
+                                               primal_op(&primal_op), primal_input(primal_in)
+{
     if(grad)
     {
         execute = [func = grad, &x0 = primal](const MultiVector &x, MultiVector &y)
-                                             { func(x0, x, y); };
+                  { func(x0, x, y); };
     }
     else
     {
         execute = [&J = op](const MultiVector &x, MultiVector &y)
-                           { J->MultMV(x, y); };
+                  { J->MultMV(x, y); };
     }
     if(grad_transpose)
     {
@@ -59,13 +139,16 @@ GraphOperationGradient::GraphOperationGradient(GraphOperation &oper):
     else
     {
         execute_transpose = [&J = op](const MultiVector &x, MultiVector &y)
-                                     { J->MultTransposeMV(x, y); };
+                              { J->MultTransposeMV(x, y); };
     }
 }
 
 void GraphOperationGradient::SetPrimal(MultiVector &x)
 {
     int n = x.NumBlocks();
+    int nprimal = primal_input.Size();
+    MFEM_VERIFY(n == nprimal, "Mismatch in number of blocks and primal input size.");
+
     primal.SetNumBlocks(n);
     for(int i = 0; i < n; i++)
     {
@@ -81,7 +164,6 @@ void GraphOperationGradient::Execute(const MultiVector &x, MultiVector &y, bool 
 {
     return (reverse) ? execute_transpose(x, y): execute(x, y);
 }
-
 
 void GraphOperator::RegisterFields(std::initializer_list<Field*> inputs,
                                std::initializer_list<Field*> outputs,
@@ -104,7 +186,8 @@ void GraphOperator::RegisterFields(std::initializer_list<Field*> inputs,
     else if(tape->IsRecording()) // All tapes are the same and recording is active
     {
         // Register the operation on the tape
-        auto op = new GraphOperation(*this, inputs, outputs, execute, grad, grad_transpose);
+        // auto op = new GraphOperation(*this, inputs, outputs, execute, grad, grad_transpose); // TODO: Possibly remove
+        auto op = new GraphOperation(*this, Array<Field*>(inputs), Array<Field*>(outputs), execute, grad, grad_transpose);
         tape->RegisterOperation(op);
     }
     else
@@ -240,7 +323,7 @@ void DAGraph::Assemble()
     const int igrad = GetGradientOrder();
     for (auto &f : fields)
     {
-        const int idx = id_to_field_index.Get(f->ID());
+        const int idx = FieldIndex(*f);
         auto &fmem = state_memory[idx];
         MFEM_ASSERT(!fmem.IsEmpty(), "State memory not allocated for field with ID " << f->ID());
         MFEM_ASSERT(fmem.Size() > igrad, "Field " << f->Name() << " (ID: " << f->ID()
@@ -304,9 +387,17 @@ void DAGraph::Sort()
         op_owned.Permute(sorted_indices); // Ownership not used
     }
 
+    field_usage.SetSize(fields.Size());
+    field_usage = 0;
     for(int i=0; i < nop; i++)
     {
         auto op = operations[i];
+        // Count usage for input fields
+        for(auto *f : op->inputs)
+        {
+            int idx = FieldIndex(*f);
+            field_usage[idx]++;
+        }
         for(auto *f : op->outputs)
         {
             id_to_op_index.Register(f->ID(), i);
@@ -357,7 +448,9 @@ void DAGraph::Watch(std::initializer_list<Field*> fields_list)
     // Clear the operation for the new recording
     Reset();
 
-    dag_op = new GraphOperation(*this, fields_list, {});
+    // dag_op = new GraphOperation(*this, fields_list, {}); // TODO: Possibly remove
+    Array<Field*> empty;
+    dag_op = new GraphOperation(*this, Array<Field*>(fields_list), empty);
 
     // Set the tape for each watched field
     for(auto &f : dag_op->inputs) { f->SetTape(this); }
@@ -375,7 +468,7 @@ void DAGraph::AddOperation(GraphOperation *op)
     {
         for (auto & f : inout)
         {
-            if(!id_to_field_index.Has(f->ID()))
+            if(!HasField(*f))
             {
                 fields.push_back(f);
                 id_to_field_index.Register(f->ID(), fields.Size() - 1);
@@ -412,7 +505,7 @@ void DAGraph::RegisterOperation(GraphOperation *op)
         }
         for(auto &f : op->outputs)
         {   // Check if output is already registered in the DAG
-            bool has_output = id_to_field_index.Has(f->ID());
+            const bool has_output = HasField(*f);
             if(has_output)
             {
                 MFEM_ABORT("Output field " << f->Name() << " (ID: " << f->ID()
@@ -442,7 +535,7 @@ void DAGraph::StopRecording(std::initializer_list<Field*> outputs_list)
     // by checking if the fields are registered
     for(auto &f : outputs_list)
     {
-        if(!id_to_field_index.Has(f->ID()))
+        if(!HasField(*f))
         {
             MFEM_ABORT("Output field " << f->Name() << " (ID: " << f->ID()
                         << ") is not registered in the DAG.");
@@ -504,22 +597,22 @@ void DAGraph::MultMV(const MultiVector &x, MultiVector &y) const
     const int igrad = GetGradientOrder();
     for (auto &f : inputs)
     {
-        int idx = id_to_field_index.Get(f->ID());
+        const int idx = FieldIndex(*f);
         auto &fmem = state_memory[idx];
         if(fmem[igrad] != nullptr) { delete fmem[igrad]; } // Delete existing memory if any
         fmem[igrad] = const_cast<StateType*>(&x[iin++]); // Point dag's memory to inputs
     }
     for (auto &f : outputs)
     {
-        const int idx = id_to_field_index.Get(f->ID());
+        const int idx = FieldIndex(*f);
         auto &fmem = state_memory[idx];
         if(fmem[igrad] != nullptr) { delete fmem[igrad]; } // Delete existing memory if any
         fmem[igrad] = &y[iout++]; // Point dag's memory to outputs
     }
 
     const bool reverse = false;
-    const int upto_depth = 0;
-    Execute(reverse, upto_depth); // Execute the DAG with the current state memory
+    Array<bool> empty_mask;
+    Execute(empty_mask, reverse); // Execute the DAG with the current state memory
 
     // Resetting the state memory for the current
     // gradient order to nullptr after execution
@@ -527,7 +620,7 @@ void DAGraph::MultMV(const MultiVector &x, MultiVector &y) const
     {
         for (auto & f : inout)
         {
-            const int idx = id_to_field_index.Get(f->ID());
+            const int idx = FieldIndex(*f);
             state_memory[idx][igrad] = nullptr; // Reset to nullptr after deletion
         }
     }
@@ -572,22 +665,22 @@ void DAGraph::MultTransposeMV(const MultiVector &x, MultiVector &y) const
     const int igrad = GetGradientOrder();
     for (auto &f : inputs) // TODO: Should this be 'outputs' for reverse-mode?
     {
-        int idx = id_to_field_index.Get(f->ID());
+        const int idx = FieldIndex(*f);
         auto &fmem = state_memory[idx];
         if(fmem[igrad] != nullptr) { delete fmem[igrad]; } // Delete existing memory if any
         fmem[igrad] = const_cast<StateType*>(&x[iin++]); // Point dag's memory to inputs
     }
     for (auto &f : outputs) // TODO: Should this be 'inputs' for reverse-mode?
     {
-        const int idx = id_to_field_index.Get(f->ID());
+        const int idx = FieldIndex(*f);
         auto &fmem = state_memory[idx];
         if(fmem[igrad] != nullptr) { delete fmem[igrad]; } // Delete existing memory if any
         fmem[igrad] = &y[iout++]; // Point dag's memory to outputs
     }
 
     const bool reverse = true;
-    const int upto_depth = 0;
-    Execute(reverse, upto_depth); // Call the reverse execution for the DAG
+    Array<bool> empty_mask;
+    Execute(empty_mask, reverse); // Call the reverse execution for the DAG
 
     // Resetting the state memory for the current
     // gradient order to nullptr after execution
@@ -595,13 +688,13 @@ void DAGraph::MultTransposeMV(const MultiVector &x, MultiVector &y) const
     {
         for (auto & f : inout)
         {
-            const int idx = id_to_field_index.Get(f->ID());
+            const int idx = FieldIndex(*f);
             state_memory[idx][igrad] = nullptr; // Reset to nullptr after deletion
         }
     }
 }
 
-void DAGraph::Execute(bool reverse, int upto_depth) const
+void DAGraph::Execute(const Array<bool> &op_mask, bool reverse) const
 {
     MFEM_ASSERT(is_sorted, "Graph is not sorted. Please call Sort().");
 
@@ -616,9 +709,11 @@ void DAGraph::Execute(bool reverse, int upto_depth) const
     auto fetch_io = reverse ? [](GraphOperation *op){ return std::make_tuple(op->outputs, op->inputs); }:
                               [](GraphOperation *op){ return std::make_tuple(op->inputs, op->outputs); };
 
+    bool use_op_mask = op_mask.Size() == operations.Size();
     for(int iop = istart; iop != iend; iop += istep)
     {
-        if(op_depth[iop] < upto_depth) { break; } // Stop if depth exceeds upto_depth
+        // if(op_depth[iop] < upto_depth) { break; } // Stop if depth exceeds upto_depth
+        if(use_op_mask && !op_mask[iop]) { continue; } // Skip operation if masked
 
         auto op = operations[iop];
         auto [isz, osz] = op->Sizes();
@@ -628,13 +723,13 @@ void DAGraph::Execute(bool reverse, int upto_depth) const
         int iin = 0, iout = 0;
         for (auto &f : inputs)
         {
-            const int idx = id_to_field_index.Get(f->ID());
+            const int idx = FieldIndex(*f);
             xmv.MakeRef(iin++,*state_memory[idx][igrad]);
         }
 
         for (auto &f : outputs)
         {
-            const int idx = id_to_field_index.Get(f->ID());
+            const int idx = FieldIndex(*f);
             ymv.MakeRef(iout++,*state_memory[idx][igrad]);
         }
 
@@ -706,6 +801,11 @@ DualGraph::DualGraph(const DAGraph &primal) : DAGraph(primal.Size()),
     dag_op->outputs = outputs;
 }
 
+DualGraph::~DualGraph()
+{
+    ClearMemory();
+}
+
 void DualGraph::Assemble()
 {
     // For now, insert operations as gradients of the primal operations
@@ -737,10 +837,7 @@ void DualGraph::UpdateState(const MultiVector &x)
     int iin = 0, iout = 0;
     for (auto &f : inputs)
     {
-        bool has_state = id_to_field_index.Has(f->ID());
-        MFEM_ASSERT(has_state, "Field with ID " << f->ID() << " is not registered in the DAG.");
-
-        int idx = id_to_field_index.Get(f->ID());
+        const int idx = FieldIndex(*f);
         f->MakeCopy(&x[iin++], state_memory[idx][ipgrad]);
         if(ipgrad > 0)
         {   // Get up to ipgrad-1 gradient of the state for input field
@@ -763,13 +860,13 @@ void DualGraph::UpdateState(const MultiVector &x)
         iin = 0; iout = 0;
         for (auto &f : pop->inputs)
         {
-            const int idx = id_to_field_index.Get(f->ID());
+            const int idx = FieldIndex(*f);
             xmv.MakeRef(iin++,*state_memory[idx][ipgrad]);
         }
 
         for (auto &f : pop->outputs)
         {
-            const int idx = id_to_field_index.Get(f->ID());
+            const int idx = FieldIndex(*f);
             ymv.MakeRef(iout++,*state_memory[idx][ipgrad]);
 
             if(ipgrad > 0) //Also store the intermediate and final outputs
@@ -790,22 +887,77 @@ void DualGraph::UpdateState(const MultiVector &x)
     }
 }
 
-Operator& DualGraph::GetGradientMV(const MultiVector &unused) const
+template <typename T>
+void DualGraph::Execute(const Array<bool> &op_mask, bool reverse)
+{
+    // Determine the iteration order for the operations based on the reverse flag.
+    auto [istart, iend, istep] = reverse ? std::make_tuple(operations.Size() - 1, -1, -1) :
+                                           std::make_tuple(0, operations.Size(), 1);
+
+    // Determine the order of input and output fields based on the reverse flag.
+    auto fetch_io = reverse ? [](GraphOperation *op){ return std::make_tuple(op->outputs, op->inputs); }:
+                              [](GraphOperation *op){ return std::make_tuple(op->inputs, op->outputs); };
+
+    Array2D<T*> xb, yb;
+    const int ncol = J_ops.NumCols(); // input or outputs depending on the reverse flag
+    bool use_op_mask = (op_mask.Size() == operations.Size());
+
+    for(int iop = istart; iop != iend; iop += istep)
+    {
+        if(use_op_mask && !op_mask[iop]) { continue; }
+
+        auto op = operations[iop];
+        auto [inputs, outputs] = fetch_io(op);
+        const int isz = inputs.Size();
+        const int osz = outputs.Size();
+        xb.SetSize(isz, ncol);
+        yb.SetSize(osz, ncol);
+        xb = nullptr;
+        yb = nullptr;
+
+        int iin = 0, iout = 0;
+        for (auto &f : inputs)
+        {
+            const int idx = FieldIndex(*f);
+            for (int icol = 0; icol < ncol; icol++)
+            {
+                if(J_ops(idx,icol))
+                {
+                    xb(iin, icol) = static_cast<T*>(J_ops(idx,icol));
+                }
+            }
+            iin++;
+        }
+
+        op->Execute(xb, yb, reverse); // J * xb = yb
+
+        for (auto &f : outputs)
+        {
+            const int idx = FieldIndex(*f);
+            for (int icol = 0; icol < ncol; icol++)
+            {
+                if(J_ops(idx,icol)) // probably safer
+                {
+                    delete J_ops(idx,icol);
+                    J_ops(idx,icol) = nullptr;
+                }
+                J_ops(idx,icol) = yb(iout,icol) ? yb(iout,icol) : nullptr;
+            }
+            iout++;
+        }
+    }
+}
+
+template<typename T>
+void DualGraph::Assemble(Array2D<T*> &dfdx, bool clear_memory)
 {
     auto inputs = dag_op->inputs;
     auto outputs = dag_op->outputs;
     const int nin = inputs.Size(), nout = outputs.Size();
-    const bool reverse = (nout > nin) ? false : true; // Forward vs. Reverse-Mode
+    const bool reverse = (nout >= nin) ? false : true; // Forward vs. Reverse-Mode
 
-    MultiOperator* dfdx = nullptr;
-    if(grad_op)
-    {
-        dfdx = dynamic_cast<MultiOperator*>(grad_op);
-    }
-    else
-    {
-        dfdx = new MultiOperator(nout, nin);
-    }
+    dfdx.SetSize(nout, nin);
+    dfdx = nullptr;
 
     if(reverse)
     {
@@ -821,102 +973,69 @@ Operator& DualGraph::GetGradientMV(const MultiVector &unused) const
         int i = 0;
         for (auto &f : inputs)
         {
-            const int idx = id_to_field_index.Get(f->ID());
-            J_ops(idx,i++) = new IdentityOperator(0);
+            const int idx = FieldIndex(*f);
+            T* identity = nullptr;
+            f->GetIdentity(identity);
+            J_ops(idx,i++) = identity;
         }
 
         // Propagate through the adjoint DAG to compute the Jacobian blocks
-        ExecuteOnOperator(false);
+        Array<bool> empty_mask;
+        DualGraph::Execute<T>(empty_mask, reverse);
 
         // Extract the Jacobian blocks into dfdx
         i = 0;
         for(auto &f : outputs)
         {
-            const int idx = id_to_field_index.Get(f->ID());
+            const int idx = FieldIndex(*f);
             for(int j = 0; j < nin; j++)
             {
                 if(J_ops(idx,j))
                 {
-                    dfdx->SetBlock(i, j, J_ops(idx,j));
+                    dfdx(i, j) = static_cast<T*>(J_ops(idx,j));
                     J_ops(idx,j) = nullptr; // Clear the reference since ownership is transferred to dfdx
                 }
             }
             i++;
         }
-    }
 
-    dfdx->SetOwnership(true); // Transfer from J_ops to dfdx and free J_ops
-    grad_op = dfdx;
-    return *grad_op;
-}
-
-void DualGraph::ExecuteOnOperator(bool reverse, int upto_depth) const
-{
-    // Determine the iteration order for the operations based on the reverse flag.
-    auto [istart, iend, istep] = reverse ? std::make_tuple(operations.Size() - 1, -1, -1) :
-                                           std::make_tuple(0, operations.Size(), 1);
-
-    // Determine the order of input and output fields based on the reverse flag.
-    auto fetch_io = reverse ? [](GraphOperation *op){ return std::make_tuple(op->outputs, op->inputs); }:
-                              [](GraphOperation *op){ return std::make_tuple(op->inputs, op->outputs); };
-
-    MultiOperator* xb = nullptr, *yb = nullptr;
-    const int ncol = J_ops.NumCols(); // input or outputs depending on the reverse flag
-
-    for(int iop = istart; iop != iend; iop += istep)
-    {
-        if(op_depth[iop] < upto_depth) { break; } // Stop if depth exceeds upto_depth
-
-        auto op = operations[iop];
-        auto [inputs, outputs] = fetch_io(op);
-        const int isz = inputs.Size();
-        const int osz = outputs.Size();
-        xb = new MultiOperator(isz, ncol);
-        yb = new MultiOperator(osz, ncol);
-        xb->SetOwnership(false); // The blocks are owned by J_ops, not xb
-
-        int iin = 0, iout = 0;
+        // Clear input allocated input identity matrices
+        i = 0;
         for (auto &f : inputs)
         {
-            const int idx = id_to_field_index.Get(f->ID());
-            for (int icol = 0; icol < ncol; icol++)
-            {
-                if(J_ops(idx,icol))
-                {
-                    xb->SetBlock(iin, icol, J_ops(idx,icol));
-                }
-            }
-            iin++;
+            const int idx = FieldIndex(*f);
+            delete J_ops(idx,i++);
+            J_ops(idx,i-1) = nullptr;
         }
+    }
 
-        op->Execute(*xb, *yb, reverse); // J * xb = yb
-
-        for (auto &f : outputs)
-        {
-            const int idx = id_to_field_index.Get(f->ID());
-            for (int icol = 0; icol < ncol; icol++)
-            {
-                if(J_ops(idx,icol)) // probably safer
-                {
-                    delete J_ops(idx,icol);
-                    J_ops(idx,icol) = nullptr;
-                }
-                if(!yb->IsZeroBlock(iout,icol))
-                {
-                    J_ops(idx,icol) = &yb->GetBlock(iout, icol); // TODO: Update to return pointer not reference
-                }
-                else
-                {
-                    J_ops(idx,icol) = nullptr;
-                }
-            }
-            iout++;
-        }
-        yb->SetOwnership(false); // Transfer ownership of blocks to J_ops
-        delete xb;
-        delete yb;
+    if(clear_memory)
+    {
+        DualGraph::ClearMemory();
     }
 }
 
+template void DualGraph::Execute<SparseMatrix>(const Array<bool> &op_mask, bool reverse);
+template void DualGraph::Execute<HypreParMatrix>(const Array<bool> &op_mask, bool reverse);
+template void DualGraph::Assemble<SparseMatrix>(Array2D<SparseMatrix*> &dfdx, bool clear_memory);
+template void DualGraph::Assemble<HypreParMatrix>(Array2D<HypreParMatrix*> &dfdx, bool clear_memory);
+
+
+void DualGraph::ClearMemory()
+{
+    for(int i = 0; i < J_ops.NumRows(); i++)
+    {
+        for(int j = 0; j < J_ops.NumCols(); j++)
+        {
+            if(J_ops(i,j))
+            {
+                delete J_ops(i,j);
+                J_ops(i,j) = nullptr;
+            }
+        }
+    }
+    J_ops.DeleteAll();
+    DAGraph::ClearMemory();
+}
 
 } // namespace mfem
