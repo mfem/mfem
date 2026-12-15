@@ -498,7 +498,7 @@ bool DifferentiableOperator::ZeroActionOutputs(
 void DifferentiableOperator::RunActions(
    const std::shared_ptr<DerivativeOperator> *derivatives, const size_t n,
    const size_t t, const std::vector<std::vector<bool>> &run,
-   const Vector *const *dir, std::vector<Vector *> *const *out)
+   const Vector *const *dir, std::vector<Vector *> *const *outs)
 {
    for (size_t i = 0; i < n; i++)
    {
@@ -509,7 +509,7 @@ void DifferentiableOperator::RunActions(
       {
          if (!run[i][j]) { continue; }
          callbacks.actions[j](k->ev.in_e, dir ? dir[i] : nullptr,
-                              out ? *out[i] : k->ev.out_e, d.qp_caches);
+                              outs ? *outs[i] : k->ev.out_e, d.qp_caches);
       }
    }
 }
