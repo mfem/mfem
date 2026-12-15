@@ -362,7 +362,20 @@ void MomentFittingIntRules::ComputeSurfaceWeights1D(ElementTransformation& Tr)
    const real_t value0 = Eval(Tr, ip0);
    const real_t value1 = Eval(Tr, ip1);
    Tr.SetIntPoint(&ip0);
-   if (value0 * value1 < 0.)
+   const bool root0 = std::abs(value0) <= tol_sign;
+   const bool root1 = std::abs(value1) <= tol_sign;
+   if (root0 && root1)
+   {
+      ir.SetSize(0);
+      return;
+   }
+   // Surface membership at an endpoint is independent of orientation.
+   if (root0 || root1)
+   {
+      intp.x = root0 ? 0. : 1.;
+      intp.weight = 1. / Tr.Weight();
+   }
+   else if (value0 * value1 < 0.)
    {
       Vector point0(Tr.GetSpaceDim());
       Vector point1(Tr.GetSpaceDim());
@@ -379,16 +392,6 @@ void MomentFittingIntRules::ComputeSurfaceWeights1D(ElementTransformation& Tr)
          return;
       }
       Tr.TransformBack(root, intp);
-      intp.weight = 1. / Tr.Weight();
-   }
-   else if (value0 > 0. && value1 <= tol_sign)
-   {
-      intp.x = 1.;
-      intp.weight = 1. / Tr.Weight();
-   }
-   else if (value1 > 0. && value0 <= tol_sign)
-   {
-      intp.x = 0.;
       intp.weight = 1. / Tr.Weight();
    }
    else

@@ -10,7 +10,6 @@
 #include <array>
 #include <cmath>
 #include <limits>
-#include <stdexcept>
 #include <type_traits>
 
 namespace mfem
@@ -218,10 +217,8 @@ template <typename Scalar,
           typename = std::enable_if_t<std::is_floating_point<Scalar>::value>>
 Scalar Checked(Scalar value)
 {
-   if (!std::isfinite(value))
-   {
-      throw std::runtime_error("Nonfinite ALGOIM function evaluation.");
-   }
+   MFEM_VERIFY(std::isfinite(value),
+               "Nonfinite ALGOIM function evaluation.");
    return value;
 }
 
@@ -230,10 +227,7 @@ algoim::Interval<Dimension> Checked(const algoim::Interval<Dimension> &value)
 {
    Checked(value.alpha);
    Checked(value.eps);
-   if (value.eps < 0)
-   {
-      throw std::runtime_error("Negative ALGOIM interval remainder.");
-   }
+   MFEM_VERIFY(value.eps >= 0, "Negative ALGOIM interval remainder.");
    for (int axis = 0; axis < Dimension; ++axis)
    {
       Checked(value.beta(axis));
@@ -325,10 +319,8 @@ struct GeneralFunction
          }
          Vector gradient;
          level_set.EvalGradient(reference, gradient);
-         if (gradient.Size() != Dimension)
-         {
-            throw std::runtime_error("Invalid ALGOIM gradient dimension.");
-         }
+         MFEM_VERIFY(gradient.Size() == Dimension,
+                     "Invalid ALGOIM gradient dimension.");
          for (int axis = 0; axis < Dimension; ++axis)
          {
             result(axis) = gradient(axis) * sign;
@@ -924,29 +916,22 @@ public:
       {
          return report;
       }
-      try
+      if (!domain.NumConstraints())
       {
-         if (!domain.NumConstraints())
-         {
-            rule = IntRules.Get(geometry, order);
-            region = Region::Full;
-         }
-#ifdef MFEM_USE_LAPACKE
-         else if (UsePolynomial(domain))
-         {
-            report = GenerateAlgoimPolynomial(
-                        geometry, domain, order, rule, region);
-         }
-#endif
-         else
-         {
-            report = GenerateAlgoimGeneral(
-                        geometry, domain, order, rule, region);
-         }
+         rule = IntRules.Get(geometry, order);
+         region = Region::Full;
       }
-      catch (const std::exception &error)
+#ifdef MFEM_USE_LAPACKE
+      else if (UsePolynomial(domain))
       {
-         report = {CutQuadratureReport::Status::NumericalFailure, error.what()};
+         report = GenerateAlgoimPolynomial(
+                     geometry, domain, order, rule, region);
+      }
+#endif
+      else
+      {
+         report = GenerateAlgoimGeneral(
+                     geometry, domain, order, rule, region);
       }
       if (report.Succeeded())
       {

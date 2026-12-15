@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <exception>
 #include <limits>
 #include <utility>
 
@@ -224,14 +223,15 @@ int ReferenceLevelSet::GetDim() const
 void PolynomialLevelSet::Set(const FiniteElement &new_element,
                              const Vector &values)
 {
-   Vector copied(values);
    element = nullptr;
    dofs.SetSize(0);
    MFEM_VERIFY(SupportedElement(new_element),
                "Unsupported polynomial finite element.");
-   MFEM_VERIFY(copied.Size() == new_element.GetDof() && FiniteVector(copied),
-               "Invalid level-set dofs.");
-   dofs = copied;
+   MFEM_VERIFY(values.Size() == new_element.GetDof(),
+               "Invalid level-set dof count.");
+   Vector copied(values.Size(), MemoryType::HOST);
+   copied = values.HostRead();
+   dofs = std::move(copied);
    element = &new_element;
 }
 
@@ -431,7 +431,7 @@ CutQuadratureGenerator::CutQuadratureGenerator(
 
 CutQuadratureReport CutQuadratureGenerator::Generate(
    Geometry::Type geometry, const CutDomain &domain, int order,
-   CutQuadrature &output, const IntegrationRule *fixed_points) const try
+   CutQuadrature &output, const IntegrationRule *fixed_points) const
 {
    output.Clear();
    auto report = domain.Validate(geometry);
@@ -560,15 +560,10 @@ CutQuadratureReport CutQuadratureGenerator::Generate(
    }
    return report;
 }
-catch (const std::exception &error)
-{
-   output.Clear();
-   return Failure(CutQuadratureReport::Status::NumericalFailure, error.what());
-}
 
 CutQuadratureReport MapCutQuadrature(
    ElementTransformation &transformation, const CutQuadrature &reference,
-   int requested_data, CutQuadratureMapping &output) try
+   int requested_data, CutQuadratureMapping &output)
 {
    output.Clear();
    const int valid_data = CutQuadratureMapping::PHYSICAL_POINTS |
@@ -666,7 +661,8 @@ CutQuadratureReport MapCutQuadrature(
       real_t scaling = physical_volume;
       if (codimension)
       {
-         const DenseMatrix &normals = reference.conormals(index);
+         DenseMatrix normals;
+         reference.conormals(index, normals);
          DenseMatrix normal_basis, normal_upper;
          real_t normal_measure;
          if (!FactorQR(normals, normal_basis, normal_upper, normal_measure))
@@ -717,11 +713,6 @@ CutQuadratureReport MapCutQuadrature(
       }
    }
    return {};
-}
-catch (const std::exception &error)
-{
-   output.Clear();
-   return Failure(CutQuadratureReport::Status::NumericalFailure, error.what());
 }
 
 #ifndef MFEM_USE_ALGOIM

@@ -321,8 +321,7 @@ struct CutQuadratureMapping
     J and the active conormals must have full column rank; singular cases
     return DegenerateGeometry. Conormals and scaling at zero-weight nodes are
     zero and are not geometric data. Physical positions may still be mapped
-    there. On failure @a output is cleared, never partly usable.
-    Standard exceptions from mapping evaluation return NumericalFailure. */
+    there. On failure @a output is cleared, never partly usable. */
 CutQuadratureReport MapCutQuadrature(ElementTransformation &transformation,
                                      const CutQuadrature &reference,
                                      int requested_data,

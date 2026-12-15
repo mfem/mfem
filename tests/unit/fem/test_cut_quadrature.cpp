@@ -540,47 +540,6 @@ TEST_CASE("Cut generator clears failures and supports simplex conormals",
                                     output).Succeeded());
 }
 
-TEST_CASE("Cut generator reports gradient exceptions and clears outputs",
-          "[CutQuadrature]")
-{
-   TestCutBackend backend;
-   backend.rule.SetSize(2);
-   backend.rule.IntPoint(0).Set2w(0.25, 0.5, 0.5);
-   backend.rule.IntPoint(1).Set2w(0.75, 0.5, 0.5);
-   CutQuadratureGenerator generator(backend);
-   bool throw_gradient = true;
-   FunctionLevelSet level_set(Geometry::SQUARE,
-                              [](const IntegrationPoint &point)
-   {
-      return point.y - 0.5;
-   },
-   [&](const IntegrationPoint &point, Vector &normal)
-   {
-      if (throw_gradient && point.x > 0.5)
-      {
-         throw std::runtime_error("gradient callback failed");
-      }
-      normal = 0.;
-      normal(1) = 1;
-   });
-   const auto domain = CutDomain::Surface(level_set);
-   CutQuadrature output;
-   CutQuadratureReport report;
-   REQUIRE_NOTHROW(report = generator.Generate(Geometry::SQUARE, domain, 2,
-                                               output));
-   REQUIRE(report.status == CutQuadratureReport::Status::NumericalFailure);
-   REQUIRE(report.message == "gradient callback failed");
-   REQUIRE(output.GetNPoints() == 0);
-   REQUIRE(output.rule.GetOrder() == -1);
-   REQUIRE(output.geometry == Geometry::INVALID);
-   REQUIRE(output.region == CutQuadrature::Region::Unknown);
-   REQUIRE(output.conormals.SizeK() == 0);
-
-   throw_gradient = false;
-   REQUIRE(generator.Generate(Geometry::SQUARE, domain, 2, output).Succeeded());
-   REQUIRE(output.GetNPoints() == 2);
-}
-
 TEST_CASE("Cut mapping uses generalized Nanson scaling",
           "[CutQuadrature]")
 {
@@ -1101,15 +1060,9 @@ namespace
 
 struct SineLevelSet
 {
-   bool fail = false;
-
    template <typename Scalar>
    Scalar operator()(const algoim::uvector<Scalar, 2> &point) const
    {
-      if (fail)
-      {
-         throw std::runtime_error("Requested evaluation failure.");
-      }
       using std::sin;
       return point(1) - sin(point(0));
    }
@@ -1174,12 +1127,6 @@ TEST_CASE("General ALGOIM integrates interval-capable analytic functions",
       REQUIRE(generator.Generate(Geometry::SQUARE, surface, 20,
                                  output).status ==
               CutQuadratureReport::Status::Unsupported);
-      REQUIRE(output.GetNPoints() == 0);
-      AlgoimFunctionLevelSet<2, SineLevelSet> failing(SineLevelSet{true});
-      const auto failing_surface = CutDomain::Surface(failing);
-      REQUIRE(generator.Generate(Geometry::SQUARE, failing_surface, 12,
-                                 output).status ==
-              CutQuadratureReport::Status::NumericalFailure);
       REQUIRE(output.GetNPoints() == 0);
       REQUIRE(algoim::Interval<2>::delta(1) == 0.123);
    }
