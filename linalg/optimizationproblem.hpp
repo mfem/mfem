@@ -22,17 +22,9 @@
 namespace mfem
 {
 
-class SparseMatrix;
 class BlockVector;
 class BlockMatrix;
 class BlockOperator;
-#ifdef MFEM_USE_MPI
-class HypreParVector;
-class HypreParMatrix;
-#endif
-#ifdef MFEM_USE_PETSC
-class PetscParMatrix;
-#endif
 
 /** @brief Scalar response function with input split into MultiVector blocks.
 
@@ -41,19 +33,39 @@ class PetscParMatrix;
 
     In parallel, the input blocks and the gradient blocks hold the true dofs
     owned by the calling rank, and Eval() must return the same globally
-    reduced value on every rank. The response does any communication this
-    requires; OptimizationProblem holds no communicator. */
+    reduced value on every rank. A response with a communicator (SetComm())
+    sums its rank-local contributions with GlobalSum(); OptimizationProblem
+    holds no communicator. */
 class ResponseFunction
 {
 private:
    /// Sizes of the input blocks, in response input order.
    Array<int> input_sizes;
+#ifdef MFEM_USE_MPI
+   /// Communicator of GlobalSum(); MPI_COMM_NULL for a serial response.
+   MPI_Comm comm = MPI_COMM_NULL;
+#endif
+protected:
+   /** @brief Return the sum of the rank-local value @a s over the
+       communicator, or @a s itself without one.
+
+       Collective over the communicator. */
+   real_t GlobalSum(real_t s) const;
 public:
    /** @brief Construct a response function.
 
        @param[in] input_sizes  Nonnegative sizes of the input blocks. */
    ResponseFunction(Array<int> input_sizes)
       : input_sizes(std::move(input_sizes)) {}
+
+#ifdef MFEM_USE_MPI
+   /** @brief Construct a response summed over @a comm_.
+
+       @param[in] comm_        Communicator of GlobalSum().
+       @param[in] input_sizes  Nonnegative sizes of the input blocks. */
+   ResponseFunction(MPI_Comm comm_, Array<int> input_sizes)
+      : input_sizes(std::move(input_sizes)), comm(comm_) {}
+#endif
 
    virtual ~ResponseFunction() = default;
 
@@ -84,6 +96,13 @@ public:
 
        @param[in] new_sizes  Nonnegative sizes of the input blocks. */
    void SetSizes(Array<int> new_sizes) { input_sizes = std::move(new_sizes); }
+
+#ifdef MFEM_USE_MPI
+   /// Set the communicator of GlobalSum(); MPI_COMM_NULL for serial.
+   void SetComm(MPI_Comm comm_) { comm = comm_; }
+   /// Return the communicator of GlobalSum(), MPI_COMM_NULL if serial.
+   MPI_Comm GetComm() const { return comm; }
+#endif
 };
 
 /** @brief Adapt a linear Operator to single-block MultiVector inputs.
@@ -247,29 +266,27 @@ class LinearResponse : public ResponseFunction
 private:
    /// Borrowed blocks of the coefficient vector.
    MultiVector c;
-#ifdef MFEM_USE_MPI
-   /// Communicator of the global sum; MPI_COMM_NULL for a serial response.
-   MPI_Comm comm = MPI_COMM_NULL;
-#endif
    /// Gradient operator x -> c.
    std::shared_ptr<Operator> d;
 public:
-   /// Single-field response with coefficient @a c.
-   explicit LinearResponse(const Vector &c);
-   /// One field per block of @a c.
+   /** @name Linear response c^T x.
+
+       @a c is borrowed; a BlockVector or MultiVector gives one field per
+       block. @a comm, if given, is used to reduce sums over the ranks. */
+   ///@{
+   explicit LinearResponse(const Vector &c)
+      : LinearResponse(MultiVector(c)) { }
    explicit LinearResponse(const BlockVector &c);
-   /// One field per block of @a c.
    explicit LinearResponse(const MultiVector &c);
 #ifdef MFEM_USE_MPI
-   /// Single-field response, summed over the communicator of @a c.
-   explicit LinearResponse(const HypreParVector &c);
-   /// Single-field response, summed over @a comm.
-   LinearResponse(MPI_Comm comm, const Vector &c);
-   /// One field per block of @a c, summed over @a comm.
-   LinearResponse(MPI_Comm comm, const BlockVector &c);
-   /// One field per block of @a c, summed over @a comm.
-   LinearResponse(MPI_Comm comm, const MultiVector &c);
+   LinearResponse(MPI_Comm comm, const Vector &c)
+      : LinearResponse(c) { SetComm(comm); }
+   LinearResponse(MPI_Comm comm, const BlockVector &c)
+      : LinearResponse(c) { SetComm(comm); }
+   LinearResponse(MPI_Comm comm, const MultiVector &c)
+      : LinearResponse(c) { SetComm(comm); }
 #endif
+   ///@}
 
    /** @brief Evaluate c^T x.
 
@@ -283,28 +300,25 @@ public:
 
 /** @brief Quadratic response 1/2 z^T A z - b^T z, z = x - y, with symmetric A.
 
-    A single matrix gives a single-field response; a BlockMatrix or
+    A single operator gives a single-field response; a BlockMatrix or
     BlockOperator gives one field per block row, with square diagonal blocks.
+    Any Operator may serve as A or as a block of A; only its Mult() is used.
+    We do not check whether A is a matrix or whether it is symmetric.
     Without @a b, the linear term is zero. The shift y is zero unless set with
     SetShift(). @a A and the blocks of @a b are borrowed and must outlive this
     response, its copies, and its derivative handles.
 
     With a communicator, the blocks hold rank-local true dofs and Eval() sums
-    over all ranks. HypreParMatrix and PetscParMatrix supply their own
-    communicator. */
+    over all ranks. */
 class QuadraticResponse : public ResponseFunction
 {
 private:
    /// Borrowed blocks of the linear term; no blocks if it is zero.
    MultiVector b;
-#ifdef MFEM_USE_MPI
-   /// Communicator of the global sum; MPI_COMM_NULL for a serial response.
-   MPI_Comm comm = MPI_COMM_NULL;
-#endif
    /// Shared input shift y, or null for no shift.
    std::shared_ptr<const MultiVector> shift;
    /// Gradient operator x -> A (x - y) - b; its GetGradientMV() is A.
-   std::shared_ptr<Operator> d;
+   std::shared_ptr<Operator> der;
    /// Shifted input and gradient workspaces for Eval().
    mutable MultiVector z, g;
 
@@ -317,27 +331,37 @@ private:
                      std::vector<const Operator*> blocks,
                      const MultiVector &b);
 public:
-   explicit QuadraticResponse(const SparseMatrix &A);
-   QuadraticResponse(const SparseMatrix &A, const Vector &b);
+   /** @name Quadratic response x^T A x / 2 - b^T x.
+
+       @a A is borrowed; a BlockOperator or BlockMatrix gives one field per
+       block row. @a b, if given, is the linear term, borrowed. @a comm, if
+       given, is used to reduce sums over the ranks. */
+   ///@{
+   explicit QuadraticResponse(const Operator &A)
+      : QuadraticResponse(Array<int>({A.Height()}), {&A}, MultiVector()) { }
+   QuadraticResponse(const Operator &A, const Vector &b)
+      : QuadraticResponse(Array<int>({A.Height()}), {&A}, MultiVector(b)) { }
    explicit QuadraticResponse(const BlockMatrix &A);
    QuadraticResponse(const BlockMatrix &A, const BlockVector &b);
    QuadraticResponse(const BlockMatrix &A, const MultiVector &b);
+   explicit QuadraticResponse(const BlockOperator &A);
+   QuadraticResponse(const BlockOperator &A, const BlockVector &b);
+   QuadraticResponse(const BlockOperator &A, const MultiVector &b);
 #ifdef MFEM_USE_MPI
-   explicit QuadraticResponse(const HypreParMatrix &A);
-   QuadraticResponse(const HypreParMatrix &A, const Vector &b);
-   /// Each block of @a A must be zero or satisfy IsSparseMatrix().
-   QuadraticResponse(MPI_Comm comm, const BlockOperator &A);
-   /// Each block of @a A must be zero or satisfy IsSparseMatrix().
+   QuadraticResponse(MPI_Comm comm, const Operator &A)
+      : QuadraticResponse(A) { SetComm(comm); }
+   QuadraticResponse(MPI_Comm comm, const Operator &A, const Vector &b)
+      : QuadraticResponse(A, b) { SetComm(comm); }
+   QuadraticResponse(MPI_Comm comm, const BlockOperator &A)
+      : QuadraticResponse(A) { SetComm(comm); }
    QuadraticResponse(MPI_Comm comm, const BlockOperator &A,
-                     const BlockVector &b);
-   /// Each block of @a A must be zero or satisfy IsSparseMatrix().
+                     const BlockVector &b)
+      : QuadraticResponse(A, b) { SetComm(comm); }
    QuadraticResponse(MPI_Comm comm, const BlockOperator &A,
-                     const MultiVector &b);
+                     const MultiVector &b)
+      : QuadraticResponse(A, b) { SetComm(comm); }
 #endif
-#ifdef MFEM_USE_PETSC
-   explicit QuadraticResponse(const PetscParMatrix &A);
-   QuadraticResponse(const PetscParMatrix &A, const Vector &b);
-#endif
+   ///@}
 
    /** @brief Share the shift y, or remove it with null.
 
@@ -353,9 +377,6 @@ public:
    /// Copy the shift @a y, one field per block.
    void SetShift(const MultiVector &y);
 
-   /// Return whether @a op is a SparseMatrix, HypreParMatrix or PetscParMatrix.
-   static bool IsSparseMatrix(const Operator &op);
-
    /** @brief Evaluate 1/2 z^T A z - b^T z with z = x - y.
 
        @param[in] x  Input blocks with sizes InputSizes().
@@ -363,25 +384,25 @@ public:
    real_t Eval(const MultiVector &x) const override;
 
    /// Return the gradient operator x -> A (x - y) - b.
-   std::shared_ptr<Operator> Derivative() const override { return d; }
+   std::shared_ptr<Operator> Derivative() const override { return der; }
 };
 
 
 /** @brief Role and scalar bounds of a response in an OptimizationProblem.
 
-    Use Objective(), Equality(), or Inequality() to construct a role. */
+    Use Objective(), Equality(), Inequality(), or Disabled() to construct a
+    role. A disabled response stays registered but takes no part in the
+    problem. */
 class ResponseRole
 {
 public:
    /// Supported uses of a registered response.
    enum Role
    {
-      /// Objective to minimize.
-      OBJ,
-      /// Equality constraint.
-      EQ,
-      /// Inequality constraint.
-      INEQ
+      OBJ,  ///< Objective to minimize.
+      EQ,   ///< Equality constraint.
+      INEQ, ///< Inequality constraint.
+      NONE  ///< Registered but unused.
    };
 private:
    /// Kind of response represented by this role.
@@ -420,6 +441,10 @@ public:
       return ResponseRole(Role::INEQ, lower, upper);
    }
 
+   /// Return a role that excludes the response from the problem.
+   static ResponseRole Disabled()
+   { return ResponseRole(Role::NONE, -infinity(), infinity()); }
+
    /// Return whether this is an objective role.
    bool IsObjective() const { return role == Role::OBJ; }
 
@@ -434,16 +459,22 @@ public:
 
    /// Return whether this is an inequality-constraint role.
    bool IsInequality() const { return role == Role::INEQ; }
-   /// Return the lower bound (or equality target); invalid for an objective.
+
+   /// Return whether this is a disabled role.
+   bool IsDisabled() const { return role == Role::NONE; }
+
+   /// Return the lower bound (or equality target); requires a constraint role.
    real_t GetLower() const
    {
-      MFEM_VERIFY(!IsObjective(), "Objective does not have lower bound.");
+      MFEM_VERIFY(IsEquality() || IsInequality(),
+                  "ResponseRole is not a constraint.");
       return lower;
    }
-   /// Return the upper bound (or equality target); invalid for an objective.
+   /// Return the upper bound (or equality target); requires a constraint role.
    real_t GetUpper() const
    {
-      MFEM_VERIFY(!IsObjective(), "Objective does not have upper bound.");
+      MFEM_VERIFY(IsEquality() || IsInequality(),
+                  "ResponseRole is not a constraint.");
       return upper;
    }
 };
@@ -461,6 +492,7 @@ class SubOptimizationProblem;
     Essential dofs remain in these inputs; use MakeSubProblem() to remove them.
     At most one objective is allowed. Constraint indices list equalities before
     inequalities, preserving response registration order within each group.
+    Disabled responses are neither objective nor constraints.
     Constraint evaluations return response values, not bound residuals.
 
     Copies share response and derivative handles, essential-dof arrays, and
@@ -697,7 +729,8 @@ public:
    bool HasObjective() const
    {
       MFEM_VERIFY(finalized,
-                  "OptProblem must be finalized before checking for objective.");
+                  "OptProblem must be finalized before checking for "
+                  "objective.");
       return obj_id >= 0;
    }
 
@@ -707,7 +740,8 @@ public:
    bool HasConstraints() const
    {
       MFEM_VERIFY(finalized,
-                  "OptProblem must be finalized before checking for constraints.");
+                  "OptProblem must be finalized before checking for "
+                  "constraints.");
       return constraints.Size() > 0;
    }
    /// Return the stored lower bounds in constraint order, including equalities.
@@ -761,8 +795,8 @@ public:
        @param[in]  start  First constraint index.
        @param[in]  end    One past the last constraint index; -1 selects all
                           remaining constraints. */
-   void EvalConstraintJacobianTranspose(const MultiVector &X,
-                                        DenseMatrix &JT, int start=0, int end=-1) const;
+   void EvalConstraintJacobianTranspose(const MultiVector &X, DenseMatrix &JT,
+                                        int start=0, int end=-1) const;
    /** @brief Evaluate the equality-constraint gradients as matrix columns.
 
        @param[in]  X   Input with one block per field.
@@ -786,7 +820,8 @@ public:
    real_t EvalConstraint(int i, const MultiVector &X) const
    {
       MFEM_VERIFY(finalized,
-                  "OptProblem must be finalized before evaluating constraints.");
+                  "OptProblem must be finalized before evaluating "
+                  "constraints.");
       MFEM_VERIFY(i >= 0 && i < constraints.Size(),
                   "Constraint index out of range.");
       return Eval(constraint_ids[i], X);
@@ -799,7 +834,8 @@ public:
    void EvalConstraints(const MultiVector &X, Vector &c) const
    {
       MFEM_VERIFY(finalized,
-                  "OptProblem must be finalized before evaluating constraints.");
+                  "OptProblem must be finalized before evaluating "
+                  "constraints.");
       c.SetSize(constraints.Size());
       real_t *c_data = c.HostWrite();
       for (int i=0; i<constraints.Size(); i++)
@@ -813,7 +849,8 @@ public:
    void EvalEqualityConstraints(const MultiVector &X, Vector &c) const
    {
       MFEM_VERIFY(finalized,
-                  "OptProblem must be finalized before evaluating constraints.");
+                  "OptProblem must be finalized before evaluating "
+                  "constraints.");
       c.SetSize(num_eq);
       real_t *c_data = c.HostWrite();
       for (int i=0; i<num_eq; i++)
@@ -827,7 +864,8 @@ public:
    void EvalInequalityConstraints(const MultiVector &X, Vector &c) const
    {
       MFEM_VERIFY(finalized,
-                  "OptProblem must be finalized before evaluating constraints.");
+                  "OptProblem must be finalized before evaluating "
+                  "constraints.");
       c.SetSize(constraints.Size()-num_eq);
       real_t *c_data = c.HostWrite();
       for (int i=0; i<constraints.Size()-num_eq; i++)

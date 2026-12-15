@@ -239,13 +239,98 @@ TEST_CASE("QuadraticResponse", "[OptimizationProblem]")
       f.SetShift(nullptr);
       REQUIRE(f.Eval(X) == MFEM_Approx(0.5*M.InnerProduct(xu, xu) - bu*xu));
    }
-   SECTION("Sparse matrix check")
+   SECTION("Matrix-free operator")
    {
-      IdentityOperator I(n);
-      REQUIRE(QuadraticResponse::IsSparseMatrix(M));
-      REQUIRE_FALSE(QuadraticResponse::IsSparseMatrix(I));
+      // A matrix-free block gives the same value and gradient.
+      SparseMatrix M2(M);
+      M2 *= 2.0;
+      ScaledOperator A(&M, 2.0);
+      QuadraticResponse fs(M2, bu), fa(A, bu);
+      MultiVector X(xu);
+      REQUIRE(fa.Eval(X) == MFEM_Approx(fs.Eval(X)));
+      MultiVector Gs, Ga;
+      fs.Derivative()->MultMV(X, Gs);
+      fa.Derivative()->MultMV(X, Ga);
+      Gs[0] -= Ga[0];
+      REQUIRE(Gs[0].Normlinf() == MFEM_Approx(0.0));
+   }
+   SECTION("BlockOperator")
+   {
+      // A = [M M; M 2M] with a matrix-free block matches the BlockMatrix.
+      SparseMatrix M2(M);
+      M2 *= 2.0;
+      ScaledOperator M2free(&M, 2.0);
+      Array<int> offsets({0, n, 2*n});
+      BlockMatrix Am(offsets);
+      Am.SetBlock(0, 0, &M);
+      Am.SetBlock(0, 1, &M);
+      Am.SetBlock(1, 0, &M);
+      Am.SetBlock(1, 1, &M2);
+      BlockOperator Ao(offsets);
+      Ao.SetBlock(0, 0, &M);
+      Ao.SetBlock(0, 1, &M);
+      Ao.SetBlock(1, 0, &M);
+      Ao.SetBlock(1, 1, &M2free);
+      const MultiVector b(bu, bv);
+
+      QuadraticResponse fm(Am, b), fo(Ao, b);
+      MultiVector X(xu, xv), D(du, dv);
+      REQUIRE(fo.InputSizes() == Array<int>({n, n}));
+      REQUIRE(fo.Eval(X) == MFEM_Approx(fm.Eval(X)));
+      REQUIRE(DerivativeError(fo, X, D) == MFEM_Approx(0.0, 1e-10));
    }
 }
+
+#ifdef MFEM_USE_MPI
+/// Sum of the entries of a single field, reduced over the ranks.
+class SumResponse : public ResponseFunction
+{
+public:
+   SumResponse(MPI_Comm comm, int n)
+      : ResponseFunction(comm, Array<int>({n})) {}
+   real_t Eval(const MultiVector &x) const override
+   { return GlobalSum(x[0].Sum()); }
+};
+
+TEST_CASE("Responses summed over ranks", "[OptimizationProblem][Parallel]")
+{
+   const MPI_Comm comm = MPI_COMM_WORLD;
+   const int rank = Mpi::WorldRank();
+   auto global = [comm](real_t s)
+   {
+      MPI_Allreduce(MPI_IN_PLACE, &s, 1, MPITypeMap<real_t>::mpi_type, MPI_SUM,
+                    comm);
+      return s;
+   };
+
+   MassMatrix mass;
+   SparseMatrix &M = mass.a.SpMat();
+   const int n = M.Height();
+   Vector c(n), x(n);
+   c.Randomize(1 + rank); x.Randomize(11 + rank);
+   MultiVector X(x);
+
+   SECTION("ResponseFunction with a communicator")
+   {
+      SumResponse f(comm, n);
+      REQUIRE(f.GetComm() == comm);
+      REQUIRE(f.Eval(X) == MFEM_Approx(global(x.Sum())));
+   }
+   SECTION("LinearResponse")
+   {
+      LinearResponse fl(c), fg(comm, c);
+      REQUIRE(fl.Eval(X) == MFEM_Approx(c*x));
+      REQUIRE(fg.Eval(X) == MFEM_Approx(global(c*x)));
+   }
+   SECTION("QuadraticResponse")
+   {
+      const real_t local = 0.5*M.InnerProduct(x, x) - c*x;
+      QuadraticResponse fl(M, c), fg(comm, M, c);
+      REQUIRE(fl.Eval(X) == MFEM_Approx(local));
+      REQUIRE(fg.Eval(X) == MFEM_Approx(global(local)));
+   }
+}
+#endif
 
 TEST_CASE("OptimizationProblem assembly", "[OptimizationProblem]")
 {
@@ -358,6 +443,19 @@ TEST_CASE("OptimizationProblem role change", "[OptimizationProblem]")
    REQUIRE(prob.GetNumConstraints() == 2);
    REQUIRE(prob.GetConstraintsLowerBounds()(0) == 0.25);
    REQUIRE(prob.GetConstraintsLowerBounds()(1) == 0.0);
+
+   // a disabled response drops out and the others keep their order
+   prob.ChangeRole(f0, ResponseRole::Disabled());
+   prob.Finalize();
+   REQUIRE_FALSE(prob.HasObjective());
+   REQUIRE(prob.GetNumEqualities() == 0);
+   REQUIRE(prob.GetNumConstraints() == 1);
+   REQUIRE(prob.GetConstraintsLowerBounds()(0) == 0.0);
+
+   prob.ChangeRole(f0, ResponseRole::Objective());
+   prob.Finalize();
+   REQUIRE(prob.HasObjective());
+   REQUIRE(prob.GetNumConstraints() == 1);
 }
 
 TEST_CASE("SubOptimizationProblem", "[OptimizationProblem]")
@@ -391,8 +489,9 @@ TEST_CASE("SubOptimizationProblem", "[OptimizationProblem]")
 
    SECTION("Essential dofs kept, inactive field copied")
    {
-      SubOptimizationProblem s = prob.MakeSubProblem(Array<int>({u}),
-                                                     Array<int>({f_obj, f_g}), &X, true);
+      SubOptimizationProblem s =
+         prob.MakeSubProblem(Array<int>({u}), Array<int>({f_obj, f_g}), &X,
+                             true);
       xv = 100.0; // must not affect s (X was copied)
       Vector xu1(xu);
       MultiVector Xs(xu1);
@@ -415,9 +514,9 @@ TEST_CASE("SubOptimizationProblem", "[OptimizationProblem]")
    }
    SECTION("Essential dofs removed, values shared")
    {
-      SubOptimizationProblem s = prob.MakeSubProblem(Array<int>({u}),
-                                                     Array<int>({f_obj, f_g}), &X,
-                                                     false, true);
+      SubOptimizationProblem s =
+         prob.MakeSubProblem(Array<int>({u}), Array<int>({f_obj, f_g}), &X,
+                             false, true);
       Vector xr(n-2);
       for (int i = 0; i < n-2; i++) { xr(i) = xu(i+1); }
       MultiVector Xs(xr);
