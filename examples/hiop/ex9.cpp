@@ -189,11 +189,12 @@ public:
 };
 
 
-/** @brief Wrap scalar @a constraint and its GetGradient() as a Functional.
+/** @brief Wrap scalar @a constraint and its GetGradient() as a
+    ResponseFunction.
 
-    @a constraint is borrowed and must outlive the returned functional, its
+    @a constraint is borrowed and must outlive the returned response, its
     copies, and any derivative handles. */
-static FunctionalWrapper ConstraintFunctional(const Operator &constraint)
+static ResponseFunctionWrapper ConstraintResponse(const Operator &constraint)
 {
    auto eval = [&constraint](const MultiVector &state)
    {
@@ -201,8 +202,9 @@ static FunctionalWrapper ConstraintFunctional(const Operator &constraint)
       constraint.Mult(state[0], value);
       return value(0);
    };
-   return FunctionalWrapper(Array<int>({constraint.Width()}), eval,
-                            new ScalarOperatorDerivative(constraint), true);
+   return ResponseFunctionWrapper(
+             Array<int>({constraint.Width()}), eval,
+             new ScalarOperatorDerivative(constraint), true);
 }
 
 /** A time-dependent operator for the right-hand side of the ODE. The DG weak
@@ -562,31 +564,33 @@ void FE_Evolution::Mult(const Vector &x, Vector &y) const
       subtract(state[0], y, difference);
       return 0.5 * (difference * difference);
    };
-   FunctionalWrapper objective(Array<int>({y.Size()}), objective_value,
-                               &objective_derivative);
+   ResponseFunctionWrapper objective(Array<int>({y.Size()}), objective_value,
+                                     &objective_derivative);
 
    LinearScaleOperator mass_operator(M_rowsums);
    TanhSumOperator tanh_operator(y.Size());
-   FunctionalWrapper mass_constraint = ConstraintFunctional(mass_operator);
-   FunctionalWrapper tanh_constraint = ConstraintFunctional(tanh_operator);
+   ResponseFunctionWrapper mass_constraint =
+      ConstraintResponse(mass_operator);
+   ResponseFunctionWrapper tanh_constraint =
+      ConstraintResponse(tanh_operator);
 
    OptimizationProblem opt_problem;
    const int field_id = opt_problem.RegisterField(y.Size());
    const Array<int> field_ids({field_id});
 
    opt_problem.SetFieldBounds(field_id, y_min, y_max, false);
-   opt_problem.RegisterFunctional(FunctionalRole::Objective(), field_ids,
-                                  &objective);
-   opt_problem.RegisterFunctional(FunctionalRole::Equality(mass_y),
-                                  field_ids, &mass_constraint);
+   opt_problem.RegisterResponse(ResponseRole::Objective(), field_ids,
+                                &objective);
+   opt_problem.RegisterResponse(ResponseRole::Equality(mass_y),
+                                field_ids, &mass_constraint);
    const real_t lower = tanh_constraint.Eval(MultiVector(y_min));
    const real_t upper = tanh_constraint.Eval(MultiVector(y_max));
 
    OptimizationSolver *optsolver = NULL;
    if (optimizer_type == 2)
    {
-      opt_problem.RegisterFunctional(FunctionalRole::Inequality(lower, upper),
-                                     field_ids, &tanh_constraint);
+      opt_problem.RegisterResponse(ResponseRole::Inequality(lower, upper),
+                                   field_ids, &tanh_constraint);
 
 #ifdef MFEM_USE_HIOP
       HiopNlpOptimizer *tmp_opt_ptr = new HiopNlpOptimizer();

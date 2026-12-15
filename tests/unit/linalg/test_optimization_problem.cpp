@@ -29,12 +29,12 @@ public:
 };
 
 /// G(u, v) = 1/2 u.u + 2 sum(v), a functional of two fields.
-class GFunctional : public Functional
+class GResponse : public ResponseFunction
 {
    std::shared_ptr<Operator> d;
 public:
-   GFunctional(int nu, int nv)
-      : Functional(Array<int>({nu, nv})),
+   GResponse(int nu, int nv)
+      : ResponseFunction(Array<int>({nu, nv})),
    d(std::make_shared<GDerivative>(nu + nv)) {}
    real_t Eval(const MultiVector &X) const override
    { return 0.5*(X[0]*X[0]) + 2.0*X[1].Sum(); }
@@ -42,9 +42,9 @@ public:
 };
 
 /// F(u) = 1/2 u^T M u with M the mass matrix, derivative u -> M u.
-static FunctionalWrapper MassFunctional(SparseMatrix &M)
+static ResponseFunctionWrapper MassResponse(SparseMatrix &M)
 {
-   return FunctionalWrapper(
+   return ResponseFunctionWrapper(
              Array<int>({M.Height()}),
    [&M](const MultiVector &X) { return 0.5*M.InnerProduct(X[0], X[0]); },
    new LinearMVOperator(&M), true);
@@ -63,20 +63,20 @@ public:
 };
 
 /// W(x) = w.x, a linear functional of one field.
-class WFunctional : public Functional
+class WResponse : public ResponseFunction
 {
    const Vector &w;
    std::shared_ptr<Operator> d;
 public:
-   WFunctional(const Vector &w)
-      : Functional(Array<int>({w.Size()})), w(w),
+   WResponse(const Vector &w)
+      : ResponseFunction(Array<int>({w.Size()})), w(w),
    d(std::make_shared<WDerivative>(w)) {}
    real_t Eval(const MultiVector &X) const override { return w*X[0]; }
    std::shared_ptr<Operator> Derivative() const override { return d; }
 };
 
 /// |f'(X).D - (f(X + h D) - f(X - h D)) / (2h)|; @a X is restored on return.
-static real_t DerivativeError(const Functional &f, MultiVector &X,
+static real_t DerivativeError(const ResponseFunction &f, MultiVector &X,
                               const MultiVector &D)
 {
    const real_t h = 1e-3;
@@ -107,13 +107,13 @@ struct MassMatrix
    }
 };
 
-TEST_CASE("Functional derivative", "[OptimizationProblem]")
+TEST_CASE("ResponseFunction derivative", "[OptimizationProblem]")
 {
    MassMatrix mass;
    SparseMatrix &M = mass.a.SpMat();
    const int n = M.Height();
-   FunctionalWrapper F = MassFunctional(M);
-   GFunctional g(n, 3);
+   ResponseFunctionWrapper F = MassResponse(M);
+   GResponse g(n, 3);
 
    Vector xu(n), xv(3), du(n), dv(3);
    xu.Randomize(1); xv.Randomize(2); du.Randomize(3); dv.Randomize(4);
@@ -132,12 +132,127 @@ TEST_CASE("Functional derivative", "[OptimizationProblem]")
    }
 }
 
+TEST_CASE("LinearResponse", "[OptimizationProblem]")
+{
+   Vector cu(5), cv(3), xu(5), xv(3), du(5), dv(3);
+   cu.Randomize(1); cv.Randomize(2); xu.Randomize(3); xv.Randomize(4);
+   du.Randomize(5); dv.Randomize(6);
+
+   SECTION("One field")
+   {
+      LinearResponse f(cu);
+      MultiVector X(xu), D(du);
+      REQUIRE(f.Eval(X) == MFEM_Approx(cu*xu));
+      REQUIRE(DerivativeError(f, X, D) == MFEM_Approx(0.0, 1e-10));
+   }
+   SECTION("Two fields")
+   {
+      const MultiVector C(cu, cv);
+      LinearResponse f(C);
+      MultiVector X(xu, xv), D(du, dv);
+      REQUIRE(f.InputSizes() == Array<int>({5, 3}));
+      REQUIRE(f.Eval(X) == MFEM_Approx(cu*xu + cv*xv));
+      REQUIRE(DerivativeError(f, X, D) == MFEM_Approx(0.0, 1e-10));
+
+      MultiVector H;
+      f.Derivative()->GetGradientMV(X).MultMV(D, H);
+      REQUIRE(H[0].Normlinf() == 0.0);
+      REQUIRE(H[1].Normlinf() == 0.0);
+   }
+}
+
+TEST_CASE("QuadraticResponse", "[OptimizationProblem]")
+{
+   MassMatrix mass;
+   SparseMatrix &M = mass.a.SpMat();
+   const int n = M.Height();
+
+   Vector bu(n), bv(n), xu(n), xv(n), du(n), dv(n);
+   bu.Randomize(1); bv.Randomize(2); xu.Randomize(3); xv.Randomize(4);
+   du.Randomize(5); dv.Randomize(6);
+
+   SECTION("One field")
+   {
+      QuadraticResponse f(M, bu);
+      MultiVector X(xu), D(du);
+      REQUIRE(f.Eval(X) == MFEM_Approx(0.5*M.InnerProduct(xu, xu) - bu*xu));
+      REQUIRE(DerivativeError(f, X, D) == MFEM_Approx(0.0, 1e-10));
+
+      MultiVector H;
+      Vector Md(n);
+      M.Mult(du, Md);
+      f.Derivative()->GetGradientMV(X).MultMV(D, H);
+      H[0] -= Md;
+      REQUIRE(H[0].Normlinf() == MFEM_Approx(0.0));
+   }
+   SECTION("Two fields")
+   {
+      // A = [M M; M 2M], b = (bu, bv)
+      SparseMatrix M2(M);
+      M2 *= 2.0;
+      Array<int> offsets({0, n, 2*n});
+      BlockMatrix A(offsets);
+      A.SetBlock(0, 0, &M);
+      A.SetBlock(0, 1, &M);
+      A.SetBlock(1, 0, &M);
+      A.SetBlock(1, 1, &M2);
+      BlockVector b(offsets);
+      b.GetBlock(0) = bu;
+      b.GetBlock(1) = bv;
+
+      QuadraticResponse f(A, b);
+      MultiVector X(xu, xv), D(du, dv);
+      const real_t xAx = M.InnerProduct(xu, xu) + 2.0*M.InnerProduct(xu, xv)
+                         + 2.0*M.InnerProduct(xv, xv);
+      REQUIRE(f.Eval(X) == MFEM_Approx(0.5*xAx - bu*xu - bv*xv));
+      REQUIRE(DerivativeError(f, X, D) == MFEM_Approx(0.0, 1e-10));
+   }
+   SECTION("Shift")
+   {
+      // f(x) = 1/2 (x - y)^T M (x - y) - b^T (x - y)
+      QuadraticResponse f(M, bu);
+      auto y = std::make_shared<MultiVector>(xv);
+      f.SetShift(std::shared_ptr<const MultiVector>(y));
+      MultiVector X(xu), D(du);
+      Vector z(n);
+      subtract(xu, xv, z);
+      REQUIRE(f.Eval(X) == MFEM_Approx(0.5*M.InnerProduct(z, z) - bu*z));
+      REQUIRE(DerivativeError(f, X, D) == MFEM_Approx(0.0, 1e-10));
+
+      MultiVector H;
+      Vector Md(n);
+      M.Mult(du, Md);
+      f.Derivative()->GetGradientMV(X).MultMV(D, H);
+      H[0] -= Md;
+      REQUIRE(H[0].Normlinf() == MFEM_Approx(0.0));
+
+      // The shared shift is read at each evaluation.
+      xv *= 2.0;
+      subtract(xu, xv, z);
+      REQUIRE(f.Eval(X) == MFEM_Approx(0.5*M.InnerProduct(z, z) - bu*z));
+
+      // A copied shift is a snapshot.
+      f.SetShift(xv);
+      xv = 0.0;
+      REQUIRE(f.Eval(X) == MFEM_Approx(0.5*M.InnerProduct(z, z) - bu*z));
+
+      f.SetShift(nullptr);
+      REQUIRE(f.Eval(X) == MFEM_Approx(0.5*M.InnerProduct(xu, xu) - bu*xu));
+   }
+   SECTION("Sparse matrix check")
+   {
+      IdentityOperator I(n);
+      REQUIRE(QuadraticResponse::IsSparseMatrix(M));
+      REQUIRE_FALSE(QuadraticResponse::IsSparseMatrix(I));
+   }
+}
+
 TEST_CASE("OptimizationProblem assembly", "[OptimizationProblem]")
 {
    MassMatrix mass;
    SparseMatrix &M = mass.a.SpMat();
    const int n = M.Height();
-   FunctionalWrapper F = MassFunctional(M);
+   ResponseFunctionWrapper F = MassResponse(M);
 
    OptimizationProblem prob;
    const int u = prob.RegisterField(n);
@@ -146,12 +261,12 @@ TEST_CASE("OptimizationProblem assembly", "[OptimizationProblem]")
    lb = -1.0; ub = 1.0;
    prob.SetFieldBounds(u, lb, ub);
    prob.UpdateFieldSize(v, 3, Array<int>({0, 2}));
-   prob.RegisterFunctional(FunctionalRole::Objective(), Array<int>({u}), &F);
-   prob.RegisterFunctional(FunctionalRole::Inequality(0.0, 1.0),
-                           Array<int>({u}), &F);
-   prob.RegisterFunctional(FunctionalRole::Equality(0.5), Array<int>({u}), &F);
-   prob.RegisterFunctional(FunctionalRole::Inequality(-1.0, 2.0),
-                           Array<int>({u}), &F);
+   prob.RegisterResponse(ResponseRole::Objective(), Array<int>({u}), &F);
+   prob.RegisterResponse(ResponseRole::Inequality(0.0, 1.0),
+                         Array<int>({u}), &F);
+   prob.RegisterResponse(ResponseRole::Equality(0.5), Array<int>({u}), &F);
+   prob.RegisterResponse(ResponseRole::Inequality(-1.0, 2.0),
+                         Array<int>({u}), &F);
    prob.Finalize();
 
    Vector xu(n), xv(3);
@@ -216,17 +331,17 @@ TEST_CASE("OptimizationProblem role change", "[OptimizationProblem]")
 {
    MassMatrix mass;
    SparseMatrix &M = mass.a.SpMat();
-   FunctionalWrapper F = MassFunctional(M);
+   ResponseFunctionWrapper F = MassResponse(M);
 
    OptimizationProblem prob;
    const int u = prob.RegisterField(M.Height());
-   const int f0 = prob.RegisterFunctional(FunctionalRole::Objective(),
-                                          Array<int>({u}), &F);
-   const int f1 = prob.RegisterFunctional(FunctionalRole::Equality(0.5),
-                                          Array<int>({u}), &F);
+   const int f0 = prob.RegisterResponse(ResponseRole::Objective(),
+                                        Array<int>({u}), &F);
+   const int f1 = prob.RegisterResponse(ResponseRole::Equality(0.5),
+                                        Array<int>({u}), &F);
    prob.Finalize();
 
-   prob.ChangeRole(f1, FunctionalRole::Inequality(0.0, 1.0));
+   prob.ChangeRole(f1, ResponseRole::Inequality(0.0, 1.0));
    REQUIRE_FALSE(prob.IsFinalized());
    prob.Finalize();
    REQUIRE(prob.HasObjective());
@@ -236,7 +351,7 @@ TEST_CASE("OptimizationProblem role change", "[OptimizationProblem]")
    REQUIRE(prob.GetConstraintsUpperBounds()(0) == 1.0);
 
    // the new equality comes before the inequality registered after it
-   prob.ChangeRole(f0, FunctionalRole::Equality(0.25));
+   prob.ChangeRole(f0, ResponseRole::Equality(0.25));
    prob.Finalize();
    REQUIRE_FALSE(prob.HasObjective());
    REQUIRE(prob.GetNumEqualities() == 1);
@@ -250,8 +365,8 @@ TEST_CASE("SubOptimizationProblem", "[OptimizationProblem]")
    MassMatrix mass;
    SparseMatrix &M = mass.a.SpMat();
    const int n = M.Height();
-   FunctionalWrapper F = MassFunctional(M);
-   GFunctional g(n, 3);
+   ResponseFunctionWrapper F = MassResponse(M);
+   GResponse g(n, 3);
 
    OptimizationProblem prob;
    const int u = prob.RegisterField(n, Array<int>({0, n-1}));
@@ -259,10 +374,10 @@ TEST_CASE("SubOptimizationProblem", "[OptimizationProblem]")
    Vector lb(n), ub(n);
    for (int i = 0; i < n; i++) { lb(i) = -i; ub(i) = i; }
    prob.SetFieldBounds(u, lb, ub);
-   const int f_obj = prob.RegisterFunctional(FunctionalRole::Objective(),
-                                             Array<int>({u}), &F);
-   const int f_g = prob.RegisterFunctional(FunctionalRole::Inequality(0.0, 1.0),
-                                           Array<int>({u, v}), &g);
+   const int f_obj = prob.RegisterResponse(ResponseRole::Objective(),
+                                           Array<int>({u}), &F);
+   const int f_g = prob.RegisterResponse(ResponseRole::Inequality(0.0, 1.0),
+                                         Array<int>({u, v}), &g);
    prob.Finalize();
 
    Vector xu(n), xv(3);
@@ -347,12 +462,12 @@ TEST_CASE("SLBQP on an OptimizationProblem", "[OptimizationProblem][SLBQP]")
    w += 1.0;
    lb = 0.0; ub = 1.0;
    const real_t a = 0.4*w.Sum();
-   WFunctional c(w);
+   WResponse c(w);
 
    OptimizationProblem prob;
    const int u = prob.RegisterField(n);
    prob.SetFieldBounds(u, lb, ub);
-   prob.RegisterFunctional(FunctionalRole::Equality(a), Array<int>({u}), &c);
+   prob.RegisterResponse(ResponseRole::Equality(a), Array<int>({u}), &c);
    prob.Finalize();
 
    SLBQPOptimizer slbqp;

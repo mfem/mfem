@@ -986,8 +986,8 @@ public:
 
    /** Set a finalized problem with one bounded field and exactly one equality
     *  constraint. The equality must have a constant gradient and implement
-    *  Functional::Derivative(); linearity is required but not checked. Affine
-    *  constraints are supported.
+    *  ResponseFunction::Derivative(); linearity is required but not checked.
+    *  Affine constraints are supported.
     *
     *  The problem supplies the bounds and linear constraint, superseding
     *  SetBounds() and SetLinearConstraint(). The objective is ignored: SLBQP

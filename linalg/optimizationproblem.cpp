@@ -10,6 +10,17 @@
 // CONTRIBUTING.md for details.
 
 #include "optimizationproblem.hpp"
+#include "sparsemat.hpp"
+#include "blockvector.hpp"
+#include "blockmatrix.hpp"
+#include "blockoperator.hpp"
+#ifdef MFEM_USE_MPI
+#include "hypre.hpp"
+#include "../general/communication.hpp"
+#endif
+#ifdef MFEM_USE_PETSC
+#include "petsc.hpp"
+#endif
 #include <utility>
 #include <algorithm>
 
@@ -18,22 +29,21 @@ namespace mfem
 
 namespace
 {
-/** @brief Validate the input field mapping of @a functional.
+/** @brief Validate the input field mapping of @a response.
 
     @a field_ids must be unique, valid indices into @a field_sizes, with sizes
-    matching the functional's input blocks in the given order. */
-void ValidateInputMapping(const Functional &functional,
+    matching the response's input blocks in the given order. */
+void ValidateInputMapping(const ResponseFunction &response,
                           const Array<int> &field_ids,
                           const Array<int> &field_sizes)
 {
-   const Array<int> &input_sizes = functional.InputSizes();
+   const Array<int> &input_sizes = response.InputSizes();
    MFEM_VERIFY(field_ids.Size() == input_sizes.Size(),
-               "Number of input fields must match functional input blocks.");
+               "Number of input fields must match response input blocks.");
 
    Array<bool> used_fields(field_sizes.Size());
    used_fields = false;
 
-   int input_width = 0;
    for (int block_id = 0; block_id < field_ids.Size(); block_id++)
    {
       const int field_id = field_ids[block_id];
@@ -44,17 +54,10 @@ void ValidateInputMapping(const Functional &functional,
       used_fields[field_id] = true;
 
       MFEM_VERIFY(input_sizes[block_id] == field_sizes[field_id],
-                  "Functional input block " << block_id << " expects size "
+                  "Response input block " << block_id << " expects size "
                   << input_sizes[block_id] << ", but field " << field_id
                   << " has size " << field_sizes[field_id] << ".");
-
-      input_width += field_sizes[field_id];
    }
-
-   MFEM_VERIFY(functional.Width() == input_width,
-               "Functional width " << functional.Width()
-               << " does not match the total input field size "
-               << input_width << ".");
 }
 
 /** @brief Internal helper to share a copy of @a v or borrow @a v itself.
@@ -108,19 +111,9 @@ void SubMultiVector(MultiVector &X, const Array<int> &ids,
 
 } // anonymous namespace
 
-std::shared_ptr<Operator> Functional::Derivative() const
+std::shared_ptr<Operator> ResponseFunction::Derivative() const
 {
-   MFEM_ABORT("Derivative not implemented for this functional.");
-}
-
-Operator &Functional::GetGradient(const Vector &) const
-{
-   MFEM_ABORT("Functional does not support GetGradient. Use Derivative()");
-}
-
-Operator &Functional::GetGradientMV(const MultiVector &) const
-{
-   MFEM_ABORT("Functional does not support GetGradientMV. Use Derivative()");
+   MFEM_ABORT("Derivative not implemented for this response.");
 }
 
 int OptimizationProblem::RegisterField(int size)
@@ -190,27 +183,28 @@ void OptimizationProblem::SetFieldBounds(int field_id,
    field_upper_bounds[field_id] = ShareOrCopy(upper_bound, copy_bounds);
 }
 
-int OptimizationProblem::RegisterFunctional(FunctionalRole role,
-                                            const Array<int> &field_ids,
-                                            Functional *f, bool take_ownership)
+int OptimizationProblem::RegisterResponse(ResponseRole role,
+                                          const Array<int> &field_ids,
+                                          ResponseFunction *f,
+                                          bool take_ownership)
 {
    finalized = false;
 
-   MFEM_VERIFY(f, "Functional must not be null.");
+   MFEM_VERIFY(f, "Response must not be null.");
    ValidateInputMapping(*f, field_ids, field_sizes);
 
    if (take_ownership) { funcs.emplace_back(f); }
-   else { funcs.emplace_back(f, [](Functional *) {}); }
+   else { funcs.emplace_back(f, [](ResponseFunction *) {}); }
    func_input_ids.push_back(field_ids);
    funcs_roles.push_back(std::move(role));
    return (int)funcs.size() - 1;
 }
 
-void OptimizationProblem::ChangeRole(int func_id, FunctionalRole role)
+void OptimizationProblem::ChangeRole(int func_id, ResponseRole role)
 {
    finalized = false;
    MFEM_VERIFY(func_id >= 0 && func_id < (int)funcs_roles.size(),
-               "Functional index out of range.");
+               "Response index out of range.");
    funcs_roles[func_id] = std::move(role);
 }
 
@@ -230,10 +224,10 @@ void OptimizationProblem::Finalize()
    obj_id = -1;
    for (int i=0; i<n_funcs; i++)
    {
-      const FunctionalRole &role = funcs_roles[i];
-      const Functional *f = funcs[i].get();
-      MFEM_VERIFY(f, "Functional must not be null.");
-      ValidateFunctionalInputs(i);
+      const ResponseRole &role = funcs_roles[i];
+      const ResponseFunction *f = funcs[i].get();
+      MFEM_VERIFY(f, "Response must not be null.");
+      ValidateResponseInputs(i);
       if (role.IsObjective())
       {
          MFEM_VERIFY(obj_id == -1, "Multiple objectives are not supported.");
@@ -295,7 +289,7 @@ const Vector &OptimizationProblem::GetConstraintsUpperBounds() const
    return upper;
 }
 
-void OptimizationProblem::ValidateFunctionalInputs(int func_id) const
+void OptimizationProblem::ValidateResponseInputs(int func_id) const
 {
    ValidateInputMapping(*funcs[func_id], func_input_ids[func_id],
                         field_sizes);
@@ -304,9 +298,9 @@ void OptimizationProblem::ValidateFunctionalInputs(int func_id) const
 real_t OptimizationProblem::Eval(int i, const MultiVector &X) const
 {
    MFEM_VERIFY(finalized,
-               "OptProblem must be finalized before evaluating functionals.");
+               "OptProblem must be finalized before evaluating responses.");
    MFEM_VERIFY(i >= 0 && i < (int)funcs.size(),
-               "Functional index out of range.");
+               "Response index out of range.");
    MultiVector Xsub;
    SubMultiVector(X, func_input_ids[i], Xsub, false);
    return funcs[i]->Eval(Xsub);
@@ -316,9 +310,9 @@ void OptimizationProblem::EvalDerivative(int i, const MultiVector &X,
                                          MultiVector &dfdX) const
 {
    MFEM_VERIFY(finalized,
-               "OptProblem must be finalized before evaluating functionals.");
+               "OptProblem must be finalized before evaluating responses.");
    MFEM_VERIFY(i >= 0 && i < (int)funcs.size(),
-               "Functional index out of range.");
+               "Response index out of range.");
    const Array<int> &ids = func_input_ids[i];
    dfdX.SetNumBlocks(field_sizes.Size());
    for (int j = 0; j < field_sizes.Size(); j++)
@@ -347,7 +341,7 @@ real_t OptimizationProblem::EvalObjective(const MultiVector &X) const
    MFEM_VERIFY(finalized,
                "OptProblem must be finalized before evaluating the objective.");
    MFEM_VERIFY(obj_id >= 0 && obj_id < (int)funcs.size(),
-               "Objective functional is not registered.");
+               "Objective response is not registered.");
    return Eval(obj_id, X);
 }
 
@@ -357,7 +351,7 @@ void OptimizationProblem::EvalObjectiveDerivative(const MultiVector &X,
    MFEM_VERIFY(finalized,
                "OptProblem must be finalized before evaluating the objective.");
    MFEM_VERIFY(obj_id >= 0 && obj_id < (int)funcs.size(),
-               "Objective functional is not registered.");
+               "Objective response is not registered.");
    EvalDerivative(obj_id, X, dfdX);
 }
 
@@ -392,7 +386,8 @@ void OptimizationProblem::EvalConstraintJacobianTranspose(const MultiVector &X,
    mem.Sync(jt_flat.GetMemory());
 }
 
-const Array<const Functional*> &OptimizationProblem::GetConstraints() const
+const Array<const ResponseFunction*> &
+OptimizationProblem::GetConstraints() const
 {
    MFEM_VERIFY(finalized,
                "OptProblem must be finalized before getting constraints.");
@@ -500,15 +495,15 @@ SubOptimizationProblem::SubOptimizationProblem(const OptimizationProblem
    xwork.resize(np);
    dwork.resize(np);
 
-   // active functionals: share functionals, copy roles
+   // active responses: share responses, copy roles
    Array<bool> taken(nf);
    taken = false;
    for (int k = 0; k < active_func_ids.Size(); k++)
    {
       const int i = active_func_ids[k];
-      MFEM_VERIFY(i >= 0 && i < nf, "Active functional id " << i
+      MFEM_VERIFY(i >= 0 && i < nf, "Active response id " << i
                   << " out of range.");
-      MFEM_VERIFY(!taken[i], "Duplicate active functional id " << i);
+      MFEM_VERIFY(!taken[i], "Duplicate active response id " << i);
       taken[i] = true;
 
       const Array<int> &pids = parent.func_input_ids[i];
@@ -518,7 +513,7 @@ SubOptimizationProblem::SubOptimizationProblem(const OptimizationProblem
          if (sub_field_ids[p] >= 0) { sids.Append(sub_field_ids[p]); }
          else
          {
-            MFEM_VERIFY(X0, "Functional " << i << " depends on inactive field "
+            MFEM_VERIFY(X0, "Response " << i << " depends on inactive field "
                         << p << "; X0 is required.");
          }
       }
@@ -530,7 +525,7 @@ SubOptimizationProblem::SubOptimizationProblem(const OptimizationProblem
    Finalize();
 }
 
-void SubOptimizationProblem::ValidateFunctionalInputs(int func_id) const
+void SubOptimizationProblem::ValidateResponseInputs(int func_id) const
 {
    ValidateInputMapping(*funcs[func_id], parent_input_ids[func_id],
                         parent_field_sizes);
@@ -561,9 +556,9 @@ void SubOptimizationProblem::BuildInput(int i, const MultiVector &X,
 real_t SubOptimizationProblem::Eval(int i, const MultiVector &X) const
 {
    MFEM_VERIFY(finalized,
-               "OptProblem must be finalized before evaluating functionals.");
+               "OptProblem must be finalized before evaluating responses.");
    MFEM_VERIFY(i >= 0 && i < (int)funcs.size(),
-               "Functional index out of range.");
+               "Response index out of range.");
    MultiVector Xin;
    BuildInput(i, X, Xin);
    return funcs[i]->Eval(Xin);
@@ -604,6 +599,359 @@ void SubOptimizationProblem::EvalDerivativeCompact(int i, const MultiVector &X,
       if (IsEssRemoved(p))
       { dwork[p].GetSubVector(free_dofs[p], dfdXin[c]); }
    }
+}
+
+namespace
+{
+
+/** @brief Affine map x -> A (x - y) + s b on MultiVector blocks.
+
+    A is a square block operator stored row-major, with null blocks treated as
+    zero. The shift y is optional. GetGradientMV() returns the linear part
+    x -> A x. */
+class AffineMVOperator : public Operator
+{
+   /// Block sizes of the input and the output.
+   Array<int> sizes;
+   /// Borrowed row-major blocks of A; null for zero blocks.
+   std::vector<const Operator*> blocks;
+   /// Borrowed blocks of b; no blocks if there is no shift.
+   MultiVector b;
+   /// Scale of b.
+   real_t s;
+   /// Shared input shift y, or null.
+   std::shared_ptr<const MultiVector> shift;
+   /// Shifted input workspace.
+   mutable MultiVector z;
+   /// Linear part, or null if the map is linear.
+   std::shared_ptr<Operator> linear;
+public:
+   AffineMVOperator(const Array<int> &sizes_,
+                    std::vector<const Operator*> blocks_,
+                    const MultiVector &b_, real_t s_)
+      : Operator(sizes_.Sum()), sizes(sizes_), blocks(std::move(blocks_)),
+        b(b_), s(s_)
+   {
+      if (b.NumBlocks() > 0)
+      {
+         linear = std::make_shared<AffineMVOperator>(sizes, blocks,
+                                                     MultiVector(), 0.0);
+      }
+   }
+
+   /** @brief Set the input shift.
+
+       @param[in] y  Shift with blocks of sizes InputSizes(), or null. */
+   void SetShift(std::shared_ptr<const MultiVector> y)
+   {
+      shift = std::move(y);
+      if (shift && !linear)
+      {
+         linear = std::make_shared<AffineMVOperator>(sizes, blocks,
+                                                     MultiVector(), 0.0);
+      }
+   }
+
+   void MultMV(const MultiVector &X, MultiVector &Y) const override
+   {
+      const int n = sizes.Size();
+      const MultiVector *in = &X;
+      if (shift)
+      {
+         z.SetNumBlocks(n);
+         for (int i = 0; i < n; i++)
+         {
+            z[i].SetSize(sizes[i]);
+            subtract(X[i], (*shift)[i], z[i]);
+         }
+         in = &z;
+      }
+      Y.SetNumBlocks(n);
+      for (int i = 0; i < n; i++)
+      {
+         Vector &y = Y[i];
+         y.SetSize(sizes[i]);
+         bool zero = true;
+         for (int j = 0; j < n; j++)
+         {
+            const Operator *Aij = blocks[i*n + j];
+            if (!Aij) { continue; }
+            if (zero) { Aij->Mult((*in)[j], y); }
+            else { Aij->AddMult((*in)[j], y); }
+            zero = false;
+         }
+         if (zero) { y = 0.0; }
+         if (b.NumBlocks() > 0) { y.Add(s, b[i]); }
+      }
+   }
+
+   void Mult(const Vector &x, Vector &y) const override
+   {
+      y.SetSize(width);
+      const MultiVector X(const_cast<Vector&>(x), sizes);
+      MultiVector Y(y, sizes);
+      MultMV(X, Y);
+   }
+
+   Operator &GetGradientMV(const MultiVector &) const override
+   {
+      if (linear) { return *linear; }
+      return const_cast<AffineMVOperator&>(*this);
+   }
+
+   Operator &GetGradient(const Vector &) const override
+   {
+      if (linear) { return *linear; }
+      return const_cast<AffineMVOperator&>(*this);
+   }
+};
+
+/// Return the block sizes of @a v.
+Array<int> BlockSizes(const MultiVector &v)
+{
+   Array<int> sizes(v.NumBlocks());
+   for (int i = 0; i < sizes.Size(); i++) { sizes[i] = v[i].Size(); }
+   return sizes;
+}
+
+/// Return the block sizes given by @a offsets.
+Array<int> OffsetSizes(const Array<int> &offsets)
+{
+   Array<int> sizes(offsets.Size() - 1);
+   for (int i = 0; i < sizes.Size(); i++)
+   { sizes[i] = offsets[i+1] - offsets[i]; }
+   return sizes;
+}
+
+/// Return a MultiVector borrowing the blocks of @a v.
+MultiVector BlockRefs(const MultiVector &v)
+{
+   MultiVector refs(v.NumBlocks());
+   for (int i = 0; i < v.NumBlocks(); i++) { refs.MakeRef(i, v[i]); }
+   return refs;
+}
+
+/// Return a MultiVector borrowing the blocks of @a v.
+MultiVector BlockRefs(const BlockVector &v)
+{
+   MultiVector refs(v.NumBlocks());
+   for (int i = 0; i < v.NumBlocks(); i++) { refs.MakeRef(i, v.GetBlock(i)); }
+   return refs;
+}
+
+/// Return the row-major blocks of @a A, null for zero blocks.
+std::vector<const Operator*> Blocks(const BlockMatrix &A)
+{
+   const int n = A.NumRowBlocks();
+   std::vector<const Operator*> blocks(n*n, nullptr);
+   for (int i = 0; i < n; i++)
+   {
+      for (int j = 0; j < n; j++)
+      { if (!A.IsZeroBlock(i, j)) { blocks[i*n + j] = &A.GetBlock(i, j); } }
+   }
+   return blocks;
+}
+
+#ifdef MFEM_USE_MPI
+/// Return the row-major blocks of @a A, null for zero blocks.
+std::vector<const Operator*> Blocks(const BlockOperator &A)
+{
+   const int n = A.NumRowBlocks();
+   std::vector<const Operator*> blocks(n*n, nullptr);
+   for (int i = 0; i < n; i++)
+   {
+      for (int j = 0; j < n; j++)
+      {
+         if (A.IsZeroBlock(i, j)) { continue; }
+         const Operator &Aij = A.GetBlock(i, j);
+         MFEM_VERIFY(QuadraticResponse::IsSparseMatrix(Aij),
+                     "Block (" << i << ", " << j
+                     << ") is not a sparse matrix.");
+         blocks[i*n + j] = &Aij;
+      }
+   }
+   return blocks;
+}
+
+/// Return the sum of @a s over @a comm; @a s itself for MPI_COMM_NULL.
+real_t GlobalSum(real_t s, MPI_Comm comm)
+{
+   if (comm != MPI_COMM_NULL)
+   {
+      MPI_Allreduce(MPI_IN_PLACE, &s, 1, MPITypeMap<real_t>::mpi_type, MPI_SUM,
+                    comm);
+   }
+   return s;
+}
+#endif
+
+} // anonymous namespace
+
+LinearResponse::LinearResponse(const MultiVector &c_)
+   : ResponseFunction(BlockSizes(c_)), c(BlockRefs(c_)),
+     d(std::make_shared<AffineMVOperator>(
+          InputSizes(),
+          std::vector<const Operator*>(c_.NumBlocks()*c_.NumBlocks(), nullptr),
+          c, 1.0)) { }
+
+LinearResponse::LinearResponse(const Vector &c_)
+   : LinearResponse(MultiVector(c_)) { }
+
+LinearResponse::LinearResponse(const BlockVector &c_)
+   : LinearResponse(BlockRefs(c_)) { }
+
+#ifdef MFEM_USE_MPI
+LinearResponse::LinearResponse(const HypreParVector &c_)
+   : LinearResponse(c_.GetComm(), static_cast<const Vector&>(c_)) { }
+
+LinearResponse::LinearResponse(MPI_Comm comm_, const Vector &c_)
+   : LinearResponse(c_) { comm = comm_; }
+
+LinearResponse::LinearResponse(MPI_Comm comm_, const BlockVector &c_)
+   : LinearResponse(c_) { comm = comm_; }
+
+LinearResponse::LinearResponse(MPI_Comm comm_, const MultiVector &c_)
+   : LinearResponse(c_) { comm = comm_; }
+#endif
+
+real_t LinearResponse::Eval(const MultiVector &x) const
+{
+   real_t s = 0.0;
+   for (int i = 0; i < c.NumBlocks(); i++) { s += c[i]*x[i]; }
+#ifdef MFEM_USE_MPI
+   s = GlobalSum(s, comm);
+#endif
+   return s;
+}
+
+QuadraticResponse::QuadraticResponse(const Array<int> &sizes,
+                                     std::vector<const Operator*> blocks,
+                                     const MultiVector &b_)
+   : ResponseFunction(sizes), b(BlockRefs(b_)),
+     d(std::make_shared<AffineMVOperator>(sizes, std::move(blocks), b, -1.0))
+{
+   if (b.NumBlocks() == 0) { return; }
+   MFEM_VERIFY(BlockSizes(b) == sizes,
+               "Linear term blocks must match the field sizes.");
+}
+
+QuadraticResponse::QuadraticResponse(const SparseMatrix &A)
+   : QuadraticResponse(Array<int>({A.Height()}), {&A}, MultiVector()) { }
+
+QuadraticResponse::QuadraticResponse(const SparseMatrix &A, const Vector &b_)
+   : QuadraticResponse(Array<int>({A.Height()}), {&A}, MultiVector(b_)) { }
+
+QuadraticResponse::QuadraticResponse(const BlockMatrix &A)
+   : QuadraticResponse(OffsetSizes(A.RowOffsets()), Blocks(A),
+                       MultiVector()) { }
+
+QuadraticResponse::QuadraticResponse(const BlockMatrix &A,
+                                     const BlockVector &b_)
+   : QuadraticResponse(OffsetSizes(A.RowOffsets()), Blocks(A),
+                       BlockRefs(b_)) { }
+
+QuadraticResponse::QuadraticResponse(const BlockMatrix &A,
+                                     const MultiVector &b_)
+   : QuadraticResponse(OffsetSizes(A.RowOffsets()), Blocks(A), b_) { }
+
+#ifdef MFEM_USE_MPI
+QuadraticResponse::QuadraticResponse(const HypreParMatrix &A)
+   : QuadraticResponse(Array<int>({A.Height()}), {&A}, MultiVector())
+{ comm = A.GetComm(); }
+
+QuadraticResponse::QuadraticResponse(const HypreParMatrix &A,
+                                     const Vector &b_)
+   : QuadraticResponse(Array<int>({A.Height()}), {&A}, MultiVector(b_))
+{ comm = A.GetComm(); }
+
+QuadraticResponse::QuadraticResponse(MPI_Comm comm_, const BlockOperator &A)
+   : QuadraticResponse(OffsetSizes(A.RowOffsets()), Blocks(A), MultiVector())
+{ comm = comm_; }
+
+QuadraticResponse::QuadraticResponse(MPI_Comm comm_, const BlockOperator &A,
+                                     const BlockVector &b_)
+   : QuadraticResponse(OffsetSizes(A.RowOffsets()), Blocks(A), BlockRefs(b_))
+{ comm = comm_; }
+
+QuadraticResponse::QuadraticResponse(MPI_Comm comm_, const BlockOperator &A,
+                                     const MultiVector &b_)
+   : QuadraticResponse(OffsetSizes(A.RowOffsets()), Blocks(A), b_)
+{ comm = comm_; }
+#endif
+
+#ifdef MFEM_USE_PETSC
+QuadraticResponse::QuadraticResponse(const PetscParMatrix &A)
+   : QuadraticResponse(Array<int>({A.Height()}), {&A}, MultiVector())
+{ comm = A.GetComm(); }
+
+QuadraticResponse::QuadraticResponse(const PetscParMatrix &A,
+                                     const Vector &b_)
+   : QuadraticResponse(Array<int>({A.Height()}), {&A}, MultiVector(b_))
+{ comm = A.GetComm(); }
+#endif
+
+void QuadraticResponse::SetShift(std::shared_ptr<const MultiVector> y)
+{
+   if (y)
+   {
+      MFEM_VERIFY(BlockSizes(*y) == InputSizes(),
+                  "Shift blocks must match the field sizes.");
+   }
+   auto shifted = std::make_shared<AffineMVOperator>(
+                     static_cast<const AffineMVOperator&>(*d));
+   shifted->SetShift(y);
+   d = std::move(shifted);
+   shift = std::move(y);
+}
+
+void QuadraticResponse::SetShift(const Vector &y)
+{ SetShift(MultiVector(y)); }
+
+void QuadraticResponse::SetShift(const BlockVector &y)
+{ SetShift(BlockRefs(y)); }
+
+void QuadraticResponse::SetShift(const MultiVector &y)
+{
+   MFEM_VERIFY(BlockSizes(y) == InputSizes(),
+               "Shift blocks must match the field sizes.");
+   auto copy = std::make_shared<MultiVector>(InputSizes());
+   for (int i = 0; i < y.NumBlocks(); i++) { (*copy)[i] = y[i]; }
+   SetShift(std::shared_ptr<const MultiVector>(std::move(copy)));
+}
+
+bool QuadraticResponse::IsSparseMatrix(const Operator &op)
+{
+   if (dynamic_cast<const SparseMatrix*>(&op)) { return true; }
+#ifdef MFEM_USE_MPI
+   if (dynamic_cast<const HypreParMatrix*>(&op)) { return true; }
+#endif
+#ifdef MFEM_USE_PETSC
+   if (dynamic_cast<const PetscParMatrix*>(&op)) { return true; }
+#endif
+   return false;
+}
+
+real_t QuadraticResponse::Eval(const MultiVector &x) const
+{
+   const MultiVector *in = &x;
+   if (shift)
+   {
+      z.SetNumBlocks(x.NumBlocks());
+      for (int i = 0; i < x.NumBlocks(); i++)
+      {
+         z[i].SetSize(x[i].Size());
+         subtract(x[i], (*shift)[i], z[i]);
+      }
+      in = &z;
+   }
+   d->GetGradientMV(*in).MultMV(*in, g);
+   real_t s = 0.0;
+   for (int i = 0; i < g.NumBlocks(); i++) { s += (*in)[i]*g[i]; }
+   for (int i = 0; i < b.NumBlocks(); i++) { s -= 2.0*(b[i]*(*in)[i]); }
+#ifdef MFEM_USE_MPI
+   s = GlobalSum(s, comm);
+#endif
+   return 0.5*s;
 }
 
 } // namespace mfem
