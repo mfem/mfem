@@ -2101,8 +2101,8 @@ std::array<DofToQuadMap, N> create_dtq_maps_impl(
 
          if ((!is_identity_fop<decltype(fop)>::value) &&
              (!is_functionalvalue_fop<decltype(fop)>::value) &&
-             (dtq->mode != DofToQuad::Mode::TENSOR) &&
-             (dtq->FE != nullptr))
+             (dtq->FE != nullptr) &&
+             (dtq->mode != DofToQuad::Mode::TENSOR))
          {
             value_dim = dtq->FE->GetRangeDim() ? dtq->FE->GetRangeDim() : 1;
             grad_dim = dtq->FE->GetDim();
