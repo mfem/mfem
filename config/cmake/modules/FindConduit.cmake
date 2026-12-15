@@ -33,6 +33,48 @@ else()
 endif()
 
 include(MfemCmakeUtilities)
+
+if (MFEM_USE_MPI)
+  foreach(_component IN ITEMS blueprint_mpi relay_mpi relay_mpi_io)
+    list(FIND Conduit_FIND_COMPONENTS ${_component} _component_index)
+    if (_component_index EQUAL -1)
+      list(APPEND Conduit_FIND_COMPONENTS ${_component})
+    endif()
+    set(Conduit_FIND_REQUIRED_${_component} TRUE)
+  endforeach()
+
+  if (CONDUIT_FOUND AND CONDUIT_LIBRARIES)
+    set(_conduit_missing_mpi_lib FALSE)
+    foreach(_required_lib IN ITEMS conduit_blueprint_mpi conduit_relay_mpi conduit_relay_mpi_io)
+      set(_conduit_found_required_lib FALSE)
+      foreach(_lib IN LISTS CONDUIT_LIBRARIES)
+        get_filename_component(_lib_name "${_lib}" NAME_WE)
+        string(REGEX REPLACE "^lib" "" _lib_name "${_lib_name}")
+        if (_lib_name STREQUAL _required_lib)
+          set(_conduit_found_required_lib TRUE)
+          break()
+        endif()
+      endforeach()
+      if (NOT _conduit_found_required_lib)
+        set(_conduit_missing_mpi_lib TRUE)
+        break()
+      endif()
+    endforeach()
+
+    if (_conduit_missing_mpi_lib)
+      unset(CONDUIT_FOUND CACHE)
+      unset(CONDUIT_INCLUDE_DIR CACHE)
+      unset(CONDUIT_INCLUDE_DIRS CACHE)
+      unset(CONDUIT_LIBRARY CACHE)
+      unset(CONDUIT_LIBRARIES CACHE)
+      foreach(_component IN ITEMS blueprint_mpi relay_mpi relay_mpi_io)
+        unset(CONDUIT_${_component}_INCLUDE_DIR CACHE)
+        unset(CONDUIT_${_component}_LIBRARY CACHE)
+      endforeach()
+    endif()
+  endif()
+endif()
+
 mfem_find_package(Conduit CONDUIT CONDUIT_DIR
   "include;include/conduit" conduit.hpp "lib" conduit
   "Paths to headers required by Conduit." "Libraries required by Conduit."
@@ -42,6 +84,8 @@ mfem_find_package(Conduit CONDUIT CONDUIT_DIR
     "include;include/conduit" conduit_blueprint_mpi.hpp "lib" conduit_blueprint_mpi
   ADD_COMPONENT relay
     "include;include/conduit" conduit_relay.hpp "lib" conduit_relay
+  ADD_COMPONENT relay_mpi_io
+    "include;include/conduit" conduit_relay_mpi_io.hpp "lib" conduit_relay_mpi_io
   ADD_COMPONENT relay_mpi
     "include;include/conduit" conduit_relay_mpi.hpp "lib" conduit_relay_mpi)
 
