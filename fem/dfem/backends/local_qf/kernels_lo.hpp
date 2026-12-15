@@ -271,7 +271,7 @@ template<int VDIM, int DIM, int MQ1>
 inline MFEM_HOST_DEVICE void EvalZ(const int d1d, const int q1d,
                                    const real_t (*B)[MQ1],
                                    const real_t (&sm0)[MQ1][MQ1][MQ1][DIM],
-                                   ker::regs3d_t<VDIM, MQ1> &reg)
+                                   ker::regs3d_v_t<VDIM, MQ1> &reg)
 {
    static_assert(VDIM <= DIM, "shared value workspace must fit VDIM");
    MFEM_FOREACH_THREAD(qz, z, q1d)
@@ -302,7 +302,7 @@ inline MFEM_HOST_DEVICE void Eval3d(const int d1d, const int q1d,
                                     const real_t (*B)[MQ1],
                                     real_t (&sm0)[MQ1][MQ1][MQ1][DIM],
                                     real_t (&sm1)[MQ1][MQ1][MQ1][DIM],
-                                    ker::regs3d_t<VDIM, MQ1> &reg)
+                                    ker::regs3d_v_t<VDIM, MQ1> &reg)
 {
    loz::EvalX<VDIM, DIM, MQ1>(d1d, q1d, B, sm0, sm1);
    loz::EvalY<VDIM, DIM, MQ1>(d1d, q1d, B, sm1, sm0);
@@ -373,7 +373,7 @@ inline MFEM_HOST_DEVICE void GradZ(const int d1d, const int q1d,
                                    const real_t (*B)[MQ1],
                                    const real_t (*G)[MQ1],
                                    const real_t (&sm0)[MQ1][MQ1][MQ1][DIM],
-                                   ker::regs3d_t<DIM, MQ1> &reg)
+                                   ker::regs3d_v_t<DIM, MQ1> &reg)
 {
    MFEM_FOREACH_THREAD(qz, z, q1d)
    {
@@ -403,7 +403,7 @@ inline MFEM_HOST_DEVICE void VectorGradZ(
    const int d1d, const int q1d, const int c,
    const real_t (*B)[MQ1], const real_t (*G)[MQ1],
    const real_t (&sm0)[MQ1][MQ1][MQ1][DIM],
-   ker::regs3d_vd_t<VDIM, DIM, MQ1> &reg)
+   ker::regs3d_m_t<VDIM, DIM, MQ1> &reg)
 {
    MFEM_FOREACH_THREAD(qz, z, q1d)
    {
@@ -434,7 +434,7 @@ inline MFEM_HOST_DEVICE void Grad3d(const int d1d, const int q1d,
                                     const real_t (*G)[MQ1],
                                     real_t (&sm0)[MQ1][MQ1][MQ1][DIM],
                                     real_t (&sm1)[MQ1][MQ1][MQ1][DIM],
-                                    ker::regs3d_t<DIM, MQ1> &reg)
+                                    ker::regs3d_v_t<DIM, MQ1> &reg)
 {
    loz::GradX<DIM, MQ1>(d1d, q1d, B, G, sm0, sm1);
    loz::GradY<DIM, MQ1>(d1d, q1d, B, G, sm1, sm0);
@@ -448,7 +448,7 @@ inline MFEM_HOST_DEVICE void VectorGrad3d(const int d1d, const int q1d,
                                           const real_t (*G)[MQ1],
                                           real_t (&sm0)[MQ1][MQ1][MQ1][DIM],
                                           real_t (&sm1)[MQ1][MQ1][MQ1][DIM],
-                                          ker::regs3d_vd_t<VDIM, DIM, MQ1> &reg)
+                                          ker::regs3d_m_t<VDIM, DIM, MQ1> &reg)
 {
    loz::GradX<DIM, MQ1>(d1d, q1d, B, G, sm0, sm1);
    loz::GradY<DIM, MQ1>(d1d, q1d, B, G, sm1, sm0);
@@ -473,15 +473,15 @@ struct lo_ker_backend
 
    template<int VDIM>
    using qreg_t = pick_byDIM<DIM,
-         ker::regs1d_t<VDIM, MQ1>,
-         ker::regs2d_t<VDIM, MQ1>,
-         ker::regs3d_t<VDIM, MQ1>>;
+         ker::regs1d_v_t<VDIM, MQ1>,
+         ker::regs2d_v_t<VDIM, MQ1>,
+         ker::regs3d_v_t<VDIM, MQ1>>;
 
    template<int VDIM, int SDIM>
    using qreg_vd_t = pick_byDIM<DIM,
-         ker::regs1d_vd_t<VDIM, SDIM, MQ1>,
-         ker::regs2d_vd_t<VDIM, SDIM, MQ1>,
-         ker::regs3d_vd_t<VDIM, SDIM, MQ1>>;
+         ker::regs1d_m_t<VDIM, SDIM, MQ1>,
+         ker::regs2d_m_t<VDIM, SDIM, MQ1>,
+         ker::regs3d_m_t<VDIM, SDIM, MQ1>>;
 
    struct Shared1d
    {
@@ -603,7 +603,7 @@ struct lo_ker_backend
    template<int RNK,
             typename ArgRegT,
             typename XE_T,
-            typename FieldParamT = ArgRegT>
+            typename FieldParamT>
    static MFEM_HOST_DEVICE void load_gradient(Shared &s,
                                               const int e,
                                               const int d,
@@ -681,7 +681,7 @@ struct lo_ker_backend
       }
    }
 
-   template<typename ArgRegT, typename YE_T>
+   template<typename FieldParamT, typename ArgRegT, typename YE_T>
    static MFEM_HOST_DEVICE void write_value(Shared &s,
                                             const int e,
                                             const int d,
@@ -691,8 +691,7 @@ struct lo_ker_backend
                                             ArgRegT &rarg)
    {
       ker::LoadMatrix(d, q, B, s.B);
-      using field_t = std::remove_cv_t<std::remove_reference_t<ArgRegT>>;
-      /// See NOTE in load_value_byVDIM for why this is needed.
+      using field_t = std::remove_cv_t<std::remove_reference_t<FieldParamT>>;
       write_byVDIM<qf_value_vdim_v<field_t>>(s, e, d, q, YE, rarg);
    }
 
@@ -972,7 +971,7 @@ public:
    template<int RNK,
             typename ArgRegT,
             typename YE_T,
-            typename FieldParamT = ArgRegT>
+            typename FieldParamT>
    static MFEM_HOST_DEVICE void write_gradient(Shared &s,
                                                const int e,
                                                const int d,
@@ -1225,7 +1224,7 @@ struct LocalQFLOBackend
    /// Interpolate a field to quadrature points.
    /// Since we dispatch based on the DofToQuadMap, we can handle both
    /// scalar and vector FE.
-   template<typename ArgRegT, typename XE_T>
+   template<typename ArgRegT, typename XE_T, typename FieldParamT>
    static inline MFEM_HOST_DEVICE void LoadValue(Shared &s,
                                                  const int e,
                                                  const DofToQuadMap &dtq,
@@ -1237,7 +1236,7 @@ struct LocalQFLOBackend
          backend_t::template load_vector<Value<>>(s, e, dtq, XE, rarg);
          return;
       }
-      backend_t::template load_value<ArgRegT>(
+      backend_t::template load_value<FieldParamT>(
          s, e, dtq.D1D(), dtq.Q1D(), dtq.B, XE, rarg);
    }
 
@@ -1257,7 +1256,7 @@ struct LocalQFLOBackend
    template<int RNK,
             typename ArgRegT,
             typename XE_T,
-            typename FieldParamT = ArgRegT>
+            typename FieldParamT>
    static inline MFEM_HOST_DEVICE void LoadGradient(Shared &s,
                                                     const int e,
                                                     const DofToQuadMap &dtq,
@@ -1501,7 +1500,7 @@ struct LocalQFLOBackend
    /// Integrate qp scalars against test basis functions.
    /// Since we dispatch based on the DofToQuadMap, we can deal with both
    /// scalar and vector FE.
-   template<typename ArgRegT, typename YE_T>
+   template<typename ArgRegT, typename YE_T, typename FieldParamT>
    static inline MFEM_HOST_DEVICE void WriteValue(Shared &s,
                                                   const int e,
                                                   const DofToQuadMap &dtq,
@@ -1513,7 +1512,8 @@ struct LocalQFLOBackend
          backend_t::template write_vector<Value<>>(s, e, dtq, YE, rarg);
          return;
       }
-      backend_t::write_value(s, e, dtq.D1D(), dtq.Q1D(), dtq.B, YE, rarg);
+      backend_t::template write_value<FieldParamT>(
+         s, e, dtq.D1D(), dtq.Q1D(), dtq.B, YE, rarg);
    }
 
    // ─────────────────────────────────────────────────────
@@ -1532,7 +1532,7 @@ struct LocalQFLOBackend
    template<int RNK,
             typename ArgRegT,
             typename YE_T,
-            typename FieldParamT = ArgRegT>
+            typename FieldParamT>
    static inline MFEM_HOST_DEVICE void WriteGradient(Shared &s,
                                                      const int e,
                                                      const DofToQuadMap &dtq,

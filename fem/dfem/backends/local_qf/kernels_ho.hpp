@@ -291,8 +291,8 @@ struct ho_ker_backend
 
    template<int VDIM, int SDIM>
    using del_reg_t = pick_byDIM<DIM, void,
-         ker::vd_regs2d_t<VDIM, SDIM, MQ1>,
-         ker::vd_regs3d_t<VDIM, SDIM, MQ1>>;
+         ker::m_regs2d_t<VDIM, SDIM, MQ1>,
+         ker::m_regs3d_t<VDIM, SDIM, MQ1>>;
 
    using vector_dofs_t = std::conditional_t<(DIM == 2),
          ker::s_regs2d_t<MQ1>, ker::s_regs3d_t<MQ1>>;
@@ -853,7 +853,9 @@ struct LocalQFHOBackend
    /// Interpolate a field to quadrature points.
    /// Since we dispatch based on the DofToQuadMap, we can handle both
    /// scalar and vector FE.
-   template<typename ArgRegT, typename XE_T>
+   /// The q-function parameter type @a FieldParamT is unused: the register
+   /// type @a ArgRegT selects the interpolation overloads.
+   template<typename ArgRegT, typename XE_T, typename FieldParamT>
    static inline MFEM_HOST_DEVICE void LoadValue(Shared &s,
                                                  const int e,
                                                  const DofToQuadMap &dtq,
@@ -888,7 +890,7 @@ struct LocalQFHOBackend
    template<int RNK,
             typename ArgRegT,
             typename XE_T,
-            typename FieldParamT = ArgRegT>
+            typename FieldParamT>
    static inline MFEM_HOST_DEVICE void LoadGradient(Shared &s,
                                                     const int e,
                                                     const DofToQuadMap &dtq,
@@ -1085,7 +1087,8 @@ struct LocalQFHOBackend
    /// Integrate qp scalars against test basis functions.
    /// Since we dispatch based on the DofToQuadMap, we can deal with both
    /// scalar and vector FE.
-   template<typename ArgRegT, typename YE_T>
+   /// See LoadValue() for the unused @a FieldParamT.
+   template<typename ArgRegT, typename YE_T, typename FieldParamT>
    static inline MFEM_HOST_DEVICE void WriteValue(Shared &s,
                                                   const int e,
                                                   const DofToQuadMap &dtq,
@@ -1119,7 +1122,7 @@ struct LocalQFHOBackend
    template<int RNK,
             typename ArgRegT,
             typename YE_T,
-            typename FieldParamT = ArgRegT>
+            typename FieldParamT>
    static inline MFEM_HOST_DEVICE void WriteGradient(Shared &s,
                                                      const int e,
                                                      const DofToQuadMap &dtq,

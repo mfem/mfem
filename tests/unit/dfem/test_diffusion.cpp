@@ -70,7 +70,7 @@ struct Diffusion
          dvecd_t &dvdxi) const
       {
          dvdxi = qdata * dudxi;
-      };
+      }
    };
 };
 

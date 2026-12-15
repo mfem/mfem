@@ -39,7 +39,6 @@ set(UNIT_TESTS_SRCS
   dfem/test_diffusion.cpp
   dfem/test_divergence.cpp
   dfem/test_fieldoperator.cpp
-  dfem/test_functional.cpp  
   dfem/test_dfem_scratch.cpp
   enzyme/test_enzyme_scratch.cpp
   enzyme/test_enzyme_scratch_multikernel.cpp
@@ -71,6 +70,7 @@ set(UNIT_TESTS_SRCS
   general/test_umpire_mem.cpp
   general/test_zlib.cpp
   linalg/test_amgfsolver.cpp
+  linalg/test_amgxsolver.cpp
   linalg/test_cg_indefinite.cpp
   linalg/test_chebyshev.cpp
   linalg/test_complex_dense_matrix.cpp
@@ -94,6 +94,7 @@ set(UNIT_TESTS_SRCS
   linalg/test_particlevector.cpp
   linalg/test_petsc_nonlinear.cpp
   linalg/test_sparsesmoothers.cpp
+  linalg/test_tensor.cpp
   linalg/test_vector.cpp
   linalg/test_dual.cpp
   linalg/test_tensor.cpp
@@ -130,6 +131,7 @@ set(UNIT_TESTS_SRCS
   fem/test_calcshape.cpp
   fem/test_calcvshape.cpp
   fem/test_calchessian.cpp
+  fem/test_cmplx_gridfunc_save.cpp
   fem/test_coefficient.cpp
   fem/test_col_lag_der.cpp
   fem/test_datacollection.cpp
@@ -188,10 +190,12 @@ set(UNIT_TESTS_SRCS
   fem/test_quadraturefunc.cpp
   fem/test_r1d_bilininteg.cpp
   fem/test_r2d_bilininteg.cpp
+  fem/test_regs.cpp
   fem/test_sparse_matrix.cpp
   fem/test_sum_bilin.cpp
   fem/test_surf_blf.cpp
   fem/test_tet_reorder.cpp
+  fem/test_tmop.cpp
   fem/test_transfer.cpp
   fem/test_var_order.cpp
   fem/test_white_noise.cpp

@@ -770,6 +770,120 @@ TEST_CASE("TetEdgeFaceCommunication", "[Parallel], [NCMesh]")
    CHECK(pfes.GlobalTrueVSize() == fes.GetTrueVSize());
 }
 
+// Checks that the faces and face orientations of all the face neighbor
+// elements of a 3D parallel mesh are set.
+static void CheckFaceNbrElementFaces(ParMesh &pmesh)
+{
+   Array<int> nbr_faces, nbr_ori;
+   for (int i = 0; i < pmesh.GetNFaceNeighborElements(); i++)
+   {
+      pmesh.GetFaceNbrElementFaces(pmesh.GetNE() + i, nbr_faces, nbr_ori);
+      const int nf = pmesh.face_nbr_elements[i]->GetNFaces();
+      REQUIRE(nbr_faces.Size() == nf);
+      REQUIRE(nbr_ori.Size() == nf);
+      for (int j = 0; j < nf; j++)
+      {
+         CHECK(nbr_faces[j] >= 0);
+         CHECK(nbr_ori[j] >= 0);
+      }
+   }
+}
+
+TEST_CASE("FaceNbrOrientationsMixedTriFaces", "[Parallel], [NCMesh]")
+{
+   // A row of two hexahedra and a cube split into two prisms, one cell per
+   // rank: only rank 1 has a face neighbor with triangular faces, and rank 0
+   // has no triangular faces at all. The orientations are exchanged with every
+   // face neighbor, so all ranks must take part, or the face neighbor exchanges
+   // that follow receive the wrong messages.
+   if (Mpi::WorldSize() < 3) { return; }
+
+   Mesh smesh(3, 16, 4);
+   for (int k = 0; k < 2; k++)
+   {
+      for (int j = 0; j < 2; j++)
+      {
+         for (int i = 0; i < 4; i++)
+         {
+            smesh.AddVertex(i, j, k);
+         }
+      }
+   }
+   auto v = [](int i, int j, int k) { return i + 4 * (j + 2 * k); };
+   for (int i = 0; i < 2; i++)
+   {
+      smesh.AddHex(v(i, 0, 0), v(i + 1, 0, 0), v(i + 1, 1, 0), v(i, 1, 0),
+                   v(i, 0, 1), v(i + 1, 0, 1), v(i + 1, 1, 1), v(i, 1, 1));
+   }
+   // Prisms extruded along y, the first one sharing the face x = 2 with the
+   // second hexahedron.
+   smesh.AddWedge(v(2, 0, 0), v(2, 0, 1), v(3, 0, 1),
+                  v(2, 1, 0), v(2, 1, 1), v(3, 1, 1));
+   smesh.AddWedge(v(2, 0, 0), v(3, 0, 1), v(3, 0, 0),
+                  v(2, 1, 0), v(3, 1, 1), v(3, 1, 0));
+   smesh.FinalizeTopology();
+   smesh.Finalize(true, true);
+   for (int e = 0; e < smesh.GetNE(); e++)
+   {
+      REQUIRE(smesh.GetElementVolume(e) > 0.0);
+   }
+   smesh.EnsureNCMesh(true);
+
+   int partition[4] = {0, 1, 2, 2};
+   ParMesh pmesh(MPI_COMM_WORLD, smesh, partition);
+   pmesh.ExchangeFaceNbrData();
+
+   // The face orientations of the face neighbor elements are available on all
+   // ranks, including rank 0, whose face neighbors are all hexahedra.
+   CheckFaceNbrElementFaces(pmesh);
+
+   // The face neighbor data of a grid function are its values on the face
+   // neighbor elements.
+   FunctionCoefficient coeff([](const Vector &x)
+   { return x(0) * x(0) + 2.0 * x(1) - x(0) * x(2); });
+   H1_FECollection fec(2, 3);
+   ParFiniteElementSpace pfes(&pmesh, &fec);
+   ParGridFunction gf(&pfes);
+   gf.ProjectCoefficient(coeff);
+   gf.ExchangeFaceNbrData();
+
+   Array<int> vdofs;
+   Vector expected, actual;
+   for (int i = 0; i < pmesh.GetNFaceNeighborElements(); i++)
+   {
+      pfes.GetFaceNbrElementVDofs(i, vdofs);
+      expected.SetSize(vdofs.Size());
+      pfes.GetFaceNbrFE(i)->Project(
+         coeff, *pmesh.GetFaceNbrElementTransformation(i), expected);
+      gf.FaceNbrData().GetSubVector(vdofs, actual);
+      expected -= actual;
+      CHECK(expected.Normlinf() < 1e-12);
+   }
+   int num_nbr_elems = pmesh.GetNFaceNeighborElements();
+   MPI_Allreduce(MPI_IN_PLACE, &num_nbr_elems, 1, MPI_INT, MPI_SUM,
+                 MPI_COMM_WORLD);
+   CHECK(num_nbr_elems > 0);
+}
+
+TEST_CASE("FaceNbrOrientationsHex", "[Parallel], [NCMesh]")
+{
+   // The face orientations of the face neighbor elements are also available
+   // when no element has triangular faces, as for conforming meshes, also
+   // after a refinement.
+   Mesh smesh = Mesh::MakeCartesian3D(Mpi::WorldSize(), 2, 1,
+                                      Element::HEXAHEDRON);
+   smesh.EnsureNCMesh(true);
+   ParMesh pmesh(MPI_COMM_WORLD, smesh);
+   pmesh.ExchangeFaceNbrData();
+   CheckFaceNbrElementFaces(pmesh);
+
+   Array<Refinement> refs;
+   if (pmesh.GetNE() > 0) { refs.Append(Refinement(0)); }
+   pmesh.GeneralRefinement(refs);
+   pmesh.ExchangeFaceNbrData();
+   CheckFaceNbrElementFaces(pmesh);
+}
+
 TEST_CASE("HangingVertexOwnership", "[Parallel], [NCMesh]")
 {
    if (Mpi::WorldSize() < 3) { return; }
@@ -1737,7 +1851,6 @@ TEST_CASE("ParTetFaceFlips", "[Parallel], [NCMesh]")
       IntegrationRule left_eir(ir.GetNPoints()),
                       right_eir(ir.GetNPoints()); // element integration rules
 
-      bool y_valid = true, z_valid = true;
       for (int n = 0; n < mesh.GetNBE(); n++)
       {
          auto f = mesh.GetBdrElementFaceIndex(n);
@@ -1750,7 +1863,7 @@ TEST_CASE("ParTetFaceFlips", "[Parallel], [NCMesh]")
          face_element_transform.Loc1.Transform(ir, left_eir);
          face_element_transform.Loc2.Transform(ir, right_eir);
 
-         constexpr real_t tol = 1e-14;
+         constexpr real_t tol = 1e3*std::numeric_limits<real_t>::epsilon();
          REQUIRE(left_eir.GetNPoints() == ir.GetNPoints());
          REQUIRE(right_eir.GetNPoints() == ir.GetNPoints());
          Vector left_val, right_val;
@@ -1758,10 +1871,10 @@ TEST_CASE("ParTetFaceFlips", "[Parallel], [NCMesh]")
          {
             face_element_transform.Elem1->SetIntPoint(&left_eir[i]);
             coords->GetVectorValue(*face_element_transform.Elem1, left_eir[i], left_val);
-            coords->GetVectorValue(*face_element_transform.Elem1, left_eir[i], right_val);
-            REQUIRE(std::abs(left_val(0) - right_val(0)) < tol);
-            REQUIRE(std::abs(left_val(1) - right_val(1)) < tol);
-            REQUIRE(std::abs(left_val(2) - right_val(2)) < tol);
+            coords->GetVectorValue(*face_element_transform.Elem2, right_eir[i], right_val);
+            REQUIRE(left_val(0) - right_val(0) == MFEM_Approx(0.0, tol));
+            REQUIRE(left_val(1) - right_val(1) == MFEM_Approx(0.0, tol));
+            REQUIRE(left_val(2) - right_val(2) == MFEM_Approx(0.0, tol));
             E.GetVectorValue(*face_element_transform.Elem1, left_eir[i], left_val);
 
             face_element_transform.Elem2->SetIntPoint(&right_eir[i]);
@@ -1769,12 +1882,10 @@ TEST_CASE("ParTetFaceFlips", "[Parallel], [NCMesh]")
 
             // Check that the second and third rows agree. The y and z should
             // agree as the normal is in the x direction.
-            y_valid &= (std::abs(left_val(1) - right_val(1)) < tol);
-            z_valid &= (std::abs(left_val(2) - right_val(2)) < tol);
+            REQUIRE(left_val(1) - right_val(1) == MFEM_Approx(0.0, tol));
+            REQUIRE(left_val(2) - right_val(2) == MFEM_Approx(0.0, tol));
          }
       }
-      CHECK(y_valid);
-      CHECK(z_valid);
 
       return fe_space.GlobalTrueVSize();
    };
@@ -2965,7 +3076,6 @@ TEST_CASE("TetFaceFlips", "[NCMesh]")
          CHECK(num_essential_vdof == vdof_list.Size());
       }
 
-      bool y_valid = true, z_valid = true;
       for (int n = 0; n < mesh.GetNBE(); n++)
       {
          // NOTE: only works for internal boundaries
@@ -2983,7 +3093,7 @@ TEST_CASE("TetFaceFlips", "[NCMesh]")
             face_element_transform.Loc1.Transform(ir, left_eir);
             face_element_transform.Loc2.Transform(ir, right_eir);
 
-            constexpr real_t tol = 1e-14;
+            constexpr real_t tol = 1e3*std::numeric_limits<real_t>::epsilon();
             REQUIRE(left_eir.GetNPoints() == ir.GetNPoints());
             REQUIRE(right_eir.GetNPoints() == ir.GetNPoints());
             Vector left_val, right_val;
@@ -2991,10 +3101,10 @@ TEST_CASE("TetFaceFlips", "[NCMesh]")
             {
                face_element_transform.Elem1->SetIntPoint(&left_eir[i]);
                coords->GetVectorValue(*face_element_transform.Elem1, left_eir[i], left_val);
-               coords->GetVectorValue(*face_element_transform.Elem1, left_eir[i], right_val);
-               REQUIRE(std::abs(left_val(0) - right_val(0)) < tol);
-               REQUIRE(std::abs(left_val(1) - right_val(1)) < tol);
-               REQUIRE(std::abs(left_val(2) - right_val(2)) < tol);
+               coords->GetVectorValue(*face_element_transform.Elem2, right_eir[i], right_val);
+               REQUIRE(left_val(0) - right_val(0) == MFEM_Approx(0.0, tol));
+               REQUIRE(left_val(1) - right_val(1) == MFEM_Approx(0.0, tol));
+               REQUIRE(left_val(2) - right_val(2) == MFEM_Approx(0.0, tol));
                E.GetVectorValue(*face_element_transform.Elem1, left_eir[i], left_val);
 
                face_element_transform.Elem2->SetIntPoint(&right_eir[i]);
@@ -3002,13 +3112,11 @@ TEST_CASE("TetFaceFlips", "[NCMesh]")
 
                // Check that the second and third rows agree. The y and z should
                // agree as the normal is in the x direction
-               y_valid &= (std::abs(left_val(1) - right_val(1)) < tol);
-               z_valid &= (std::abs(left_val(2) - right_val(2)) < tol);
+               REQUIRE(left_val(1) - right_val(1) == MFEM_Approx(0.0, tol));
+               REQUIRE(left_val(2) - right_val(2) == MFEM_Approx(0.0, tol));
             }
          }
       }
-      CHECK(y_valid);
-      CHECK(z_valid);
    };
 
    SECTION("Conformal")
