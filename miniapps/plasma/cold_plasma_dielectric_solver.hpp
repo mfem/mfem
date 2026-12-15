@@ -584,8 +584,8 @@ private:
    ParComplexGridFunction * prev_phi_; // Complex sheath potential temporary (H1)
    ParComplexGridFunction * next_phi_; // Complex sheath potential temporary (H1)
    ParComplexGridFunction * z_; // Complex sheath potential (H1)
-   ParGridFunction        * power_absorp_t_; // Real valued total power absorption (H1)
-   Array<ParGridFunction*>  power_absorp_s_; // Power absorption by species (H1)
+   ParGridFunction        * power_absorp_t_; // Real valued total power absorption (L2, order 2p-1)
+   Array<ParGridFunction*>  power_absorp_s_; // Power absorption by species (L2, order 2p-1)
 
    ParGridFunction * rectPot_; // Real valued rectified potential (H1)
    ParComplexGridFunction * j_;   // Complex current density (HCurl)

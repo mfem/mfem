@@ -465,13 +465,20 @@ CPDSolver::CPDSolver(ParMesh & pmesh, int order, double omega,
    }
 
    // Absorbed power density maps [W/m^3]
-   power_absorp_t_ = new ParGridFunction(H1FESpace_);
+   // Discontinuous space for the power maps: the power density is a
+   // product of two order-p fields, and a continuous (H1) projection only
+   // samples it at shared nodes, which shows up as element-scale noise.
+   if (L2FESpace2p_ == NULL)
+   {
+      L2FESpace2p_ = new L2_ParFESpace(pmesh_, 2*order-1, pmesh_->Dimension());
+   }
+   power_absorp_t_ = new ParGridFunction(L2FESpace2p_);
    *power_absorp_t_ = 0.0;
 
    power_absorp_s_.SetSize(susceptReSpecies_.Size());
    for (int i=0; i<power_absorp_s_.Size(); i++)
    {
-      power_absorp_s_[i] = new ParGridFunction(H1FESpace_);
+      power_absorp_s_[i] = new ParGridFunction(L2FESpace2p_);
       *power_absorp_s_[i] = 0.0;
    }
 

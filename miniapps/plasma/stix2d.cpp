@@ -448,6 +448,7 @@ int main(int argc, char *argv[])
    int init_amr_max_dofs = 100000;
    int ser_ref_levels = 0;
    int order = 1;
+   int visit_lod = -1;
    int maxit = 100;
    int sol = 7;
    int prec = 1;
@@ -930,6 +931,9 @@ int main(int argc, char *argv[])
                   "Enable or disable GLVis visualization.");
    args.AddOption(&visit, "-visit", "--visit", "-no-visit", "--no-visit",
                   "Enable or disable VisIt visualization.");
+   args.AddOption(&visit_lod, "-visit-lod", "--visit-levels-of-detail",
+                  "VisIt levels of detail (sub-samples per element edge); "
+                  "default 2*order-1 to resolve the high-order power maps.");
    args.AddOption(&pml, "-pml", "--pml", "-no-pml", "--no-pml",
                   "Enable or disable Cartesian PML");
    args.AddOption(&thermal, "-warm", "--warm", "-cold", "--cold",
@@ -2132,6 +2136,8 @@ int main(int argc, char *argv[])
 
    // Initialize VisIt visualization
    VisItDataCollection visit_dc("STIX2D-AMR-Parallel", &pmesh);
+   visit_dc.SetLevelsOfDetail(visit_lod > 0 ? visit_lod :
+                              std::max(1, 2 * order - 1));
 
    Array<ParComplexGridFunction*> auxFields;
 
@@ -3609,14 +3615,12 @@ void curve_current_source_r(const Vector &x, Vector &j)
 {
    curve_current_source_west_r(x, j);
    //curve_current_source_dip2(x, j, false);
-   //curve_current_source_v0_r(x, j);
 }
 
 void curve_current_source_i(const Vector &x, Vector &j)
 {
    curve_current_source_west_i(x, j);
    //curve_current_source_dip2(x, j, true);
-   //curve_current_source_v0_i(x, j);
 }
 
 void e_bc_r(const Vector &x, Vector &E)
