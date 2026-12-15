@@ -413,6 +413,7 @@ void Update(ParFiniteElementSpace & H1FESpace,
             Coefficient & TiCoef,
             Coefficient & nueCoef,
             Coefficient & nuiCoef,
+            const Vector & numbers,
             int & size_h1,
             int & size_l2,
             Array<int> & density_offsets,
@@ -486,6 +487,8 @@ int main(int argc, char *argv[])
 
    const char *mdpt_data = "";
    const char *mtpt_data = "";
+   const char *dp_rz_data = "";
+   const char *tp_rz_data = "";
 
    PlasmaProfile::Type dpt_def = PlasmaProfile::CONSTANT;
    PlasmaProfile::Type dpt_vac = PlasmaProfile::CONSTANT;
@@ -601,10 +604,14 @@ int main(int argc, char *argv[])
                   "Thickness of cylindrically extruded mesh in degrees.");
    args.AddOption(&mdpt_data, "-mdpt-data", "--mesh-density-data-values",
                   "Input density data.");
+   args.AddOption(&dp_rz_data, "-dp-rz-data", "--density-rz-data",
+                  "Scattered density data file (columns: R Z value), "
+                  "used by density profile type 24 (SCATTERED_RZ).");
    args.AddOption((int*)&dpt_def, "-dp", "--density-profile",
                   "Density Profile Type (for ions): \n"
                   "0 - Constant, 1 - Constant Gradient, "
-                  "2 - Hyprebolic Tangent, 3 - Elliptic Cosine.");
+                  "2 - Hyprebolic Tangent, 3 - Elliptic Cosine, "
+                  "24 - Scattered RZ data (see -dp-rz-data).");
    args.AddOption(&dpp_def, "-dpp", "--density-profile-params",
                   "Density Profile Parameters:\n"
                   "   CONSTANT: density value\n"
@@ -665,10 +672,14 @@ int main(int argc, char *argv[])
                   "radius in x, radius in y, location of center, Bz, placeholder.");
    args.AddOption(&mtpt_data, "-mtpt-data", "--mesh-temperature-data-values",
                   "Input temperature data.");
+   args.AddOption(&tp_rz_data, "-tp-rz-data", "--temperature-rz-data",
+                  "Scattered temperature data file (columns: R Z value), "
+                  "used by temperature profile type 24 (SCATTERED_RZ).");
    args.AddOption((int*)&tpt_def, "-tp", "--temperature-profile",
                   "Temperature Profile Type: \n"
                   "0 - Constant, 1 - Constant Gradient, "
-                  "2 - Hyperbolic Tangent, 3 - Elliptic Cosine.");
+                  "2 - Hyperbolic Tangent, 3 - Elliptic Cosine, "
+                  "24 - Scattered RZ data (see -tp-rz-data).");
    args.AddOption(&tpp_def, "-tpp", "--temperature-profile-params",
                   "Temperature Profile Parameters: \n"
                   "   CONSTANT: temperature value \n"
@@ -1391,6 +1402,26 @@ int main(int argc, char *argv[])
       }
    }
 
+   ScatteredRZData *scattered_DENdata = NULL;
+   ScatteredRZData *scattered_TEMPdata = NULL;
+
+   {
+      // Every rank reads the full file; each rank only evaluates it at
+      // its own DOFs during ProjectCoefficient.
+      named_ifgzstream idenrz(dp_rz_data);
+      named_ifgzstream itemprz(tp_rz_data);
+      if (idenrz)
+      {
+         scattered_DENdata = new ScatteredRZData(idenrz);
+         if (Mpi::Root()) { scattered_DENdata->PrintInfo(); }
+      }
+      if (itemprz)
+      {
+         scattered_TEMPdata = new ScatteredRZData(itemprz);
+         if (Mpi::Root()) { scattered_TEMPdata->PrintInfo(); }
+      }
+   }
+
    BFieldProfile::CoordSystem b_coord_sys =
       cyl ? BFieldProfile::POLOIDAL : BFieldProfile::CARTESIAN_3D;
    BFieldProfile BCoef(bpt, bpp, false, false, b_coord_sys, coords3d, eqdsk);
@@ -1430,7 +1461,8 @@ int main(int argc, char *argv[])
       cout << "Creating plasma profile." << endl;
    }
 
-   PlasmaProfile TeCoef(tpt_def, tpp_def, false, coord_sys, coords3d, eqdsk, interp_TEMPdata);
+   PlasmaProfile TeCoef(tpt_def, tpp_def, false, coord_sys, coords3d, eqdsk,
+                        interp_TEMPdata, scattered_TEMPdata);
    if (tpa_vac.Size() > 0)
    {
       TeCoef.SetParams(tpa_vac, tpt_vac, tpp_vac);
@@ -1444,7 +1476,8 @@ int main(int argc, char *argv[])
       TeCoef.SetParams(tpa_cor, tpt_cor, tpp_cor); 
    }
    
-   PlasmaProfile rhoCoef(dpt_def, dpp_def, false, coord_sys, coords3d, eqdsk, interp_DENdata);
+   PlasmaProfile rhoCoef(dpt_def, dpp_def, false, coord_sys, coords3d, eqdsk,
+                         interp_DENdata, scattered_DENdata);
 
    if (dpa_vac.Size() > 0)
    {
@@ -1475,17 +1508,22 @@ int main(int argc, char *argv[])
 
    nui_gf.ProjectCoefficient(nuiCoef);
 
-   for (int i=0; i<=numbers.Size(); i++)
+   // Every block holds the same profile (density scaled per species), so
+   // project once into block 0 and copy. This avoids re-evaluating
+   // expensive coefficients (e.g. SCATTERED_RZ) once per species.
+   temperature_gf.MakeRef(&H1FESpace, temperature.GetBlock(0).GetMemory());
+   temperature_gf.ProjectCoefficient(TeCoef);
+   for (int i=1; i<=numbers.Size(); i++)
    {
-      temperature_gf.MakeRef(&H1FESpace, temperature.GetBlock(i).GetMemory());
-      temperature_gf.ProjectCoefficient(TeCoef);
+      temperature.GetBlock(i) = temperature.GetBlock(0);
    }
 
-   for (int i=0; i<charges.Size(); i++)
+   density_gf.MakeRef(&L2FESpace, density.GetBlock(0).GetMemory());
+   density_gf.ProjectCoefficient(rhoCoef);
+   for (int i=1; i<charges.Size(); i++)
    {
-      density_gf.MakeRef(&L2FESpace, density.GetBlock(i).GetMemory());
-      density_gf.ProjectCoefficient(rhoCoef);
-      density_gf *= numbers[i]/numbers[0];
+      density.GetBlock(i) = density.GetBlock(0);
+      density.GetBlock(i) *= numbers[i]/numbers[0];
    }
 
    ColdPlasmaPlaneWaveE EReCoef(wave_type[0], omega, BVec,
@@ -2074,6 +2112,18 @@ int main(int argc, char *argv[])
                  (rod_params_.Size() > 0 ||slab_params_.Size() > 0 ||curve_params_.Size() > 0) ?
                  j_src_i : NULL, vis_u, pa, true);
 
+   // The 2D problem is solved on an extruded mesh: report the absorbed power
+   // per unit length (Cartesian, slab thickness hz) or for the full torus
+   // (-cyl, wedge of hphi degrees) in addition to the domain value.
+   if (cyl)
+   {
+      CPD.SetPowerScale(360.0 / hphi, "W, full torus");
+   }
+   else
+   {
+      CPD.SetPowerScale(1.0 / hz, "W/m, per unit length");
+   }
+
    // Initialize GLVis visualization
    if (visualization)
    {
@@ -2238,7 +2288,7 @@ int main(int argc, char *argv[])
       // Update the magnetostatic solver to reflect the new state of the mesh.
       Update(H1FESpace, H1VFESpace, HCurlFESpace, HDivFESpace, L2FESpace, BCoef,
              kReCoef, rhoCoef, TeCoef, TiCoef,
-             nueCoef, nuiCoef,
+             nueCoef, nuiCoef, numbers,
              size_h1, size_l2,
              density_offsets, temperature_offsets,
              density, temperature,
@@ -2254,7 +2304,7 @@ int main(int argc, char *argv[])
          // Update again after rebalancing
          Update(H1FESpace, H1VFESpace, HCurlFESpace, HDivFESpace, L2FESpace, BCoef,
                 kReCoef, rhoCoef, TeCoef, TiCoef,
-                nueCoef, nuiCoef,
+                nueCoef, nuiCoef, numbers,
                 size_h1, size_l2,
                 density_offsets, temperature_offsets,
                 density, temperature,
@@ -2275,6 +2325,11 @@ int main(int argc, char *argv[])
       delete auxFields[i];
    }
 
+   delete suscept_real_ion2;
+   delete suscept_imag_ion2;
+   delete suscept_real_ion3;
+   delete suscept_imag_ion3;
+
    return 0;
 }
 
@@ -2290,6 +2345,7 @@ void Update(ParFiniteElementSpace & H1FESpace,
             Coefficient & TiCoef,
             Coefficient & nueCoef,
             Coefficient & nuiCoef,
+            const Vector & numbers,
             int & size_h1,
             int & size_l2,
             Array<int> & density_offsets,
@@ -2330,10 +2386,14 @@ void Update(ParFiniteElementSpace & H1FESpace,
       density_offsets[i] = density_offsets[i - 1] + size_l2;
    }
    density.Update(density_offsets);
-   for (int i=0; i<density_offsets.Size()-1; i++)
+   // Project once and copy, scaling each species' block by its share of
+   // the electron density (same as the initial projection in main)
+   density_gf.MakeRef(&L2FESpace, density.GetBlock(0).GetMemory());
+   density_gf.ProjectCoefficient(rhoCoef);
+   for (int i=1; i<density_offsets.Size()-1; i++)
    {
-      density_gf.MakeRef(&L2FESpace, density.GetBlock(i).GetMemory());
-      density_gf.ProjectCoefficient(rhoCoef);
+      density.GetBlock(i) = density.GetBlock(0);
+      density.GetBlock(i) *= numbers[i]/numbers[0];
    }
 
    size_h1 = H1FESpace.GetVSize();
@@ -2342,10 +2402,11 @@ void Update(ParFiniteElementSpace & H1FESpace,
       temperature_offsets[i] = temperature_offsets[i - 1] + size_h1;
    }
    temperature.Update(temperature_offsets);
-   for (int i=0; i<temperature_offsets.Size()-1; i++)
+   temperature_gf.MakeRef(&H1FESpace, temperature.GetBlock(0).GetMemory());
+   temperature_gf.ProjectCoefficient(TeCoef);
+   for (int i=1; i<temperature_offsets.Size()-1; i++)
    {
-      temperature_gf.MakeRef(&H1FESpace, temperature.GetBlock(i).GetMemory());
-      temperature_gf.ProjectCoefficient(TeCoef);
+      temperature.GetBlock(i) = temperature.GetBlock(0);
    }
 }
 
@@ -3548,12 +3609,14 @@ void curve_current_source_r(const Vector &x, Vector &j)
 {
    curve_current_source_west_r(x, j);
    //curve_current_source_dip2(x, j, false);
+   //curve_current_source_v0_r(x, j);
 }
 
 void curve_current_source_i(const Vector &x, Vector &j)
 {
    curve_current_source_west_i(x, j);
    //curve_current_source_dip2(x, j, true);
+   //curve_current_source_v0_i(x, j);
 }
 
 void e_bc_r(const Vector &x, Vector &E)

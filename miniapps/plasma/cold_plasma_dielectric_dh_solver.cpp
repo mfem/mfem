@@ -10,6 +10,8 @@
 // CONTRIBUTING.md for details.
 
 #include "cold_plasma_dielectric_dh_solver.hpp"
+#include <iomanip>
+#include <sstream>
 #include "cold_plasma_dielectric_coefs.hpp"
 
 #ifdef MFEM_USE_MPI
@@ -498,36 +500,8 @@ CPDSolverDH::CPDSolverDH(ParMesh & pmesh, int order, double omega,
      // m2_(NULL),
      m3_(NULL),
      M3_(NULL),
-     m4r_(NULL),
-     m4i_(NULL),
-     m4cr_(NULL),
-     m4ci_(NULL),
-     m4solr_(NULL),
-     m4soli_(NULL),
-     M4r_(NULL),
-     M4i_(NULL),
-     M4cr_(NULL),
-     M4ci_(NULL),
-     M4solr_(NULL),
-     M4soli_(NULL),
      PHIr_(NULL),
      PHIi_(NULL),
-     RHSr1_(NULL),
-     RHSi1_(NULL),
-     RHSr2_(NULL),
-     RHSi2_(NULL),
-     RHSr3_(NULL),
-     RHSi3_(NULL),
-     RHSr4_(NULL),
-     RHSi4_(NULL),
-     TMPr2_(NULL),
-     TMPi2_(NULL),
-     TMPr3_(NULL),
-     TMPi3_(NULL),
-     TMPr4_(NULL),
-     TMPi4_(NULL),
-     Er_(NULL),
-     Ei_(NULL),
      // m12EpsRe_(NULL),
      // m12EpsIm_(NULL),
      m1_(NULL),
@@ -570,10 +544,6 @@ CPDSolverDH::CPDSolverDH(ParMesh & pmesh, int order, double omega,
      e_plus_(NULL),
      e_min_(NULL),
      power_absorp_t_(NULL),
-     power_absorp_e_(NULL),
-     power_absorp_i1_(NULL),
-     power_absorp_i2_(NULL),
-     power_absorp_i3_(NULL),
      h_v_(NULL),
      e_v_(NULL),
      d_v_(NULL),
@@ -603,6 +573,8 @@ CPDSolverDH::CPDSolverDH(ParMesh & pmesh, int order, double omega,
      susceptImCoef_i2_(susceptImCoef_i2),
      susceptReCoef_i3_(susceptReCoef_i3),
      susceptImCoef_i3_(susceptImCoef_i3),
+     pabs_total_(0.0),
+     power_scale_(1.0),
      // epsAbsCoef_(&epsAbsCoef),
      muCoef_(&muCoef),
      muReCoef_(muReCoef),
@@ -702,8 +674,37 @@ CPDSolverDH::CPDSolverDH(ParMesh & pmesh, int order, double omega,
       b_hat_ = new ParGridFunction(HDivFESpace_);
       EpsPara_ = new ParComplexGridFunction(L2FESpace_);
    }
+   // Per-species susceptibilities (not owned): electrons, ion 1, ion 2, ion 3
+   {
+      MatrixCoefficient * sr[4] = { susceptReCoef_e_, susceptReCoef_i1_,
+                                    susceptReCoef_i2_, susceptReCoef_i3_
+                                  };
+      MatrixCoefficient * si[4] = { susceptImCoef_e_, susceptImCoef_i1_,
+                                    susceptImCoef_i2_, susceptImCoef_i3_
+                                  };
+      for (int i=0; i<4; i++)
+      {
+         if (sr[i] && si[i])
+         {
+            susceptReSpecies_.Append(sr[i]);
+            susceptImSpecies_.Append(si[i]);
+            speciesId_.Append(i);
+         }
+      }
+      pabs_species_.SetSize(susceptReSpecies_.Size());
+      pabs_species_ = 0.0;
+   }
+
+   // Absorbed power density maps [W/m^3]
    power_absorp_t_ = new ParGridFunction(H1FESpace_);
    *power_absorp_t_ = 0.0;
+
+   power_absorp_s_.SetSize(susceptReSpecies_.Size());
+   for (int i=0; i<power_absorp_s_.Size(); i++)
+   {
+      power_absorp_s_[i] = new ParGridFunction(H1FESpace_);
+      *power_absorp_s_[i] = 0.0;
+   }
 
    if (kReCoef_ || kImCoef_)
    {
@@ -1000,12 +1001,6 @@ CPDSolverDH::CPDSolverDH(ParMesh & pmesh, int order, double omega,
    m21EpsInv_->AddDomainIntegrator(new VectorFEMassIntegrator(*epsInvReCoef_),
                                    new VectorFEMassIntegrator(*epsInvImCoef_));
 
-   // For global power dissipation
-   m4r_ = new ParBilinearForm(HCurlFESpace_);
-   m4r_->AddDomainIntegrator(new VectorFEMassIntegrator(*susceptReCoef_));
-   m4i_ = new ParBilinearForm(HCurlFESpace_);
-   m4i_->AddDomainIntegrator(new VectorFEMassIntegrator(*susceptImCoef_));
-
    // For Core power dissipation
    // Core = volume attribute 4, SOL = volume attribute 3 (if present).
    // Guard the indices: meshes with fewer attributes (e.g. 1..3) would
@@ -1018,33 +1013,6 @@ CPDSolverDH::CPDSolverDH(ParMesh & pmesh, int order, double omega,
    sol_attr_marker_ = 0;
    if (sol_attr_marker_.Size() > 2) { sol_attr_marker_[2] = 1; }
 
-   // Core power dissipation
-   m4cr_ = new ParBilinearForm(HCurlFESpace_);
-   m4cr_->AddDomainIntegrator(new VectorFEMassIntegrator(*susceptReCoef_),core_attr_marker_);
-   m4ci_ = new ParBilinearForm(HCurlFESpace_);
-   m4ci_->AddDomainIntegrator(new VectorFEMassIntegrator(*susceptImCoef_),core_attr_marker_);
-
-   // SOL power dissipation
-   m4solr_ = new ParBilinearForm(HCurlFESpace_);
-   m4solr_->AddDomainIntegrator(new VectorFEMassIntegrator(*susceptReCoef_),sol_attr_marker_);
-   m4soli_ = new ParBilinearForm(HCurlFESpace_);
-   m4soli_->AddDomainIntegrator(new VectorFEMassIntegrator(*susceptImCoef_),sol_attr_marker_);
-
-   RHSr2_ = new HypreParVector(HCurlFESpace_);
-   RHSi2_ = new HypreParVector(HCurlFESpace_);
-   RHSr3_ = new HypreParVector(HCurlFESpace_);
-   RHSi3_ = new HypreParVector(HCurlFESpace_);
-   RHSr4_ = new HypreParVector(HCurlFESpace_);
-   RHSi4_ = new HypreParVector(HCurlFESpace_);
-   TMPr2_ = new HypreParVector(HCurlFESpace_);
-   TMPi2_ = new HypreParVector(HCurlFESpace_);
-   TMPr3_ = new HypreParVector(HCurlFESpace_);
-   TMPi3_ = new HypreParVector(HCurlFESpace_);
-   TMPr4_ = new HypreParVector(HCurlFESpace_);
-   TMPi4_ = new HypreParVector(HCurlFESpace_);
-
-   Er_ = new HypreParVector(HCurlFESpace_);
-   Ei_ = new HypreParVector(HCurlFESpace_);
 
    if (sbcs_->Size() > 0)
    {
@@ -1059,11 +1027,6 @@ CPDSolverDH::CPDSolverDH(ParMesh & pmesh, int order, double omega,
       nzD12_ = new ParMixedSesquilinearForm(HCurlFESpace_, H1FESpace_, conv_);
       m3_ = new ParBilinearForm(H1FESpace_);
 
-      PHIr_ = new HypreParVector(H1FESpace_);
-      PHIi_ = new HypreParVector(H1FESpace_);
-
-      RHSr1_ = new HypreParVector(H1FESpace_);
-      RHSi1_ = new HypreParVector(H1FESpace_);
 
       for (int i=0; i<sbcs_->Size(); i++)
       {
@@ -1321,6 +1284,10 @@ CPDSolverDH::~CPDSolverDH()
    delete e_plus_;
    delete e_min_;
    delete power_absorp_t_;
+   for (int i=0; i<power_absorp_s_.Size(); i++)
+   {
+      delete power_absorp_s_[i];
+   }
    delete b_hat_;
    // delete e_r_;
    // delete e_i_;
@@ -1373,36 +1340,8 @@ CPDSolverDH::~CPDSolverDH()
    // delete m2_;
    delete m3_;
    delete M3_;
-   delete m4r_;
-   delete m4i_;
-   delete m4cr_;
-   delete m4ci_;
-   delete m4solr_;
-   delete m4soli_;
-   delete M4r_;
-   delete M4i_;
-   delete M4cr_;
-   delete M4ci_;
-   delete M4solr_;
-   delete M4soli_;
    delete PHIr_;
    delete PHIi_;
-   delete RHSr1_;
-   delete RHSi1_;
-   delete RHSr2_;
-   delete RHSi2_;
-   delete RHSr3_;
-   delete RHSi3_;
-   delete RHSr4_;
-   delete RHSi4_;
-   delete TMPr2_;
-   delete TMPi2_;
-   delete TMPr3_;
-   delete TMPi3_;
-   delete TMPr4_;
-   delete TMPi4_;
-   delete Er_;
-   delete Ei_;
    delete sheathPowCoef_;
    // delete m12EpsRe_;
    // delete m12EpsIm_;
@@ -1616,20 +1555,6 @@ CPDSolverDH::Assemble()
       cout << " done in " << tic_toc.RealTime() << " seconds." << endl;
    }
 
-   m4r_->Assemble();
-   m4r_->Finalize();
-   m4i_->Assemble();
-   m4i_->Finalize();
-
-   m4cr_->Assemble();
-   m4cr_->Finalize();
-   m4ci_->Assemble();
-   m4ci_->Finalize();
-
-   m4solr_->Assemble();
-   m4solr_->Finalize();
-   m4soli_->Assemble();
-   m4soli_->Finalize();
 
    if ( myid_ == 0 && logging_ > 0 )
    { cout << "  Source term..." << flush; }
@@ -1741,6 +1666,10 @@ CPDSolverDH::Update()
    if (e_plus_) { e_plus_->Update(); }
    if (e_min_) { e_min_->Update(); }
    if (power_absorp_t_) { power_absorp_t_->Update(); }
+   for (int i=0; i<power_absorp_s_.Size(); i++)
+   {
+      power_absorp_s_[i]->Update();
+   }
    if (h_v_) { h_v_->Update(); }
    if (e_v_) { e_v_->Update(); }
    if (d_v_) { d_v_->Update(); }
@@ -1779,16 +1708,6 @@ CPDSolverDH::Update()
    // m12EpsIm_->Update();
    m1_->Update();
    m21EpsInv_->Update();
-   m4r_->Update();
-   m4i_->Update();
-   m4cr_->Update();
-   m4ci_->Update();
-   m4solr_->Update();
-   m4soli_->Update();
-   //RHSr2_->Update();
-   //RHSi2_->Update(); 
-   //TMPr2_->Update();
-   //TMPi2_->Update(); 
    if (m0_)
    {
       m0_->Update();
@@ -1798,8 +1717,6 @@ CPDSolverDH::Update()
       m3_->Update();
       //PHIr_->Update();
       //PHIi_->Update();
-      //RHSr1_->Update();
-      //RHSi1_->Update();
    }
    // curlMuInvCurl_->Update();
    // hCurlMass_->Update();
@@ -2098,10 +2015,11 @@ CPDSolverDH::Solve()
          double phinorm = phi_->ComputeL2Error(zeroCoef, zeroCoef);
          if (myid_ == 0) { cout << "norm of Phi: " << phinorm << endl; }
 
-         PHIr_ = phi_->real().ParallelProject();
-         PHIi_ = phi_->imag().ParallelProject();
-         M3_ = m3_->ParallelAssemble();
-         double sheath_diss = GetSheathDissipation(); 
+         // Rebuilt on every solve (the H1 space changes under AMR)
+         delete PHIr_; PHIr_ = phi_->real().ParallelProject();
+         delete PHIi_; PHIi_ = phi_->imag().ParallelProject();
+         delete M3_;   M3_   = m3_->ParallelAssemble();
+         double sheath_diss = GetSheathDissipation();
 
          if (myid_ == 0) { cout << "Sheath Dissipation: " << sheath_diss << endl; }
       }
@@ -2113,33 +2031,10 @@ CPDSolverDH::Solve()
    // Compute E from D: E = epsilon^{-1} D with BC given by -Grad(phi)
    this->computeE(*d_, *e_);
 
-   Er_ = e_->real().ParallelProject();
-   Ei_ = e_->imag().ParallelProject();
-
-   M4r_ = m4r_->ParallelAssemble();
-   M4i_ = m4i_->ParallelAssemble();
-   M4cr_ = m4cr_->ParallelAssemble();
-   M4ci_ = m4ci_->ParallelAssemble();
-   M4solr_ = m4solr_->ParallelAssemble();
-   M4soli_ = m4soli_->ParallelAssemble();
-
-   double global_diss = GetGlobalDissipation();
-   double mesh_vol = GetVolume();
-   double core_diss = GetCoreDissipation();
-   double sol_diss = GetSOLDissipation();
+   this->ComputePowerAbsorption();
 
    if (myid_ == 0)
    {
-      if (dim2_)
-      {
-         cout << "Global Total Dissipation: " << global_diss/mesh_vol << " W/m" << endl;
-      }
-      else
-      {
-         cout << "Global Total Dissipation: " << global_diss << " W" << endl;
-      }
-      //cout << "Core Dissipation: " << core_diss << " W" << endl; 
-      //cout << "SOL Dissipation: " << sol_diss << " W" << endl; 
       cout << " Solve done." << endl;
    }
 }
@@ -2468,77 +2363,156 @@ double CPDSolverDH::GetVolume() const
 }
 
 double
-CPDSolverDH::GetGlobalDissipation() const
+CPDSolverDH::GetAbsorbedPower(MatrixCoefficient & sigr,
+                              MatrixCoefficient & sigi,
+                              const Array<int> * attr_marker) const
 {
-   double global_diss = 0.0;
+   VectorGridFunctionCoefficient Er(&e_->real());
+   VectorGridFunctionCoefficient Ei(&e_->imag());
 
-   // Real suscept*E :
-   M4r_->Mult(*Er_,*RHSr2_);
-   M4i_->Mult(*Ei_,*TMPr2_);
-   *RHSr2_ -= *TMPr2_;
+   SusceptPowerDensityCoef p(Er, Ei, sigr, sigi);
 
-   // Image suscept*E :
-   M4r_->Mult(*Ei_,*RHSi2_);
-   M4i_->Mult(*Er_,*TMPi2_);
-   *RHSi2_ += *TMPi2_;
+   return IntegrateScalarCoefficient(*pmesh_, p, order_, attr_marker);
+}
 
-   global_diss = InnerProduct(*Er_,*RHSr2_) + InnerProduct(*Ei_,*RHSi2_);
-
-   return 0.5*global_diss;
+double
+CPDSolverDH::GetSpeciesDissipation(int species) const
+{
+   for (int i=0; i<speciesId_.Size(); i++)
+   {
+      if (speciesId_[i] == species) { return pabs_species_[i]; }
+   }
+   return 0.0;
 }
 
 double
 CPDSolverDH::GetCoreDissipation() const
 {
-   double core_diss = 0.0;
-
-   // Real suscept*E :
-   M4cr_->Mult(*Er_,*RHSr3_);
-   M4ci_->Mult(*Ei_,*TMPr3_);
-   *RHSr3_ -= *TMPr3_;
-
-   // Image suscept*E :
-   M4cr_->Mult(*Ei_,*RHSi3_);
-   M4ci_->Mult(*Er_,*TMPi3_);
-   *RHSi3_ += *TMPi3_;
-
-   core_diss = InnerProduct(*Er_,*RHSr3_) + InnerProduct(*Ei_,*RHSi3_);
-
-   return 0.5*core_diss;
+   return GetAbsorbedPower(*susceptReCoef_, *susceptImCoef_,
+                           &core_attr_marker_);
 }
 
 double
 CPDSolverDH::GetSOLDissipation() const
 {
-   double sol_diss = 0.0;
-
-   // Real suscept*E :
-   M4solr_->Mult(*Er_,*RHSr4_);
-   M4soli_->Mult(*Ei_,*TMPr4_);
-   *RHSr4_ -= *TMPr4_;
-
-   // Image suscept*E :
-   M4solr_->Mult(*Ei_,*RHSi4_);
-   M4soli_->Mult(*Er_,*TMPi4_);
-   *RHSi4_ += *TMPi4_;
-
-   sol_diss = InnerProduct(*Er_,*RHSr4_) + InnerProduct(*Ei_,*RHSi4_);
-
-   return 0.5*sol_diss;
+   return GetAbsorbedPower(*susceptReCoef_, *susceptImCoef_,
+                           &sol_attr_marker_);
 }
-
 
 double
 CPDSolverDH::GetSheathDissipation() const
 {
-   double sheath_diss = 0.0;
+   if (M3_ == NULL || PHIr_ == NULL || PHIi_ == NULL) { return 0.0; }
 
-   M3_->Mult(*PHIr_,*RHSr1_);
-   M3_->Mult(*PHIi_,*RHSi1_);
+   // 1/2 (phi_r . M3 phi_r + phi_i . M3 phi_i), work vectors sized from M3_
+   Vector tmp(M3_->Height());
+   double diss = 0.0;
 
-   sheath_diss = InnerProduct(*PHIr_,*RHSr1_) + InnerProduct(*PHIi_,*RHSi1_);
+   M3_->Mult(*PHIr_, tmp);
+   diss += InnerProduct(pmesh_->GetComm(), *PHIr_, tmp);
 
-   return 0.5*sheath_diss;
+   M3_->Mult(*PHIi_, tmp);
+   diss += InnerProduct(pmesh_->GetComm(), *PHIi_, tmp);
+
+   return 0.5 * diss;
+}
+
+std::string
+CPDSolverDH::speciesName(int species) const
+{
+   if (species == 0) { return "Electrons"; }
+
+   std::ostringstream oss;
+   oss << "Ion " << species;
+
+   StixCoefBase * sb = dynamic_cast<StixCoefBase*>(susceptReCoef_);
+   if (sb != NULL && species < sb->GetCharges().Size())
+   {
+      oss << " (q = " << sb->GetCharges()[species]
+          << ", m = " << sb->GetMasses()[species] << " amu)";
+   }
+   return oss.str();
+}
+
+void
+CPDSolverDH::ComputePowerAbsorption()
+{
+   if ( myid_ == 0 && logging_ > 0 )
+   {
+      cout << "Computing absorbed power ..." << endl;
+   }
+
+   // Total: from the full susceptibility tensor
+   pabs_total_ = GetAbsorbedPower(*susceptReCoef_, *susceptImCoef_);
+
+   // Breakdown by species
+   double pabs_sum = 0.0;
+   for (int i=0; i<susceptReSpecies_.Size(); i++)
+   {
+      pabs_species_[i] = GetAbsorbedPower(*susceptReSpecies_[i],
+                                          *susceptImSpecies_[i]);
+      pabs_sum += pabs_species_[i];
+   }
+
+   if (myid_ == 0)
+   {
+      const bool scaled = (power_scale_ != 1.0);
+
+      std::ios_base::fmtflags f(cout.flags());
+      std::streamsize prec = cout.precision();
+
+      cout << endl;
+      cout << "---------------- Absorbed RF power ----------------" << endl;
+      cout << std::scientific << std::setprecision(6);
+      cout << " Total absorbed power      : " << pabs_total_
+           << " W (computational domain)" << endl;
+      if (scaled)
+      {
+         cout << " Total absorbed power      : " << pabs_total_ * power_scale_
+              << " " << power_scale_label_ << endl;
+      }
+
+      for (int i=0; i<susceptReSpecies_.Size(); i++)
+      {
+         double frac = (pabs_total_ != 0.0) ?
+                       100.0 * pabs_species_[i] / pabs_total_ : 0.0;
+         cout << "   " << std::left << std::setw(34)
+              << speciesName(speciesId_[i]) << std::right << ": "
+              << pabs_species_[i] << " W  (" << std::fixed
+              << std::setprecision(2) << frac << " %)"
+              << std::scientific << std::setprecision(6);
+         if (scaled)
+         {
+            cout << "  -> " << pabs_species_[i] * power_scale_
+                 << " " << power_scale_label_;
+         }
+         cout << endl;
+      }
+
+      if (susceptReSpecies_.Size() > 0)
+      {
+         cout << " Sum over species          : " << pabs_sum << " W" << endl;
+
+         double rel_diff = (pabs_total_ != 0.0) ?
+                           fabs(pabs_sum - pabs_total_) / fabs(pabs_total_) : 0.0;
+         cout << " |sum - total| / |total|   : " << rel_diff << endl;
+         if (rel_diff > 1e-6)
+         {
+            cout << " WARNING: species powers do not add up to the total "
+                 << "(is a species missing from the breakdown?)" << endl;
+         }
+      }
+      if (pabs_total_ < 0.0)
+      {
+         cout << " WARNING: negative total absorbed power "
+              << "(check sign conventions / active regions)." << endl;
+      }
+      cout << "---------------------------------------------------" << endl;
+      cout << endl;
+
+      cout.flags(f);
+      cout.precision(prec);
+   }
 }
 
 void
@@ -2593,7 +2567,15 @@ CPDSolverDH::RegisterVisItFields(VisItDataCollection & visit_dc)
       // visit_dc.RegisterField("Re_EpsPara", &EpsPara_->real());
       // visit_dc.RegisterField("Im_EpsPara", &EpsPara_->imag());
    }
+   // Absorbed power density maps [W/m^3]
    visit_dc.RegisterField("Power_Absorp", power_absorp_t_);
+   for (int i=0; i<power_absorp_s_.Size(); i++)
+   {
+      std::ostringstream name;
+      if (speciesId_[i] == 0) { name << "Power_Absorp_E"; }
+      else                    { name << "Power_Absorp_I" << speciesId_[i]; }
+      visit_dc.RegisterField(name.str(), power_absorp_s_[i]);
+   }
 
    // visit_dc.RegisterField("Er", e_r_);
    // visit_dc.RegisterField("Ei", e_i_);
@@ -2769,22 +2751,23 @@ CPDSolverDH::WriteVisItFields(int it)
          */
       }
 
-      VectorGridFunctionCoefficient e_r(&e_->real());
-      VectorGridFunctionCoefficient e_i(&e_->imag());
+      // Absorbed power density maps
+      {
+         VectorGridFunctionCoefficient e_r(&e_->real());
+         VectorGridFunctionCoefficient e_i(&e_->imag());
 
-      MatrixVectorProductCoefficient SrEr(*susceptReCoef_, e_r);
-      MatrixVectorProductCoefficient SiEi(*susceptImCoef_, e_i);
-      MatrixVectorProductCoefficient SiEr(*susceptImCoef_, e_r);
-      MatrixVectorProductCoefficient SrEi(*susceptReCoef_, e_i);
+         SusceptPowerDensityCoef pTot(e_r, e_i,
+                                      *susceptReCoef_, *susceptImCoef_);
+         power_absorp_t_->ProjectCoefficient(pTot);
 
-      VectorSumCoefficient ReSE(SrEr,SiEi,1.0,-1.0);
-      VectorSumCoefficient ImSE(SrEi,SiEr);
-
-      InnerProductCoefficient ESE1(e_r,ReSE);
-      InnerProductCoefficient ESE2(e_i,ImSE);
-
-      SumCoefficient PowerAbsorp(ESE1,ESE2,0.5,0.5);
-      power_absorp_t_->ProjectCoefficient(PowerAbsorp);
+         for (int i=0; i<power_absorp_s_.Size(); i++)
+         {
+            SusceptPowerDensityCoef pS(e_r, e_i,
+                                       *susceptReSpecies_[i],
+                                       *susceptImSpecies_[i]);
+            power_absorp_s_[i]->ProjectCoefficient(pS);
+         }
+      }
 
 
       //ComplexCoefficientByAttr & sbc = (*sbcs_)[0];

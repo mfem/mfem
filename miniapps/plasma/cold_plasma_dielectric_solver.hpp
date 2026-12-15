@@ -197,6 +197,88 @@ private:
    mutable Vector Hi_;
 };
 
+/** Time-averaged absorbed power density from a susceptibility tensor
+
+       p = 1/2 Re( E^* . sigma . E )                            [W/m^3]
+         = 1/2 [ Er.sr.Er + Ei.sr.Ei + Ei.si.Er - Er.si.Ei ]
+
+    with sigma = sr + i si given by SusceptibilityTensor (total) or
+    SusceptibilityTensorbySpecies (one species), and E = Er + i Ei.
+    Shared by CPDSolver and CPDSolverDH (defined inline on purpose).
+*/
+class SusceptPowerDensityCoef : public Coefficient
+{
+public:
+   SusceptPowerDensityCoef(VectorCoefficient &Er, VectorCoefficient &Ei,
+                           MatrixCoefficient &sigr, MatrixCoefficient &sigi)
+      : ErCoef_(Er), EiCoef_(Ei), sigrCoef_(sigr), sigiCoef_(sigi),
+        Er_(3), Ei_(3), sig_r_(3), sig_i_(3) {}
+
+   double Eval(ElementTransformation &T,
+               const IntegrationPoint &ip)
+   {
+      ErCoef_.Eval(Er_, T, ip);
+      EiCoef_.Eval(Ei_, T, ip);
+
+      sigrCoef_.Eval(sig_r_, T, ip);
+      sigiCoef_.Eval(sig_i_, T, ip);
+
+      // Re( E^* . (sr + i si) . E ) with E = Er + i Ei
+      //    = Er.sr.Er + Ei.sr.Ei + Ei.si.Er - Er.si.Ei
+      // Note: MFEM's A.InnerProduct(x, y) returns y.A.x (not x.A.y)
+      double p = sig_r_.InnerProduct(Er_, Er_) + sig_r_.InnerProduct(Ei_, Ei_)
+                 + sig_i_.InnerProduct(Er_, Ei_) - sig_i_.InnerProduct(Ei_, Er_);
+
+      return 0.5 * p;
+   }
+
+private:
+   VectorCoefficient &ErCoef_;
+   VectorCoefficient &EiCoef_;
+   MatrixCoefficient &sigrCoef_;
+   MatrixCoefficient &sigiCoef_;
+
+   mutable Vector Er_;
+   mutable Vector Ei_;
+   mutable DenseMatrix sig_r_;
+   mutable DenseMatrix sig_i_;
+};
+
+/** Integrate a scalar coefficient over the mesh (MPI-reduced), optionally
+    restricted to the element attributes marked in attr_marker. The
+    quadrature is sized for products of two order-p H(Curl) fields. */
+inline double IntegrateScalarCoefficient(ParMesh & pmesh, Coefficient & p,
+                                         int order,
+                                         const Array<int> * attr_marker = NULL)
+{
+   double loc = 0.0;
+   IsoparametricTransformation Tr;
+
+   for (int e=0; e<pmesh.GetNE(); e++)
+   {
+      if (attr_marker && (*attr_marker)[pmesh.GetAttribute(e) - 1] == 0)
+      {
+         continue;
+      }
+      pmesh.GetElementTransformation(e, &Tr);
+
+      const int intorder = 2 * order + Tr.OrderW() + 2;
+      const IntegrationRule &ir = IntRules.Get(pmesh.GetElementBaseGeometry(e),
+                                               intorder);
+      for (int j=0; j<ir.GetNPoints(); j++)
+      {
+         const IntegrationPoint &ip = ir.IntPoint(j);
+         Tr.SetIntPoint(&ip);
+         const double w = ip.weight * Tr.Weight();
+         loc += w * p.Eval(Tr, ip);
+      }
+   }
+
+   double glb = 0.0;
+   MPI_Allreduce(&loc, &glb, 1, MPI_DOUBLE, MPI_SUM, pmesh.GetComm());
+   return glb;
+}
+
 /// Cold Plasma Dielectric Solver
 class CPDSolver
 {
@@ -275,19 +357,38 @@ public:
 
    double GetVolume() const;
 
-   double GetGlobalDissipation() const;
+   /** Integrate the absorbed power, in total and by species, and print the
+       breakdown. Called at the end of Solve(); the getters below return
+       the values from the most recent call. */
+   void ComputePowerAbsorption();
 
-   double GetElectronDissipation() const;
+   /** Absorbed power [W] for a given susceptibility tensor, optionally
+       restricted to the element attributes marked in attr_marker. */
+   double GetAbsorbedPower(MatrixCoefficient & sigr,
+                           MatrixCoefficient & sigi,
+                           const Array<int> * attr_marker = NULL) const;
 
-   double GetIon1Dissipation() const;
+   double GetGlobalDissipation() const { return pabs_total_; }
 
-   double GetIon2Dissipation() const;
+   /** Optional scaling of the printed absorbed power, e.g. 360/wedge_deg to
+       report a toroidal wedge as the full torus, or 1/thickness to report an
+       extruded 2D slab per unit length. label describes the scaled result,
+       e.g. "W, full torus" or "W/m". With factor 1 (default) only the
+       domain values are printed. The Get*Dissipation() values are always
+       the unscaled domain values. */
+   void SetPowerScale(double factor, const std::string & label)
+   { power_scale_ = factor; power_scale_label_ = label; }
 
-   double GetIon3Dissipation() const;
+   /// species: 0 = electrons, 1.. = ions (0.0 if the species is absent)
+   double GetSpeciesDissipation(int species) const;
 
-   //double GetCoreDissipation() const;
+   double GetElectronDissipation() const { return GetSpeciesDissipation(0); }
 
-   //double GetSOLDissipation() const;
+   double GetIon1Dissipation() const { return GetSpeciesDissipation(1); }
+
+   double GetIon2Dissipation() const { return GetSpeciesDissipation(2); }
+
+   double GetIon3Dissipation() const { return GetSpeciesDissipation(3); }
 
    void RegisterVisItFields(VisItDataCollection & visit_dc);
 
@@ -417,6 +518,11 @@ private:
    void computeD(const ParComplexGridFunction & e,
                  ParComplexGridFunction & d);
 
+   double IntegratePowerDensity(Coefficient & p,
+                                const Array<int> * attr_marker = NULL) const;
+
+   std::string speciesName(int species) const;
+
    int myid_;
    int num_procs_;
    int order_;
@@ -464,24 +570,6 @@ private:
    ParBilinearForm * m0_;
    ParMixedBilinearForm * n20ZRe_;
    ParMixedBilinearForm * n20ZIm_;
-   ParBilinearForm * m4r_;
-   ParBilinearForm * m4i_;
-   ParBilinearForm * m4er_;
-   ParBilinearForm * m4ei_;
-   ParBilinearForm * m4i1r_;
-   ParBilinearForm * m4i1i_;
-   ParBilinearForm * m4i2r_;
-   ParBilinearForm * m4i2i_;
-   ParBilinearForm * m4i3r_;
-   ParBilinearForm * m4i3i_;
-   
-   /*
-   ParBilinearForm * m4cr_;
-   ParBilinearForm * m4ci_;
-   
-   ParBilinearForm * m4solr_;
-   ParBilinearForm * m4soli_;
-   */
 
    ParComplexGridFunction * e_;   // Complex electric field (HCurl)
    ParComplexGridFunction * e_tmp_; // Temporary complex electric field (HCurl)
@@ -497,10 +585,7 @@ private:
    ParComplexGridFunction * next_phi_; // Complex sheath potential temporary (H1)
    ParComplexGridFunction * z_; // Complex sheath potential (H1)
    ParGridFunction        * power_absorp_t_; // Real valued total power absorption (H1)
-   ParGridFunction        * power_absorp_e_; // Real valued electron power absorption (H1)
-   ParGridFunction        * power_absorp_i1_; // Real valued ion 1 absorption (H1)
-   ParGridFunction        * power_absorp_i2_; // Real valued ion 2 power absorption (H1)
-   ParGridFunction        * power_absorp_i3_; // Real valued ion 3 power absorption (H1)
+   Array<ParGridFunction*>  power_absorp_s_; // Power absorption by species (H1)
 
    ParGridFunction * rectPot_; // Real valued rectified potential (H1)
    ParComplexGridFunction * j_;   // Complex current density (HCurl)
@@ -524,59 +609,6 @@ private:
    ParComplexGridFunction * StixP_; // Stix P Coefficient (L2)
    //ParComplexGridFunction * EpsPara_; // B^T eps B / |B|^2 Coefficient (L2)
 
-   HypreParMatrix * M4r_;
-   HypreParMatrix * M4i_;
-   HypreParMatrix * M4er_;
-   HypreParMatrix * M4ei_;
-   HypreParMatrix * M4i1r_;
-   HypreParMatrix * M4i1i_;
-   HypreParMatrix * M4i2r_;
-   HypreParMatrix * M4i2i_;
-   HypreParMatrix * M4i3r_;
-   HypreParMatrix * M4i3i_;
-   
-   /*
-   HypreParMatrix * M4cr_;
-   HypreParMatrix * M4ci_;
-   HypreParMatrix * M4solr_;
-   HypreParMatrix * M4soli_;
-   */
-   mutable HypreParVector * RHSr1_;
-   mutable HypreParVector * RHSi1_;
-   mutable HypreParVector * RHSr2_;
-   mutable HypreParVector * RHSi2_;
-   mutable HypreParVector * RHSr3_;
-   mutable HypreParVector * RHSi3_;
-   mutable HypreParVector * RHSr4_;
-   mutable HypreParVector * RHSi4_;
-
-   mutable HypreParVector * RHSre_;
-   mutable HypreParVector * RHSie_;
-   mutable HypreParVector * RHSri1_;
-   mutable HypreParVector * RHSii1_;
-   mutable HypreParVector * RHSri2_;
-   mutable HypreParVector * RHSii2_;
-   mutable HypreParVector * RHSri3_;
-   mutable HypreParVector * RHSii3_;
-
-   mutable HypreParVector * TMPr2_;
-   mutable HypreParVector * TMPi2_;
-   mutable HypreParVector * TMPr3_;
-   mutable HypreParVector * TMPi3_;
-   mutable HypreParVector * TMPr4_;
-   mutable HypreParVector * TMPi4_;
-
-   mutable HypreParVector * TMPre_;
-   mutable HypreParVector * TMPie_;
-   mutable HypreParVector * TMPri1_;
-   mutable HypreParVector * TMPii1_;
-   mutable HypreParVector * TMPri2_;
-   mutable HypreParVector * TMPii2_;
-   mutable HypreParVector * TMPri3_;
-   mutable HypreParVector * TMPii3_;
-
-   HypreParVector * Er_; 
-   HypreParVector * Ei_;  
 
    VectorCoefficient * BCoef_;        // B Field Unit Vector
    MatrixCoefficient * epsReCoef_;    // Dielectric Material Coefficient
@@ -592,6 +624,17 @@ private:
    MatrixCoefficient * susceptImCoef_i2_;    // Ion 2 Imag Susceptibility Coefficient
    MatrixCoefficient * susceptReCoef_i3_;    // Ion 3 Real Susceptibility Coefficient
    MatrixCoefficient * susceptImCoef_i3_;    // Ion 3 Imag Susceptibility Coefficient
+   // Species present in the power breakdown (pointers not owned)
+   Array<MatrixCoefficient*> susceptReSpecies_;
+   Array<MatrixCoefficient*> susceptImSpecies_;
+   Array<int>                speciesId_; // 0 = electrons, 1.. = ions
+
+   // Results of the most recent ComputePowerAbsorption()
+   double pabs_total_;
+   Vector pabs_species_;
+   double power_scale_;
+   std::string power_scale_label_;
+
    MatrixCoefficient * muInvReCoef_;    // Real Dia/Paramagnetic Material Coefficient
    MatrixCoefficient * muInvImCoef_;    // Imag Dia/Paramagnetic Material Coefficient
    Coefficient       * muInvCoef_;

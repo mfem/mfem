@@ -201,6 +201,32 @@ complex<double> P_cold_plasma(double omega,
    return val;
 }
 
+void SDP_cold_plasma_by_species(double omega,
+                                double Bmag,
+                                double nue,
+                                double nui,
+                                const Vector & number,
+                                const Vector & charge,
+                                const Vector & mass,
+                                const Vector & temp,
+                                int nuprof,
+                                double res_lim,
+                                int i,
+                                complex<double> & S,
+                                complex<double> & D,
+                                complex<double> & P)
+{
+   complex<double> cc = electron_collision_correction(omega, nue, nuprof,
+                                                      number, charge, mass, temp);
+   SpeciesTerms t = species_terms(i, omega, Bmag, nui, res_lim, cc,
+                                  number, charge, mass);
+   // Same per-species terms that S_cold_plasma, D_cold_plasma and
+   // P_cold_plasma sum over (P_s does not depend on Bmag or res_lim)
+   S = 0.5 * (t.Rs + t.Ls);
+   D = 0.5 * (t.Rs - t.Ls);
+   P = t.Ps;
+}
+
 void StixCoefs_cold_plasma(Vector &V,
                            double omega,
                            double Bmag,
@@ -2153,23 +2179,95 @@ void InverseDielectricTensor::Eval(DenseMatrix &epsilonInv,
    epsilonInv *= 1.0 / epsilon0_;
 }
 
+// ------------------------------------------------------------------------
+// Susceptibility (conductivity-like) tensors used for the absorbed power.
+//
+// Both classes return
+//    real part:  omega * epsilon0 * Im(chi)
+//    imag part: -omega * epsilon0 * Re(chi)
+// i.e. sigma = -i omega epsilon0 chi, so that the time-averaged absorbed
+// power density is p = 1/2 Re(E^* . sigma . E). chi = epsilon/epsilon0 - I
+// (total) or chi_s (one species). By construction
+//    SusceptibilityTensor == sum_s SusceptibilityTensorbySpecies(s)
+// for both the cold and the thermal branches.
+// ------------------------------------------------------------------------
+
+// Rotate a warm-plasma tensor given in the Stix frame (exx, eyy, ezz, exy,
+// eyz) into the lab frame defined by the unit vector b. This is the same
+// rotation used in DielectricTensor::Eval; it is linear, so it can be
+// applied to the total or to a single species contribution.
+static void stix_to_lab(const Vector & b,
+                        const complex<double> & exx,
+                        const complex<double> & eyy,
+                        const complex<double> & ezz,
+                        const complex<double> & exy,
+                        const complex<double> & eyz,
+                        complex<double> ep[3][3])
+{
+   const complex<double> val(0.0, 1.0);
+   const double s = sqrt(b(0)*b(0) + b(1)*b(1));
+
+   if (s == 0.0)
+   {
+      ep[0][0] = exx;       ep[0][1] = -exy*val;  ep[0][2] = 0.0;
+      ep[1][0] = exy*val;   ep[1][1] = eyy;       ep[1][2] = eyz*val;
+      ep[2][0] = 0.0;       ep[2][1] = -eyz*val;  ep[2][2] = ezz;
+      return;
+   }
+
+   const double r00 = (-b(1))/s;
+   const double r01 = (-b(0)*b(2))/s;
+   const double r02 = b(0);
+   const double r10 = b(0)/s;
+   const double r11 = (-b(1)*b(2))/s;
+   const double r12 = b(1);
+   const double r20 = 0.0;
+   const double r21 = s;
+   const double r22 = b(2);
+
+   ep[0][0] = exx*r00*r00 + eyy*r01*r01 + ezz*r02*r02;
+   ep[0][1] = exx*r00*r10 + eyy*r01*r11 + ezz*r02*r12 - val*(exy*r22+eyz*r20);
+   ep[0][2] = exx*r00*r20 + eyy*r01*r21 + ezz*r02*r22 + val*(exy*r12+eyz*r10);
+
+   ep[1][0] = exx*r10*r00 + eyy*r11*r01 + ezz*r12*r02 + val*(exy*r22+eyz*r20);
+   ep[1][1] = exx*r10*r10 + eyy*r11*r11 + ezz*r12*r12;
+   ep[1][2] = exx*r10*r20 + eyy*r11*r21 + ezz*r12*r22 - val*(exy*r02+eyz*r00);
+
+   ep[2][0] = exx*r20*r00 + eyy*r21*r01 + ezz*r22*r02 - val*(exy*r12+eyz*r10);
+   ep[2][1] = exx*r20*r10 + eyy*r21*r11 + ezz*r22*r12 + val*(exy*r02+eyz*r00);
+   ep[2][2] = exx*r20*r20 + eyy*r21*r21 + ezz*r22*r22;
+}
+
+// sigma/(omega epsilon0) from chi: real part Im(chi), imag part -Re(chi)
+static void suscept_from_chi(const complex<double> chi[3][3], bool realPart,
+                             DenseMatrix & suscept)
+{
+   for (int i=0; i<3; i++)
+   {
+      for (int j=0; j<3; j++)
+      {
+         suscept(i,j) = realPart ? chi[i][j].imag() : -chi[i][j].real();
+      }
+   }
+}
+
 SusceptibilityTensor::SusceptibilityTensor(const ParGridFunction & B,
-                                   const ParGridFunction & k,
-                                   const ParGridFunction & nue,
-                                   const ParGridFunction & nui,
-                                   const BlockVector & density,
-                                   const BlockVector & temp,
-                                   const ParGridFunction & iontemp,
-                                   const ParFiniteElementSpace & L2FESpace,
-                                   const ParFiniteElementSpace & H1FESpace,
-                                   double omega,
-                                   const Vector & charges,
-                                   const Vector & masses,
-                                   int nuprof,
-                                   double res_lim,
-                                   bool realPart,
-                                   bool thermal,
-                                   bool nonTok)
+                                           const ParGridFunction & k,
+                                           const ParGridFunction & nue,
+                                           const ParGridFunction & nui,
+                                           const BlockVector & density,
+                                           const BlockVector & temp,
+                                           const ParGridFunction & iontemp,
+                                           const ParFiniteElementSpace & L2FESpace,
+                                           const ParFiniteElementSpace & H1FESpace,
+                                           double omega,
+                                           const Vector & charges,
+                                           const Vector & masses,
+                                           int nuprof,
+                                           double res_lim,
+                                           bool realPart,
+                                           bool thermal,
+                                           bool nonTok)
    : MatrixCoefficient(3),
      StixTensorBase(B, k, nue, nui, density, temp, iontemp, L2FESpace, H1FESpace,
                     omega,
@@ -2177,14 +2275,11 @@ SusceptibilityTensor::SusceptibilityTensor(const ParGridFunction & B,
 {}
 
 void SusceptibilityTensor::Eval(DenseMatrix &suscept, ElementTransformation &T,
-                            const IntegrationPoint &ip)
+                                const IntegrationPoint &ip)
 {
-   // Initialize suspetibility tensor to appropriate size
    suscept.SetSize(3); suscept = 0.0;
 
-   
    // Collect density, temperature, and magnetic field values
-
    double Bmag = this->getBMagnitude(T, ip);
    BVec_ /= Bmag;
 
@@ -2196,167 +2291,112 @@ void SusceptibilityTensor::Eval(DenseMatrix &suscept, ElementTransformation &T,
    this->fillDensityVals(T, ip);
    this->fillTemperatureVals(T, ip);
 
-   // Evaluate the Stix Coefficients
-
-   complex<double> R = R_cold_plasma(omega_, Bmag, nue_vals_, nui_vals_,
-                                     density_vals_, charges_, masses_,
-                                     temp_vals_, Ti_vals_, nuprof_);
-   complex<double> L = L_cold_plasma(omega_, Bmag, nue_vals_, nui_vals_,
-                                     density_vals_, charges_, masses_,
-                                     temp_vals_, Ti_vals_, nuprof_, res_lim_);
-   complex<double> S = S_cold_plasma(omega_, kparallel, Bmag, nue_vals_, nui_vals_,
-                                     density_vals_, charges_, masses_,
-                                     temp_vals_, Ti_vals_, nuprof_, res_lim_, R.real(),L.real());
-   complex<double> P = P_cold_plasma(omega_, kparallel, nue_vals_, nui_vals_, density_vals_,
-                                     charges_, masses_, temp_vals_, Ti_vals_, nuprof_);
-   complex<double> D = D_cold_plasma(omega_, kparallel, Bmag, nue_vals_, nui_vals_,
-                                     density_vals_, charges_, masses_,
-                                     temp_vals_, Ti_vals_, nuprof_, res_lim_, R.real(),L.real());
-
- 
    if (thermal_)
-   {  
+   {
       if (nonTok_)
       {
          complex<double> pure_coldL = L_cold_plasma(omega_, Bmag, 0.0, 0.0,
-                                     density_vals_, charges_, masses_,
-                                     temp_vals_, 0.0, nuprof_, 0.0);
+                                                    density_vals_, charges_, masses_,
+                                                    temp_vals_, 0.0, nuprof_, 0.0);
          kparallel = sqrt(pure_coldL).real()*(omega_/3e8);
       }
       // Trigger for resonance_nu: undamped warm S (thermal branch only)
       double S_trig = warm_S_trigger(omega_, kparallel, Bmag, nue_vals_,
                                      density_vals_, charges_, masses_,
                                      temp_vals_, Ti_vals_, nuprof_);
-      complex<double> exx(0.0,0.0);
-      complex<double> eyy(0.0,0.0);
-      complex<double> ezz(0.0,0.0);
 
-      complex<double> exy(0.0,0.0);
-      complex<double> eyz(0.0,0.0);
+      // Sum of all species, no vacuum term
+      complex<double> exx(0.0,0.0), eyy(0.0,0.0), ezz(0.0,0.0);
+      complex<double> exy(0.0,0.0), eyz(0.0,0.0);
 
       for (int i=0; i<density_vals_.Size(); i++)
       {
-         complex<double> exx_s = epxx_warm_plasma_by_species(omega_, kparallel, Bmag, nue_vals_, nui_vals_,
-                                        density_vals_, charges_, masses_,
-                                        temp_vals_, Ti_vals_, nuprof_, S_trig, S_trig, i);
-         complex<double> eyy_s = epyy_warm_plasma_by_species(omega_, kparallel, Bmag, nue_vals_, nui_vals_,
-                                        density_vals_, charges_, masses_,
-                                        temp_vals_, Ti_vals_, nuprof_, S_trig, S_trig, i);
-         complex<double> exy_s = epxy_warm_plasma_by_species(omega_, kparallel, Bmag, nue_vals_, nui_vals_,
-                                        density_vals_, charges_, masses_,
-                                        temp_vals_, Ti_vals_, nuprof_, S_trig, S_trig, i);
-         complex<double> eyz_s = epyz_warm_plasma_by_species(omega_, kparallel, Bmag, nue_vals_, nui_vals_,
-                                        density_vals_, charges_, masses_,
-                                        temp_vals_, Ti_vals_, nuprof_, S_trig, S_trig, i);
-         complex<double> ezz_s = epzz_warm_plasma_by_species(omega_, Bmag, kparallel, nue_vals_, density_vals_,
-                                        charges_, masses_, temp_vals_, Ti_vals_, nuprof_, i);
-
-         exx += exx_s;
-         eyy += eyy_s;
-         ezz += ezz_s;
-
-         exy += exy_s;
-         eyz += eyz_s;
+         exx += epxx_warm_plasma_by_species(omega_, kparallel, Bmag, nue_vals_, nui_vals_,
+                                            density_vals_, charges_, masses_,
+                                            temp_vals_, Ti_vals_, nuprof_, S_trig, S_trig, i);
+         eyy += epyy_warm_plasma_by_species(omega_, kparallel, Bmag, nue_vals_, nui_vals_,
+                                            density_vals_, charges_, masses_,
+                                            temp_vals_, Ti_vals_, nuprof_, S_trig, S_trig, i);
+         exy += epxy_warm_plasma_by_species(omega_, kparallel, Bmag, nue_vals_, nui_vals_,
+                                            density_vals_, charges_, masses_,
+                                            temp_vals_, Ti_vals_, nuprof_, S_trig, S_trig, i);
+         eyz += epyz_warm_plasma_by_species(omega_, kparallel, Bmag, nue_vals_, nui_vals_,
+                                            density_vals_, charges_, masses_,
+                                            temp_vals_, Ti_vals_, nuprof_, S_trig, S_trig, i);
+         ezz += epzz_warm_plasma_by_species(omega_, Bmag, kparallel, nue_vals_, density_vals_,
+                                            charges_, masses_, temp_vals_, Ti_vals_, nuprof_, i);
       }
 
-      double s = sqrt(BVec_(0)*BVec_(0)+BVec_(1)*BVec_(1));
-      complex<double> val(0.0,1.0);
-
-      complex<double> ep00 = exx;
-      complex<double> ep01 = -exy*val;
-      complex<double> ep02 = 0.0;
-
-      complex<double> ep10 = exy*val;
-      complex<double> ep11 = eyy;
-      complex<double> ep12 = eyz*val;
-
-      complex<double> ep20 = 0.0;
-      complex<double> ep21 = -eyz*val;
-      complex<double> ep22 = ezz;
-
-      if (s != 0.0)
-      {
-         // need to build a rotation matrix
-         // generalized dielectric
-
-         double r00 = (-BVec_(1))/s;
-         double r01 = (-BVec_(0)*BVec_(2))/s;
-         double r02 = BVec_(0);
-         double r10 = BVec_(0)/s;
-         double r11 = (-BVec_(1)*BVec_(2))/s;
-         double r12 = BVec_(1);
-         double r20 = 0.0;
-         double r21 = s;
-         double r22 = BVec_(2);
-
-         ep00 = exx*r00*r00 + eyy*r01*r01 + ezz*r02*r02;
-         ep01 = exx*r00*r10 + eyy*r01*r11 + ezz*r02*r12 - val*(exy*r22+eyz*r20);
-         ep02 = exx*r00*r20 + eyy*r01*r21 + ezz*r02*r22 + val*(exy*r12+eyz*r10);
-
-         ep10 = exx*r10*r00 + eyy*r11*r01 + ezz*r12*r02 + val*(exy*r22+eyz*r20);
-         ep11 = exx*r10*r10 + eyy*r11*r11 + ezz*r12*r12;
-         ep12 = exx*r10*r20 + eyy*r11*r21 + ezz*r12*r22 - val*(exy*r02+eyz*r00);
-
-         ep20 = exx*r20*r00 + eyy*r21*r01 + ezz*r22*r02 - val*(exy*r12+eyz*r10);
-         ep21 = exx*r20*r10 + eyy*r21*r11 + ezz*r22*r12 + val*(exy*r02+eyz*r00);
-         ep22 = exx*r20*r20 + eyy*r21*r21 + ezz*r22*r22;
-      }
-
-      suscept(0,0) = realPart_ ? ep00.imag() :  -(ep00.real());
-      suscept(0,1) = realPart_ ? ep01.imag() :  -ep01.real();
-      suscept(0,2) = realPart_ ? ep02.imag() :  -ep02.real();
-
-      suscept(1,0) = realPart_ ? ep10.imag() :  -ep10.real();
-      suscept(1,1) = realPart_ ? ep11.imag() :  -(ep11.real());
-      suscept(1,2) = realPart_ ? ep12.imag() :  -ep12.real();
-
-      suscept(2,0) = realPart_ ? ep20.imag() :  -ep20.real();
-      suscept(2,1) = realPart_ ? ep21.imag() :  -ep21.real();
-      suscept(2,2) = realPart_ ? ep22.imag() :  -(ep22.real());
+      complex<double> chi[3][3];
+      stix_to_lab(BVec_, exx, eyy, ezz, exy, eyz, chi);
+      suscept_from_chi(chi, realPart_, suscept);
    }
    else
    {
+      complex<double> R = R_cold_plasma(omega_, Bmag, nue_vals_, nui_vals_,
+                                        density_vals_, charges_, masses_,
+                                        temp_vals_, Ti_vals_, nuprof_);
+      complex<double> L = L_cold_plasma(omega_, Bmag, nue_vals_, nui_vals_,
+                                        density_vals_, charges_, masses_,
+                                        temp_vals_, Ti_vals_, nuprof_, res_lim_);
+      complex<double> S = S_cold_plasma(omega_, kparallel, Bmag, nue_vals_, nui_vals_,
+                                        density_vals_, charges_, masses_,
+                                        temp_vals_, Ti_vals_, nuprof_, res_lim_,
+                                        R.real(), L.real());
+      complex<double> P = P_cold_plasma(omega_, kparallel, nue_vals_, nui_vals_,
+                                        density_vals_, charges_, masses_,
+                                        temp_vals_, Ti_vals_, nuprof_);
+      complex<double> D = D_cold_plasma(omega_, kparallel, Bmag, nue_vals_, nui_vals_,
+                                        density_vals_, charges_, masses_,
+                                        temp_vals_, Ti_vals_, nuprof_, res_lim_,
+                                        R.real(), L.real());
+
+      // chi = epsilon - I: subtract the vacuum term from S and P
       this->addParallelComp(realPart_ ?  P.imag() : 1.0 - P.real(), suscept);
       this->addPerpDiagComp(realPart_ ?  S.imag() : 1.0 - S.real(), suscept);
-      this->addPerpSkewComp(realPart_ ?  D.real() : D.imag(), suscept);  
+      this->addPerpSkewComp(realPart_ ?  D.real() : D.imag(), suscept);
    }
 
    suscept *= omega_*epsilon0_;
 }
 
-SusceptibilityTensorbySpecies::SusceptibilityTensorbySpecies(const ParGridFunction & B,
-                                   const ParGridFunction & k,
-                                   const ParGridFunction & nue,
-                                   const ParGridFunction & nui,
-                                   const BlockVector & density,
-                                   const BlockVector & temp,
-                                   const ParGridFunction & iontemp,
-                                   const ParFiniteElementSpace & L2FESpace,
-                                   const ParFiniteElementSpace & H1FESpace,
-                                   double omega,
-                                   const Vector & charges,
-                                   const Vector & masses,
-                                   int nuprof,
-                                   double res_lim,
-                                   bool realPart,
-                                   bool thermal,
-                                   bool nonTok,
-                                   int species)
+SusceptibilityTensorbySpecies::SusceptibilityTensorbySpecies(
+   const ParGridFunction & B,
+   const ParGridFunction & k,
+   const ParGridFunction & nue,
+   const ParGridFunction & nui,
+   const BlockVector & density,
+   const BlockVector & temp,
+   const ParGridFunction & iontemp,
+   const ParFiniteElementSpace & L2FESpace,
+   const ParFiniteElementSpace & H1FESpace,
+   double omega,
+   const Vector & charges,
+   const Vector & masses,
+   int nuprof,
+   double res_lim,
+   bool realPart,
+   bool thermal,
+   bool nonTok,
+   int species)
    : MatrixCoefficient(3),
-    species_(species),
      StixTensorBase(B, k, nue, nui, density, temp, iontemp, L2FESpace, H1FESpace,
                     omega,
-                    charges, masses, nuprof, res_lim, realPart, thermal, nonTok)
-
-{}
-
-void SusceptibilityTensorbySpecies::Eval(DenseMatrix &suscept, ElementTransformation &T,
-                            const IntegrationPoint &ip)
+                    charges, masses, nuprof, res_lim, realPart, thermal, nonTok),
+     species_(species)
 {
-   // Initialize suspetibility tensor to appropriate size
+   MFEM_VERIFY(species_ >= 0 && species_ < charges_.Size(),
+               "SusceptibilityTensorbySpecies: invalid species index "
+               << species_ << " (number of species = "
+               << charges_.Size() << ")");
+}
+
+void SusceptibilityTensorbySpecies::Eval(DenseMatrix &suscept,
+                                         ElementTransformation &T,
+                                         const IntegrationPoint &ip)
+{
    suscept.SetSize(3); suscept = 0.0;
 
-   
    // Collect density, temperature, and magnetic field values
    double Bmag = this->getBMagnitude(T, ip);
    BVec_ /= Bmag;
@@ -2369,114 +2409,57 @@ void SusceptibilityTensorbySpecies::Eval(DenseMatrix &suscept, ElementTransforma
    this->fillDensityVals(T, ip);
    this->fillTemperatureVals(T, ip);
 
-   // Evaluate the Stix Coefficients
-
-   complex<double> R = R_cold_plasma(omega_, Bmag, nue_vals_, nui_vals_,
-                                     density_vals_, charges_, masses_,
-                                     temp_vals_, Ti_vals_, nuprof_);
-   complex<double> L = L_cold_plasma(omega_, Bmag, nue_vals_, nui_vals_,
-                                     density_vals_, charges_, masses_,
-                                     temp_vals_, Ti_vals_, nuprof_, res_lim_);
-   complex<double> S = S_cold_plasma(omega_, kparallel, Bmag, nue_vals_, nui_vals_,
-                                     density_vals_, charges_, masses_,
-                                     temp_vals_, Ti_vals_, nuprof_, res_lim_, R.real(),L.real());
-   complex<double> P = P_cold_plasma(omega_, kparallel, nue_vals_, nui_vals_, density_vals_,
-                                     charges_, masses_, temp_vals_, Ti_vals_, nuprof_);
-   complex<double> D = D_cold_plasma(omega_, kparallel, Bmag, nue_vals_, nui_vals_,
-                                     density_vals_, charges_, masses_,
-                                     temp_vals_, Ti_vals_, nuprof_, res_lim_, R.real(),L.real());
+   const int i = species_;
 
    if (thermal_)
-   {  
+   {
       if (nonTok_)
       {
          complex<double> pure_coldL = L_cold_plasma(omega_, Bmag, 0.0, 0.0,
-                                     density_vals_, charges_, masses_,
-                                     temp_vals_, 0.0, nuprof_, 0.0);
+                                                    density_vals_, charges_, masses_,
+                                                    temp_vals_, 0.0, nuprof_, 0.0);
          kparallel = sqrt(pure_coldL).real()*(omega_/3e8);
       }
       // Trigger for resonance_nu: undamped warm S (thermal branch only)
       double S_trig = warm_S_trigger(omega_, kparallel, Bmag, nue_vals_,
                                      density_vals_, charges_, masses_,
                                      temp_vals_, Ti_vals_, nuprof_);
+
       complex<double> exx = epxx_warm_plasma_by_species(omega_, kparallel, Bmag, nue_vals_, nui_vals_,
-                                          density_vals_, charges_, masses_, temp_vals_, Ti_vals_, nuprof_, 
-                                          S_trig, S_trig, species_);
+                                                        density_vals_, charges_, masses_, temp_vals_,
+                                                        Ti_vals_, nuprof_, S_trig, S_trig, i);
       complex<double> eyy = epyy_warm_plasma_by_species(omega_, kparallel, Bmag, nue_vals_, nui_vals_,
-                                          density_vals_, charges_, masses_, temp_vals_, Ti_vals_, nuprof_, 
-                                          S_trig, S_trig, species_);
+                                                        density_vals_, charges_, masses_, temp_vals_,
+                                                        Ti_vals_, nuprof_, S_trig, S_trig, i);
       complex<double> exy = epxy_warm_plasma_by_species(omega_, kparallel, Bmag, nue_vals_, nui_vals_,
-                                          density_vals_, charges_, masses_, temp_vals_, Ti_vals_, nuprof_, 
-                                          S_trig, S_trig, species_);
+                                                        density_vals_, charges_, masses_, temp_vals_,
+                                                        Ti_vals_, nuprof_, S_trig, S_trig, i);
       complex<double> eyz = epyz_warm_plasma_by_species(omega_, kparallel, Bmag, nue_vals_, nui_vals_,
-                                          density_vals_, charges_, masses_, temp_vals_, Ti_vals_, nuprof_, 
-                                          S_trig, S_trig, species_);
-      complex<double> ezz = epzz_warm_plasma_by_species(omega_, Bmag, kparallel, nue_vals_, density_vals_,
-                                          charges_, masses_, temp_vals_, Ti_vals_, nuprof_, species_);
+                                                        density_vals_, charges_, masses_, temp_vals_,
+                                                        Ti_vals_, nuprof_, S_trig, S_trig, i);
+      complex<double> ezz = epzz_warm_plasma_by_species(omega_, Bmag, kparallel, nue_vals_,
+                                                        density_vals_, charges_, masses_, temp_vals_,
+                                                        Ti_vals_, nuprof_, i);
 
-      double s = sqrt(BVec_(0)*BVec_(0)+BVec_(1)*BVec_(1));
-      complex<double> val(0.0,1.0);
-
-      complex<double> ep00 = exx;
-      complex<double> ep01 = -exy*val;
-      complex<double> ep02 = 0.0;
-
-      complex<double> ep10 = exy*val;
-      complex<double> ep11 = eyy;
-      complex<double> ep12 = eyz*val;
-
-      complex<double> ep20 = 0.0;
-      complex<double> ep21 = -eyz*val;
-      complex<double> ep22 = ezz;
-
-      if (s != 0.0)
-      {
-         // need to build a rotation matrix
-         // generalized dielectric
-
-         double r00 = (-BVec_(1))/s;
-         double r01 = (-BVec_(0)*BVec_(2))/s;
-         double r02 = BVec_(0);
-         double r10 = BVec_(0)/s;
-         double r11 = (-BVec_(1)*BVec_(2))/s;
-         double r12 = BVec_(1);
-         double r20 = 0.0;
-         double r21 = s;
-         double r22 = BVec_(2);
-
-         ep00 = exx*r00*r00 + eyy*r01*r01 + ezz*r02*r02;
-         ep01 = exx*r00*r10 + eyy*r01*r11 + ezz*r02*r12 - val*(exy*r22+eyz*r20);
-         ep02 = exx*r00*r20 + eyy*r01*r21 + ezz*r02*r22 + val*(exy*r12+eyz*r10);
-
-         ep10 = exx*r10*r00 + eyy*r11*r01 + ezz*r12*r02 + val*(exy*r22+eyz*r20);
-         ep11 = exx*r10*r10 + eyy*r11*r11 + ezz*r12*r12;
-         ep12 = exx*r10*r20 + eyy*r11*r21 + ezz*r12*r22 - val*(exy*r02+eyz*r00);
-
-         ep20 = exx*r20*r00 + eyy*r21*r01 + ezz*r22*r02 - val*(exy*r12+eyz*r10);
-         ep21 = exx*r20*r10 + eyy*r21*r11 + ezz*r22*r12 + val*(exy*r02+eyz*r00);
-         ep22 = exx*r20*r20 + eyy*r21*r21 + ezz*r22*r22;
-      }
-
-      suscept(0,0) = realPart_ ? ep00.imag() :  -ep00.real();
-      suscept(0,1) = realPart_ ? ep01.imag() :  -ep01.real();
-      suscept(0,2) = realPart_ ? ep02.imag() :  -ep02.real();
-
-      suscept(1,0) = realPart_ ? ep10.imag() :  -ep10.real();
-      suscept(1,1) = realPart_ ? ep11.imag() :  -ep11.real();
-      suscept(1,2) = realPart_ ? ep12.imag() :  -ep12.real();
-
-      suscept(2,0) = realPart_ ? ep20.imag() :  -ep20.real();
-      suscept(2,1) = realPart_ ? ep21.imag() :  -ep21.real();
-      suscept(2,2) = realPart_ ? ep22.imag() :  -ep22.real();
+      complex<double> chi[3][3];
+      stix_to_lab(BVec_, exx, eyy, ezz, exy, eyz, chi);
+      suscept_from_chi(chi, realPart_, suscept);
    }
-   /*
    else
    {
-      this->addParallelComp(realPart_ ?  P.imag() : - P.real(), suscept);
-      this->addPerpDiagComp(realPart_ ?  S.imag() : - S.real(), suscept);
-      this->addPerpSkewComp(realPart_ ?  D.real() : D.imag(), suscept);
+      // Cold plasma: this species' share of S, D and P (no vacuum term).
+      // Previously this branch was disabled, which made every species
+      // report zero absorbed power in cold-plasma runs.
+      complex<double> S, D, P;
+      SDP_cold_plasma_by_species(omega_, Bmag, nue_vals_, nui_vals_,
+                                 density_vals_, charges_, masses_,
+                                 temp_vals_, nuprof_, res_lim_, i,
+                                 S, D, P);
+
+      this->addParallelComp(realPart_ ?  P.imag() : -P.real(), suscept);
+      this->addPerpDiagComp(realPart_ ?  S.imag() : -S.real(), suscept);
+      this->addPerpSkewComp(realPart_ ?  D.real() :  D.imag(), suscept);
    }
-   */
 
    suscept *= omega_*epsilon0_;
 }
@@ -2877,9 +2860,11 @@ PlasmaProfile::PlasmaProfile(Type type, const Vector & params,
                              bool dim, CoordSystem sys,
                              bool coords3d,
                              G_EQDSK_Data *eqdsk,
-                             Interp_Data *interp_field)
+                             Interp_Data *interp_field,
+                             ScatteredRZData *scattered)
    : cyl_(sys == POLOIDAL), coords3d_(coords3d), eqdsk_(eqdsk), 
-     interp_field_(interp_field), dim_(dim), xyz_(3), rz_(2)
+     interp_field_(interp_field), scattered_(scattered), dim_(dim),
+     xyz_(3), rz_(2)
 {
    MFEM_VERIFY(params.Size() == np_[type],
                "Incorrect number of parameters, " << params.Size()
@@ -2934,6 +2919,10 @@ void PlasmaProfile::CheckInputs(Type type) const
    MFEM_VERIFY(!NeedsEQDSK(type) || eqdsk_,
                "PlasmaProfile type " << type << " needs an EQDSK file, but none "
                "was loaded. Check the -eqdsk file.");
+   MFEM_VERIFY(!NeedsScatteredData(type) || scattered_,
+               "PlasmaProfile type " << type << " needs scattered (R, Z, value) "
+               "data, but none was loaded. Check the file given to "
+               "-dp-rz-data (density) or -tp-rz-data (temperature).");
 }
 
 double PlasmaProfile::Eval(ElementTransformation &T,
@@ -3816,51 +3805,27 @@ double PlasmaProfile::EvalByType(Type type,
          Vector xTokVec(x_tok_data, 2);
          xTokVec[0] = r; xTokVec[1] = z;
 
-         // finding B field data: -----------------
-         double cosphi = xyz_[0] / rz_[0];
-         double sinphi = xyz_[1] / rz_[0];
-
-         double b_pol_data[2];
-         Vector b_pol(b_pol_data, 2); b_pol = 0.0;
-         double b_tor = 0.0;
-
-         eqdsk_->InterpBPolRZ(rz_, b_pol);
-         b_tor = eqdsk_->InterpBTorRZ(rz_);
-         double coros = params[2];
-         double fluxfactor = 1.0;
-         if (coros != 0) {fluxfactor = 2.0*M_PI;}
-
-         double Bmag = sqrt(b_pol[0]*b_pol[0] + b_pol[1]*b_pol[1] 
-            + (b_tor*b_tor*fluxfactor*fluxfactor))/fluxfactor;
-
          // finding interpolated data: ------------
          double psiRZ = 0.0;
          psiRZ = eqdsk_->InterpPsiRZ(xTokVec);
 
-         double psiRZ_center = eqdsk_->GetPsiCenter();
-         double psiRZ_edge = eqdsk_->GetPsiBdry();
-
-         double norm_psi_ = fabs((psiRZ - psiRZ_center)/(psiRZ_center - psiRZ_edge));
-
          double floor_val = params[1];
-
          double value = 1.0;
 
          // density profile: ----------------------
          if (params[0] == 0)
          {
-            value = interp_field_->InterpDataR(norm_psi_);
+            value = interp_field_->InterpDataR(psiRZ);
             if (value < floor_val){value = 1e8;}
-
          }    
          
          if (params[0] == 1)
          {
-            value = interp_field_->InterpDataR(norm_psi_);
+            value = interp_field_->InterpDataR(psiRZ);
             if (value < floor_val){value = 10.0;}
          }
          
-         return value;
+         return psiRZ;
       }
       break;
       case LDIP_DAMP:
@@ -4076,6 +4041,32 @@ double PlasmaProfile::EvalByType(Type type,
          }
 
          return (Te < T_floor) ? T_floor : Te;
+      }
+      break;
+      case SCATTERED_RZ:
+      {
+         // Same (r, z) selection as INTERP_VALUE
+         double r = cyl_ ? rz_[0] : xyz_[0];
+         double z = cyl_ ? rz_[1] : xyz_[1];
+
+         if (dim_)
+         {
+            r = sqrt(xyz_[0] * xyz_[0] + xyz_[1] * xyz_[1]);
+            z = xyz_[2];
+
+            if (coords3d_)
+            {
+               r = sqrt(xyz_[0] * xyz_[0] + xyz_[2] * xyz_[2]);
+               z = xyz_[1];
+            }
+         }
+
+         const int    k     = (int)params[0];
+         const double p     = params[1];
+         const double floor = params[2];
+
+         const double value = scattered_->Eval(r, z, k, p);
+         return (value < floor) ? floor : value;
       }
       break;
       default:

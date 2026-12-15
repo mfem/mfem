@@ -16,6 +16,7 @@
 #include "plasma.hpp"
 #include "g_eqdsk_data.hpp"
 #include "interp_data.hpp"
+#include "scattered_rz_data.hpp"
 #include <complex>
 
 #ifdef MFEM_USE_MPI
@@ -166,6 +167,22 @@ std::complex<double> P_cold_plasma(double omega,
                                    double iontemp,
                                    int nuprof);
 
+// Contribution of species i alone to the cold-plasma S, D and P
+// (no vacuum term). Summing over all species and adding 1 to S and P
+// reproduces S_cold_plasma, D_cold_plasma and P_cold_plasma exactly.
+void SDP_cold_plasma_by_species(double omega, double Bmag,
+                                double nue, double nui,
+                                const Vector & number,
+                                const Vector & charge,
+                                const Vector & mass,
+                                const Vector & temp,
+                                int nuprof,
+                                double res_lim,
+                                int i,
+                                std::complex<double> & S,
+                                std::complex<double> & D,
+                                std::complex<double> & P);
+
 // k_parallel [1/m] used by the warm dielectric where the supplied k < 1 1/m
 void   SetWarmKparDefault(double kpar);
 double GetWarmKparDefault();
@@ -196,7 +213,7 @@ std::complex<double> epyy_warm_plasma_by_species(double omega,
                                    double Lval,
                                    int i);
 
-std::complex<double> epxy_warm_plasma(double omega,
+std::complex<double> epxy_warm_plasma_by_species(double omega,
                                    double kparallel, double Bmag,
                                    double nue, double nui,
                                    const Vector & number,
@@ -777,6 +794,18 @@ public:
    virtual ~InverseDielectricTensor() {}
 };
 
+/** Susceptibility tensors used for absorbed-power diagnostics.
+
+    Eval returns  omega epsilon0 Im(chi)  (real part)  or
+                 -omega epsilon0 Re(chi)  (imaginary part),
+    i.e. sigma = -i omega epsilon0 chi, so that the time-averaged absorbed
+    power density is p = 1/2 Re(E^* . sigma . E) [W/m^3].
+
+    SusceptibilityTensor uses chi = epsilon/epsilon0 - I (all species);
+    SusceptibilityTensorbySpecies uses one species' chi_s (0 = electrons,
+    1.. = ions). Both support the cold and thermal branches, and the
+    species tensors sum exactly to the total.
+*/
 class SusceptibilityTensor: public MatrixCoefficient, public StixTensorBase
 {
 public:
@@ -829,8 +858,12 @@ public:
                     bool nonTok,
                     int species);
 
-   SusceptibilityTensorbySpecies(StixCoefBase &s)
-      : MatrixCoefficient(3), StixTensorBase(s) {}
+   // Copy the plasma setup of s for a given species and real/imag part
+   SusceptibilityTensorbySpecies(StixCoefBase &s, int species, bool realPart)
+      : MatrixCoefficient(3), StixTensorBase(s), species_(species)
+   { realPart_ = realPart; }
+
+   int GetSpecies() const { return species_; }
 
    virtual void Eval(DenseMatrix &K, ElementTransformation &T,
                      const IntegrationPoint &ip);
@@ -991,6 +1024,12 @@ private:
       385.43 38.07 1.0772 0.9801 0.1991 0 1.0 -0.63358
    same fit, in rho_pol:
       385.41 38.13 2.1554 0.9808 0.0964 1 1.0 -0.63358
+
+   SCATTERED_RZ: 3 parameters (value interpolated from scattered
+   (R, Z, value) points read from a file, by inverse-distance weighting)
+      k        number of nearest points to blend (e.g. 8)
+      p        distance power, weights are 1/d^p (e.g. 2)
+      floor    minimum value returned
 */
 class PlasmaProfile : public Coefficient
 {
@@ -1032,7 +1071,8 @@ public:
               LDIP_DAMP              = 20,
               MIRROR                 = 21,
               WEST_DEN               = 22,
-              WEST_TE                = 23
+              WEST_TE                = 23,
+              SCATTERED_RZ           = 24
              };
 
 private:
@@ -1054,8 +1094,9 @@ private:
 
    G_EQDSK_Data *eqdsk_;
    Interp_Data *interp_field_;
+   ScatteredRZData *scattered_;
 
-   const int np_[24] = {1,7,9,7,4,7,3,3,3,1,11,8,8,6,2,5,1,3,2,3,5,1,10,8};
+   const int np_[25] = {1,7,9,7,4,7,3,3,3,1,11,8,8,6,2,5,1,3,2,3,5,1,10,8,3};
 
    mutable Vector xyz_; // 3D coordinate in computational mesh
    mutable Vector rz_;  // 2D coordinate in poloidal cross section
@@ -1077,6 +1118,10 @@ private:
              t == LDIP || t == LDIP_DAMP || t == MIRROR || t == WEST_DEN ||
              t == WEST_TE;
    }
+   static bool NeedsScatteredData(Type t)
+   {
+      return t == SCATTERED_RZ;
+   }
    void CheckInputs(Type type) const;
 
 public:
@@ -1084,7 +1129,8 @@ public:
                  CoordSystem coord_sys = CARTESIAN_3D,
                  bool coords3d = false,
                  G_EQDSK_Data *eqdsk = NULL,
-                 Interp_Data *interp_field = NULL);
+                 Interp_Data *interp_field = NULL,
+                 ScatteredRZData *scattered = NULL);
 
    // Set default profile type and parameters
    // (replaces defaults passed to the constructor)

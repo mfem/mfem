@@ -88,6 +88,14 @@
 // Parallel sample runs:
 //   mpirun -np 4 ./stix3d -rod '0 0 1 0 0 0.1' -dbcs '1' -w Z -o 3 -s 1 -rs 0 -maxit 1 -f 1e6
 //
+// Toroidal wedge (rotationally periodic about the z axis) sample run:
+//   The faces phi = 0 and phi = wedge angle are identified, and the toroidal
+//   mode number n enters through -cyl -k-vec '0 n 0' (E = E~ exp(i n phi)).
+//   The wedge mesh must have matching (rotated-copy) meshes on its two cut
+//   faces and must not touch the z axis.
+//   mpirun -np 4 ./stix3d -m wedge.msh -rot-per -wedge-deg 90 -cyl \
+//          -k-vec '0 0 0' -pecs '1' ...
+//
 
 #include "cold_plasma_dielectric_coefs.hpp"
 #include "cold_plasma_dielectric_dh_solver.hpp"
@@ -101,11 +109,115 @@
 #include <complex>
 #include <algorithm>
 #include <vector>
+#include <map>
 
 using namespace std;
 using namespace mfem;
 using namespace mfem::common;
 using namespace mfem::plasma;
+
+/** Build the vertex-to-vertex map that identifies the two cut faces of a
+    toroidal wedge, for use with Mesh::MakePeriodic.
+
+    The master face is the half-plane phi = 0  (y = 0, x > 0).
+    The replica face is the half-plane phi = wedge_rad.
+    A replica vertex at (s cos(a), s sin(a), z) is identified with the
+    master vertex at (s, 0, z), a = wedge_rad.
+
+    Identifying the vertices is all that is needed for Nedelec (H(curl))
+    fields: an edge degree of freedom is the line integral of the tangential
+    field, which is unchanged when both the field and the edge are rotated.
+    The result is therefore a field whose cylindrical components
+    (E_R, E_phi, E_Z) are periodic in phi with period wedge_rad.  Any
+    exp(i n phi) dependence is supplied separately through -cyl -k-vec.
+
+    Vertices closer than tol to the z axis would lie on both faces; the
+    function aborts if it finds any, so the mesh must keep away from the axis.
+*/
+std::vector<int> CreateRotationalVertexMapping(const Mesh &mesh,
+                                               double wedge_rad,
+                                               double tol = 1e-8)
+{
+   const int nv = mesh.GetNV();
+   std::vector<int> v2v(nv);
+   for (int i = 0; i < nv; i++) { v2v[i] = i; }
+
+   const double ca = cos(wedge_rad);
+   const double sa = sin(wedge_rad);
+
+   typedef std::pair<long long, long long> Key;
+   auto key = [tol](double s, double z)
+   { return Key(std::llround(s / tol), std::llround(z / tol)); };
+
+   std::map<Key, int> master;   // phi = 0 face, keyed by (s, z)
+   std::vector<int>   replica;  // phi = wedge face
+
+   for (int i = 0; i < nv; i++)
+   {
+      const double *v = mesh.GetVertex(i);
+      const double r = sqrt(v[0] * v[0] + v[1] * v[1]);
+
+      const bool on_master  = fabs(v[1]) < tol && v[0] > 0.0;
+      const bool on_replica = fabs(-v[0] * sa + v[1] * ca) < tol &&
+                              (v[0] * ca + v[1] * sa) > 0.0;
+
+      MFEM_VERIFY(!(on_master || on_replica) || r > tol,
+                  "Rotational periodicity: vertex " << i << " lies on the "
+                  "z axis. The wedge mesh must not touch the axis.");
+
+      if (on_master)       { master[key(v[0], v[2])] = i; }
+      else if (on_replica) { replica.push_back(i); }
+   }
+
+   // A Gmsh file with a $Periodic section (written when the faces were meshed
+   // with Periodic Surface / setPeriodic) is made periodic by MFEM's reader
+   // already: the replica-face vertices are merged away and the mesh carries
+   // discontinuous nodes. Nothing more to do in that case.
+   if (replica.empty() && !master.empty() && mesh.GetNodes() != NULL &&
+       mesh.GetNodes()->FESpace()->IsDGSpace())
+   {
+      v2v.clear();
+      return v2v;
+   }
+
+   MFEM_VERIFY(master.size() == replica.size(),
+               "Rotational periodicity: the cut faces have different numbers "
+               "of vertices (" << master.size() << " at phi = 0, "
+               << replica.size() << " at phi = wedge). The two faces must be "
+               "meshed as rotated copies of each other.");
+
+   for (int i : replica)
+   {
+      const double *v = mesh.GetVertex(i);
+      const double s = v[0] * ca + v[1] * sa;   // distance from the axis
+
+      // Look in the 3x3 neighbourhood of the key to be robust to round-off
+      // that lands next to a quantization boundary.
+      const Key k = key(s, v[2]);
+      int match = -1;
+      for (long long ds = -1; ds <= 1 && match < 0; ds++)
+      {
+         for (long long dz = -1; dz <= 1 && match < 0; dz++)
+         {
+            auto it = master.find(Key(k.first + ds, k.second + dz));
+            if (it != master.end())
+            {
+               const double *m = mesh.GetVertex(it->second);
+               if (fabs(m[0] - s) < 10.0 * tol && fabs(m[2] - v[2]) < 10.0 * tol)
+               {
+                  match = it->second;
+               }
+            }
+         }
+      }
+      MFEM_VERIFY(match >= 0,
+                  "Rotational periodicity: no partner on the phi = 0 face for "
+                  "vertex " << i << " at (" << v[0] << ", " << v[1] << ", "
+                  << v[2] << ").");
+      v2v[i] = match;
+   }
+   return v2v;
+}
 
 
 class VectorConstantCylCoefficient : public VectorCoefficient
@@ -540,6 +652,7 @@ int main(int argc, char *argv[])
    bool pml = false;
    bool pml_cyl = false;
    bool thermal = false;
+   bool nonTok = false;  // -nonTok: warm k_par from the local cold-plasma L
    bool coords3d = false;
 
    double freq = 1.0e6;
@@ -651,6 +764,8 @@ int main(int argc, char *argv[])
    bool logo = false;
    bool cyl = false;
    bool per_y = false;
+   bool rot_per = false;      // -rot-per: identify the cut faces of a wedge
+   double wedge_deg = 90.0;   // -wedge-deg: wedge angle in degrees
    bool check_eps_inv = false;
    bool pa = false;
    const char *device_config = "cpu";
@@ -671,6 +786,14 @@ int main(int argc, char *argv[])
    args.AddOption(&per_y, "-per-y", "--periodic-in-y", "-no-per-y",
                   "--not-periodic-in-y",
                   "The input mesh is periodic in the y-direction.");
+   args.AddOption(&rot_per, "-rot-per", "--rotational-periodic", "-no-rot-per",
+                  "--no-rotational-periodic",
+                  "Identify the cut faces phi = 0 and phi = wedge angle of a "
+                  "toroidal wedge mesh (rotation about the z axis). Use with "
+                  "-cyl -k-vec '0 n 0' for toroidal mode number n.");
+   args.AddOption(&wedge_deg, "-wedge-deg", "--wedge-angle",
+                  "Wedge angle in degrees for -rot-per (360/wedge_deg must be "
+                  "an integer).");
    args.AddOption(&ser_ref_levels, "-rs", "--refine-serial",
                   "Number of times to refine the mesh uniformly in serial.");
    args.AddOption(&amr_s, "-amr-s", "--init-amr-s", "-no-amr-s",
@@ -1070,6 +1193,13 @@ int main(int argc, char *argv[])
                   "Enable or disable Cylindrical PML");
    args.AddOption(&thermal, "-warm", "--warm", "-cold", "--cold",
                   "Enable or disable thermal corrections to dielectric");
+   args.AddOption(&nonTok, "-nonTok", "--nonTok", "-Tok", "--Tok",
+                  "Enable or disable non tokamak k_|| for thermal dielectric: "
+                  "with -warm, k_|| = Re(sqrt(L_cold)) omega/c at each point "
+                  "(L_cold: cold-plasma L with the -nep/-nip collision "
+                  "frequencies and the resonance limiter set to zero; with "
+                  "-nuprof 0 the Spitzer e-i collisions remain). Where that "
+                  "is below 1 1/m, -kpar is used (default 18 1/m).");
    args.AddOption(&pa, "-pa", "--partial-assembly", "-no-pa",
                   "--no-partial-assembly", "Enable Partial Assembly.");
    args.AddOption(&device_config, "-d", "--device",
@@ -1099,6 +1229,11 @@ int main(int argc, char *argv[])
    }
 
    if (kpar_warm > 0.0) { SetWarmKparDefault(kpar_warm); }
+   if (nonTok && !thermal && Mpi::Root())
+   {
+      cout << "Warning: -nonTok only affects the warm dielectric; it has no "
+              "effect without -warm." << endl;
+   }
 
    if (dpp_def.Size() == 0)
    {
@@ -1318,6 +1453,28 @@ int main(int argc, char *argv[])
       phase_shift = true;
    }
 
+   if (rot_per && kVec.Size() != 0 && kVec.Norml2() != 0.0)
+   {
+      // In a wedge the phase factor must be exp(i n phi), i.e.
+      // k = (n / R) phi_hat, which is what -cyl -k-vec '0 n 0' produces.
+      MFEM_VERIFY(cyl, "-rot-per with a nonzero -k-vec requires -cyl so that "
+                  "-k-vec '0 n 0' means k = (n/R) phi_hat.");
+      MFEM_VERIFY(kVec[0] == 0.0 && kVec[2] == 0.0 &&
+                  (kVec.Size() < 6 ||
+                   (kVec[3] == 0.0 && kVec[4] == 0.0 && kVec[5] == 0.0)),
+                  "-rot-per: use -k-vec '0 n 0' (real, toroidal only).");
+      if (Mpi::Root())
+      {
+         const double n = kVec[1];
+         if (fabs(n - std::round(n)) > 1e-12)
+         {
+            cout << "Warning: toroidal mode number n = " << n
+                 << " is not an integer; the full-torus solution is only "
+                    "single valued for integer n." << endl;
+         }
+      }
+   }
+
    if (Mpi::Root())
    {
       args.PrintOptions(cout);
@@ -1418,6 +1575,44 @@ int main(int argc, char *argv[])
    tic_toc.Start();
 
    Mesh * mesh = new Mesh(mesh_file, 1, 1);
+
+   // Toroidal wedge: identify the phi = 0 and phi = wedge faces so that the
+   // field leaving one cut face re-enters through the other.
+   if (rot_per)
+   {
+      const int nwedge = (int)std::lround(360.0 / wedge_deg);
+      MFEM_VERIFY(wedge_deg > 0.0 && fabs(nwedge * wedge_deg - 360.0) < 1e-6,
+                  "-wedge-deg must divide 360 degrees exactly.");
+
+      std::vector<int> v2v =
+         CreateRotationalVertexMapping(*mesh, wedge_deg * M_PI / 180.0);
+
+      if (v2v.empty())
+      {
+         if (Mpi::Root())
+         {
+            cout << "Rotational periodicity: " << wedge_deg << " degree wedge ("
+                 << nwedge << " copies make the full torus); the mesh file's "
+                 "$Periodic section already identified the cut faces." << endl;
+         }
+      }
+      else
+      {
+         int nid = 0;
+         for (int i = 0; i < (int)v2v.size(); i++) { if (v2v[i] != i) { nid++; } }
+
+         Mesh * per_mesh = new Mesh(Mesh::MakePeriodic(*mesh, v2v));
+         delete mesh;
+         mesh = per_mesh;
+
+         if (Mpi::Root())
+         {
+            cout << "Rotational periodicity: " << wedge_deg << " degree wedge ("
+                 << nwedge << " copies make the full torus), " << nid
+                 << " vertices identified." << endl;
+         }
+      }
+   }
 
    tic_toc.Stop();
 
@@ -1699,6 +1894,9 @@ int main(int argc, char *argv[])
 
    // Setting kparallel for thermal dielectric (only |k| is used):
    //  - -kpar > 0 and no phase factor: k_parallel = kpar everywhere
+   //  - -kpar > 0 with -rot-per: k_parallel = kpar everywhere. In a toroidal
+   //    wedge the phase factor is n/R along phi_hat, which is NOT k_parallel
+   //    unless B is mostly toroidal (e.g. not in a levitated dipole).
    //  - otherwise: (nphitherm/R, 0, 0), as before
    const bool no_phase_factor = (kVec.Size() == 0 || kVec.Norml2() == 0.0);
 
@@ -1710,7 +1908,20 @@ int main(int argc, char *argv[])
    kThermalVec.Set(0, &kThermal, false);
 
    ParGridFunction ktherm_gf(&H1VFESpace);
-   if (thermal && kpar_warm > 0.0 && no_phase_factor)
+   if (thermal && nonTok)
+   {
+      // The tensors overwrite k_par with Re(sqrt(L_cold)) omega/c themselves
+      // (nonTok branch in cold_plasma_dielectric_coefs.cpp), so ktherm_gf is
+      // not used for k_par. -kpar only sets the fallback where that is < 1/m.
+      ktherm_gf.ProjectCoefficient(kThermalVec);
+      if (Mpi::Root())
+      {
+         cout << "Warm dielectric (-nonTok): k_parallel = Re(sqrt(L_cold)) "
+              << "omega/c, fallback " << GetWarmKparDefault()
+              << " 1/m where that is below 1 1/m" << endl;
+      }
+   }
+   else if (thermal && kpar_warm > 0.0 && (no_phase_factor || rot_per))
    {
       ktherm_gf.ProjectCoefficient(kparConstCoef);
       if (Mpi::Root())
@@ -1748,12 +1959,12 @@ int main(int argc, char *argv[])
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, true, thermal, false);
+                                           res_lim, true, thermal, nonTok);
    DielectricTensor epsilon_imag(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, false, thermal, false);
+                                           res_lim, false, thermal, nonTok);
    SPDDielectricTensor epsilon_abs(BField, ktherm_gf, nue_gf, nui_gf, density, temperature,
                                    iontemp_gf, L2FESpace, H1FESpace,
                                    omega, charges, masses, nuprof, res_lim);
@@ -1761,32 +1972,32 @@ int main(int argc, char *argv[])
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, true, thermal, false);
+                                           res_lim, true, thermal, nonTok);
    SusceptibilityTensor suscept_imag(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, false, thermal, false);
+                                           res_lim, false, thermal, nonTok);
    SusceptibilityTensorbySpecies suscept_real_electrons(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, true, thermal, false, 0);
+                                           res_lim, true, thermal, nonTok, 0);
    SusceptibilityTensorbySpecies suscept_imag_electrons(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, false, thermal, false, 0);
+                                           res_lim, false, thermal, nonTok, 0);
    SusceptibilityTensorbySpecies suscept_real_ion1(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, true, thermal, false, 1);
+                                           res_lim, true, thermal, nonTok, 1);
    SusceptibilityTensorbySpecies suscept_imag_ion1(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, false, thermal, false, 1);
+                                           res_lim, false, thermal, nonTok, 1);
 
    SusceptibilityTensorbySpecies *suscept_real_ion2 = NULL;
    SusceptibilityTensorbySpecies *suscept_imag_ion2 = NULL;
@@ -1797,12 +2008,12 @@ int main(int argc, char *argv[])
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, true, thermal, false, 2);
+                                           res_lim, true, thermal, nonTok, 2);
       suscept_imag_ion2 = new SusceptibilityTensorbySpecies(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, false, thermal, false, 2);      
+                                           res_lim, false, thermal, nonTok, 2);      
    }
 
    SusceptibilityTensorbySpecies *suscept_real_ion3 = NULL;
@@ -1814,12 +2025,12 @@ int main(int argc, char *argv[])
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, true, thermal, false, 3);
+                                           res_lim, true, thermal, nonTok, 3);
       suscept_imag_ion3 = new SusceptibilityTensorbySpecies(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, false, thermal, false, 3);
+                                           res_lim, false, thermal, nonTok, 3);
    }
 
    CylRotMat epsilon_cyl(true); // rotation matrix to cylindrical coords
@@ -2300,6 +2511,12 @@ int main(int argc, char *argv[])
                  (rod_params_.Size() > 0 ||slab_params_.Size() > 0 ||curve_params_.Size() > 0) ?
                  j_src_i : NULL, vis_u, pa);
 
+   // Toroidal wedge: also report the absorbed power for the full torus
+   if (rot_per)
+   {
+      CPD.SetPowerScale(360.0 / wedge_deg, "W, full torus");
+   }
+
    // Initialize GLVis visualization
    if (visualization)
    {
@@ -2377,6 +2594,7 @@ int main(int argc, char *argv[])
       CPD.Assemble();
 
       // Solve the system and compute any auxiliary fields
+      // (Solve() also prints the absorbed power)
       CPD.Solve();
 
       if (wave_type[0] != ' ')
@@ -2489,6 +2707,11 @@ int main(int argc, char *argv[])
    {
       CPD.DisplayAnimationToGLVis();
    }
+
+   delete suscept_real_ion2;
+   delete suscept_imag_ion2;
+   delete suscept_real_ion3;
+   delete suscept_imag_ion3;
 
    return 0;
 }
