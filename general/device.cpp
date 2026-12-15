@@ -578,6 +578,20 @@ void Device::Setup(const std::string &device_option, const int device_id)
    MFEM_VERIFY(!Allows(Backend::CEED_MASK),
                "the CEED backends require MFEM built with MFEM_USE_CEED=YES");
 #endif
+#ifdef MFEM_USE_RAJA
+#ifndef RAJA_ENABLE_CUDA
+   MFEM_VERIFY(!Allows(Backend::RAJA_CUDA),
+               "the RAJA CUDA backend requires RAJA built with CUDA support");
+#endif
+#ifndef RAJA_ENABLE_HIP
+   MFEM_VERIFY(!Allows(Backend::RAJA_HIP),
+               "the RAJA HIP backend requires RAJA built with HIP support");
+#endif
+#ifndef RAJA_ENABLE_OPENMP
+   MFEM_VERIFY(!Allows(Backend::RAJA_OMP),
+               "the RAJA OpenMP backend requires RAJA built with OpenMP support");
+#endif
+#endif
    if (Allows(Backend::CUDA)) { CudaDeviceSetup(dev, ngpu); }
    if (Allows(Backend::HIP)) { HipDeviceSetup(dev, ngpu); }
    if (Allows(Backend::RAJA_CUDA) || Allows(Backend::RAJA_HIP))
