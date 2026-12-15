@@ -40,13 +40,6 @@ protected:
    const ReferenceLevelSet &level_set;
    /// Selects the positive (+1) or negative (-1) side of the level set.
    real_t level_set_sign;
-#ifdef MFEM_USE_DOUBLE
-   static constexpr real_t tol_1 = 1e-12;
-   static constexpr real_t tol_2 = 1e-15;
-#elif defined(MFEM_USE_SINGLE)
-   static constexpr real_t tol_1 = 1e-5;
-   static constexpr real_t tol_2 = 1e-7;
-#endif
    /// Space Dimension of the element.
    int dim;
    /// Number of divergence-free basis functions for surface integration.

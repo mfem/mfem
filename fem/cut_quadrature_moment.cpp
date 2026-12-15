@@ -24,6 +24,17 @@ namespace mfem
 
 #ifdef MFEM_USE_LAPACK
 
+// Level-set sign/root tolerance, SVD cutoff, and edge-orientation threshold.
+#ifdef MFEM_USE_DOUBLE
+constexpr real_t tol_sign = 1e-12;
+constexpr real_t tol_svd = 1e-12;
+constexpr real_t tol_cross = 1e-15;
+#else
+constexpr real_t tol_sign = 1e-5;
+constexpr real_t tol_svd = 1e-5;
+constexpr real_t tol_cross = 1e-7;
+#endif
+
 real_t MomentFittingIntRules::Eval(
    ElementTransformation &transformation,
    const IntegrationPoint &point) const
@@ -277,7 +288,7 @@ FindBracketedRoot(ElementTransformation &transformation,
    const real_t scale = std::max(real_t(1),
                                  std::max(std::abs(positive_value),
                                           std::abs(negative_value)));
-   const real_t tolerance = tol_1 * scale;
+   const real_t tolerance = tol_sign * scale;
    if (std::abs(positive_value) <= tolerance)
    {
       root = positive;
@@ -288,6 +299,7 @@ FindBracketedRoot(ElementTransformation &transformation,
       root = negative;
       return true;
    }
+   // Exact signs preserve the bracket; tolerance is only for root acceptance.
    if (positive_value <= 0. || negative_value >= 0.)
    {
       return false;
@@ -369,12 +381,12 @@ void MomentFittingIntRules::ComputeSurfaceWeights1D(ElementTransformation& Tr)
       Tr.TransformBack(root, intp);
       intp.weight = 1. / Tr.Weight();
    }
-   else if (value0 > 0. && value1 <= tol_1)
+   else if (value0 > 0. && value1 <= tol_sign)
    {
       intp.x = 1.;
       intp.weight = 1. / Tr.Weight();
    }
-   else if (value1 > 0. && value0 <= tol_1)
+   else if (value1 > 0. && value0 <= tol_sign)
    {
       intp.x = 0.;
       intp.weight = 1. / Tr.Weight();
@@ -437,7 +449,7 @@ void MomentFittingIntRules::ComputeVolumeWeights1D(ElementTransformation& Tr)
          }
       }
    }
-   else if (value0 <= -tol_1 || value1 <= -tol_1)
+   else if (value0 <= -tol_sign || value1 <= -tol_sign)
    {
       for (int ip = 0; ip < ir.GetNPoints(); ip++)
       {
@@ -502,24 +514,24 @@ void MomentFittingIntRules::ComputeSurfaceWeights2D(ElementTransformation& Tr)
       IntegrationPoint ipB;
       Trafo.TransformBack(pointB, ipB);
 
-      if (Eval(Trafo, ipA) < -tol_1
-          || Eval(Trafo, ipB) < -tol_1)
+      if (Eval(Trafo, ipA) < -tol_sign
+          || Eval(Trafo, ipB) < -tol_sign)
       {
          interior = false;
       }
 
-      if (Eval(Trafo, ipA) > -tol_1
-          && Eval(Trafo, ipB) > -tol_1)
+      if (Eval(Trafo, ipA) > -tol_sign
+          && Eval(Trafo, ipB) > -tol_sign)
       {
          layout = Layout::inside;
       }
-      else if (Eval(Trafo, ipA) > tol_2
+      else if (Eval(Trafo, ipA) > tol_cross
                && Eval(Trafo, ipB) <= 0.)
       {
          layout = Layout::intersected;
       }
       else if (Eval(Trafo, ipA) <= 0.
-               && Eval(Trafo, ipB) > tol_2)
+               && Eval(Trafo, ipB) > tol_cross)
       {
          layout = Layout::intersected;
          Vector temp(pointA.Size());
@@ -648,7 +660,7 @@ void MomentFittingIntRules::ComputeSurfaceWeights2D(ElementTransformation& Tr)
       temp2 = 0.;
       for (int i = 0; i < nBasis; i++)
       {
-         if (SVD.Singularvalue(i) > tol_1)
+         if (SVD.Singularvalue(i) > tol_svd)
          {
             temp2(i) = temp(i) / SVD.Singularvalue(i);
          }
@@ -715,20 +727,22 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
       IntegrationPoint ipB;
       Trafo.TransformBack(pointB, ipB);
 
-      if (Eval(Trafo, ipA) < -tol_1 || Eval(Trafo, ipB) < -tol_1)
+      if (Eval(Trafo, ipA) < -tol_sign ||
+          Eval(Trafo, ipB) < -tol_sign)
       {
          interior = false;
       }
 
-      if (Eval(Trafo, ipA) > -tol_1 && Eval(Trafo, ipB) > -tol_1)
+      if (Eval(Trafo, ipA) > -tol_sign &&
+          Eval(Trafo, ipB) > -tol_sign)
       {
          layout = Layout::inside;
       }
-      else if (Eval(Trafo, ipA) > tol_2 && Eval(Trafo, ipB) <= 0.)
+      else if (Eval(Trafo, ipA) > tol_cross && Eval(Trafo, ipB) <= 0.)
       {
          layout = Layout::intersected;
       }
-      else if (Eval(Trafo, ipA) <= 0.0 && Eval(Trafo, ipB) > tol_2)
+      else if (Eval(Trafo, ipA) <= 0.0 && Eval(Trafo, ipB) > tol_cross)
       {
          layout = Layout::intersected;
          Vector temp(pointA.Size());
@@ -855,7 +869,7 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
       VolumeSVD->LeftSingularvectors().MultTranspose(RHS, temp);
       for (int i = 0; i < nBasisVolume; i++)
       {
-         if (VolumeSVD->Singularvalue(i) > tol_1)
+         if (VolumeSVD->Singularvalue(i) > tol_svd)
          {
             temp2(i) = temp(i) / VolumeSVD->Singularvalue(i);
          }
@@ -948,18 +962,18 @@ void MomentFittingIntRules::ComputeSurfaceWeights3D(ElementTransformation& Tr)
       IntegrationPoint ipD;
       Trafo.TransformBack(pointD, ipD);
 
-      if (Eval(Trafo, ipA) < -tol_1
-          || Eval(Trafo, ipB) < -tol_1
-          || Eval(Trafo, ipC) < -tol_1
-          || Eval(Trafo, ipD) < -tol_1)
+      if (Eval(Trafo, ipA) < -tol_sign
+          || Eval(Trafo, ipB) < -tol_sign
+          || Eval(Trafo, ipC) < -tol_sign
+          || Eval(Trafo, ipD) < -tol_sign)
       {
          interior = false;
       }
 
-      if (Eval(Trafo, ipA) > -tol_1
-          || Eval(Trafo, ipB) > -tol_1
-          || Eval(Trafo, ipC) > -tol_1
-          || Eval(Trafo, ipD) > -tol_1)
+      if (Eval(Trafo, ipA) > -tol_sign
+          || Eval(Trafo, ipB) > -tol_sign
+          || Eval(Trafo, ipC) > -tol_sign
+          || Eval(Trafo, ipD) > -tol_sign)
       {
          element_int = true;
       }
@@ -1045,7 +1059,7 @@ void MomentFittingIntRules::ComputeSurfaceWeights3D(ElementTransformation& Tr)
       temp2 = 0.;
       for (int i = 0; i < nBasis; i++)
       {
-         if (SVD.Singularvalue(i) > tol_1)
+         if (SVD.Singularvalue(i) > tol_svd)
          {
             temp2(i) = temp(i) / SVD.Singularvalue(i);
          }
@@ -1115,18 +1129,18 @@ void MomentFittingIntRules::ComputeVolumeWeights3D(ElementTransformation& Tr,
       IntegrationPoint ipD;
       Trafo.TransformBack(pointD, ipD);
 
-      if (Eval(Trafo, ipA) < -tol_1
-          || Eval(Trafo, ipB) < -tol_1
-          || Eval(Trafo, ipC) < -tol_1
-          || Eval(Trafo, ipD) < -tol_1)
+      if (Eval(Trafo, ipA) < -tol_sign
+          || Eval(Trafo, ipB) < -tol_sign
+          || Eval(Trafo, ipC) < -tol_sign
+          || Eval(Trafo, ipD) < -tol_sign)
       {
          interior = false;
       }
 
-      if (Eval(Trafo, ipA) > -tol_1
-          || Eval(Trafo, ipB) > -tol_1
-          || Eval(Trafo, ipC) > -tol_1
-          || Eval(Trafo, ipD) > -tol_1)
+      if (Eval(Trafo, ipA) > -tol_sign
+          || Eval(Trafo, ipB) > -tol_sign
+          || Eval(Trafo, ipC) > -tol_sign
+          || Eval(Trafo, ipD) > -tol_sign)
       {
          element_int = true;
       }
@@ -1213,7 +1227,7 @@ void MomentFittingIntRules::ComputeVolumeWeights3D(ElementTransformation& Tr,
       temp2 = 0.;
       for (int i = 0; i < nBasisVolume; i++)
       {
-         if (VolumeSVD->Singularvalue(i) > tol_1)
+         if (VolumeSVD->Singularvalue(i) > tol_svd)
          {
             temp2(i) = temp(i) / VolumeSVD->Singularvalue(i);
          }
@@ -1646,12 +1660,60 @@ bool HasNonzeroWeight(const IntegrationRule &rule)
    return false;
 }
 
+// Match the vertex-sign convention used by the legacy volume construction.
+bool IsFullMomentVolume(const ReferenceLevelSet &level_set,
+                        CutDomain::LevelSetSign sign,
+                        Geometry::Type geometry)
+{
+   const real_t multiplier = sign == CutDomain::LevelSetSign::Negative ?
+                             -1.0 : 1.0;
+   const IntegrationRule &vertices = *Geometries.GetVertices(geometry);
+   for (int index = 0; index < vertices.GetNPoints(); ++index)
+   {
+      if (multiplier * level_set.Eval(vertices.IntPoint(index)) <=
+          -tol_sign)
+      {
+         return false;
+      }
+   }
+   return true;
+}
+
+// Detect enclosed sign changes that the edge-based moment method cannot find.
+bool HasUnresolvedInteriorSign(const ReferenceLevelSet &level_set,
+                               Geometry::Type geometry)
+{
+   const real_t tol = tol_sign;
+   const IntegrationRule &vertices = *Geometries.GetVertices(geometry);
+   bool positive = true;
+   bool negative = true;
+   for (int index = 0; index < vertices.GetNPoints(); ++index)
+   {
+      const real_t value = level_set.Eval(vertices.IntPoint(index));
+      positive = positive && value > tol;
+      negative = negative && value < -tol;
+   }
+   if (positive == false && negative == false) { return false; }
+
+   const IntegrationRule &interior = IntRules.Get(geometry, 8);
+   for (int index = 0; index < interior.GetNPoints(); ++index)
+   {
+      const real_t value = level_set.Eval(interior.IntPoint(index));
+      if ((positive && value < -tol) || (negative && value > tol))
+      {
+         return true;
+      }
+   }
+   return false;
+}
+
 // This is a simple numerical screen, not a proof for arbitrary callbacks.
 bool IsZeroAtSamples(const ReferenceLevelSet &level_set,
                      Geometry::Type geometry)
 {
    const IntegrationRule &vertices = *Geometries.GetVertices(geometry);
    const IntegrationRule &interior = IntRules.Get(geometry, 7);
+   // Exact zero avoids treating a small nonzero level set as degenerate.
    for (int index = 0; index < vertices.GetNPoints(); ++index)
    {
       if (level_set.Eval(vertices.IntPoint(index)) != 0.0) { return false; }
@@ -1758,6 +1820,14 @@ public:
          output.region = CutQuadrature::Region::Empty;
          return report;
       }
+      if (HasUnresolvedInteriorSign(constraint.level_set.get(), geometry))
+      {
+         report.status = CutQuadratureReport::Status::Unsupported;
+         report.message = "Moment fitting does not support an interface "
+                          "enclosed inside the reference element.";
+         report.moment_degree = order;
+         return report;
+      }
 
       const real_t sign = constraint.sign == CutDomain::LevelSetSign::Negative ?
                           -1.0 : 1.0;
@@ -1783,9 +1853,20 @@ public:
          report.moment_degree = order;
          return report;
       }
-      output.region = HasNonzeroWeight(output.rule) ?
-                      CutQuadrature::Region::Cut :
-                      CutQuadrature::Region::Empty;
+      if (!HasNonzeroWeight(output.rule))
+      {
+         output.region = CutQuadrature::Region::Empty;
+      }
+      else if (constraint.sign != CutDomain::LevelSetSign::Zero &&
+               IsFullMomentVolume(constraint.level_set.get(),
+                                  constraint.sign, geometry))
+      {
+         output.region = CutQuadrature::Region::Full;
+      }
+      else
+      {
+         output.region = CutQuadrature::Region::Cut;
+      }
       report.moment_degree = order;
       return report;
    }
