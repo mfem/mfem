@@ -18,7 +18,7 @@
 // Sample runs:  mpirun -np 4 dfem-hyperelasticity -o 1 -rs 0 -no-vis
 //               mpirun -np 4 dfem-hyperelasticity -mat linear-elastic -no-vis
 //               mpirun -np 4 dfem-hyperelasticity -mat mooney-rivlin -no-vis
-//               mpirun -np 4 dfem-hyperelasticity -mat holzapfel -no-vis
+//               mpirun -np 4 dfem-hyperelasticity -o 2 -rs 1 -pc 2 -no-vis
 //
 // Description:  This miniapp solves a quasistatic solid mechanics problem on
 //               the 3D beam used by the Hooke miniapp. The material response is
@@ -26,6 +26,9 @@
 //               residual is obtained with DifferentiableOperator::GetDerivative
 //               and Newton's Hessian-vector products are obtained with the new
 //               DifferentiableOperator::GetSecondDerivative functionality.
+//               The same second derivative can also be assembled into a
+//               HypreParMatrix, which -pc 2 uses to build a BoomerAMG
+//               preconditioner for the matrix-free Newton tangent.
 
 #include "mfem.hpp"
 #include "../../fem/dfem/doperator.hpp"
@@ -42,9 +45,6 @@ using mfem::future::dual;
 using dscalar_t = dual<real_t, real_t>;
 #endif
 
-#ifdef MFEM_USE_ENZYME
-
-
 constexpr int dim = 3;
 constexpr int Displacement = 0;
 constexpr int Coords = 1;
@@ -55,13 +55,13 @@ enum class MaterialType
    NeoHookean,
    LinearElastic,
    MooneyRivlin,
-   Holzapfel
 };
 
 enum class PreconditionerType
 {
    None,
-   Diagonal
+   Diagonal,
+   AMG
 };
 
 MaterialType ParseMaterial(const char *material)
@@ -79,13 +79,8 @@ MaterialType ParseMaterial(const char *material)
    {
       return MaterialType::MooneyRivlin;
    }
-   if (name == "holzapfel" || name == "fiber" || name == "fiber-reinforced")
-   {
-      return MaterialType::Holzapfel;
-   }
    MFEM_ABORT("Unknown material '" << name
-              << "'. Available materials: neo-hookean, linear-elastic, "
-              << "mooney-rivlin, holzapfel.");
+              << "'. Available materials: neo-hookean, linear-elastic, mooney-rivlin.");
    return MaterialType::NeoHookean;
 }
 
@@ -187,61 +182,11 @@ struct MooneyRivlinEnergy :
    }
 };
 
-template <typename dscalar_t>
-struct HolzapfelEnergy :
-   HyperelasticEnergyQFunction<HolzapfelEnergy<dscalar_t>, dscalar_t>
-{
-   real_t c = 50.0;
-   real_t kappa = 100.0;
-   real_t k1 = 10.0;
-   real_t k2 = 20.0;
-   //tensor<real_t, dim> a0 = {1.0, 0.0, 0.0};
-   tensor<real_t, dim> a0 = {0.7071067811865475, 0.7071067811865475, 0.0}; // Normalized fiber direction in the x-y plane at 45 degrees a = (1, 1, 0) / sqrt(2)
-   tensor<real_t, dim, dim> A = make_tensor<dim, dim>(
-   [&](int i, int j) { return a0(i) * a0(j); });
-
-   // Holzapfel-type transversely reinforced model with one fiber family a0:
-   // Ψ(F) = c/2 (Ī₁ - dim) + κ/2 log(J)^2
-   //      + k1/(2 k2) (exp(k2 (Ī₄ - 1)^2) - 1),
-   // where Ī₁ = J^(-2/3) tr(C), I₄ = A : C = a0.C.a0
-   // A = a0 ⊗ a0 is the fiber direction tensor.
-   // We use the full I4 invariant, to avoid auxetic behavior
-   //
-   // In this case we assume that the fiber direction is oriented 45 degrees in the x-y plane, i.e. a0 = (1, 1, 0)/sqrt(2).
-   // For a more general case one could start from an external fiber "field", and provide it as an input
-   // to the q-function, and then compute A = a0 ⊗ a0 at each quadrature point.
-   // This would require a different q-function signature including the fiber direction as well.
-   MFEM_HOST_DEVICE inline
-   dscalar_t psi(const tensor<dscalar_t, dim, dim> &F,
-                 const tensor<dscalar_t, dim, dim> & /* dudx */) const
-   {
-      // Kinematic quantities
-      const auto C = transpose(F) * F;
-      const auto J = det(F);
-      const auto Jm23 = pow(J, -2.0_r / 3.0_r);
-
-      // Strain invariants
-      const auto I1_bar = Jm23 * tr(C);
-      const auto I4 = ddot(C, A);
-      const auto fiber_strain = I4 - 1.0_r;
-      const auto log_J = log(J);
-
-      // Strain energy density components
-      const auto psi_vol = 0.5_r * kappa * log_J * log_J;
-      const auto psi_iso = 0.5_r * c * (I1_bar - real_t(dim));
-      const auto psi_aniso = (k1 / (2.0_r * k2)) * (exp(k2 * fiber_strain *
-                                                        fiber_strain) - 1.0_r);
-      // NOTE: in practice the anisotropic term should contribute only in tension, i.e. when I4 > 1, or fiber_strain > 0.
-      // mathematically this would introduce a non-smoothness in the energy functional that needs to taken care of.
-
-      return psi_vol + psi_iso + psi_aniso;
-   }
-};
-
 
 
 class HyperelasticOperator : public Operator
 {
+public:
    // Matrix-free Hessian-vector product used by Newton's method. This wraps the
    // functional second-derivative interface and applies the same essential-dof
    // treatment as the Hooke elasticity Jacobian operator.
@@ -293,6 +238,17 @@ class HyperelasticOperator : public Operator
          });
       }
 
+      // Matrix counterpart of AssembleDiagonal, for preconditioners that need
+      // a real matrix. @a A can be uninitialized; it is allocated by dFEM and
+      // ownership is passed to the caller. Eliminating the essential rows and
+      // columns puts 1.0 on their diagonal, matching Mult above.
+      void AssembleHessian(HypreParMatrix *&A) const
+      {
+         hessian->Assemble(A);
+         auto Ae = A->EliminateRowsCols(oper.ess_tdofs);
+         delete Ae;
+      }
+
    private:
       const HyperelasticOperator &oper;
       Vector state;
@@ -310,9 +266,11 @@ public:
                         MaterialType material) :
       Operator(fes.GetTrueVSize()),
       fes(fes),
+      ir(ir),
       qspace(*fes.GetParMesh(), ir),
       qspace_vec(qspace, 1),
-      q(qspace_vec)
+      q(qspace_vec),
+      material(material)
    {
       auto &mesh_nodes =
          *static_cast<ParGridFunction *>(fes.GetParMesh()->GetNodes());
@@ -341,11 +299,9 @@ public:
 
       auto derivatives = std::integer_sequence<size_t, Displacement> {};
       auto second_derivatives = SecondDerivatives<Pairs::All> {};
-      // Every material below is applied and Jacobi-preconditioned the same way.
-      // We only really need the action and assemblediagonal callbacks
       constexpr auto kernels =
          DerivativeKernels::Action |
-         DerivativeKernels::AssembleDiagonal;
+         DerivativeKernels::AllAssembly;
 
       switch (material)
       {
@@ -445,9 +401,11 @@ public:
 private:
    ParFiniteElementSpace &fes;
    ParFiniteElementSpace *mesh_nodes_fes = nullptr;
+   const IntegrationRule &ir;
    QuadratureSpace qspace;
    VectorQuadratureSpace qspace_vec;
    QuadratureFunction q;
+   MaterialType material;
    Vector mesh_nodes_tdofs;
    Array<int> ess_tdofs;
    Array<int> prescribed_tdofs;
@@ -461,23 +419,70 @@ private:
    mutable std::shared_ptr<HessianOperator> hessian;
 };
 
-#endif // MFEM_USE_ENZYME
+// BoomerAMG preconditioner for the matrix-free Hessian. HypreBoomerAMG needs a
+// real HypreParMatrix, so on every SetOperator we let dFEM assemble the second
+// derivative and setup AMG.
+class HessianAMG : public Solver
+{
+public:
+   HessianAMG(ParFiniteElementSpace *fes_) : fes(fes_)
+   {
+      amg.SetPrintLevel(0);
+   }
+
+   void SetOperator(const Operator &op) override
+   {
+      const auto *H =
+         dynamic_cast<const HyperelasticOperator::HessianOperator *>(&op);
+      MFEM_VERIFY(H, "HessianAMG requires a HessianOperator");
+      height = width = op.Height();
+
+      delete A;
+      A = nullptr;
+      H->AssembleHessian(A);
+      amg.SetOperator(*A);
+      amg.SetSystemsOptions(fes->GetVDim(), true);
+   }
+
+   void Mult(const Vector &x, Vector &y) const override { amg.Mult(x, y); }
+
+   ~HessianAMG() { delete A; }
+
+private:
+   ParFiniteElementSpace *fes;
+   HypreParMatrix *A = nullptr;
+   HypreBoomerAMG amg;
+};
+
+std::unique_ptr<Solver> MakePreconditioner(PreconditionerType type,
+                                           ParFiniteElementSpace *fes)
+{
+   switch (type)
+   {
+      case PreconditionerType::None:
+         return nullptr;
+      case PreconditionerType::Diagonal:
+         return std::make_unique<OperatorJacobiSmoother>();
+      case PreconditionerType::AMG:
+         return std::make_unique<HessianAMG>(fes);
+      default:
+         MFEM_ABORT("Unknown preconditioner type: " << static_cast<int>(type));
+   }
+   return nullptr;
+}
+
 
 int main(int argc, char *argv[])
 {
    Mpi::Init(argc, argv);
+   const int num_procs = Mpi::WorldSize();
+   const int myid = Mpi::WorldRank();
    Hypre::Init();
 
-#ifndef MFEM_USE_ENZYME
-   if (Mpi::Root())
-   {
-      mfem::out << "This miniapp requires MFEM_USE_ENZYME=YES because it uses "
-                << "dFEM functional second derivatives.\n";
-   }
-   return 0;
-#else
+
    int order = 1;
    const char *device_config = "cpu";
+   const char *outfolder = "./Output";
    int serial_refinement_levels = 0;
    real_t cg_tol = 1e-1;
    const char *material_name = "neo-hookean";
@@ -485,7 +490,6 @@ int main(int argc, char *argv[])
    bool visualization = true;
    bool paraview = false;
    int visport = 19916;
-   const char *outfolder = "./Output";
 
    OptionsParser args(argc, argv);
    args.AddOption(&order, "-o", "--order",
@@ -495,9 +499,9 @@ int main(int argc, char *argv[])
    args.AddOption(&serial_refinement_levels, "-rs", "--ref-serial",
                   "Number of uniform refinements on the serial mesh.");
    args.AddOption(&material_name, "-mat", "--material",
-                  "Material: neo-hookean, linear-elastic, mooney-rivlin, or holzapfel.");
+                  "Material: neo-hookean, linear-elastic, mooney-rivlin.");
    args.AddOption(&prec_type, "-pc", "--preconditioner",
-                  "Preconditioner: 0=none, 1=diagonal.");
+                  "Preconditioner: 0 = none, 1 = diagonal/Jacobi, 2 = AMG.");
    args.AddOption(&cg_tol, "-tol", "--cg-tol",
                   "Relative tolerance for the CG solver.");
    args.AddOption(&visualization, "-vis", "--visualization", "-no-vis",
@@ -506,9 +510,9 @@ int main(int argc, char *argv[])
    args.AddOption(&paraview, "-pv", "--paraview", "-no-pv",
                   "--no-paraview",
                   "Enable or disable ParaView DataCollection output.");
-   args.AddOption(&visport, "-p", "--send-port", "Socket for GLVis.");
    args.AddOption(&outfolder, "-of", "--output-folder",
                   "Output folder for ParaView DataCollection files.");
+   args.AddOption(&visport, "-p", "--send-port", "Socket for GLVis.");
    args.ParseCheck();
 
    const MaterialType material = ParseMaterial(material_name);
@@ -575,18 +579,9 @@ int main(int argc, char *argv[])
    cg.SetMaxIter(10000);
    cg.SetPrintLevel(2);
 
-   std::unique_ptr<Solver> pc;
-   switch (static_cast<PreconditionerType>(prec_type))
-   {
-      case PreconditionerType::None:
-         break;
-      case PreconditionerType::Diagonal:
-         pc = std::make_unique<OperatorJacobiSmoother>();
-         cg.SetPreconditioner(*pc);
-         break;
-      default:
-         MFEM_ABORT("Unknown preconditioner type: " << prec_type);
-   }
+   std::unique_ptr<Solver> pc =
+      MakePreconditioner(static_cast<PreconditionerType>(prec_type), &fes);
+   if (pc) { cg.SetPreconditioner(*pc); }
 
    NewtonSolver newton(MPI_COMM_WORLD);
    newton.SetSolver(cg);
@@ -610,17 +605,15 @@ int main(int argc, char *argv[])
    {
       char vishost[] = "localhost";
       socketstream sol_sock(vishost, visport);
-      sol_sock << "parallel " << Mpi::WorldSize() << " " << Mpi::WorldRank()
-               << "\n";
+      sol_sock << "parallel " << num_procs << " " << myid << "\n";
       sol_sock.precision(8);
       sol_sock << "solution\n" << pmesh << U_gf << std::flush;
    }
 
    if (paraview)
    {
-      // Create a ParaView data collection. Save() creates the output directory
-      // tree under the prefix path itself, with the ranks synchronized.
-      ParaViewDataCollection pd("dfem-hyperelasticity", &pmesh);
+      // Create a ParaView data collection
+      ParaViewDataCollection pd("dfem-hyperelasticity-output", &pmesh);
       pd.SetPrefixPath(outfolder);
       pd.RegisterField("displacement", &U_gf);
       pd.SetDataFormat(VTKFormat::BINARY);
@@ -635,5 +628,4 @@ int main(int argc, char *argv[])
    }
 
    return 0;
-#endif // MFEM_USE_ENZYME
 }

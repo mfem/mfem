@@ -214,7 +214,13 @@ miniapps/adjoint/adjoint_advection_diffusion
 
 miniapps/dfem/dfem-minimal-surface
 miniapps/dfem/dfem-minimal-surface-output
-miniapps/dfem/dfem-hyperelasticity_energy
+miniapps/dfem/dfem-hyperelasticity
+miniapps/dfem/dfem-nonlinear-poisson
+miniapps/dfem/dfem-hyperbolic-heat
+miniapps/dfem/dfem-reaction-diffusion
+miniapps/dfem/dfem-navier-convergence
+miniapps/dfem/dfem-navier-cavity
+miniapps/dfem/dfem-navier-kovasznay
 
 miniapps/electromagnetics/volta
 miniapps/electromagnetics/tesla
