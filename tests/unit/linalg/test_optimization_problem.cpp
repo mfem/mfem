@@ -17,30 +17,6 @@
 
 using namespace mfem;
 
-/// Derivative of G(u, v) = 1/2 u.u + 2 sum(v): dG = (u, 2).
-class GDerivative : public Operator
-{
-public:
-   GDerivative(int w) : Operator(w) {}
-   void Mult(const Vector &, Vector &) const override
-   { MFEM_ABORT("Use MultMV()."); }
-   void MultMV(const MultiVector &X, MultiVector &Y) const override
-   { Y[0] = X[0]; Y[1] = 2.0; }
-};
-
-/// G(u, v) = 1/2 u.u + 2 sum(v), a functional of two fields.
-class GResponse : public ResponseFunction
-{
-   std::shared_ptr<Operator> d;
-public:
-   GResponse(int nu, int nv)
-      : ResponseFunction(Array<int>({nu, nv})),
-   d(std::make_shared<GDerivative>(nu + nv)) {}
-   real_t Eval(const MultiVector &X) const override
-   { return 0.5*(X[0]*X[0]) + 2.0*X[1].Sum(); }
-   std::shared_ptr<Operator> Derivative() const override { return d; }
-};
-
 /// F(u) = 1/2 u^T M u with M the mass matrix, derivative u -> M u.
 static ResponseFunctionWrapper MassResponse(SparseMatrix &M)
 {
@@ -49,31 +25,6 @@ static ResponseFunctionWrapper MassResponse(SparseMatrix &M)
    [&M](const MultiVector &X) { return 0.5*M.InnerProduct(X[0], X[0]); },
    new LinearMVOperator(&M), true);
 }
-
-/// Derivative of W(x) = w.x: dW = w.
-class WDerivative : public Operator
-{
-   const Vector &w;
-public:
-   WDerivative(const Vector &w) : Operator(w.Size()), w(w) {}
-   void Mult(const Vector &, Vector &) const override
-   { MFEM_ABORT("Use MultMV()."); }
-   void MultMV(const MultiVector &, MultiVector &Y) const override
-   { Y[0] = w; }
-};
-
-/// W(x) = w.x, a linear functional of one field.
-class WResponse : public ResponseFunction
-{
-   const Vector &w;
-   std::shared_ptr<Operator> d;
-public:
-   WResponse(const Vector &w)
-      : ResponseFunction(Array<int>({w.Size()})), w(w),
-   d(std::make_shared<WDerivative>(w)) {}
-   real_t Eval(const MultiVector &X) const override { return w*X[0]; }
-   std::shared_ptr<Operator> Derivative() const override { return d; }
-};
 
 /// |f'(X).D - (f(X + h D) - f(X - h D)) / (2h)|; @a X is restored on return.
 static real_t DerivativeError(const ResponseFunction &f, MultiVector &X,
@@ -113,7 +64,15 @@ TEST_CASE("ResponseFunction derivative", "[OptimizationProblem]")
    SparseMatrix &M = mass.a.SpMat();
    const int n = M.Height();
    ResponseFunctionWrapper F = MassResponse(M);
-   GResponse g(n, 3);
+   // G(u, v) = 1/2 u.u + 2 sum(v): A = [I 0; 0 0], b = (0, -2).
+   IdentityOperator I(n);
+   const Array<int> offsets({0, n, n + 3});
+   BlockOperator A(offsets);
+   A.SetBlock(0, 0, &I);
+   Vector bu(n), bv(3);
+   bu = 0.0;
+   bv = -2.0;
+   QuadraticResponse g(A, MultiVector(bu, bv));
 
    Vector xu(n), xv(3), du(n), dv(3);
    xu.Randomize(1); xv.Randomize(2); du.Randomize(3); dv.Randomize(4);
@@ -464,7 +423,15 @@ TEST_CASE("SubOptimizationProblem", "[OptimizationProblem]")
    SparseMatrix &M = mass.a.SpMat();
    const int n = M.Height();
    ResponseFunctionWrapper F = MassResponse(M);
-   GResponse g(n, 3);
+   // G(u, v) = 1/2 u.u + 2 sum(v): A = [I 0; 0 0], b = (0, -2).
+   IdentityOperator I(n);
+   const Array<int> offsets({0, n, n + 3});
+   BlockOperator A(offsets);
+   A.SetBlock(0, 0, &I);
+   Vector bu(n), bv(3);
+   bu = 0.0;
+   bv = -2.0;
+   QuadraticResponse g(A, MultiVector(bu, bv));
 
    OptimizationProblem prob;
    const int u = prob.RegisterField(n, Array<int>({0, n-1}));
@@ -486,6 +453,7 @@ TEST_CASE("SubOptimizationProblem", "[OptimizationProblem]")
    const real_t g_full = prob.EvalConstraint(0, X);
    MultiVector Gf;
    prob.EvalConstraintDerivative(0, X, Gf);
+   REQUIRE(prob.GetConstraintFieldIds(0) == Array<int>({u, v}));
 
    SECTION("Essential dofs kept, inactive field copied")
    {
@@ -506,6 +474,7 @@ TEST_CASE("SubOptimizationProblem", "[OptimizationProblem]")
          REQUIRE(d[0](i) == MFEM_Approx(Gf[0](i)));
       }
       REQUIRE(s.GetEssDofs(0).Size() == 2);
+      REQUIRE(s.GetConstraintFieldIds(0) == Array<int>({0}));
       DenseMatrix JT;
       s.EvalInequalityConstraintJacobianTranspose(Xs, JT);
       REQUIRE(JT.Height() == n);
@@ -547,6 +516,7 @@ TEST_CASE("SubOptimizationProblem", "[OptimizationProblem]")
       REQUIRE(d[0](0) == MFEM_Approx(2.0));
       REQUIRE(d[1](3) == MFEM_Approx(Gf[0](3)));
       REQUIRE(s.ParentFieldId(0) == v);
+      REQUIRE(s.GetConstraintFieldIds(0) == Array<int>({1, 0}));
    }
 }
 
@@ -561,7 +531,7 @@ TEST_CASE("SLBQP on an OptimizationProblem", "[OptimizationProblem][SLBQP]")
    w += 1.0;
    lb = 0.0; ub = 1.0;
    const real_t a = 0.4*w.Sum();
-   WResponse c(w);
+   LinearResponse c(w);
 
    OptimizationProblem prob;
    const int u = prob.RegisterField(n);

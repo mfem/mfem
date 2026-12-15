@@ -599,21 +599,19 @@ void SubOptimizationProblem::EvalDerivativeCompact(int i, const MultiVector &X,
 namespace
 {
 
-/** @brief Affine map x -> A (x - y) + s b on MultiVector blocks.
+/** @brief Affine map x -> A (x - y) - b on MultiVector blocks.
 
-    A is a square block operator stored row-major, with null blocks treated as
-    zero. The shift y is optional. GetGradientMV() returns the linear part
-    x -> A x. */
+    A is a square block operator, with null blocks treated as zero. The linear
+    term b and the shift y are optional. GetGradientMV() returns the linear
+    part x -> A x. */
 class AffineMVOperator : public Operator
 {
    /// Block sizes of the input and the output.
    Array<int> sizes;
-   /// Borrowed row-major blocks of A; null for zero blocks.
-   std::vector<const Operator*> blocks;
-   /// Borrowed blocks of b; no blocks if there is no shift.
+   /// Borrowed blocks of A; null for zero blocks.
+   Array2D<const Operator*> blocks;
+   /// Borrowed blocks of b; no blocks if there is no linear term.
    MultiVector b;
-   /// Scale of b.
-   real_t s;
    /// Shared input shift y, or null.
    std::shared_ptr<const MultiVector> shift;
    /// Shifted input workspace.
@@ -621,16 +619,50 @@ class AffineMVOperator : public Operator
    /// Linear part, or null if the map is linear.
    std::shared_ptr<Operator> linear;
 public:
-   AffineMVOperator(const Array<int> &sizes_,
-                    std::vector<const Operator*> blocks_,
-                    const MultiVector &b_, real_t s_)
-      : Operator(sizes_.Sum()), sizes(sizes_), blocks(std::move(blocks_)),
-        b(b_), s(s_)
+   /** @brief Construct from the blocks of A, deducing the block sizes.
+
+       Each block row or column must have a non-null block. */
+   explicit AffineMVOperator(Array2D<const Operator*> blocks_)
+      : blocks(std::move(blocks_))
    {
-      if (b.NumBlocks() > 0)
+      const int n = blocks.NumRows();
+      MFEM_VERIFY(blocks.NumCols() == n, "A must be square.");
+      sizes.SetSize(n);
+      for (int i = 0; i < n; i++)
       {
-         linear = std::make_shared<AffineMVOperator>(sizes, blocks,
-                                                     MultiVector(), 0.0);
+         sizes[i] = -1;
+         for (int j = 0; j < n && sizes[i] < 0; j++)
+         {
+            if (blocks(i, j)) { sizes[i] = blocks(i, j)->Height(); }
+            else if (blocks(j, i)) { sizes[i] = blocks(j, i)->Width(); }
+         }
+         MFEM_VERIFY(sizes[i] >= 0, "Size of block " << i << " cannot be "
+                     "deduced; give the sizes.");
+      }
+      height = width = sizes.Sum();
+   }
+
+   /// Construct from the block sizes and the blocks of A.
+   AffineMVOperator(const Array<int> &sizes_,
+                    Array2D<const Operator*> blocks_)
+      : Operator(sizes_.Sum()), sizes(sizes_), blocks(std::move(blocks_)) { }
+
+   /** @brief Set the linear term.
+
+       @param[in] b_  Borrowed blocks with the input sizes. */
+   void SetLinearTerm(const MultiVector &b_)
+   {
+      MFEM_VERIFY(b_.NumBlocks() == sizes.Size(),
+                  "Linear term blocks must match the field sizes.");
+      for (int i = 0; i < sizes.Size(); i++)
+      {
+         MFEM_VERIFY(b_[i].Size() == sizes[i],
+                     "Linear term blocks must match the field sizes.");
+      }
+      b = b_;
+      if (!linear)
+      {
+         linear = std::make_shared<AffineMVOperator>(sizes, blocks);
       }
    }
 
@@ -642,8 +674,7 @@ public:
       shift = std::move(y);
       if (shift && !linear)
       {
-         linear = std::make_shared<AffineMVOperator>(sizes, blocks,
-                                                     MultiVector(), 0.0);
+         linear = std::make_shared<AffineMVOperator>(sizes, blocks);
       }
    }
 
@@ -669,14 +700,14 @@ public:
          bool zero = true;
          for (int j = 0; j < n; j++)
          {
-            const Operator *Aij = blocks[i*n + j];
+            const Operator *Aij = blocks(i, j);
             if (!Aij) { continue; }
             if (zero) { Aij->Mult((*in)[j], y); }
             else { Aij->AddMult((*in)[j], y); }
             zero = false;
          }
          if (zero) { y = 0.0; }
-         if (b.NumBlocks() > 0) { y.Add(s, b[i]); }
+         if (b.NumBlocks() > 0) { y -= b[i]; }
       }
    }
 
@@ -709,69 +740,129 @@ Array<int> BlockSizes(const MultiVector &v)
    return sizes;
 }
 
-/// Return the block sizes given by @a offsets.
-Array<int> OffsetSizes(const Array<int> &offsets)
+/// Zero map on MultiVector blocks.
+class ZeroMVOperator : public Operator
 {
-   Array<int> sizes(offsets.Size() - 1);
-   for (int i = 0; i < sizes.Size(); i++)
-   { sizes[i] = offsets[i+1] - offsets[i]; }
-   return sizes;
-}
-
-/// Return a MultiVector borrowing the blocks of @a v.
-MultiVector BlockRefs(const MultiVector &v)
-{
-   MultiVector refs(v.NumBlocks());
-   for (int i = 0; i < v.NumBlocks(); i++) { refs.MakeRef(i, v[i]); }
-   return refs;
-}
-
-/// Return a MultiVector borrowing the blocks of @a v.
-MultiVector BlockRefs(const BlockVector &v)
-{
-   MultiVector refs(v.NumBlocks());
-   for (int i = 0; i < v.NumBlocks(); i++) { refs.MakeRef(i, v.GetBlock(i)); }
-   return refs;
-}
-
-
-/// Return the row-major blocks of @a A, null for zero blocks.
-std::vector<const Operator*> Blocks(const BlockMatrix &A)
-{
-   const int n = A.NumRowBlocks();
-   std::vector<const Operator*> blocks(n*n, nullptr);
-   for (int i = 0; i < n; i++)
+   Array<int> sizes;
+public:
+   ZeroMVOperator(const Array<int> &sizes_) : sizes(sizes_)
    {
-      for (int j = 0; j < n; j++)
-      { if (!A.IsZeroBlock(i, j)) { blocks[i*n + j] = &A.GetBlock(i, j); } }
+      MFEM_VERIFY(sizes.Size() > 0,
+                  "ZeroMVOperator must have at least one block.");
+      height = sizes.Sum();
+      width = height;
    }
-   return blocks;
-}
-
-/// Return the row-major blocks of @a A, null for zero blocks.
-std::vector<const Operator*> Blocks(const BlockOperator &A)
-{
-   const int n = A.NumRowBlocks();
-   std::vector<const Operator*> blocks(n*n, nullptr);
-   for (int i = 0; i < n; i++)
+   void Mult(const Vector &, Vector &y) const override
+   { y.SetSize(height); y = 0.0; }
+   void MultMV(const MultiVector &, MultiVector &Y) const override
    {
-      for (int j = 0; j < n; j++)
-      { if (!A.IsZeroBlock(i, j)) { blocks[i*n + j] = &A.GetBlock(i, j); } }
+      Y.SetNumBlocks(sizes.Size());
+      for (int i = 0; i < sizes.Size(); i++)
+      {
+         Y[i].SetSize(sizes[i]);
+         Y[i] = 0.0;
+      }
    }
-   return blocks;
-}
+   Operator &GetGradient(const Vector &) const override
+   { return const_cast<ZeroMVOperator&>(*this); }
+   Operator &GetGradientMV(const MultiVector &) const override
+   { return const_cast<ZeroMVOperator&>(*this); }
+};
+
+/// Constant map x -> b on MultiVector blocks; its gradient is zero.
+class ConstantMVOperator : public Operator
+{
+   /// Borrowed blocks of b.
+   MultiVector b;
+   /// Zero gradient.
+   std::shared_ptr<ZeroMVOperator> zero;
+public:
+   ConstantMVOperator(const MultiVector &b_)
+   {
+      height = 0;
+      b.SetNumBlocks(b_.NumBlocks());
+      for (int i = 0; i < b_.NumBlocks(); i++)
+      {
+         b.MakeRef(i, b_[i]);
+         height += b_[i].Size();
+      }
+      width = height;
+      zero = std::make_shared<ZeroMVOperator>(BlockSizes(b));
+   }
+
+   void MultMV(const MultiVector &, MultiVector &Y) const override
+   {
+      Y.SetNumBlocks(b.NumBlocks());
+      for (int i = 0; i < b.NumBlocks(); i++)
+      {
+         Y[i] = b[i];
+      }
+   }
+
+   void Mult(const Vector &, Vector &y) const override
+   {
+      y.SetSize(height);
+      MultiVector Y(y, BlockSizes(b));
+      MultMV(MultiVector(), Y);
+   }
+
+   Operator &GetGradientMV(const MultiVector &) const override
+   { return *zero; }
+
+   Operator &GetGradient(const Vector &) const override
+   { return *zero; }
+};
+
 
 } // anonymous namespace
 
 LinearResponse::LinearResponse(const MultiVector &c_)
-   : ResponseFunction(BlockSizes(c_)), c(BlockRefs(c_)),
-     d(std::make_shared<AffineMVOperator>(
-          InputSizes(),
-          std::vector<const Operator*>(c_.NumBlocks()*c_.NumBlocks(), nullptr),
-          c, 1.0)) { }
+   : ResponseFunction(Array<int>())
+{
+   const int n = c_.NumBlocks();
+   Array<int> sizes(n);
+   c.SetNumBlocks(n);
+   for (int i = 0; i < n; i++)
+   {
+      c.MakeRef(i, c_[i]);
+      sizes[i] = c_[i].Size();
+   }
+   SetSizes(sizes);
+   d = std::make_shared<ConstantMVOperator>(c);
+}
+
+LinearResponse::LinearResponse(const Vector &c_)
+   : ResponseFunction(Array<int>({c_.Size()}))
+{
+   c.MakeRef(c_);
+   d = std::make_shared<ConstantMVOperator>(c);
+}
 
 LinearResponse::LinearResponse(const BlockVector &c_)
-   : LinearResponse(BlockRefs(c_)) { }
+   : ResponseFunction(Array<int>())
+{
+   const int n = c_.NumBlocks();
+   Array<int> sizes(n);
+   c.SetNumBlocks(n);
+   for (int i = 0; i < n; i++)
+   {
+      c.MakeRef(i, c_.GetBlock(i));
+      sizes[i] = c_.GetBlock(i).Size();
+   }
+   SetSizes(sizes);
+   d = std::make_shared<ConstantMVOperator>(c);
+}
+
+#ifdef MFEM_USE_MPI
+LinearResponse::LinearResponse(MPI_Comm comm_, const Vector &c_)
+   : LinearResponse(c_) { SetComm(comm_); }
+
+LinearResponse::LinearResponse(MPI_Comm comm_, const BlockVector &c_)
+   : LinearResponse(c_) { SetComm(comm_); }
+
+LinearResponse::LinearResponse(MPI_Comm comm_, const MultiVector &c_)
+   : LinearResponse(c_) { SetComm(comm_); }
+#endif
 
 real_t LinearResponse::Eval(const MultiVector &x) const
 {
@@ -780,42 +871,116 @@ real_t LinearResponse::Eval(const MultiVector &x) const
    return GlobalSum(s);
 }
 
-QuadraticResponse::QuadraticResponse(const Array<int> &sizes,
-                                     std::vector<const Operator*> blocks,
-                                     const MultiVector &b_)
-   : ResponseFunction(sizes), b(BlockRefs(b_)),
-     der(std::make_shared<AffineMVOperator>(sizes, std::move(blocks), b, -1.0))
+QuadraticResponse::QuadraticResponse(const Operator &A)
+   : ResponseFunction(Array<int>({A.Height()}))
 {
-   if (b.NumBlocks() == 0) { return; }
-   MFEM_VERIFY(BlockSizes(b) == sizes,
-               "Linear term blocks must match the field sizes.");
+   Array2D<const Operator*> blocks(1, 1);
+   blocks(0, 0) = &A;
+   der = std::make_shared<AffineMVOperator>(blocks);
+}
+
+QuadraticResponse::QuadraticResponse(const Operator &A, const Vector &b_)
+   : QuadraticResponse(A)
+{
+   b.MakeRef(b_);
+   static_cast<AffineMVOperator&>(*der).SetLinearTerm(b);
 }
 
 QuadraticResponse::QuadraticResponse(const BlockMatrix &A)
-   : QuadraticResponse(OffsetSizes(A.RowOffsets()), Blocks(A),
-                       MultiVector()) { }
+   : ResponseFunction(Array<int>())
+{
+   const int n = A.NumRowBlocks();
+   const Array<int> &offsets = A.RowOffsets();
+   Array<int> sizes(n);
+   Array2D<const Operator*> blocks(n, n);
+   blocks = nullptr;
+   for (int i = 0; i < n; i++)
+   {
+      sizes[i] = offsets[i+1] - offsets[i];
+      for (int j = 0; j < n; j++)
+      {
+         if (!A.IsZeroBlock(i, j)) { blocks(i, j) = &A.GetBlock(i, j); }
+      }
+   }
+   SetSizes(sizes);
+   der = std::make_shared<AffineMVOperator>(sizes, blocks);
+}
 
 QuadraticResponse::QuadraticResponse(const BlockMatrix &A,
                                      const BlockVector &b_)
-   : QuadraticResponse(OffsetSizes(A.RowOffsets()), Blocks(A),
-                       BlockRefs(b_)) { }
+   : QuadraticResponse(A)
+{
+   b.SetNumBlocks(b_.NumBlocks());
+   for (int i = 0; i < b.NumBlocks(); i++) { b.MakeRef(i, b_.GetBlock(i)); }
+   static_cast<AffineMVOperator&>(*der).SetLinearTerm(b);
+}
 
 QuadraticResponse::QuadraticResponse(const BlockMatrix &A,
                                      const MultiVector &b_)
-   : QuadraticResponse(OffsetSizes(A.RowOffsets()), Blocks(A), b_) { }
+   : QuadraticResponse(A)
+{
+   b.SetNumBlocks(b_.NumBlocks());
+   for (int i = 0; i < b.NumBlocks(); i++) { b.MakeRef(i, b_[i]); }
+   static_cast<AffineMVOperator&>(*der).SetLinearTerm(b);
+}
 
 QuadraticResponse::QuadraticResponse(const BlockOperator &A)
-   : QuadraticResponse(OffsetSizes(A.RowOffsets()), Blocks(A),
-                       MultiVector()) { }
+   : ResponseFunction(Array<int>())
+{
+   const int n = A.NumRowBlocks();
+   const Array<int> &offsets = A.RowOffsets();
+   Array<int> sizes(n);
+   Array2D<const Operator*> blocks(n, n);
+   blocks = nullptr;
+   for (int i = 0; i < n; i++)
+   {
+      sizes[i] = offsets[i+1] - offsets[i];
+      for (int j = 0; j < n; j++)
+      {
+         if (!A.IsZeroBlock(i, j)) { blocks(i, j) = &A.GetBlock(i, j); }
+      }
+   }
+   SetSizes(sizes);
+   der = std::make_shared<AffineMVOperator>(sizes, std::move(blocks));
+}
 
 QuadraticResponse::QuadraticResponse(const BlockOperator &A,
                                      const BlockVector &b_)
-   : QuadraticResponse(OffsetSizes(A.RowOffsets()), Blocks(A),
-                       BlockRefs(b_)) { }
+   : QuadraticResponse(A)
+{
+   b.SetNumBlocks(b_.NumBlocks());
+   for (int i = 0; i < b.NumBlocks(); i++) { b.MakeRef(i, b_.GetBlock(i)); }
+   static_cast<AffineMVOperator&>(*der).SetLinearTerm(b);
+}
 
 QuadraticResponse::QuadraticResponse(const BlockOperator &A,
                                      const MultiVector &b_)
-   : QuadraticResponse(OffsetSizes(A.RowOffsets()), Blocks(A), b_) { }
+   : QuadraticResponse(A)
+{
+   b.SetNumBlocks(b_.NumBlocks());
+   for (int i = 0; i < b.NumBlocks(); i++) { b.MakeRef(i, b_[i]); }
+   static_cast<AffineMVOperator&>(*der).SetLinearTerm(b);
+}
+
+#ifdef MFEM_USE_MPI
+QuadraticResponse::QuadraticResponse(MPI_Comm comm_, const Operator &A)
+   : QuadraticResponse(A) { SetComm(comm_); }
+
+QuadraticResponse::QuadraticResponse(MPI_Comm comm_, const Operator &A,
+                                     const Vector &b_)
+   : QuadraticResponse(A, b_) { SetComm(comm_); }
+
+QuadraticResponse::QuadraticResponse(MPI_Comm comm_, const BlockOperator &A)
+   : QuadraticResponse(A) { SetComm(comm_); }
+
+QuadraticResponse::QuadraticResponse(MPI_Comm comm_, const BlockOperator &A,
+                                     const BlockVector &b_)
+   : QuadraticResponse(A, b_) { SetComm(comm_); }
+
+QuadraticResponse::QuadraticResponse(MPI_Comm comm_, const BlockOperator &A,
+                                     const MultiVector &b_)
+   : QuadraticResponse(A, b_) { SetComm(comm_); }
+#endif
 
 void QuadraticResponse::SetShift(std::shared_ptr<const MultiVector> y)
 {
@@ -835,7 +1000,13 @@ void QuadraticResponse::SetShift(const Vector &y)
 { SetShift(MultiVector(y)); }
 
 void QuadraticResponse::SetShift(const BlockVector &y)
-{ SetShift(BlockRefs(y)); }
+{
+   MFEM_VERIFY(y.NumBlocks() == InputSizes().Size(),
+               "Shift blocks must match the field sizes.");
+   auto copy = std::make_shared<MultiVector>(InputSizes());
+   for (int i = 0; i < y.NumBlocks(); i++) { (*copy)[i] = y.GetBlock(i); }
+   SetShift(std::shared_ptr<const MultiVector>(std::move(copy)));
+}
 
 void QuadraticResponse::SetShift(const MultiVector &y)
 {

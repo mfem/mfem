@@ -274,17 +274,13 @@ public:
        @a c is borrowed; a BlockVector or MultiVector gives one field per
        block. @a comm, if given, is used to reduce sums over the ranks. */
    ///@{
-   explicit LinearResponse(const Vector &c)
-      : LinearResponse(MultiVector(c)) { }
+   explicit LinearResponse(const Vector &c);
    explicit LinearResponse(const BlockVector &c);
    explicit LinearResponse(const MultiVector &c);
 #ifdef MFEM_USE_MPI
-   LinearResponse(MPI_Comm comm, const Vector &c)
-      : LinearResponse(c) { SetComm(comm); }
-   LinearResponse(MPI_Comm comm, const BlockVector &c)
-      : LinearResponse(c) { SetComm(comm); }
-   LinearResponse(MPI_Comm comm, const MultiVector &c)
-      : LinearResponse(c) { SetComm(comm); }
+   LinearResponse(MPI_Comm comm, const Vector &c);
+   LinearResponse(MPI_Comm comm, const BlockVector &c);
+   LinearResponse(MPI_Comm comm, const MultiVector &c);
 #endif
    ///@}
 
@@ -322,14 +318,6 @@ private:
    /// Shifted input and gradient workspaces for Eval().
    mutable MultiVector z, g;
 
-   /** @brief Construct from row-major blocks of A, null for zero blocks.
-
-       @param[in] sizes   Field sizes.
-       @param[in] blocks  Borrowed blocks of A.
-       @param[in] b       Blocks of the linear term, or no blocks. */
-   QuadraticResponse(const Array<int> &sizes,
-                     std::vector<const Operator*> blocks,
-                     const MultiVector &b);
 public:
    /** @name Quadratic response x^T A x / 2 - b^T x.
 
@@ -337,10 +325,8 @@ public:
        block row. @a b, if given, is the linear term, borrowed. @a comm, if
        given, is used to reduce sums over the ranks. */
    ///@{
-   explicit QuadraticResponse(const Operator &A)
-      : QuadraticResponse(Array<int>({A.Height()}), {&A}, MultiVector()) { }
-   QuadraticResponse(const Operator &A, const Vector &b)
-      : QuadraticResponse(Array<int>({A.Height()}), {&A}, MultiVector(b)) { }
+   explicit QuadraticResponse(const Operator &A);
+   QuadraticResponse(const Operator &A, const Vector &b);
    explicit QuadraticResponse(const BlockMatrix &A);
    QuadraticResponse(const BlockMatrix &A, const BlockVector &b);
    QuadraticResponse(const BlockMatrix &A, const MultiVector &b);
@@ -348,18 +334,13 @@ public:
    QuadraticResponse(const BlockOperator &A, const BlockVector &b);
    QuadraticResponse(const BlockOperator &A, const MultiVector &b);
 #ifdef MFEM_USE_MPI
-   QuadraticResponse(MPI_Comm comm, const Operator &A)
-      : QuadraticResponse(A) { SetComm(comm); }
-   QuadraticResponse(MPI_Comm comm, const Operator &A, const Vector &b)
-      : QuadraticResponse(A, b) { SetComm(comm); }
-   QuadraticResponse(MPI_Comm comm, const BlockOperator &A)
-      : QuadraticResponse(A) { SetComm(comm); }
+   QuadraticResponse(MPI_Comm comm, const Operator &A);
+   QuadraticResponse(MPI_Comm comm, const Operator &A, const Vector &b);
+   QuadraticResponse(MPI_Comm comm, const BlockOperator &A);
    QuadraticResponse(MPI_Comm comm, const BlockOperator &A,
-                     const BlockVector &b)
-      : QuadraticResponse(A, b) { SetComm(comm); }
+                     const BlockVector &b);
    QuadraticResponse(MPI_Comm comm, const BlockOperator &A,
-                     const MultiVector &b)
-      : QuadraticResponse(A, b) { SetComm(comm); }
+                     const MultiVector &b);
 #endif
    ///@}
 
@@ -811,6 +792,16 @@ public:
    void EvalInequalityConstraintJacobianTranspose(const MultiVector &X,
                                                   DenseMatrix &JT) const
    { EvalConstraintJacobianTranspose(X, JT, num_eq, constraints.Size()); }
+
+   /** @brief Return the ids of the fields of this problem that constraint
+       @a i depends on; its derivative is zero on every other field. In a
+       SubOptimizationProblem, fields frozen at X0 are left out. */
+   const Array<int> &GetConstraintFieldIds(int i) const
+   {
+      MFEM_VERIFY(finalized, "OptProblem must be finalized before "
+                  "GetConstraintFieldIds().");
+      return func_input_ids[constraint_ids[i]];
+   }
 
    /** @brief Evaluate one constraint; its bounds are not subtracted.
 
