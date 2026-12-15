@@ -84,29 +84,6 @@ class DerivativeAction
    std::make_index_sequence<n_inputs + n_outputs> {}));
 #endif
 
-#ifdef MFEM_USE_ENZYME
-   /// Forward-mode call with the activity of every q-function parameter fixed
-   /// at compile time. Outputs are always active; inputs follow
-   /// `input_activity`, so an inactive input (the mesh nodes and the quadrature
-   /// weight, for a derivative w.r.t. the trial field) is marked `enzyme_const`
-   /// rather than dup'd with a zero tangent. Without this Enzyme differentiates
-   /// everything those inputs feed - for a diffusion q-function the whole
-   /// inv(J) / det(J) chain - to produce a tangent that is structurally zero.
-   // `qf_t` is deduced because the kernel captures the q-function by value into
-   // a const lambda, so it arrives here as `const qfunc_t`.
-   template <typename qf_t, std::size_t... Is>
-   MFEM_FORCE_INLINE
-   MFEM_HOST_DEVICE static void call_fwddiff(qf_t &qfunc,
-                                             args_tuple_t &primal_args,
-                                             shadow_args_t &shadow_args,
-                                             std::index_sequence<Is...>)
-   {
-      mfem::future::call_enzyme_fwddiff_active <
-      (Is < n_inputs ? input_activity[Is] : true)... > (
-         qfunc, primal_args, shadow_args);
-   }
-#endif
-
    qfunc_t qfunc;
    const inputs_t inputs;
    const outputs_t outputs;
@@ -192,7 +169,8 @@ public:
    //////////////////////////////////////////////////////////////////
    void operator()(const std::vector<Vector *> &xe,
                    const Vector *direction_l,
-                   std::vector<Vector *> &ye)
+                   std::vector<Vector *> &ye,
+                   const std::vector<Vector> & /*qp_caches*/)
    {
       if (ctx.marked_entities.Size() == 0) { return; }
 
@@ -317,10 +295,10 @@ public:
                   MFEM_CONTRACT_VAR(XEd);
                   if constexpr (is_identity_fop_v<FOP>)
                   {
-                     parg = as_tensor<ARG>(&XE(0, qx, qy, qz, e));
+                     parg = qf_identity_pull_value<ARG>(XE, qx, qy, qz, e);
                      if constexpr (input_activity[i])
                      {
-                        targ = as_tensor<ARG>(&XEd(0, qx, qy, qz, e));
+                        targ = qf_identity_pull_value<ARG>(XEd, qx, qy, qz, e);
                      }
                   }
                   else if constexpr (is_weight_fop_v<FOP>)
@@ -354,8 +332,9 @@ public:
                // enzyme_const, so their shadow slots are never read and are
                // deliberately left unset above.
                // --------------------------------------
-               call_fwddiff(qfunc, primal_args, shadow_args,
-                            std::make_index_sequence<n_inputs + n_outputs> {});
+               call_fwddiff<input_activity>(
+                  qfunc, primal_args, shadow_args,
+                  std::make_index_sequence<n_inputs + n_outputs> {});
 
                // --------------------------------------
                // Pushing arguments from enzyme_shadow tuple to registers
@@ -370,7 +349,7 @@ public:
                      typename qf_param_slot<qfunc_t, o>::qf_reg_param_t;
                   if constexpr (is_identity_fop_v<FOP>)
                   {
-                     as_tensor<ARG>(&YE(0, qx, qy, qz, e)) = qout;
+                     qf_identity_write_value(YE, qx, qy, qz, e, qout);
                   }
                   else if constexpr (is_value_fop_v<FOP> ||
                                      is_gradient_fop_v<FOP> ||
@@ -412,7 +391,7 @@ public:
                      }
                      else
                      {
-                        qarg = as_tensor<ARG>(&XE(0, qx, qy, qz, e));
+                        qarg = qf_identity_pull_value<ARG>(XE, qx, qy, qz, e);
                      }
                   }
                   else if constexpr (is_weight_fop_v<FOP>)
@@ -468,7 +447,7 @@ public:
                      }
                      else
                      {
-                        as_tensor<ARG>(&YE(0, qx, qy, qz, e)) = qarg;
+                        qf_identity_write_value(YE, qx, qy, qz, e, qarg);
                      }
                   }
                   else if constexpr (is_value_fop_v<FOP> ||

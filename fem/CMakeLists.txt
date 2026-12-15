@@ -240,7 +240,6 @@ set(HDRS
   dfem/backends/global_qf/action.hpp
   dfem/backends/global_qf/derivative_action.hpp
   dfem/backends/global_qf/derivative_apply.hpp
-  dfem/backends/global_qf/derivative_apply_transpose.hpp
   dfem/backends/global_qf/derivative_setup.hpp
   dfem/backends/global_qf/prelude.hpp
   dfem/backends/local_qf/action.hpp

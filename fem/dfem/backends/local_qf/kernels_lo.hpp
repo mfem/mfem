@@ -372,7 +372,7 @@ template<int VDIM, int DIM, int MQ1>
 inline MFEM_HOST_DEVICE void EvalZ(const int d1d, const int q1d,
                                    const real_t (*B)[MQ1],
                                    const real_t (&sm0)[MQ1][MQ1][MQ1][DIM],
-                                   ker::regs3d_t<VDIM, MQ1> &reg)
+                                   ker::regs3d_v_t<VDIM, MQ1> &reg)
 {
    static_assert(VDIM <= DIM, "shared value workspace must fit VDIM");
    MFEM_FOREACH_THREAD(qz, z, q1d)
@@ -403,7 +403,7 @@ inline MFEM_HOST_DEVICE void Eval3d(const int d1d, const int q1d,
                                     const real_t (*B)[MQ1],
                                     real_t (&sm0)[MQ1][MQ1][MQ1][DIM],
                                     real_t (&sm1)[MQ1][MQ1][MQ1][DIM],
-                                    ker::regs3d_t<VDIM, MQ1> &reg)
+                                    ker::regs3d_v_t<VDIM, MQ1> &reg)
 {
    loz::EvalX<VDIM, DIM, MQ1>(d1d, q1d, B, sm0, sm1);
    loz::EvalY<VDIM, DIM, MQ1>(d1d, q1d, B, sm1, sm0);
@@ -474,7 +474,7 @@ inline MFEM_HOST_DEVICE void GradZ(const int d1d, const int q1d,
                                    const real_t (*B)[MQ1],
                                    const real_t (*G)[MQ1],
                                    const real_t (&sm0)[MQ1][MQ1][MQ1][DIM],
-                                   ker::regs3d_t<DIM, MQ1> &reg)
+                                   ker::regs3d_v_t<DIM, MQ1> &reg)
 {
    MFEM_FOREACH_THREAD(qz, z, q1d)
    {
@@ -504,7 +504,7 @@ inline MFEM_HOST_DEVICE void VectorGradZ(
    const int d1d, const int q1d, const int c,
    const real_t (*B)[MQ1], const real_t (*G)[MQ1],
    const real_t (&sm0)[MQ1][MQ1][MQ1][DIM],
-   ker::regs3d_vd_t<VDIM, DIM, MQ1> &reg)
+   ker::regs3d_m_t<VDIM, DIM, MQ1> &reg)
 {
    MFEM_FOREACH_THREAD(qz, z, q1d)
    {
@@ -535,7 +535,7 @@ inline MFEM_HOST_DEVICE void Grad3d(const int d1d, const int q1d,
                                     const real_t (*G)[MQ1],
                                     real_t (&sm0)[MQ1][MQ1][MQ1][DIM],
                                     real_t (&sm1)[MQ1][MQ1][MQ1][DIM],
-                                    ker::regs3d_t<DIM, MQ1> &reg)
+                                    ker::regs3d_v_t<DIM, MQ1> &reg)
 {
    // sm1 = {B_x u, G_x u}
    loz::GradX<DIM, MQ1>(d1d, q1d, B, G, sm0, sm1);
@@ -552,7 +552,7 @@ inline MFEM_HOST_DEVICE void VectorGrad3d(const int d1d, const int q1d,
                                           const real_t (*G)[MQ1],
                                           real_t (&sm0)[MQ1][MQ1][MQ1][DIM],
                                           real_t (&sm1)[MQ1][MQ1][MQ1][DIM],
-                                          ker::regs3d_vd_t<VDIM, DIM, MQ1> &reg)
+                                          ker::regs3d_m_t<VDIM, DIM, MQ1> &reg)
 {
    // sm1 = {B_x u_c, G_x u_c}
    loz::GradX<DIM, MQ1>(d1d, q1d, B, G, sm0, sm1);
@@ -653,7 +653,7 @@ inline MFEM_HOST_DEVICE void HessZ(const int d1d, const int q1d,
                                    const real_t (*M2)[MQ1],
                                    const int (&ij)[3][2],
                                    const real_t (&sm0)[MQ1][MQ1][MQ1][DIM],
-                                   ker::regs3d_vd_t<DIM, DIM, MQ1> &reg)
+                                   ker::regs3d_m_t<DIM, DIM, MQ1> &reg)
 {
    static_assert(DIM == 3, "loz::HessZ requires DIM == 3");
    MFEM_FOREACH_THREAD(qz, z, q1d)
@@ -689,7 +689,7 @@ inline MFEM_HOST_DEVICE void Hess3d(const int d1d, const int q1d,
                                     const real_t (*H)[MQ1],
                                     real_t (&sm0)[MQ1][MQ1][MQ1][DIM],
                                     real_t (&sm1)[MQ1][MQ1][MQ1][DIM],
-                                    ker::regs3d_vd_t<DIM, DIM, MQ1> &reg)
+                                    ker::regs3d_m_t<DIM, DIM, MQ1> &reg)
 {
    static_assert(DIM == 3, "loz::Hess3d requires DIM == 3");
    // sm1 = {B_x u, G_x u, H_x u}; it survives both batches, which reuse sm0
@@ -717,7 +717,7 @@ inline MFEM_HOST_DEVICE void VectorHessZ(
    const int d1d, const int q1d, const int c,
    const real_t (*M0)[MQ1], const real_t (*M1)[MQ1], const real_t (*M2)[MQ1],
    const int (&ij)[3][2], const real_t (&sm0)[MQ1][MQ1][MQ1][DIM],
-   ker::regs3d_vdd_t<VDIM, DIM, MQ1> &reg)
+   ker::regs3d_t_t<VDIM, DIM, MQ1> &reg)
 {
    static_assert(DIM == 3, "loz::VectorHessZ requires DIM == 3");
    MFEM_FOREACH_THREAD(qz, z, q1d)
@@ -751,7 +751,7 @@ inline MFEM_HOST_DEVICE void VectorHess3d(
    const int d1d, const int q1d, const int c,
    const real_t (*B)[MQ1], const real_t (*G)[MQ1], const real_t (*H)[MQ1],
    real_t (&sm0)[MQ1][MQ1][MQ1][DIM], real_t (&sm1)[MQ1][MQ1][MQ1][DIM],
-   ker::regs3d_vdd_t<VDIM, DIM, MQ1> &reg)
+   ker::regs3d_t_t<VDIM, DIM, MQ1> &reg)
 {
    static_assert(DIM == 3, "loz::VectorHess3d requires DIM == 3");
    // Same two batches as loz::Hess3d; only the Z stage carries the component.
@@ -782,20 +782,20 @@ struct lo_ker_backend
 
    template<int VDIM>
    using qreg_t = pick_byDIM<DIM,
-         ker::regs1d_t<VDIM, MQ1>,
-         ker::regs2d_t<VDIM, MQ1>,
-         ker::regs3d_t<VDIM, MQ1>>;
+         ker::regs1d_v_t<VDIM, MQ1>,
+         ker::regs2d_v_t<VDIM, MQ1>,
+         ker::regs3d_v_t<VDIM, MQ1>>;
 
    template<int VDIM, int SDIM>
    using qreg_vd_t = pick_byDIM<DIM,
-         ker::regs1d_vd_t<VDIM, SDIM, MQ1>,
-         ker::regs2d_vd_t<VDIM, SDIM, MQ1>,
-         ker::regs3d_vd_t<VDIM, SDIM, MQ1>>;
+         ker::regs1d_m_t<VDIM, SDIM, MQ1>,
+         ker::regs2d_m_t<VDIM, SDIM, MQ1>,
+         ker::regs3d_m_t<VDIM, SDIM, MQ1>>;
 
       template<int VDIM, int SDIM>
       using qreg_vdd_t = pick_byDIM<DIM, void,
-         ker::regs2d_vdd_t<VDIM, SDIM, MQ1>,
-         ker::regs3d_vdd_t<VDIM, SDIM, MQ1>>;
+         ker::regs2d_t_t<VDIM, SDIM, MQ1>,
+         ker::regs3d_t_t<VDIM, SDIM, MQ1>>;
 
    struct Shared1d
    {
@@ -937,7 +937,7 @@ struct lo_ker_backend
    template<int RNK,
             typename ArgRegT,
             typename XE_T,
-            typename FieldParamT = ArgRegT>
+            typename FieldParamT>
    static MFEM_HOST_DEVICE void load_gradient(Shared &s,
                                               const int e,
                                               const int d,
@@ -1019,7 +1019,7 @@ struct lo_ker_backend
    template<int RNK,
             typename ArgRegT,
             typename XE_T,
-            typename FieldParamT = ArgRegT>
+            typename FieldParamT>
    static MFEM_HOST_DEVICE void load_hessian(Shared &s,
                                              const int e,
                                              const int d,
@@ -1100,7 +1100,7 @@ struct lo_ker_backend
       }
    }
 
-   template<typename ArgRegT, typename YE_T>
+   template<typename FieldParamT, typename ArgRegT, typename YE_T>
    static MFEM_HOST_DEVICE void write_value(Shared &s,
                                             const int e,
                                             const int d,
@@ -1110,8 +1110,7 @@ struct lo_ker_backend
                                             ArgRegT &rarg)
    {
       ker::LoadMatrix(d, q, B, s.B);
-      using field_t = std::remove_cv_t<std::remove_reference_t<ArgRegT>>;
-      /// See NOTE in load_value_byVDIM for why this is needed.
+      using field_t = std::remove_cv_t<std::remove_reference_t<FieldParamT>>;
       write_byVDIM<qf_value_vdim_v<field_t>>(s, e, d, q, YE, rarg);
    }
 
@@ -1184,7 +1183,7 @@ struct lo_ker_backend
    template<int RNK,
             typename ArgRegT,
             typename YE_T,
-            typename FieldParamT = ArgRegT>
+            typename FieldParamT>
    static MFEM_HOST_DEVICE void write_gradient(Shared &s,
                                                const int e,
                                                const int d,
@@ -1256,7 +1255,7 @@ struct lo_ker_backend
    template<int RNK,
             typename ArgRegT,
             typename YE_T,
-            typename FieldParamT = ArgRegT>
+            typename FieldParamT>
    static MFEM_HOST_DEVICE void write_hessian(Shared &s,
                                               const int e,
                                               const int d,
@@ -1471,7 +1470,7 @@ struct LocalQFLOBackend
    using QReg = lo_qreg_t<backend_t, T>;
 
    // ─────────────────────────────────────────────────────
-   template<typename ArgRegT, typename XE_T>
+   template<typename ArgRegT, typename XE_T, typename FieldParamT>
    static inline MFEM_HOST_DEVICE void LoadValue(Shared &s,
                                                  const int e,
                                                  const int d,
@@ -1481,14 +1480,14 @@ struct LocalQFLOBackend
                                                  const XE_T &XE,
                                                  ArgRegT &rarg)
    {
-      backend_t::template load_value<ArgRegT>(s, e, d, q, B, XE, rarg);
+      backend_t::template load_value<FieldParamT>(s, e, d, q, B, XE, rarg);
    }
 
    // ─────────────────────────────────────────────────────
    template<int RNK,
             typename ArgRegT,
             typename XE_T,
-            typename FieldParamT = ArgRegT>
+            typename FieldParamT>
    static inline MFEM_HOST_DEVICE void LoadGradient(Shared &s,
                                                     const int e,
                                                     const int d,
@@ -1507,7 +1506,7 @@ struct LocalQFLOBackend
    template<int RNK,
             typename ArgRegT,
             typename XE_T,
-            typename FieldParamT = ArgRegT>
+            typename FieldParamT>
    static inline MFEM_HOST_DEVICE void LoadHessian(Shared &s,
                                                    const int e,
                                                    const int d,
@@ -1809,7 +1808,7 @@ struct LocalQFLOBackend
    }
 
    // ─────────────────────────────────────────────────────
-   template<typename ArgRegT, typename YE_T>
+   template<typename ArgRegT, typename YE_T, typename FieldParamT>
    static inline MFEM_HOST_DEVICE void WriteValue(Shared &s,
                                                   const int e,
                                                   const int d,
@@ -1818,13 +1817,13 @@ struct LocalQFLOBackend
                                                   const real_t *B,
                                                   const YE_T &YE,
                                                   ArgRegT &rarg)
-   { backend_t::write_value(s, e, d, q, B, YE, rarg); }
+   { backend_t::template write_value<FieldParamT>(s, e, d, q, B, YE, rarg); }
 
    // ─────────────────────────────────────────────────────
    template<int RNK,
             typename ArgRegT,
             typename YE_T,
-            typename FieldParamT = ArgRegT>
+            typename FieldParamT>
    static inline MFEM_HOST_DEVICE void WriteGradient(Shared &s,
                                                      const int e,
                                                      const int d,
@@ -1843,7 +1842,7 @@ struct LocalQFLOBackend
    template<int RNK,
             typename ArgRegT,
             typename YE_T,
-            typename FieldParamT = ArgRegT>
+            typename FieldParamT>
    static inline MFEM_HOST_DEVICE void WriteHessian(Shared &s,
                                                     const int e,
                                                     const int d,

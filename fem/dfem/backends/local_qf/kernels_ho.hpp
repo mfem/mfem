@@ -380,13 +380,13 @@ struct ho_ker_backend
 
    template<int VDIM, int SDIM>
    using del_reg_t = pick_byDIM<DIM, void,
-         ker::vd_regs2d_t<VDIM, SDIM, MQ1>,
-         ker::vd_regs3d_t<VDIM, SDIM, MQ1>>;
+         ker::m_regs2d_t<VDIM, SDIM, MQ1>,
+         ker::m_regs3d_t<VDIM, SDIM, MQ1>>;
 
    template<int VDIM, int SDIM>
    using hess_reg_t = std::conditional_t<(DIM == 2),
-         ker::vdd_regs2d_t<VDIM, SDIM, MQ1>,
-         ker::vdd_regs3d_t<VDIM, SDIM, MQ1>>;
+         ker::t_regs2d_t<VDIM, SDIM, MQ1>,
+         ker::t_regs3d_t<VDIM, SDIM, MQ1>>;
 
    using s_reg_t = std::conditional_t<(DIM == 2),
          ker::s_regs2d_t<MQ1>,
@@ -540,7 +540,7 @@ struct ho_ker_backend
                                                  ArgReg &rarg,
                                                  YE_t &YE)
    {
-      ker::vd_regs2d_t<SDIM, SDIM, MQ1> dofs;
+      ker::m_regs2d_t<SDIM, SDIM, MQ1> dofs;
       ker::HessTranspose2d<SDIM, MQ1>(
          d, q, s.M, s.B, s.G, s.H, rarg, dofs);
       for (int i = 0; i < SDIM; ++i)
@@ -558,7 +558,7 @@ struct ho_ker_backend
                                                  ArgReg &rarg,
                                                  YE_t &YE)
    {
-      ker::vd_regs3d_t<SDIM, SDIM, MQ1> dofs;
+      ker::m_regs3d_t<SDIM, SDIM, MQ1> dofs;
       ker::HessTranspose3d<SDIM, MQ1>(
          d, q, s.M, s.B, s.G, s.H, rarg, dofs);
       for (int i = 0; i < SDIM; ++i)
@@ -717,7 +717,9 @@ struct LocalQFHOBackend
    using QReg = ho_qreg_t<backend_t, T>;
 
    // ─────────────────────────────────────────────────────
-   template<typename ArgRegT, typename XE_T>
+   /// The q-function parameter type @a FieldParamT is unused: the register
+   /// type @a ArgRegT selects the interpolation overloads.
+   template<typename ArgRegT, typename XE_T, typename FieldParamT>
    static inline MFEM_HOST_DEVICE void LoadValue(Shared &s,
                                                  const int e,
                                                  const int d,
@@ -737,7 +739,7 @@ struct LocalQFHOBackend
    template<int RNK,
             typename ArgRegT,
             typename XE_T,
-            typename FieldParamT = ArgRegT>
+            typename FieldParamT>
    static inline MFEM_HOST_DEVICE void LoadGradient(Shared &s,
                                                     const int e,
                                                     const int d,
@@ -772,7 +774,7 @@ struct LocalQFHOBackend
    template<int RNK,
             typename ArgRegT,
             typename XE_T,
-            typename FieldParamT = ArgRegT>
+            typename FieldParamT>
    static inline MFEM_HOST_DEVICE void LoadHessian(Shared &s,
                                                    const int e,
                                                    const int d,
@@ -1023,7 +1025,8 @@ struct LocalQFHOBackend
    }
 
    // ─────────────────────────────────────────────────────
-   template<typename ArgRegT, typename YE_T>
+   /// See LoadValue() for the unused @a FieldParamT.
+   template<typename ArgRegT, typename YE_T, typename FieldParamT>
    static inline MFEM_HOST_DEVICE void WriteValue(Shared &s,
                                                   const int e,
                                                   const int d,
@@ -1042,7 +1045,7 @@ struct LocalQFHOBackend
    template<int RNK,
             typename ArgRegT,
             typename YE_T,
-            typename FieldParamT = ArgRegT>
+            typename FieldParamT>
    static inline MFEM_HOST_DEVICE void WriteGradient(Shared &s,
                                                      const int e,
                                                      const int d,
@@ -1073,7 +1076,7 @@ struct LocalQFHOBackend
    template<int RNK,
             typename ArgRegT,
             typename YE_T,
-            typename FieldParamT = ArgRegT>
+            typename FieldParamT>
    static inline MFEM_HOST_DEVICE void WriteHessian(Shared &s,
                                                     const int e,
                                                     const int d,
