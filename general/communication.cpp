@@ -2143,7 +2143,6 @@ void DeviceGroupCommunicator::ReduceBeginCopy(const Array<T> &x_ldof,
 {
    if (ext_ldof.Size() == 0) { return; }
    internal::ExtractSubArray(ext_ldof, x_ldof, ext_buf_t);
-   if (Device::GetGPUAwareMPI()) { Device::StreamSync(); }
 }
 
 template <typename T>
@@ -2170,7 +2169,6 @@ void DeviceGroupCommunicator::BcastBeginCopyTDofs(const Array<T> &x_tdof,
 {
    if (shr_ltdof.Size() == 0) { return; }
    internal::ExtractSubArray(shr_ltdof, x_tdof, shr_buf_t);
-   if (Device::GetGPUAwareMPI()) { Device::StreamSync(); }
 }
 
 template <typename T>
@@ -2179,7 +2177,6 @@ void DeviceGroupCommunicator::BcastBeginCopyLDofs(const Array<T> &x_ldof,
 {
    if (shr_ldof.Size() == 0) { return; }
    internal::ExtractSubArray(shr_ldof, x_ldof, shr_buf_t);
-   if (Device::GetGPUAwareMPI()) { Device::StreamSync(); }
 }
 
 template <typename T>
