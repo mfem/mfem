@@ -392,7 +392,7 @@ void NCMesh::ExtractPart(int part_id, const Array<int> &partitioning,
    for (int i = 0; i < part.NElements; i++)
    {
       owned_global_elem_ids[i] = mesh_index(
-                                   part_to_source_elem[part.leaf_elements[i]]);
+                                    part_to_source_elem[part.leaf_elements[i]]);
    }
 }
 

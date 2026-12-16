@@ -612,7 +612,7 @@ protected: // implementation
 
       Node() : vert_refc(0), edge_refc(0), vert_index(-1), edge_index(-1)
       {
-        Reset();
+         Reset();
       }
       ~Node();
 

@@ -15578,7 +15578,7 @@ void MeshPartitioner::PrintPart(int part_id, std::ostream &os) const
                                        + node.GetScale()*mesh.GetVertex(p2)[d];
                if (std::abs(actual - expected) >
                    tol*std::max(real_t(1.0), std::max(std::abs(actual),
-                                                    std::abs(expected))))
+                                                      std::abs(expected))))
                {
                   have_root_coordinates = false;
                   break;
