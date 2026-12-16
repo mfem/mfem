@@ -76,8 +76,18 @@ int MaxOrderOnFace(const FiniteElementSpace &fes,
 #ifdef MFEM_USE_MPI
       if (e >= fes.GetNE())
       {
+         // GetFaceNbrFE(i) returns the base order for variable-order spaces,
+         // the actual element is selected by its number of DOFs.
          auto &pfes = static_cast<const ParFiniteElementSpace&>(fes);
-         return pfes.GetFaceNbrFE(e - fes.GetNE())->GetOrder();
+         const int i = e - fes.GetNE();
+         int ndofs = 0;
+         if (pfes.IsVariableOrder())
+         {
+            Array<int> vdofs;
+            pfes.GetFaceNbrElementVDofs(i, vdofs);
+            ndofs = vdofs.Size();
+         }
+         return pfes.GetFaceNbrFE(i, ndofs)->GetOrder();
       }
 #endif // MFEM_USE_MPI
       return fes.GetFE(e)->GetOrder();

@@ -21,10 +21,13 @@ Discretization improvements
   of order 2 and above on 3D elements with triangular faces, which previously
   ignored the DOF orientation transformations.
 
-- Fixed the scaling of the face jump integrals in the KellyErrorEstimator, which
-  changes the computed error estimates. The default face coefficient now uses
-  the polynomial order of the solution instead of the mesh order. Added support
-  for 1D meshes and L2 solution spaces.
+- Fixed the scaling of the face jump integrals in the KellyErrorEstimator. This
+  changes the estimates substantially: they are now comparable to the energy
+  norm of the error (and to the ZZ estimators), i.e. typically several orders
+  of magnitude larger than before, by a factor that grows with refinement, so
+  error thresholds tuned for the previous version need to be adjusted. The
+  default face coefficient now uses the polynomial order of the solution
+  instead of the mesh order. Added support for 1D meshes and L2 solution spaces.
 
 Meshing improvements
 --------------------

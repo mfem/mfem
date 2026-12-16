@@ -1146,4 +1146,41 @@ TEST_CASE("Kelly Error Estimator default face coefficient in parallel",
          MFEM_Approx(sqrt(2*4*(2*0.25*0.25 + 0.5*0.5)/(2*order))));
 }
 
+TEST_CASE("Kelly Error Estimator variable order in parallel",
+          "[NCMesh], [Parallel]")
+{
+   // Checkerboard of orders 1 and 3: the parallel estimate must not depend on
+   // the partitioning, i.e. it must equal the serial one.
+   const auto h1 = GENERATE(true, false);
+   CAPTURE(h1);
+   DiffusionIntegrator di;
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   mesh.EnsureNCMesh();
+   auto set_orders = [](FiniteElementSpace &fes)
+   {
+      Mesh &m = *fes.GetMesh();
+      for (int e = 0; e < m.GetNE(); e++)
+      {
+         Vector c;
+         m.GetElementCenter(e, c);
+         const int ij = int(floor(4*c(0))) + int(floor(4*c(1)));
+         fes.SetElementOrder(e, ij % 2 ? 1 : 3);
+      }
+      fes.Update(false);
+   };
+
+   auto fec = testhelper::MakeFEC(h1, 1, mesh.Dimension());
+   FiniteElementSpace fes(&mesh, fec.get());
+   set_orders(fes);
+   const real_t serial = testhelper::KellyTotalError(fes, testhelper::SinXSinY,
+                                                     di, false);
+
+   ParMesh pmesh(MPI_COMM_WORLD, mesh);
+   ParFiniteElementSpace pfes(&pmesh, fec.get());
+   set_orders(pfes);
+   CHECK(testhelper::KellyTotalError(pfes, testhelper::SinXSinY, di, false) ==
+         MFEM_Approx(serial));
+}
+
 #endif
