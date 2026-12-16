@@ -14,7 +14,9 @@
 #include "fem.hpp"
 #include "../general/device.hpp"
 #include "../mesh/nurbs.hpp"
+#include <algorithm>
 #include <cmath>
+#include <memory>
 #include <vector>
 
 namespace mfem
@@ -1593,7 +1595,15 @@ void MixedBilinearForm::SubMeshTolerantAssemble(int skip_zeros)
    internal::SubMeshRestrictedSpace restricted(*trial_fes, *test_fes);
    const bool is_trial_submesh = restricted.trial_on_submesh;
    const bool is_test_submesh = !is_trial_submesh;
-   Mesh *submesh = restricted.fes->GetMesh();
+   MFEM_VERIFY(!restricted.elements_only ||
+               (boundary_integs.Size() == 0 &&
+                (is_trial_submesh || (trace_face_integs.Size() == 0 &&
+                                      boundary_trace_face_integs.Size() == 0))),
+               "variable order spaces are not supported by the boundary and "
+               "trace face integrators on a SubMesh");
+   const Mesh *submesh = restricted.fes->GetMesh();
+   const Mesh *parent_mesh = is_trial_submesh ? test_fes->GetMesh() :
+                             trial_fes->GetMesh();
    // If the trial space is on the submesh, the intermediate rows belong to
    // the restricted test space and must be mapped back to the original test
    // space, while columns already use the original trial-space ordering.  The
@@ -1602,68 +1612,89 @@ void MixedBilinearForm::SubMeshTolerantAssemble(int skip_zeros)
       is_trial_submesh ? trial_fes : restricted.fes.get();
    FiniteElementSpace *restricted_test_fes =
       is_test_submesh ? test_fes : restricted.fes.get();
-   const Array<int> &sub_to_parent_vdof_map = restricted.vdof_map;
 
    const int original_height = original_test_fes->GetVSize();
    const int original_width = original_trial_fes->GetVSize();
    SparseMatrix *original_mat = mat;
-   // ParMixedBilinearForm may have already allocated extra rows/columns for
-   // face-neighbor data.  Preserve those dimensions when rebuilding the CSR
-   // graph; the logical form dimensions above do not include neighbor dofs.
-   const int target_height = original_mat ? original_mat->Height() :
-                             original_height;
-   const int target_width = original_mat ? original_mat->Width() : original_width;
-   // Keep the target matrix open.  As with ordinary MixedBilinearForm
-   // assembly, CSR conversion is deferred to the caller's Finalize() call.
-   const int submesh_bdr_attr_max = submesh->bdr_attributes.Size() ?
-                                    submesh->bdr_attributes.Max() : 0;
-   // A domain submesh can introduce interface boundary attributes.  Marker
-   // arrays supplied for the parent mesh therefore may be too short for the
-   // intermediate assembly.  Make temporary, zero-extended copies for all
-   // boundary-integrator categories, then restore the original pointers.
-   auto RestrictBoundaryMarkers = [submesh_bdr_attr_max]
-                                  (Array<Array<int>*> &markers,
-                                   std::vector<Array<int>> &restricted_markers)
+
+   // The markers can be sized for either of the two meshes.  Those sized for the
+   // parent mesh can be longer than needed for the intermediate assembly, since
+   // the submesh may not have the largest parent attributes, or shorter, since
+   // it can introduce a new boundary attribute on its interface with the rest of
+   // the parent mesh.  Replace them with temporary copies of the submesh size,
+   // truncated or extended by zeros, and restore the original pointers later.
+   auto RestrictMarkers = [](Array<Array<int>*> &markers,
+                             const Array<int> &submesh_attributes,
+                             const Array<int> &parent_attributes,
+                             const char *integ_type,
+                             std::vector<Array<int>> &restricted_markers)
    {
+      const int submesh_size =
+         submesh_attributes.Size() ? submesh_attributes.Max() : 0;
+      const int parent_size =
+         parent_attributes.Size() ? parent_attributes.Max() : 0;
       restricted_markers.resize(markers.Size());
       for (int k = 0; k < markers.Size(); k++)
       {
-         if (markers[k] && markers[k]->Size() != submesh_bdr_attr_max)
+         if (!markers[k] || markers[k]->Size() == submesh_size) { continue; }
+         MFEM_VERIFY(markers[k]->Size() == parent_size,
+                     "invalid marker for " << integ_type << " integrator #" << k
+                     << ", counting from zero: its size is "
+                     << markers[k]->Size() << " instead of " << submesh_size
+                     << " (SubMesh) or " << parent_size << " (parent mesh)");
+         restricted_markers[k].SetSize(submesh_size);
+         restricted_markers[k] = 0;
+         const int n = std::min(parent_size, submesh_size);
+         for (int i = 0; i < n; i++)
          {
-            restricted_markers[k].SetSize(submesh_bdr_attr_max);
-            restricted_markers[k] = 0;
-            const int n = std::min(markers[k]->Size(), submesh_bdr_attr_max);
-            for (int i = 0; i < n; i++)
-            {
-               restricted_markers[k][i] = (*markers[k])[i];
-            }
-            markers[k] = &restricted_markers[k];
+            restricted_markers[k][i] = (*markers[k])[i];
          }
+         markers[k] = &restricted_markers[k];
       }
    };
+   Array<Array<int>*> original_domain_markers = domain_integs_marker;
    Array<Array<int>*> original_bdr_markers = boundary_integs_marker;
    Array<Array<int>*> original_bdr_face_markers = boundary_face_integs_marker;
    Array<Array<int>*> original_bdr_trace_face_markers =
       boundary_trace_face_integs_marker;
+   std::vector<Array<int>> restricted_domain_markers;
    std::vector<Array<int>> restricted_bdr_markers;
    std::vector<Array<int>> restricted_bdr_face_markers;
    std::vector<Array<int>> restricted_bdr_trace_face_markers;
-   RestrictBoundaryMarkers(boundary_integs_marker, restricted_bdr_markers);
-   RestrictBoundaryMarkers(boundary_face_integs_marker,
-                           restricted_bdr_face_markers);
-   RestrictBoundaryMarkers(boundary_trace_face_integs_marker,
-                           restricted_bdr_trace_face_markers);
+   // The elements of a boundary submesh have the boundary attributes of the
+   // parent mesh, so a domain marker for the latter is not meaningful for them.
+   if (restricted.from_domain)
+   {
+      RestrictMarkers(domain_integs_marker, submesh->attributes,
+                      parent_mesh->attributes, "domain",
+                      restricted_domain_markers);
+   }
+   RestrictMarkers(boundary_integs_marker, submesh->bdr_attributes,
+                   parent_mesh->bdr_attributes, "boundary",
+                   restricted_bdr_markers);
+   RestrictMarkers(boundary_face_integs_marker, submesh->bdr_attributes,
+                   parent_mesh->bdr_attributes, "boundary face",
+                   restricted_bdr_face_markers);
+   RestrictMarkers(boundary_trace_face_integs_marker, submesh->bdr_attributes,
+                   parent_mesh->bdr_attributes, "boundary trace face",
+                   restricted_bdr_trace_face_markers);
    trial_fes = restricted_trial_fes;
    test_fes = restricted_test_fes;
    height = test_fes->GetVSize();
    width = trial_fes->GetVSize();
 
-   // Assemble into a separate matrix with the restricted dimensions.  The
-   // original matrix is kept alive so its existing entries and any parallel
-   // face-neighbor storage can be merged into the result below.
-   SparseMatrix *assembly_mat = new SparseMatrix(height, width);
-   mat = assembly_mat;
-   MixedBilinearForm::Assemble(skip_zeros);
+   // Assemble into a separate matrix with the restricted dimensions, which is
+   // added to the original matrix below.
+   Array<bool> skip_bdr_elements;
+   if (restricted.from_domain && boundary_integs.Size())
+   {
+      restricted.GetGeneratedBdrElements(skip_bdr_elements);
+   }
+   mat = new SparseMatrix(height, width);
+   AssembleOnSameMesh(skip_zeros, skip_bdr_elements);
+   const std::unique_ptr<SparseMatrix> assembly_mat(mat);
+   mat = original_mat;
+   domain_integs_marker = original_domain_markers;
    boundary_integs_marker = original_bdr_markers;
    boundary_face_integs_marker = original_bdr_face_markers;
    boundary_trace_face_integs_marker = original_bdr_trace_face_markers;
@@ -1673,89 +1704,38 @@ void MixedBilinearForm::SubMeshTolerantAssemble(int skip_zeros)
    height = original_height;
    width = original_width;
 
-   // Expand and map the intermediate matrix into the original FE-space
-   // ordering.  A negative vdof-map entry encodes an orientation reversal as
-   // -1-vdof; the row and column signs must both be applied to each value.
-   // GetRow() works for both open and finalized matrices, so this method does
-   // not need to finalize either the intermediate or target matrix.
-   std::vector<std::vector<std::pair<int, real_t>>> rows(target_height);
+   // Expand and map the intermediate matrix A into the original FE-space
+   // ordering.  With the restriction R from the vdofs of the parent-mesh space
+   // to those of its copy on the submesh, this is R^T A if the trial space is on
+   // the submesh, and A R if the test space is.
+   // As in the assembly on a single mesh, the entries are added to the existing
+   // matrix, if there is one, which can be either open or finalized.  In the
+   // latter case, its sparsity pattern can't change.
+   if (mat == NULL) { mat = new SparseMatrix(height, width); }
+   const bool finalized = mat->Finalized();
+   const std::unique_ptr<SparseMatrix> restriction =
+      restricted.GetRestrictionMatrix(is_trial_submesh ? original_height :
+                                      original_width);
    Array<int> cols;
    Vector values;
-   if (original_mat)
-   {
-      // Start with entries from a pre-existing matrix.  This includes the
-      // empty/neighbor portion allocated by ParMixedBilinearForm.
-      for (int i = 0; i < target_height; i++)
-      {
-         original_mat->GetRow(i, cols, values);
-         for (int j = 0; j < cols.Size(); j++)
-         {
-            rows[i].emplace_back(cols[j], values[j]);
-         }
-      }
-   }
-
    for (int i = 0; i < assembly_mat->Height(); i++)
    {
-      const int row_map = is_trial_submesh ? sub_to_parent_vdof_map[i] : i;
-      const int row_sign = row_map < 0 ? -1 : 1;
-      const int row_index = row_map < 0 ? -1-row_map : row_map;
       assembly_mat->GetRow(i, cols, values);
       for (int j = 0; j < cols.Size(); j++)
       {
-         const int col = cols[j];
-         const int col_map = is_test_submesh ? sub_to_parent_vdof_map[col] : col;
-         const int col_sign = col_map < 0 ? -1 : 1;
-         const int col_index = col_map < 0 ? -1-col_map : col_map;
-         rows[row_index].emplace_back(
-            col_index, row_sign * col_sign * values[j]);
-      }
-   }
-
-   for (auto &row : rows)
-   {
-      // Mapping rows and columns can make an intermediate entry collide with
-      // an existing entry.  Sort and combine each row before inserting it.
-      std::sort(row.begin(), row.end(),
-      [](const auto &x, const auto &y) { return x.first < y.first; });
-      int unique_size = 0;
-      for (const auto &entry : row)
-      {
-         if (unique_size > 0 && row[unique_size-1].first == entry.first)
+         const int sub_vdof = is_trial_submesh ? i : cols[j];
+         const int *parent_vdofs = restriction->GetRowColumns(sub_vdof);
+         const real_t *weights = restriction->GetRowEntries(sub_vdof);
+         for (int k = 0; k < restriction->RowSize(sub_vdof); k++)
          {
-            row[unique_size-1].second += entry.second;
-         }
-         else
-         {
-            row[unique_size++] = entry;
+            const int row = is_trial_submesh ? parent_vdofs[k] : i;
+            const int col = is_trial_submesh ? cols[j] : parent_vdofs[k];
+            const real_t value = weights[k] * values[j];
+            if (finalized && value == 0.0) { continue; }
+            mat->Add(row, col, value);
          }
       }
-      row.resize(unique_size);
    }
-
-   SparseMatrix *target_mat = original_mat ? original_mat : assembly_mat;
-   // Replace the target's internal storage with a fresh open sparsity
-   // structure, then insert the merged entries.  The matrix object itself
-   // remains unchanged so callers' references stay valid.
-   SparseMatrix open_mat(target_height, target_width);
-   target_mat->Swap(open_mat);
-   for (int i = 0; i < target_height; i++)
-   {
-      for (const auto &entry : rows[i])
-      {
-         target_mat->Add(i, entry.first, entry.second);
-      }
-   }
-   if (original_mat)
-   {
-      // The restricted assembly matrix is no longer needed: its contributions
-      // have been copied into the caller-visible matrix above.
-      delete assembly_mat;
-   }
-   // Keep mat pointing to the original object when one was supplied.  This is
-   // important for users holding a reference to SpMat() and for
-   // ParMixedBilinearForm's post-assembly shared-face step.
-   mat = target_mat;
 }
 
 void MixedBilinearForm::Assemble(int skip_zeros)
@@ -1772,6 +1752,12 @@ void MixedBilinearForm::Assemble(int skip_zeros)
       return;
    }
 
+   AssembleOnSameMesh(skip_zeros, Array<bool>());
+}
+
+void MixedBilinearForm::AssembleOnSameMesh(int skip_zeros,
+                                           const Array<bool> &skip_bdr_elements)
+{
    ElementTransformation *eltrans;
    DenseMatrix elmat;
 
@@ -1849,6 +1835,7 @@ void MixedBilinearForm::Assemble(int skip_zeros)
       {
          const int bdr_attr = mesh->GetBdrAttribute(i);
          if (bdr_attr_marker[bdr_attr-1] == 0) { continue; }
+         if (skip_bdr_elements.Size() && skip_bdr_elements[i]) { continue; }
 
          trial_fes->GetBdrElementVDofs (i, trial_vdofs, dom_dof_trans);
          test_fes->GetBdrElementVDofs (i, test_vdofs, ran_dof_trans);
