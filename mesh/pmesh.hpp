@@ -331,6 +331,15 @@ protected:
 
    void Destroy();
 
+private:
+   static ParMesh DistributeMesh(MPI_Comm comm, Mesh &mesh,
+                                 const int *partitioning, int generate_edges = 1,
+                                 int refine = 1, bool fix_orientation = true);
+
+   static ParMesh DistributeMesh(MPI_Comm comm, Mesh &mesh, int part_method,
+                                 int *nxyz, int generate_edges = 1,
+                                 int refine = 1, bool fix_orientation = true);
+
 public:
    /// Default constructor. Create an empty @a ParMesh.
    ParMesh() : MyComm(0), NRanks(0), MyRank(-1),
@@ -922,10 +931,10 @@ public:
                                      int part_method = 1,
                                      int *nxyz = nullptr);
 
-   /// Calls @sa Mesh::Mesh(input, generate_edges, refine, fix_orientation,
-   /// part_method) on rank 0 then partitions and distributes
-   /// the mesh to all ranks in @a comm. This uses less memory than creating a
-   /// serial mesh on all ranks first.
+   /// Calls @sa Mesh::Mesh(input, generate_edges, refine, fix_orientation)
+   /// on rank 0 then partitions and distributes the mesh to all ranks in @a
+   /// comm. This uses less memory than creating a serial mesh on all ranks
+   /// first.
    ///
    /// If @a nxyz is non-null, uses @sa Mesh::CartesianPartitioning
    /// Otherwise uses @sa Mesh::GeneratePartitioning with @a part_method

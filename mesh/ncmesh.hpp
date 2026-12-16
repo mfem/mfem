@@ -610,8 +610,10 @@ protected: // implementation
       std::uint16_t vert_refc, edge_refc;
       int vert_index, edge_index;
 
-      Node() : vert_refc(0), edge_refc(0), vert_index(-1), edge_index(-1),
-         scale(0.5), scaleSet(false) {}
+      Node() : vert_refc(0), edge_refc(0), vert_index(-1), edge_index(-1)
+      {
+        Reset();
+      }
       ~Node();
 
       bool HasVertex() const { return vert_refc > 0; }
@@ -625,13 +627,18 @@ protected: // implementation
       void SetScale(real_t s, bool overwrite = false);
 
    private:
-      bool Unref(char &refc)
+      void Reset()
+      {
+         scale = 0.5;
+         scaleSet = false;
+      }
+
+      bool Unref(std::uint16_t &refc)
       {
          --refc;
          if (vert_refc || edge_refc) { return true; }
          // HashTable reuses deleted nodes without calling their constructor.
-         scale = 0.5;
-         scaleSet = false;
+         Reset();
          return false;
       }
 
@@ -1044,6 +1051,14 @@ protected:
    void DeleteUnusedFaces(const Array<int> &elemFaces);
 
    void CollectDerefinements(int elem, Array<Connection> &list);
+
+   /// Build a compact hierarchy with this partition's owned and ghost leaves.
+   void ExtractPart(int part_id, const Array<int> &partitioning, NCMesh &part,
+                    Array<int> &owned_global_elem_ids,
+                    Array<int> &part_to_source_node);
+
+   /// Return the face attribute, descending the tree when the element is refined.
+   int RetrieveFaceAttribute(const Element &el, int face) const;
 
    /// Return el.node[index] correctly, even if the element is refined.
    int RetrieveNode(const Element &el, int index) const;

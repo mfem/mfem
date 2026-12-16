@@ -23,6 +23,7 @@
 #include <iostream>
 #include <fstream>
 #include <sstream>
+#include <streambuf>
 #include <limits>
 
 using namespace std;
@@ -2096,8 +2097,17 @@ void ParMesh::EnsureParNodes()
       DeleteFaceNbrData();
       ParFiniteElementSpace *pfes =
          new ParFiniteElementSpace(*Nodes->FESpace(), *this);
-      ParGridFunction *new_nodes = new ParGridFunction(pfes);
-      *new_nodes = *Nodes;
+      ParGridFunction *new_nodes;
+      if (Nodes->GetMemory().OwnsHostPtr())
+      {
+         new_nodes = new ParGridFunction(pfes, static_cast<real_t *>(nullptr));
+         new_nodes->Swap(*Nodes);
+      }
+      else
+      {
+         new_nodes = new ParGridFunction(pfes);
+         *new_nodes = *Nodes;
+      }
       if (Nodes->OwnFEC())
       {
          new_nodes->MakeOwner(Nodes->OwnFEC());
@@ -7195,32 +7205,101 @@ ParMesh::~ParMesh()
    // The Mesh destructor is called automatically
 }
 
-static ParMesh DistributeMesh(MPI_Comm comm, Mesh &m, const int* partitioning,
-                              int generate_edges = 1, int refine = true,
-                              bool fix_orientation = true)
+namespace
+{
+
+// Own a single buffer for formatting, MPI transport, and parsing.
+class MeshStreamBuffer : public std::streambuf
+{
+public:
+   std::string data;
+
+   void BeginRead() { setg(data.data(), data.data(), data.data() + data.size()); }
+
+protected:
+   std::streamsize xsputn(const char *src, std::streamsize count) override
+   {
+      data.append(src, count);
+      return count;
+   }
+
+   int_type overflow(int_type ch) override
+   {
+      if (!traits_type::eq_int_type(ch, traits_type::eof()))
+      {
+         data.push_back(traits_type::to_char_type(ch));
+      }
+      return traits_type::not_eof(ch);
+   }
+};
+
+} // namespace
+
+ParMesh ParMesh::DistributeMesh(MPI_Comm comm, Mesh &m, const int *partitioning,
+                                int generate_edges, int refine,
+                                bool fix_orientation)
 {
    int nprocs;
    MPI_Comm_size(comm, &nprocs);
    if (nprocs == 1 && m.Conforming())
    {
-      auto res = ParMesh(comm, m);
+      // Transfer finalized topology when serial and parallel numbering agree.
+      Array<char> used(m.GetNV());
+      used = 0;
+      int used_count = 0;
+      for (int i = 0; i < m.GetNE(); i++)
+      {
+         const Element *el = m.GetElement(i);
+         const int *v = el->GetVertices();
+         for (int j = 0; j < el->GetNVertices(); j++)
+         {
+            used_count += !used[v[j]];
+            used[v[j]] = 1;
+         }
+      }
+      used.DeleteAll();
+      GridFunction *nodes = m.GetNodes();
+      if (used_count == m.GetNV() &&
+          (!nodes || (m.OwnsNodes() && nodes->OwnFEC())))
+      {
+         if (m.Dimension() > 1 && !m.el_to_edge)
+         {
+            m.FinalizeTopology(false);
+         }
+         ParMesh result;
+         result.MyComm = comm;
+         result.NRanks = 1;
+         result.MyRank = 0;
+         result.gtopo.SetComm(comm);
+         ListOfIntegerSets groups;
+         IntegerSet self;
+         self.Recreate(1, &result.MyRank);
+         groups.Insert(self);
+         result.gtopo.Create(groups, 822);
+         result.group_svert.SetDims(0, 0);
+         result.group_sedge.SetDims(0, 0);
+         result.group_stria.SetDims(0, 0);
+         result.group_squad.SetDims(0, 0);
+         result.Mesh::Swap(m, true);
+         result.EnsureParNodes();
+         return result;
+      }
+      ParMesh result(comm, m);
       m.Clear();
-      return res;
+      return result;
    }
-   std::stringstream local_ser;
+   MeshStreamBuffer buffer;
 
    {
       MeshPartitioner partitioner(m, nprocs, partitioning);
+      std::ostream ser(&buffer);
+      ser << std::setprecision(std::numeric_limits<real_t>::max_digits10);
       for (int i = 1; i < nprocs; i++)
       {
-         // TODO: serialize mesh_part into some better format
-         std::stringstream ser;
-         ser << std::setprecision(std::numeric_limits<real_t>::max_digits10);
          partitioner.PrintPart(i, ser);
-         std::string data = ser.str();
-         uint64_t nbytes = data.size();
+         uint64_t nbytes = buffer.data.size();
          MPI_Send(&nbytes, 1, MPI_UINT64_T, i, 0, comm);
-         auto ptr = data.data();
+         const char *ptr = buffer.data.data();
          while (nbytes)
          {
             int packet = static_cast<int>(std::min<uint64_t>
@@ -7229,24 +7308,33 @@ static ParMesh DistributeMesh(MPI_Comm comm, Mesh &m, const int* partitioning,
             nbytes -= packet;
             ptr += packet;
          }
+         buffer.data.clear();
       }
-      local_ser << std::setprecision(std::numeric_limits<real_t>::max_digits10);
-      partitioner.PrintPart(0, local_ser);
+      // The local part can be much smaller than the largest remote part.
+      if (nprocs > 1) { std::string().swap(buffer.data); }
+      partitioner.PrintPart(0, ser);
       m.Clear();
    }
    // signal to other ranks it's ok to start constructing the mesh
    MPI_Barrier(comm);
-   return ParMesh(comm, local_ser, refine, generate_edges, fix_orientation);
+   buffer.BeginRead();
+   std::istream input(&buffer);
+   return ParMesh(comm, input, refine, generate_edges, fix_orientation);
 }
 
-static ParMesh DistributeMesh(MPI_Comm comm, Mesh &m, int part_method,
-                              int *nxyz, int generate_edges = 1,
-                              int refine = true, bool fix_orientation = true)
+ParMesh ParMesh::DistributeMesh(MPI_Comm comm, Mesh &m, int part_method,
+                                int *nxyz, int generate_edges, int refine,
+                                bool fix_orientation)
 {
    int nprocs;
    MPI_Comm_size(comm, &nprocs);
    if (nprocs == 1)
    {
+      if (m.Conforming())
+      {
+         return DistributeMesh(comm, m, nullptr, generate_edges, refine,
+                               fix_orientation);
+      }
       // Avoid requiring METIS for a single part, but use the NC serializer so
       // legacy file element order is mapped correctly when transferring nodes.
       Array<int> partitioning(m.GetNE());
@@ -7273,12 +7361,12 @@ static ParMesh DistributeMesh(MPI_Comm comm, Mesh &m, int part_method,
 static ParMesh ReceiveMesh(MPI_Comm comm, int generate_edges = 1,
                            int refine = true, bool fix_orientation = true)
 {
-   std::string data;
+   MeshStreamBuffer buffer;
    uint64_t nbytes;
    MPI_Recv(&nbytes, 1, MPI_UINT64_T, 0, 0, comm, MPI_STATUS_IGNORE);
-   data.resize(nbytes);
+   buffer.data.resize(nbytes);
    {
-      auto ptr = data.data();
+      char *ptr = buffer.data.data();
       while (nbytes)
       {
          int packet = static_cast<int>(std::min<uint64_t>
@@ -7290,8 +7378,9 @@ static ParMesh ReceiveMesh(MPI_Comm comm, int generate_edges = 1,
    }
    // wait to be signalled it's ok to start constructing the mesh
    MPI_Barrier(comm);
-   std::stringstream local_ser(data);
-   return ParMesh(comm, local_ser, refine, generate_edges, fix_orientation);
+   buffer.BeginRead();
+   std::istream input(&buffer);
+   return ParMesh(comm, input, refine, generate_edges, fix_orientation);
 }
 
 ParMesh ParMesh::MakeParCartesian1D(MPI_Comm comm, int n, real_t sx,

@@ -250,10 +250,150 @@ NCMesh::NCMesh(const NCMesh &other)
    , NGhostFaces(other.NGhostFaces)
    , boundary_faces(other.boundary_faces)
    , face_geom(other.face_geom)
-   , element_vertex(other.element_vertex)
    , shadow(1024, 2048)
 {
    Update();
+}
+
+void NCMesh::ExtractPart(int part_id, const Array<int> &partitioning,
+                         NCMesh &part, Array<int> &owned_global_elem_ids,
+                         Array<int> &part_to_source_node)
+{
+   MFEM_VERIFY(leaf_elements.Size() == partitioning.Size(),
+               "invalid NC partitioning size");
+   Array<char> owned(leaf_elements.Size()), ghost;
+   for (int i = 0; i < owned.Size(); i++) { owned[i] = partitioning[i] == part_id; }
+   FindSetNeighbors(owned, nullptr, &ghost);
+
+   // Root IDs must agree across all partitions. Wherever no selected leaf
+   // descends from a branch, represent the branch as a coarse leaf.
+   enum : char { Coarse, Refined, Selected };
+   Array<char> selection(elements.Size());
+   selection = Coarse;
+
+   // In legacy meshes, elements store their tree-order indices, while
+   // partitioning and nodal data use the original file order.
+   Array<int> legacy_index;
+   if (Legacy) { legacy_index.SetSize(leaf_elements.Size()); }
+   const auto mesh_index = [&](int leaf)
+   {
+      const int index = elements[leaf].index;
+      return Legacy ? legacy_index[index] : index;
+   };
+   for (int i = 0; i < owned.Size(); i++)
+   {
+      if (!owned[i] && !ghost[i]) { continue; }
+      const int leaf = leaf_elements[i];
+      selection[leaf] = Selected;
+      if (Legacy) { legacy_index[elements[leaf].index] = i; }
+      for (int p = elements[leaf].parent; p >= 0 && selection[p] == Coarse;
+           p = elements[p].parent)
+      {
+         selection[p] = Refined;
+      }
+   }
+   owned.DeleteAll();
+   ghost.DeleteAll();
+
+   part.Dim = Dim;
+   part.spaceDim = spaceDim;
+   part.MyRank = part_id;
+   part.Iso = true;
+   part.Geoms = Geoms;
+   part.Legacy = false;
+   part.using_scaling = using_scaling;
+   part.root_state = root_state;
+
+   Array<int> part_to_source_elem;
+   auto append = [&](int source)
+   {
+      part_to_source_elem.Append(source);
+      const Element &el = elements[source];
+      return part.elements.Append(Element(el.Geom(), el.attribute));
+   };
+   for (int i = 0; i < root_state.Size(); i++) { append(i); }
+
+   part_to_source_node.SetSize(0);
+   Array<char> used_nodes(nodes.NumIds());
+   used_nodes = 0;
+   for (int i = 0; i < part.elements.Size(); i++)
+   {
+      const int source = part_to_source_elem[i];
+      const Element &el = elements[source];
+      Element &local = part.elements[i];
+      if (selection[source] == Refined)
+      {
+         local.ref_type = el.ref_type;
+         local.tet_type = el.tet_type;
+         if (Dim == 3 && el.ref_type != Refinement::XYZ) { part.Iso = false; }
+         for (int j = 0; j < MaxElemChildren && el.child[j] >= 0; j++)
+         {
+            const int child = append(el.child[j]);
+            local.child[j] = child;
+            part.elements[child].parent = i;
+         }
+      }
+      else
+      {
+         local.rank = selection[source] == Selected ?
+                      partitioning[mesh_index(source)] : -1;
+         for (int j = 0; j < GI[el.Geom()].nv; j++)
+         {
+            const int node = local.node[j] = RetrieveNode(el, j);
+            if (!used_nodes[node])
+            {
+               part_to_source_node.Append(node);
+               used_nodes[node] = 1;
+            }
+         }
+      }
+   }
+
+   selection.DeleteAll();
+   used_nodes.DeleteAll();
+
+   // Preserve relative node IDs for parent orientation and vertex ordering.
+   part_to_source_node.Sort();
+   for (int i = 0; i < part_to_source_node.Size(); i++)
+   {
+      part.nodes.Alloc(i, i, i);
+   }
+   for (int i = 0; i < part_to_source_node.Size(); i++)
+   {
+      const Node &nd = nodes[part_to_source_node[i]];
+      if (nd.p1 == nd.p2) { continue; }
+      const int p1 = part_to_source_node.FindSorted(nd.p1);
+      const int p2 = part_to_source_node.FindSorted(nd.p2);
+      MFEM_VERIFY(p1 >= 0 && p2 >= 0, "missing parent vertex in partition");
+      part.nodes.Reparent(i, p1, p2);
+      part.nodes[i].SetScale(nd.GetScale());
+   }
+
+   for (int i = 0; i < part.elements.Size(); i++)
+   {
+      Element &local = part.elements[i];
+      if (!local.IsLeaf()) { continue; }
+      const GeomInfo &gi = GI[local.Geom()];
+      for (int j = 0; j < gi.nv; j++)
+      {
+         local.node[j] = part_to_source_node.FindSorted(local.node[j]);
+      }
+      part.ReferenceElement(i);
+      part.RegisterFaces(i);
+      for (int j = 0; j < gi.nf; j++)
+      {
+         const int attr = RetrieveFaceAttribute(elements[part_to_source_elem[i]], j);
+         if (attr >= 0) { part.GetFace(local, j)->attribute = attr; }
+      }
+   }
+   part.Update();
+
+   owned_global_elem_ids.SetSize(part.NElements);
+   for (int i = 0; i < part.NElements; i++)
+   {
+      owned_global_elem_ids[i] = mesh_index(
+                                   part_to_source_elem[part.leaf_elements[i]]);
+   }
 }
 
 void NCMesh::InitGeomFlags()
@@ -2036,6 +2176,35 @@ int NCMesh::RetrieveNode(const Element &el, int index) const
    return RetrieveNode(elements[ch], index);
 }
 
+int NCMesh::RetrieveFaceAttribute(const Element &el, int face) const
+{
+   const GeomInfo &gi = GI[el.Geom()];
+   if (el.IsLeaf())
+   {
+      const int *fv = gi.faces[face];
+      const int *node = el.node;
+      return faces.Find(node[fv[0]], node[fv[1]], node[fv[2]],
+                        node[fv[3]])->attribute;
+   }
+
+   const int ref_type = el.ref_type - 1;
+   const int entry = gi.nv + face;
+   int child = -1;
+   switch (el.Geom())
+   {
+      case Geometry::CUBE: child = hex_deref_table[ref_type][entry]; break;
+      case Geometry::PRISM: child = prism_deref_table[ref_type][entry]; break;
+      case Geometry::PYRAMID: child = pyramid_deref_table[ref_type][entry]; break;
+      case Geometry::SQUARE: child = quad_deref_table[ref_type][entry]; break;
+      case Geometry::TETRAHEDRON: child = (face + 1) % 4; break;
+      case Geometry::TRIANGLE: child = face; break;
+      case Geometry::SEGMENT: child = face; break;
+      default: MFEM_ABORT("Unsupported element geometry.");
+   }
+   MFEM_ASSERT(child >= 0, "invalid child index");
+   return RetrieveFaceAttribute(elements[el.child[child]], face);
+}
+
 void NCMesh::GetRefinementScales(const Element &el, real_t scales[3]) const
 {
    for (int d = 0; d < 3; d++) { scales[d] = 0.5; }
@@ -2122,154 +2291,18 @@ void NCMesh::DerefineElement(int elem)
       }
    }
 
+   const GeomInfo &gi = GI[el.Geom()];
    int faces_attribute[MaxElemFaces];
-   int ref_type_key = el.ref_type - 1;
+   for (int i = 0; i < gi.nf; i++)
+   {
+      faces_attribute[i] = RetrieveFaceAttribute(el, i);
+   }
 
-   for (int i = 0; i < MaxElemNodes; i++) { el.node[i] = -1; }
-
-   // retrieve original corner nodes and face attributes from the children
-   if (el.Geom() == Geometry::CUBE)
+   int corners[MaxElemNodes];
+   for (int i = 0; i < gi.nv; i++) { corners[i] = RetrieveNode(el, i); }
+   for (int i = 0; i < MaxElemNodes; i++)
    {
-      // Sets corner nodes from children
-      constexpr int nb_cube_childs = 8;
-      for (int i = 0; i < nb_cube_childs; i++)
-      {
-         const int child_local_index = hex_deref_table[ref_type_key][i];
-         const int child_global_index = child[child_local_index];
-         Element &ch = elements[child_global_index];
-         el.node[i] = ch.node[i];
-      }
-      // Sets faces attributes from childs' faces
-      constexpr int nb_cube_faces = 6;
-      for (int i = 0; i < nb_cube_faces; i++)
-      {
-         const int child_local_index = hex_deref_table[ref_type_key]
-                                       [i + nb_cube_childs];
-         const int child_global_index = child[child_local_index];
-         Element &ch = elements[child_global_index];
-         const int* fv = GI[el.Geom()].faces[i];
-         faces_attribute[i] = faces.Find(ch.node[fv[0]], ch.node[fv[1]],
-                                         ch.node[fv[2]], ch.node[fv[3]])
-                              ->attribute;
-      }
-   }
-   else if (el.Geom() == Geometry::PRISM)
-   {
-      MFEM_ASSERT(prism_deref_table[ref_type_key][0] != -1,
-                  "invalid prism refinement");
-      constexpr int nb_prism_childs = 6;
-      for (int i = 0; i < nb_prism_childs; i++)
-      {
-         const int child_local_index = prism_deref_table[ref_type_key][i];
-         const int child_global_index = child[child_local_index];
-         Element &ch = elements[child_global_index];
-         el.node[i] = ch.node[i];
-      }
-      el.node[6] = el.node[7] = -1;
-
-      constexpr int nb_prism_faces = 5;
-      for (int i = 0; i < nb_prism_faces; i++)
-      {
-         const int child_local_index = prism_deref_table[ref_type_key]
-                                       [i + nb_prism_childs];
-         const int child_global_index = child[child_local_index];
-         Element &ch = elements[child_global_index];
-         const int* fv = GI[el.Geom()].faces[i];
-         faces_attribute[i] = faces.Find(ch.node[fv[0]], ch.node[fv[1]],
-                                         ch.node[fv[2]], ch.node[fv[3]])
-                              ->attribute;
-      }
-   }
-   else if (el.Geom() == Geometry::PYRAMID)
-   {
-      MFEM_ASSERT(pyramid_deref_table[ref_type_key][0] != -1,
-                  "invalid pyramid refinement");
-      constexpr int nb_pyramid_childs = 5;
-      for (int i = 0; i < nb_pyramid_childs; i++)
-      {
-         const int child_local_index = pyramid_deref_table[ref_type_key][i];
-         const int child_global_index = child[child_local_index];
-         Element &ch = elements[child_global_index];
-         el.node[i] = ch.node[i];
-      }
-      el.node[5] = el.node[6] = el.node[7] = -1;
-
-
-      constexpr int nb_pyramid_faces = 5;
-      for (int i = 0; i < nb_pyramid_faces; i++)
-      {
-         const int child_local_index = pyramid_deref_table[ref_type_key]
-                                       [i + nb_pyramid_childs];
-         const int child_global_index = child[child_local_index];
-         Element &ch = elements[child_global_index];
-         const int* fv = GI[el.Geom()].faces[i];
-         faces_attribute[i] = faces.Find(ch.node[fv[0]], ch.node[fv[1]],
-                                         ch.node[fv[2]], ch.node[fv[3]])
-                              ->attribute;
-      }
-   }
-   else if (el.Geom() == Geometry::TETRAHEDRON)
-   {
-      for (int i = 0; i < 4; i++)
-      {
-         Element& ch1 = elements[child[i]];
-         Element& ch2 = elements[child[(i+1) & 0x3]];
-         el.node[i] = ch1.node[i];
-         const int* fv = GI[el.Geom()].faces[i];
-         faces_attribute[i] = faces.Find(ch2.node[fv[0]], ch2.node[fv[1]],
-                                         ch2.node[fv[2]], ch2.node[fv[3]])
-                              ->attribute;
-      }
-   }
-   else if (el.Geom() == Geometry::SQUARE)
-   {
-      constexpr int nb_square_childs = 4;
-      for (int i = 0; i < nb_square_childs; i++)
-      {
-         const int child_local_index = quad_deref_table[ref_type_key][i];
-         const int child_global_index = child[child_local_index];
-         Element &ch = elements[child_global_index];
-         el.node[i] = ch.node[i];
-      }
-      constexpr int nb_square_faces = 4;
-      for (int i = 0; i < nb_square_faces; i++)
-      {
-         const int child_local_index = quad_deref_table[ref_type_key]
-                                       [i + nb_square_childs];
-         const int child_global_index = child[child_local_index];
-         Element &ch = elements[child_global_index];
-         const int* fv = GI[el.Geom()].faces[i];
-         faces_attribute[i] = faces.Find(ch.node[fv[0]], ch.node[fv[1]],
-                                         ch.node[fv[2]], ch.node[fv[3]])
-                              ->attribute;
-      }
-   }
-   else if (el.Geom() == Geometry::TRIANGLE)
-   {
-      constexpr int nb_triangle_childs = 3;
-      for (int i = 0; i < nb_triangle_childs; i++)
-      {
-         Element& ch = elements[child[i]];
-         el.node[i] = ch.node[i];
-         const int* fv = GI[el.Geom()].faces[i];
-         faces_attribute[i] = faces.Find(ch.node[fv[0]], ch.node[fv[1]],
-                                         ch.node[fv[2]], ch.node[fv[3]])
-                              ->attribute;
-      }
-   }
-   else if (el.Geom() == Geometry::SEGMENT)
-   {
-      constexpr int nb_segment_childs = 2;
-      for (int i = 0; i < nb_segment_childs; i++)
-      {
-         int ni = elements[child[i]].node[i];
-         el.node[i] = ni;
-         faces_attribute[i] = faces.Find(ni, ni, ni, ni)->attribute;
-      }
-   }
-   else
-   {
-      MFEM_ABORT("Unsupported element geometry.");
+      el.node[i] = i < gi.nv ? corners[i] : -1;
    }
 
    // sign in to all nodes

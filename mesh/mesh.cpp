@@ -14981,147 +14981,6 @@ ExtractElementwiseGridFunction(const Array<int> &global_elem_ids,
    return local_gf;
 }
 
-class NCMeshPartWriter : public NCMesh
-{
-public:
-   explicit NCMeshPartWriter(const NCMesh &ncmesh)
-      : NCMesh(ncmesh)
-   { }
-
-   // Refresh root coordinates using the source vertex order. Return false if
-   // the current vertices require nodal geometry rather than root coordinates.
-   bool UpdateCoordinates(const Mesh &mesh,
-                          const Array<int> &global_vertex_node_ids)
-   {
-      // SetCurvature(0) removes nodes after the hierarchy's coordinates have
-      // been discarded. Use nodal geometry derived from the live vertices.
-      if (coordinates.Size() == 0) { return false; }
-
-      Array<int> node_to_vertex(nodes.NumIds());
-      node_to_vertex = -1;
-      for (int i = 0; i < global_vertex_node_ids.Size(); i++)
-      {
-         const int id = global_vertex_node_ids[i];
-         if (id < 0) { continue; } // unused vertices in legacy meshes
-         node_to_vertex[id] = i;
-         const Node &node = nodes[id];
-         if (node.p1 == node.p2)
-         {
-            for (int d = 0; d < mesh.SpaceDimension(); d++)
-            {
-               coordinates[3*id + d] = mesh.GetVertex(i)[d];
-            }
-         }
-      }
-
-      const real_t tol = 64*std::numeric_limits<real_t>::epsilon();
-      for (int i = 0; i < global_vertex_node_ids.Size(); i++)
-      {
-         const int id = global_vertex_node_ids[i];
-         if (id < 0) { continue; }
-         const Node &node = nodes[id];
-         if (node.p1 == node.p2) { continue; }
-         const int p1 = node_to_vertex[node.p1];
-         const int p2 = node_to_vertex[node.p2];
-         MFEM_ASSERT(p1 >= 0 && p2 >= 0, "missing parent vertex");
-         for (int d = 0; d < mesh.SpaceDimension(); d++)
-         {
-            const real_t actual = mesh.GetVertex(i)[d];
-            const real_t expected = (1.0 - node.GetScale())*mesh.GetVertex(p1)[d]
-                                    + node.GetScale()*mesh.GetVertex(p2)[d];
-            if (std::abs(actual - expected) >
-                tol*std::max(real_t(1.0), std::max(std::abs(actual),
-                                                   std::abs(expected))))
-            {
-               return false;
-            }
-         }
-      }
-      return true;
-   }
-
-   void SelectPart(int part_id, const Array<int> &partitioning,
-                   const Array<int> &global_leaf_elements,
-                   Array<int> &owned_global_elem_ids)
-   {
-      MFEM_ASSERT(leaf_elements.Size() == partitioning.Size(),
-                  "invalid partitioning size");
-      MFEM_ASSERT(global_leaf_elements.Size() == partitioning.Size(),
-                  "invalid global element mapping");
-
-      Array<int> elem_to_global(elements.Size());
-      elem_to_global = -1;
-      // A legacy mesh retains file element order, while the NCMesh copy uses
-      // tree order. Partitioning and nodal data refer to the source mesh order.
-      for (int i = 0; i < global_leaf_elements.Size(); i++)
-      {
-         const int elem = global_leaf_elements[i];
-         elem_to_global[elem] = i;
-         elements[elem].rank = partitioning[i];
-      }
-
-      MyRank = part_id;
-
-      Array<char> owned_set(leaf_elements.Size());
-      for (int i = 0; i < leaf_elements.Size(); i++)
-      {
-         owned_set[i] = (elements[leaf_elements[i]].rank == part_id);
-      }
-
-      Array<char> ghost_set;
-      FindSetNeighbors(owned_set, nullptr, &ghost_set);
-
-      for (int i = 0; i < leaf_elements.Size(); i++)
-      {
-         if (!owned_set[i] && !ghost_set[i])
-         {
-            elements[leaf_elements[i]].rank = -1;
-         }
-      }
-
-      // Remove branches which contain neither owned nor ghost elements. Just
-      // hiding their leaves leaves their nodes and faces in the hierarchy.
-      // This is a serialization-only operation: unlike ParNCMesh::Prune(), it
-      // does not construct derefinement transforms, so it is also valid for
-      // anisotropic 3D refinement trees.
-      for (int i = 0; i < root_state.Size(); i++)
-      {
-         if (PruneTree(i)) { DerefineElement(i); }
-      }
-      Update();
-
-      owned_global_elem_ids.SetSize(NElements);
-      for (int i = 0; i < NElements; i++)
-      {
-         const int global_id = elem_to_global[leaf_elements[i]];
-         MFEM_ASSERT(global_id >= 0,
-                     "internal error: missing global element mapping");
-         owned_global_elem_ids[i] = global_id;
-      }
-   }
-
-   bool PruneTree(int elem)
-   {
-      Element &el = elements[elem];
-      if (el.IsLeaf()) { return el.rank < 0; }
-
-      bool remove_all = true;
-      bool remove[MaxElemChildren];
-      for (int i = 0; i < MaxElemChildren; i++)
-      {
-         remove[i] = el.child[i] >= 0 && PruneTree(el.child[i]);
-         if (el.child[i] >= 0 && !remove[i]) { remove_all = false; }
-      }
-      if (remove_all) { return true; }
-      for (int i = 0; i < MaxElemChildren; i++)
-      {
-         if (remove[i]) { DerefineElement(el.child[i]); }
-      }
-      return false;
-   }
-
-};
-
 } // namespace
 
 
@@ -15689,46 +15548,104 @@ void MeshPartitioner::PrintPart(int part_id, std::ostream &os) const
    {
       MFEM_VERIFY(mesh.ncmesh, "missing NCMesh.");
 
-      NCMeshPartWriter part_ncmesh(*mesh.ncmesh);
+      NCMesh &source = *mesh.ncmesh;
+      NCMesh part;
+      Array<int> owned_global_elem_ids, part_to_source_node;
+      source.ExtractPart(part_id, partitioning, part, owned_global_elem_ids,
+                         part_to_source_node);
+
       const GridFunction *global_nodes = mesh.GetNodes();
-      std::unique_ptr<FiniteElementCollection> linear_fec;
-      std::unique_ptr<FiniteElementSpace> linear_fes;
-      std::unique_ptr<GridFunction> linear_nodes;
-      if (!global_nodes &&
-          !part_ncmesh.UpdateCoordinates(mesh, mesh.ncmesh->vertex_nodeId))
+      bool have_root_coordinates = !global_nodes && source.coordinates.Size();
+      if (have_root_coordinates)
       {
-         // Root coordinates are absent or cannot describe moved vertices.
-         // Preserve the live linear geometry without modifying the source mesh.
-         linear_fec.reset(new H1_FECollection(1, mesh.Dimension()));
-         linear_fes.reset(new FiniteElementSpace(&mesh, linear_fec.get(),
-                                                 mesh.SpaceDimension()));
-         linear_nodes.reset(new GridFunction(linear_fes.get()));
-         mesh.GetNodes(*linear_nodes);
-         global_nodes = linear_nodes.get();
+         // All ranks must use the same representation of the geometry.
+         // Check whether interpolation from the live root vertices suffices.
+         const real_t tol = 64*std::numeric_limits<real_t>::epsilon();
+         for (int i = 0; i < source.vertex_nodeId.Size() && have_root_coordinates;
+              i++)
+         {
+            const int id = source.vertex_nodeId[i];
+            if (id < 0) { continue; } // unused vertices in legacy meshes
+            const auto &node = source.nodes[id];
+            if (node.p1 == node.p2) { continue; }
+            const int p1 = source.nodes[node.p1].vert_index;
+            const int p2 = source.nodes[node.p2].vert_index;
+            MFEM_ASSERT(p1 >= 0 && p2 >= 0, "missing parent vertex");
+            for (int d = 0; d < mesh.SpaceDimension(); d++)
+            {
+               const real_t actual = mesh.GetVertex(i)[d];
+               const real_t expected = (1.0 - node.GetScale())*mesh.GetVertex(p1)[d]
+                                       + node.GetScale()*mesh.GetVertex(p2)[d];
+               if (std::abs(actual - expected) >
+                   tol*std::max(real_t(1.0), std::max(std::abs(actual),
+                                                    std::abs(expected))))
+               {
+                  have_root_coordinates = false;
+                  break;
+               }
+            }
+         }
       }
-      Array<int> owned_global_elem_ids;
-      part_ncmesh.SelectPart(part_id, partitioning, mesh.ncmesh->leaf_elements,
-                             owned_global_elem_ids);
-      if (global_nodes)
+
+      if (have_root_coordinates)
       {
-         part_ncmesh.MakeTopologyOnly();
+         part.coordinates.SetSize(3*part.CountTopLevelNodes());
+         part.coordinates = 0.0;
+         for (int i = 0; i < part_to_source_node.Size(); i++)
+         {
+            const auto &node = source.nodes[part_to_source_node[i]];
+            if (node.p1 != node.p2) { continue; }
+            const int vertex = node.vert_index;
+            const real_t *coord = vertex >= 0 && vertex < mesh.GetNV() ?
+                                  mesh.GetVertex(vertex) :
+                                  &source.coordinates[3*part_to_source_node[i]];
+            for (int d = 0; d < mesh.SpaceDimension(); d++)
+            {
+               part.coordinates[3*i + d] = coord[d];
+            }
+         }
       }
 
       const bool set_names = mesh.attribute_sets.SetsExist() ||
                              mesh.bdr_attribute_sets.SetsExist();
-      part_ncmesh.Print(os, "", false, set_names);
+      part.Print(os, "", false, set_names);
 
-      if (global_nodes)
+      if (!have_root_coordinates)
       {
-         Mesh part_mesh(part_ncmesh);
-         FiniteElementSpace nodal_fes(&part_mesh,
-                                      global_nodes->FESpace()->FEColl(),
-                                      global_nodes->VectorDim(),
-                                      global_nodes->FESpace()->GetOrdering());
-         std::unique_ptr<GridFunction> local_nodes =
-            ExtractElementwiseGridFunction(owned_global_elem_ids,
-                                           *global_nodes,
-                                           nodal_fes);
+         Mesh part_mesh(part);
+         // For linear meshes with moved vertices, construct only local nodes.
+         H1_FECollection linear_fec(1, mesh.Dimension());
+         const FiniteElementCollection *fec = global_nodes ?
+                                              global_nodes->FESpace()->FEColl() :
+                                              &linear_fec;
+         FiniteElementSpace nodal_fes(&part_mesh, fec,
+                                      global_nodes ? global_nodes->VectorDim() :
+                                      mesh.SpaceDimension(),
+                                      global_nodes ?
+                                      global_nodes->FESpace()->GetOrdering() :
+                                      Ordering::byNODES);
+         std::unique_ptr<GridFunction> local_nodes;
+         if (global_nodes)
+         {
+            local_nodes = ExtractElementwiseGridFunction(owned_global_elem_ids,
+                                                         *global_nodes,
+                                                         nodal_fes);
+         }
+         else
+         {
+            local_nodes.reset(new GridFunction(&nodal_fes));
+            Array<int> vdofs;
+            for (int i = 0; i < part_mesh.GetNV(); i++)
+            {
+               const int id = part_to_source_node[part.vertex_nodeId[i]];
+               const real_t *coord = mesh.GetVertex(source.nodes[id].vert_index);
+               nodal_fes.GetVertexVDofs(i, vdofs);
+               for (int d = 0; d < vdofs.Size(); d++)
+               {
+                  (*local_nodes)[vdofs[d]] = coord[d];
+               }
+            }
+         }
          os << "\n# mesh curvature GridFunction";
          os << "\nnodes\n";
          local_nodes->Save(os);

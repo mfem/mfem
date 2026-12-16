@@ -408,6 +408,48 @@ TEST_CASE("MakeFromSerial preserves moved linear NC geometry",
    check_geometry(distributed);
 }
 
+TEST_CASE("PrintPart compacts pruned NC branches",
+          "[Mesh] [MeshPartitioner] [Parallel]")
+{
+   Mesh mesh = Mesh::MakeCartesian2D(3, 1, Element::QUADRILATERAL,
+                                     false, 1.0, 1.0, false);
+   mesh.SetAttribute(2, 2);
+   mesh.EnsureNCMesh();
+   for (int level = 0; level < 4; level++)
+   {
+      Array<Refinement> refs;
+      for (int i = 0; i < mesh.GetNE(); i++)
+      {
+         Vector center;
+         mesh.GetElementCenter(i, center);
+         if (center[0] < 1.0/3.0) { refs.Append(Refinement(i)); }
+      }
+      mesh.GeneralRefinement(refs);
+   }
+
+   Array<int> partition(mesh.GetNE());
+   for (int i = 0; i < mesh.GetNE(); i++)
+   {
+      partition[i] = mesh.GetAttribute(i) == 2 ? 1 : 0;
+   }
+   MeshPartitioner partitioner(mesh, 2, partition);
+   std::stringstream output;
+   partitioner.PrintPart(1, output);
+
+   // The left tree has no owned or ghost leaves on part 1.
+   // Its root, the middle ghost, and the right owned element are all we need.
+   std::string line;
+   while (std::getline(output, line) && line != "elements") { }
+   int element_slots = 0;
+   output >> element_slots;
+   REQUIRE(element_slots == 3);
+   output.clear();
+   output.seekg(0);
+   Mesh loaded(output, 1, 0);
+   REQUIRE(loaded.GetNE() == 1);
+   REQUIRE(loaded.GetAttribute(0) == 2);
+}
+
 TEST_CASE("MakeFromSerial preserves legacy NC element ownership and geometry",
           "[Mesh] [MeshPartitioner] [Parallel]")
 {
