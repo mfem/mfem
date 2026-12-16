@@ -303,8 +303,6 @@ public:
 
    /// Compute the inverse global interpolation matrix using knots @a u.
    /// Caller gets ownership.
-   /** The underlying matrix is not kept, so only use the returned object to apply
-       the inverse, not to refactor it.*/
    MatrixInverse *GetInverseInterpolationMatrix(const Vector &u) const;
 
    /// Compute the global interpolation matrix using Demko points.
@@ -312,8 +310,6 @@ public:
 
    /// Compute the global inverse interpolation matrix using Demko points.
    /// Caller gets ownership.
-   /** The underlying matrix is not kept, so only use the returned object to apply
-       the inverse, not to refactor it.*/
    MatrixInverse *GetInverseInterpolationMatrix() const;
    ///@}
 

@@ -326,7 +326,6 @@ public:
 class BandMatrixInverse : public MatrixInverse
 {
 private:
-   const BandMatrix *a;
    int bandwidth = -1;
    BandLUFactors * factors = nullptr;
 
@@ -335,13 +334,14 @@ private:
    bool factored = false;
 public:
    /// Default constructor.
-   BandMatrixInverse(bool spd_=false) : a(NULL) { Init(0, 0); }
+   BandMatrixInverse() { Init(0, 0); }
 
-   // Computes factorization of mat and stores its factors.
+   /// Computes factorization of mat and stores its factors.
+   /** Only the factors are stored, @a mat is not needed afterwards.*/
    BandMatrixInverse(const BandMatrix &mat);
 
-   /// Allocates factorization memory, but does not compute factorization
-   BandMatrixInverse(const BandMatrix *mat);
+   /// Same as above.
+   BandMatrixInverse(const BandMatrix *mat) : BandMatrixInverse(*mat) { }
 
    /// Remove the copy constructor and assignement to prevent double frees.
    BandMatrixInverse(const BandMatrixInverse&) = delete;
@@ -353,16 +353,13 @@ public:
    /// Get the size of the inverse matrix
    int Size() const { return Width(); }
 
-   /// Factor the current BandMatrix, *a
-   void Factor();
-
-   /// Factor a new BandMatrix of the same size
+   /// Factor a new BandMatrix
    void Factor(const BandMatrix &mat);
 
    /** @brief Return true if the factorization is available and can be used.
 
-       Returns false if no matrix is provided, if Factor() is not called yet, or
-       if the factorization failed because the matrix is singular. */
+       Returns false if no matrix is provided, or if the factorization failed
+       because the matrix is singular. */
    bool IsFactored() const { return factored; }
 
    /// Set the BandMatrix to be factorized.
@@ -391,9 +388,6 @@ public:
 
    /// Compute the determinant of the original DenseMatrix using the LU factors.
    real_t Det() const override { return factors->Det(width); }
-
-   /// Print the numerical conditioning of the inversion: ||A^{-1} A - I||.
-   void TestInversion();
 
    /// Destroys dense inverse matrix.
    virtual ~BandMatrixInverse();

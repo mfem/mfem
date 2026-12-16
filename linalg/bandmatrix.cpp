@@ -516,44 +516,8 @@ BandMatrixInverse::BandMatrixInverse(const BandMatrix &mat)
    : MatrixInverse(mat)
 {
    MFEM_ASSERT(height == width, "not a square matrix");
-   a = &mat;
-   bandwidth = a->bandwidth;
-   Init(width, bandwidth);
-   Factor();
-}
-
-BandMatrixInverse::BandMatrixInverse(const BandMatrix *mat)
-   : MatrixInverse(*mat)
-{
-   MFEM_ASSERT(height == width, "not a square matrix");
-   a = mat;
-   bandwidth = a->bandwidth;
-   Init(width, bandwidth);
-}
-
-void BandMatrixInverse::Factor()
-{
-   MFEM_ASSERT(a, "DenseMatrix is not given");
-   bandwidth = a->bandwidth;
-   int bw = bandwidth;
-   factors->bw = bw;
-   int ldab = 3*bw + 1;
-#ifdef MFEM_DEBUG
-   for (int i = 0; i < height*ldab; ++i) { factors->data[i] = -0.0; }
-#endif
-   a->HostRead();
-   for (int j = 0; j < height; ++j)
-   {
-      int i_min = std::max(0, j - bw);
-      int i_max = std::min(height - 1, j + bw);
-
-      for (int i = i_min; i <= i_max; ++i)
-      {
-         int band_row = 2*bw + i - j;
-         factors->data[band_row + j * ldab] = a->Elem(i, j);
-      }
-   }
-   factored = factors->Factor(width);
+   Init(width, mat.bandwidth);
+   Factor(mat);
 }
 
 void BandMatrixInverse::Factor(const BandMatrix &mat)
@@ -572,9 +536,26 @@ void BandMatrixInverse::Factor(const BandMatrix &mat)
       factors->ipiv = new int[width];
       own_data = true;
    }
-   a = &mat;
-   bandwidth = a->bandwidth;
-   Factor();
+   bandwidth = mat.bandwidth;
+   int bw = bandwidth;
+   factors->bw = bw;
+   int ldab = 3*bw + 1;
+#ifdef MFEM_DEBUG
+   for (int i = 0; i < height*ldab; ++i) { factors->data[i] = -0.0; }
+#endif
+   mat.HostRead();
+   for (int j = 0; j < height; ++j)
+   {
+      int i_min = std::max(0, j - bw);
+      int i_max = std::min(height - 1, j + bw);
+
+      for (int i = i_min; i <= i_max; ++i)
+      {
+         int band_row = 2*bw + i - j;
+         factors->data[band_row + j * ldab] = mat.Elem(i, j);
+      }
+   }
+   factored = factors->Factor(width);
 }
 
 void BandMatrixInverse::GetInverseMatrix(DenseMatrix &Ainv) const
@@ -624,17 +605,6 @@ void BandMatrixInverse::Mult(DenseMatrix &X) const
 {
    MFEM_VERIFY(factored, "Matrix is not factored, or it is singular.");
    factors->Solve(width, X.Width(), X.HostReadWrite());
-}
-
-void BandMatrixInverse::TestInversion()
-{
-   DenseMatrix C(width);
-   Mult(a->ToDenseMatrix(), C);
-   for (int i = 0; i < width; i++)
-   {
-      C(i,i) -= 1.0;
-   }
-   mfem::out << "size = " << width << ", i_max = " << C.MaxMaxNorm() << std::endl;
 }
 
 BandMatrixInverse::~BandMatrixInverse()
