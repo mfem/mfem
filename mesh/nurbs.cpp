@@ -386,7 +386,7 @@ void KnotVector::ComputeDemko() const
 
       // Find new interpolant and compare with old interpolant
       GetInterpolationMatrix(demko, A_coll);
-      A_coll.Solve(x, anew);
+      A_coll.Solve(x, anew, false); // Suppress warning: matrix has changed
       a -= anew;
       if (a.Norml2() < tol1) { break; }
    }
