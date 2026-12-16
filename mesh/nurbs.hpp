@@ -51,14 +51,16 @@ protected:
    /// Number of elements, defined by distinct knots.
    int NumOfElements;
 
-   /// Stores the demko points
+   /// Stores the Demko points, empty if not computed yet.
    mutable Vector demko;
 
-   /// Compute all the Demko points
-   /** @brief Checks if Demko vector is already defined. If vector has the
-       correct size the computation is skipped, unless @a force is set to true.
-       In that case the computation is done regardless.*/
-   void ComputeDemko(bool force = false) const;
+   /** @brief Compute all the Demko points and store them in #demko.
+
+       The computation is skipped if the points are already stored. Note that
+       changed knots are not detected. Use ClearDemko() to erase the stored
+       points, this forces the computation the next time the points are
+       needed. */
+   void ComputeDemko() const;
 
 public:
    /// Create an empty KnotVector.
@@ -185,6 +187,13 @@ public:
    real_t GetDemko(int i) const;
 
    void GetDemko(Vector &xi) const;
+
+   /** @brief Erase the stored Demko points.
+
+       This forces the points to be recomputed the next time they are needed.
+       This method needs to be called after knots are changed using
+       operator[]. */
+   void ClearDemko() { demko.SetSize(0); }
 
    // The following functions evaluate shape functions, which are B-spline basis
    // functions.
@@ -361,6 +370,8 @@ public:
    ~KnotVector() { }
 
    /// Access function to knot @a i.
+   /** @note Call ClearDemko() after changing a knot, otherwise previously
+       computed Demko points are not updated. */
    real_t &operator[](int i) { return knot(i); }
 
    /// Const access function to knot @a i.

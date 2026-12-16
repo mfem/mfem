@@ -168,6 +168,7 @@ KnotVector &KnotVector::operator=(const KnotVector &kv)
    knot = kv.knot;
    coarse = kv.coarse;
    if (kv.spacing) { spacing = kv.spacing->Clone(); }
+   ClearDemko();
 
    return *this;
 }
@@ -290,9 +291,9 @@ void KnotVector::GetDemko(Vector &xi) const
    xi = demko;
 }
 
-void KnotVector::ComputeDemko(bool force) const
+void KnotVector::ComputeDemko() const
 {
-   if (!force && demko.Size() == GetNCP())
+   if (demko.Size() == GetNCP())
    {
       return;
    }
@@ -625,6 +626,7 @@ void KnotVector::Flip()
    }
 
    if (spacing) { spacing->Flip(); }
+   ClearDemko();
 }
 
 void KnotVector::Print(std::ostream &os) const
