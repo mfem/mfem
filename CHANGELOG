@@ -11,17 +11,6 @@
 Version 4.10.1 (development)
 ============================
 
-Meshing improvements
---------------------
-- Added named element and boundary attribute sets to a new MFEM NC mesh v1.2
-  format.
-  
-- Added serial-to-parallel mesh distribution through ParMesh::MakeFromSerial,
-  including high-order, scaled nonconforming, and named-attribute-set meshes.
-  NURBS meshes are currently not supported.
-
-- Fixed loading curved parallel mesh parts that own no elements.
-
 GPU computing
 -------------
 - Fixed possible crashes in HypreParMatrix::AbsMult() and BooleanMult()
@@ -61,6 +50,15 @@ Discretization improvements
 
 Meshing improvements
 --------------------
+- Added named element and boundary attribute sets to a new MFEM NC mesh v1.2
+  format.
+
+- Added serial-to-parallel mesh distribution through ParMesh::MakeFromSerial,
+  including high-order, scaled nonconforming, and named-attribute-set meshes.
+  NURBS meshes are currently not supported.
+
+- Fixed loading curved parallel mesh parts that own no elements.
+
 - Improved uniform refinement of meshes containing pyramids by supporting
   children with different geometries. Updated finite element space and grid
   transfer operations to handle the resulting pyramid and tetrahedron elements.
@@ -69,6 +67,7 @@ Meshing improvements
   refined on one side only: on parallel meshes, the edges on the unrefined side
   of essential boundaries were not essential, and on serial meshes, those of
   all interior boundaries were.
+
 - Fixed deadlocks and corrupted face neighbor data in
   ParMesh::ExchangeFaceNbrData on 3D parallel non-conforming meshes where only
   some ranks have face neighbors with triangular faces. The face neighbor
