@@ -18,9 +18,9 @@ tol = 1e-4
 def equal(a, b):
 	return abs(a - b) / (abs(a) + abs(b)) < tol
 
-print('Running Regression Testing:')
 parallel = False
 rebase = False
+rebase_all = False
 filenames = []
 argi = 1
 while argi < len(sys.argv):
@@ -28,12 +28,36 @@ while argi < len(sys.argv):
 		parallel = True
 	elif sys.argv[argi] == '-rebase':
 		rebase = True
+	elif sys.argv[argi] == '-y':
+		rebase_all = True
 	else:
 		break
 	argi += 1
 filenames = sys.argv[argi:]
 
+if rebase and rebase_all:
+	# Ask the user whether to overwrite all reference files with the new outputs
+	try:
+		answer = input(f"{bcolors.HEADER}REBASE:{bcolors.RESET} overwrite all non-matching files? [y/N] ")
+	except EOFError:
+		answer = ''
+	answer = answer.strip().lower()
+	if answer in ('y', 'yes'):
+		print(f"{bcolors.WARN}WARNING:{bcolors.RESET} rebasing all non-matching tests!")
+	else:
+		print(f"Keeping the reference files")
+		rebase_all = False
+
+def perform_rebase(filename, output):
+	with open(filename, "w") as f:
+		f.write(output + '\n')
+	print(f"{bcolors.OKGREEN}REBASED:{bcolors.RESET} {filename}")
+
 def confirm_rebase(filename, output):
+	if rebase_all:
+		perform_rebase(filename, output)
+		return True
+
 	# Ask the user whether to overwrite the reference file with the new output
 	while True:
 		try:
@@ -42,9 +66,7 @@ def confirm_rebase(filename, output):
 			answer = ''
 		answer = answer.strip().lower()
 		if answer in ('y', 'yes'):
-			with open(filename, "w") as f:
-				f.write(output + '\n')
-			print(f"{bcolors.OKGREEN}REBASED:{bcolors.RESET} {filename}")
+			perform_rebase(filename, output)
 			return True
 		if answer in ('', 'n', 'no'):
 			print(f"Keeping the reference {filename}")
@@ -62,6 +84,8 @@ if len(filenames) == 0:
 failed = 0
 skipped = 0
 rebased = 0
+
+print('Running Regression Testing:')
 
 for i, filename in enumerate(filenames):
 	# Parsing reference file
