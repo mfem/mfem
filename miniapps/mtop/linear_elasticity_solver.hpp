@@ -130,7 +130,8 @@ public:
    void SetNeedsAssembly(bool needs_assembly = true) const;
 
    /// Assemble the PA operator, constrained system, preconditioner, and CG,
-   /// reusing unchanged LOR meshes, spaces, and hanging-node constraints.
+   /// reusing unchanged LOR meshes, spaces, hanging-node constraints, and local
+   /// forms and matrix storage. Parallel matrices and AMG are rebuilt.
    void Assemble() const;
 
    /// Release solver-owned assembly data and work vectors on all MPI ranks.
@@ -288,6 +289,8 @@ private:
    /// Set every constrained entry of @a vector to zero.
    void ZeroConstrainedDofs(Vector &vector) const;
 
+   void SetBoundaryValues(Vector &vector) const;
+
    /// Apply the forward solve with optional reuse of @a solution as a guess.
    void SolveForward(const Vector &rhs, Vector &solution,
                      bool use_initial_guess) const;
@@ -309,6 +312,7 @@ private:
 
    mutable bool needs_assembly_ = true;
    mutable bool needs_preconditioner_assembly_ = true;
+   mutable bool has_prescribed_displacement_ = false;
    real_t rel_tol_ = 1.0e-12;
    real_t abs_tol_ = 0.0;
    int max_iter_ = 500;

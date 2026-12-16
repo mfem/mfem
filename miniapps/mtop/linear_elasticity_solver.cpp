@@ -18,6 +18,19 @@ namespace mfem
 
 namespace
 {
+class ReusableElasticityIntegrator : public ElasticityIntegrator
+{
+public:
+   using ElasticityIntegrator::ElasticityIntegrator;
+
+   void SetCoefficients(Coefficient &lambda_coefficient,
+                        Coefficient &mu_coefficient)
+   {
+      lambda = &lambda_coefficient;
+      mu = &mu_coefficient;
+   }
+};
+
 /// Apply a fixed auxiliary solver through a vector-ordering permutation.
 class ReorderedFixedPreconditioner : public Solver
 {
@@ -468,24 +481,40 @@ void LinearElasticitySolver::BuildLORDiagonalAMG() const
       lor_disc_.reset(new ParLORDiscretization(*lor_ho_fespace_));
    }
    ParFiniteElementSpace &lor_space = lor_disc_->GetParFESpace();
-   lor_integrator_.reset(new ElasticityIntegrator(*lambda_, *mu_));
+   if (!lor_integrator_)
+   {
+      lor_integrator_.reset(new ReusableElasticityIntegrator(*lambda_, *mu_));
+   }
+   else
+   {
+      auto &integrator =
+         static_cast<ReusableElasticityIntegrator &>(*lor_integrator_);
+      integrator.SetCoefficients(*lambda_, *mu_);
+   }
 
    lor_block_offsets_.SetSize(dim + 1);
    lor_block_offsets_[0] = 0;
    for (int component = 0; component < dim; ++component)
    {
-      lor_forms_.emplace_back(new ParBilinearForm(&lor_space));
-      lor_forms_.back()->SetAssemblyLevel(AssemblyLevel::FULL);
-      lor_forms_.back()->EnableSparseMatrixSorting(Device::IsEnabled());
-      lor_forms_.back()->AddDomainIntegrator(
-         new ElasticityComponentIntegrator(*lor_integrator_, component,
-                                           component));
-      lor_forms_.back()->Assemble();
+      if (component == static_cast<int>(lor_forms_.size()))
+      {
+         lor_forms_.emplace_back(new ParBilinearForm(&lor_space));
+         lor_forms_.back()->SetAssemblyLevel(AssemblyLevel::FULL);
+         lor_forms_.back()->EnableSparseMatrixSorting(Device::IsEnabled());
+         lor_forms_.back()->AddDomainIntegrator(
+            new ElasticityComponentIntegrator(*lor_integrator_, component,
+                                              component));
+      }
+      else
+      {
+         lor_forms_[component]->Update();
+      }
+      lor_forms_[component]->Assemble();
 
       Array<int> marker, block_ess_tdofs;
       BuildComponentBoundaryMarker(component, marker);
       lor_ho_fespace_->GetEssentialTrueDofs(marker, block_ess_tdofs);
-      lor_blocks_.emplace_back(lor_forms_.back()->ParallelAssemble());
+      lor_blocks_.emplace_back(lor_forms_[component]->ParallelAssemble());
       lor_blocks_.back()->EliminateBC(block_ess_tdofs,
                                       Operator::DiagonalPolicy::DIAG_ONE);
 
@@ -587,11 +616,21 @@ void LinearElasticitySolver::BuildLORMonolithicAMG() const
    Array<int> lor_ess_tdofs;
    BuildAuxiliaryEssentialTrueDofs(*high_order_space, lor_ess_tdofs);
 
-   lor_monolithic_form_.reset(new ParBilinearForm(&lor_space));
-   lor_monolithic_form_->AddDomainIntegrator(
-      new ElasticityIntegrator(*lambda_, *mu_));
-   lor_monolithic_form_->Assemble();
-   lor_monolithic_form_->Finalize();
+   if (!lor_monolithic_form_)
+   {
+      lor_monolithic_form_.reset(new ParBilinearForm(&lor_space));
+      lor_monolithic_form_->AddDomainIntegrator(
+         new ReusableElasticityIntegrator(*lambda_, *mu_));
+   }
+   else
+   {
+      lor_monolithic_form_->Update();
+      auto *integrator = static_cast<ReusableElasticityIntegrator *>(
+                           (*lor_monolithic_form_->GetDBFI())[0]);
+      integrator->SetCoefficients(*lambda_, *mu_);
+   }
+   lor_monolithic_form_->Assemble(0);
+   lor_monolithic_form_->Finalize(0);
    lor_monolithic_matrix_.reset(lor_monolithic_form_->ParallelAssemble());
    lor_monolithic_matrix_->EliminateBC(
       lor_ess_tdofs, Operator::DiagonalPolicy::DIAG_ONE);
@@ -639,12 +678,12 @@ void LinearElasticitySolver::ResetPreconditioner(bool discard_lor) const
    amg_fespace_.reset();
    lor_amg_blocks_.clear();
    lor_monolithic_matrix_.reset();
-   lor_monolithic_form_.reset();
    lor_blocks_.clear();
-   lor_forms_.clear();
-   lor_integrator_.reset();
    if (discard_lor)
    {
+      lor_monolithic_form_.reset();
+      lor_forms_.clear();
+      lor_integrator_.reset();
       lor_disc_.reset();
       lor_ho_fespace_.reset();
       lor_mesh_sequence_ = -1;
@@ -729,23 +768,46 @@ void LinearElasticitySolver::BuildBoundaryTrueVector(Vector &values) const
 
 void LinearElasticitySolver::ZeroConstrainedDofs(Vector &vector) const
 {
-   const int *indices = ess_tdofs_.HostRead();
-   real_t *data = vector.HostReadWrite();
-   for (int i = 0; i < ess_tdofs_.Size(); ++i)
+   const int size = ess_tdofs_.Size();
+   if (size == 0) { return; }
+   const int *indices = ess_tdofs_.Read();
+   real_t *data = vector.ReadWrite();
+   mfem::forall(size, [=] MFEM_HOST_DEVICE(int index)
    {
-      data[indices[i]] = 0.0;
+      data[indices[index]] = 0.0;
+   });
+}
+
+void LinearElasticitySolver::SetBoundaryValues(Vector &vector) const
+{
+   if (!has_prescribed_displacement_)
+   {
+      ZeroConstrainedDofs(vector);
+      return;
    }
+   const int size = ess_tdofs_.Size();
+   if (size == 0) { return; }
+   const int *indices = ess_tdofs_.Read();
+   const real_t *boundary = boundary_true_values_.Read();
+   real_t *data = vector.ReadWrite();
+   mfem::forall(size, [=] MFEM_HOST_DEVICE(int index)
+   {
+      const int dof = indices[index];
+      data[dof] = boundary[dof];
+   });
 }
 
 void LinearElasticitySolver::Assemble() const
 {
-   const int local_updates[3] =
+   const int local_updates[4] =
    {
-      needs_assembly_, needs_preconditioner_assembly_, !CanReuseLORStructure()
+      needs_assembly_, needs_preconditioner_assembly_, !CanReuseLORStructure(),
+      !displacement_bcs_.empty() || !vector_displacement_bcs_.empty()
    };
-   int global_updates[3] = {0, 0, 0};
-   MPI_Allreduce(local_updates, global_updates, 3, MPI_INT, MPI_MAX,
+   int global_updates[4] = {0, 0, 0, 0};
+   MPI_Allreduce(local_updates, global_updates, 4, MPI_INT, MPI_MAX,
                  fespace_.GetComm());
+   has_prescribed_displacement_ = global_updates[3] != 0;
    if (!global_updates[0] && !global_updates[1]) { return; }
 
    if (global_updates[0])
@@ -814,31 +876,32 @@ void LinearElasticitySolver::SolveForward(const Vector &rhs,
 {
    MFEM_VERIFY(cg_ != nullptr, "LinearElasticitySolver is not assembled.");
    MFEM_VERIFY(rhs.Size() == Width(), "RHS has incompatible size.");
-   BuildBoundaryTrueVector(boundary_true_values_);
+   solve_rhs_.UseDevice(true);
    solve_rhs_ = rhs;
-   ConstrainedOperator *constrained =
-      dynamic_cast<ConstrainedOperator *>(system_operator_.Ptr());
-   MFEM_VERIFY(constrained != nullptr,
-               "Elasticity system is not a constrained operator.");
-   constrained->EliminateRHS(boundary_true_values_, solve_rhs_);
+   if (has_prescribed_displacement_)
+   {
+      BuildBoundaryTrueVector(boundary_true_values_);
+      ConstrainedOperator *constrained =
+         dynamic_cast<ConstrainedOperator *>(system_operator_.Ptr());
+      MFEM_VERIFY(constrained != nullptr,
+                  "Elasticity system is not a constrained operator.");
+      constrained->EliminateRHS(boundary_true_values_, solve_rhs_);
+   }
+   else
+   {
+      ZeroConstrainedDofs(solve_rhs_);
+   }
 
    solution.SetSize(Height());
+   solution.UseDevice(true);
    if (!use_initial_guess) { solution = 0.0; }
-   const int *indices = ess_tdofs_.HostRead();
-   const real_t *boundary = boundary_true_values_.HostRead();
-   real_t *data = solution.HostReadWrite();
-   for (int i = 0; i < ess_tdofs_.Size(); ++i)
+   if (use_initial_guess || has_prescribed_displacement_)
    {
-      data[indices[i]] = boundary[indices[i]];
+      SetBoundaryValues(solution);
    }
    cg_->iterative_mode = use_initial_guess;
    cg_->Mult(solve_rhs_, solution);
-   indices = ess_tdofs_.HostRead();
-   data = solution.HostReadWrite();
-   for (int i = 0; i < ess_tdofs_.Size(); ++i)
-   {
-      data[indices[i]] = boundary[indices[i]];
-   }
+   SetBoundaryValues(solution);
 }
 
 void LinearElasticitySolver::MultTranspose(const Vector &rhs,
@@ -853,6 +916,7 @@ void LinearElasticitySolver::MultTransposeAssembled(
 {
    MFEM_VERIFY(cg_ != nullptr, "LinearElasticitySolver is not assembled.");
    MFEM_VERIFY(rhs.Size() == Height(), "Adjoint RHS has incompatible size.");
+   solve_rhs_.UseDevice(true);
    solve_rhs_ = rhs;
    ZeroConstrainedDofs(solve_rhs_);
    solution.SetSize(Width());
