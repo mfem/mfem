@@ -894,7 +894,8 @@ public:
    void Mult(const DenseMatrix &B, DenseMatrix &X) const;
 
    /// Multiply the inverse matrix by another matrix: X <- A^{-1} X.
-   void Mult(DenseMatrix &X) const {factors->Solve(width, X.Width(), X.Data());}
+   void Mult(DenseMatrix &X) const
+   { factors->Solve(width, X.Width(), X.HostReadWrite()); }
 
    using Operator::Mult;
 

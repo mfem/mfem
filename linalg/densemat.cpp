@@ -4066,7 +4066,7 @@ DenseMatrixInverse::DenseMatrixInverse(const DenseMatrix *mat, bool spd_)
 void DenseMatrixInverse::Factor()
 {
    MFEM_ASSERT(a, "DenseMatrix is not given");
-   const real_t *adata = a->data;
+   const real_t *adata = a->HostRead();
    const int s = width*width;
    for (int i = 0; i < s; i++)
    {
@@ -4078,7 +4078,7 @@ void DenseMatrixInverse::Factor()
 void DenseMatrixInverse::GetInverseMatrix(DenseMatrix &Ainv) const
 {
    Ainv.SetSize(width);
-   factors->GetInverseMatrix(width,Ainv.Data());
+   factors->GetInverseMatrix(width,Ainv.HostWrite());
 }
 
 void DenseMatrixInverse::Factor(const DenseMatrix &mat)
@@ -4121,13 +4121,13 @@ void DenseMatrixInverse::Mult(const real_t *x, real_t *y) const
 void DenseMatrixInverse::Mult(const Vector &x, Vector &y) const
 {
    y = x;
-   factors->Solve(width, 1, y.GetData());
+   factors->Solve(width, 1, y.HostReadWrite());
 }
 
 void DenseMatrixInverse::Mult(const DenseMatrix &B, DenseMatrix &X) const
 {
    X = B;
-   factors->Solve(width, X.Width(), X.Data());
+   Mult(X);
 }
 
 void DenseMatrixInverse::TestInversion()
