@@ -336,11 +336,6 @@ static MFEM_HOST_DEVICE int DofToVDof(const int dof, const int c,
    return byvdim ? dof*vdim + c : c*ndofs + dof;
 }
 
-static MFEM_HOST_DEVICE int SignedIndexAbs(const int i)
-{
-   return (i >= 0) ? i : -1 - i;
-}
-
 static MFEM_HOST_DEVICE int SignedIndexSign(const int i)
 {
    return (i >= 0) ? 1 : -1;
@@ -459,7 +454,7 @@ static int FillEntityI(const EntityDofMap &test, const EntityDofMap &trial,
       const int test_c = it/test_elt_dofs;
 
       const int i_gm = e*test_elt_dofs + i;
-      const int i_dof = SignedIndexAbs(test_gather_map[i_gm]);
+      const int i_dof = UnsignIndex(test_gather_map[i_gm]);
       const int i_L = DofToVDof(i_dof, test_c, test_all_dofs, test_vd,
                                 test_byvdim);
       const int i_offset = test_offsets[i_dof];
@@ -469,7 +464,7 @@ static int FillEntityI(const EntityDofMap &test, const EntityDofMap &trial,
       int *i_elts = &d_test_elts[i_offset];
       for (int e_i = 0; e_i < i_nbElts; ++e_i)
       {
-         const int i_loc = SignedIndexAbs(test_indices[i_offset+e_i]);
+         const int i_loc = UnsignIndex(test_indices[i_offset+e_i]);
          i_elts[e_i] = i_loc/test_elt_dofs;
       }
       for (int trial_c = 0; trial_c < trial_vd; ++trial_c)
@@ -478,7 +473,7 @@ static int FillEntityI(const EntityDofMap &test, const EntityDofMap &trial,
          for (int j = 0; j < trial_elt_dofs; j++)
          {
             const int j_gm = e*trial_elt_dofs + j;
-            const int j_dof = SignedIndexAbs(trial_gather_map[j_gm]);
+            const int j_dof = UnsignIndex(trial_gather_map[j_gm]);
             const int j_offset = trial_offsets[j_dof];
             const int j_next_offset = trial_offsets[j_dof+1];
             const int j_nbElts = j_next_offset - j_offset;
@@ -491,7 +486,7 @@ static int FillEntityI(const EntityDofMap &test, const EntityDofMap &trial,
                int *j_elts = &d_trial_elts[j_offset];
                for (int e_j = 0; e_j < j_nbElts; ++e_j)
                {
-                  const int j_loc = SignedIndexAbs(trial_indices[j_offset+e_j]);
+                  const int j_loc = UnsignIndex(trial_indices[j_offset+e_j]);
                   j_elts[e_j] = j_loc/trial_elt_dofs;
                }
                const int min_e = GetMinElt(i_elts, i_nbElts,
@@ -656,7 +651,7 @@ static void FillEntityJAndData(const Vector &ea_data, const EntityDofMap &test,
 
       const int i_gm = e*test_elt_dofs + i;
       const int i_gm_s = test_gather_map[i_gm];
-      const int i_dof = SignedIndexAbs(i_gm_s);
+      const int i_dof = UnsignIndex(i_gm_s);
       const int i_sgn = SignedIndexSign(i_gm_s);
       const int i_L = DofToVDof(i_dof, test_c, test_all_dofs, test_vd,
                                 test_byvdim);
@@ -670,7 +665,7 @@ static void FillEntityJAndData(const Vector &ea_data, const EntityDofMap &test,
       for (int e_i = 0; e_i < i_nbElts; ++e_i)
       {
          const int i_idx_s = test_indices[i_offset+e_i];
-         const int i_idx = SignedIndexAbs(i_idx_s);
+         const int i_idx = UnsignIndex(i_idx_s);
          i_elts[e_i] = i_idx/test_elt_dofs;
          i_B[e_i] = i_idx%test_elt_dofs;
          i_sgns[e_i] = SignedIndexSign(i_idx_s);
@@ -681,7 +676,7 @@ static void FillEntityJAndData(const Vector &ea_data, const EntityDofMap &test,
          {
             const int j_gm = e*trial_elt_dofs + j;
             const int j_gm_s = trial_gather_map[j_gm];
-            const int j_dof = SignedIndexAbs(j_gm_s);
+            const int j_dof = UnsignIndex(j_gm_s);
             const int j_sgn = SignedIndexSign(j_gm_s);
             const int j_L = DofToVDof(j_dof, trial_c, trial_all_dofs,
                                       trial_vd, trial_byvdim);
@@ -702,7 +697,7 @@ static void FillEntityJAndData(const Vector &ea_data, const EntityDofMap &test,
                for (int e_j = 0; e_j < j_nbElts; ++e_j)
                {
                   const int j_idx_s = trial_indices[j_offset+e_j];
-                  const int j_idx = SignedIndexAbs(j_idx_s);
+                  const int j_idx = UnsignIndex(j_idx_s);
                   j_elts[e_j] = j_idx/trial_elt_dofs;
                   j_B[e_j] = j_idx%trial_elt_dofs;
                   j_sgns[e_j] = SignedIndexSign(j_idx_s);
