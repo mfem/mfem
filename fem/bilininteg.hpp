@@ -2013,7 +2013,7 @@ private:
    Vector pa_data;
    const DofToQuad *mapsO;         ///< Not owned. Test DOF-to-quad map, open.
    const DofToQuad *mapsC;         ///< Not owned. Test DOF-to-quad map, closed.
-   const DofToQuad *mapsTrialC;    ///< Not owned. Trial closed map.
+   const DofToQuad *mapsTrialC;    ///< Not owned. Trial DOF-to-quad map, closed.
    const GeometricFactors *geom;   ///< Not owned
    int dim, ne, dofs1D, quad1D;
    int op_entries;
@@ -2072,12 +2072,13 @@ protected:
 private:
    // PA extension
    Vector pa_data;
-   const DofToQuad *mapsO;         ///< Not owned. DOF-to-quad map, open.
-   const DofToQuad *mapsC;         ///< Not owned. DOF-to-quad map, closed.
-   const DofToQuad *mapsOtest;     ///< Not owned. DOF-to-quad map, open.
-   const DofToQuad *mapsCtest;     ///< Not owned. DOF-to-quad map, closed.
+   const DofToQuad *mapsO;         ///< Not owned. Trial DOF-to-quad map, open.
+   const DofToQuad *mapsC;         ///< Not owned. Trial DOF-to-quad map, closed.
+   const DofToQuad *mapsOtest;     ///< Not owned. Test DOF-to-quad map, open.
+   const DofToQuad *mapsCtest;     ///< Not owned. Test DOF-to-quad map, closed.
    const GeometricFactors *geom;   ///< Not owned
    int dim, ne, dofs1D, dofs1Dtest,quad1D, testType, trialType, coeffDim;
+   bool same_basis = false;
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (Q u, \mathrm{curl}(v))$ in 3D and
@@ -2134,7 +2135,7 @@ private:
    const DofToQuad *mapsO;         ///< Not owned. Test DOF-to-quad map, open.
    const DofToQuad *mapsC;         ///< Not owned. Test DOF-to-quad map, closed.
    const DofToQuad *mapsTrialO;    ///< Not owned. Trial DOF-to-quad map, open.
-   const DofToQuad *mapsTrialC;    ///< Not owned. Trial closed map.
+   const DofToQuad *mapsTrialC;    ///< Not owned. Trial DOF-to-quad map, closed.
    const GeometricFactors *geom;   ///< Not owned
    int dim, ne, dofs1D, dofs1Dtrial, quad1D, testType, trialType, coeffDim;
    bool same_basis = false;

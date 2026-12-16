@@ -1193,6 +1193,8 @@ void MixedVectorCurlIntegrator::AssemblePA(const FiniteElementSpace &trial_fes,
    dofs1D = mapsC->ndof;
    quad1D = mapsC->nqpt;
    dofs1Dtest = mapsCtest->ndof;
+   same_basis = (&trial_el->GetBasis1D() == &test_el->GetBasis1D() &&
+                 &trial_el->GetOpenBasis1D() == &test_el->GetOpenBasis1D());
 
    MFEM_VERIFY(dofs1D == mapsO->ndof + 1 && quad1D == mapsO->nqpt, "");
 
@@ -1255,34 +1257,35 @@ void MixedVectorCurlIntegrator::AddMultPA(const Vector &x, Vector &y) const
             case 0x23:
                return internal::SmemPAHcurlL2Apply3D<2,3>(
                          dofs1D, quad1D, ndata, ne,
-                         mapsO->B, mapsC->B, mapsC->G,
-                         pa_data, x, y);
+                         mapsO->B, mapsC->B, mapsOtest->Bt, mapsCtest->Bt,
+                         mapsC->G, !same_basis, pa_data, x, y);
             case 0x34:
                return internal::SmemPAHcurlL2Apply3D<3,4>(
                          dofs1D, quad1D, ndata, ne,
-                         mapsO->B, mapsC->B, mapsC->G,
-                         pa_data, x, y);
+                         mapsO->B, mapsC->B, mapsOtest->Bt, mapsCtest->Bt,
+                         mapsC->G, !same_basis, pa_data, x, y);
             case 0x45:
                return internal::SmemPAHcurlL2Apply3D<4,5>(
                          dofs1D, quad1D, ndata, ne,
-                         mapsO->B, mapsC->B, mapsC->G,
-                         pa_data, x, y);
+                         mapsO->B, mapsC->B, mapsOtest->Bt, mapsCtest->Bt,
+                         mapsC->G, !same_basis, pa_data, x, y);
             case 0x56:
                return internal::SmemPAHcurlL2Apply3D<5,6>(
                          dofs1D, quad1D, ndata, ne,
-                         mapsO->B, mapsC->B, mapsC->G,
-                         pa_data, x, y);
+                         mapsO->B, mapsC->B, mapsOtest->Bt, mapsCtest->Bt,
+                         mapsC->G, !same_basis, pa_data, x, y);
             default:
                return internal::SmemPAHcurlL2Apply3D(
                          dofs1D, quad1D, ndata, ne,
-                         mapsO->B, mapsC->B, mapsC->G,
-                         pa_data, x, y);
+                         mapsO->B, mapsC->B, mapsOtest->Bt, mapsCtest->Bt,
+                         mapsC->G, !same_basis, pa_data, x, y);
          }
       }
       else
       {
          internal::PAHcurlL2Apply3D(dofs1D, quad1D, ndata, ne, mapsO->B, mapsC->B,
-                                    mapsO->Bt, mapsC->Bt, mapsC->G, pa_data, x, y);
+                                    mapsOtest->Bt, mapsCtest->Bt, mapsC->G,
+                                    pa_data, x, y);
       }
    }
    else if (testType == mfem::FiniteElement::DIV &&
@@ -1304,9 +1307,10 @@ void MixedVectorCurlIntegrator::AddMultTransposePA(const Vector &x,
    if (testType == mfem::FiniteElement::DIV &&
        trialType == mfem::FiniteElement::CURL && dim == 3)
    {
-      internal::PAHcurlHdivApplyTranspose3D(dofs1D, dofs1Dtest, quad1D, ne, mapsO->B,
-                                            mapsC->B, mapsOtest->Bt, mapsCtest->Bt,
-                                            mapsC->Gt, pa_data, x, y);
+      internal::PAHcurlHdivApplyTranspose3D(dofs1D, dofs1Dtest, quad1D, ne,
+                                            mapsOtest->B, mapsCtest->B,
+                                            mapsO->Bt, mapsC->Bt, mapsC->Gt,
+                                            pa_data, x, y);
    }
    else
    {

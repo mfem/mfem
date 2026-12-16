@@ -2351,13 +2351,15 @@ inline void PAHcurlL2Apply3D(const int d1d,
 }
 
 // Shared memory PA H(curl)-L2 Apply 3D kernel
-template<int T_D1D = 0, int T_Q1D = 0>
+template<int T_D1D, int T_Q1D, bool MIXED_BASIS>
 inline void SmemPAHcurlL2Apply3D(const int d1d,
                                  const int q1d,
                                  const int coeffDim,
                                  const int NE,
                                  const Array<real_t> &bo,
                                  const Array<real_t> &bc,
+                                 const Array<real_t> &bot,
+                                 const Array<real_t> &bct,
                                  const Array<real_t> &gc,
                                  const Vector &pa_data,
                                  const Vector &x,
@@ -2372,6 +2374,8 @@ inline void SmemPAHcurlL2Apply3D(const int d1d,
 
    auto Bo = Reshape(bo.Read(), Q1D, D1D-1);
    auto Bc = Reshape(bc.Read(), Q1D, D1D);
+   auto Bot = Reshape(MIXED_BASIS ? bot.Read() : nullptr, D1D-1, Q1D);
+   auto Bct = Reshape(MIXED_BASIS ? bct.Read() : nullptr, D1D, Q1D);
    auto Gc = Reshape(gc.Read(), Q1D, D1D);
    auto op = Reshape(pa_data.Read(), coeffDim, Q1D, Q1D, Q1D, NE);
    auto X = Reshape(x.Read(), 3*(D1D-1)*D1D*D1D, NE);
@@ -2580,8 +2584,9 @@ inline void SmemPAHcurlL2Apply3D(const int d1d,
 
          MFEM_FOREACH_THREAD(dz,z,D1D)
          {
-            const real_t wcz = sBc[dz][qz];
-            const real_t wz = (dz < D1D-1) ? sBo[dz][qz] : 0.0;
+            const real_t wcz = MIXED_BASIS ? Bct(dz,qz) : sBc[dz][qz];
+            const real_t wz = (dz < D1D-1) ?
+                              (MIXED_BASIS ? Bot(dz,qz) : sBo[dz][qz]) : 0.0;
 
             MFEM_FOREACH_THREAD(dy,y,D1D)
             {
@@ -2589,8 +2594,10 @@ inline void SmemPAHcurlL2Apply3D(const int d1d,
                {
                   for (int qy = 0; qy < Q1D; ++qy)
                   {
-                     const real_t wcy = sBc[dy][qy];
-                     const real_t wy = (dy < D1D-1) ? sBo[dy][qy] : 0.0;
+                     const real_t wcy = MIXED_BASIS ? Bct(dy,qy) : sBc[dy][qy];
+                     const real_t wy = (dy < D1D-1) ?
+                                       (MIXED_BASIS ? Bot(dy,qy) : sBo[dy][qy]) :
+                                       0.0;
 
                      for (int qx = 0; qx < Q1D; ++qx)
                      {
@@ -2617,11 +2624,13 @@ inline void SmemPAHcurlL2Apply3D(const int d1d,
                            c3 = (O31*curl[qy][qx][0])+(O32*curl[qy][qx][1])+(O33*curl[qy][qx][2]);
                         }
 
-                        const real_t wcx = sBc[dx][qx];
+                        const real_t wcx =
+                           MIXED_BASIS ? Bct(dx,qx) : sBc[dx][qx];
 
                         if (dx < D1D-1)
                         {
-                           const real_t wx = sBo[dx][qx];
+                           const real_t wx =
+                              MIXED_BASIS ? Bot(dx,qx) : sBo[dx][qx];
                            dxyz1 += c1 * wx * wcy * wcz;
                         }
 
@@ -2665,6 +2674,30 @@ inline void SmemPAHcurlL2Apply3D(const int d1d,
    };
 
    ForallWrap<3>(true, NE, device_kernel, host_kernel, Q1D, Q1D, Q1D);
+}
+
+template<int T_D1D = 0, int T_Q1D = 0>
+inline void SmemPAHcurlL2Apply3D(const int d1d,
+                                 const int q1d,
+                                 const int coeffDim,
+                                 const int NE,
+                                 const Array<real_t> &bo,
+                                 const Array<real_t> &bc,
+                                 const Array<real_t> &bot,
+                                 const Array<real_t> &bct,
+                                 const Array<real_t> &gc,
+                                 const bool mixed_basis,
+                                 const Vector &pa_data,
+                                 const Vector &x,
+                                 Vector &y)
+{
+   if (mixed_basis)
+   {
+      return SmemPAHcurlL2Apply3D<T_D1D, T_Q1D, true>(
+                d1d, q1d, coeffDim, NE, bo, bc, bot, bct, gc, pa_data, x, y);
+   }
+   SmemPAHcurlL2Apply3D<T_D1D, T_Q1D, false>(
+      d1d, q1d, coeffDim, NE, bo, bc, bot, bct, gc, pa_data, x, y);
 }
 
 // PA H(curl)-L2 Apply Transpose 3D kernel

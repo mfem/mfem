@@ -226,4 +226,54 @@ TEST_CASE("MixedVectorWeakCurl PA preserves Hdiv trial basis",
    CHECK(error.transpose_error <= 1e-11);
 }
 
+TEST_CASE("MixedVectorCurl PA preserves the test basis",
+          "[MixedVectorCurlIntegrator][PartialAssembly][GPU]")
+{
+   const int closed = GENERATE(BasisType::GaussLobatto, BasisType::ClosedUniform);
+   const int open = GENERATE(BasisType::GaussLegendre, BasisType::OpenUniform);
+   // Exercise both the generic and specialized (D1D = 4, Q1D = 5) GPU paths.
+   const int ir_order = GENERATE(6, 8);
+   CAPTURE(closed, open, ir_order);
+
+   Mesh mesh = Mesh::MakeCartesian3D(1, 1, 1, Element::HEXAHEDRON);
+   ND_FECollection trial_fec(3, 3);
+   FiniteElementSpace trial_fes(&mesh, &trial_fec);
+   const IntegrationRule &ir = IntRules.Get(Geometry::CUBE, ir_order);
+   ConstantCoefficient coeff(1.0);
+
+   auto compare = [&](const FiniteElementCollection &test_fec, bool transpose)
+   {
+      FiniteElementSpace test_fes(&mesh, &test_fec);
+      MixedBilinearForm fa(&trial_fes, &test_fes), pa(&trial_fes, &test_fes);
+      pa.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+      for (auto *form : {&fa, &pa})
+      {
+         auto *integ = new MixedVectorCurlIntegrator(coeff);
+         integ->SetIntRule(&ir);
+         form->AddDomainIntegrator(integ);
+         form->Assemble();
+      }
+      Vector x(trial_fes.GetVSize());
+      x.Randomize(1234);
+      Vector y_fa(test_fes.GetVSize()), y_pa(test_fes.GetVSize());
+      fa.Mult(x, y_fa);
+      pa.Mult(x, y_pa);
+      CHECK(y_pa.CheckFinite() == 0);
+      CHECK(maxAbsDifference(y_fa, y_pa) <= 1e-11);
+      if (transpose)
+      {
+         Vector z(test_fes.GetVSize());
+         z.Randomize(5678);
+         Vector xt_fa(trial_fes.GetVSize()), xt_pa(trial_fes.GetVSize());
+         fa.MultTranspose(z, xt_fa);
+         pa.MultTranspose(z, xt_pa);
+         CHECK(xt_pa.CheckFinite() == 0);
+         CHECK(maxAbsDifference(xt_fa, xt_pa) <= 1e-11);
+      }
+   };
+
+   SECTION("ND to ND") { compare(ND_FECollection(3, 3, closed, open), false); }
+   SECTION("ND to RT") { compare(RT_FECollection(2, 3, closed, open), true); }
+}
+
 } // namespace mixed_pa_basis
