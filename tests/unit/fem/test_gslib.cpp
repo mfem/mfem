@@ -19,6 +19,22 @@ using namespace mfem;
 namespace gslib_test
 {
 
+// In MPI builds, FindPointsGSLIB initializes MPI, so the GSLIB tests are
+// tagged [Parallel].
+#ifdef MFEM_USE_MPI
+#define GSLIB_TEST_TAG "[Parallel]"
+#else
+#define GSLIB_TEST_TAG ""
+#endif
+
+int WorldSize()
+{
+#ifdef MFEM_USE_MPI
+   if (Mpi::IsInitialized()) { return Mpi::WorldSize(); }
+#endif
+   return 1;
+}
+
 int func_order;
 
 // Scalar function to project
@@ -197,8 +213,10 @@ void GetSurfaceBoundaryPoints(Mesh &mesh, const int npt_per_el,
    }
 }
 
-TEST_CASE("GSLIBInterpolate", "[GSLIBInterpolate][GSLIB]")
+TEST_CASE("GSLIBInterpolate", "[GSLIBInterpolate][GSLIB]" GSLIB_TEST_TAG)
 {
+   if (WorldSize() != 1) { return; }
+
    auto space               = GENERATE(Space::H1, Space::L2);
    auto simplex             = GENERATE(true, false);
    int dim                  = GENERATE(2, 3);
@@ -351,8 +369,11 @@ TEST_CASE("GSLIBInterpolate", "[GSLIBInterpolate][GSLIB]")
    delete c_fec;
 }
 
-TEST_CASE("GSLIBSurfInterpolate", "[GSLIBSurfInterpolate][GSLIB]")
+TEST_CASE("GSLIBSurfInterpolate",
+          "[GSLIBSurfInterpolate][GSLIB]" GSLIB_TEST_TAG)
 {
+   if (WorldSize() != 1) { return; }
+
    auto surface_mesh_type   = GENERATE(SurfaceMeshType::Segment2D,
                                        SurfaceMeshType::Segment3D,
                                        SurfaceMeshType::Quad3D,
@@ -441,8 +462,10 @@ TEST_CASE("GSLIBSurfInterpolate", "[GSLIBSurfInterpolate][GSLIB]")
 // element faces and interior, and finally checks to see if these points are
 // correctly detected at element boundary or not.
 TEST_CASE("GSLIBFindAtElementBoundary",
-          "[GSLIBFindAtElementBoundary][GSLIB]")
+          "[GSLIBFindAtElementBoundary][GSLIB]" GSLIB_TEST_TAG)
 {
+   if (WorldSize() != 1) { return; }
+
    int dim  = GENERATE(2, 3);
    CAPTURE(dim);
    int nex = 4;
@@ -545,8 +568,10 @@ TEST_CASE("GSLIBFindAtElementBoundary",
 }
 
 TEST_CASE("GSLIBSurfFindAtElementBoundary",
-          "[GSLIBSurfFindAtElementBoundary][GSLIB]")
+          "[GSLIBSurfFindAtElementBoundary][GSLIB]" GSLIB_TEST_TAG)
 {
+   if (WorldSize() != 1) { return; }
+
    auto surface_mesh_type = GENERATE(SurfaceMeshType::Segment2D,
                                      SurfaceMeshType::Segment3D,
                                      SurfaceMeshType::Quad3D,
@@ -582,8 +607,11 @@ TEST_CASE("GSLIBSurfFindAtElementBoundary",
    }
 }
 
-TEST_CASE("GSLIBSurfAABBExpansion", "[GSLIBSurfAABBExpansion][GSLIB]")
+TEST_CASE("GSLIBSurfAABBExpansion",
+          "[GSLIBSurfAABBExpansion][GSLIB]" GSLIB_TEST_TAG)
 {
+   if (WorldSize() != 1) { return; }
+
    auto surface_mesh_type = GENERATE(SurfaceMeshType::Segment2D,
                                      SurfaceMeshType::Segment3D,
                                      SurfaceMeshType::Quad3D,
@@ -633,8 +661,10 @@ TEST_CASE("GSLIBSurfAABBExpansion", "[GSLIBSurfAABBExpansion][GSLIB]")
 // Generate a 4x4 Quad/Hex Mesh and interpolate point in the center of domain
 // at element boundary. This tests L2 projection with and without averaging.
 TEST_CASE("GSLIBInterpolateL2ElementBoundary",
-          "[GSLIBInterpolateL2ElementBoundary][GSLIB]")
+          "[GSLIBInterpolateL2ElementBoundary][GSLIB]" GSLIB_TEST_TAG)
 {
+   if (WorldSize() != 1) { return; }
+
    int dim  = GENERATE(2, 3);
    CAPTURE(dim);
 
