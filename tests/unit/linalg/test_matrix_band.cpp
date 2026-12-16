@@ -166,6 +166,21 @@ TEST_CASE("Approximate inverse of BandMatrix", "[BandMatrix]")
                   <<"/"<<std::setw(3)<<bandwidth
                   <<" : "<<diff.FNorm()<<std::endl;
          REQUIRE(diff.FNorm() <tol);
+
+         // Specify the bandwidth found above, should achieve the tolerance
+         const int bw = ainv.GetBandWidth();
+         BandMatrix ainv_bw(bm);
+         ainv_bw.Invert(tol, bw);
+         REQUIRE(ainv_bw.GetBandWidth() == bw);
+         mfem::Mult(ainv_bw, bm, ans);
+         Add(ans, I, -1.0, diff);
+         REQUIRE(diff.FNorm() < tol);
+
+#ifdef MFEM_USE_EXCEPTIONS
+         // A smaller bandwidth should not achieve the tolerance
+         BandMatrix ainv_small(bm);
+         REQUIRE_THROWS(ainv_small.Invert(tol, bw - 1));
+#endif
       }
    }
 
