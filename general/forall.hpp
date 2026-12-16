@@ -709,127 +709,6 @@ void RajaSeqWrap(const int N, HBODY &&h_body)
 }
 
 
-#if defined(MFEM_USE_ENZYME) && defined(MFEM_USE_CUDA_OR_HIP_LANG)
-/// \cond DO_NOT_DOCUMENT
-template <typename BODY> struct DerivativeKernelWrapperStruct
-{
-   MFEM_DEVICE static void Wrap1DEnzymeBody(BODY *body, const int k)
-   {
-      (*body)(k);
-   }
-
-   __global__ static void FwdLaunch(const int N, BODY body, BODY d_body)
-   {
-#if defined(MFEM_USE_CUDA) && defined(__CUDACC__)
-      const int k = blockDim.x * blockIdx.x + threadIdx.x;
-#else
-      const int k = hipBlockDim_x * hipBlockIdx_x + hipThreadIdx_x;
-#endif
-      if (k >= N)
-      {
-         return;
-      }
-
-      __enzyme_fwddiff<void>(
-         (void*)Wrap1DEnzymeBody, enzyme_dup,
-         (void*)&body, (void*)&d_body, enzyme_const, k, enzyme_runtime_activity);
-   }
-
-   __global__ static void Launch(const int N, BODY body)
-   {
-#if defined(MFEM_USE_CUDA) && defined(__CUDACC__)
-      const int k = blockDim.x * blockIdx.x + threadIdx.x;
-#else
-      const int k = hipBlockDim_x * hipBlockIdx_x + hipThreadIdx_x;
-#endif
-      if (k >= N)
-      {
-         return;
-      }
-      body(k);
-   }
-};
-
-template <const int BLCK, typename DBODY> struct GpuWrap1DStruct
-{
-#if defined(MFEM_USE_CUDA) && defined(__CUDACC__)
-   static constexpr int ACTUAL_BLCK = BLCK == 0 ? MFEM_CUDA_BLOCKS : BLCK;
-#else
-   static constexpr int ACTUAL_BLCK = BLCK == 0 ? MFEM_HIP_BLOCKS : BLCK;
-#endif
-
-   static void __attribute__((always_inline)) Call(const int N, DBODY *body)
-   {
-      if (N == 0)
-      {
-         return;
-      }
-      const int GRID = (N + ACTUAL_BLCK - 1) / ACTUAL_BLCK;
-      DerivativeKernelWrapperStruct<DBODY>::Launch<<<GRID, ACTUAL_BLCK>>>(N, *body);
-#if defined(MFEM_USE_CUDA) && defined(__CUDACC__)
-      MFEM_GPU_CHECK(cudaGetLastError());
-#else
-      MFEM_GPU_CHECK(hipGetLastError());
-#endif
-   }
-
-   static void __attribute__((always_inline)) FwdCall(const int N, int dN,
-                                                      DBODY *body,
-                                                      DBODY *d_body)
-   {
-      MFEM_CONTRACT_VAR(dN);
-      if (N == 0)
-      {
-         return;
-      }
-      const int GRID = (N + ACTUAL_BLCK - 1) / ACTUAL_BLCK;
-      DerivativeKernelWrapperStruct<DBODY>::FwdLaunch<<<GRID, ACTUAL_BLCK>>>(
-         N, *body, *d_body);
-#if defined(MFEM_USE_CUDA) && defined(__CUDACC__)
-      MFEM_GPU_CHECK(cudaGetLastError());
-#else
-      MFEM_GPU_CHECK(hipGetLastError());
-#endif
-   }
-
-   inline static void *__enzyme_register_derivative_GpuWrap1D[2] =
-   {
-      (void *)&Call, (void *)&FwdCall
-   };
-};
-
-template <const int BLCK, typename DBODY>
-void __attribute__((always_inline)) GpuWrap1DWithEnzyme(const int N,
-                                                        DBODY &&d_body)
-{
-   // TODO
-#if defined(MFEM_USE_RAJA) && defined(RAJA_ENABLE_CUDA) && defined(__CUDACC__)
-   if (Device::Allows(Backend::RAJA_CUDA))
-   {
-      MFEM_ABORT("Enzyme forall does not support Backend::RAJA_CUDA.");
-   }
-#endif
-
-#if defined(MFEM_USE_RAJA) && defined(RAJA_ENABLE_HIP) && defined(__HIP__)
-   if (Device::Allows(Backend::RAJA_HIP))
-   {
-      MFEM_ABORT("Enzyme forall does not support Backend::RAJA_HIP.");
-   }
-#endif
-
-   using DBODY_BASE = std::remove_reference_t<DBODY>;
-   // Taking the address forces instantiation/emission of the registration
-   // global for this lambda type so Enzyme can find the custom
-   // derivative before trying to differentiate the GPU runtime launch
-   // inside it.
-   [[maybe_unused]] auto *enzyme_registration =
-      &GpuWrap1DStruct<BLCK, DBODY_BASE>::__enzyme_register_derivative_GpuWrap1D;
-   MFEM_CONTRACT_VAR(enzyme_registration);
-   GpuWrap1DStruct<BLCK, DBODY_BASE>::Call(N, &d_body);
-}
-/// \endcond
-#endif
-
 /// CUDA backend
 #if defined(MFEM_USE_CUDA) && defined(__CUDACC__)
 
@@ -1156,9 +1035,99 @@ struct HipWrap<3, MAX_THREADS_PER_BLOCK>
 #endif // defined(MFEM_USE_HIP) && defined(__HIP__)
 
 
+#if defined(MFEM_USE_ENZYME) && defined(MFEM_USE_CUDA_OR_HIP_LANG)
+/// \cond DO_NOT_DOCUMENT
+template <typename BODY> struct EnzymeFwdBody1D
+{
+   BODY body, d_body;
+
+   MFEM_DEVICE static void Wrap1DEnzymeBody(BODY *body, const int k)
+   {
+      (*body)(k);
+   }
+
+   MFEM_DEVICE void operator()(const int k)
+   {
+      __enzyme_fwddiff<void>(
+         (void*)Wrap1DEnzymeBody, enzyme_dup,
+         (void*)&body, (void*)&d_body, enzyme_const, k, enzyme_runtime_activity);
+   }
+};
+
+template <const int BLCK, typename DBODY> struct GpuWrap1DStruct
+{
+#if defined(MFEM_USE_CUDA) && defined(__CUDACC__)
+   static constexpr int ACTUAL_BLCK = BLCK == 0 ? MFEM_CUDA_BLOCKS : BLCK;
+#else
+   static constexpr int ACTUAL_BLCK = BLCK == 0 ? MFEM_HIP_BLOCKS : BLCK;
+#endif
+
+   static void __attribute__((always_inline)) Call(const int N, DBODY *body)
+   {
+      if (N == 0) { return; }
+#if defined(MFEM_USE_CUDA) && defined(__CUDACC__)
+      CuWrap1D<ACTUAL_BLCK>(N, *body);
+#else
+      HipWrap1D<ACTUAL_BLCK>(N, *body);
+#endif
+   }
+
+   static void __attribute__((always_inline)) FwdCall(const int N, int dN,
+                                                      DBODY *body,
+                                                      DBODY *d_body)
+   {
+      MFEM_CONTRACT_VAR(dN);
+      if (N == 0) { return; }
+      EnzymeFwdBody1D<DBODY> fwd_body{*body, *d_body};
+#if defined(MFEM_USE_CUDA) && defined(__CUDACC__)
+      CuWrap1D<ACTUAL_BLCK>(N, fwd_body);
+#else
+      HipWrap1D<ACTUAL_BLCK>(N, fwd_body);
+#endif
+   }
+
+   inline static void *__enzyme_register_derivative_GpuWrap1D[2] =
+   {
+      (void *)&Call, (void *)&FwdCall
+   };
+};
+
+template <const int BLCK, typename DBODY>
+void __attribute__((always_inline)) GpuWrap1DWithEnzyme(const int N,
+                                                        DBODY &&d_body)
+{
+   // TODO
+#if defined(MFEM_USE_RAJA) && defined(RAJA_ENABLE_CUDA) && defined(__CUDACC__)
+   if (Device::Allows(Backend::RAJA_CUDA))
+   {
+      MFEM_ABORT("Enzyme forall does not support Backend::RAJA_CUDA.");
+   }
+#endif
+
+#if defined(MFEM_USE_RAJA) && defined(RAJA_ENABLE_HIP) && defined(__HIP__)
+   if (Device::Allows(Backend::RAJA_HIP))
+   {
+      MFEM_ABORT("Enzyme forall does not support Backend::RAJA_HIP.");
+   }
+#endif
+
+   using DBODY_BASE = std::remove_reference_t<DBODY>;
+   // Taking the address forces instantiation/emission of the registration
+   // global for this lambda type so Enzyme can find the custom
+   // derivative before trying to differentiate the GPU runtime launch
+   // inside it.
+   [[maybe_unused]] auto *enzyme_registration =
+      &GpuWrap1DStruct<BLCK, DBODY_BASE>::__enzyme_register_derivative_GpuWrap1D;
+   MFEM_CONTRACT_VAR(enzyme_registration);
+   GpuWrap1DStruct<BLCK, DBODY_BASE>::Call(N, &d_body);
+}
+/// \endcond
+#endif
+
+
 ///////////////////////////////////////////////////////////////////////////////
 /// Forall host & device kernel dispatch
-template <int DIM, int MAX_THREADS_PER_BLOCK = 0, bool use_enzyme = false,
+template <int DIM, int MAX_THREADS_PER_BLOCK, bool use_enzyme,
           typename d_lambda, typename h_lambda>
 inline void ForallWrap(const bool use_dev, const int N,
                        d_lambda &&d_body, h_lambda &&h_body,
@@ -1287,7 +1256,17 @@ inline void ForallWrap(const bool use_dev, const int N,
 
 #ifdef MFEM_USE_RAJA
    // If Backend::RAJA_CPU is allowed, use it
-   if (Device::Allows(Backend::RAJA_CPU)) { return RajaSeqWrap(N, h_body); }
+   if (Device::Allows(Backend::RAJA_CPU))
+   {
+      if constexpr (use_enzyme)
+      {
+         MFEM_ABORT("Enzyme forall does not support Backend::RAJA_CPU.");
+      }
+      else
+      {
+         return RajaSeqWrap(N, h_body);
+      }
+   }
 #endif
 
 backend_cpu:
@@ -1297,10 +1276,20 @@ backend_cpu:
    for (int k = 0; k < N; k++) { h_body(k); }
 }
 
+template <int DIM, int MAX_THREADS_PER_BLOCK = 0,
+          typename d_lambda, typename h_lambda>
+inline void ForallWrap(const bool use_dev, const int N,
+                       d_lambda &&d_body, h_lambda &&h_body,
+                       const int X=0, const int Y=0, const int Z=0,
+                       const int G=0)
+{
+   ForallWrap<DIM, MAX_THREADS_PER_BLOCK, false>(use_dev, N, d_body, h_body,
+                                                 X, Y, Z, G);
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 /// Forall host & device kernel wrappers
-template <int DIM, int MAX_THREADS_PER_BLOCK = 0, bool use_enzyme = false,
-          typename lambda>
+template <int DIM, int MAX_THREADS_PER_BLOCK, bool use_enzyme, typename lambda>
 inline void ForallWrap(const bool use_dev, const int N, lambda &&body,
                        const int X=0, const int Y=0, const int Z=0,
                        const int G=0)
@@ -1316,15 +1305,37 @@ inline void ForallWrap(const bool use_dev, const int N, lambda &&body,
 #endif
 }
 
+template <int DIM, typename lambda>
+inline void ForallWrap(const bool use_dev, const int N, lambda &&body,
+                       const int X=0, const int Y=0, const int Z=0,
+                       const int G=0)
+{
+   ForallWrap<DIM, 0, false>(use_dev, N, body, X, Y, Z, G);
+}
+
+template <int DIM, int MAX_THREADS_PER_BLOCK, typename lambda>
+inline void ForallWrap(const bool use_dev, const int N, lambda &&body,
+                       const int X=0, const int Y=0, const int Z=0,
+                       const int G=0)
+{
+   ForallWrap<DIM, MAX_THREADS_PER_BLOCK, false>(use_dev, N, body, X, Y, Z, G);
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 // forall interfaces
 
-template<bool use_enzyme = false, typename lambda>
+/** @brief Run a 1D loop, optionally enabling Enzyme forward differentiation.
+    With @a use_enzyme enabled, the sequential CPU loop and native CUDA and HIP
+    backends are supported. OpenMP and RAJA backends are not supported. */
+template<bool use_enzyme, typename lambda>
 inline void forall(int N, lambda &&body)
 {
    constexpr int MAX_THREADS_PER_BLOCK = 0;
    ForallWrap<1, MAX_THREADS_PER_BLOCK, use_enzyme>(true, N, body);
 }
+
+template<typename lambda>
+inline void forall(int N, lambda &&body) { forall<false>(N, body); }
 
 template<typename lambda>
 inline void forall(int Nx, int Ny, lambda &&body)

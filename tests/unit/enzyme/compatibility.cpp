@@ -75,6 +75,17 @@ void f(const mfem::real_t *x, mfem::real_t *y, mfem::real_t *a)
 
 TEST_CASE("AD Global qfunction with GPU", "[Enzyme][GPU]")
 {
+   using mfem::Backend;
+   using mfem::Device;
+   // forall checks RAJA GPU, then native GPU/debug, then OpenMP/RAJA CPU.
+   if (Device::Allows(Backend::RAJA_CUDA | Backend::RAJA_HIP) ||
+       (Device::Allows(Backend::OMP | Backend::RAJA_OMP | Backend::RAJA_CPU) &&
+        !Device::Allows(Backend::CUDA | Backend::HIP | Backend::DEBUG_DEVICE)))
+   {
+      SUCCEED("Skipping: Enzyme forall does not support RAJA or OpenMP.");
+      return;
+   }
+
    constexpr int N = 10;
    mfem::Vector x(N), xd(N), y(N), yd(N), a(N), ad(N);
 
