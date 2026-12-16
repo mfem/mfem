@@ -129,16 +129,7 @@ void BandMatrix::Reset(const DenseMatrix &dm, int bw)
 
 void BandMatrix::SetSize(int s, int bw)
 {
-   MFEM_ASSERT(s >= 0, "invalid BandMatrix size: " << s);
-   MFEM_ASSERT(s > bw, "invalid bandwidth size: " << bw);
-   MFEM_ASSERT(bw >= 0, "invalid bandwidth size: " << bw);
-   if (Height() == s  && Width() == s && bandwidth == bw)
-   {
-      return;
-   }
-   height = width = s; bandwidth = bw; stride = 2*bw + 1;
-   data.SetSize(height*stride);
-   *this = 0.0; // init with zeroes
+   SetSize(s, s, bw);
 }
 
 void BandMatrix::SetSize(int h, int w, int bw)
@@ -511,6 +502,7 @@ void BandLUFactors::GetInverseMatrix(int m, real_t *X) const
 void BandMatrixInverse::Init(int m, int bw)
 {
    factors = new BandLUFactors();
+   factors->bw = bw;
 
    if (m>0)
    {
