@@ -773,7 +773,7 @@ std::complex<real_t> ComplexCholeskyFactors::Det(int m) const
    {
       det *=  data[i + i*m];
    }
-   return det;
+   return det*det; // |A| = |L| |L^H| = |L|^2, as the diagonal of L is real
 }
 
 void ComplexCholeskyFactors::LMult(int m, int n, real_t * X_r,

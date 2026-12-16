@@ -585,6 +585,15 @@ TEST_CASE("ComplexDenseMatrix", "[ComplexDenseMatrix]")
    const int m = 4;
    chol.Factor(m);
 
+   SECTION("ComplexCholeskyFactors::Det")
+   {
+      // The determinant of the real system matrix is |det(B)|^2
+      DenseMatrix * sB = B.GetSystemMatrix();
+      const std::complex<real_t> det = chol.Det(m);
+      REQUIRE(det.real()*det.real() == MFEM_Approx(sB->Det()));
+      REQUIRE(det.imag() == MFEM_Approx(0.));
+      delete sB;
+   }
    SECTION("ComplexCholeskyFactors::Inverse")
    {
       DenseMatrix Binv_r(m);

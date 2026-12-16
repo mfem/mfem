@@ -3807,7 +3807,7 @@ real_t CholeskyFactors::Det(int m) const
    {
       det *=  data[i + i*m];
    }
-   return det;
+   return det*det; // |A| = |L| |L^t| = |L|^2
 }
 
 void CholeskyFactors::LMult(int m, int n, real_t * X) const

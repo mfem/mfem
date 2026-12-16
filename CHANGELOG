@@ -126,6 +126,10 @@ Miscellaneous
   the copy assignment operator and the Vector assignment operator that
   ComplexGridFunction already has.
 
+- Fixed the determinant computed by CholeskyFactors and ComplexCholeskyFactors,
+  also used by DenseMatrixInverse for SPD matrices. The determinant of the factor
+  L was returned, instead of the determinant of the matrix.
+
 - Added DenseMatrixStack for storing stacks of dense matrices with
   layer-specific dimensions, including rectangular local operators.
 

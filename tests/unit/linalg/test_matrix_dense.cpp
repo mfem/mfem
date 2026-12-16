@@ -980,6 +980,10 @@ TEST_CASE("MatrixInverse", "[DenseMatrix]")
           treated as an SPD matrix */
       DenseMatrixInverse chol(A,true);
 
+      /** Verify that the determinants match
+          i.e., |L L^t| = |L U|  */
+      REQUIRE(chol.Det() == MFEM_Approx(lu.Det(), tol, tol));
+
       DenseMatrix invA1;
       lu.GetInverseMatrix(invA1);
       DenseMatrix invA2;
