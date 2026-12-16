@@ -252,27 +252,20 @@ MatrixInverse *BandMatrix::Inverse() const
 
 MatrixInverse *BandMatrix::Inverse(real_t tol, int& bw) const
 {
-   if (tol <= 0.0)
+   if (tol > 0.0)
    {
-      return Inverse();
-   }
-   else
-   {
-      DenseMatrix I = DenseMatrix::Identity(height);
-      DenseMatrix dm = ToDenseMatrix();
-      DenseMatrix ans(height);
-      MatrixInverse *inv = nullptr;
-
-      for (bw = 0; bw < height - 1; bw++)
+      for (bw = 0; bw < bandwidth; bw++)
       {
          BandMatrix a_red(*this, bw);
-         inv = a_red.Inverse();
-         if (TestInverse(inv) < tol) { break; }
+         MatrixInverse *inv = a_red.Inverse();
+         if (TestInverse(inv) < tol) { return inv; }
          delete inv;
       }
-      return inv;
    }
-   return nullptr;
+
+   // No reduced bandwidth achieves the tolerance, use the full matrix
+   bw = bandwidth;
+   return Inverse();
 }
 
 void BandMatrix::Invert(real_t tol, int bw)

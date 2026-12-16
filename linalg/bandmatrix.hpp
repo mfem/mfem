@@ -219,6 +219,11 @@ public:
        the specified tolerance in the Frobenius norm of
        inv(approx(A))*A - I.
 
+       If no reduced bandwidth achieves the tolerance, the inverse of the full
+       matrix is returned. This is the most accurate inverse available, but it is
+       not checked whether it achieves the tolerance. Use TestInverse() to verify
+       this if needed.
+
        This routine uses Inverse(). See description of Inverse() for
        relevant performance implications.*/
    ///@{
