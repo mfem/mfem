@@ -132,7 +132,8 @@ Miscellaneous
 
 - Deprecated the methods of DenseMatrixInverse that depend on the lifetime of the
   original matrix: the constructor with a pointer, Factor() without an argument,
-  and TestInversion(). Use the method Factor(const DenseMatrix &mat) instead.
+  and TestInversion() without an argument. Use Factor(const DenseMatrix &mat) and
+  the new method TestInversion(const DenseMatrix &mat) instead.
 
 - Added DenseMatrixStack for storing stacks of dense matrices with
   layer-specific dimensions, including rectangular local operators.

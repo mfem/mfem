@@ -856,9 +856,7 @@ public:
 class DenseMatrixInverse : public MatrixInverse
 {
 private:
-   /// Pointer to the original matrix, which needs to outlive this object.
-   /// Marked for deletion: only used by the deprecated methods.
-   const DenseMatrix *a;
+   const DenseMatrix *a; // Marked for deletion: for deprecated methods only
    Factors * factors = nullptr;
    bool spd = false;
 
@@ -914,8 +912,11 @@ public:
    real_t Det() const { return factors->Det(width); }
 
    /// Print the numerical conditioning of the inversion: ||A^{-1} A - I||.
-   /** Use Mult(const DenseMatrix &B, DenseMatrix &X) with the original matrix as
-       @a B instead, and compare the result with the identity matrix. */
+   /** Here @a mat is the original matrix A. */
+   void TestInversion(const DenseMatrix &mat) const;
+
+   /// Same as above, using the stored pointer to the original matrix.
+   /** Use TestInversion(const DenseMatrix &mat) instead. */
    MFEM_DEPRECATED void TestInversion();
 
    /// Destroys dense inverse matrix.

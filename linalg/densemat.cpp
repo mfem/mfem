@@ -4131,8 +4131,14 @@ void DenseMatrixInverse::Mult(const DenseMatrix &B, DenseMatrix &X) const
 
 void DenseMatrixInverse::TestInversion()
 {
+   MFEM_ASSERT(a, "DenseMatrix is not given");
+   TestInversion(*a);
+}
+
+void DenseMatrixInverse::TestInversion(const DenseMatrix &mat) const
+{
    DenseMatrix C(width);
-   Mult(*a, C);
+   Mult(mat, C);
    for (int i = 0; i < width; i++)
    {
       C(i,i) -= 1.0;
