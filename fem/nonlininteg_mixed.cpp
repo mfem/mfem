@@ -757,18 +757,6 @@ void mfem::MixedConductionNLFIntegrator::AssembleHDGFaceVector(
       trace_el.CalcShape(ip, shape_tr);
       const real_t tr = trfun * shape_tr;
 
-      real_t un;
-      if (v)
-      {
-         v->Eval(vu, *Trans.Elem1, eip1);
-         un = vu * nor;
-      }
-      else
-      {
-         un = 0.0;
-      }
-      if (type & 1) { un *= -1.; }
-
       el_p.CalcPhysShape(*Trans.Elem1, shape_p);
       real_t w = ip.weight / Elem->Weight();
 

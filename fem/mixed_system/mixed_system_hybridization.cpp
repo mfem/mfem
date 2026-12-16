@@ -1846,7 +1846,7 @@ void MixedSystemHybridization::MultNL(MultNlMode mode, const Vector &bu,
                const FiniteElement *fe_p = fes_p.GetFE(el);
                Array<const FiniteElement*> fe_arr({fe_u, fe_p});
                Array<const Vector*> x_arr({&u_l, &p_l});
-               Array<Vector*> y_arr((Vector*[]) {NULL, NULL, &GpHx_l});
+               Array<Vector*> y_arr({(Vector*)NULL, (Vector*)NULL, &GpHx_l});
 
                int type = BlockNonlinearFormIntegrator::HDGFaceType::CONSTR
                           | BlockNonlinearFormIntegrator::HDGFaceType::FACE;
@@ -3209,7 +3209,10 @@ void MixedSystemHybridization::ReconstructTotalFlux(
    //element faces
 
    const int nfaces = mesh->GetNumFaces();
-   Array<int> f_2_b = mesh->GetFaceToBdrElMap();
+   if (f_2_b.Size() == 0)
+   {
+      f_2_b = fes.GetMesh()->GetFaceToBdrElMap();
+   }
    Array<int> vdofs_ut, vdofs_xf, vdofs1, vdofs2, dofs1, dofs2;
    DenseMatrix Ct_l, Ct1, Ct2, Mf;
    Vector u1, u2, p1, p2, xf, bf, bf1, bf2, ut_f;
@@ -3839,28 +3842,28 @@ void MixedSystemHybridization::LocalNLOperator::AddGradBlock(const Vector &u_l,
    if (dh.m_nlfi)
    {
       //element contribution
-      DenseMatrix gA, gD;
+      DenseMatrix blgA, blgD;
       Array<const FiniteElement*> fe_arr({fe_u, fe_p});
       Array<const Vector*> x_arr({&u_l, &p_l});
       Array2D<DenseMatrix*> grad_arr(2,2);
       grad_arr = NULL;
-      grad_arr(0,0) = &gA;
-      grad_arr(1,1) = &gD;
+      grad_arr(0,0) = &blgA;
+      grad_arr(1,1) = &blgD;
       dh.m_nlfi->AssembleElementGrad(fe_arr, *Tr, x_arr, grad_arr);
-      if (gA.Height() != 0) { grad_A += gA; }
-      if (gD.Height() != 0) { grad_D += gD; }
+      if (blgA.Height() != 0) { gA += blgA; }
+      if (blgD.Height() != 0) { gD += blgD; }
    }
 
    if (dh.c_nlfi)
    {
       //face contribution
-      DenseMatrix gA, gD;
+      DenseMatrix blgA, blgD;
       Array<const FiniteElement*> fe_arr({fe_u, fe_p});
       Array<const Vector*> x_arr({&u_l, &p_l});
       Array2D<DenseMatrix*> grad_arr(3,3);
       grad_arr = NULL;
-      grad_arr(0,0) = &gA;
-      grad_arr(1,1) = &gD;
+      grad_arr(0,0) = &blgA;
+      grad_arr(1,1) = &blgD;
 
       for (int f = 0; f < faces.Size(); f++)
       {
@@ -3878,8 +3881,8 @@ void MixedSystemHybridization::LocalNLOperator::AddGradBlock(const Vector &u_l,
             dh.c_nlfi->AssembleHDGFaceGrad(type, *dh.c_fes.GetFaceElement(faces[f]),
                                            fe_arr, *FTr, trp_f, x_arr, grad_arr);
 
-            if (gA.Height() != 0) { grad_A += gA; }
-            if (gD.Height() != 0) { grad_D += gD; }
+            if (blgA.Height() != 0) { gA += blgA; }
+            if (blgD.Height() != 0) { gD += blgD; }
          }
          else
          {
@@ -3897,8 +3900,8 @@ void MixedSystemHybridization::LocalNLOperator::AddGradBlock(const Vector &u_l,
                                                                             *FTr,
                                                                             trp_f, x_arr, grad_arr);
 
-               if (gA.Height() != 0) { grad_A += gA; }
-               if (gD.Height() != 0) { grad_D += gD; }
+               if (blgA.Height() != 0) { gA += blgA; }
+               if (blgD.Height() != 0) { gD += blgD; }
             }
          }
       }
@@ -3906,37 +3909,37 @@ void MixedSystemHybridization::LocalNLOperator::AddGradBlock(const Vector &u_l,
 }
 
 void MixedSystemHybridization::LocalNLOperator::AddGradA(const Vector &u_l,
-                                                         DenseMatrix &grad) const
+                                                         DenseMatrix &gA) const
 {
    //grad += A
    if (dh.m_nlfi_u)
    {
-      DenseMatrix grad_A;
-      dh.m_nlfi_u->AssembleElementGrad(*fe_u, *Tr, u_l, grad_A);
-      grad += grad_A;
+      DenseMatrix blgA;
+      dh.m_nlfi_u->AssembleElementGrad(*fe_u, *Tr, u_l, blgA);
+      gA += blgA;
    }
    else if (!dh.A_empty)
    {
       DenseMatrix A(const_cast<real_t*>(&dh.Af_lin_data[dh.Af_offsets[el]]),
                     a_dofs_size, a_dofs_size);
-      grad += A;
+      gA += A;
    }
 }
 
 void MixedSystemHybridization::LocalNLOperator::AddGradDE(const Vector &p_l,
-                                                          DenseMatrix &grad) const
+                                                          DenseMatrix &gD) const
 {
    //grad += D
    if (dh.m_nlfi_p)
    {
-      DenseMatrix grad_D;
-      dh.m_nlfi_p->AssembleElementGrad(*fe_p, *Tr, p_l, grad_D);
-      grad += grad_D;
+      DenseMatrix blgD;
+      dh.m_nlfi_p->AssembleElementGrad(*fe_p, *Tr, p_l, blgD);
+      gD += blgD;
    }
    else if (!dh.D_empty)
    {
       DenseMatrix D(&dh.Df_lin_data[dh.Df_offsets[el]], d_dofs_size, d_dofs_size);
-      grad += D;
+      gD += D;
    }
 
    if (dh.c_nlfi_p)
@@ -3960,7 +3963,7 @@ void MixedSystemHybridization::LocalNLOperator::AddGradDE(const Vector &p_l,
             dh.c_nlfi_p->AssembleHDGFaceGrad(type, *dh.c_fes.GetFaceElement(faces[f]),
                                              *fe_p, *FTr, trp_f, p_l, grad_Df);
 
-            grad += grad_Df;
+            gD += grad_Df;
          }
          else
          {
@@ -3976,7 +3979,7 @@ void MixedSystemHybridization::LocalNLOperator::AddGradDE(const Vector &p_l,
                                                                                 *dh.c_fes.GetFaceElement(faces[f]),
                                                                                 *fe_p, *FTr, trp_f, p_l, grad_Df);
 
-               grad += grad_Df;
+               gD += grad_Df;
             }
          }
       }
@@ -4059,15 +4062,15 @@ MixedSystemHybridization::LocalFluxNLOperator::LocalFluxNLOperator(
 }
 
 void MixedSystemHybridization::LocalFluxNLOperator::SolveP(const Vector &u_l,
-                                                           Vector &p_l) const
+                                                           Vector &pl) const
 {
-   p_l = bp;
+   pl = bp;
 
    //bp - E x - B^T p
-   B.AddMult(u_l, p_l, -1.);
+   B.AddMult(u_l, pl, -1.);
 
    //p = D^-1 rp
-   LU_D.Solve(d_dofs_size, 1, p_l.GetData());
+   LU_D.Solve(d_dofs_size, 1, pl.GetData());
 }
 
 void MixedSystemHybridization::LocalFluxNLOperator::Mult(const Vector &u_l,
@@ -4118,15 +4121,15 @@ MixedSystemHybridization::LocalPotNLOperator::LocalPotNLOperator(
 }
 
 void MixedSystemHybridization::LocalPotNLOperator::SolveU(const Vector &p_l,
-                                                          Vector &u_l) const
+                                                          Vector &ul) const
 {
-   u_l = bu;
+   ul = bu;
 
    //bu - C^T x + B^T p
-   B.AddMultTranspose(p_l, u_l, (dh.bsym)?(+1.):(-1.));
+   B.AddMultTranspose(p_l, ul, (dh.bsym)?(+1.):(-1.));
 
    //u = A^-1 ru
-   LU_A.Solve(a_dofs_size, 1, u_l.GetData());
+   LU_A.Solve(a_dofs_size, 1, ul.GetData());
 }
 
 void MixedSystemHybridization::LocalPotNLOperator::Mult(const Vector &p_l,

@@ -154,15 +154,15 @@ void HDGErrorEstimator::ComputeFaceEstimate(int face, bool side2,
    {
       case Type::Residual:
       {
-         constexpr int type = NonlinearFormIntegrator::HDGFaceType::CONSTR
+         constexpr int mask = NonlinearFormIntegrator::HDGFaceType::CONSTR
                               | NonlinearFormIntegrator::HDGFaceType::FACE;
 
-         bfi.AssembleHDGFaceVector(type, *fe_tr, fe1, FTr, tr, p1, btr1);
+         bfi.AssembleHDGFaceVector(mask, *fe_tr, fe1, FTr, tr, p1, btr1);
          error_estimates(FTr.Elem1No) += fabs(btr1.Sum());
 
          if (FTr.Elem2No >= 0)
          {
-            bfi.AssembleHDGFaceVector(type | 1, *fe_tr, fe2, FTr, tr, p2, btr2);
+            bfi.AssembleHDGFaceVector(mask | 1, *fe_tr, fe2, FTr, tr, p2, btr2);
             error_estimates(FTr.Elem2No) += fabs(btr2.Sum());
          }
       }

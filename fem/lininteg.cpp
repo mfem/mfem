@@ -850,10 +850,10 @@ void VectorFEBoundaryFluxLFIntegrator::AssembleRHSElementVect(
          Tr.SetIntPoint (&ip);
          VF->Eval(vf, Tr, ip);
          for (int v = 0; v < vdim; v++)
-            for (int i = 0; i < dof; i++)
-            {
-               elvect(v*dof+i) += val * shape(i) * vf(v);
-            }
+         {
+            Vector elvect_v(elvect, v*dof, dof);
+            elvect_v.Add(val * vf(v), shape);
+         }
       }
       else
       {
@@ -921,10 +921,10 @@ void VectorFEBoundaryFluxLFIntegrator::AssembleRHSElementVect(
       {
          VF->Eval(vf, Tr, ip);
          for (int v = 0; v < vdim; v++)
-            for (int i = 0; i < dof; i++)
-            {
-               elvect(v*dof+i) += val * shape(i) * vf(v);
-            }
+         {
+            Vector elvect_v(elvect, v*dof, dof);
+            elvect_v.Add(val * vf(v), shape);
+         }
       }
       else
       {

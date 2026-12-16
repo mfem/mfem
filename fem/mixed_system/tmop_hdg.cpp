@@ -25,7 +25,7 @@ real_t HDG_TMOP_Integrator::GetFaceEnergy(
    const int ndof1 = el1.GetDof();
    const int ndof2 = (Tr.Elem2No >= 0)?(el2.GetDof()):(0);
 
-   DenseMatrix elfun1, elfun2, mq;
+   DenseMatrix mq;
    Vector grad(dim), nor(dim), nh(dim), ni(dim);
    shape1.SetSize(ndof1);
    dshape1.SetSize(ndof1, dim);
@@ -100,29 +100,29 @@ real_t HDG_TMOP_Integrator::GetFaceEnergy(
       nor(0) = +grad(1);
       nor(1) = -grad(0);
 
-      real_t wn = ip.weight/Tr.Elem1->Weight();
+      real_t wn1 = ip.weight/Tr.Elem1->Weight();
 
       if (!MQ)
       {
          if (Q)
          {
-            wn *= Q->Eval(*Tr.Elem1, eip1);
+            wn1 *= Q->Eval(*Tr.Elem1, eip1);
          }
-         ni.Set(wn, nor);
+         ni.Set(wn1, nor);
       }
       else
       {
-         nh.Set(wn, nor);
+         nh.Set(wn1, nor);
          MQ->Eval(mq, *Tr.Elem1, eip1);
          mq.MultTranspose(nh, ni);
       }
 
-      const real_t u_p = u.GetValue(*Tr.Elem1, eip1);
-      const real_t uhat_p = uhat.GetValue(Tr, ip);
-      const real_t d_p = u_p - uhat_p;
-      const real_t w = d_p*d_p * td;
+      const real_t u_p1 = u.GetValue(*Tr.Elem1, eip1);
+      const real_t uhat_p1 = uhat.GetValue(Tr, ip);
+      const real_t d_p1 = u_p1 - uhat_p1;
+      const real_t w1 = d_p1*d_p1 * td;
 
-      energy += w *  (ni * nor);
+      energy += w1 *  (ni * nor);
 
       if (ndof2)
       {
@@ -136,29 +136,29 @@ real_t HDG_TMOP_Integrator::GetFaceEnergy(
          nor(0) = +grad(1);
          nor(1) = -grad(0);
 
-         real_t wn = ip.weight/Tr.Elem2->Weight();
+         real_t wn2 = ip.weight/Tr.Elem2->Weight();
 
          if (!MQ)
          {
             if (Q)
             {
-               wn *= Q->Eval(*Tr.Elem2, eip2);
+               wn2 *= Q->Eval(*Tr.Elem2, eip2);
             }
-            ni.Set(wn, nor);
+            ni.Set(wn2, nor);
          }
          else
          {
-            nh.Set(wn, nor);
+            nh.Set(wn2, nor);
             MQ->Eval(mq, *Tr.Elem2, eip2);
             mq.MultTranspose(nh, ni);
          }
 
-         const real_t u_p = u.GetValue(*Tr.Elem2, eip2);
-         const real_t uhat_p = uhat.GetValue(Tr, ip);
-         const real_t d_p = u_p - uhat_p;
-         const real_t w = d_p*d_p * td;
+         const real_t u_p2 = u.GetValue(*Tr.Elem2, eip2);
+         const real_t uhat_p2 = uhat.GetValue(Tr, ip);
+         const real_t d_p2 = u_p2 - uhat_p2;
+         const real_t w2 = d_p2*d_p2 * td;
 
-         energy += w *  (ni * nor);
+         energy += w2 *  (ni * nor);
       }
    }
 
@@ -175,7 +175,7 @@ void HDG_TMOP_Integrator::AssembleFaceVector(
    const int ndof1 = el1.GetDof();
    const int ndof2 = (Tr.Elem2No >= 0)?(el2.GetDof()):(0);
 
-   DenseMatrix elfun1, elfun2, mq;
+   DenseMatrix mq;
    Vector grad(dim), nor(dim), nh(dim), ni(dim);
    shape1.SetSize(ndof1);
    dshape1.SetSize(ndof1, dim);
@@ -257,34 +257,34 @@ void HDG_TMOP_Integrator::AssembleFaceVector(
       nor(0) = +grad(1);
       nor(1) = -grad(0);
 
-      real_t wn = ip.weight/Tr.Elem1->Weight();
+      real_t wn1 = ip.weight/Tr.Elem1->Weight();
       if (!MQ)
       {
          if (Q)
          {
-            wn *= Q->Eval(*Tr.Elem1, eip1);
+            wn1 *= Q->Eval(*Tr.Elem1, eip1);
          }
-         ni.Set(wn, nor);
+         ni.Set(wn1, nor);
       }
       else
       {
-         nh.Set(wn, nor);
+         nh.Set(wn1, nor);
          MQ->Eval(mq, *Tr.Elem1, eip1);
          mq.MultTranspose(nh, ni);
       }
 
-      const real_t u_p = u.GetValue(*Tr.Elem1, eip1);
-      const real_t uhat_p = uhat.GetValue(Tr, ip);
-      const real_t d_p = u_p - uhat_p;
-      const real_t w = 2. * d_p*d_p * td;
+      const real_t u_p1 = u.GetValue(*Tr.Elem1, eip1);
+      const real_t uhat_p1 = uhat.GetValue(Tr, ip);
+      const real_t d_p1 = u_p1 - uhat_p1;
+      const real_t w1 = 2. * d_p1*d_p1 * td;
 
       for (int i = 0; i < ndof1; i++)
       {
-         elvec1(ndof1 * 0 + i) -= w * ni(1) * shape1(i);
+         elvec1(ndof1 * 0 + i) -= w1 * ni(1) * shape1(i);
       }
       for (int i = 0; i < ndof1; i++)
       {
-         elvec1(ndof1 * 1 + i) += w * ni(0) * shape1(i);
+         elvec1(ndof1 * 1 + i) += w1 * ni(0) * shape1(i);
       }
 
       if (ndof2)
@@ -299,34 +299,34 @@ void HDG_TMOP_Integrator::AssembleFaceVector(
          nor(0) = +grad(1);
          nor(1) = -grad(0);
 
-         real_t wn = ip.weight/Tr.Elem2->Weight();
+         real_t wn2 = ip.weight/Tr.Elem2->Weight();
          if (!MQ)
          {
             if (Q)
             {
-               wn *= Q->Eval(*Tr.Elem2, eip2);
+               wn2 *= Q->Eval(*Tr.Elem2, eip2);
             }
-            ni.Set(wn, nor);
+            ni.Set(wn2, nor);
          }
          else
          {
-            nh.Set(wn, nor);
+            nh.Set(wn2, nor);
             MQ->Eval(mq, *Tr.Elem2, eip2);
             mq.MultTranspose(nh, ni);
          }
 
-         const real_t u_p = u.GetValue(*Tr.Elem2, eip2);
-         const real_t uhat_p = uhat.GetValue(Tr, ip);
-         const real_t d_p = u_p - uhat_p;
-         const real_t w = 2. * d_p*d_p * td;
+         const real_t u_p2 = u.GetValue(*Tr.Elem2, eip2);
+         const real_t uhat_p2 = uhat.GetValue(Tr, ip);
+         const real_t d_p2 = u_p2 - uhat_p2;
+         const real_t w2 = 2. * d_p2*d_p2 * td;
 
          for (int i = 0; i < ndof2; i++)
          {
-            elvec2(ndof2 * 0 + i) -= w * ni(1) * shape2(i);
+            elvec2(ndof2 * 0 + i) -= w2 * ni(1) * shape2(i);
          }
          for (int i = 0; i < ndof2; i++)
          {
-            elvec2(ndof2 * 1 + i) += w * ni(0) * shape2(i);
+            elvec2(ndof2 * 1 + i) += w2 * ni(0) * shape2(i);
          }
       }
    }
@@ -387,13 +387,13 @@ void HDG_TMOP_Integrator::AssembleFaceGrad(
       el1.CalcDShape(eip1, dshape1);
       dshape1.Mult(JLoc1v, shape1);
 
-      real_t wn = ip.weight/Tr.Elem1->Weight();
+      real_t wn1 = ip.weight/Tr.Elem1->Weight();
 
       if (!MQ)
       {
          if (Q)
          {
-            wn *= Q->Eval(*Tr.Elem1, eip1);
+            wn1 *= Q->Eval(*Tr.Elem1, eip1);
          }
       }
       else
@@ -401,17 +401,17 @@ void HDG_TMOP_Integrator::AssembleFaceGrad(
          MQ->Eval(mq, *Tr.Elem1, eip1);
       }
 
-      const real_t u_p = u.GetValue(*Tr.Elem1, eip1);
-      const real_t uhat_p = uhat.GetValue(Tr, ip);
-      const real_t d_p = u_p - uhat_p;
-      const real_t w = 2. * d_p*d_p * td * wn;
+      const real_t u_p1 = u.GetValue(*Tr.Elem1, eip1);
+      const real_t uhat_p1 = uhat.GetValue(Tr, ip);
+      const real_t d_p1 = u_p1 - uhat_p1;
+      const real_t w1 = 2. * d_p1*d_p1 * td * wn1;
 
       for (int d_tr = 0; d_tr < dim; d_tr++)
          for (int d_te = 0; d_te < dim; d_te++)
          {
             const real_t s = ((d_tr + d_te) % dim)?(-1.):(+1.);
             const real_t k = (MQ)?(mq((d_te+1) % dim, (d_tr+1) % dim)):(1.);
-            const real_t skw = s * k * w;
+            const real_t skw = s * k * w1;
             for (int j = 0; j < ndof1; j++)
                for (int i = 0; i < ndof1; i++)
                {
@@ -428,13 +428,13 @@ void HDG_TMOP_Integrator::AssembleFaceGrad(
          el2.CalcDShape(eip2, dshape2);
          dshape2.Mult(JLoc2v, shape2);
 
-         real_t wn = ip.weight/Tr.Elem2->Weight();
+         real_t wn2 = ip.weight/Tr.Elem2->Weight();
 
          if (!MQ)
          {
             if (Q)
             {
-               wn *= Q->Eval(*Tr.Elem1, eip1);
+               wn2 *= Q->Eval(*Tr.Elem1, eip1);
             }
          }
          else
@@ -442,17 +442,17 @@ void HDG_TMOP_Integrator::AssembleFaceGrad(
             MQ->Eval(mq, *Tr.Elem1, eip1);
          }
 
-         const real_t u_p = u.GetValue(*Tr.Elem2, eip2);
-         const real_t uhat_p = uhat.GetValue(Tr, ip);
-         const real_t d_p = u_p - uhat_p;
-         const real_t w = 2. * d_p*d_p * td * wn;
+         const real_t u_p2 = u.GetValue(*Tr.Elem2, eip2);
+         const real_t uhat_p2 = uhat.GetValue(Tr, ip);
+         const real_t d_p2 = u_p2 - uhat_p2;
+         const real_t w2 = 2. * d_p2*d_p2 * td * wn2;
 
          for (int d_tr = 0; d_tr < dim; d_tr++)
             for (int d_te = 0; d_te < dim; d_te++)
             {
                const real_t s = ((d_tr + d_te) % dim)?(-1.):(+1.);
                const real_t k = (MQ)?(mq((d_te+1) % dim, (d_tr+1) % dim)):(1.);
-               const real_t skw = s * k * w;
+               const real_t skw = s * k * w2;
                for (int j = 0; j < ndof2; j++)
                   for (int i = 0; i < ndof2; i++)
                   {

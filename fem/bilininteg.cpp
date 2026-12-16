@@ -5374,27 +5374,20 @@ void TangentTraceJumpIntegrator::AssembleFaceMatrix(
    const FiniteElement &test_fe2, FaceElementTransformations &Trans,
    DenseMatrix &elmat)
 {
-   int i, j, face_ndof, ndof1, ndof2, dim;
-   int order;
-
-   face_ndof = trial_face_fe.GetDof();
-   ndof1 = test_fe1.GetDof();
-   dim = test_fe1.GetDim();
+   const int face_ndof = trial_face_fe.GetDof();
+   const int ndof1 = test_fe1.GetDof();
+   const int ndof2 = (Trans.Elem2No >= 0)?(test_fe2.GetDof()):(0);
+   const int dim = test_fe1.GetDim();
 
    face_shape.SetSize(face_ndof);
    hat_tau.SetSize(dim);
    shape1.SetSize(ndof1,dim);
    shape1_n.SetSize(ndof1);
 
-   if (Trans.Elem2No >= 0)
+   if (ndof2)
    {
-      ndof2 = test_fe2.GetDof();
       shape2.SetSize(ndof2,dim);
       shape2_n.SetSize(ndof2);
-   }
-   else
-   {
-      ndof2 = 0;
    }
 
    elmat.SetSize(ndof1 + ndof2, face_ndof);
@@ -5403,6 +5396,7 @@ void TangentTraceJumpIntegrator::AssembleFaceMatrix(
    const IntegrationRule *ir = IntRule;
    if (ir == NULL)
    {
+      int order;
       if (Trans.Elem2No >= 0)
       {
          order = max(test_fe1.GetOrder(), test_fe2.GetOrder()) - 1;
@@ -5428,16 +5422,16 @@ void TangentTraceJumpIntegrator::AssembleFaceMatrix(
       Trans.Loc1.Transf.SetIntPoint(&ip);
       // Side 1 finite element shape function
       test_fe1.CalcVShape(eip1, shape1);
-      Vector tau(Trans.Loc1.Transf.Jacobian().GetData(), dim);
-      Trans.Elem1->InverseJacobian().MultTranspose(tau, hat_tau);
+      Vector tau1(Trans.Loc1.Transf.Jacobian().GetData(), dim);
+      Trans.Elem1->InverseJacobian().MultTranspose(tau1, hat_tau);
       shape1.Mult(hat_tau, shape1_n);
       if (ndof2)
       {
          // Side 2 finite element shape function
          test_fe2.CalcVShape(eip2, shape2);
          Trans.Loc2.Transf.SetIntPoint(&ip);
-         Vector tau(Trans.Loc2.Transf.Jacobian().GetData(), dim);
-         Trans.Elem2->InverseJacobian().MultTranspose(tau, hat_tau);
+         Vector tau2(Trans.Loc2.Transf.Jacobian().GetData(), dim);
+         Trans.Elem2->InverseJacobian().MultTranspose(tau2, hat_tau);
          shape2.Mult(hat_tau, shape2_n);
       }
       face_shape *= ip.weight;
@@ -5446,16 +5440,16 @@ void TangentTraceJumpIntegrator::AssembleFaceMatrix(
          face_shape *= Trans.Weight();
       }
 
-      for (i = 0; i < ndof1; i++)
-         for (j = 0; j < face_ndof; j++)
+      for (int i = 0; i < ndof1; i++)
+         for (int j = 0; j < face_ndof; j++)
          {
             elmat(i, j) += shape1_n(i) * face_shape(j);
          }
       if (ndof2)
       {
          // Subtract contribution from side 2
-         for (i = 0; i < ndof2; i++)
-            for (j = 0; j < face_ndof; j++)
+         for (int i = 0; i < ndof2; i++)
+            for (int j = 0; j < face_ndof; j++)
             {
                elmat(ndof1+i, j) -= shape2_n(i) * face_shape(j);
             }
