@@ -873,6 +873,10 @@ public:
    /// Same as above but does not factorize the matrix.
    DenseMatrixInverse(const DenseMatrix *mat, bool spd_ = false);
 
+   /// Remove the copy constructor and assignment to prevent double frees.
+   DenseMatrixInverse(const DenseMatrixInverse&) = delete;
+   DenseMatrixInverse& operator=(const DenseMatrixInverse&) = delete;
+
    ///  Get the size of the inverse matrix
    int Size() const { return Width(); }
 
