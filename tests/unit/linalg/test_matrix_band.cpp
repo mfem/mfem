@@ -57,7 +57,7 @@ TEST_CASE("BandMatrix", "[BandMatrix]")
       Vector x(size);
       for (int i = 0; i < dm.Height(); i++)
       {
-         x[i] = i+1;
+         x[i] = i + 1.25;
       }
 
       Vector bd(size), bb(size);

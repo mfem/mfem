@@ -208,15 +208,12 @@ void BandMult(const int height, const int width, const int bandwidth,
    {
       int start  = std::max(row - bandwidth, 0);
       int end    = std::min(row + bandwidth, width-1);
-      int offset = std::max(bandwidth - row, 0);
+      const TA *d_row  = &data[row*stride];
 
-      const TX *x_col = &x[start];
-      const TA *d_col = &data[row*stride + offset];
-
-      int y_row = x_col[0]*d_col[0];
-      for (int i = 1; i <= end - start ; i++)
+      TY y_row = 0.0;
+      for (int col = start; col <= end; col++)
       {
-         y_row += x_col[i]*d_col[i];
+         y_row += x[col]*d_row[col - row + bandwidth];
       }
       y[row] = y_row;
    }
