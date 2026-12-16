@@ -736,7 +736,7 @@ void FillSparseMatrix(const Vector &ea_data, const EntityDofMap &test,
                       const EntityDofMap &trial, SparseMatrix &mat)
 {
    MFEM_VERIFY(test.ne == trial.ne, "test and trial entity counts differ");
-   MFEM_VERIFY(ea_data.Size() == static_cast<long long>(test.dof)*test.vdim*
+   MFEM_VERIFY(ea_data.Size() == static_cast<int>(test.dof)*test.vdim*
                trial.dof*trial.vdim*test.ne,
                "the entity matrices do not match the test and trial maps");
    MFEM_VERIFY(mat.Height() == test.vdim*test.ndofs &&
