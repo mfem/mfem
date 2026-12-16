@@ -7203,7 +7203,7 @@ static ParMesh DistributeMesh(MPI_Comm comm, Mesh &m, const int* partitioning,
    MPI_Comm_size(comm, &nprocs);
    if (nprocs == 1 && m.Conforming())
    {
-      auto res = ParMesh(comm, m);
+      auto res = ParMesh(comm, m, refine, generate_edges, fix_orientation);
       m.Clear();
       return res;
    }
