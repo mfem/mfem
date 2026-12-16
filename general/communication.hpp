@@ -738,9 +738,10 @@ protected:
 /// General MPI message tags used by MFEM
 enum MessageTag
 {
-   DEREFINEMENT_MATRIX_CONSTRUCTION_DATA =
-      291, /// ParFiniteElementSpace ParallelDerefinementMatrix and
-   /// ParDerefineMatrixOp
+   /// ParFiniteElementSpace ParallelDerefinementMatrix and ParDerefineMatrixOp
+   DEREFINEMENT_MATRIX_CONSTRUCTION_DATA = 291,
+   /// ParNCMesh::GetFaceNeighbors face neighbor orientations exchange
+   NC_FACE_NBR_ORIENTATIONS = 294,
 };
 
 enum VarMessageTag
@@ -787,9 +788,9 @@ struct VarMessage
    template<typename MapT>
    static void IsendAll(MapT& rank_msg, MPI_Comm comm)
    {
-      for (auto it = rank_msg.begin(); it != rank_msg.end(); ++it)
+      for (auto &[rank, msg] : rank_msg)
       {
-         it->second.Isend(it->first, comm);
+         msg.Isend(rank, comm);
       }
    }
 
@@ -797,10 +798,10 @@ struct VarMessage
    template<typename MapT>
    static void WaitAllSent(MapT& rank_msg)
    {
-      for (auto it = rank_msg.begin(); it != rank_msg.end(); ++it)
+      for (auto &[rank, msg] : rank_msg)
       {
-         MPI_Wait(&it->second.send_request, MPI_STATUS_IGNORE);
-         it->second.Clear();
+         MPI_Wait(&msg.send_request, MPI_STATUS_IGNORE);
+         msg.Clear();
       }
    }
 
@@ -809,9 +810,8 @@ struct VarMessage
    template<typename MapT>
    static bool TestAllSent(MapT& rank_msg)
    {
-      for (auto it = rank_msg.begin(); it != rank_msg.end(); ++it)
+      for (auto &[rank, msg] : rank_msg)
       {
-         VarMessage &msg = it->second;
          if (msg.send_request != MPI_REQUEST_NULL)
          {
             int sent;

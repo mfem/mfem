@@ -227,7 +227,10 @@ TEST_CASE("ParMeshMakeSimplicial", "[Parallel], [ParMesh]")
 
 TEST_CASE("ParMeshPrintLoadEmptyCurvedPartitions", "[Parallel], [ParMesh]")
 {
-   Mesh mesh = Mesh::MakeCartesian3D(1, 1, 1, Element::HEXAHEDRON);
+   const int dim = GENERATE(2, 3);
+   Mesh mesh = (dim == 2) ?
+               Mesh::MakeCartesian2D(1, 1, Element::QUADRILATERAL) :
+               Mesh::MakeCartesian3D(1, 1, 1, Element::HEXAHEDRON);
    mesh.SetCurvature(2);
    ParMesh pmesh(MPI_COMM_WORLD, mesh);
 
@@ -243,8 +246,9 @@ TEST_CASE("ParMeshPrintLoadEmptyCurvedPartitions", "[Parallel], [ParMesh]")
    REQUIRE(recovered.GetNE() == pmesh.GetNE());
    REQUIRE(recovered.GetGlobalNE() == 1);
    REQUIRE(recovered.GetNodes() != nullptr);
-   REQUIRE(recovered.SpaceDimension() == 3);
-   REQUIRE(recovered.GetTypicalElementGeometry() == Geometry::CUBE);
+   REQUIRE(recovered.SpaceDimension() == dim);
+   REQUIRE(recovered.GetTypicalElementGeometry() ==
+           (dim == 2 ? Geometry::SQUARE : Geometry::CUBE));
    REQUIRE(recovered.GetNodes()->Size() == pmesh.GetNodes()->Size());
 
    if (recovered.GetNodes()->Size() > 0)
@@ -291,6 +295,25 @@ TEST_CASE("ParMeshMakeSimplicial interior boundary", "[Parallel], [ParMesh]")
    {
       REQUIRE(simplex_mesh.GetBdrAttribute(i) == pmesh.GetBdrAttribute(i));
    }
+}
+
+TEST_CASE("ParMesh MakeRefined tetrahedra shared faces", "[Parallel][ParMesh]")
+{
+   // ParMesh::MakeRefined places the vertices of refined shared faces from
+   // the H1 face DOFs of the original mesh. At refinement factor 4 and above,
+   // those vertices must come from GetFaceDofs of the local face;
+   // GetSharedTriangleDofs can map them off the refined volume face table,
+   // and FinalizeParTopo then aborts in STable3D::operator().
+   Mesh serial = Mesh::MakeCartesian3D(2, 2, 2, Element::TETRAHEDRON);
+   ParMesh pmesh(MPI_COMM_WORLD, serial);
+
+   const int ref_factor = GENERATE(3, 4);
+   ParMesh refined =
+      ParMesh::MakeRefined(pmesh, ref_factor, BasisType::GaussLobatto);
+
+   REQUIRE(refined.GetNE() ==
+           pmesh.GetNE() * ref_factor * ref_factor * ref_factor);
+   REQUIRE(refined.CheckElementOrientation(false) == 0);
 }
 
 #endif // MFEM_USE_MPI

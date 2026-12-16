@@ -714,7 +714,7 @@ public:
    {}
 
    /// Destructor
-   virtual ~TimeDependentAdjointOperator() {};
+   virtual ~TimeDependentAdjointOperator() {}
 
    /**
       \brief Provide the operator integration of a quadrature equation
@@ -722,7 +722,7 @@ public:
       \param[in] y The current value at time t
       \param[out] qdot The current quadrature rate value at t
    */
-   virtual void QuadratureIntegration(const Vector &y, Vector &qdot) const {};
+   virtual void QuadratureIntegration(const Vector &y, Vector &qdot) const {}
 
    /** @brief Perform the action of the operator:
        @a yBdot = k = f(@a y,@2 yB, t), where
@@ -960,6 +960,9 @@ public:
 
    void MultTranspose(const Vector &x, Vector &y) const override
    { z.SetSize(A->Width()); A->MultTranspose(x, z); B->MultTranspose(x, y); add(alpha, z, beta, y, y); }
+
+   void AssembleDiagonal(Vector &diag) const override
+   { z.SetSize(std::min(A->Height(), A->Width())); A->AssembleDiagonal(z); B->AssembleDiagonal(diag); add(alpha, z, beta, diag, diag); }
 
    virtual ~SumOperator();
 };
