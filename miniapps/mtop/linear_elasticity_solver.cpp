@@ -18,14 +18,6 @@ namespace mfem
 
 namespace
 {
-bool GlobalBooleanOr(MPI_Comm comm, bool value)
-{
-   int local = value ? 1 : 0;
-   int global = 0;
-   MPI_Allreduce(&local, &global, 1, MPI_INT, MPI_MAX, comm);
-   return global != 0;
-}
-
 /// Apply a fixed auxiliary solver through a vector-ordering permutation.
 class ReorderedFixedPreconditioner : public Solver
 {
@@ -43,16 +35,37 @@ public:
    /// Ignore changes to the outer high-order operator.
    void SetOperator(const Operator &) override { }
 
+   void SetPrintLevel(int print_level)
+   {
+      if (auto *amg = dynamic_cast<HypreBoomerAMG *>(solver_.get()))
+      {
+         amg->SetPrintLevel(print_level);
+      }
+   }
+
    /// Reorder, apply the auxiliary solver, and reorder the result back.
    void Mult(const Vector &x, Vector &y) const override
    {
-      inner_x_ = x;
-      Ordering::Reorder(inner_x_, vdim_, outer_ordering_, inner_ordering_);
-      inner_y_.SetSize(Height());
       solver_->iterative_mode = iterative_mode;
+      if (outer_ordering_ == inner_ordering_)
+      {
+         y.SetSize(Height());
+         if (&x == &y)
+         {
+            inner_x_ = x;
+            solver_->Mult(inner_x_, y);
+         }
+         else
+         {
+            solver_->Mult(x, y);
+         }
+         return;
+      }
+
+      Reorder(x, inner_x_, outer_ordering_);
+      inner_y_.SetSize(Height());
       solver_->Mult(inner_x_, inner_y_);
-      y = inner_y_;
-      Ordering::Reorder(y, vdim_, inner_ordering_, outer_ordering_);
+      Reorder(inner_y_, y, inner_ordering_);
    }
 
    /// Apply the symmetric auxiliary preconditioner transpose.
@@ -62,6 +75,25 @@ public:
    }
 
 private:
+   void Reorder(const Vector &input, Vector &output,
+                Ordering::Type input_ordering) const
+   {
+      const int components = vdim_;
+      const int scalar_size = input.Size() / components;
+      const bool by_nodes = input_ordering == Ordering::byNODES;
+      const int block_size = by_nodes ? components : scalar_size;
+      const int stride = by_nodes ? scalar_size : components;
+      output.SetSize(input.Size());
+      output.UseDevice(true);
+      const real_t *input_data = input.Read();
+      real_t *output_data = output.Write();
+      mfem::forall(input.Size(), [=] MFEM_HOST_DEVICE(int index)
+      {
+         output_data[index] =
+            input_data[(index % block_size) * stride + index / block_size];
+      });
+   }
+
    std::unique_ptr<Solver> solver_;
    int vdim_;
    Ordering::Type outer_ordering_;
@@ -280,6 +312,7 @@ void LinearElasticitySolver::ClearBoundaryConditions()
 void LinearElasticitySolver::SetNeedsAssembly(bool needs_assembly) const
 {
    needs_assembly_ = needs_assembly;
+   needs_preconditioner_assembly_ = needs_assembly;
 }
 
 void LinearElasticitySolver::ClearAssembly() const
@@ -303,39 +336,55 @@ void LinearElasticitySolver::SetRelTol(real_t value)
 {
    MFEM_VERIFY(value >= 0.0, "Relative tolerance must be nonnegative.");
    rel_tol_ = value;
-   SetNeedsAssembly();
+   if (cg_) { cg_->SetRelTol(value); }
 }
 
 void LinearElasticitySolver::SetAbsTol(real_t value)
 {
    MFEM_VERIFY(value >= 0.0, "Absolute tolerance must be nonnegative.");
    abs_tol_ = value;
-   SetNeedsAssembly();
+   if (cg_) { cg_->SetAbsTol(value); }
 }
 
 void LinearElasticitySolver::SetMaxIter(int value)
 {
    MFEM_VERIFY(value > 0, "Maximum iteration count must be positive.");
    max_iter_ = value;
-   SetNeedsAssembly();
+   if (cg_) { cg_->SetMaxIter(value); }
 }
 
 void LinearElasticitySolver::SetPrintLevel(int value)
 {
    print_level_ = value;
-   SetNeedsAssembly();
+   if (cg_) { cg_->SetPrintLevel(value); }
+   const int amg_print_level = value > 1 ? 1 : 0;
+   for (auto &amg : lor_amg_blocks_)
+   {
+      amg->SetPrintLevel(amg_print_level);
+   }
+   if (auto *reordered = dynamic_cast<ReorderedFixedPreconditioner *>(
+                            preconditioner_.get()))
+   {
+      reordered->SetPrintLevel(amg_print_level);
+   }
 }
 
 void LinearElasticitySolver::SetPreconditionerType(PreconditionerType type)
 {
+   if (preconditioner_type_ == type) { return; }
    preconditioner_type_ = type;
-   SetNeedsAssembly();
+   needs_preconditioner_assembly_ = true;
 }
 
 void LinearElasticitySolver::SetMonolithicLOROrdering(Ordering::Type ordering)
 {
+   if (monolithic_lor_ordering_ == ordering) { return; }
    monolithic_lor_ordering_ = ordering;
-   SetNeedsAssembly();
+   if (preconditioner_type_ == PreconditionerType::AMG ||
+       preconditioner_type_ == PreconditionerType::LORMonolithicAMG)
+   {
+      needs_preconditioner_assembly_ = true;
+   }
 }
 
 int LinearElasticitySolver::GetNumIterations() const
@@ -411,10 +460,13 @@ void LinearElasticitySolver::BuildLORDiagonalAMG() const
    MFEM_VERIFY(fespace_.GetOrdering() == Ordering::byNODES,
                "Diagonal LOR/AMG requires Ordering::byNODES.");
    const int dim = fespace_.GetVDim();
-   lor_ho_fespace_.reset(new ParFiniteElementSpace(
-                           fespace_.GetParMesh(), fespace_.FEColl(), 1,
-                           Ordering::byNODES));
-   lor_disc_.reset(new ParLORDiscretization(*lor_ho_fespace_));
+   if (!lor_disc_)
+   {
+      lor_ho_fespace_.reset(new ParFiniteElementSpace(
+                              fespace_.GetParMesh(), fespace_.FEColl(), 1,
+                              Ordering::byNODES));
+      lor_disc_.reset(new ParLORDiscretization(*lor_ho_fespace_));
+   }
    ParFiniteElementSpace &lor_space = lor_disc_->GetParFESpace();
    lor_integrator_.reset(new ElasticityIntegrator(*lambda_, *mu_));
 
@@ -518,15 +570,18 @@ void LinearElasticitySolver::BuildAMG() const
 
 void LinearElasticitySolver::BuildLORMonolithicAMG() const
 {
-   ParFiniteElementSpace *high_order_space = &fespace_;
-   if (monolithic_lor_ordering_ != fespace_.GetOrdering())
+   if (!lor_disc_ && monolithic_lor_ordering_ != fespace_.GetOrdering())
    {
       lor_ho_fespace_.reset(new ParFiniteElementSpace(
                               fespace_.GetParMesh(), fespace_.FEColl(), fespace_.GetVDim(),
                               monolithic_lor_ordering_));
-      high_order_space = lor_ho_fespace_.get();
    }
-   lor_disc_.reset(new ParLORDiscretization(*high_order_space));
+   ParFiniteElementSpace *high_order_space =
+      lor_ho_fespace_ ? lor_ho_fespace_.get() : &fespace_;
+   if (!lor_disc_)
+   {
+      lor_disc_.reset(new ParLORDiscretization(*high_order_space));
+   }
    ParFiniteElementSpace &lor_space = lor_disc_->GetParFESpace();
 
    Array<int> lor_ess_tdofs;
@@ -557,7 +612,25 @@ void LinearElasticitySolver::BuildLORMonolithicAMG() const
                             monolithic_lor_ordering_));
 }
 
-void LinearElasticitySolver::ResetAssembly() const
+bool LinearElasticitySolver::CanReuseLORStructure() const
+{
+   const bool diagonal =
+      preconditioner_type_ == PreconditionerType::LORDiagonalAMG;
+   const bool monolithic =
+      preconditioner_type_ == PreconditionerType::LORMonolithicAMG;
+   if (!lor_disc_ || (!diagonal && !monolithic)) { return false; }
+
+   const ParMesh &mesh = *fespace_.GetParMesh();
+   const ParFiniteElementSpace &lor_space = lor_disc_->GetParFESpace();
+   return lor_mesh_sequence_ == mesh.GetSequence() &&
+          lor_nodes_sequence_ == mesh.GetNodesSequence() &&
+          lor_fespace_sequence_ == fespace_.GetSequence() &&
+          lor_space.GetVDim() == (diagonal ? 1 : fespace_.GetVDim()) &&
+          lor_space.GetOrdering() == (diagonal ? Ordering::byNODES :
+                                      monolithic_lor_ordering_);
+}
+
+void LinearElasticitySolver::ResetPreconditioner(bool discard_lor) const
 {
    cg_.reset();
    preconditioner_.reset();
@@ -570,9 +643,20 @@ void LinearElasticitySolver::ResetAssembly() const
    lor_blocks_.clear();
    lor_forms_.clear();
    lor_integrator_.reset();
-   lor_disc_.reset();
-   lor_ho_fespace_.reset();
+   if (discard_lor)
+   {
+      lor_disc_.reset();
+      lor_ho_fespace_.reset();
+      lor_mesh_sequence_ = -1;
+      lor_nodes_sequence_ = -1;
+      lor_fespace_sequence_ = -1;
+   }
    lor_block_offsets_.SetSize(0);
+}
+
+void LinearElasticitySolver::ResetAssembly(bool discard_lor) const
+{
+   ResetPreconditioner(discard_lor);
    system_operator_.Clear();
    form_.reset();
 }
@@ -655,25 +739,45 @@ void LinearElasticitySolver::ZeroConstrainedDofs(Vector &vector) const
 
 void LinearElasticitySolver::Assemble() const
 {
-   if (!GlobalBooleanOr(fespace_.GetComm(), needs_assembly_)) { return; }
+   const int local_updates[3] =
+   {
+      needs_assembly_, needs_preconditioner_assembly_, !CanReuseLORStructure()
+   };
+   int global_updates[3] = {0, 0, 0};
+   MPI_Allreduce(local_updates, global_updates, 3, MPI_INT, MPI_MAX,
+                 fespace_.GetComm());
+   if (!global_updates[0] && !global_updates[1]) { return; }
 
-   BuildEssentialTrueDofs();
-   ResetAssembly();
+   if (global_updates[0])
+   {
+      BuildEssentialTrueDofs();
+      ResetAssembly(global_updates[2] != 0);
 
-   StopWatch assembly_timer;
-   assembly_timer.Start();
-   form_.reset(new ParBilinearForm(&fespace_));
-   form_->SetAssemblyLevel(AssemblyLevel::PARTIAL);
-   form_->AddDomainIntegrator(new ElasticityIntegrator(*lambda_, *mu_));
-   form_->Assemble();
-   system_operator_.SetType(Operator::ANY_TYPE);
-   form_->FormSystemMatrix(ess_tdofs_, system_operator_);
-   assembly_timer.Stop();
-   assembly_time_ = assembly_timer.RealTime();
+      StopWatch assembly_timer;
+      assembly_timer.Start();
+      form_.reset(new ParBilinearForm(&fespace_));
+      form_->SetAssemblyLevel(AssemblyLevel::PARTIAL);
+      form_->AddDomainIntegrator(new ElasticityIntegrator(*lambda_, *mu_));
+      form_->Assemble();
+      system_operator_.SetType(Operator::ANY_TYPE);
+      form_->FormSystemMatrix(ess_tdofs_, system_operator_);
+      assembly_timer.Stop();
+      assembly_time_ = assembly_timer.RealTime();
+   }
+   else
+   {
+      ResetPreconditioner(global_updates[2] != 0);
+   }
 
    StopWatch prec_timer;
    prec_timer.Start();
    BuildPreconditioner();
+   if (lor_disc_)
+   {
+      lor_mesh_sequence_ = fespace_.GetParMesh()->GetSequence();
+      lor_nodes_sequence_ = fespace_.GetParMesh()->GetNodesSequence();
+      lor_fespace_sequence_ = fespace_.GetSequence();
+   }
    prec_timer.Stop();
    prec_assembly_time_ = prec_timer.RealTime();
    cg_.reset(new CGSolver(fespace_.GetComm()));
@@ -689,6 +793,7 @@ void LinearElasticitySolver::Assemble() const
                system_operator_->Width() == Width(),
                "Assembled elasticity operator size does not match the solver.");
    needs_assembly_ = false;
+   needs_preconditioner_assembly_ = false;
 }
 
 void LinearElasticitySolver::Mult(const Vector &rhs, Vector &solution) const
@@ -728,6 +833,7 @@ void LinearElasticitySolver::SolveForward(const Vector &rhs,
    }
    cg_->iterative_mode = use_initial_guess;
    cg_->Mult(solve_rhs_, solution);
+   indices = ess_tdofs_.HostRead();
    data = solution.HostReadWrite();
    for (int i = 0; i < ess_tdofs_.Size(); ++i)
    {

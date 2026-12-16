@@ -400,6 +400,21 @@ endif()
 #-----------------------------------------------------------
 # Define executables and tests
 if (MFEM_USE_MPI)
+    if (MFEM_USE_DOUBLE)
+        mfem_add_executable(plinear_elasticity_solver_tests
+            punit_test_main.cpp miniapps/test_linear_elasticity_solver.cpp
+            ../../miniapps/mtop/linear_elasticity_solver.cpp)
+        target_link_libraries(plinear_elasticity_solver_tests mfem)
+        add_dependencies(${MFEM_ALL_TESTS_TARGET_NAME}
+            plinear_elasticity_solver_tests)
+        foreach(num_procs 1 ${MFEM_MPI_NP})
+            add_test(NAME plinear_elasticity_solver_tests_np${num_procs}
+                COMMAND ${MPIEXEC} ${MPIEXEC_NUMPROC_FLAG} ${num_procs}
+                ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:plinear_elasticity_solver_tests>
+                ${MPIEXEC_POSTFLAGS})
+        endforeach()
+    endif()
     # punit_tests
     if (MFEM_USE_CUDA)
         set_property(SOURCE punit_test_main.cpp PROPERTY LANGUAGE CUDA)

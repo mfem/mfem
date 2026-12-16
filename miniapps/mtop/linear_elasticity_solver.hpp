@@ -122,13 +122,15 @@ public:
    /// Remove all homogeneous and prescribed displacement boundary conditions.
    void ClearBoundaryConditions();
 
-   /// Return true when Assemble() must rebuild the PA system.
-   bool NeedsAssembly() const { return needs_assembly_; }
+   /// Return true when the PA system or preconditioner needs assembly.
+   bool NeedsAssembly() const
+   { return needs_assembly_ || needs_preconditioner_assembly_; }
 
-   /// Force or clear the lazy assembly flag.
+   /// Force or clear both the operator and preconditioner assembly flags.
    void SetNeedsAssembly(bool needs_assembly = true) const;
 
-   /// Assemble the PA operator, constrained system, preconditioner, and CG.
+   /// Assemble the PA operator, constrained system, preconditioner, and CG,
+   /// reusing unchanged LOR meshes, spaces, and hanging-node constraints.
    void Assemble() const;
 
    /// Release solver-owned assembly data and work vectors on all MPI ranks.
@@ -141,26 +143,26 @@ public:
    /// Safe before assembly and on repeated calls.
    void ClearAssembly() const;
 
-   /// Set the CG relative tolerance.
+   /// Set the CG relative tolerance without reassembly.
    void SetRelTol(real_t rel_tol);
 
-   /// Set the CG absolute tolerance.
+   /// Set the CG absolute tolerance without reassembly.
    void SetAbsTol(real_t abs_tol);
 
-   /// Set the maximum number of CG iterations.
+   /// Set the maximum number of CG iterations without reassembly.
    void SetMaxIter(int max_iter);
 
-   /// Set the CG print level.
+   /// Set the CG and AMG print levels without reassembly.
    void SetPrintLevel(int print_level);
 
-   /// Select the preconditioner and mark the solver dirty.
+   /// Change the preconditioner without invalidating the PA operator.
    ///
    /// Diagonal LOR/AMG requires Ordering::byNODES. Plain AMG and monolithic
    /// LOR/AMG support either auxiliary ordering and enable rigid-body
    /// near-nullspace vectors only for Ordering::byVDIM.
    void SetPreconditionerType(PreconditionerType type);
 
-   /// Select the vector ordering for plain AMG and monolithic LOR/AMG.
+   /// Change the auxiliary ordering, rebuilding only the affected preconditioner.
    /// Ordering::byVDIM enables BoomerAMG rigid-body near-nullspace vectors;
    /// Ordering::byNODES uses generic systems AMG without rigid-body modes.
    void SetMonolithicLOROrdering(Ordering::Type ordering);
@@ -249,7 +251,11 @@ private:
    void ValidateSpace() const;
 
    /// Release assembled operators and preconditioners in dependency order.
-   void ResetAssembly() const;
+   void ResetAssembly(bool discard_lor = true) const;
+
+   void ResetPreconditioner(bool discard_lor = true) const;
+
+   bool CanReuseLORStructure() const;
 
    /// Build essential true dofs from homogeneous and component-wise data.
    void BuildEssentialTrueDofs() const;
@@ -302,6 +308,7 @@ private:
    std::map<int, std::shared_ptr<VectorCoefficient> > boundary_loads_;
 
    mutable bool needs_assembly_ = true;
+   mutable bool needs_preconditioner_assembly_ = true;
    real_t rel_tol_ = 1.0e-12;
    real_t abs_tol_ = 0.0;
    int max_iter_ = 500;
@@ -315,6 +322,9 @@ private:
 
    mutable std::unique_ptr<ParFiniteElementSpace> lor_ho_fespace_;
    mutable std::unique_ptr<ParLORDiscretization> lor_disc_;
+   mutable long lor_mesh_sequence_ = -1;
+   mutable long lor_nodes_sequence_ = -1;
+   mutable long lor_fespace_sequence_ = -1;
    mutable std::unique_ptr<ParFiniteElementSpace> amg_fespace_;
    mutable std::unique_ptr<ParBilinearForm> amg_form_;
    mutable std::unique_ptr<HypreParMatrix> amg_matrix_;
