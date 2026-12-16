@@ -558,6 +558,53 @@ TEST_CASE("MixedBilinearFormSubMeshBoundaryOrientation",
                                       Array<int>({1, 2, 3, 64}));
 }
 
+// On the coarse side of a nonconforming material interface, the boundary elements
+// of the SubMesh have the attribute of the parent boundary elements, which exist
+// only on the refined faces of the other side.
+TEST_CASE("MixedBilinearFormSubMeshNonconformingInterface",
+          "[FormRectangularSystemMatrix]")
+{
+   const auto space = GENERATE(BdrSpace::H1, BdrSpace::VECTOR_H1, BdrSpace::ND,
+                               BdrSpace::RT);
+   const int attribute = GENERATE(1, 2);
+   const int refined_attribute = GENERATE(1, 2);
+   CAPTURE(space, attribute, refined_attribute);
+
+   Mesh mesh = CreateTwoMaterialMesh(Element::HEXAHEDRON, true);
+   Array<int> refinements;
+   for (int i = 0; i < mesh.GetNE(); i++)
+   {
+      if (mesh.GetAttribute(i) == refined_attribute) { refinements.Append(i); }
+   }
+   mesh.GeneralRefinement(refinements, 1);
+   REQUIRE(mesh.Nonconforming());
+
+   CheckSubMeshBoundaryIntegrators<MixedBilinearForm, SubMesh, Mesh,
+                                   FiniteElementSpace, GridFunction>(
+                                      mesh, space, Array<int>({attribute}),
+                                      Array<int>({3}));
+}
+
+#ifdef MFEM_USE_EXCEPTIONS
+TEST_CASE("MixedBilinearFormSubMeshPartialAssembly",
+          "[FormRectangularSystemMatrix]")
+{
+   const bool trial_on_submesh = GENERATE(true, false);
+   CAPTURE(trial_on_submesh);
+
+   Mesh mesh = CreateTwoMaterialMesh(Element::QUADRILATERAL, true);
+   auto submesh = SubMesh::CreateFromDomain(mesh, Array<int>({2}));
+   H1_FECollection fec(2, mesh.Dimension());
+   FiniteElementSpace fes(&mesh, &fec), sub_fes(&submesh, &fec);
+
+   MixedBilinearForm form(trial_on_submesh ? &sub_fes : &fes,
+                          trial_on_submesh ? &fes : &sub_fes);
+   form.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+   form.AddDomainIntegrator(new MassIntegrator);
+   REQUIRE_THROWS(form.Assemble());
+}
+#endif // MFEM_USE_EXCEPTIONS
+
 enum class TraceSpace { DG_INTERFACE, H1_TRACE, RT_TRACE };
 
 std::unique_ptr<FiniteElementCollection> MakeTraceFEC(TraceSpace space, int dim)
@@ -919,7 +966,41 @@ TEST_CASE("ParMixedBilinearFormSubMeshBoundaryOrientation",
    CheckSubMeshBoundaryIntegrators<ParMixedBilinearForm, ParSubMesh, ParMesh,
                                    ParFiniteElementSpace, ParGridFunction>(
                                       pmesh, space, Array<int>({attribute}),
-                                      Array<int>({1, 2, 64}));
+                                      Array<int>({1, 2, 3, 64}));
+}
+
+// The material interface is on the boundary between MPI ranks, so each of its
+// parent boundary elements is on only one of the two ranks next to it. The other
+// rank has to assemble the interface terms too, if it has the SubMesh elements.
+TEST_CASE("ParMixedBilinearFormSubMeshSharedInterface",
+          "[Parallel], [FormRectangularSystemMatrix]")
+{
+   const auto type = GENERATE(Element::QUADRILATERAL, Element::TRIANGLE,
+                              Element::HEXAHEDRON, Element::TETRAHEDRON);
+   const auto space = GENERATE(BdrSpace::H1, BdrSpace::VECTOR_H1, BdrSpace::ND,
+                               BdrSpace::RT);
+   const int attribute = GENERATE(1, 2);
+   // In 3D, this changes the rank that has the interface boundary elements
+   const bool flip_interface = GENERATE(false, true);
+   CAPTURE(type, space, attribute, flip_interface);
+
+   Mesh mesh = CreateTwoMaterialMesh(type, true, flip_interface);
+   // Elements next to each other across the interface are on different ranks, if
+   // there is more than one rank.
+   Array<int> partitioning(mesh.GetNE());
+   Vector center;
+   for (int i = 0; i < mesh.GetNE(); i++)
+   {
+      mesh.GetElementCenter(i, center);
+      const int part = (center(0) < 0.5 ? 0 : 1) + (center(1) < 0.5 ? 0 : 2);
+      partitioning[i] = part % Mpi::WorldSize();
+   }
+   ParMesh pmesh(MPI_COMM_WORLD, mesh, partitioning.GetData());
+
+   CheckSubMeshBoundaryIntegrators<ParMixedBilinearForm, ParSubMesh, ParMesh,
+                                   ParFiniteElementSpace, ParGridFunction>(
+                                      pmesh, space, Array<int>({attribute}),
+                                      Array<int>({3}));
 }
 
 TEST_CASE("ParallelFormRectangular",
