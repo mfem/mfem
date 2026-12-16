@@ -100,7 +100,7 @@ New and updated examples and miniapps
 
 Miscellaneous
 -------------
-- Updated the documented minimum supported Conduit version to 0.9.5.
+- Updated the documented minimum supported Conduit version to 0.9.6.
 
 - Added continuous benchmarking of selected tests/benchmarks in GitHub CI
   using CodSpeed (https://codspeed.io), enabled by the new CMake option
