@@ -54,12 +54,12 @@ setup:
 debug_ser_gcc_10:
   extends: .mfem_job_on_dane
   variables:
-    SPEC: "%gcc@10.3.1 +debug~mpi cxxflags='-g -O2'"
+    SPEC: "%gcc@10.3.1 +debug~mpi cxxflags=\\\"-g -O2\\\""
 
 debug_par_gcc_10:
   extends: .mfem_job_on_dane
   variables:
-    SPEC: "%gcc@10.3.1 +debug+mpi cxxflags='-g -O2'"
+    SPEC: "%gcc@10.3.1 +debug+mpi cxxflags=\\\"-g -O2\\\""
 
 opt_ser_gcc_10:
   extends: .mfem_job_on_dane
