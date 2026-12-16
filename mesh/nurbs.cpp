@@ -1016,6 +1016,7 @@ void KnotVector::GetInterpolant(const Vector &x, const Vector &u,
 {
    BandMatrix A_coll;
    GetInterpolationMatrix(u, A_coll);
+   a.SetSize(x.Size());
    A_coll.Solve(x,a);
 }
 
