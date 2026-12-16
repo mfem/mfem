@@ -35,7 +35,7 @@ class FaceQuadratureSpace;
 struct EntityDofMap
 {
    int ne;      ///< Number of entities
-   int dof;     ///< Number of dofs of one entity
+   int dof;     ///< Number of dofs per entity
    int ndofs;   ///< Number of scalar dofs of the space
    int vdim;    ///< Vector dimension of the space
    bool byvdim; ///< Whether the L-vectors of the space are ordered byVDIM
