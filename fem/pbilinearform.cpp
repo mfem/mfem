@@ -741,6 +741,10 @@ void ParMixedBilinearForm::Assemble(int skip_zeros)
 {
    if (interior_face_integs.Size())
    {
+      // AssembleSharedFaces() uses the same element ids for both spaces
+      MFEM_VERIFY(trial_pfes->GetParMesh() == test_pfes->GetParMesh(),
+                  "ParMixedBilinearForm::Assemble does not support interior face "
+                  "integrators with trial and test spaces on different meshes");
       trial_pfes->ExchangeFaceNbrData();
       test_pfes->ExchangeFaceNbrData();
       if (!ext && mat == NULL)
