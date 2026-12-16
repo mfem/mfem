@@ -56,7 +56,7 @@ BandMatrix::BandMatrix(const DenseMatrix &dm, int bw)
    }
    else
    {
-      Reset(dm, 0.0);
+      Reset(dm, real_t(0.0));
    }
 }
 
@@ -297,7 +297,7 @@ void BandMatrix::Invert(real_t tol, int bw)
    Inverse(inv);
    if (tol <= 0.0)
    {
-      Reset(inv, 0.0);
+      Reset(inv, real_t(0.0));
    }
    else
    {
@@ -456,9 +456,9 @@ void Add(real_t alpha, const BandMatrix &A,
 
 bool BandLUFactors::Factor(int m, real_t tol)
 {
+   int info = -1;
 #ifdef MFEM_USE_LAPACK
    int ldab = 3*bw + 1;
-   int info;
    MFEM_LAPACK_PREFIX(gbtrf_)(&m, &m, &bw, &bw, data, &ldab,
                               ipiv, &info);
 #else
