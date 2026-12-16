@@ -41,15 +41,15 @@ Options used:
 Device configuration: cpu
 Memory configuration: host-std
 Mesh::GeneratePartitioning(...): edgecut = 22
-Hybridization init took 0.00566089s.
+Hybridization init took 0.00790763s.
 ***********************************************************
 dim(V) = 1584
 dim(W) = 792
 dim(M) = 854
 dim(V+W+M) = 3230
 ***********************************************************
-Assembly took 0.00546015s.
-Preconditioner took 3.6974e-05s.
+Assembly took 0.00414398s.
+Preconditioner took 4.8834e-05s.
 LBFGS iteration 0 : ||r|| = 0.0183123
 LBFGS iteration 1 : ||r|| = 0.0183897, ||r||/||r_0|| = 1.00422
 LBFGS iteration 2 : ||r|| = 0.01822, ||r||/||r_0|| = 0.994957
@@ -70,94 +70,103 @@ LBFGS iteration 16 : ||r|| = 0.0103753, ||r||/||r_0|| = 0.566572
 LBFGS iteration 17 : ||r|| = 0.00753398, ||r||/||r_0|| = 0.411416
 LBFGS iteration 18 : ||r|| = 0.00495109, ||r||/||r_0|| = 0.270369
 LBFGS iteration 19 : ||r|| = 0.00263672, ||r||/||r_0|| = 0.143986
-LBFGS iteration 20 : ||r|| = 0.00180552, ||r||/||r_0|| = 0.0985957
+LBFGS iteration 20 : ||r|| = 0.00180551, ||r||/||r_0|| = 0.0985954
 LBFGS iteration 21 : ||r|| = 0.0010424, ||r||/||r_0|| = 0.0569234
-LBFGS iteration 22 : ||r|| = 0.000845398, ||r||/||r_0|| = 0.0461655
-LBFGS iteration 23 : ||r|| = 0.000878093, ||r||/||r_0|| = 0.0479509
-LBFGS iteration 24 : ||r|| = 0.0020106, ||r||/||r_0|| = 0.109795
-LBFGS iteration 25 : ||r|| = 0.00360259, ||r||/||r_0|| = 0.19673
-LBFGS iteration 26 : ||r|| = 0.00105085, ||r||/||r_0|| = 0.0573849
-LBFGS iteration 27 : ||r|| = 0.000468084, ||r||/||r_0|| = 0.0255611
+LBFGS iteration 22 : ||r|| = 0.000845399, ||r||/||r_0|| = 0.0461655
+LBFGS iteration 23 : ||r|| = 0.000878097, ||r||/||r_0|| = 0.0479511
+LBFGS iteration 24 : ||r|| = 0.00201053, ||r||/||r_0|| = 0.109791
+LBFGS iteration 25 : ||r|| = 0.00360268, ||r||/||r_0|| = 0.196735
+LBFGS iteration 26 : ||r|| = 0.00105087, ||r||/||r_0|| = 0.0573861
+LBFGS iteration 27 : ||r|| = 0.000468092, ||r||/||r_0|| = 0.0255615
 LBFGS iteration 28 : ||r|| = 0.000388526, ||r||/||r_0|| = 0.0212166
-LBFGS iteration 29 : ||r|| = 0.000715307, ||r||/||r_0|| = 0.0390615
-LBFGS iteration 30 : ||r|| = 0.0010011, ||r||/||r_0|| = 0.0546678
-LBFGS iteration 31 : ||r|| = 0.00129009, ||r||/||r_0|| = 0.070449
-LBFGS iteration 32 : ||r|| = 0.00120488, ||r||/||r_0|| = 0.065796
-LBFGS iteration 33 : ||r|| = 0.0010397, ||r||/||r_0|| = 0.056776
-LBFGS iteration 34 : ||r|| = 0.000842635, ||r||/||r_0|| = 0.0460146
-LBFGS iteration 35 : ||r|| = 0.00055179, ||r||/||r_0|| = 0.0301321
-LBFGS iteration 36 : ||r|| = 0.000332886, ||r||/||r_0|| = 0.0181782
-LBFGS iteration 37 : ||r|| = 0.00032168, ||r||/||r_0|| = 0.0175663
-LBFGS iteration 38 : ||r|| = 0.000221662, ||r||/||r_0|| = 0.0121045
-LBFGS iteration 39 : ||r|| = 0.000117099, ||r||/||r_0|| = 0.00639455
-LBFGS iteration 40 : ||r|| = 4.50816e-05, ||r||/||r_0|| = 0.00246181
-LBFGS iteration 41 : ||r|| = 4.03684e-05, ||r||/||r_0|| = 0.00220443
-LBFGS iteration 42 : ||r|| = 3.79647e-05, ||r||/||r_0|| = 0.00207318
-LBFGS iteration 43 : ||r|| = 8.35575e-05, ||r||/||r_0|| = 0.00456291
-LBFGS iteration 44 : ||r|| = 0.000150665, ||r||/||r_0|| = 0.00822751
-LBFGS iteration 45 : ||r|| = 5.45142e-05, ||r||/||r_0|| = 0.00297691
-LBFGS iteration 46 : ||r|| = 2.25191e-05, ||r||/||r_0|| = 0.00122972
-LBFGS iteration 47 : ||r|| = 2.06682e-05, ||r||/||r_0|| = 0.00112865
-LBFGS iteration 48 : ||r|| = 7.90455e-05, ||r||/||r_0|| = 0.00431652
-LBFGS iteration 49 : ||r|| = 3.22065e-05, ||r||/||r_0|| = 0.00175873
-LBFGS iteration 50 : ||r|| = 2.65605e-05, ||r||/||r_0|| = 0.00145041
-LBFGS iteration 51 : ||r|| = 2.68134e-05, ||r||/||r_0|| = 0.00146422
-LBFGS iteration 52 : ||r|| = 6.45881e-05, ||r||/||r_0|| = 0.00352703
-LBFGS iteration 53 : ||r|| = 1.05955e-05, ||r||/||r_0|| = 0.000578597
-LBFGS iteration 54 : ||r|| = 8.98655e-06, ||r||/||r_0|| = 0.000490738
-LBFGS iteration 55 : ||r|| = 1.2992e-05, ||r||/||r_0|| = 0.000709464
-LBFGS iteration 56 : ||r|| = 1.45221e-05, ||r||/||r_0|| = 0.000793024
-LBFGS iteration 57 : ||r|| = 1.87896e-05, ||r||/||r_0|| = 0.00102606
-LBFGS iteration 58 : ||r|| = 2.45136e-05, ||r||/||r_0|| = 0.00133864
-LBFGS iteration 59 : ||r|| = 2.47509e-05, ||r||/||r_0|| = 0.0013516
-LBFGS iteration 60 : ||r|| = 2.88764e-05, ||r||/||r_0|| = 0.00157688
-LBFGS iteration 61 : ||r|| = 2.2863e-05, ||r||/||r_0|| = 0.0012485
-LBFGS iteration 62 : ||r|| = 3.98219e-05, ||r||/||r_0|| = 0.0021746
-LBFGS iteration 63 : ||r|| = 2.50186e-05, ||r||/||r_0|| = 0.00136621
-LBFGS iteration 64 : ||r|| = 4.66137e-05, ||r||/||r_0|| = 0.00254548
-LBFGS iteration 65 : ||r|| = 1.02751e-05, ||r||/||r_0|| = 0.0005611
-LBFGS iteration 66 : ||r|| = 2.97215e-06, ||r||/||r_0|| = 0.000162303
-LBFGS iteration 67 : ||r|| = 2.56328e-06, ||r||/||r_0|| = 0.000139976
-LBFGS iteration 68 : ||r|| = 1.2563e-06, ||r||/||r_0|| = 6.86042e-05
-LBFGS iteration 69 : ||r|| = 1.16698e-06, ||r||/||r_0|| = 6.37264e-05
-LBFGS iteration 70 : ||r|| = 2.34145e-06, ||r||/||r_0|| = 0.000127862
-LBFGS iteration 71 : ||r|| = 3.04884e-06, ||r||/||r_0|| = 0.000166491
-LBFGS iteration 72 : ||r|| = 3.24526e-06, ||r||/||r_0|| = 0.000177217
-LBFGS iteration 73 : ||r|| = 6.72659e-06, ||r||/||r_0|| = 0.000367326
-LBFGS iteration 74 : ||r|| = 1.3137e-06, ||r||/||r_0|| = 7.17384e-05
-LBFGS iteration 75 : ||r|| = 8.38078e-07, ||r||/||r_0|| = 4.57657e-05
-LBFGS iteration 76 : ||r|| = 1.38292e-06, ||r||/||r_0|| = 7.55184e-05
-LBFGS iteration 77 : ||r|| = 6.53246e-07, ||r||/||r_0|| = 3.56724e-05
-LBFGS iteration 78 : ||r|| = 8.52558e-07, ||r||/||r_0|| = 4.65565e-05
-LBFGS iteration 79 : ||r|| = 8.37246e-07, ||r||/||r_0|| = 4.57203e-05
-LBFGS iteration 80 : ||r|| = 9.0781e-07, ||r||/||r_0|| = 4.95737e-05
-LBFGS iteration 81 : ||r|| = 3.31016e-07, ||r||/||r_0|| = 1.80761e-05
-LBFGS iteration 82 : ||r|| = 4.1411e-07, ||r||/||r_0|| = 2.26137e-05
-LBFGS iteration 83 : ||r|| = 2.36413e-07, ||r||/||r_0|| = 1.291e-05
-LBFGS iteration 84 : ||r|| = 2.71577e-07, ||r||/||r_0|| = 1.48303e-05
-LBFGS iteration 85 : ||r|| = 1.56913e-07, ||r||/||r_0|| = 8.56872e-06
-LBFGS iteration 86 : ||r|| = 1.37679e-07, ||r||/||r_0|| = 7.5184e-06
-LBFGS iteration 87 : ||r|| = 1.49459e-07, ||r||/||r_0|| = 8.16167e-06
-LBFGS iteration 88 : ||r|| = 1.51637e-07, ||r||/||r_0|| = 8.28057e-06
-LBFGS iteration 89 : ||r|| = 1.68368e-07, ||r||/||r_0|| = 9.19425e-06
-LBFGS iteration 90 : ||r|| = 1.43065e-07, ||r||/||r_0|| = 7.81247e-06
-LBFGS iteration 91 : ||r|| = 1.33416e-07, ||r||/||r_0|| = 7.28558e-06
-LBFGS iteration 92 : ||r|| = 1.00903e-07, ||r||/||r_0|| = 5.51013e-06
-LBFGS iteration 93 : ||r|| = 9.13344e-08, ||r||/||r_0|| = 4.98759e-06
-LBFGS iteration 94 : ||r|| = 8.34632e-08, ||r||/||r_0|| = 4.55776e-06
-LBFGS iteration 95 : ||r|| = 7.41775e-08, ||r||/||r_0|| = 4.05068e-06
-LBFGS iteration 96 : ||r|| = 7.45983e-08, ||r||/||r_0|| = 4.07366e-06
-LBFGS iteration 97 : ||r|| = 7.88108e-08, ||r||/||r_0|| = 4.3037e-06
-LBFGS iteration 98 : ||r|| = 4.83861e-08, ||r||/||r_0|| = 2.64227e-06
-LBFGS iteration 99 : ||r|| = 5.65259e-08, ||r||/||r_0|| = 3.08676e-06
-LBFGS iteration 100 : ||r|| = 3.68516e-08, ||r||/||r_0|| = 2.01239e-06
-LBFGS iteration 101 : ||r|| = 3.91488e-08, ||r||/||r_0|| = 2.13784e-06
-LBFGS iteration 102 : ||r|| = 3.55933e-08, ||r||/||r_0|| = 1.94368e-06
-LBFGS iteration 103 : ||r|| = 4.00971e-08, ||r||/||r_0|| = 2.18962e-06
-LBFGS iteration 104 : ||r|| = 3.30383e-08, ||r||/||r_0|| = 1.80416e-06
-LBFGS iteration 105 : ||r|| = 2.40847e-08, ||r||/||r_0|| = 1.31521e-06
-LBFGS iteration 106 : ||r|| = 1.80506e-08, ||r||/||r_0|| = 9.85707e-07
-LBFGS/Newton+GMRES converged in 106 iterations with a residual norm of 1.80506e-08.
-Solver took 7.70143s.
+LBFGS iteration 29 : ||r|| = 0.000715281, ||r||/||r_0|| = 0.03906
+LBFGS iteration 30 : ||r|| = 0.00100088, ||r||/||r_0|| = 0.0546562
+LBFGS iteration 31 : ||r|| = 0.00129033, ||r||/||r_0|| = 0.0704622
+LBFGS iteration 32 : ||r|| = 0.00120497, ||r||/||r_0|| = 0.065801
+LBFGS iteration 33 : ||r|| = 0.00103957, ||r||/||r_0|| = 0.0567687
+LBFGS iteration 34 : ||r|| = 0.000843835, ||r||/||r_0|| = 0.0460801
+LBFGS iteration 35 : ||r|| = 0.000553073, ||r||/||r_0|| = 0.0302022
+LBFGS iteration 36 : ||r|| = 0.000334154, ||r||/||r_0|| = 0.0182475
+LBFGS iteration 37 : ||r|| = 0.000323912, ||r||/||r_0|| = 0.0176882
+LBFGS iteration 38 : ||r|| = 0.000223609, ||r||/||r_0|| = 0.0122109
+LBFGS iteration 39 : ||r|| = 0.000117144, ||r||/||r_0|| = 0.00639698
+LBFGS iteration 40 : ||r|| = 4.5081e-05, ||r||/||r_0|| = 0.00246178
+LBFGS iteration 41 : ||r|| = 4.03926e-05, ||r||/||r_0|| = 0.00220576
+LBFGS iteration 42 : ||r|| = 3.79077e-05, ||r||/||r_0|| = 0.00207006
+LBFGS iteration 43 : ||r|| = 8.57938e-05, ||r||/||r_0|| = 0.00468503
+LBFGS iteration 44 : ||r|| = 0.000152082, ||r||/||r_0|| = 0.00830487
+LBFGS iteration 45 : ||r|| = 5.41505e-05, ||r||/||r_0|| = 0.00295705
+LBFGS iteration 46 : ||r|| = 2.26028e-05, ||r||/||r_0|| = 0.0012343
+LBFGS iteration 47 : ||r|| = 2.06515e-05, ||r||/||r_0|| = 0.00112774
+LBFGS iteration 48 : ||r|| = 8.16459e-05, ||r||/||r_0|| = 0.00445851
+LBFGS iteration 49 : ||r|| = 3.18475e-05, ||r||/||r_0|| = 0.00173913
+LBFGS iteration 50 : ||r|| = 2.55707e-05, ||r||/||r_0|| = 0.00139636
+LBFGS iteration 51 : ||r|| = 2.64455e-05, ||r||/||r_0|| = 0.00144414
+LBFGS iteration 52 : ||r|| = 6.74642e-05, ||r||/||r_0|| = 0.00368408
+LBFGS iteration 53 : ||r|| = 1.03956e-05, ||r||/||r_0|| = 0.000567685
+LBFGS iteration 54 : ||r|| = 8.62393e-06, ||r||/||r_0|| = 0.000470935
+LBFGS iteration 55 : ||r|| = 1.23251e-05, ||r||/||r_0|| = 0.000673049
+LBFGS iteration 56 : ||r|| = 1.47988e-05, ||r||/||r_0|| = 0.000808132
+LBFGS iteration 57 : ||r|| = 1.71317e-05, ||r||/||r_0|| = 0.000935528
+LBFGS iteration 58 : ||r|| = 2.14855e-05, ||r||/||r_0|| = 0.00117328
+LBFGS iteration 59 : ||r|| = 2.23688e-05, ||r||/||r_0|| = 0.00122151
+LBFGS iteration 60 : ||r|| = 3.16822e-05, ||r||/||r_0|| = 0.0017301
+LBFGS iteration 61 : ||r|| = 2.37524e-05, ||r||/||r_0|| = 0.00129707
+LBFGS iteration 62 : ||r|| = 3.97887e-05, ||r||/||r_0|| = 0.00217278
+LBFGS iteration 63 : ||r|| = 2.7108e-05, ||r||/||r_0|| = 0.00148032
+LBFGS iteration 64 : ||r|| = 5.9862e-05, ||r||/||r_0|| = 0.00326894
+LBFGS iteration 65 : ||r|| = 1.83662e-05, ||r||/||r_0|| = 0.00100294
+LBFGS iteration 66 : ||r|| = 1.97776e-05, ||r||/||r_0|| = 0.00108002
+LBFGS iteration 67 : ||r|| = 2.80269e-06, ||r||/||r_0|| = 0.000153049
+LBFGS iteration 68 : ||r|| = 1.11827e-06, ||r||/||r_0|| = 6.10666e-05
+LBFGS iteration 69 : ||r|| = 1.19148e-06, ||r||/||r_0|| = 6.50643e-05
+LBFGS iteration 70 : ||r|| = 2.83769e-06, ||r||/||r_0|| = 0.00015496
+LBFGS iteration 71 : ||r|| = 3.17615e-06, ||r||/||r_0|| = 0.000173443
+LBFGS iteration 72 : ||r|| = 3.98334e-06, ||r||/||r_0|| = 0.000217522
+LBFGS iteration 73 : ||r|| = 3.99622e-06, ||r||/||r_0|| = 0.000218225
+LBFGS iteration 74 : ||r|| = 1.46993e-06, ||r||/||r_0|| = 8.02697e-05
+LBFGS iteration 75 : ||r|| = 8.92306e-07, ||r||/||r_0|| = 4.8727e-05
+LBFGS iteration 76 : ||r|| = 8.57989e-07, ||r||/||r_0|| = 4.6853e-05
+LBFGS iteration 77 : ||r|| = 1.15887e-06, ||r||/||r_0|| = 6.32834e-05
+LBFGS iteration 78 : ||r|| = 8.47633e-07, ||r||/||r_0|| = 4.62875e-05
+LBFGS iteration 79 : ||r|| = 1.48722e-06, ||r||/||r_0|| = 8.12141e-05
+LBFGS iteration 80 : ||r|| = 1.41992e-06, ||r||/||r_0|| = 7.75389e-05
+LBFGS iteration 81 : ||r|| = 1.24998e-06, ||r||/||r_0|| = 6.8259e-05
+LBFGS iteration 82 : ||r|| = 2.31906e-06, ||r||/||r_0|| = 0.000126639
+LBFGS iteration 83 : ||r|| = 2.67319e-06, ||r||/||r_0|| = 0.000145978
+LBFGS iteration 84 : ||r|| = 4.58072e-06, ||r||/||r_0|| = 0.000250144
+LBFGS iteration 85 : ||r|| = 3.19827e-06, ||r||/||r_0|| = 0.000174651
+LBFGS iteration 86 : ||r|| = 5.65663e-06, ||r||/||r_0|| = 0.000308897
+LBFGS iteration 87 : ||r|| = 2.1066e-06, ||r||/||r_0|| = 0.000115037
+LBFGS iteration 88 : ||r|| = 3.86175e-06, ||r||/||r_0|| = 0.000210883
+LBFGS iteration 89 : ||r|| = 7.88059e-07, ||r||/||r_0|| = 4.30343e-05
+LBFGS iteration 90 : ||r|| = 3.13722e-07, ||r||/||r_0|| = 1.71317e-05
+LBFGS iteration 91 : ||r|| = 5.54977e-07, ||r||/||r_0|| = 3.03062e-05
+LBFGS iteration 92 : ||r|| = 3.42484e-07, ||r||/||r_0|| = 1.87024e-05
+LBFGS iteration 93 : ||r|| = 4.48522e-07, ||r||/||r_0|| = 2.44929e-05
+LBFGS iteration 94 : ||r|| = 2.91414e-07, ||r||/||r_0|| = 1.59135e-05
+LBFGS iteration 95 : ||r|| = 2.98018e-07, ||r||/||r_0|| = 1.62742e-05
+LBFGS iteration 96 : ||r|| = 1.04933e-07, ||r||/||r_0|| = 5.7302e-06
+LBFGS iteration 97 : ||r|| = 6.39609e-08, ||r||/||r_0|| = 3.49278e-06
+LBFGS iteration 98 : ||r|| = 5.07504e-08, ||r||/||r_0|| = 2.77137e-06
+LBFGS iteration 99 : ||r|| = 9.25742e-08, ||r||/||r_0|| = 5.05529e-06
+LBFGS iteration 100 : ||r|| = 1.02877e-07, ||r||/||r_0|| = 5.6179e-06
+LBFGS iteration 101 : ||r|| = 1.343e-07, ||r||/||r_0|| = 7.33386e-06
+LBFGS iteration 102 : ||r|| = 1.18401e-07, ||r||/||r_0|| = 6.46563e-06
+LBFGS iteration 103 : ||r|| = 7.26511e-08, ||r||/||r_0|| = 3.96733e-06
+LBFGS iteration 104 : ||r|| = 4.38497e-08, ||r||/||r_0|| = 2.39454e-06
+LBFGS iteration 105 : ||r|| = 3.9127e-08, ||r||/||r_0|| = 2.13665e-06
+LBFGS iteration 106 : ||r|| = 3.61661e-08, ||r||/||r_0|| = 1.97496e-06
+LBFGS iteration 107 : ||r|| = 3.37366e-08, ||r||/||r_0|| = 1.84229e-06
+LBFGS iteration 108 : ||r|| = 3.51643e-08, ||r||/||r_0|| = 1.92025e-06
+LBFGS iteration 109 : ||r|| = 2.60906e-08, ||r||/||r_0|| = 1.42476e-06
+LBFGS iteration 110 : ||r|| = 2.76928e-08, ||r||/||r_0|| = 1.51225e-06
+LBFGS iteration 111 : ||r|| = 1.90084e-08, ||r||/||r_0|| = 1.03801e-06
+LBFGS iteration 112 : ||r|| = 2.59073e-08, ||r||/||r_0|| = 1.41475e-06
+LBFGS iteration 113 : ||r|| = 2.08013e-08, ||r||/||r_0|| = 1.13592e-06
+LBFGS iteration 114 : ||r|| = 2.21374e-08, ||r||/||r_0|| = 1.20888e-06
+LBFGS iteration 115 : ||r|| = 1.49237e-08, ||r||/||r_0|| = 8.1495e-07
+LBFGS/Newton+GMRES converged in 115 iterations with a residual norm of 1.49237e-08.
+Solver took 7.09044s.
 || q_h - q_ex || / || q_ex || = 0.329984
-|| t_h - t_ex || / || t_ex || = 0.0520583
+|| t_h - t_ex || / || t_ex || = 0.0520582
