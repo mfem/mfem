@@ -749,7 +749,12 @@ public:
        # of rows of M = dimension of the test space and
        # of cols of M = dimension of the trial space.
 
-   Both trial and test spaces should be defined on the same mesh.
+   Both trial and test spaces should be defined on the same mesh, or one of them
+   on a SubMesh created directly from a subdomain of the mesh of the other one,
+   see SubMesh::CreateFromDomain(). In the latter case, the integrators are
+   applied on the elements, faces, and boundary elements of the SubMesh. The
+   boundary integrators, see AddBoundaryIntegrator(), skip the SubMesh boundary
+   elements that do not correspond to a boundary element of the parent mesh.
 */
 class MixedBilinearForm : public Matrix
 {

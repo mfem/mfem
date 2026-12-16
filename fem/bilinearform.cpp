@@ -14,11 +14,14 @@
 #include "fem.hpp"
 #include "../general/device.hpp"
 #include "../mesh/submesh/submesh.hpp"
+#include "../mesh/submesh/submesh_utils.hpp"
 #ifdef MFEM_USE_MPI
 #include "../mesh/submesh/psubmesh.hpp"
 #endif
 #include "../mesh/nurbs.hpp"
+#include <algorithm>
 #include <cmath>
+#include <memory>
 
 namespace mfem
 {
@@ -1581,16 +1584,19 @@ void MixedBilinearForm::AddBdrTraceFaceIntegrator(BilinearFormIntegrator *bfi,
    boundary_trace_face_integs_marker.Append(&bdr_marker);
 }
 
-static bool IsSubMesh(const Mesh *sub, const Mesh *parent)
+// Check if sub is a (Par)SubMesh created directly from parent. This excludes a
+// SubMesh of another SubMesh of parent, since the SubMesh id maps refer only to
+// the mesh it was directly created from.
+static bool IsDirectSubMesh(const Mesh *sub, const Mesh *parent)
 {
-   if (SubMesh::IsSubMesh(sub, parent))
+   if (SubMesh::IsSubMesh(sub))
    {
-      return true;
+      return static_cast<const SubMesh *>(sub)->GetParent() == parent;
    }
 #ifdef MFEM_USE_MPI
-   if (ParSubMesh::IsParSubMesh(sub, parent))
+   if (ParSubMesh::IsParSubMesh(sub))
    {
-      return true;
+      return static_cast<const ParSubMesh *>(sub)->GetParent() == parent;
    }
 #endif
    return false;
@@ -1600,7 +1606,8 @@ static bool GetSubMeshParentIDMaps(const Mesh *sub, const Mesh *parent,
                                    const Array<int> *&sub_to_parent_element_ids,
                                    const Array<int> *&sub_to_parent_face_ids,
                                    const Array<int> *&sub_to_parent_edge_ids,
-                                   const Array<int> *&sub_to_parent_vertex_ids)
+                                   const Array<int> *&sub_to_parent_vertex_ids,
+                                   const Array<int> *&sub_to_parent_face_ori)
 {
    if (SubMesh::IsSubMesh(sub, parent))
    {
@@ -1609,6 +1616,7 @@ static bool GetSubMeshParentIDMaps(const Mesh *sub, const Mesh *parent,
       sub_to_parent_face_ids = &submesh->GetParentFaceIDMap();
       sub_to_parent_edge_ids = &submesh->GetParentEdgeIDMap();
       sub_to_parent_vertex_ids = &submesh->GetParentVertexIDMap();
+      sub_to_parent_face_ori = &submesh->GetParentFaceOrientations();
       return true;
    }
 #ifdef MFEM_USE_MPI
@@ -1619,11 +1627,111 @@ static bool GetSubMeshParentIDMaps(const Mesh *sub, const Mesh *parent,
       sub_to_parent_face_ids = &submesh->GetParentFaceIDMap();
       sub_to_parent_edge_ids = &submesh->GetParentEdgeIDMap();
       sub_to_parent_vertex_ids = &submesh->GetParentVertexIDMap();
+      sub_to_parent_face_ori = &submesh->GetParentFaceOrientations();
       return true;
    }
 #endif
    return false;
 }
+
+// The boundary attribute markers of a MixedBilinearForm can be sized for either
+// the trial or the test mesh. When one of these is a SubMesh of the other, a
+// marker can be shorter or longer than the number of boundary attributes on the
+// mesh used for the assembly, so only the attributes common to both are merged.
+static void MergeBdrMarker(const Array<int> &bdr_marker,
+                           Array<int> &bdr_attr_marker)
+{
+   const int size = std::min(bdr_marker.Size(), bdr_attr_marker.Size());
+   for (int i = 0; i < size; i++)
+   {
+      bdr_attr_marker[i] |= bdr_marker[i];
+   }
+}
+
+// Check if a boundary attribute is marked, where a NULL marker marks all of the
+// attributes, and attributes past the end of the marker are not marked.
+static bool IsBdrAttributeMarked(const Array<int> *bdr_marker, int bdr_attr)
+{
+   return bdr_marker == NULL ||
+          (bdr_attr <= bdr_marker->Size() && (*bdr_marker)[bdr_attr-1] != 0);
+}
+
+namespace
+{
+
+// Auxiliary class for the assembly of a MixedBilinearForm with one space on a
+// SubMesh and the other one on its parent mesh. It returns the vdofs of the
+// latter on the faces and the boundary elements of the SubMesh.
+//
+// The integrals are evaluated in the reference frame of the SubMesh faces, which
+// can have different vertex orderings than the corresponding faces and boundary
+// elements of the parent mesh. Therefore, the vdofs that the parent space returns
+// for the latter can't be used directly. Instead, the vdofs are numbered with a
+// space on the SubMesh, and then mapped to the corresponding parent vdofs.
+class SubMeshParentVDofs
+{
+private:
+   // Access to a protected static method of Mesh
+   struct MeshOrientations : public Mesh { using Mesh::ComposeTriOrientations; };
+
+   FiniteElementSpace sub_fes;
+   Array<int> sub_to_parent_vdofs;
+   const Array<int> &parent_face_ori;
+
+   void MapToParent(Array<int> &vdofs) const
+   {
+      for (int &vdof : vdofs)
+      {
+         // Negative vdofs encode a change of sign, see FiniteElementSpace
+         vdof = (vdof >= 0) ? sub_to_parent_vdofs[vdof] :
+                (-1 - sub_to_parent_vdofs[-1-vdof]);
+      }
+   }
+
+public:
+   SubMeshParentVDofs(Mesh &submesh, const FiniteElementSpace &parent_fes,
+                      const Array<int> &parent_element_ids,
+                      const Array<int> &parent_face_ori_)
+      : sub_fes(&submesh, parent_fes.FEColl(), parent_fes.GetVDim(),
+                parent_fes.GetOrdering()),
+        parent_face_ori(parent_face_ori_)
+   {
+      MFEM_VERIFY(!parent_fes.IsVariableOrder(),
+                  "variable order spaces are not supported by the boundary and "
+                  "trace face integrators on a SubMesh");
+      SubMeshUtils::BuildVdofToVdofMap(sub_fes, parent_fes, SubMesh::From::Domain,
+                                       parent_element_ids, sub_to_parent_vdofs);
+   }
+
+   const FiniteElement *GetFaceElement(int face) const
+   { return sub_fes.GetFaceElement(face); }
+
+   // The parent vdofs do not include the effect of a DofTransformation.
+   void GetFaceVDofs(int face, Array<int> &vdofs) const
+   {
+      sub_fes.GetFaceVDofs(face, vdofs);
+      MapToParent(vdofs);
+   }
+
+   void GetBdrElementVDofs(int bdr_elem, Array<int> &vdofs,
+                           DofTransformation &doftrans) const
+   {
+      sub_fes.GetBdrElementVDofs(bdr_elem, vdofs, doftrans);
+      MapToParent(vdofs);
+      if (doftrans.GetDofTransformation())
+      {
+         // The transformation, which is used only on triangles, depends on the
+         // orientation of the boundary element relative to the parent face.
+         int face, ori;
+         sub_fes.GetMesh()->GetBdrElementFace(bdr_elem, &face, &ori);
+         ori = MeshOrientations::ComposeTriOrientations(parent_face_ori[face],
+                                                        ori);
+         doftrans.SetFaceOrientations(Array<int>({ori}));
+      }
+   }
+};
+
+} // anonymous namespace
 
 void MixedBilinearForm::Assemble(int skip_zeros)
 {
@@ -1637,12 +1745,13 @@ void MixedBilinearForm::Assemble(int skip_zeros)
    Mesh *test_mesh = test_fes->GetMesh();
 
    const bool same_mesh = (trial_mesh == test_mesh);
-   const bool is_trial_submesh = IsSubMesh(trial_mesh, test_mesh);
-   const bool is_test_submesh = IsSubMesh(test_mesh, trial_mesh);
+   const bool is_trial_submesh = IsDirectSubMesh(trial_mesh, test_mesh);
+   const bool is_test_submesh = IsDirectSubMesh(test_mesh, trial_mesh);
    const Array<int> *submesh_parent_element_ids = NULL;
    const Array<int> *submesh_parent_face_ids = NULL;
    const Array<int> *submesh_parent_edge_ids = NULL;
    const Array<int> *submesh_parent_vertex_ids = NULL;
+   const Array<int> *submesh_parent_face_ori = NULL;
    Array<int> test_face_to_be;
    Array<int> trial_face_to_be;
 
@@ -1650,20 +1759,25 @@ void MixedBilinearForm::Assemble(int skip_zeros)
    {
       MFEM_VERIFY(is_trial_submesh || is_test_submesh,
                   "MixedBilinearForm::Assemble requires trial and test spaces "
-                  "on the same mesh, or the trial space on a direct SubMesh "
-                  "of the test space");
+                  "on the same mesh, or one of them on a SubMesh created "
+                  "directly from the mesh of the other one");
+      MFEM_VERIFY(trial_mesh->Dimension() == test_mesh->Dimension(),
+                  "MixedBilinearForm::Assemble does not support a SubMesh "
+                  "created from the boundary of its parent mesh");
       if (is_trial_submesh)
       {
          GetSubMeshParentIDMaps(trial_mesh, test_mesh,
                                 submesh_parent_element_ids, submesh_parent_face_ids,
-                                submesh_parent_edge_ids, submesh_parent_vertex_ids);
+                                submesh_parent_edge_ids, submesh_parent_vertex_ids,
+                                submesh_parent_face_ori);
          test_face_to_be = test_mesh->GetFaceToBdrElMap();
       }
       if (is_test_submesh)
       {
          GetSubMeshParentIDMaps(test_mesh, trial_mesh,
                                 submesh_parent_element_ids, submesh_parent_face_ids,
-                                submesh_parent_edge_ids, submesh_parent_vertex_ids);
+                                submesh_parent_edge_ids, submesh_parent_vertex_ids,
+                                submesh_parent_face_ori);
          trial_face_to_be = trial_mesh->GetFaceToBdrElMap();
       }
    }
@@ -1718,6 +1832,20 @@ void MixedBilinearForm::Assemble(int skip_zeros)
       : (*submesh_parent_vertex_ids)[iface];
       return trial_face_to_be[trial_face_id];
    };
+
+   // Used for the space on the parent mesh, when the other one is on a SubMesh, by
+   // the boundary integrators and, for the trial space, the trace face integrators
+   std::unique_ptr<SubMeshParentVDofs> parent_vdofs;
+   const bool has_trace_face_integs = trace_face_integs.Size() ||
+                                      boundary_trace_face_integs.Size();
+   if ((!same_mesh && boundary_integs.Size()) ||
+       (is_test_submesh && has_trace_face_integs))
+   {
+      parent_vdofs.reset(
+         new SubMeshParentVDofs(*mesh, is_trial_submesh ? *test_fes : *trial_fes,
+                                *submesh_parent_element_ids,
+                                *submesh_parent_face_ori));
+   }
 
    if (mat == NULL)
    {
@@ -1795,10 +1923,7 @@ void MixedBilinearForm::Assemble(int skip_zeros)
                                               trial_mesh->bdr_attributes.Max() : 0),
                      "invalid boundary marker for boundary integrator #"
                      << k << ", counting from zero");
-         for (int i = 0; i < bdr_marker.Size(); i++)
-         {
-            bdr_attr_marker[i] |= bdr_marker[i];
-         }
+         MergeBdrMarker(bdr_marker, bdr_attr_marker);
       }
 
       DofTransformation dom_dof_trans, ran_dof_trans;
@@ -1810,16 +1935,30 @@ void MixedBilinearForm::Assemble(int skip_zeros)
          if (bdr_attr_marker[bdr_attr-1] == 0) { continue; }
          if (trial_bdr_elem_id == -1 || test_bdr_elem_id == -1) { continue; }
 
-         trial_fes->GetBdrElementVDofs(trial_bdr_elem_id, trial_vdofs, dom_dof_trans);
-         test_fes->GetBdrElementVDofs(test_bdr_elem_id, test_vdofs, ran_dof_trans);
+         if (is_test_submesh)
+         {
+            parent_vdofs->GetBdrElementVDofs(i, trial_vdofs, dom_dof_trans);
+         }
+         else
+         {
+            trial_fes->GetBdrElementVDofs(i, trial_vdofs, dom_dof_trans);
+         }
+         if (is_trial_submesh)
+         {
+            parent_vdofs->GetBdrElementVDofs(i, test_vdofs, ran_dof_trans);
+         }
+         else
+         {
+            test_fes->GetBdrElementVDofs(i, test_vdofs, ran_dof_trans);
+         }
          eltrans = iterated_fes.GetBdrElementTransformation(i);
 
          elmat.SetSize(test_vdofs.Size(), trial_vdofs.Size());
          elmat = 0.0;
          for (int k = 0; k < boundary_integs.Size(); k++)
          {
-            if (boundary_integs_marker[k] &&
-                (*boundary_integs_marker[k])[bdr_attr-1] == 0) { continue; }
+            if (!IsBdrAttributeMarked(boundary_integs_marker[k], bdr_attr))
+            { continue; }
 
             boundary_integs[k]->AssembleElementMatrix2(
                *trial_fes->GetBE(trial_bdr_elem_id), *test_fes->GetBE(test_bdr_elem_id),
@@ -1907,10 +2046,7 @@ void MixedBilinearForm::Assemble(int skip_zeros)
                                               trial_mesh->bdr_attributes.Max() : 0),
                      "invalid boundary marker for boundary face integrator #"
                      << k << ", counting from zero");
-         for (int i = 0; i < bdr_marker.Size(); i++)
-         {
-            bdr_attr_marker[i] |= bdr_marker[i];
-         }
+         MergeBdrMarker(bdr_marker, bdr_attr_marker);
       }
 
       DofTransformation dom_dof_trans, ran_dof_trans;
@@ -1935,8 +2071,8 @@ void MixedBilinearForm::Assemble(int skip_zeros)
             test_fe2 = test_fe1;
             for (int k = 0; k < boundary_face_integs.Size(); k++)
             {
-               if (boundary_face_integs_marker[k] &&
-                   (*boundary_face_integs_marker[k])[bdr_attr-1] == 0) { continue; }
+               if (!IsBdrAttributeMarked(boundary_face_integs_marker[k], bdr_attr))
+               { continue; }
 
                boundary_face_integs[k]->AssembleFaceMatrix(*trial_fe1, *test_fe1, *trial_fe2,
                                                            *test_fe2,
@@ -1947,6 +2083,28 @@ void MixedBilinearForm::Assemble(int skip_zeros)
          }
       }
    }
+
+   if (is_test_submesh && has_trace_face_integs)
+   {
+      // The trace face integrators do not apply any DofTransformation
+      const FiniteElementCollection *trial_fec = trial_fes->FEColl();
+      MFEM_VERIFY(mesh->Dimension() < 3 ||
+                  !mesh->HasGeometry(Geometry::TRIANGLE) ||
+                  !trial_fec->DofTransformationForGeometry(Geometry::TRIANGLE),
+                  "trace face integrators with a test space on a SubMesh are "
+                  "not supported for trial space " << trial_fec->Name());
+   }
+
+   auto GetTrialFace = [&](int face, Array<int> &vdofs) -> const FiniteElement *
+   {
+      if (is_test_submesh)
+      {
+         parent_vdofs->GetFaceVDofs(face, vdofs);
+         return parent_vdofs->GetFaceElement(face);
+      }
+      trial_fes->GetFaceVDofs(face, vdofs);
+      return trial_fes->GetFaceElement(face);
+   };
 
    if (trace_face_integs.Size())
    {
@@ -1959,9 +2117,8 @@ void MixedBilinearForm::Assemble(int skip_zeros)
       {
          ftr = mesh->GetFaceElementTransformations(i);
          const int test_elem_1 = GetTestElementID(ftr->Elem1No);
-         trial_fes->GetFaceVDofs(i, trial_vdofs);
+         trial_face_fe = GetTrialFace(i, trial_vdofs);
          test_fes->GetElementVDofs(test_elem_1, test_vdofs);
-         trial_face_fe = trial_fes->GetFaceElement(i);
          test_fe1 = test_fes->GetFE(test_elem_1);
          if (ftr->Elem2No >= 0)
          {
@@ -2014,10 +2171,7 @@ void MixedBilinearForm::Assemble(int skip_zeros)
                                               trial_mesh->bdr_attributes.Max() : 0),
                      "invalid boundary marker for boundary trace face "
                      "integrator #" << k << ", counting from zero");
-         for (int i = 0; i < bdr_marker.Size(); i++)
-         {
-            bdr_attr_marker[i] |= bdr_marker[i];
-         }
+         MergeBdrMarker(bdr_marker, bdr_attr_marker);
       }
 
       for (int i = 0; i < num_boundary_elem; i++)
@@ -2030,9 +2184,8 @@ void MixedBilinearForm::Assemble(int skip_zeros)
          {
             const int iface = mesh->GetBdrElementFaceIndex(i);
             const int test_elem_1 = GetTestElementID(ftr->Elem1No);
-            trial_fes->GetFaceVDofs(iface, trial_vdofs);
+            trial_face_fe = GetTrialFace(iface, trial_vdofs);
             test_fes->GetElementVDofs(test_elem_1, test_vdofs);
-            trial_face_fe = trial_fes->GetFaceElement(iface);
             test_fe1 = test_fes->GetFE(test_elem_1);
             // The test_fe2 object is really a dummy and not used on the
             // boundaries, but we can't dereference a NULL pointer, and we don't
@@ -2040,8 +2193,8 @@ void MixedBilinearForm::Assemble(int skip_zeros)
             test_fe2 = test_fe1;
             for (int k = 0; k < boundary_trace_face_integs.Size(); k++)
             {
-               if (boundary_trace_face_integs_marker[k] &&
-                   (*boundary_trace_face_integs_marker[k])[bdr_attr - 1] == 0)
+               if (!IsBdrAttributeMarked(boundary_trace_face_integs_marker[k],
+                                         bdr_attr))
                { continue; }
 
                boundary_trace_face_integs[k]->AssembleFaceMatrix(*trial_face_fe,
