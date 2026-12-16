@@ -252,6 +252,7 @@ public:
    DenseMatrix ToDenseMatrix() const;
 
    /// Returns the Frobenius norm of inv*A - I.
+   /** Returns infinity if @a inv is the inverse of a singular matrix.*/
    real_t TestInverse(const MatrixInverse *inv) const;
 
    /// Prints matrix to stream os.
@@ -326,6 +327,7 @@ private:
 
    void Init(int m, int bw);
    bool own_data = false;
+   bool factored = false;
 public:
    /// Default constructor.
    BandMatrixInverse(bool spd_=false) : a(NULL) { Init(0, 0); }
@@ -352,6 +354,12 @@ public:
    /// Factor a new BandMatrix of the same size
    void Factor(const BandMatrix &mat);
 
+   /** @brief Return true if the factorization is available and can be used.
+
+       Returns false if no matrix is provided, if Factor() is not called yet, or
+       if the factorization failed because the matrix is singular. */
+   bool IsFactored() const { return factored; }
+
    /// Set the BandMatrix to be factorized.
    /// Specified @a op operator needs to be a BandMatrix
    void SetOperator(const Operator &op) override;
@@ -369,7 +377,7 @@ public:
    void Mult(const BandMatrix &B, DenseMatrix &X) const;
 
    /// Multiply the inverse matrix by another matrix: X <- A^{-1} X.
-   void Mult(DenseMatrix &X) const {factors->Solve(width, X.Width(), X.Data());}
+   void Mult(DenseMatrix &X) const;
 
    using Operator::Mult;
 

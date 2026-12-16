@@ -337,6 +337,9 @@ real_t BandMatrix::TestInverse(const MatrixInverse *inv) const
 
    if (binv)
    {
+      // Singular matrix: no inverse available, so the error is infinite
+      if (!binv->IsFactored()) { return infinity(); }
+
       DenseMatrix ans(width);
       binv->Mult(*this, ans);
       ans -= DenseMatrix::Identity(width);
@@ -347,6 +350,9 @@ real_t BandMatrix::TestInverse(const MatrixInverse *inv) const
 
    if (dinv)
    {
+      // Singular matrix: no inverse available, so the error is infinite
+      if (dinv->Det() == 0.0) { return infinity(); }
+
       DenseMatrix ans(width);
       dinv->Mult(ToDenseMatrix(), ans);
       ans -= DenseMatrix::Identity(width);
@@ -552,7 +558,7 @@ void BandMatrixInverse::Factor()
          factors->data[band_row + j * ldab] = a->Elem(i, j);
       }
    }
-   factors->Factor(width);
+   factored = factors->Factor(width);
 }
 
 void BandMatrixInverse::Factor(const BandMatrix &mat)
@@ -578,6 +584,7 @@ void BandMatrixInverse::Factor(const BandMatrix &mat)
 
 void BandMatrixInverse::GetInverseMatrix(DenseMatrix &Ainv) const
 {
+   MFEM_VERIFY(factored, "Matrix is not factored, or it is singular.");
    Ainv.SetSize(width);
    factors->GetInverseMatrix(width,Ainv.Data());
 }
@@ -591,6 +598,7 @@ void BandMatrixInverse::SetOperator(const Operator &op)
 
 void BandMatrixInverse::Mult(const real_t *x, real_t *y) const
 {
+   MFEM_VERIFY(factored, "Matrix is not factored, or it is singular.");
    for (int row = 0; row < height; row++)
    {
       y[row] = x[row];
@@ -600,6 +608,7 @@ void BandMatrixInverse::Mult(const real_t *x, real_t *y) const
 
 void BandMatrixInverse::Mult(const Vector &x, Vector &y) const
 {
+   MFEM_VERIFY(factored, "Matrix is not factored, or it is singular.");
    y = x;
    factors->Solve(width, 1, y.GetData());
 }
@@ -607,12 +616,18 @@ void BandMatrixInverse::Mult(const Vector &x, Vector &y) const
 void BandMatrixInverse::Mult(const DenseMatrix &B, DenseMatrix &X) const
 {
    X = B;
-   factors->Solve(width, X.Width(), X.Data());
+   Mult(X);
 }
 
 void BandMatrixInverse::Mult(const BandMatrix &B, DenseMatrix &X) const
 {
    X = B.ToDenseMatrix();
+   Mult(X);
+}
+
+void BandMatrixInverse::Mult(DenseMatrix &X) const
+{
+   MFEM_VERIFY(factored, "Matrix is not factored, or it is singular.");
    factors->Solve(width, X.Width(), X.Data());
 }
 
