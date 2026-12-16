@@ -1899,7 +1899,7 @@ void MixedSystemHybridization::ParMultNL(MultNlMode mode,
                                          const Vector &x_t, Vector &y_t) const
 {
    Vector x;
-   const Operator *tr_cP;
+   const Operator *tr_cP = NULL;
 
    if (!ParallelC())
    {
@@ -1921,7 +1921,7 @@ void MixedSystemHybridization::ParMultNL(MultNlMode mode,
    }
 
    Vector bu;
-   const Operator *cR;
+   const Operator *cR = NULL;
 
    if (!ParallelU())
    {
@@ -1957,8 +1957,7 @@ void MixedSystemHybridization::ParMultNL(MultNlMode mode,
    }
    else
    {
-      const Operator *tr_cR;
-      if (!ParallelC() && !(tr_cR = c_fes.GetRestrictionOperator()))
+      if (!ParallelC() && !tr_cP)
       {
          y.MakeRef(y_t, 0, c_fes.GetVSize());
       }
@@ -2348,7 +2347,7 @@ void MixedSystemHybridization::MultInvNL(int el, const Vector &bu_l,
 
    //construct the local operator
 
-   LocalNLOperator *lop;
+   LocalNLOperator *lop = NULL;
 
    switch (lop_type)
    {
@@ -2365,7 +2364,7 @@ void MixedSystemHybridization::MultInvNL(int el, const Vector &bu_l,
 
    //solve the local system
 
-   IterativeSolver *lsolver;
+   IterativeSolver *lsolver = NULL;
    bool use_prec;
    switch (lsolve.type)
    {
