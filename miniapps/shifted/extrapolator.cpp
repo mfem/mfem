@@ -76,7 +76,7 @@ void AdvectionOper::Mult(const Vector &x, Vector &dx) const
    rhs += b;
 
    DenseMatrix M_loc(nd);
-   DenseMatrixInverse M_loc_inv(&M_loc);
+   DenseMatrixInverse M_loc_inv;
    Vector rhs_loc(nd), dx_loc(nd);
    for (int k = 0; k < NE; k++)
    {
@@ -90,7 +90,7 @@ void AdvectionOper::Mult(const Vector &x, Vector &dx) const
 
       rhs.GetSubVector(dofs, rhs_loc);
       M.SpMat().GetSubMatrix(dofs, dofs, M_loc);
-      M_loc_inv.Factor();
+      M_loc_inv.Factor(M_loc);
       M_loc_inv.Mult(rhs_loc, dx_loc);
       dx.SetSubVector(dofs, dx_loc);
    }

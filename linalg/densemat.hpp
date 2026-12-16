@@ -856,6 +856,8 @@ public:
 class DenseMatrixInverse : public MatrixInverse
 {
 private:
+   /// Pointer to the original matrix, which needs to outlive this object.
+   /// Marked for deletion: only used by the deprecated methods.
    const DenseMatrix *a;
    Factors * factors = nullptr;
    bool spd = false;
@@ -871,7 +873,8 @@ public:
    DenseMatrixInverse(const DenseMatrix &mat, bool spd_ = false);
 
    /// Same as above but does not factorize the matrix.
-   DenseMatrixInverse(const DenseMatrix *mat, bool spd_ = false);
+   /** Use the default constructor and Factor(const DenseMatrix &mat) instead. */
+   MFEM_DEPRECATED DenseMatrixInverse(const DenseMatrix *mat, bool spd_ = false);
 
    /// Remove the copy constructor and assignment to prevent double frees.
    DenseMatrixInverse(const DenseMatrixInverse&) = delete;
@@ -881,9 +884,10 @@ public:
    int Size() const { return Width(); }
 
    /// Factor the current DenseMatrix, *a
-   void Factor();
+   /** Use Factor(const DenseMatrix &mat) instead. */
+   MFEM_DEPRECATED void Factor();
 
-   /// Factor a new DenseMatrix of the same size
+   /// Factor a new DenseMatrix
    void Factor(const DenseMatrix &mat);
 
    void SetOperator(const Operator &op) override;
@@ -910,7 +914,9 @@ public:
    real_t Det() const { return factors->Det(width); }
 
    /// Print the numerical conditioning of the inversion: ||A^{-1} A - I||.
-   void TestInversion();
+   /** Use Mult(const DenseMatrix &B, DenseMatrix &X) with the original matrix as
+       @a B instead, and compare the result with the identity matrix. */
+   MFEM_DEPRECATED void TestInversion();
 
    /// Destroys dense inverse matrix.
    virtual ~DenseMatrixInverse();

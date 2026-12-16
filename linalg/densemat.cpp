@@ -4050,9 +4050,8 @@ DenseMatrixInverse::DenseMatrixInverse(const DenseMatrix &mat, bool spd_)
    : MatrixInverse(mat), spd(spd_)
 {
    MFEM_ASSERT(height == width, "not a square matrix");
-   a = &mat;
    Init(width);
-   Factor();
+   Factor(mat);
 }
 
 DenseMatrixInverse::DenseMatrixInverse(const DenseMatrix *mat, bool spd_)
@@ -4066,13 +4065,7 @@ DenseMatrixInverse::DenseMatrixInverse(const DenseMatrix *mat, bool spd_)
 void DenseMatrixInverse::Factor()
 {
    MFEM_ASSERT(a, "DenseMatrix is not given");
-   const real_t *adata = a->HostRead();
-   const int s = width*width;
-   for (int i = 0; i < s; i++)
-   {
-      factors->data[i] = adata[i];
-   }
-   factors->Factor(width);
+   Factor(*a);
 }
 
 void DenseMatrixInverse::GetInverseMatrix(DenseMatrix &Ainv) const
@@ -4099,7 +4092,13 @@ void DenseMatrixInverse::Factor(const DenseMatrix &mat)
       own_data = true;
    }
    a = &mat;
-   Factor();
+   const real_t *adata = mat.HostRead();
+   const int s = width*width;
+   for (int i = 0; i < s; i++)
+   {
+      factors->data[i] = adata[i];
+   }
+   factors->Factor(width);
 }
 
 void DenseMatrixInverse::SetOperator(const Operator &op)

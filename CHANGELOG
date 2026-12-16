@@ -130,6 +130,10 @@ Miscellaneous
   also used by DenseMatrixInverse for SPD matrices. The determinant of the factor
   L was returned, instead of the determinant of the matrix.
 
+- Deprecated the methods of DenseMatrixInverse that depend on the lifetime of the
+  original matrix: the constructor with a pointer, Factor() without an argument,
+  and TestInversion(). Use the method Factor(const DenseMatrix &mat) instead.
+
 - Added DenseMatrixStack for storing stacks of dense matrices with
   layer-specific dimensions, including rectangular local operators.
 

@@ -702,7 +702,7 @@ L2ProjectionGridTransfer::L2ProjectionL2Space::L2ProjectionL2Space
 
       DenseMatrix RtMlor(ndof_ho, patch_ndof_lor);
       DenseMatrix RtMlorR(ndof_ho, ndof_ho);
-      DenseMatrixInverse RtMlorR_inv(&RtMlorR);
+      DenseMatrixInverse RtMlorR_inv;
 
       DenseMatrix M_lor_el;
       DenseMatrixInverse Minv_lor_el;
@@ -754,7 +754,7 @@ L2ProjectionGridTransfer::L2ProjectionL2Space::L2ProjectionL2Space
 
          mfem::MultAtB(R_iho, M_lor, RtMlor);
          mfem::Mult(RtMlor, R_iho, RtMlorR);
-         RtMlorR_inv.Factor();
+         RtMlorR_inv.Factor(RtMlorR);
          RtMlorR_inv.Mult(RtMlor, P_iho);
       }
    }
