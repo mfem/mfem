@@ -131,7 +131,7 @@ void MoveNodes(Mesh &mesh, const real_t x_scale, const real_t x_shift)
    mesh.NodesUpdated();
 }
 
-void RequireBlockAction(BilinearForm &block, BilinearForm &full,
+void RequireBlockAction(const Operator &block, const Operator &full,
                         const Vector &x_scalar, FiniteElementSpace &vector_fes,
                         const int i, const int j)
 {
@@ -731,6 +731,65 @@ TEST_CASE("Elasticity PA empty mesh",
    pa_form.Mult(x, y);
    REQUIRE(y.Norml2() == MFEM_Approx(0.0));
 }
+
+#ifdef MFEM_USE_MPI
+TEST_CASE("Elasticity PA and EA with empty partitions",
+          "[PartialAssembly][ElasticityPA][Parallel][GPU]")
+{
+   if (Mpi::WorldSize() < 2) { return; }
+
+   const bool component = GENERATE(false, true);
+   const auto level = component
+                      ? GENERATE(AssemblyLevel::PARTIAL, AssemblyLevel::ELEMENT)
+                      : AssemblyLevel::PARTIAL;
+   CAPTURE(component, level);
+   Mesh mesh = Mesh::MakeCartesian2D(1, 1, Element::TRIANGLE);
+   const int owner = Mpi::WorldSize() - 1;
+   Array<int> partition(mesh.GetNE());
+   partition = owner;
+   ParMesh pmesh(MPI_COMM_WORLD, mesh, partition.GetData());
+   REQUIRE(pmesh.GetNE() == (Mpi::WorldRank() == owner ? mesh.GetNE() : 0));
+
+   H1_FECollection fec(1, 2);
+   ParFiniteElementSpace vector_fes(&pmesh, &fec, 2, Ordering::byNODES);
+   ConstantCoefficient material(1.0);
+   ParBilinearForm full(&vector_fes);
+   full.AddDomainIntegrator(new ElasticityIntegrator(material, q_lambda, q_mu));
+   full.Assemble();
+   full.Finalize();
+
+   if (!component)
+   {
+      ParBilinearForm form(&vector_fes);
+      form.SetAssemblyLevel(level);
+      form.AddDomainIntegrator(new ElasticityIntegrator(material, q_lambda, q_mu));
+      form.Assemble();
+
+      Vector input(form.Width()), result(form.Height()), expected(form.Height());
+      FillVector(input, 1);
+      full.Mult(input, expected);
+      form.Mult(input, result);
+      RequireClose(result, expected);
+      result = 0.0;
+      form.MultTranspose(input, result);
+      RequireClose(result, expected);
+   }
+   else
+   {
+      ParFiniteElementSpace scalar_fes(&pmesh, &fec);
+      ElasticityIntegrator parent(material, q_lambda, q_mu);
+      ParBilinearForm block(&scalar_fes);
+      block.SetAssemblyLevel(level);
+      block.AddDomainIntegrator(new ElasticityComponentIntegrator(parent, 0, 1));
+      block.Assemble();
+
+      Vector input(block.Width());
+      FillVector(input, 2);
+      RequireBlockAction(block, full, input, vector_fes, 0, 1);
+      RequireBlockAction(TransposeOperator(block), full, input, vector_fes, 1, 0);
+   }
+}
+#endif
 
 // Reassembly must observe node motion and in-place material edits
 TEST_CASE("Elasticity component PA reassembly",

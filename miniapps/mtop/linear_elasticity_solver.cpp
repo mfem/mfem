@@ -18,6 +18,38 @@ namespace mfem
 
 namespace
 {
+void SetEssentialValues(Vector &vector, const Array<int> &dofs,
+                        const Vector *prescribed)
+{
+   if (dofs.Size() == 0) { return; }
+   const int *indices = dofs.Read();
+   const real_t *boundary = prescribed ? prescribed->Read() : nullptr;
+   real_t *data = vector.ReadWrite();
+   mfem::forall(dofs.Size(), [=] MFEM_HOST_DEVICE(int index)
+   {
+      const int dof = indices[index];
+      data[dof] = boundary ? boundary[dof] : 0.0;
+   });
+}
+
+void ReorderVector(const Vector &input, Vector &output, int components,
+                   Ordering::Type input_ordering)
+{
+   const int scalar_size = input.Size() / components;
+   const bool by_nodes = input_ordering == Ordering::byNODES;
+   const int block_size = by_nodes ? components : scalar_size;
+   const int stride = by_nodes ? scalar_size : components;
+   output.SetSize(input.Size());
+   output.UseDevice(true);
+   const real_t *input_data = input.Read();
+   real_t *output_data = output.Write();
+   mfem::forall(input.Size(), [=] MFEM_HOST_DEVICE(int index)
+   {
+      output_data[index] =
+         input_data[(index % block_size) * stride + index / block_size];
+   });
+}
+
 class ReusableElasticityIntegrator : public ElasticityIntegrator
 {
 public:
@@ -75,10 +107,10 @@ public:
          return;
       }
 
-      Reorder(x, inner_x_, outer_ordering_);
+      ReorderVector(x, inner_x_, vdim_, outer_ordering_);
       inner_y_.SetSize(Height());
       solver_->Mult(inner_x_, inner_y_);
-      Reorder(inner_y_, y, inner_ordering_);
+      ReorderVector(inner_y_, y, vdim_, inner_ordering_);
    }
 
    /// Apply the symmetric auxiliary preconditioner transpose.
@@ -88,25 +120,6 @@ public:
    }
 
 private:
-   void Reorder(const Vector &input, Vector &output,
-                Ordering::Type input_ordering) const
-   {
-      const int components = vdim_;
-      const int scalar_size = input.Size() / components;
-      const bool by_nodes = input_ordering == Ordering::byNODES;
-      const int block_size = by_nodes ? components : scalar_size;
-      const int stride = by_nodes ? scalar_size : components;
-      output.SetSize(input.Size());
-      output.UseDevice(true);
-      const real_t *input_data = input.Read();
-      real_t *output_data = output.Write();
-      mfem::forall(input.Size(), [=] MFEM_HOST_DEVICE(int index)
-      {
-         output_data[index] =
-            input_data[(index % block_size) * stride + index / block_size];
-      });
-   }
-
    std::unique_ptr<Solver> solver_;
    int vdim_;
    Ordering::Type outer_ordering_;
@@ -398,15 +411,6 @@ void LinearElasticitySolver::SetMonolithicLOROrdering(Ordering::Type ordering)
    {
       needs_preconditioner_assembly_ = true;
    }
-}
-
-int LinearElasticitySolver::GetNumIterations() const
-{
-   Assemble();
-   MFEM_VERIFY(cg_ != nullptr,
-               "Cannot report iteration count: internal CG solver is null "
-               "after Assemble().");
-   return cg_->GetNumIterations();
 }
 
 void LinearElasticitySolver::BuildEssentialTrueDofs() const
@@ -768,33 +772,13 @@ void LinearElasticitySolver::BuildBoundaryTrueVector(Vector &values) const
 
 void LinearElasticitySolver::ZeroConstrainedDofs(Vector &vector) const
 {
-   const int size = ess_tdofs_.Size();
-   if (size == 0) { return; }
-   const int *indices = ess_tdofs_.Read();
-   real_t *data = vector.ReadWrite();
-   mfem::forall(size, [=] MFEM_HOST_DEVICE(int index)
-   {
-      data[indices[index]] = 0.0;
-   });
+   SetEssentialValues(vector, ess_tdofs_, nullptr);
 }
 
 void LinearElasticitySolver::SetBoundaryValues(Vector &vector) const
 {
-   if (!has_prescribed_displacement_)
-   {
-      ZeroConstrainedDofs(vector);
-      return;
-   }
-   const int size = ess_tdofs_.Size();
-   if (size == 0) { return; }
-   const int *indices = ess_tdofs_.Read();
-   const real_t *boundary = boundary_true_values_.Read();
-   real_t *data = vector.ReadWrite();
-   mfem::forall(size, [=] MFEM_HOST_DEVICE(int index)
-   {
-      const int dof = indices[index];
-      data[dof] = boundary[dof];
-   });
+   SetEssentialValues(vector, ess_tdofs_,
+                      has_prescribed_displacement_ ? &boundary_true_values_ : nullptr);
 }
 
 void LinearElasticitySolver::Assemble() const
@@ -901,6 +885,7 @@ void LinearElasticitySolver::SolveForward(const Vector &rhs,
    }
    cg_->iterative_mode = use_initial_guess;
    cg_->Mult(solve_rhs_, solution);
+   last_num_iterations_ = cg_->GetNumIterations();
    SetBoundaryValues(solution);
 }
 
@@ -922,6 +907,7 @@ void LinearElasticitySolver::MultTransposeAssembled(
    solution.SetSize(Width());
    cg_->iterative_mode = iterative_mode;
    cg_->Mult(solve_rhs_, solution);
+   last_num_iterations_ = cg_->GetNumIterations();
    ZeroConstrainedDofs(solution);
 }
 

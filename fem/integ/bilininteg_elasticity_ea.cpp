@@ -20,9 +20,9 @@ void ElasticityComponentIntegrator::AssembleEA(const FiniteElementSpace &fes,
                                                const bool add)
 {
    AssemblePA(fes);
-   const auto &ir = parent.q_space->GetIntRule(0);
-   internal::ElasticityAssembleEA(parent.vdim, i_block, j_block, parent.ndofs, ir,
-                                  *maps, parent.pa_data, emat, add);
+   if (fes.GetNE() == 0) { return; }
+   internal::ElasticityAssembleEA(parent.vdim, i_block, j_block, parent.ndofs,
+                                  *IntRule, *maps, parent.pa_data, emat, add);
 }
 
 } // namespace mfem

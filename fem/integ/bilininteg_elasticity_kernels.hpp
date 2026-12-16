@@ -147,6 +147,9 @@ void ElasticityAddMultPA_(const int nDofs,
    static constexpr bool component = i_block >= 0;
    static constexpr int entries = d*d + 2;
 
+   const int numEls = fespace.GetNE();
+   if (numEls == 0) { return; }
+
    const auto &ir = QVec.GetIntRule(0);
    const QuadratureInterpolator *EToQ =
       fespace.GetQuadratureInterpolator(ir);
@@ -157,7 +160,6 @@ void ElasticityAddMultPA_(const int nDofs,
    EToQ->Derivatives(x, QVec);
 
    const int numPoints = ir.GetNPoints();
-   const int numEls = fespace.GetNE();
    const int ntx = std::min(std::max(nDofs, numPoints), 128);
    const int nqad = numPoints * qSize * d * numEls;
    auto *q_mem = QVec.ReadWrite();

@@ -188,8 +188,8 @@ public:
    Ordering::Type GetMonolithicLOROrdering() const
    { return monolithic_lor_ordering_; }
 
-   /// Return the iteration count from the most recent CG solve.
-   int GetNumIterations() const;
+   /// Return the last CG iteration count locally, or -1 before the first solve.
+   int GetNumIterations() const { return last_num_iterations_; }
 
    /// Return seconds spent in PA and constrained-system assembly.
    double GetAssemblyTime() const { return assembly_time_; }
@@ -345,6 +345,7 @@ private:
    mutable Vector solve_rhs_;
    mutable Vector previous_solution_;
    mutable bool has_previous_solution_ = false;
+   mutable int last_num_iterations_ = -1;
    mutable double assembly_time_ = 0.0;
    mutable double prec_assembly_time_ = 0.0;
 };

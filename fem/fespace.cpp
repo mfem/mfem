@@ -1607,7 +1607,8 @@ const QuadratureInterpolator *FiniteElementSpace::GetQuadratureInterpolator(
 const QuadratureInterpolator *FiniteElementSpace::GetQuadratureInterpolator(
    const QuadratureSpace &qs) const
 {
-   if (!QuadratureInterpolator::SupportsFESpace(*this))
+   if (qs.GetMesh() != GetMesh() ||
+       !QuadratureInterpolator::SupportsFESpace(*this))
    {
       return nullptr;
    }
