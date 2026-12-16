@@ -51,12 +51,10 @@ public:
        If @a bw is specified this bandwidth is used.*/
    explicit BandMatrix(const DenseMatrix &dm, int bw = -1);
 
-   /// Creates a BandMartix from a given BandMartix.
-   /** If @a bw is not specified (or negative) then the bandwidth is determined.
-       If @a bw is specified this bandwidth is used.*/
-   explicit BandMatrix(const BandMatrix &bm,
-                       int bw);   /// Copy constructor: default
+   /// Creates a BandMartix with bandwidth @a bw from a given BandMartix.
+   explicit BandMatrix(const BandMatrix &bm, int bw);
 
+   /// Copy constructor: default
    BandMatrix(const BandMatrix &) = default;
 
    /// Move constructor: default
@@ -88,9 +86,12 @@ public:
    }
 
    /// Creates a band matrix from a given DenseMartix.
-   /** If @a bw is not specified (or negative) then the bandwidth is determined.
-       If @a bw is specified this bandwidth is used.*/
-   void Reset(const DenseMatrix &dm, int bw = -1);
+   /** The band width is determined using @a tol as tolerance.*/
+   void Reset(const DenseMatrix &dm, real_t tol = 0.0);
+
+   /// Creates a band matrix from a given DenseMartix.
+   /** @a bw is the specified bandwidth.*/
+   void Reset(const DenseMatrix &dm, int bw);
 
    /// Change the data array and the size of the BandMatrix.
    /** The BandMatrix does not assume ownership of the data array,
@@ -334,6 +335,10 @@ public:
 
    /// Allocates factorization memory, but does not compute factorization
    BandMatrixInverse(const BandMatrix *mat);
+
+   /// Remove the copy constructor and assignement to prevent double frees.
+   BandMatrixInverse(const BandMatrixInverse&) = delete;
+   BandMatrixInverse& operator=(const BandMatrixInverse&) = delete;
 
    /// Get the bandwidth of the input matrix
    int GetBandWidth() const { return bandwidth; }

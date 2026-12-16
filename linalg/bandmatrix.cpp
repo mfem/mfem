@@ -29,7 +29,7 @@ BandMatrix::BandMatrix(int s, int bw) : Matrix(s)
    if (s > 0)
    {
       data.SetSize(s*stride);
-      *this = 0.0; // init with zeroes
+      data = 0.0; // init with zeroes
    }
 }
 
@@ -43,24 +43,33 @@ BandMatrix::BandMatrix(int h, int w, int bw) : Matrix(h,w)
    if (h > 0)
    {
       data.SetSize(h*stride);
-      *this = 0.0; // init with zeroes
+      data = 0.0; // init with zeroes
    }
 }
 
 BandMatrix::BandMatrix(const DenseMatrix &dm, int bw)
    : Matrix(dm.Height(), dm.Width())
 {
-   Reset(dm, bw);
+   if (bw >= 0)
+   {
+      Reset(dm, bw);
+   }
+   else
+   {
+      Reset(dm, 0.0);
+   }
 }
 
 BandMatrix::BandMatrix(const BandMatrix &bm, int bw)
    : Matrix(bm.Height(), bm.Width())
 {
+   MFEM_ASSERT(bw >= 0, "Negative Bandwidth is not allowed");
    bandwidth = bw;
    stride = 2*bandwidth + 1;
    if (Height() > 0)
    {
       data.SetSize(Height()*stride);
+      data = 0.0; // init with zeroes
    }
 
    for (int i = 0; i < bm.Height(); i++)
@@ -73,36 +82,39 @@ BandMatrix::BandMatrix(const BandMatrix &bm, int bw)
    }
 }
 
-void BandMatrix::Reset(const DenseMatrix &dm, int bw)
+void BandMatrix::Reset(const DenseMatrix &dm, real_t tol)
 {
-   constexpr real_t tol = 1e-16;
+   real_t tol2 = tol*tol;
 
-   height = dm.Height();
-   width = dm.Width();
-   if (bw < 0)
+   int bw = 0;
+   for (int i = 0; i < dm.Height(); i++)
    {
-      bandwidth = 0;
-      for (int i = 0; i < dm.Height(); i++)
+      for (int j = 0; j < dm.Width(); j++)
       {
-         for (int j = 0; j < dm.Width(); j++)
+         if (dm(i,j)*dm(i,j) > tol2)
          {
-            if (dm(i,j)*dm(i,j) > tol)
-            {
-               bandwidth = std::max(i - j, bandwidth);
-               bandwidth = std::max(j - i, bandwidth);
-            }
+            bw = std::max(i - j, bw);
+            bw = std::max(j - i, bw);
          }
       }
    }
-   else
-   {
-      bandwidth = bw;
-   }
+   Reset(dm, bw);
+}
+
+
+void BandMatrix::Reset(const DenseMatrix &dm, int bw)
+{
+   MFEM_ASSERT(bw >= 0, "Negative Bandwidth is not allowed");
+   height = dm.Height();
+   width = dm.Width();
+
+   bandwidth = bw;
 
    stride = 2*bandwidth + 1;
    if (Height() > 0)
    {
       data.SetSize(Height()*stride);
+      data = 0.0; // init with zeroes
    }
 
    for (int i = 0; i < dm.Height(); i++)
@@ -120,7 +132,7 @@ void BandMatrix::SetSize(int s, int bw)
    MFEM_ASSERT(s >= 0, "invalid BandMatrix size: " << s);
    MFEM_ASSERT(s > bw, "invalid bandwidth size: " << bw);
    MFEM_ASSERT(bw >= 0, "invalid bandwidth size: " << bw);
-   if (Height() == s&& bandwidth == bw)
+   if (Height() == s  && Width() == s && bandwidth == bw)
    {
       return;
    }
@@ -135,7 +147,7 @@ void BandMatrix::SetSize(int h, int w, int bw)
    MFEM_ASSERT(w >= 0, "invalid BandMatrix size: " << w);
    MFEM_ASSERT(w > bw, "invalid bandwidth size: " << bw);
    MFEM_ASSERT(bw >= 0, "invalid bandwidth size: " << bw);
-   if (Height() == h && bandwidth == bw)
+   if (Height() == h && Width() == w && bandwidth == bw)
    {
       return;
    }
@@ -249,7 +261,7 @@ MatrixInverse *BandMatrix::Inverse() const
 
 MatrixInverse *BandMatrix::Inverse(real_t tol, int& bw) const
 {
-   if (tol < 0.0)
+   if (tol <= 0.0)
    {
       return Inverse();
    }
@@ -283,9 +295,9 @@ void BandMatrix::Invert(real_t tol, int bw)
 
    DenseMatrix inv(height);
    Inverse(inv);
-   if (tol < 0.0)
+   if (tol <= 0.0)
    {
-      Reset(inv);
+      Reset(inv, 0.0);
    }
    else
    {
@@ -308,7 +320,7 @@ void BandMatrix::Invert(real_t tol, int bw)
          BandMatrix binv(inv, bw);
          mfem::Mult(binv, *this, ans);
          ans -= I;
-         MFEM_VERIFY(ans.FNorm() > tol,
+         MFEM_VERIFY(ans.FNorm() < tol,
                      "Specified bandwidth does not achieve accuracy");
       }
       Reset(inv, bw);
@@ -449,11 +461,10 @@ bool BandLUFactors::Factor(int m, real_t tol)
    int info;
    MFEM_LAPACK_PREFIX(gbtrf_)(&m, &m, &bw, &bw, data, &ldab,
                               ipiv, &info);
-   MFEM_ASSERT(info == 0, "BandedFactorizedSolve failed in LAPACK");
 #else
    mfem_error("BandLUFactors::Factor requires lapack");
 #endif
-   return true;
+   return (info == 0);
 }
 
 real_t BandLUFactors::Det(int m) const
@@ -555,7 +566,8 @@ void BandMatrixInverse::Factor()
 void BandMatrixInverse::Factor(const BandMatrix &mat)
 {
    MFEM_VERIFY(mat.height == mat.width, "DenseMatrix is not square!");
-   if (width != mat.width)
+   if (width != mat.width ||
+       factors->bw != mat.bandwidth )
    {
       height = width = mat.width;
       if (own_data)

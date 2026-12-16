@@ -911,7 +911,7 @@ public:
    void GetInverseMatrix(DenseMatrix &Ainv) const;
 
    /// Compute the determinant of the original DenseMatrix using the LU factors.
-   real_t Det() const override { return factors->Det(width); } ;
+   real_t Det() const override { return factors->Det(width); }
 
    /// Print the numerical conditioning of the inversion: ||A^{-1} A - I||.
    void TestInversion();
