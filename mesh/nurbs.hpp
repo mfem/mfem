@@ -249,6 +249,10 @@ public:
        GetGreville. The Demko points might be most appropriate. If no knots are
        specified the routine will use the Demko points.
 
+       The knot locations @a u need to be increasing, with each @a u[i] in the
+       support of shape function i. If increasing points are too bunched to
+       satisfy this, the interpolation matrix is singular.
+
        The routines use the BandMatrix class, factorization is performed using
        efficient LAPACK routines if available. Inefficient DenseMatrix routines
        are used as fall-back.*/
@@ -276,6 +280,10 @@ public:
        For the knot location one can use  for instance GetBotella, GetDemko or
        GetGreville. The Demko points might be most appropriate. If no knots are
        specified the routine will use the Demko points.
+
+       The knot locations @a u need to be increasing, with each @a u[i] in the
+       support of shape function i. If increasing points are too bunched to
+       satisfy this, the interpolation matrix is singular.
 
        The routines use the BandMatrix class, factorization is performed using
        efficient LAPACK routines if available. Inefficient DenseMatrix routines

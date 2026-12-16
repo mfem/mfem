@@ -380,12 +380,8 @@ void KnotVector::ComputeDemko(bool force) const
          demko[i] = u;
       }
 
-      // Correct order or demko vector
-      // - assumes vector is almost in the correct order
-      for (int i = 0; i <GetNCP()-1; i++)
-      {
-         if (demko[i] > demko[i+1]) {std::swap(demko[i], demko[i+1]);}
-      }
+      // Correct order of demko vector
+      std::sort(demko.begin(), demko.end());
 
       // Find new interpolant and compare with old interpolant
       GetInterpolationMatrix(demko, A_coll);
@@ -1041,6 +1037,11 @@ void KnotVector::GetInterpolationMatrix(const Vector &u,
    for (int i = 0; i < NumOfControlPoints; i++)
    {
       const int ks = GetSpan(u[i]);
+      // For increasing points the matrix is singular if this check fails
+      MFEM_VERIFY(i >= ks - Order && i <= ks,
+                  "Interpolation point " << i << " is outside the support of "
+                  "shape function " << i << ". Points are not increasing, or "
+                  "the interpolation matrix is singular.");
       const real_t xi = GetRefPoint(u[i], ks);
       CalcShape ( shape, ks-Order, xi);
 
