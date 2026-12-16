@@ -17,39 +17,6 @@ using namespace mfem;
 namespace entity_dof_map
 {
 
-// The element matrices of @a integ in the layout expected by
-// FillSparseMatrix(): test dof x test vdim x trial dof x trial vdim x element,
-// with the element dofs in native order.
-static void ElementMatrices(BilinearFormIntegrator &integ,
-                            FiniteElementSpace &test_fes,
-                            FiniteElementSpace &trial_fes, Vector &ea)
-{
-   Mesh &mesh = *test_fes.GetMesh();
-   const int ne = mesh.GetNE();
-   const int test_size = test_fes.GetFE(0)->GetDof()*test_fes.GetVDim();
-   const int trial_size = trial_fes.GetFE(0)->GetDof()*trial_fes.GetVDim();
-   const int size = test_size*trial_size;
-   ea.SetSize(size*ne);
-   real_t *h_ea = ea.HostWrite();
-   DenseMatrix elmat;
-   for (int e = 0; e < ne; e++)
-   {
-      ElementTransformation &T = *mesh.GetElementTransformation(e);
-      if (&test_fes == &trial_fes)
-      {
-         integ.AssembleElementMatrix(*test_fes.GetFE(e), T, elmat);
-      }
-      else
-      {
-         integ.AssembleElementMatrix2(*trial_fes.GetFE(e), *test_fes.GetFE(e),
-                                      T, elmat);
-      }
-      REQUIRE(elmat.Height() == test_size);
-      REQUIRE(elmat.Width() == trial_size);
-      for (int k = 0; k < size; k++) { h_ea[e*size + k] = elmat.GetData()[k]; }
-   }
-}
-
 // Check the matrix that FillSparseMatrix() builds from the element matrices of
 // @a integ against the one assembled by BilinearForm (MixedBilinearForm for
 // different spaces). Takes ownership of @a integ.
@@ -66,13 +33,8 @@ static void CheckFillSparseMatrix(BilinearFormIntegrator *integ,
    REQUIRE(test.vdim == test_fes.GetVDim());
    REQUIRE(test.ndofs == test_fes.GetNDofs());
 
-   Vector ea;
-   ElementMatrices(*integ, test_fes, trial_fes, ea);
-   SparseMatrix A;
-   A.OverrideSize(test_fes.GetVSize(), trial_fes.GetVSize());
-   FillSparseMatrix(ea, test, trial, A);
-
    std::unique_ptr<Operator> form;
+   Vector ea;
    const SparseMatrix *A_ref;
    if (&test_fes == &trial_fes)
    {
@@ -82,6 +44,8 @@ static void CheckFillSparseMatrix(BilinearFormIntegrator *integ,
       a->Assemble();
       a->Finalize();
       A_ref = &a->SpMat();
+      const DenseTensor &mats = a->GetElementMatrices();
+      ea.NewMemoryAndSize(mats.GetMemory(), mats.TotalSize(), false);
    }
    else
    {
@@ -91,7 +55,23 @@ static void CheckFillSparseMatrix(BilinearFormIntegrator *integ,
       a->Assemble();
       a->Finalize();
       A_ref = &a->SpMat();
+
+      // MixedBilinearForm exposes its rectangular matrices one element at a time.
+      const int rows = test.dof*test.vdim, cols = trial.dof*trial.vdim;
+      ea.SetSize(rows*cols*test.ne);
+      DenseTensor mats(ea.HostWrite(), rows, cols, test.ne);
+      for (int e = 0; e < test.ne; e++)
+      {
+         DenseMatrix &elmat = mats(e);
+         a->ComputeElementMatrix(e, elmat);
+         REQUIRE(elmat.Height() == rows);
+         REQUIRE(elmat.Width() == cols);
+      }
    }
+
+   SparseMatrix A;
+   A.OverrideSize(test_fes.GetVSize(), trial_fes.GetVSize());
+   FillSparseMatrix(ea, test, trial, A);
 
    Vector x(trial_fes.GetVSize()), y(test_fes.GetVSize());
    Vector y_ref(y.Size()), xt(x.Size()), xt_ref(x.Size());
