@@ -182,6 +182,7 @@ Discretization improvements
   boundaries so the result is partition invariant. This is useful for imposing
   boundary conditions on boundary edge DOFs.
 
+- Extend FindPointsGSLIB to support surface meshes.
 - Added support for coefficient-weighted transfer in L2ProjectionGridTransfer.
   The transfer conserves the weighted mass, for example when transferring
   velocity while conserving density-weighted momentum. This is illustrated in
