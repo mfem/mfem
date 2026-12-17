@@ -2322,11 +2322,9 @@ void MixedSystemHybridization::MultInvNL(int el, const Vector &bu_l,
                                          const Vector &bp_l, const BlockVector &x_l,
                                          Vector &u_l, Vector &p_l) const
 {
-   const int a_dofs_size = Af_f_offsets[el+1] - Af_f_offsets[el];
-   const int d_dofs_size = Df_f_offsets[el+1] - Df_f_offsets[el];
-
-   MFEM_ASSERT(bu_l.Size() == a_dofs_size &&
-               bp_l.Size() == d_dofs_size, "Incompatible size");
+   MFEM_ASSERT(bu_l.Size() == Af_f_offsets[el+1] - Af_f_offsets[el] &&
+               bp_l.Size() == Df_f_offsets[el+1] - Df_f_offsets[el],
+               "Incompatible size");
 
    //prepare vector of local traces
 
