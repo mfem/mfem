@@ -16,6 +16,7 @@ struct CaseContext
    bool coupled = true;     // Coupled (true) vs. uncoupled (false) solves
    int nl_iter = 50;        // Maximum number of nonlinear iterations
    int lin_iter = 2000;     // Maximum number of linear iterations
+   int return_block_op = 1;
 
 #if defined(MFEM_USE_DOUBLE)
    real_t tol_nsolve = 1e-4;
@@ -217,25 +218,45 @@ public:
       mutable ParGridFunction x_gf;
       ParGridFunction &y_gf;
       mutable LambdaCoefficient dk_coeff;
+      mutable HypreParMatrix *J;
+      mutable BlockOperator *B;
 
    public:
       GradientOperator(int sz, ParGridFunction &x, ParGridFunction &y,
                        std::function<real_t(real_t)> func) : Operator(sz,sz),
-                       x_gf(x), y_gf(y), dk_coeff(&x_gf, func) { }
+                       x_gf(x), y_gf(y), dk_coeff(&x_gf, func), J(nullptr) 
+                       {
+                           B = new BlockOperator(Array<int>({0, x_gf.ParFESpace()->GetTrueVSize()}));
+                       }
 
       Operator &GetGradientMV(const MultiVector &x) const
       {
          x_gf.SetFromTrueDofs(x[0]);
          y_gf.ProjectCoefficient(dk_coeff);
          y_gf.GetTrueDofs(xdofs); // J = dk/dT
+         if (J) { delete J; J = nullptr; }
+         J = VectorToHypreParMatrix(xdofs, x_gf.ParFESpace());
+         B->SetBlock(0, 0, J);
+         // return *B;
+         if (ctx.return_block_op) { return *B; }
          return const_cast<GradientOperator&>(*this);
       }
 
       void MultMV(const MultiVector &x, MultiVector &y) const override
-      { y[0] = x[0]; y[0] *= xdofs; } // y = J * x
+      { 
+         // y[0] = x[0]; y[0] *= xdofs;
+         MFEM_VERIFY(J != nullptr, "HypreParMatrix J is not initialized.");
+         if (ctx.return_block_op) { B->Mult(x[0], y[0]); return; }
+         J->Mult(x[0], y[0]);
+      } // y = J * x
 
       void Mult(const Vector &x, Vector &y) const override
       { MFEM_ABORT("Mult not implemented for GradientOperator."); }
+      
+      ~GradientOperator() override {
+         if (B) { delete B; B = nullptr; }
+         if (J) { delete J; J = nullptr; }
+      }
    };
 protected:
 
@@ -291,6 +312,8 @@ protected:
    ParGridFunction &y_gf;
    mutable Vector dfdx;
    mutable VectorProductDerivativeCoefficient ddx_coeff;
+   mutable Array<HypreParMatrix*> J;
+   mutable BlockOperator *B;
 
 public:
    GradientOperator(Array<int> &in_off, Array<int> &out_off,
@@ -301,6 +324,8 @@ public:
                     {
                      dx_gf = 0.0;
                      dx_gf.GetTrueDofs(dfdx);
+                     J.SetSize(in_offsets.Size()-1);
+                     B = new BlockOperator(out_offsets, in_offsets);
                     }
 
    Operator& GetGradientMV(const MultiVector &x) const override
@@ -308,10 +333,54 @@ public:
       for (int i = 0; i < in_offsets.Size()-1; i++)
       { dfdx.SetVector(x[i], in_offsets[i]); } // Set all x_i
       x_gf.SetFromTrueDofs(dfdx);
+
+      Vector v, y_dof;
+      dfdx = 0.0;
+      for (int i = 0; i < in_offsets.Size()-1; i++)
+      {
+         v.SetSize(x[i].Size());
+         v = 1.0;
+         dfdx.SetVector(v, in_offsets[i]);
+
+         dx_gf.SetFromTrueDofs(dfdx);
+         y_gf.ProjectCoefficient(ddx_coeff); // Compute sum_i (dx_i * d(prod)/dx_i)
+         y_gf.GetTrueDofs(y_dof);
+
+         if(J[i] != nullptr)
+         {
+            delete J[i];
+         }
+         J[i] = VectorToHypreParMatrix(y_dof, y_gf.ParFESpace());
+         B->SetBlock(0, i, J[i]);
+         v = 0.0;
+         dfdx.SetVector(v, in_offsets[i]);
+      }
+      if (ctx.return_block_op) { return *B; }
       return const_cast<GradientOperator&>(*this);
    }
    void MultMV(const MultiVector &x, MultiVector &y) const override
    {
+
+
+      if (ctx.return_block_op)
+      {
+         B->GetBlock(0, 0).Mult(x[0], y[0]); return;
+         for (int i = 1; i < in_offsets.Size()-1; i++)
+         {
+            B->GetBlock(0, i).AddMult(x[i], y[0]);
+         }
+         return;
+      }
+
+      MFEM_VERIFY(J[0] != nullptr, "J[0] is not initialized.");
+      J[0]->Mult(x[0], y[0]);
+      for (int i = 1; i < in_offsets.Size()-1; i++)
+      { 
+         MFEM_VERIFY(J[i] != nullptr, "J[i] is not initialized.");
+         J[i]->AddMult(x[i], y[0]);
+      }
+      return;
+
       Vector &y_dof = y[0];
       for (int i = 0; i < in_offsets.Size()-1; i++)
       { dfdx.SetVector(x[i], in_offsets[i]); } // Set all dx_i
@@ -322,6 +391,15 @@ public:
 
    void Mult(const Vector &x, Vector &y) const override
    { MFEM_ABORT("Mult is not implemented for GradientOperator."); }
+
+   ~GradientOperator() override
+   {
+      for (int i = 0; i < J.Size(); i++)
+      {
+         if (J[i] != nullptr) delete J[i];
+      }
+      if (B) { delete B; B = nullptr; }
+   }
 };
 protected:
    int ninputs;
@@ -586,18 +664,18 @@ int main(int argc, char *argv[])
    MemoryType mem_type = MemoryType::HOST;
 
    // Input fields get memory from 'x' in DAGraph::Mult(x, y)
-   Field *T1_field = new VectorField(fsize, mem_type);
-   Field *T2_field = new VectorField(fsize, mem_type);
+   Field *T1_field = new ParVectorField(fsize, mem_type, &fes);
+   Field *T2_field = new ParVectorField(fsize, mem_type, &fes);
 
    // Intermediate fields for the diffusion coefficients
    // Memory allocated internally in dag using Field::MakeNew()
-   Field *k1_field = new VectorField(fsize, mem_type);
-   Field *k2_field = new VectorField(fsize, mem_type);
-   Field *kp_field = new VectorField(fsize, mem_type);; // Only needed for the coupled case
+   Field *k1_field = new ParVectorField(fsize, mem_type, &fes);
+   Field *k2_field = new ParVectorField(fsize, mem_type, &fes);
+   Field *kp_field = new ParVectorField(fsize, mem_type, &fes);; // Only needed for the coupled case
 
    // // Output fields get memory from 'y' in DAGraph::Mult(x, y)
-   Field *f1_field = new VectorField(fsize, mem_type);
-   Field *f2_field = new VectorField(fsize, mem_type);
+   Field *f1_field = new ParVectorField(fsize, mem_type, &fes);
+   Field *f2_field = new ParVectorField(fsize, mem_type, &fes);
 
    // Define the DAG
    DAGraph dag;

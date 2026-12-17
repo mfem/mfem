@@ -14,8 +14,8 @@
 namespace mfem
 {
 
-#define PRINT_MESSAGE(msg) \
-   { if (Mpi::Root()) { std::cout << msg << std::endl; } }
+// #define PRINT_MESSAGE(msg) \
+//    { if (Mpi::Root()) { std::cout << msg << std::endl; } }
 
 int GetValidID(int id, int& current, int lb, int ub)
 {
@@ -28,6 +28,73 @@ void BlockVectorToMultiVector(BlockVector &bv, MultiVector &mv)
     mv.SetNumBlocks(nblocks);
     for (int i = 0; i < nblocks; i++) { mv.MakeRef(i, bv.GetBlock(i)); }
 }
+
+ HypreParMatrix* VectorToHypreParMatrix(const Vector &v, ParFiniteElementSpace *fes)
+{
+    int local_size = fes->GetTrueVSize();
+    MFEM_ASSERT(v.Size() == local_size,
+                "Vector size does not match local size of ParFiniteElementSpace.");
+    SparseMatrix *local_matrix = new SparseMatrix(local_size, local_size);
+    for (int i = 0; i < local_size; i++) { local_matrix->Set(i, i, v[i]); }
+    local_matrix->Finalize();
+    HypreParMatrix *H = new HypreParMatrix(fes->GetComm(), fes->GlobalTrueVSize(),
+                                           fes->GetTrueDofOffsets(), local_matrix);
+    H->SetOwnerFlags(1, 1, 1);
+    return H;
+}
+
+template<typename T, typename>
+void BlockOperatorToArray2D(BlockOperator &B, Array2D<T*> &A)
+{
+    int nrow = B.NumRowBlocks();
+    int ncol = B.NumColBlocks();
+    A.SetSize(nrow, ncol);
+    for (int i = 0; i < nrow; i++)
+    {
+        for (int j = 0; j < ncol; j++)
+        {
+            A(i, j) = static_cast<T*>(&B.GetBlock(i, j));
+        }
+    }
+}
+
+template<typename T, typename>
+BlockOperator* Array2DToBlockOperator(const Array2D<T*> &A)
+{
+    int nrow = A.NumRows();
+    int ncol = A.NumCols();
+
+    Array<int> row_offsets(nrow + 1);
+    row_offsets[0] = 0;
+    for (int i = 0; i < nrow; i++)
+    {
+        int height = A(i, 0) ? A(i, 0)->Height() : 0;
+        row_offsets[i + 1] = row_offsets[i] + height;
+    }
+
+    Array<int> col_offsets(ncol + 1);
+    col_offsets[0] = 0;
+    for (int j = 0; j < ncol; j++)
+    {
+        int width = A(0, j) ? A(0, j)->Width() : 0;
+        col_offsets[j + 1] = col_offsets[j] + width;
+    }
+
+    BlockOperator *B = new BlockOperator(row_offsets, col_offsets);
+    for (int i = 0; i < nrow; i++)
+    {
+        for (int j = 0; j < ncol; j++)
+        {
+            B->SetBlock(i, j, A(i, j));
+        }
+    }
+    return B;
+}
+
+template BlockOperator* Array2DToBlockOperator(const Array2D<SparseMatrix*> &A);
+template BlockOperator* Array2DToBlockOperator(const Array2D<HypreParMatrix*> &A);
+template void BlockOperatorToArray2D(BlockOperator &B, Array2D<SparseMatrix*> &A);
+template void BlockOperatorToArray2D(BlockOperator &B, Array2D<HypreParMatrix*> &A);
 
 void Mult(const Array2D<SparseMatrix*> &A, const Array2D<SparseMatrix*> &B, Array2D<SparseMatrix*> &C)
 {
@@ -85,6 +152,8 @@ void Mult(const Array2D<HypreParMatrix*> &A, const Array2D<HypreParMatrix*> &B, 
                     if (sum)
                     {
                         HypreParMatrix *tmp = ParAdd(sum, prod);
+                        tmp->CopyRowStarts();
+                        tmp->CopyColStarts();
                         delete sum;
                         delete prod;
                         sum = tmp;
@@ -163,6 +232,22 @@ void GraphOperationGradient::SetPrimal(MultiVector &x)
 void GraphOperationGradient::Execute(const MultiVector &x, MultiVector &y, bool reverse) const
 {
     return (reverse) ? execute_transpose(x, y): execute(x, y);
+}
+
+void GraphOperationGradient::Execute(const Array2D<SparseMatrix*> &x, Array2D<SparseMatrix*> &y,
+                                     bool reverse) const
+{
+    MFEM_ABORT("Array2D<SparseMatrix*> execution not implemented.");
+}
+
+void GraphOperationGradient::Execute(const Array2D<HypreParMatrix*> &x, Array2D<HypreParMatrix*> &y,
+                                     bool reverse) const
+{
+    Array2D<HypreParMatrix*> grad_op;
+    BlockOperator *block_op = dynamic_cast<BlockOperator*>(op);
+    MFEM_VERIFY(block_op != nullptr, "Operator is not a BlockOperator.");
+    BlockOperatorToArray2D(*block_op, grad_op);
+    Mult(grad_op, x, y);
 }
 
 void GraphOperator::RegisterFields(std::initializer_list<Field*> inputs,
@@ -777,10 +862,18 @@ Operator &DAGraph::GetGradientMV(const MultiVector &x) const
     {
         grad_dag->UpdateState(x);
     }
+
     if(gradient_mode == GradientMode::ASSEMBLE)
     {
-        MultiVector tmp;
-        return grad_dag->GetGradientMV(tmp);
+        Array2D<HypreParMatrix*> J;
+        const bool clear_memory = false;
+        grad_dag->Assemble(J,clear_memory);
+
+        if(jacobian) { delete jacobian; jacobian = nullptr; }
+        jacobian = Array2DToBlockOperator(J);
+        jacobian->owns_blocks = 1;
+
+        return *jacobian;
     }
     return *grad_dag;
 }
@@ -936,11 +1029,7 @@ void DualGraph::Execute(const Array<bool> &op_mask, bool reverse)
             const int idx = FieldIndex(*f);
             for (int icol = 0; icol < ncol; icol++)
             {
-                if(J_ops(idx,icol)) // probably safer
-                {
-                    delete J_ops(idx,icol);
-                    J_ops(idx,icol) = nullptr;
-                }
+                if(J_ops(idx,icol)) { delete J_ops(idx,icol); }
                 J_ops(idx,icol) = yb(iout,icol) ? yb(iout,icol) : nullptr;
             }
             iout++;
@@ -965,7 +1054,6 @@ void DualGraph::Assemble(Array2D<T*> &dfdx, bool clear_memory)
     }
     else
     {
-        J_ops.DeleteAll();
         J_ops.SetSize(fields.Size(), nin);
         J_ops = nullptr;
 
@@ -976,6 +1064,7 @@ void DualGraph::Assemble(Array2D<T*> &dfdx, bool clear_memory)
             const int idx = FieldIndex(*f);
             T* identity = nullptr;
             f->GetIdentity(identity);
+            MFEM_VERIFY(identity != nullptr, "Failed to get identity matrix.");
             J_ops(idx,i++) = identity;
         }
 
@@ -990,29 +1079,15 @@ void DualGraph::Assemble(Array2D<T*> &dfdx, bool clear_memory)
             const int idx = FieldIndex(*f);
             for(int j = 0; j < nin; j++)
             {
-                if(J_ops(idx,j))
-                {
-                    dfdx(i, j) = static_cast<T*>(J_ops(idx,j));
-                    J_ops(idx,j) = nullptr; // Clear the reference since ownership is transferred to dfdx
-                }
+                MFEM_VERIFY(J_ops(idx,j) != nullptr, "Jacobian block is null.");
+                dfdx(i, j) = static_cast<T*>(J_ops(idx,j));
+                J_ops(idx,j) = nullptr; // Clear the reference since ownership is transferred to dfdx
             }
             i++;
         }
-
-        // Clear input allocated input identity matrices
-        i = 0;
-        for (auto &f : inputs)
-        {
-            const int idx = FieldIndex(*f);
-            delete J_ops(idx,i++);
-            J_ops(idx,i-1) = nullptr;
-        }
     }
 
-    if(clear_memory)
-    {
-        DualGraph::ClearMemory();
-    }
+    DualGraph::ClearMemory(clear_memory);
 }
 
 template void DualGraph::Execute<SparseMatrix>(const Array<bool> &op_mask, bool reverse);
@@ -1021,7 +1096,7 @@ template void DualGraph::Assemble<SparseMatrix>(Array2D<SparseMatrix*> &dfdx, bo
 template void DualGraph::Assemble<HypreParMatrix>(Array2D<HypreParMatrix*> &dfdx, bool clear_memory);
 
 
-void DualGraph::ClearMemory()
+void DualGraph::ClearMemory(bool clear_primal)
 {
     for(int i = 0; i < J_ops.NumRows(); i++)
     {
@@ -1035,7 +1110,7 @@ void DualGraph::ClearMemory()
         }
     }
     J_ops.DeleteAll();
-    DAGraph::ClearMemory();
+    if(clear_primal) { DAGraph::ClearMemory(); }
 }
 
 } // namespace mfem

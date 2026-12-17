@@ -18,6 +18,9 @@
 namespace mfem
 {
 
+#define PRINT_MESSAGE(msg) \
+   { if (Mpi::Root()) { std::cout << msg << std::endl; } }
+
 /// Forward declarations needed below
 class Field;
 class GraphOperator;
@@ -30,6 +33,14 @@ struct GraphOperation;
 /// TODO: Check whether block is identity and handles it accordingly during multiplication
 void Mult(const Array2D<SparseMatrix*> &A, const Array2D<SparseMatrix*> &B, Array2D<SparseMatrix*> &C);
 void Mult(const Array2D<HypreParMatrix*> &A, const Array2D<HypreParMatrix*> &B, Array2D<HypreParMatrix*> &C);
+
+HypreParMatrix* VectorToHypreParMatrix(const Vector &v, ParFiniteElementSpace *pfes);
+
+template<typename T, typename = std::enable_if_t<std::is_base_of_v<Operator, T>>>
+void BlockOperatorToArray2D(BlockOperator &B, Array2D<T*> &A);
+
+template<typename T, typename = std::enable_if_t<std::is_base_of_v<Operator, T>>>
+BlockOperator* Array2DToBlockOperator(const Array2D<T*> &A);
 
 
 // TODO: Should move these to a util namespace or a util file. 
@@ -118,10 +129,8 @@ private:
     inline static int next_id = 0;
     int id = -1; // Initialized to invalid id
     AbstractTape *tape = nullptr; // Tape tracking this field (not owned)
-
 protected:
     std::string name; // Optional name for the field
-
 public:
 
     ///@brief Constructor for a Field of type Type with optional ID
@@ -160,10 +169,10 @@ public:
     virtual StateType* MakeNew() const
     { MFEM_ABORT("MakeNew is not implemented in base class."); }
 
-    void GetIdentity(SparseMatrix* &op)
+    virtual void GetIdentity(SparseMatrix* &op)
     { MFEM_ABORT("GetIdentity is not implemented in base class."); }
 
-    void GetIdentity(HypreParMatrix* &op)
+    virtual void GetIdentity(HypreParMatrix* &op)
     { MFEM_ABORT("GetIdentity is not implemented in base class."); }
 
     virtual ~Field() = default;
@@ -178,15 +187,16 @@ public:
 protected:
     int size = 0; // size of the underlying Vector
     MemoryType mt = MemoryType::HOST; // Memory type of the underlying Vector
-
+    SparseMatrix *I = nullptr; // Optional SparseMatrix (not owned)
 public:
 
     ///@brief Constructor for a Field of type Type with optional ID
     VectorField(const Vector &v, int id_ = -1) : Field(id_),
-                 size(v.Size()), mt(v.GetMemory().GetMemoryType()) { }
+                 size(v.Size()), mt(v.GetMemory().GetMemoryType())
+                 { MakeIdentity(); }
 
     VectorField(int s, MemoryType mtype, int id_ = -1) : Field(id_),
-                size(s), mt(mtype) { }
+                size(s), mt(mtype) { MakeIdentity(); }
     
     VectorField(int s, int id_ = -1) : VectorField(s, MemoryType::HOST, id_) { }
 
@@ -201,16 +211,52 @@ public:
     /// Allocate a new state with the same type as this state and transfer ownership.
     Vector* MakeNew() const override { return new Vector(size, mt); }
 
-    void GetIdentity(SparseMatrix* &op)
+    void GetIdentity(SparseMatrix* &op) override
     {
-        op = new SparseMatrix(size);
-        for (int i = 0; i < size; i++) { op->Add(i, i, 1.0); }
-        op->Finalize();
+        op = new SparseMatrix(*I);
     }
 
-    void GetIdentity(HypreParMatrix* &op)
-    { MFEM_ABORT("GetIdentity is not implemented in base class."); }
+    ~VectorField() override { delete I; }
 
+protected:
+    void MakeIdentity()
+    {
+        I = new SparseMatrix(size);
+        for (int i = 0; i < size; i++) { I->Add(i, i, 1.0); }
+        I->Finalize();
+    }
+};
+
+class ParVectorField : public VectorField
+{
+protected:
+    ParFiniteElementSpace *fes = nullptr; // Optional parallel finite element space (not owned)
+    HypreParMatrix *I = nullptr; // Optional HypreParMatrix (not owned)
+public:
+    ParVectorField(const Vector &v, ParFiniteElementSpace *fes,
+                   int id_ = -1) : VectorField(v, id_), fes(fes)
+                   { MakeIdentity(); }
+
+    ParVectorField(int s, MemoryType mtype, ParFiniteElementSpace *fes,
+                  int id_ = -1) : VectorField(s, mtype, id_), fes(fes)
+                  { MakeIdentity(); }
+
+    using VectorField::GetIdentity;
+    void GetIdentity(HypreParMatrix* &op) override
+    {
+        op = new HypreParMatrix(*I);
+    }
+
+    ~ParVectorField() override { delete I; }
+
+protected:
+    void MakeIdentity()
+    {
+        MFEM_ASSERT(fes != nullptr, "Finite element space is not set.");
+        Vector ones(fes->GetTrueVSize());
+        ones = 1.0; 
+        I = VectorToHypreParMatrix(ones, fes);
+    }
 };
 
 /// @brief Base class representing a graph operation in the computational graph.
@@ -293,12 +339,12 @@ struct GraphOperationGradient : GraphOperation
     // Compute y = J * x or y = J^T * x depending on the reverse flag
     // where x and y are now block matrices (Array2D of SparseMatrix* or HypreParMatrix*)
     void Execute(const Array2D<SparseMatrix*> &x, Array2D<SparseMatrix*> &y,
-                 bool reverse = false) const override
-    { MFEM_ABORT("Array2D<SparseMatrix*> execution not implemented."); }
+                 bool reverse = false) const override;
+    // { MFEM_ABORT("Array2D<SparseMatrix*> execution not implemented."); }
 
     void Execute(const Array2D<HypreParMatrix*> &x, Array2D<HypreParMatrix*> &y,
-                 bool reverse = false) const override
-    { MFEM_ABORT("Array2D<HypreParMatrix*> execution not implemented."); }
+                 bool reverse = false) const override;
+    // { MFEM_ABORT("Array2D<HypreParMatrix*> execution not implemented."); }
 
     void SetPrimal(MultiVector &x) override;
 
@@ -491,6 +537,7 @@ protected:
     GraphOperation* dag_op = nullptr; ///< Pointer to the operation representing the entire DAG
     mutable DualGraph *grad_dag = nullptr; ///< Gradient dag operator
     mutable Operator *fdj_op = nullptr; ///< Finite difference jacobian operator (TODO: Remove this)
+    mutable BlockOperator *jacobian = nullptr; ///< BlockOperator for the Jacobian (TODO: Remove this)
 
     friend class DualGraph; ///< Allow DualGraph to access protected members
 public:
@@ -629,7 +676,7 @@ public:
     void Assemble(Array2D<T*> &dfdx, bool clear_memory = false);
 
 protected:
-    void ClearMemory();
+    void ClearMemory(bool clear_primal = false);
 
     template <typename T>
     void Execute(const Array<bool> &op_mask, bool reverse = false);
