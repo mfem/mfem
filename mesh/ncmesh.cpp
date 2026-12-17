@@ -173,17 +173,7 @@ NCMesh::NCMesh(const Mesh *mesh)
       }
    }
 
-   // create edge nodes and faces
-   nodes.UpdateUnused();
-   for (int i = 0; i < elements.Size(); i++)
-   {
-      // increase reference count of all nodes the element is using (NOTE: this
-      // will also create and reference all edge nodes and faces)
-      ReferenceElement(i);
-
-      // make links from faces back to the element
-      RegisterFaces(i);
-   }
+   InitLeafTopology();
 
    // store boundary element attributes
    for (int i = 0; i < mesh->GetNBE(); i++)
@@ -255,9 +245,10 @@ NCMesh::NCMesh(const NCMesh &other)
    Update();
 }
 
-void NCMesh::ExtractPart(int part_id, const Array<int> &partitioning,
-                         NCMesh &part, Array<int> &owned_global_elem_ids,
-                         Array<int> &part_to_source_node)
+bool NCMesh::ExtractPart(const Mesh &mesh, int part_id,
+                         const Array<int> &partitioning, NCMesh &part,
+                         Array<int> &owned_global_elem_ids,
+                         Array<int> &owned_global_vertex_ids)
 {
    MFEM_VERIFY(leaf_elements.Size() == partitioning.Size(),
                "invalid NC partitioning size");
@@ -298,22 +289,20 @@ void NCMesh::ExtractPart(int part_id, const Array<int> &partitioning,
    part.Dim = Dim;
    part.spaceDim = spaceDim;
    part.MyRank = part_id;
-   part.Iso = true;
-   part.Geoms = Geoms;
    part.Legacy = false;
    part.using_scaling = using_scaling;
-   part.root_state = root_state;
 
    Array<int> part_to_source_elem;
    auto append = [&](int source)
    {
       part_to_source_elem.Append(source);
-      const Element &el = elements[source];
-      return part.elements.Append(Element(el.Geom(), el.attribute));
+      const int id = part.elements.Append(elements[source]);
+      part.elements[id].parent = -1;
+      return id;
    };
    for (int i = 0; i < root_state.Size(); i++) { append(i); }
 
-   part_to_source_node.SetSize(0);
+   Array<int> part_to_source_node;
    Array<char> used_nodes(nodes.NumIds());
    used_nodes = 0;
    for (int i = 0; i < part.elements.Size(); i++)
@@ -323,21 +312,19 @@ void NCMesh::ExtractPart(int part_id, const Array<int> &partitioning,
       Element &local = part.elements[i];
       if (selection[source] == Refined)
       {
-         local.ref_type = el.ref_type;
-         local.tet_type = el.tet_type;
-         if (Dim == 3 && el.ref_type != Refinement::XYZ) { part.Iso = false; }
          for (int j = 0; j < MaxElemChildren && el.child[j] >= 0; j++)
          {
-            const int child = append(el.child[j]);
-            local.child[j] = child;
-            part.elements[child].parent = i;
+            local.child[j] = append(el.child[j]);
          }
       }
       else
       {
+         local.ref_type = 0;
          local.rank = selection[source] == Selected ?
                       partitioning[mesh_index(source)] : -1;
-         for (int j = 0; j < GI[el.Geom()].nv; j++)
+         const int nv = GI[el.Geom()].nv;
+         for (int j = nv; j < MaxElemNodes; j++) { local.node[j] = -1; }
+         for (int j = 0; j < nv; j++)
          {
             const int node = local.node[j] = RetrieveNode(el, j);
             if (!used_nodes[node])
@@ -351,6 +338,9 @@ void NCMesh::ExtractPart(int part_id, const Array<int> &partitioning,
 
    selection.DeleteAll();
    used_nodes.DeleteAll();
+   part.InitRootElements();
+   part.InitGeomFlags();
+   part.root_state = root_state;
 
    // Preserve relative node IDs for parent orientation and vertex ordering.
    part_to_source_node.Sort();
@@ -364,9 +354,7 @@ void NCMesh::ExtractPart(int part_id, const Array<int> &partitioning,
       if (nd.p1 == nd.p2) { continue; }
       const int p1 = part_to_source_node.FindSorted(nd.p1);
       const int p2 = part_to_source_node.FindSorted(nd.p2);
-      MFEM_VERIFY(p1 >= 0 && p2 >= 0, "missing parent vertex in partition");
-      part.nodes.Reparent(i, p1, p2);
-      part.nodes[i].SetScale(nd.GetScale());
+      part.SetVertexParents(i, p1, p2, nd.GetScale());
    }
 
    for (int i = 0; i < part.elements.Size(); i++)
@@ -378,9 +366,14 @@ void NCMesh::ExtractPart(int part_id, const Array<int> &partitioning,
       {
          local.node[j] = part_to_source_node.FindSorted(local.node[j]);
       }
-      part.ReferenceElement(i);
-      part.RegisterFaces(i);
-      for (int j = 0; j < gi.nf; j++)
+   }
+   part.InitLeafTopology();
+
+   for (int i = 0; i < part.elements.Size(); i++)
+   {
+      Element &local = part.elements[i];
+      if (!local.IsLeaf()) { continue; }
+      for (int j = 0; j < GI[local.Geom()].nf; j++)
       {
          const int attr = RetrieveFaceAttribute(elements[part_to_source_elem[i]], j);
          if (attr >= 0) { part.GetFace(local, j)->attribute = attr; }
@@ -394,6 +387,79 @@ void NCMesh::ExtractPart(int part_id, const Array<int> &partitioning,
       owned_global_elem_ids[i] = mesh_index(
                                     part_to_source_elem[part.leaf_elements[i]]);
    }
+
+   owned_global_vertex_ids.SetSize(0);
+   if (mesh.GetNodes()) { return false; }
+   if (!CanUseRootCoordinates(mesh))
+   {
+      owned_global_vertex_ids.SetSize(part.NVertices);
+      for (int i = 0; i < part.NVertices; i++)
+      {
+         const int id = part_to_source_node[part.vertex_nodeId[i]];
+         owned_global_vertex_ids[i] = nodes[id].vert_index;
+      }
+      return false;
+   }
+
+   part.coordinates.SetSize(3*part.CountTopLevelNodes());
+   part.coordinates = 0.0;
+   for (int i = 0; i < part_to_source_node.Size(); i++)
+   {
+      const int id = part_to_source_node[i];
+      const Node &node = nodes[id];
+      if (node.p1 != node.p2) { continue; }
+      const int vertex = node.vert_index;
+      const real_t *coord = vertex >= 0 && vertex < mesh.GetNV() ?
+                            mesh.GetVertex(vertex) : &coordinates[3*id];
+      for (int d = 0; d < mesh.SpaceDimension(); d++)
+      {
+         part.coordinates[3*i + d] = coord[d];
+      }
+   }
+   return true;
+}
+
+bool NCMesh::CanUseRootCoordinates(const Mesh &mesh) const
+{
+   if (!coordinates.Size()) { return false; }
+
+   // All ranks must use the same geometry representation, so check all the
+   // live vertices against the interpolation from their current parents.
+   const real_t tolerance = 64*std::numeric_limits<real_t>::epsilon();
+   for (int i = 0; i < vertex_nodeId.Size(); i++)
+   {
+      const int id = vertex_nodeId[i];
+      if (id < 0) { continue; } // unused vertices in legacy meshes
+      const Node &node = nodes[id];
+      if (node.p1 == node.p2) { continue; }
+      const int p1 = nodes[node.p1].vert_index;
+      const int p2 = nodes[node.p2].vert_index;
+      MFEM_ASSERT(p1 >= 0 && p2 >= 0, "missing parent vertex");
+      for (int d = 0; d < mesh.SpaceDimension(); d++)
+      {
+         const real_t actual = mesh.GetVertex(i)[d];
+         const real_t expected = (1.0 - node.GetScale())*mesh.GetVertex(p1)[d]
+                                 + node.GetScale()*mesh.GetVertex(p2)[d];
+         const real_t scale = std::max(real_t(1.0), std::max(std::abs(actual),
+                                                             std::abs(expected)));
+         if (std::abs(actual - expected) > tolerance*scale) { return false; }
+      }
+   }
+   return true;
+}
+
+int NCMesh::InitLeafTopology()
+{
+   nodes.UpdateUnused();
+   int leaf_count = 0;
+   for (int i = 0; i < elements.Size(); i++)
+   {
+      if (!elements[i].IsLeaf()) { continue; }
+      ReferenceElement(i);
+      RegisterFaces(i);
+      leaf_count++;
+   }
+   return leaf_count;
 }
 
 void NCMesh::InitGeomFlags()
@@ -619,9 +685,14 @@ void NCMesh::Face::ForgetElement(int e)
 
 NCMesh::Face* NCMesh::GetFace(Element &elem, int face_no)
 {
-   GeomInfo& gi = GI[(int) elem.geom];
-   const int* fv = gi.faces[face_no];
-   int* node = elem.node;
+   return const_cast<Face*>(
+             static_cast<const NCMesh&>(*this).GetFace(elem, face_no));
+}
+
+const NCMesh::Face* NCMesh::GetFace(const Element &elem, int face_no) const
+{
+   const int *fv = GI[elem.Geom()].faces[face_no];
+   const int *node = elem.node;
    return faces.Find(node[fv[0]], node[fv[1]], node[fv[2]], node[fv[3]]);
 }
 
@@ -2178,17 +2249,10 @@ int NCMesh::RetrieveNode(const Element &el, int index) const
 
 int NCMesh::RetrieveFaceAttribute(const Element &el, int face) const
 {
-   const GeomInfo &gi = GI[el.Geom()];
-   if (el.IsLeaf())
-   {
-      const int *fv = gi.faces[face];
-      const int *node = el.node;
-      return faces.Find(node[fv[0]], node[fv[1]], node[fv[2]],
-                        node[fv[3]])->attribute;
-   }
+   if (el.IsLeaf()) { return GetFace(el, face)->attribute; }
 
    const int ref_type = el.ref_type - 1;
-   const int entry = gi.nv + face;
+   const int entry = GI[el.Geom()].nv + face;
    int child = -1;
    switch (el.Geom())
    {
@@ -6303,19 +6367,22 @@ void NCMesh::LoadVertexParents(std::istream &input)
       if (using_scaling) { input >> s; }
       MFEM_VERIFY(input, "problem reading vertex parents.");
 
-      MFEM_VERIFY(nodes.IdExists(id), "vertex " << id << " not found.");
-      MFEM_VERIFY(nodes.IdExists(p1), "parent " << p1 << " not found.");
-      MFEM_VERIFY(nodes.IdExists(p2), "parent " << p2 << " not found.");
-
-      int check = nodes.FindId(p1, p2);
-      MFEM_VERIFY(check < 0, "parents (" << p1 << ", " << p2 << ") already "
-                  "assigned to node " << check);
-
-      // assign new parents for the node
-      nodes.Reparent(id, p1, p2);
-
-      nodes[id].SetScale(s);
+      SetVertexParents(id, p1, p2, s);
    }
+}
+
+void NCMesh::SetVertexParents(int id, int p1, int p2, real_t scale)
+{
+   MFEM_VERIFY(nodes.IdExists(id), "vertex " << id << " not found.");
+   MFEM_VERIFY(nodes.IdExists(p1), "parent " << p1 << " not found.");
+   MFEM_VERIFY(nodes.IdExists(p2), "parent " << p2 << " not found.");
+
+   const int check = nodes.FindId(p1, p2);
+   MFEM_VERIFY(check < 0, "parents (" << p1 << ", " << p2 << ") already "
+               "assigned to node " << check);
+
+   nodes.Reparent(id, p1, p2);
+   nodes[id].SetScale(scale);
 }
 
 void NCMesh::LoadVertexToKnotSpan(std::istream &input)
@@ -6392,8 +6459,7 @@ int NCMesh::PrintBoundary(std::ostream *os) const
       {
          const int* fv = gi.faces[k];
          const int nfv = gi.nfv[k];
-         const Face* face = faces.Find(el.node[fv[0]], el.node[fv[1]],
-                                       el.node[fv[2]], el.node[fv[3]]);
+         const Face *face = GetFace(el, k);
          MFEM_ASSERT(face != NULL, "face not found");
          if (face->Boundary())
          {
@@ -6502,6 +6568,13 @@ bool NCMesh::ZeroRootStates() const
 void NCMesh::Print(std::ostream &os, const std::string &comments,
                    bool nurbs, bool attribute_sets) const
 {
+   PrintHierarchy(os, comments, nurbs, attribute_sets, true);
+}
+
+void NCMesh::PrintHierarchy(std::ostream &os, const std::string &comments,
+                            bool nurbs, bool attribute_sets,
+                            bool with_coordinates) const
+{
    // The output version determines whether every vertex-parent row includes a
    // scale. Detect non-midpoint refinement without changing the in-memory mesh.
    bool scaled = using_scaling || attribute_sets;
@@ -6607,7 +6680,7 @@ void NCMesh::Print(std::ostream &os, const std::string &comments,
       vertex_to_knotspan.Print(os);
    }
 
-   if (coordinates.Size())
+   if (with_coordinates && coordinates.Size())
    {
       os << "\n# top-level node coordinates";
       os << "\ncoordinates\n";
@@ -6622,12 +6695,14 @@ void NCMesh::Print(std::ostream &os, const std::string &comments,
 
 void NCMesh::InitRootElements()
 {
-   // initialize Element::parent
+   // Initialize Element::parent and determine whether the tree is isotropic.
+   Iso = true;
    for (int i = 0; i < elements.Size(); i++)
    {
       Element &el = elements[i];
       if (el.ref_type)
       {
+         if (Dim == 3 && el.ref_type != Refinement::XYZ) { Iso = false; }
          for (int j = 0; j < MaxElemChildren && el.child[j] >= 0; j++)
          {
             int child = el.child[j];
@@ -6753,7 +6828,6 @@ NCMesh::NCMesh(std::istream &input, int version, int &curved, int &is_nc)
             {
                input >> el.child[j];
             }
-            if (Dim == 3 && ref_type != 7) { Iso = false; }
          }
          else // leaf element
          {
@@ -6847,17 +6921,7 @@ NCMesh::NCMesh(std::istream &input, int version, int &curved, int &is_nc)
                  "'nodes' must be present");
    }
 
-   // create edge nodes and faces
-   nodes.UpdateUnused();
-   for (int i = 0; i < elements.Size(); i++)
-   {
-      if (elements[i].IsLeaf())
-      {
-         ReferenceElement(i);
-         RegisterFaces(i);
-      }
-   }
-
+   InitLeafTopology();
    Update();
 }
 
@@ -7070,18 +7134,7 @@ void NCMesh::LoadLegacyFormat(std::istream &input, int &curved, int &is_nc)
       curved = 1;
    }
 
-   // create edge nodes and faces
-   nodes.UpdateUnused();
-   int leaf_count = 0;
-   for (int i = 0; i < elements.Size(); i++)
-   {
-      if (elements[i].IsLeaf())
-      {
-         ReferenceElement(i);
-         RegisterFaces(i);
-         leaf_count++;
-      }
-   }
+   const int leaf_count = InitLeafTopology();
 
    // v1.1 honors file leaf order on load, prepare legacy 'leaf_elements'
    Array<int> file_leaf_elements(leaf_count);

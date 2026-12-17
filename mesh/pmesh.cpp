@@ -7235,55 +7235,14 @@ protected:
 
 } // namespace
 
-ParMesh ParMesh::DistributeMesh(MPI_Comm comm, Mesh &m, const int *partitioning,
-                                int generate_edges, int refine,
-                                bool fix_orientation)
+static ParMesh DistributeMesh(MPI_Comm comm, Mesh &m, const int *partitioning,
+                              int generate_edges = 1, int refine = 1,
+                              bool fix_orientation = true)
 {
    int nprocs;
    MPI_Comm_size(comm, &nprocs);
    if (nprocs == 1 && m.Conforming())
    {
-      // Transfer finalized topology when serial and parallel numbering agree.
-      Array<char> used(m.GetNV());
-      used = 0;
-      int used_count = 0;
-      for (int i = 0; i < m.GetNE(); i++)
-      {
-         const Element *el = m.GetElement(i);
-         const int *v = el->GetVertices();
-         for (int j = 0; j < el->GetNVertices(); j++)
-         {
-            used_count += !used[v[j]];
-            used[v[j]] = 1;
-         }
-      }
-      used.DeleteAll();
-      GridFunction *nodes = m.GetNodes();
-      if (used_count == m.GetNV() &&
-          (!nodes || (m.OwnsNodes() && nodes->OwnFEC())))
-      {
-         if (m.Dimension() > 1 && !m.el_to_edge)
-         {
-            m.FinalizeTopology(false);
-         }
-         ParMesh result;
-         result.MyComm = comm;
-         result.NRanks = 1;
-         result.MyRank = 0;
-         result.gtopo.SetComm(comm);
-         ListOfIntegerSets groups;
-         IntegerSet self;
-         self.Recreate(1, &result.MyRank);
-         groups.Insert(self);
-         result.gtopo.Create(groups, 822);
-         result.group_svert.SetDims(0, 0);
-         result.group_sedge.SetDims(0, 0);
-         result.group_stria.SetDims(0, 0);
-         result.group_squad.SetDims(0, 0);
-         result.Mesh::Swap(m, true);
-         result.EnsureParNodes();
-         return result;
-      }
       ParMesh result(comm, m);
       m.Clear();
       return result;
@@ -7322,9 +7281,9 @@ ParMesh ParMesh::DistributeMesh(MPI_Comm comm, Mesh &m, const int *partitioning,
    return ParMesh(comm, input, refine, generate_edges, fix_orientation);
 }
 
-ParMesh ParMesh::DistributeMesh(MPI_Comm comm, Mesh &m, int part_method,
-                                int *nxyz, int generate_edges, int refine,
-                                bool fix_orientation)
+static ParMesh DistributeMesh(MPI_Comm comm, Mesh &m, int part_method,
+                              int *nxyz, int generate_edges = 1,
+                              int refine = 1, bool fix_orientation = true)
 {
    int nprocs;
    MPI_Comm_size(comm, &nprocs);

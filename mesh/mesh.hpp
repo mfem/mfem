@@ -645,6 +645,11 @@ protected:
                 std::string section_delimiter = "",
                 const std::string &comments = "") const;
 
+   /// Write an NC hierarchy and its nodal geometry with this mesh's named sets.
+   void PrintNCMesh(std::ostream &os, const NCMesh &hierarchy,
+                    const GridFunction *nodes,
+                    const std::string &comments = "") const;
+
    /// @brief Creates a mesh for the parallelepiped [0,sx]x[0,sy]x[0,sz],
    /// divided into nx*ny*nz hexahedra if @a type = HEXAHEDRON or into
    /// 6*nx*ny*nz tetrahedrons if @a type = TETRAHEDRON.

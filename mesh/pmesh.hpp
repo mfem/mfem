@@ -331,15 +331,6 @@ protected:
 
    void Destroy();
 
-private:
-   static ParMesh DistributeMesh(MPI_Comm comm, Mesh &mesh,
-                                 const int *partitioning, int generate_edges = 1,
-                                 int refine = 1, bool fix_orientation = true);
-
-   static ParMesh DistributeMesh(MPI_Comm comm, Mesh &mesh, int part_method,
-                                 int *nxyz, int generate_edges = 1,
-                                 int refine = 1, bool fix_orientation = true);
-
 public:
    /// Default constructor. Create an empty @a ParMesh.
    ParMesh() : MyComm(0), NRanks(0), MyRank(-1),

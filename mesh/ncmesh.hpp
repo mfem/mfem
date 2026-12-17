@@ -1047,15 +1047,25 @@ protected:
    void UnreferenceElement(int elem, Array<int> &elemFaces);
 
    Face* GetFace(Element &elem, int face_no);
+   const Face* GetFace(const Element &elem, int face_no) const;
    void RegisterFaces(int elem, int *fattr = NULL);
    void DeleteUnusedFaces(const Array<int> &elemFaces);
 
    void CollectDerefinements(int elem, Array<Connection> &list);
 
-   /// Build a compact hierarchy with this partition's owned and ghost leaves.
-   void ExtractPart(int part_id, const Array<int> &partitioning, NCMesh &part,
-                    Array<int> &owned_global_elem_ids,
-                    Array<int> &part_to_source_node);
+   /** Build a compact hierarchy in an empty @a part with its owned and ghost
+       leaves.
+       Return whether it stores root coordinates. If a linear mesh needs nodal
+       geometry, also return the source indices of the part's owned vertices. */
+   bool ExtractPart(const Mesh &mesh, int part_id, const Array<int> &partitioning,
+                    NCMesh &part, Array<int> &owned_global_elem_ids,
+                    Array<int> &owned_global_vertex_ids);
+
+   /// Whether the live mesh vertices can be represented by root coordinates.
+   bool CanUseRootCoordinates(const Mesh &mesh) const;
+
+   /// Build the edge and face references of an initialized hierarchy.
+   int InitLeafTopology();
 
    /// Return the face attribute, descending the tree when the element is refined.
    int RetrieveFaceAttribute(const Element &el, int face) const;
@@ -1397,6 +1407,7 @@ protected:
    int PrintVertexParents(std::ostream *out, bool scaled) const;
    /// Load the vertex parent hierarchy from a mesh file.
    void LoadVertexParents(std::istream &input);
+   void SetVertexParents(int id, int p1, int p2, real_t scale);
 
    /// Load VertexToKnotSpan data for the NC patch topology mesh of a 2D or 3D
    /// MFEM NURBS NC-patch mesh.
@@ -1409,6 +1420,10 @@ protected:
    int PrintBoundary(std::ostream *out) const;
    /// Load the "boundary" section of the mesh file.
    void LoadBoundary(std::istream &input);
+
+   /// Write an NC hierarchy, optionally omitting the stored root coordinates.
+   void PrintHierarchy(std::ostream &os, const std::string &comments, bool nurbs,
+                       bool attribute_sets, bool with_coordinates) const;
 
    /// Print the "coordinates" section of the mesh file.
    void PrintCoordinates(std::ostream &out) const;

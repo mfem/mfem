@@ -12556,6 +12556,32 @@ void Mesh::PrintXG(std::ostream &os) const
    os << flush;
 }
 
+void Mesh::PrintNCMesh(std::ostream &os, const NCMesh &hierarchy,
+                       const GridFunction *nodes,
+                       const std::string &comments) const
+{
+   const bool set_names = attribute_sets.SetsExist() ||
+                          bdr_attribute_sets.SetsExist();
+   // An attached nodal field takes precedence over stored root coordinates.
+   hierarchy.PrintHierarchy(os, comments, false, set_names, !nodes);
+
+   if (nodes)
+   {
+      os << "\n# mesh curvature GridFunction";
+      os << "\nnodes\n";
+      nodes->Save(os);
+   }
+
+   if (set_names)
+   {
+      os << "\nattribute_sets\n";
+      attribute_sets.Print(os);
+      os << "\nbdr_attribute_sets\n";
+      bdr_attribute_sets.Print(os);
+   }
+   os << "\nmfem_mesh_end" << endl;
+}
+
 void Mesh::Printer(std::ostream &os, std::string section_delimiter,
                    const std::string &comments) const
 {
@@ -12578,37 +12604,7 @@ void Mesh::Printer(std::ostream &os, std::string section_delimiter,
 
    if (Nonconforming())
    {
-      // Workaround for inconsistent Mesh state where the Mesh has nodes and
-      // ncmesh->coordinates is not empty. Such state can be created with the
-      // method Mesh::SwapNodes(), see the comment at the beginning of its
-      // implementation.
-      Array<real_t> coords_save;
-      if (Nodes) { mfem::Swap(coords_save, ncmesh->coordinates); }
-
-      const bool set_names = attribute_sets.SetsExist() ||
-                             bdr_attribute_sets.SetsExist();
-
-      // nonconforming mesh format
-      ncmesh->Print(os, comments, false, set_names);
-
-      if (Nodes)
-      {
-         mfem::Swap(coords_save, ncmesh->coordinates);
-
-         os << "\n# mesh curvature GridFunction";
-         os << "\nnodes\n";
-         Nodes->Save(os);
-      }
-
-      if (set_names)
-      {
-         os << "\nattribute_sets\n";
-         attribute_sets.Print(os);
-         os << "\nbdr_attribute_sets\n";
-         bdr_attribute_sets.Print(os);
-      }
-
-      os << "\nmfem_mesh_end" << endl;
+      PrintNCMesh(os, *ncmesh, Nodes, comments);
       return;
    }
 
@@ -15548,118 +15544,52 @@ void MeshPartitioner::PrintPart(int part_id, std::ostream &os) const
    {
       MFEM_VERIFY(mesh.ncmesh, "missing NCMesh.");
 
-      NCMesh &source = *mesh.ncmesh;
       NCMesh part;
-      Array<int> owned_global_elem_ids, part_to_source_node;
-      source.ExtractPart(part_id, partitioning, part, owned_global_elem_ids,
-                         part_to_source_node);
+      Array<int> owned_global_elem_ids, owned_global_vertex_ids;
+      const bool have_root_coordinates =
+         mesh.ncmesh->ExtractPart(mesh, part_id, partitioning, part,
+                                  owned_global_elem_ids, owned_global_vertex_ids);
+      if (have_root_coordinates)
+      {
+         mesh.PrintNCMesh(os, part, nullptr);
+         return;
+      }
 
       const GridFunction *global_nodes = mesh.GetNodes();
-      bool have_root_coordinates = !global_nodes && source.coordinates.Size();
-      if (have_root_coordinates)
+      Mesh part_mesh(part);
+      // For linear meshes with moved vertices, construct only local nodes.
+      H1_FECollection linear_fec(1, mesh.Dimension());
+      const FiniteElementCollection *fec = global_nodes ?
+                                           global_nodes->FESpace()->FEColl() :
+                                           &linear_fec;
+      FiniteElementSpace nodal_fes(&part_mesh, fec,
+                                   global_nodes ? global_nodes->VectorDim() :
+                                   mesh.SpaceDimension(),
+                                   global_nodes ?
+                                   global_nodes->FESpace()->GetOrdering() :
+                                   Ordering::byNODES);
+      std::unique_ptr<GridFunction> local_nodes;
+      if (global_nodes)
       {
-         // All ranks must use the same representation of the geometry.
-         // Check whether interpolation from the live root vertices suffices.
-         const real_t tol = 64*std::numeric_limits<real_t>::epsilon();
-         for (int i = 0; i < source.vertex_nodeId.Size() && have_root_coordinates;
-              i++)
+         local_nodes = ExtractElementwiseGridFunction(owned_global_elem_ids,
+                                                      *global_nodes,
+                                                      nodal_fes);
+      }
+      else
+      {
+         local_nodes.reset(new GridFunction(&nodal_fes));
+         Array<int> vdofs;
+         for (int i = 0; i < part_mesh.GetNV(); i++)
          {
-            const int id = source.vertex_nodeId[i];
-            if (id < 0) { continue; } // unused vertices in legacy meshes
-            const auto &node = source.nodes[id];
-            if (node.p1 == node.p2) { continue; }
-            const int p1 = source.nodes[node.p1].vert_index;
-            const int p2 = source.nodes[node.p2].vert_index;
-            MFEM_ASSERT(p1 >= 0 && p2 >= 0, "missing parent vertex");
-            for (int d = 0; d < mesh.SpaceDimension(); d++)
+            const real_t *coord = mesh.GetVertex(owned_global_vertex_ids[i]);
+            nodal_fes.GetVertexVDofs(i, vdofs);
+            for (int d = 0; d < vdofs.Size(); d++)
             {
-               const real_t actual = mesh.GetVertex(i)[d];
-               const real_t expected = (1.0 - node.GetScale())*mesh.GetVertex(p1)[d]
-                                       + node.GetScale()*mesh.GetVertex(p2)[d];
-               if (std::abs(actual - expected) >
-                   tol*std::max(real_t(1.0), std::max(std::abs(actual),
-                                                      std::abs(expected))))
-               {
-                  have_root_coordinates = false;
-                  break;
-               }
+               (*local_nodes)[vdofs[d]] = coord[d];
             }
          }
       }
-
-      if (have_root_coordinates)
-      {
-         part.coordinates.SetSize(3*part.CountTopLevelNodes());
-         part.coordinates = 0.0;
-         for (int i = 0; i < part_to_source_node.Size(); i++)
-         {
-            const auto &node = source.nodes[part_to_source_node[i]];
-            if (node.p1 != node.p2) { continue; }
-            const int vertex = node.vert_index;
-            const real_t *coord = vertex >= 0 && vertex < mesh.GetNV() ?
-                                  mesh.GetVertex(vertex) :
-                                  &source.coordinates[3*part_to_source_node[i]];
-            for (int d = 0; d < mesh.SpaceDimension(); d++)
-            {
-               part.coordinates[3*i + d] = coord[d];
-            }
-         }
-      }
-
-      const bool set_names = mesh.attribute_sets.SetsExist() ||
-                             mesh.bdr_attribute_sets.SetsExist();
-      part.Print(os, "", false, set_names);
-
-      if (!have_root_coordinates)
-      {
-         Mesh part_mesh(part);
-         // For linear meshes with moved vertices, construct only local nodes.
-         H1_FECollection linear_fec(1, mesh.Dimension());
-         const FiniteElementCollection *fec = global_nodes ?
-                                              global_nodes->FESpace()->FEColl() :
-                                              &linear_fec;
-         FiniteElementSpace nodal_fes(&part_mesh, fec,
-                                      global_nodes ? global_nodes->VectorDim() :
-                                      mesh.SpaceDimension(),
-                                      global_nodes ?
-                                      global_nodes->FESpace()->GetOrdering() :
-                                      Ordering::byNODES);
-         std::unique_ptr<GridFunction> local_nodes;
-         if (global_nodes)
-         {
-            local_nodes = ExtractElementwiseGridFunction(owned_global_elem_ids,
-                                                         *global_nodes,
-                                                         nodal_fes);
-         }
-         else
-         {
-            local_nodes.reset(new GridFunction(&nodal_fes));
-            Array<int> vdofs;
-            for (int i = 0; i < part_mesh.GetNV(); i++)
-            {
-               const int id = part_to_source_node[part.vertex_nodeId[i]];
-               const real_t *coord = mesh.GetVertex(source.nodes[id].vert_index);
-               nodal_fes.GetVertexVDofs(i, vdofs);
-               for (int d = 0; d < vdofs.Size(); d++)
-               {
-                  (*local_nodes)[vdofs[d]] = coord[d];
-               }
-            }
-         }
-         os << "\n# mesh curvature GridFunction";
-         os << "\nnodes\n";
-         local_nodes->Save(os);
-      }
-
-      if (set_names)
-      {
-         os << "\nattribute_sets\n";
-         mesh.attribute_sets.Print(os);
-         os << "\nbdr_attribute_sets\n";
-         mesh.bdr_attribute_sets.Print(os);
-      }
-
-      os << "\nmfem_mesh_end" << endl;
+      mesh.PrintNCMesh(os, part, local_nodes.get());
       return;
    }
    MeshPart mesh_part;
