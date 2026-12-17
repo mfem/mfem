@@ -522,9 +522,6 @@ protected:
    /// Number of equality constraints after finalization.
    int num_eq = 0;
 
-   /// Cached gradient handles, obtained on first use after finalization.
-   mutable std::vector<std::shared_ptr<Operator>> func_derivatives;
-
    /** @brief Check a response's field mapping against its input sizes.
 
        @param[in] func_id  Response id. */
@@ -692,8 +689,8 @@ public:
 
    /** @brief Check registrations and prepare objective and constraint data.
 
-       Supports at most one objective. Refreshes constraint ordering and clears
-       cached derivatives after changes. No effect if already finalized. */
+       Supports at most one objective. Refreshes constraint ordering after
+       changes. No effect if already finalized. */
    virtual void Finalize();
    /// Return whether Finalize() has been called since the last setup change.
    bool IsFinalized() const { return finalized; }

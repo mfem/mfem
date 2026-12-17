@@ -187,8 +187,11 @@ void OptimizationProblem::SetFieldBounds(int field_id,
    MFEM_VERIFY(lower_bound.Size() == field_sizes[field_id]
                && lower_bound.Size() == upper_bound.Size(),
                "Lower and upper bounds must have the same size as the field.");
-   field_lower_bounds[field_id] = ShareOrCopy(lower_bound, copy_bounds);
-   field_upper_bounds[field_id] = ShareOrCopy(upper_bound, copy_bounds);
+   // Copy both inputs before replacing bounds that they may reference.
+   auto new_lower = ShareOrCopy(lower_bound, copy_bounds);
+   auto new_upper = ShareOrCopy(upper_bound, copy_bounds);
+   field_lower_bounds[field_id] = std::move(new_lower);
+   field_upper_bounds[field_id] = std::move(new_upper);
 }
 
 int OptimizationProblem::RegisterResponse(ResponseRole role,
@@ -261,10 +264,6 @@ void OptimizationProblem::Finalize()
       }
    }
 
-   // clear cached state-less derivatives
-   func_derivatives.clear();
-   func_derivatives.resize(funcs.size());
-
    finalized = true;
    version++;
 }
@@ -325,9 +324,8 @@ void OptimizationProblem::EvalDerivativeCompact(int i, const MultiVector &X,
 {
    MultiVector Xin;
    SubMultiVector(X, func_input_ids[i], Xin, false);
-   if (!func_derivatives[i])
-   { func_derivatives[i] = funcs[i]->Derivative(); }
-   func_derivatives[i]->MultMV(Xin, dfdXin);
+   auto derivative = funcs[i]->Derivative();
+   derivative->MultMV(Xin, dfdXin);
 }
 
 real_t OptimizationProblem::EvalObjective(const MultiVector &X) const
@@ -584,9 +582,8 @@ void SubOptimizationProblem::EvalDerivativeCompact(int i, const MultiVector &X,
          dfin.MakeRef(k, dwork[p]);
       }
    }
-   if (!func_derivatives[i])
-   { func_derivatives[i] = funcs[i]->Derivative(); }
-   func_derivatives[i]->MultMV(Xin, dfin);
+   auto derivative = funcs[i]->Derivative();
+   derivative->MultMV(Xin, dfin);
 
    for (int c = 0; c < sids.Size(); c++)
    {
@@ -610,6 +607,8 @@ class AffineMVOperator : public Operator
    Array<int> sizes;
    /// Borrowed blocks of A; null for zero blocks.
    Array2D<const Operator*> blocks;
+   /// Borrowed source of block coefficients; null means unit coefficients.
+   const BlockOperator *block_operator = nullptr;
    /// Borrowed blocks of b; no blocks if there is no linear term.
    MultiVector b;
    /// Shared input shift y, or null.
@@ -644,8 +643,10 @@ public:
 
    /// Construct from the block sizes and the blocks of A.
    AffineMVOperator(const Array<int> &sizes_,
-                    Array2D<const Operator*> blocks_)
-      : Operator(sizes_.Sum()), sizes(sizes_), blocks(std::move(blocks_)) { }
+                    Array2D<const Operator*> blocks_,
+                    const BlockOperator *block_operator_ = nullptr)
+      : Operator(sizes_.Sum()), sizes(sizes_), blocks(std::move(blocks_)),
+        block_operator(block_operator_) { }
 
    /** @brief Set the linear term.
 
@@ -662,7 +663,8 @@ public:
       b = b_;
       if (!linear)
       {
-         linear = std::make_shared<AffineMVOperator>(sizes, blocks);
+         linear = std::make_shared<AffineMVOperator>(sizes, blocks,
+                                                     block_operator);
       }
    }
 
@@ -674,7 +676,8 @@ public:
       shift = std::move(y);
       if (shift && !linear)
       {
-         linear = std::make_shared<AffineMVOperator>(sizes, blocks);
+         linear = std::make_shared<AffineMVOperator>(sizes, blocks,
+                                                     block_operator);
       }
    }
 
@@ -702,8 +705,15 @@ public:
          {
             const Operator *Aij = blocks(i, j);
             if (!Aij) { continue; }
-            if (zero) { Aij->Mult((*in)[j], y); }
-            else { Aij->AddMult((*in)[j], y); }
+            const real_t coef = block_operator ?
+                                block_operator->GetBlockCoef(i, j) : 1.0;
+            if (coef == 0.0) { continue; }
+            if (zero)
+            {
+               Aij->Mult((*in)[j], y);
+               if (coef != 1.0) { y *= coef; }
+            }
+            else { Aij->AddMult((*in)[j], y, coef); }
             zero = false;
          }
          if (zero) { y = 0.0; }
@@ -717,6 +727,10 @@ public:
       const MultiVector X(const_cast<Vector&>(x), sizes);
       MultiVector Y(y, sizes);
       MultMV(X, Y);
+      for (int i = 0; i < Y.NumBlocks(); i++)
+      {
+         Y[i].SyncAliasMemory(y);
+      }
    }
 
    Operator &GetGradientMV(const MultiVector &) const override
@@ -804,6 +818,10 @@ public:
       y.SetSize(height);
       MultiVector Y(y, BlockSizes(b));
       MultMV(MultiVector(), Y);
+      for (int i = 0; i < Y.NumBlocks(); i++)
+      {
+         Y[i].SyncAliasMemory(y);
+      }
    }
 
    Operator &GetGradientMV(const MultiVector &) const override
@@ -941,7 +959,7 @@ QuadraticResponse::QuadraticResponse(const BlockOperator &A)
       }
    }
    SetSizes(sizes);
-   der = std::make_shared<AffineMVOperator>(sizes, std::move(blocks));
+   der = std::make_shared<AffineMVOperator>(sizes, std::move(blocks), &A);
 }
 
 QuadraticResponse::QuadraticResponse(const BlockOperator &A,
