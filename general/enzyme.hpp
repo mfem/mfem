@@ -56,9 +56,9 @@ MFEM_DEVICE_EXTERN_STMT(enzyme_runtime_activity)
 #if defined(MFEM_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
 // Emits clang's unused inline device malloc/free for Enzyme caches below -O2 on HIP
 __device__ __attribute__((used))
-static void *(*const mfem_enzyme_malloc)(std::size_t) = malloc;
+static decltype(&malloc) const mfem_enzyme_malloc = malloc;
 __device__ __attribute__((used))
-static void (*const mfem_enzyme_free)(void *) = free;
+static decltype(&free) const mfem_enzyme_free = free;
 #endif
 
 // warning: if inlined, triggers function '__enzyme_autodiff' is not defined
