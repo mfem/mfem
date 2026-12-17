@@ -160,7 +160,7 @@ void ElasticityAssembleEAVector(const int dim, const int nDofs,
 /// @param[in] geom Geometric factors corresponding to fespace.
 /// @param[in] maps DofToQuad maps for one element (assume elements all same).
 /// @param[in] ir Integration rule.
-/// @param[out] diag diagonal of A. nDofs x dim x numEls.
+/// @param[in,out] diag The diagonal of A is added to it. nDofs x dim x numEls.
 void ElasticityAssembleDiagonalPA(const int dim, const int nDofs,
                                   const CoefficientVector &lambda,
                                   const CoefficientVector &mu, const GeometricFactors &geom,
@@ -327,7 +327,7 @@ void ElasticityAssembleDiagonalPA_(const int nDofs,
    const auto J = Reshape(geom.J.Read(), numPoints, d, d, numEls);
    const real_t *ipWeights = ir.GetWeights().Read();
    const auto G = Reshape(maps.G.Read(), numPoints, d, nDofs);
-   auto diagDev = Reshape(diag.Write(), nDofs, d, numEls);
+   auto diagDev = Reshape(diag.ReadWrite(), nDofs, d, numEls);
 
    mfem::forall_2D(numEls, d, nDofs, [=] MFEM_HOST_DEVICE (int e)
    {
@@ -370,7 +370,7 @@ void ElasticityAssembleDiagonalPA_(const int nDofs,
                   }
                }
             }
-            diagDev(i, q, e) = sum;
+            diagDev(i, q, e) += sum;
          }
       }
    });

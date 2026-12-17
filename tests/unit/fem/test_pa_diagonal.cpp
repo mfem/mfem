@@ -418,6 +418,51 @@ TEST_CASE("Elasticity Diagonal PA",
    REQUIRE(diag_fa.Normlinf() == MFEM_Approx(0.0));
 }
 
+TEST_CASE("Elasticity Diagonal accumulate",
+          "[AssembleDiagonal][PartialAssembly][ElasticityPA][GPU]")
+{
+   // The diagonal of the elasticity integrator must be added to the diagonal of
+   // the integrators preceding it. Element and full assembly inherit the
+   // diagonal assembly from partial assembly.
+   const auto assembly = GENERATE(AssemblyLevel::PARTIAL,
+                                  AssemblyLevel::ELEMENT,
+                                  AssemblyLevel::FULL);
+   const auto dim = GENERATE(2, 3);
+   const auto order = GENERATE(1, 2);
+   const auto ordering = GENERATE(Ordering::byNODES, Ordering::byVDIM);
+   const bool mass_first = GENERATE(true, false);
+   CAPTURE(assembly, dim, order, ordering, mass_first);
+
+   Mesh mesh = dim == 2
+               ? Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL)
+               : Mesh::MakeCartesian3D(2, 2, 2, Element::HEXAHEDRON);
+
+   H1_FECollection fec(order, dim);
+   FiniteElementSpace fes(&mesh, &fec, dim, ordering);
+
+   // Scale the mass term to be comparable to the elasticity term.
+   ConstantCoefficient rho(100.0), lambda(1.0), mu(1.0);
+
+   BilinearForm form(&fes), form_ref(&fes);
+   form.SetAssemblyLevel(assembly);
+   for (BilinearForm *a : {&form_ref, &form})
+   {
+      if (mass_first) { a->AddDomainIntegrator(new VectorMassIntegrator(rho)); }
+      a->AddDomainIntegrator(new ElasticityIntegrator(lambda, mu));
+      if (!mass_first) { a->AddDomainIntegrator(new VectorMassIntegrator(rho)); }
+      a->Assemble();
+   }
+   form_ref.Finalize();
+
+   Vector diag(fes.GetVSize()), diag_ref(fes.GetVSize());
+   form.AssembleDiagonal(diag);
+   form_ref.SpMat().GetDiag(diag_ref);
+
+   const real_t ref_norm = diag_ref.Normlinf();
+   diag -= diag_ref;
+   REQUIRE(diag.Normlinf() / ref_norm == MFEM_Approx(0.0));
+}
+
 TEST_CASE("Hcurl/Hdiv diagonal PA",
           "[GPU][PartialAssembly][AssembleDiagonal]")
 {
