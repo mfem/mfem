@@ -12,6 +12,13 @@
 #include "mfem.hpp"
 #include "unit_tests.hpp"
 
+namespace mfem
+{
+// Implemented in fem/restriction.cpp and intentionally not declared publicly.
+void FillSparseMatrix(const Vector &ea_data, const EntityDofMap &test,
+                      const EntityDofMap &trial, SparseMatrix &mat);
+}
+
 using namespace mfem;
 
 namespace entity_dof_map
