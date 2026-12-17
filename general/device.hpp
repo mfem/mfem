@@ -271,6 +271,12 @@ public:
    static inline bool Allows(unsigned long b_mask)
    { return Get().backends & b_mask; }
 
+   /// Synchronize the GPU device if a GPU backend is enabled.
+   static void DeviceSync();
+
+   /// Synchronize the default GPU stream if a GPU backend is enabled.
+   static void StreamSync();
+
 #if defined(MFEM_USE_RAJA) &&                                                  \
    (defined(RAJA_ENABLE_CUDA) || defined(RAJA_ENABLE_HIP))
    static inline auto GetRajaResource()
