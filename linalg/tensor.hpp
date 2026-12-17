@@ -106,7 +106,11 @@ struct tensor<T, N0, Ns...>
       return tensor<int,rank()> {N0, Ns...};
    }
 
-   static constexpr int size(int k) { return sizes_array()[k]; }
+   static constexpr int size(int k)
+   {
+      if constexpr (sizeof...(Ns) == 0) { return N0; }
+      else { return k == 0 ? N0 : tensor<T, Ns...>::size(k - 1); }
+   }
 
    MFEM_HOST_DEVICE constexpr tensor() = default;
 
