@@ -96,7 +96,7 @@ static void CheckFillSparseMatrix(BilinearFormIntegrator *integ,
 } // namespace entity_dof_map
 
 TEST_CASE("FillSparseMatrix from element matrices",
-          "[ElementRestriction][FillSparseMatrix]")
+          "[ElementRestriction][FillSparseMatrix][GPU]")
 {
    using namespace entity_dof_map;
    const int dim = GENERATE(2, 3);

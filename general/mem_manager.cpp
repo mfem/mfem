@@ -1314,7 +1314,7 @@ void MemoryManager::CopyToHost_(void *dest_h_ptr, const void *src_h_ptr,
    }
    else
    {
-      MFEM_ASSERT(IsKnown_(src_h_ptr), "internal error");
+      MFEM_ASSERT(IsKnown_(src_h_ptr) || IsAlias_(src_h_ptr),  "internal error");
       const void *src_d_ptr = (src_flags & Mem::ALIAS) ?
                               mm.GetAliasDevicePtr(src_h_ptr, bytes, false) :
                               mm.GetDevicePtr(src_h_ptr, bytes, false);
