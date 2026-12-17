@@ -732,6 +732,17 @@ static void FillEntityJAndData(const Vector &ea_data, const EntityDofMap &test,
    });
 }
 
+/** @brief Fill @a mat with the entity matrices @a ea_data of the entities of
+    @a test and @a trial, adding up the entries of the dofs that entities
+    share.
+
+    The entity matrices are stored as test_dof x test_vdim x trial_dof x
+    trial_vdim x ne. Any orientation transformations not encoded in @a test
+    or @a trial must already have been applied to these matrices. The size
+    of @a mat has to be set; its I, J and data arrays are replaced.
+
+    Intentionally not exposed in the public interface.
+    */
 void FillSparseMatrix(const Vector &ea_data, const EntityDofMap &test,
                       const EntityDofMap &trial, SparseMatrix &mat)
 {
