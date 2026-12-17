@@ -1746,17 +1746,15 @@ unique_ptr<MixedFluxFunction> GetHeatFluxFun(const ProblemParams &params,
          return make_unique<LinearDiffusionFlux>(dim, ikappa);
       case Problem::SteadyLinearKappa:
       case Problem::NonsteadyLinearKappa:
-      {
-         auto ikappa = [=](const Vector &x, real_t T) -> real_t
+         static auto ikappa_lin = [=](const Vector &x, real_t T) -> real_t
          {
             return 1./(k+T);
          };
-         auto dikappa = [=](const Vector &x, real_t T) -> real_t
+         static auto dikappa_lin = [=](const Vector &x, real_t T) -> real_t
          {
             return -1./((k+T)*(k+T));
          };
-         return make_unique<FunctionDiffusionFlux>(dim, ikappa, dikappa);
-      }
+         return make_unique<FunctionDiffusionFlux>(dim, ikappa_lin, dikappa_lin);
    }
 
    return nullptr;
