@@ -30,9 +30,9 @@
 
 // Description:  This example modifies the standard MFEM ex9 by adding nonlinear
 //               constrained optimization capabilities through the SLBQP and
-//               HIOP solvers. It demonstrates how a user can define a custom
-//               class OptimizationProblem that includes linear/nonlinear
-//               equality/inequality constraints. This optimization is applied
+//               HiOp solvers. It demonstrates how to register fields, an
+//               objective, and linear/nonlinear equality/inequality constraints
+//               with OptimizationProblem. This optimization is applied
 //               as post-processing to the solution of the transport equation.
 //
 //               Description of ex9:
@@ -144,12 +144,8 @@ public:
       return grad;
    }
 };
-/** Monotone and conservative a posteriori correction for transport solutions:
- *  Find x that minimizes 0.5 || x - x_HO ||^2, subject to
- *  sum w_i x_i = mass,
- *  tanh(sum(x_i_min)) <= tanh(sum(x_i)) <= tanh(sum(x_i_max)),
- *  x_i_min <= x_i <= x_i_max,
- */
+
+
 /// Gradient of the quadratic transport objective 0.5 ||x - x_HO||^2.
 class TransportObjectiveDerivative : public Operator
 {
@@ -662,7 +658,15 @@ void FE_Evolution::Mult(const Vector &x, Vector &y) const
    const real_t rtol = 1.e-7;
    real_t atol = 1.e-7;
 
-   // definition of optimization problem
+   // Monotone and conservative correction of the high-order increment y:
+   // Find v minimizing 0.5 ||v - y||^2, subject to
+   //   C(v) = mass_y,
+   //   y_min_tdofs(i) <= v(i) <= y_max_tdofs(i),
+   // where C is the global mass response.
+   // With HiOp, also impose
+   //   tanh(sum(y_min_tdofs)) <= tanh(sum(v))
+   //                        <= tanh(sum(y_max_tdofs)).
+   // The vectors contain true dofs; the norm and sums are global.
    TransportObjectiveDerivative objective_derivative(y);
    auto objective_value = [&y](const MultiVector &state)
    {

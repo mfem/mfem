@@ -94,8 +94,8 @@ Linear and nonlinear solvers
   of them.
 
 - Replaced class OptimizationProblem with a new interface based on registered
-  fields and functionals.hpp. This change is not backward compatible. Updated
-  the HiOp examples ex9 and ex9p.
+  fields and response functions. This change is not backward compatible.
+  Updated the HiOp examples ex9 and ex9p.
 
 New and updated examples and miniapps
 -------------------------------------
