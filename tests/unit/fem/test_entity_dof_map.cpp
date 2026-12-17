@@ -115,6 +115,13 @@ TEST_CASE("FillSparseMatrix from element matrices",
       CheckFillSparseMatrix(new VectorMassIntegrator, fes, fes);
    }
 
+   SECTION("Nedelec space on tensor-product elements")
+   {
+      ND_FECollection fec(2, dim);
+      FiniteElementSpace fes(&mesh, &fec);
+      CheckFillSparseMatrix(new VectorFEMassIntegrator, fes, fes);
+   }
+
    SECTION("L2 space")
    {
       L2_FECollection fec(1, dim);

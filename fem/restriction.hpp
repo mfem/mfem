@@ -24,20 +24,25 @@ enum class ElementDofOrdering;
 
 class FaceQuadratureSpace;
 
-/** @brief Non-owning view of the map between the degrees of freedom of a set
-    of entities (elements or faces) and the scalar degrees of freedom of a
-    FiniteElementSpace, as stored by the element and face restrictions.
+/** @brief Non-owning view of the map between entity (element or face) DOFs
+    and FiniteElementSpace DOFs, as stored by the restrictions.
 
-    Dof i of entity e is the entity dof e*dof + i. @a gather_map gives the
-    space dof of every entity dof; @a indices lists the entity dofs of every
-    space dof k in the range [offsets[k], offsets[k+1]). A negative entry -1-k
-    stands for k with a sign flip. */
+    The DOF counts and indices are for one copy of the finite element basis,
+    before expansion by FiniteElementSpace::GetVDim(). The basis functions
+    themselves can be scalar- or vector-valued.
+
+    DOF i of entity e is the entity DOF e*dof + i. @a gather_map gives the
+    space DOF of every entity DOF; @a indices lists the entity DOFs of every
+    space DOF k in the range [offsets[k], offsets[k+1]). A negative entry -1-k
+    stands for k with a sign flip. The map encodes signed permutations, as
+    used by Nedelec elements on quadrilaterals and hexahedra. It does not
+    encode a DofTransformation. */
 struct EntityDofMap
 {
    int ne;      ///< Number of entities
-   int dof;     ///< Number of dofs per entity
-   int ndofs;   ///< Number of scalar dofs of the space
-   int vdim;    ///< Vector dimension of the space
+   int dof;     ///< Number of DOFs per entity before expansion by @a vdim
+   int ndofs;   ///< Number of DOFs of the space (FiniteElementSpace::GetNDofs())
+   int vdim;    ///< Number of copies of the finite element basis
    bool byvdim; ///< Whether the L-vectors of the space are ordered byVDIM
    const Array<int> &gather_map; ///< Space dof of each entity dof
    const Array<int> &offsets;    ///< Ranges in @a indices, ndofs + 1 entries
@@ -49,8 +54,9 @@ struct EntityDofMap
     share.
 
     The entity matrices are stored as test_dof x test_vdim x trial_dof x
-    trial_vdim x ne. The size of @a mat has to be set; its I, J and data
-    arrays are replaced. */
+    trial_vdim x ne. Any orientation transformations not encoded in @a test
+    or @a trial must already have been applied to these matrices. The size
+    of @a mat has to be set; its I, J and data arrays are replaced. */
 void FillSparseMatrix(const Vector &ea_data, const EntityDofMap &test,
                       const EntityDofMap &trial, SparseMatrix &mat);
 
