@@ -7305,6 +7305,17 @@ static ParMesh DistributeMesh(MPI_Comm comm, Mesh &m, int part_method,
    if (nxyz)
    {
       // cartesian partitioning
+      int nparts = 1;
+      // For some reason CartesianPartitioning uses SpaceDimension() instead of
+      // Dimension()? Maybe it assumes these are identical?
+      for (int i = 0; i < m.SpaceDimension(); ++i)
+      {
+         nparts *= nxyz[i];
+      }
+      MFEM_VERIFY(nparts == nprocs, "requested a cartesian partition with "
+                  << nparts << ", but only have " << nprocs
+                  << " MPI ranks");
+
       partitioning = m.CartesianPartitioning(nxyz);
    }
    else
