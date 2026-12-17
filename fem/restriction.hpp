@@ -324,13 +324,6 @@ public:
    {
       MFEM_ABORT("Not implemented for this restriction operator.");
    }
-
-   /// @brief The map between the face dofs and the dofs of the space, for
-   /// restrictions that read every face dof from a single dof.
-   virtual EntityDofMap GetEntityDofMap() const
-   {
-      MFEM_ABORT("Not implemented for this restriction operator.");
-   }
 };
 
 /// @brief Operator that extracts face degrees of freedom for H1, ND, or RT
@@ -433,7 +426,7 @@ public:
       AddAbsMultTranspose(x, y);
    }
 
-   EntityDofMap GetEntityDofMap() const override;
+   virtual EntityDofMap GetEntityDofMap() const;
 
 private:
    /** @brief Compute the scatter indices: L-vector to E-vector, and the offsets
@@ -582,7 +575,7 @@ public:
                          const real_t a = 1.0) const override;
 
    /// The map of the faces to the dofs of element 1, for SingleValued only.
-   EntityDofMap GetEntityDofMap() const override;
+   virtual EntityDofMap GetEntityDofMap() const;
 
    /** @brief Fill the I array of SparseMatrix corresponding to the sparsity
        pattern given by this L2FaceRestriction.
