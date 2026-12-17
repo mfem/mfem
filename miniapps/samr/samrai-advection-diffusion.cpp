@@ -255,7 +255,7 @@ int main(int argc, char *argv[])
       std::cout << "Number of initial MFEM temperature unknowns: "
                 << u_fespace->GlobalTrueVSize() << std::endl;
    }
-   reconstructor.Reconstruct(*uavg_gf, *u_gf, Reconstructor::UNCONSTRAINED);
+   reconstructor.Reconstruct(*uavg_gf, *u_gf, Reconstructor::UNCONSTRAINED_L2);
 
    // Set up the MFEM diffusion operator and time integrator.
    std::unique_ptr<ConductionOperator> conduction;
@@ -332,7 +332,7 @@ int main(int argc, char *argv[])
                                                        coupling_manager.TransferToMFEM(samrai_position_id, {}, {samrai_state_id});
          uavg_gf = std::move(gfs[0]);
       }
-      reconstructor.Reconstruct(*uavg_gf, *u_gf, Reconstructor::UNCONSTRAINED);
+      reconstructor.Reconstruct(*uavg_gf, *u_gf, Reconstructor::UNCONSTRAINED_L2);
       std::tie(conduction, mfem_ode_solver) =
          createConductionODESolver(u_fespace.get(), kappa, ode_solver_type,
                                    solve_implicit_state);

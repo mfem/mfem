@@ -40,14 +40,6 @@ int main(int argc, char* argv[])
   }
   FunctionCoefficient u_coefficient(u);
 
-  std::array<socketstream, 4> streams;
-  {
-    const char vishost[] = "localhost";
-    const int visport = 19916;
-    for (socketstream &stream : streams)
-      stream.open(vishost, visport);
-  }
-
   // Create the mesh.
   ParMesh mesh;
   {
@@ -59,6 +51,18 @@ int main(int argc, char* argv[])
     mesh.UniformRefinement();
   }
 
+  // attempt to create visualization streams
+  std::array<socketstream, 4> streams;
+  {
+    const char vishost[] = "localhost";
+    const int visport = 19916;
+    for (socketstream &stream : streams)
+    {
+      stream.open(vishost, visport);
+      MPI_Barrier(MPI_COMM_WORLD);
+    }
+  }
+
   // Interpolation
   H1_FECollection fecollection_interpolation(reconstruction_order, mesh.Dimension());
   ParFiniteElementSpace fespace_interpolation(&mesh, &fecollection_interpolation);
@@ -67,11 +71,18 @@ int main(int argc, char* argv[])
   if (streams[0].is_open())
   {
     streams[0].precision(8);
+    streams[0] << "parallel " << mesh.GetNRanks() << " " << mesh.GetMyRank()
+               << "\n";
     streams[0] << "solution\n" << mesh << u_interpolation
                << "window_title 'Interpolation'\n" << std::flush;
   }
-  mfem::out << "Interpolation Error: "
-            << u_interpolation.ComputeL2Error(u_coefficient) << std::endl;
+  {
+    const real_t error = u_interpolation.ComputeL2Error(u_coefficient);
+    if (Mpi::Root())
+    {
+      mfem::out << "Interpolation Error: " << error << std::endl;
+    }
+  }
 
   // Element averages
   L2_FECollection fecollection_average(0, mesh.Dimension());
@@ -81,11 +92,19 @@ int main(int argc, char* argv[])
   if (streams[1].is_open())
   {
     streams[1].precision(8);
+    streams[1] << "parallel " << mesh.GetNRanks() << " " << mesh.GetMyRank()
+               << "\n";
     streams[1] << "solution\n" << mesh << u_average
                << "window_title 'Element Averages'\n" << std::flush;
   }
-  mfem::out << "Averages (no reconstruction) L2 Error: "
-            << u_average.ComputeL2Error(u_coefficient) << std::endl;
+  {
+    const real_t error = u_average.ComputeL2Error(u_coefficient);
+    if (Mpi::Root())
+    {
+      mfem::out << "Averages (no reconstruction) L2 Error: " << error
+                << std::endl;
+    }
+  }
 
   // Reconstruction
   H1_FECollection fecollection_reconstruction(reconstruction_order, mesh.Dimension());
@@ -94,37 +113,61 @@ int main(int argc, char* argv[])
   Reconstructor reconstructor(mesh.GetComm());
   ParGridFunction error_average(&fespace_average);
 
-  // unconstrained
+  // unconstrained L2
   reconstructor.Reconstruct(u_average, u_reconstruction,
-    Reconstructor::UNCONSTRAINED);
+    Reconstructor::UNCONSTRAINED_L2);
   if (streams[2].is_open())
   {
     streams[2].precision(8);
+    streams[2] << "parallel " << mesh.GetNRanks() << " " << mesh.GetMyRank()
+               << "\n";
     streams[2] << "solution\n" << mesh << u_reconstruction
-              << "window_title 'Unconstrained Reconstruction'\n" << std::flush;
+              << "window_title 'Unconstrained L2 Reconstruction'\n" << std::flush;
   }
-  mfem::out << "Unconstrained Reconstruction L2 Error: "
-            << u_reconstruction.ComputeL2Error(u_coefficient) << std::endl;
-  u_reconstruction.GetElementAverages(error_average);
-  error_average -= u_average;
-  mfem::out << "Unconstrained Reconstruction Element Average Error: "
-            << error_average.Norml2() << std::endl;
+  {
+    const real_t l2_error = u_reconstruction.ComputeL2Error(u_coefficient);
+    u_reconstruction.GetElementAverages(error_average);
+    error_average -= u_average;
+    const real_t local_avg_error2 = std::pow(error_average.Norml2(),2);
+    real_t global_avg_error2;
+    MPI_Reduce(&local_avg_error2, &global_avg_error2, 1,
+      MPITypeMap<real_t>::mpi_type, MPI_SUM, 0, mesh.GetComm());
+    if (Mpi::Root())
+    {
+      mfem::out << "Unconstrained L2 Reconstruction L2 Error: " << l2_error
+                << std::endl;
+      mfem::out << "Unconstrained L2 Reconstruction Element Average Error: "
+                << std::sqrt(global_avg_error2) << std::endl;
+    }
+  }
 
-  // constrained
-  reconstructor.Reconstruct(u_average, u_reconstruction, Reconstructor::ELEMENT_AVERAGE);
+  // constrained H1
+  reconstructor.Reconstruct(u_average, u_reconstruction,
+    Reconstructor::CONSTRAINED_H1);
   if (streams[3].is_open())
   {
     streams[3].precision(8);
+    streams[3] << "parallel " << mesh.GetNRanks() << " " << mesh.GetMyRank()
+               << "\n";
     streams[3] << "solution\n" << mesh << u_reconstruction
-              << "window_title 'Constrainted Reconstruction'\n" << std::flush;
+               << "window_title 'Constrained H1 Reconstruction'\n" << std::flush;
   }
-  mfem::out << "Constrained Reconstruction Error: "
-            << u_reconstruction.ComputeL2Error(u_coefficient) << std::endl;
-  u_reconstruction.GetElementAverages(error_average);
-  error_average -= u_average;
-  mfem::out << "Constrained Reconstruction Element Average Error: "
-            << error_average.Norml2() << std::endl;
-
+  {
+    const real_t l2_error = u_reconstruction.ComputeL2Error(u_coefficient);
+    u_reconstruction.GetElementAverages(error_average);
+    error_average -= u_average;
+    const real_t local_avg_error2 = std::pow(error_average.Norml2(),2);
+    real_t global_avg_error2;
+    MPI_Reduce(&local_avg_error2, &global_avg_error2, 1,
+      MPITypeMap<real_t>::mpi_type, MPI_SUM, 0, mesh.GetComm());
+    if (Mpi::Root())
+    {
+      mfem::out << "Constrained H1 Reconstruction L2 Error: " << l2_error
+                << std::endl;
+      mfem::out << "Constrained H1 Reconstruction Element Average Error: "
+                << std::sqrt(global_avg_error2) << std::endl;
+    }
+  }
 
   Mpi::Finalize();
   return 0;
