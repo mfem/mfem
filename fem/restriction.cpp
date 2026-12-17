@@ -341,82 +341,6 @@ static MFEM_HOST_DEVICE int SignedIndexSign(const int i)
    return (i >= 0) ? 1 : -1;
 }
 
-int ElementRestriction::FillI(SparseMatrix &mat) const
-{
-   const int all_dofs = ndofs;
-   const int vd = vdim;
-   const int elt_dofs = dof;
-   auto I = mat.ReadWriteI();
-   auto d_offsets = offsets.Read();
-   auto d_indices = indices.Read();
-   auto d_gather_map = gather_map.Read();
-
-   Array<int> ij_elts(indices.Size() * 2);
-   auto d_ij_elts = Reshape(ij_elts.Write(), indices.Size(), 2);
-
-   mfem::forall(vd*all_dofs+1, [=] MFEM_HOST_DEVICE (int i_L)
-   {
-      I[i_L] = 0;
-   });
-   mfem::forall(ne*elt_dofs, [=] MFEM_HOST_DEVICE (int l_dof)
-   {
-      const int e = l_dof/elt_dofs;
-      const int i = l_dof%elt_dofs;
-
-      const int i_gm = e*elt_dofs + i;
-      const int i_L = d_gather_map[i_gm];
-      const int i_offset = d_offsets[i_L];
-      const int i_next_offset = d_offsets[i_L+1];
-      const int i_nbElts = i_next_offset - i_offset;
-
-      int *i_elts = &d_ij_elts(i_offset, 0);
-      for (int e_i = 0; e_i < i_nbElts; ++e_i)
-      {
-         const int i_E = d_indices[i_offset+e_i];
-         i_elts[e_i] = i_E/elt_dofs;
-      }
-      for (int j = 0; j < elt_dofs; j++)
-      {
-         const int j_gm = e*elt_dofs + j;
-         const int j_L = d_gather_map[j_gm];
-         const int j_offset = d_offsets[j_L];
-         const int j_next_offset = d_offsets[j_L+1];
-         const int j_nbElts = j_next_offset - j_offset;
-         if (i_nbElts == 1 || j_nbElts == 1) // no assembly required
-         {
-            GetAndIncrementNnzIndex(i_L, I);
-         }
-         else // assembly required
-         {
-            int *j_elts = &d_ij_elts(j_offset, 1);
-            for (int e_j = 0; e_j < j_nbElts; ++e_j)
-            {
-               const int j_E = d_indices[j_offset+e_j];
-               const int elt = j_E/elt_dofs;
-               j_elts[e_j] = elt;
-            }
-            int min_e = GetMinElt(i_elts, i_nbElts, j_elts, j_nbElts);
-            if (e == min_e) // add the nnz only once
-            {
-               GetAndIncrementNnzIndex(i_L, I);
-            }
-         }
-      }
-   });
-   // We need to sum the entries of I, we do it on CPU as it is very sequential.
-   auto h_I = mat.HostReadWriteI();
-   const int nTdofs = vd*all_dofs;
-   int sum = 0;
-   for (int i = 0; i < nTdofs; i++)
-   {
-      const int nnz = h_I[i];
-      h_I[i] = sum;
-      sum+=nnz;
-   }
-   h_I[nTdofs] = sum;
-   // We return the number of nnz
-   return h_I[nTdofs];
-}
 
 // The I array of FillSparseMatrix()
 static int FillEntityI(const EntityDofMap &test, const EntityDofMap &trial,
@@ -429,7 +353,7 @@ static int FillEntityI(const EntityDofMap &test, const EntityDofMap &trial,
    const int test_elt_dofs = test.dof;
    const int trial_elt_dofs = trial.dof;
    const bool test_byvdim = test.byvdim;
-   auto I = mat.ReadWriteI();
+   auto I = mat.WriteI();
    auto test_offsets = test.offsets.Read();
    auto test_indices = test.indices.Read();
    auto test_gather_map = test.gather_map.Read();
@@ -442,7 +366,8 @@ static int FillEntityI(const EntityDofMap &test, const EntityDofMap &trial,
    auto d_test_elts = test_elts.Write();
    auto d_trial_elts = trial_elts.Write();
 
-   mfem::forall(test_vd*test_all_dofs+1, [=] MFEM_HOST_DEVICE (int i_L)
+   const int height = mat.Height();
+   mfem::forall(height+1, [=] MFEM_HOST_DEVICE (int i_L)
    {
       I[i_L] = 0;
    });
@@ -499,116 +424,21 @@ static int FillEntityI(const EntityDofMap &test, const EntityDofMap &trial,
 
    // The prefix sum turns the counts into the row offsets, and the last entry
    // of I, which is zero, into the number of entries.
-   const int nTdofs = test_vd*test_all_dofs;
-   ExclusiveScan(true, I, I, nTdofs + 1, 0);
+   ExclusiveScan(true, I, I, height + 1, 0);
    // Only the number of entries goes to the host, to size J and data: an alias
    // of the last entry of I copies it alone. Delete() unregisters the alias.
-   int nnz;
-   Memory<int> last(mat.GetMemoryI(), nTdofs, 1);
-   last.CopyToHost(&nnz, 1);
+   Memory<int> last(mat.GetMemoryI(), height, 1);
+   const int nnz = mfem::Read(last, 1, false)[0];
    last.Delete();
    return nnz;
 }
 
-void ElementRestriction::FillJAndData(const Vector &ea_data,
-                                      SparseMatrix &mat) const
-{
-   const int all_dofs = ndofs;
-   const int vd = vdim;
-   const int elt_dofs = dof;
-   auto I = mat.ReadWriteI();
-   auto J = mat.WriteJ();
-   auto Data = mat.WriteData();
-   auto d_offsets = offsets.Read();
-   auto d_indices = indices.Read();
-   auto d_gather_map = gather_map.Read();
-   auto mat_ea = Reshape(ea_data.Read(), elt_dofs, elt_dofs, ne);
 
-   Array<int> ij_B_el(indices.Size() * 4);
-   auto d_ij_B_el = Reshape(ij_B_el.Write(), indices.Size(), 4);
-
-   mfem::forall(ne*elt_dofs, [=] MFEM_HOST_DEVICE (int l_dof)
-   {
-      const int e = l_dof/elt_dofs;
-      const int i = l_dof%elt_dofs;
-
-      const int i_gm = e*elt_dofs + i;
-      const int i_L = d_gather_map[i_gm];
-      const int i_offset = d_offsets[i_L];
-      const int i_next_offset = d_offsets[i_L+1];
-      const int i_nbElts = i_next_offset - i_offset;
-
-      int *i_elts = &d_ij_B_el(i_offset, 0);
-      int *i_B = &d_ij_B_el(i_offset, 1);
-      for (int e_i = 0; e_i < i_nbElts; ++e_i)
-      {
-         const int i_E = d_indices[i_offset+e_i];
-         i_elts[e_i] = i_E/elt_dofs;
-         i_B[e_i]    = i_E%elt_dofs;
-      }
-      for (int j = 0; j < elt_dofs; j++)
-      {
-         const int j_gm = e*elt_dofs + j;
-         const int j_L = d_gather_map[j_gm];
-         const int j_offset = d_offsets[j_L];
-         const int j_next_offset = d_offsets[j_L+1];
-         const int j_nbElts = j_next_offset - j_offset;
-         if (i_nbElts == 1 || j_nbElts == 1) // no assembly required
-         {
-            const int nnz = GetAndIncrementNnzIndex(i_L, I);
-            J[nnz] = j_L;
-            Data[nnz] = mat_ea(j,i,e);
-         }
-         else // assembly required
-         {
-            int *j_elts = &d_ij_B_el(j_offset, 2);
-            int *j_B = &d_ij_B_el(j_offset, 3);
-            for (int e_j = 0; e_j < j_nbElts; ++e_j)
-            {
-               const int j_E = d_indices[j_offset+e_j];
-               const int elt = j_E/elt_dofs;
-               j_elts[e_j] = elt;
-               j_B[e_j]    = j_E%elt_dofs;
-            }
-            int min_e = GetMinElt(i_elts, i_nbElts, j_elts, j_nbElts);
-            if (e == min_e) // add the nnz only once
-            {
-               real_t val = 0.0;
-               for (int k = 0; k < i_nbElts; k++)
-               {
-                  const int e_i = i_elts[k];
-                  const int i_Bloc = i_B[k];
-                  for (int l = 0; l < j_nbElts; l++)
-                  {
-                     const int e_j = j_elts[l];
-                     const int j_Bloc = j_B[l];
-                     if (e_i == e_j)
-                     {
-                        val += mat_ea(j_Bloc, i_Bloc, e_i);
-                     }
-                  }
-               }
-               const int nnz = GetAndIncrementNnzIndex(i_L, I);
-               J[nnz] = j_L;
-               Data[nnz] = val;
-            }
-         }
-      }
-   });
-   // We need to shift again the entries of I, we do it on CPU as it is very
-   // sequential.
-   auto h_I = mat.HostReadWriteI();
-   const int size = vd*all_dofs;
-   for (int i = 0; i < size; i++)
-   {
-      h_I[size-i] = h_I[size-(i+1)];
-   }
-   h_I[0] = 0;
-}
-
-// The J and data arrays of FillSparseMatrix()
-static void FillEntityJAndData(const Vector &ea_data, const EntityDofMap &test,
-                               const EntityDofMap &trial, SparseMatrix &mat)
+// mat_ea(i, ic, j, jc, e) gives the test/trial entry in either storage layout.
+template <typename EntityMatrix>
+static void FillEntityJAndData(const EntityMatrix &mat_ea,
+                               const EntityDofMap &test, const EntityDofMap &trial,
+                               SparseMatrix &mat)
 {
    const int ne = test.ne;
    const int test_all_dofs = test.ndofs;
@@ -628,8 +458,7 @@ static void FillEntityJAndData(const Vector &ea_data, const EntityDofMap &test,
    auto trial_offsets = trial.offsets.Read();
    auto trial_indices = trial.indices.Read();
    auto trial_gather_map = trial.gather_map.Read();
-   auto mat_ea = Reshape(ea_data.Read(), test_elt_dofs, test_vd,
-                         trial_elt_dofs, trial_vd, ne);
+
 
    Array<int> test_el(test.indices.Size() * 3);
    Array<int> trial_el(trial.indices.Size() * 3);
@@ -732,6 +561,33 @@ static void FillEntityJAndData(const Vector &ea_data, const EntityDofMap &test,
    });
 }
 
+// AssembleEA supplies one scalar block, even for spaces with vdim > 1.
+static EntityDofMap ScalarElementMap(const ElementRestriction &restriction)
+{
+   EntityDofMap map = restriction.GetEntityDofMap();
+   map.vdim = 1;
+   return map;
+}
+
+int ElementRestriction::FillI(SparseMatrix &mat) const
+{
+   const auto map = ScalarElementMap(*this);
+   return FillEntityI(map, map, mat);
+}
+
+void ElementRestriction::FillJAndData(const Vector &ea_data,
+                                      SparseMatrix &mat) const
+{
+   const auto map = ScalarElementMap(*this);
+   const auto ea = Reshape(ea_data.Read(), dof, dof, ne);
+   // AssembleEA stores the trial (column) dof first.
+   auto entry = [=] MFEM_HOST_DEVICE (int i, int, int j, int, int e)
+   {
+      return ea(j, i, e);
+   };
+   FillEntityJAndData(entry, map, map, mat);
+}
+
 /** @brief Fill @a mat with the entity matrices @a ea_data of the entities of
     @a test and @a trial, adding up the entries of the dofs that entities
     share.
@@ -762,7 +618,9 @@ void FillSparseMatrix(const Vector &ea_data, const EntityDofMap &test,
    const int nnz = FillEntityI(test, trial, mat);
    mat.GetMemoryJ().New(nnz, memory_j);
    mat.GetMemoryData().New(nnz, memory_data);
-   FillEntityJAndData(ea_data, test, trial, mat);
+   const auto entry = Reshape(ea_data.Read(), test.dof, test.vdim,
+                              trial.dof, trial.vdim, test.ne);
+   FillEntityJAndData(entry, test, trial, mat);
 }
 
 EntityDofMap ElementRestriction::GetEntityDofMap() const
