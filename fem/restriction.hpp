@@ -580,7 +580,12 @@ public:
    void AddMultTranspose(const Vector &x, Vector &y,
                          const real_t a = 1.0) const override;
 
-   /// The map of the faces to the dofs of element 1, for SingleValued only.
+   /** @brief Return the map from face dofs to the local dofs of element 1.
+
+       Requires L2FaceValues::SingleValued. An EntityDofMap views a single
+       forward map with one local space dof per face dof. The double-valued
+       restriction stores the two sides separately, and the second side may
+       be zero on a boundary face or read from a face neighbor in parallel. */
    virtual EntityDofMap GetEntityDofMap() const;
 
    /** @brief Fill the I array of SparseMatrix corresponding to the sparsity

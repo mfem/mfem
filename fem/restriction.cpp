@@ -1398,7 +1398,7 @@ void L2FaceRestriction::AddMultTranspose(const Vector& x, Vector& y,
 EntityDofMap L2FaceRestriction::GetEntityDofMap() const
 {
    MFEM_VERIFY(m == L2FaceValues::SingleValued,
-               "DoubleValued faces read the dofs of two elements");
+               "EntityDofMap requires a SingleValued L2 face restriction.");
    return {nf, face_dofs, ndofs, vdim, byvdim, scatter_indices1, gather_offsets,
            gather_indices};
 }
