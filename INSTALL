@@ -520,11 +520,10 @@ MFEM_USE_CODIPACK = YES/NO
 MFEM_USE_ALGOIM = YES/NO
   Enable the usage of Algoim - a collection of high-order accurate numerical
   methods and C++ algorithms for working with implicitly-defined geometry and
-  level set methods, see https://algoim.github.io. The cut-quadrature backend
+  level set methods, see https://algoim.github.io. The cut-quadrature generator
   uses unmodified ALGOIM in double precision. General implicit-domain quadrature
   requires neither LAPACK nor LAPACKE. Enable MFEM_USE_LAPACKE to also build and
   prefer the multivariate polynomial algorithm for supported polynomial inputs.
-  See config/README.algoim.md for dependencies, configuration, and usage.
 
 MFEM_USE_LAPACKE = YES/NO
   Enable the standard LAPACK C interface, including LAPACKE_dgesvd and
@@ -833,7 +832,6 @@ The specific libraries and their options are:
 - ALGOIM (optional), used when MFEM_USE_ALGOIM=YES. Header-only dependency;
   point ALGOIM_DIR at the checkout containing algoim/quadrature_general.hpp.
   Source baseline: da1d81499608e1d499695d255f0233140b8c81e8, unmodified.
-  See config/README.algoim.md.
   The baseline is pinned, not claimed to be the latest upstream release.
   Requires double precision. Only polynomial quadrature additionally requires
   LAPACKE and LAPACK/BLAS. Blitz++ is not required.

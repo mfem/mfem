@@ -41,6 +41,14 @@ Discretization improvements
 - Added class VectorQuadratureSpace that represents a vector (multi-component)
   version of the scalar (single-component) class QuadratureSpaceBase.
 
+- Replaced the legacy fem/intrules_cut.hpp API with fem/cut_quadrature.hpp.
+  CreateCutQuadratureGenerator accepts "moment", "algoim-auto",
+  "algoim-general", and, with LAPACKE, "algoim-polynomial". Moment fitting
+  requires MFEM_USE_LAPACK; Algoim requires MFEM_USE_ALGOIM, with
+  MFEM_USE_LAPACKE enabling polynomial quadrature. Surface rules use reference
+  manifold weights; multiply them by CutQuadratureMapping::measure_scaling for
+  physical integration.
+
 Meshing improvements
 --------------------
 - Fixed the essential DOFs on interior boundaries of 2D non-conforming meshes
