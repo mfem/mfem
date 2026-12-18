@@ -187,6 +187,17 @@ void SDP_cold_plasma_by_species(double omega, double Bmag,
 void   SetWarmKparDefault(double kpar);
 double GetWarmKparDefault();
 
+// Threshold [1/m] below which the warm dielectric uses the default k_par
+// instead of the supplied one (default 1; k_par <= 0 always falls back)
+void   SetWarmKparMin(double kmin);
+double GetWarmKparMin();
+
+// Smooth lower bound [1/m] on the -nonTok k_parallel (thermal branches
+// only); keep >= the warm k_par minimum (SetWarmKparMin) to avoid the
+// warm_kpar_default_ fallback.
+void   SetNonTokKfloor(double kfloor);
+double GetNonTokKfloor();
+
 std::complex<double> epxx_warm_plasma_by_species(double omega,
                                    double kparallel, double Bmag,
                                    double nue, double nui,
@@ -1187,6 +1198,22 @@ public:
              const IntegrationPoint &ip);
 };
 
+// Right-handed orthonormal (e_x, e_y, b) basis perpendicular to unit b,
+// with e_y along the reference a projected perpendicular to b
+void StixPerpBasis(const double b[3], const double a[3],
+                   double ex[3], double ey[3]);
+
+// Toroidal reference direction of the Stix frame (warm dielectric k_perp
+// orientation and E_+/E_-): axis = 2 -> phi_hat about z, 1 -> phi_hat about
+// y (stix3d -zyx), anything else -> the constant (0, 0, 1) of a slab.
+void SetStixFrameToroidalAxis(int axis);
+// Shorthand used by stix2d: true = phi_hat about z (-cyl), false = slab
+void SetStixFrameCylindrical(bool cyl);
+
+/** Stix-frame unit vectors (scaled by 1/sqrt(2)) perpendicular to B:
+    xdir = true -> e_x/sqrt(2), false -> e_y/sqrt(2), with (e_x, e_y, b)
+    right-handed, so E_+ = E.ex + i E.ey (ions / L) and
+    E_- = E.ex - i E.ey (electrons / R) when contracted with these. */
 class StixFrame : public VectorCoefficient
 {
 public:

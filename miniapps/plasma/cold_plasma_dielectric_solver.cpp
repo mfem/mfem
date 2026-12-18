@@ -465,20 +465,13 @@ CPDSolver::CPDSolver(ParMesh & pmesh, int order, double omega,
    }
 
    // Absorbed power density maps [W/m^3]
-   // Discontinuous space for the power maps: the power density is a
-   // product of two order-p fields, and a continuous (H1) projection only
-   // samples it at shared nodes, which shows up as element-scale noise.
-   if (L2FESpace2p_ == NULL)
-   {
-      L2FESpace2p_ = new L2_ParFESpace(pmesh_, 2*order-1, pmesh_->Dimension());
-   }
-   power_absorp_t_ = new ParGridFunction(L2FESpace2p_);
+   power_absorp_t_ = new ParGridFunction(H1FESpace_);
    *power_absorp_t_ = 0.0;
 
    power_absorp_s_.SetSize(susceptReSpecies_.Size());
    for (int i=0; i<power_absorp_s_.Size(); i++)
    {
-      power_absorp_s_[i] = new ParGridFunction(L2FESpace2p_);
+      power_absorp_s_[i] = new ParGridFunction(H1FESpace_);
       *power_absorp_s_[i] = 0.0;
    }
 
@@ -2418,10 +2411,16 @@ CPDSolver::WriteVisItFields(int it)
          InnerProductCoefficient ImExStix(xStix, e_i);
          InnerProductCoefficient ImEyStix(yStix, e_i);
 
-         SumCoefficient emin_r(ReExStix,ImEyStix,1.0,-1.0);
-         SumCoefficient emin_i(ImExStix,ReEyStix);
-         SumCoefficient eplus_r(ReExStix,ImEyStix);
-         SumCoefficient eplus_i(ImExStix,ReEyStix,1.0,-1.0);
+         // exp(-i omega t), right-handed (x, y, b) Stix frame:
+         //   E_+ = (Ex + i Ey)/sqrt(2)  left-hand,  ion resonant (L)
+         //   E_- = (Ex - i Ey)/sqrt(2)  right-hand, electron resonant (R)
+         // (the 1/sqrt(2) is inside StixFrame). With E = Er + i Ei:
+         //   Re E_+ = Re Ex - Im Ey,   Im E_+ = Im Ex + Re Ey
+         //   Re E_- = Re Ex + Im Ey,   Im E_- = Im Ex - Re Ey
+         SumCoefficient eplus_r(ReExStix,ImEyStix,1.0,-1.0);
+         SumCoefficient eplus_i(ImExStix,ReEyStix);
+         SumCoefficient emin_r(ReExStix,ImEyStix);
+         SumCoefficient emin_i(ImExStix,ReEyStix,1.0,-1.0);
 
          e_plus_->ProjectCoefficient(eplus_r,eplus_i);
          e_min_->ProjectCoefficient(emin_r,emin_i);

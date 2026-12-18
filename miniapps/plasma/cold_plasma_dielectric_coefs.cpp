@@ -26,6 +26,23 @@ static double warm_kpar_default_ = 18.0;
 void   SetWarmKparDefault(double kpar) { warm_kpar_default_ = kpar; }
 double GetWarmKparDefault() { return warm_kpar_default_; }
 
+// Threshold [1/m] below which the warm routines replace the supplied k_par
+// by warm_kpar_default_. Default 1 (the original behaviour). Lower it (e.g. 0)
+// to pass small physical k_par through, as with -nonTok -nt-kfloor 0.
+// k_par <= 0 always falls back, to avoid dividing by zero.
+// Set from stix2d with -warm-kmin.
+static double warm_kpar_min_ = 1.0;
+void   SetWarmKparMin(double kmin) { warm_kpar_min_ = kmin; }
+double GetWarmKparMin() { return warm_kpar_min_; }
+
+// Smooth lower bound [1/m] on the -nonTok k_parallel (see nontok_kpar).
+// Keep it >= warm_kpar_min_ (-warm-kmin) so the fallback to
+// warm_kpar_default_ in the warm routines never fires; with -warm-kmin 0,
+// -nt-kfloor 0 gives the physical (unfloored) k_par. Set with -nt-kfloor.
+static double nontok_kfloor_ = 1.0;
+void   SetNonTokKfloor(double kfloor) { nontok_kfloor_ = kfloor; }
+double GetNonTokKfloor() { return nontok_kfloor_; }
+
 complex<double> Zfunction(complex<double> xi)
 {
    return complex<double>(0,1)*sqrt(M_PI)*Faddeeva::w(xi);
@@ -361,7 +378,7 @@ complex<double> epxx_warm_plasma_by_species(double omega,
                               double Lval,
                               int i)
 {
-   if (kparallel < 1.0){kparallel = warm_kpar_default_;}
+   if (kparallel < warm_kpar_min_ || kparallel <= 0.0) { kparallel = warm_kpar_default_; }
    double n = fabs(number[i]);  
    double q = charge[i];
    double m = mass[i];
@@ -430,7 +447,7 @@ complex<double> epyy_warm_plasma_by_species(double omega,
                               double Lval,
                               int i)
 {
-   if (kparallel < 1.0){kparallel = warm_kpar_default_;}
+   if (kparallel < warm_kpar_min_ || kparallel <= 0.0) { kparallel = warm_kpar_default_; }
    double n = fabs(number[i]);  
    double q = charge[i];
    double m = mass[i];
@@ -501,7 +518,7 @@ complex<double> epxy_warm_plasma_by_species(double omega,
                               double Lval,
                               int i)
 {
-   if (kparallel < 1.0){kparallel = warm_kpar_default_;}
+   if (kparallel < warm_kpar_min_ || kparallel <= 0.0) { kparallel = warm_kpar_default_; }
    double n = fabs(number[i]);  
    double q = charge[i];
    double m = mass[i];
@@ -566,7 +583,7 @@ complex<double> epzz_warm_plasma_by_species(double omega,
                               int nuprof,
                               int i)
 {
-   if (kparallel < 1.0){kparallel = warm_kpar_default_;}
+   if (kparallel < warm_kpar_min_ || kparallel <= 0.0) { kparallel = warm_kpar_default_; }
    double n = fabs(number[i]);  
    double q = charge[i];
    double m = mass[i];
@@ -621,7 +638,7 @@ complex<double> epyz_warm_plasma_by_species(double omega,
                               double Lval,
                               int i)
 {
-   if (kparallel < 1.0){kparallel = warm_kpar_default_;}
+   if (kparallel < warm_kpar_min_ || kparallel <= 0.0) { kparallel = warm_kpar_default_; }
    double n = fabs(number[i]);  
    double q = charge[i];
    double m = mass[i];
@@ -684,6 +701,218 @@ static double warm_S_trigger(double omega,
                                        nuprof, 0.0, 0.0, i).real();
    }
    return S;
+}
+
+// Warm-plasma L for parallel propagation at a given k_parallel:
+//   L = 1 + L_e(cold, with the electron collision correction)
+//         + sum_ions (wp_s^2/omega) Z((omega - Om_s)/(k vth_s)) / (k vth_s)
+// This is the n = 1 term of epxx - epxy with lambda -> 0, and reduces to the
+// cold L_s = -wp^2/(omega (omega - Om_s)) for k vth_s << |omega - Om_s|.
+// Ion vth uses the same temperature as the warm routines (Te, or Te + Ti
+// for species 3) so it matches the Doppler width they actually use.
+static complex<double> L_warm_parallel(double omega,
+                                       double Bmag,
+                                       double kpar,
+                                       const complex<double> & cc,
+                                       const Vector & number,
+                                       const Vector & charge,
+                                       const Vector & mass,
+                                       const Vector & temp,
+                                       double iontemp)
+{
+   SpeciesTerms te = species_terms(0, omega, Bmag, 0.0, 0.0, cc,
+                                   number, charge, mass);
+   complex<double> L = 1.0 + te.Ls;
+
+   const double Te = fabs(temp[0]) * q_;
+   for (int i=1; i<number.Size(); i++)
+   {
+      double n = fabs(number[i]);
+      if (n <= 0.0) { continue; }
+      double wc  = omega_c(Bmag, charge[i], mass[i]);
+      double wp  = omega_p(n, charge[i], mass[i]);
+      double T   = (i == 3) ? Te + iontemp * q_ : Te;
+      double kv  = kpar * vthermal(T, mass[i]);
+      if (kv > 1e-12 * omega)
+      {
+         L += (wp * wp / omega) * Zfunction((omega - wc) / kv) / kv;
+      }
+      else
+      {
+         L += -wp * wp / (omega * (omega - wc));   // cold limit
+      }
+   }
+   return L;
+}
+
+// k_parallel for -nonTok (L-wave launch, e.g. a levitated dipole), thermal
+// branches only. Replaces k_par = Re(sqrt(L_cold)) * omega/c, which diverges
+// at the cold ion cyclotron resonances (L -> +-inf, inf/NaN exactly at
+// omega = Om_i) and drops to 0 where L < 0, so the warm routines jumped to the
+// 18 1/m default there.
+//
+// Here k_par solves the warm parallel L-wave relation self-consistently,
+//    k = (omega/c) |sqrt(L_warm(k))|,
+// by the damped fixed-point iteration k <- sqrt(k * g(k)). Where L > 0 this
+// is the propagating k_par; where L < 0 it is the evanescence rate, and it
+// stays finite and continuous through every ion resonance, all ion species
+// included (near a resonance it approaches (omega wp^2/(c^2 vth))^(1/3)).
+// A smooth floor is then applied: k = sqrt(k^2 + kfloor^2).
+static double nontok_kpar(double omega,
+                          double Bmag,
+                          const Vector & number,
+                          const Vector & charge,
+                          const Vector & mass,
+                          const Vector & temp,
+                          double iontemp,
+                          int nuprof)
+{
+   const double k0 = omega / 3e8;
+   const complex<double> cc = electron_collision_correction(omega, 0.0, nuprof,
+                                                            number, charge,
+                                                            mass, temp);
+
+   // Initial guess from the cold L, kept finite
+   complex<double> Lc = L_cold_plasma(omega, Bmag, 0.0, 0.0,
+                                      number, charge, mass,
+                                      temp, 0.0, nuprof, 0.0);
+   double k = k0 * std::abs(sqrt(Lc));
+   if (!std::isfinite(k) || k > 1e3) { k = 1e3; }
+   if (k < 1e-3) { k = 1e-3; }
+
+   for (int it=0; it<50; it++)
+   {
+      complex<double> Lw = L_warm_parallel(omega, Bmag, k, cc, number, charge,
+                                           mass, temp, iontemp);
+      double g = k0 * std::abs(sqrt(Lw));
+      if (!std::isfinite(g)) { break; }
+      g = std::max(g, 1e-3);
+      double knew = sqrt(k * g);
+      bool done = fabs(knew - k) < 1e-6 * k;
+      k = knew;
+      if (done) { break; }
+   }
+
+   return sqrt(k * k + nontok_kfloor_ * nontok_kfloor_);
+}
+
+// ------------------------------------------------------------------------
+// Stix frame shared by the warm dielectric (lab <-> Stix rotation) and the
+// E_+/E_- diagnostics (StixFrame):
+//    z' = b_hat,  y' = toroidal reference projected perpendicular to b,
+//    x' = y' x b  (k_perp direction of the warm tensor; in-plane, across
+//                  flux surfaces for an axisymmetric poloidal field)
+// The toroidal reference is phi_hat about the device axis for 3D toroidal
+// geometry (stix2d -cyl wedge: x = R cos phi, y = R sin phi, z = Z; stix3d
+// with an axisymmetric B profile), and the constant component 2 otherwise
+// (the out-of-plane z of the stix2d slab x = R, y = Z, z, or a stix3d slab
+// run). The constant choice reproduces the original rotation exactly; the
+// toroidal one replaces the vertical Z, which had put k_perp along phi and
+// flipped it at the midplane.
+//    stix_frame_axis_ = -1 : constant reference (0, 0, 1)
+//                        2 : phi_hat about the z axis (R = sqrt(x^2 + y^2))
+//                        1 : phi_hat about the y axis (R = sqrt(x^2 + z^2),
+//                            stix3d -zyx layout)
+// ------------------------------------------------------------------------
+static int stix_frame_axis_ = -1;
+void SetStixFrameToroidalAxis(int axis)
+{
+   stix_frame_axis_ = (axis == 1 || axis == 2) ? axis : -1;
+}
+void SetStixFrameCylindrical(bool cyl) { stix_frame_axis_ = cyl ? 2 : -1; }
+
+void StixPerpBasis(const double b[3], const double a[3],
+                   double ex[3], double ey[3])
+{
+   double ab = a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+   for (int i=0; i<3; i++) { ey[i] = a[i] - ab * b[i]; }
+   double ny = sqrt(ey[0]*ey[0] + ey[1]*ey[1] + ey[2]*ey[2]);
+   if (ny < 1e-12)
+   {
+      // b parallel to the reference: use y (or x) instead
+      const double alt[3] = { (fabs(b[1]) < 0.9) ? 0.0 : 1.0,
+                              (fabs(b[1]) < 0.9) ? 1.0 : 0.0, 0.0 };
+      ab = alt[0]*b[0] + alt[1]*b[1] + alt[2]*b[2];
+      for (int i=0; i<3; i++) { ey[i] = alt[i] - ab * b[i]; }
+      ny = sqrt(ey[0]*ey[0] + ey[1]*ey[1] + ey[2]*ey[2]);
+   }
+   for (int i=0; i<3; i++) { ey[i] /= ny; }
+
+   ex[0] = ey[1]*b[2] - ey[2]*b[1];
+   ex[1] = ey[2]*b[0] - ey[0]*b[2];
+   ex[2] = ey[0]*b[1] - ey[1]*b[0];
+}
+
+// Toroidal reference direction at the point (see above)
+static void stix_reference(ElementTransformation &T,
+                           const IntegrationPoint &ip, double a[3])
+{
+   a[0] = 0.0; a[1] = 0.0; a[2] = 1.0;
+   if (stix_frame_axis_ < 0) { return; }
+
+   Vector xyz(3);
+   T.SetIntPoint(&ip);
+   T.Transform(ip, xyz);
+   if (stix_frame_axis_ == 2)
+   {
+      const double r = sqrt(xyz[0] * xyz[0] + xyz[1] * xyz[1]);
+      if (r > 0.0) { a[0] = -xyz[1] / r; a[1] = xyz[0] / r; a[2] = 0.0; }
+      else         { a[0] = 0.0;         a[1] = 1.0;        a[2] = 0.0; }
+   }
+   else
+   {
+      const double r = sqrt(xyz[0] * xyz[0] + xyz[2] * xyz[2]);
+      if (r > 0.0) { a[0] = xyz[2] / r; a[1] = 0.0; a[2] = -xyz[0] / r; }
+      else         { a[0] = 1.0;        a[1] = 0.0; a[2] = 0.0; }
+   }
+}
+
+// Rotate a warm-plasma tensor given in the Stix frame (exx, eyy, ezz, exy,
+// eyz) into the lab frame: ep = R M R^T, R = [x' y' b] (columns), with
+//    M = [ exx      -i exy    0      ]
+//        [ i exy     eyy     -i eyz  ]
+//        [ 0         i eyz    ezz    ]
+// This is exactly what the original general-orientation formula computed
+// (to round-off), so slab (-cart) results are unchanged. Note: the original
+// special case for b along z used +i eyz in M(1,2) instead; it was only hit
+// for b exactly along z and has been dropped in favour of this convention.
+// The rotation is linear, so it applies to the total or one species.
+static void stix_to_lab(const double b[3], const double a[3],
+                        const complex<double> & exx,
+                        const complex<double> & eyy,
+                        const complex<double> & ezz,
+                        const complex<double> & exy,
+                        const complex<double> & eyz,
+                        complex<double> ep[3][3])
+{
+   const complex<double> I(0.0, 1.0);
+   double ex[3], ey[3];
+   StixPerpBasis(b, a, ex, ey);
+   const double * R[3] = { ex, ey, b };   // R[k][i] = column k, component i
+
+   const complex<double> M[3][3] =
+   {
+      { exx,     -I * exy,  0.0      },
+      { I * exy,  eyy,     -I * eyz  },
+      { 0.0,      I * eyz,  ezz      }
+   };
+
+   for (int i=0; i<3; i++)
+   {
+      for (int j=0; j<3; j++)
+      {
+         complex<double> sum(0.0, 0.0);
+         for (int k=0; k<3; k++)
+         {
+            for (int l=0; l<3; l++)
+            {
+               if (M[k][l] == 0.0) { continue; }
+               sum += R[k][i] * M[k][l] * R[l][j];
+            }
+         }
+         ep[i][j] = sum;
+      }
+   }
 }
 
 // """""""""""""""""""""""""""""""""""""""""""""""""""""""
@@ -1344,10 +1573,8 @@ double StixLCoef::Eval(ElementTransformation &T,
    {
       if (nonTok_)
       {
-         complex<double> pure_coldL = L_cold_plasma(omega_, Bmag, 0.0, 0.0,
-                                     density_vals_, charges_, masses_,
-                                     temp_vals_, 0.0, nuprof_, 0.0);
-         kparallel = sqrt(pure_coldL).real()*(omega_/3e8);
+         kparallel = nontok_kpar(omega_, Bmag, density_vals_, charges_, masses_,
+                                 temp_vals_, Ti_vals_, nuprof_);
       }
       // Trigger for resonance_nu: undamped warm S (thermal branch only)
       double S_trig = warm_S_trigger(omega_, kparallel, Bmag, nue_vals_,
@@ -1430,10 +1657,8 @@ double StixRCoef::Eval(ElementTransformation &T,
    {
       if (nonTok_)
       {
-         complex<double> pure_coldL = L_cold_plasma(omega_, Bmag, 0.0, 0.0,
-                                     density_vals_, charges_, masses_,
-                                     temp_vals_, 0.0, nuprof_, 0.0);
-         kparallel = sqrt(pure_coldL).real()*(omega_/3e8);
+         kparallel = nontok_kpar(omega_, Bmag, density_vals_, charges_, masses_,
+                                 temp_vals_, Ti_vals_, nuprof_);
       }
       // Trigger for resonance_nu: undamped warm S (thermal branch only)
       double S_trig = warm_S_trigger(omega_, kparallel, Bmag, nue_vals_,
@@ -1519,10 +1744,8 @@ double StixSCoef::Eval(ElementTransformation &T,
    {
       if (nonTok_)
       {
-         complex<double> pure_coldL = L_cold_plasma(omega_, Bmag, 0.0, 0.0,
-                                     density_vals_, charges_, masses_,
-                                     temp_vals_, 0.0, nuprof_, 0.0);
-         kparallel = sqrt(pure_coldL).real()*(omega_/3e8);
+         kparallel = nontok_kpar(omega_, Bmag, density_vals_, charges_, masses_,
+                                 temp_vals_, Ti_vals_, nuprof_);
       }
       // Trigger for resonance_nu: undamped warm S (thermal branch only)
       double S_trig = warm_S_trigger(omega_, kparallel, Bmag, nue_vals_,
@@ -1603,10 +1826,8 @@ double StixDCoef::Eval(ElementTransformation &T,
    {    
       if (nonTok_)
       {
-         complex<double> pure_coldL = L_cold_plasma(omega_, Bmag, 0.0, 0.0,
-                                     density_vals_, charges_, masses_,
-                                     temp_vals_, 0.0, nuprof_, 0.0);
-         kparallel = sqrt(pure_coldL).real()*(omega_/3e8);
+         kparallel = nontok_kpar(omega_, Bmag, density_vals_, charges_, masses_,
+                                 temp_vals_, Ti_vals_, nuprof_);
       }  
       // Trigger for resonance_nu: undamped warm S (thermal branch only)
       double S_trig = warm_S_trigger(omega_, kparallel, Bmag, nue_vals_,
@@ -1679,10 +1900,8 @@ double StixPCoef::Eval(ElementTransformation &T,
    {
       if (nonTok_)
       {
-         complex<double> pure_coldL = L_cold_plasma(omega_, Bmag_, 0.0, 0.0,
-                                     density_vals_, charges_, masses_,
-                                     temp_vals_, 0.0, nuprof_, 0.0);
-         kparallel = sqrt(pure_coldL).real()*(omega_/3e8);
+         kparallel = nontok_kpar(omega_, Bmag_, density_vals_, charges_, masses_,
+                                 temp_vals_, Ti_vals_, nuprof_);
       }
       for (int i=0; i<density_vals_.Size(); i++)
       {
@@ -1830,10 +2049,8 @@ void DielectricTensor::Eval(DenseMatrix &epsilon, ElementTransformation &T,
    {  
       if (nonTok_)
       {
-         complex<double> pure_coldL = L_cold_plasma(omega_, Bmag, 0.0, 0.0,
-                                     density_vals_, charges_, masses_,
-                                     temp_vals_, 0.0, nuprof_, 0.0);
-         kparallel = sqrt(pure_coldL).real()*(omega_/3e8);
+         kparallel = nontok_kpar(omega_, Bmag, density_vals_, charges_, masses_,
+                                 temp_vals_, Ti_vals_, nuprof_);
       }
       // Trigger for resonance_nu: undamped warm S (thermal branch only)
       double S_trig = warm_S_trigger(omega_, kparallel, Bmag, nue_vals_,
@@ -1871,48 +2088,18 @@ void DielectricTensor::Eval(DenseMatrix &epsilon, ElementTransformation &T,
          eyz += eyz_s;
       }
 
-      double s = sqrt(BVec_(0)*BVec_(0)+BVec_(1)*BVec_(1));
+      // Stix frame -> lab frame (shared with SusceptibilityTensor and the
+      // E_+/E_- diagnostics)
       complex<double> val(0.0,1.0);
+      double bh[3] = { BVec_(0), BVec_(1), BVec_(2) };
+      double aref[3];
+      stix_reference(T, ip, aref);
+      complex<double> epl[3][3];
+      stix_to_lab(bh, aref, exx, eyy, ezz, exy, eyz, epl);
 
-      complex<double> ep00 = exx;
-      complex<double> ep01 = -exy*val;
-      complex<double> ep02 = 0.0;
-
-      complex<double> ep10 = exy*val;
-      complex<double> ep11 = eyy;
-      complex<double> ep12 = eyz*val;
-
-      complex<double> ep20 = 0.0;
-      complex<double> ep21 = -eyz*val;
-      complex<double> ep22 = ezz;
-
-      if (s != 0.0)
-      {
-         // need to build a rotation matrix
-         // generalized dielectric
-
-         double r00 = (-BVec_(1))/s;
-         double r01 = (-BVec_(0)*BVec_(2))/s;
-         double r02 = BVec_(0);
-         double r10 = BVec_(0)/s;
-         double r11 = (-BVec_(1)*BVec_(2))/s;
-         double r12 = BVec_(1);
-         double r20 = 0.0;
-         double r21 = s;
-         double r22 = BVec_(2);
-
-         ep00 = exx*r00*r00 + eyy*r01*r01 + ezz*r02*r02;
-         ep01 = exx*r00*r10 + eyy*r01*r11 + ezz*r02*r12 - val*(exy*r22+eyz*r20);
-         ep02 = exx*r00*r20 + eyy*r01*r21 + ezz*r02*r22 + val*(exy*r12+eyz*r10);
-
-         ep10 = exx*r10*r00 + eyy*r11*r01 + ezz*r12*r02 + val*(exy*r22+eyz*r20);
-         ep11 = exx*r10*r10 + eyy*r11*r11 + ezz*r12*r12;
-         ep12 = exx*r10*r20 + eyy*r11*r21 + ezz*r12*r22 - val*(exy*r02+eyz*r00);
-
-         ep20 = exx*r20*r00 + eyy*r21*r01 + ezz*r22*r02 - val*(exy*r12+eyz*r10);
-         ep21 = exx*r20*r10 + eyy*r21*r11 + ezz*r22*r12 + val*(exy*r02+eyz*r00);
-         ep22 = exx*r20*r20 + eyy*r21*r21 + ezz*r22*r22;
-      }
+      complex<double> ep00 = epl[0][0], ep01 = epl[0][1], ep02 = epl[0][2];
+      complex<double> ep10 = epl[1][0], ep11 = epl[1][1], ep12 = epl[1][2];
+      complex<double> ep20 = epl[2][0], ep21 = epl[2][1], ep22 = epl[2][2];
 
       epsilon(0,0) = realPart_ ? ep00.real() :  ep00.imag();
       epsilon(0,1) = realPart_ ? ep01.real() :  ep01.imag();
@@ -2047,10 +2234,8 @@ void InverseDielectricTensor::Eval(DenseMatrix &epsilonInv,
    {
       if (nonTok_)
       {
-         complex<double> pure_coldL = L_cold_plasma(omega_, Bmag, 0.0, 0.0,
-                                     density_vals_, charges_, masses_,
-                                     temp_vals_, 0.0, nuprof_, 0.0);
-         kparallel = sqrt(pure_coldL).real()*(omega_/3e8);
+         kparallel = nontok_kpar(omega_, Bmag, density_vals_, charges_, masses_,
+                                 temp_vals_, Ti_vals_, nuprof_);
       }
       // Trigger for resonance_nu: undamped warm S (thermal branch only)
       double S_trig = warm_S_trigger(omega_, kparallel, Bmag, nue_vals_,
@@ -2088,48 +2273,18 @@ void InverseDielectricTensor::Eval(DenseMatrix &epsilonInv,
          eyz += eyz_s;
       }
 
-      double s = sqrt(BVec_(0)*BVec_(0)+BVec_(1)*BVec_(1));
+      // Stix frame -> lab frame (shared with SusceptibilityTensor and the
+      // E_+/E_- diagnostics)
       complex<double> val(0.0,1.0);
+      double bh[3] = { BVec_(0), BVec_(1), BVec_(2) };
+      double aref[3];
+      stix_reference(T, ip, aref);
+      complex<double> epl[3][3];
+      stix_to_lab(bh, aref, exx, eyy, ezz, exy, eyz, epl);
 
-      complex<double> ep00 = exx;
-      complex<double> ep01 = -exy*val;
-      complex<double> ep02 = 0.0;
-
-      complex<double> ep10 = exy*val;
-      complex<double> ep11 = eyy;
-      complex<double> ep12 = eyz*val;
-
-      complex<double> ep20 = 0.0;
-      complex<double> ep21 = -eyz*val;
-      complex<double> ep22 = ezz;
-
-      if (s != 0.0)
-      {
-         // need to build a rotation matrix
-         // generalized dielectric
-
-         double r00 = (-BVec_(1))/s;
-         double r01 = (-BVec_(0)*BVec_(2))/s;
-         double r02 = BVec_(0);
-         double r10 = BVec_(0)/s;
-         double r11 = (-BVec_(1)*BVec_(2))/s;
-         double r12 = BVec_(1);
-         double r20 = 0.0;
-         double r21 = s;
-         double r22 = BVec_(2);
-
-         ep00 = exx*r00*r00 + eyy*r01*r01 + ezz*r02*r02;
-         ep01 = exx*r00*r10 + eyy*r01*r11 + ezz*r02*r12 - val*(exy*r22+eyz*r20);
-         ep02 = exx*r00*r20 + eyy*r01*r21 + ezz*r02*r22 + val*(exy*r12+eyz*r10);
-
-         ep10 = exx*r10*r00 + eyy*r11*r01 + ezz*r12*r02 + val*(exy*r22+eyz*r20);
-         ep11 = exx*r10*r10 + eyy*r11*r11 + ezz*r12*r12;
-         ep12 = exx*r10*r20 + eyy*r11*r21 + ezz*r12*r22 - val*(exy*r02+eyz*r00);
-
-         ep20 = exx*r20*r00 + eyy*r21*r01 + ezz*r22*r02 - val*(exy*r12+eyz*r10);
-         ep21 = exx*r20*r10 + eyy*r21*r11 + ezz*r22*r12 + val*(exy*r02+eyz*r00);
-         ep22 = exx*r20*r20 + eyy*r21*r21 + ezz*r22*r22;
-      }
+      complex<double> ep00 = epl[0][0], ep01 = epl[0][1], ep02 = epl[0][2];
+      complex<double> ep10 = epl[1][0], ep11 = epl[1][1], ep12 = epl[1][2];
+      complex<double> ep20 = epl[2][0], ep21 = epl[2][1], ep22 = epl[2][2];
 
       // need to compute the inverse of epsilon:
       // finding the determinant:
@@ -2192,52 +2347,6 @@ void InverseDielectricTensor::Eval(DenseMatrix &epsilonInv,
 // for both the cold and the thermal branches.
 // ------------------------------------------------------------------------
 
-// Rotate a warm-plasma tensor given in the Stix frame (exx, eyy, ezz, exy,
-// eyz) into the lab frame defined by the unit vector b. This is the same
-// rotation used in DielectricTensor::Eval; it is linear, so it can be
-// applied to the total or to a single species contribution.
-static void stix_to_lab(const Vector & b,
-                        const complex<double> & exx,
-                        const complex<double> & eyy,
-                        const complex<double> & ezz,
-                        const complex<double> & exy,
-                        const complex<double> & eyz,
-                        complex<double> ep[3][3])
-{
-   const complex<double> val(0.0, 1.0);
-   const double s = sqrt(b(0)*b(0) + b(1)*b(1));
-
-   if (s == 0.0)
-   {
-      ep[0][0] = exx;       ep[0][1] = -exy*val;  ep[0][2] = 0.0;
-      ep[1][0] = exy*val;   ep[1][1] = eyy;       ep[1][2] = eyz*val;
-      ep[2][0] = 0.0;       ep[2][1] = -eyz*val;  ep[2][2] = ezz;
-      return;
-   }
-
-   const double r00 = (-b(1))/s;
-   const double r01 = (-b(0)*b(2))/s;
-   const double r02 = b(0);
-   const double r10 = b(0)/s;
-   const double r11 = (-b(1)*b(2))/s;
-   const double r12 = b(1);
-   const double r20 = 0.0;
-   const double r21 = s;
-   const double r22 = b(2);
-
-   ep[0][0] = exx*r00*r00 + eyy*r01*r01 + ezz*r02*r02;
-   ep[0][1] = exx*r00*r10 + eyy*r01*r11 + ezz*r02*r12 - val*(exy*r22+eyz*r20);
-   ep[0][2] = exx*r00*r20 + eyy*r01*r21 + ezz*r02*r22 + val*(exy*r12+eyz*r10);
-
-   ep[1][0] = exx*r10*r00 + eyy*r11*r01 + ezz*r12*r02 + val*(exy*r22+eyz*r20);
-   ep[1][1] = exx*r10*r10 + eyy*r11*r11 + ezz*r12*r12;
-   ep[1][2] = exx*r10*r20 + eyy*r11*r21 + ezz*r12*r22 - val*(exy*r02+eyz*r00);
-
-   ep[2][0] = exx*r20*r00 + eyy*r21*r01 + ezz*r22*r02 - val*(exy*r12+eyz*r10);
-   ep[2][1] = exx*r20*r10 + eyy*r21*r11 + ezz*r22*r12 + val*(exy*r02+eyz*r00);
-   ep[2][2] = exx*r20*r20 + eyy*r21*r21 + ezz*r22*r22;
-}
-
 // sigma/(omega epsilon0) from chi: real part Im(chi), imag part -Re(chi)
 static void suscept_from_chi(const complex<double> chi[3][3], bool realPart,
                              DenseMatrix & suscept)
@@ -2295,10 +2404,8 @@ void SusceptibilityTensor::Eval(DenseMatrix &suscept, ElementTransformation &T,
    {
       if (nonTok_)
       {
-         complex<double> pure_coldL = L_cold_plasma(omega_, Bmag, 0.0, 0.0,
-                                                    density_vals_, charges_, masses_,
-                                                    temp_vals_, 0.0, nuprof_, 0.0);
-         kparallel = sqrt(pure_coldL).real()*(omega_/3e8);
+         kparallel = nontok_kpar(omega_, Bmag, density_vals_, charges_, masses_,
+                                 temp_vals_, Ti_vals_, nuprof_);
       }
       // Trigger for resonance_nu: undamped warm S (thermal branch only)
       double S_trig = warm_S_trigger(omega_, kparallel, Bmag, nue_vals_,
@@ -2328,7 +2435,10 @@ void SusceptibilityTensor::Eval(DenseMatrix &suscept, ElementTransformation &T,
       }
 
       complex<double> chi[3][3];
-      stix_to_lab(BVec_, exx, eyy, ezz, exy, eyz, chi);
+      double bh[3] = { BVec_(0), BVec_(1), BVec_(2) };
+      double aref[3];
+      stix_reference(T, ip, aref);
+      stix_to_lab(bh, aref, exx, eyy, ezz, exy, eyz, chi);
       suscept_from_chi(chi, realPart_, suscept);
    }
    else
@@ -2415,10 +2525,8 @@ void SusceptibilityTensorbySpecies::Eval(DenseMatrix &suscept,
    {
       if (nonTok_)
       {
-         complex<double> pure_coldL = L_cold_plasma(omega_, Bmag, 0.0, 0.0,
-                                                    density_vals_, charges_, masses_,
-                                                    temp_vals_, 0.0, nuprof_, 0.0);
-         kparallel = sqrt(pure_coldL).real()*(omega_/3e8);
+         kparallel = nontok_kpar(omega_, Bmag, density_vals_, charges_, masses_,
+                                 temp_vals_, Ti_vals_, nuprof_);
       }
       // Trigger for resonance_nu: undamped warm S (thermal branch only)
       double S_trig = warm_S_trigger(omega_, kparallel, Bmag, nue_vals_,
@@ -2442,7 +2550,10 @@ void SusceptibilityTensorbySpecies::Eval(DenseMatrix &suscept,
                                                         Ti_vals_, nuprof_, i);
 
       complex<double> chi[3][3];
-      stix_to_lab(BVec_, exx, eyy, ezz, exy, eyz, chi);
+      double bh[3] = { BVec_(0), BVec_(1), BVec_(2) };
+      double aref[3];
+      stix_reference(T, ip, aref);
+      stix_to_lab(bh, aref, exx, eyy, ezz, exy, eyz, chi);
       suscept_from_chi(chi, realPart_, suscept);
    }
    else
@@ -3817,6 +3928,7 @@ double PlasmaProfile::EvalByType(Type type,
          {
             value = interp_field_->InterpDataR(psiRZ);
             if (value < floor_val){value = 1e8;}
+            //value = 64.0*value;
          }    
          
          if (params[0] == 1)
@@ -3825,7 +3937,7 @@ double PlasmaProfile::EvalByType(Type type,
             if (value < floor_val){value = 10.0;}
          }
          
-         return psiRZ;
+         return value;
       }
       break;
       case LDIP_DAMP:
@@ -4407,6 +4519,7 @@ void BFieldProfile::Eval(Vector &V, ElementTransformation &T,
             V[1] = (b_pol[0] / fluxfactor) * sinphi + b_tor * cosphi;
             V[2] = (b_pol[1] / fluxfactor);
          }
+         //V *= 4.4;
 
          if (unit_)
          {
@@ -4589,51 +4702,34 @@ StixFrame::StixFrame(const ParGridFunction & B,
    BUnitVec_ = 0.0;
 }
 
+// Returns e_x / sqrt(2) (xdir = true) or e_y / sqrt(2) (xdir = false) of
+// the same Stix frame used by the warm dielectric (x' = k_perp direction,
+// y' = toroidal, see stix_to_lab), so that
+//    E_+ = (E.e_x + i E.e_y)/sqrt(2)   left-hand,  couples to L (ions)
+//    E_- = (E.e_x - i E.e_y)/sqrt(2)   right-hand, couples to R (electrons)
+// for the exp(-i omega t) convention used here, with (e_x, e_y, b_hat)
+// right-handed and orthonormal. (Previously the rotation used a
+// position-dependent "zhat", which made e_x and e_y non-orthogonal and not
+// perpendicular to b, flipped their handedness, and gave NaN on some planes.)
 void StixFrame::Eval(Vector &V, ElementTransformation &T,
                      const IntegrationPoint &ip)
 {
    V.SetSize(3); V = 0.0;
-   T.SetIntPoint(&ip);
-   T.Transform(ip, xyz_);
 
    B_.GetVectorValue(T.ElementNo, ip, BUnitVec_);
+   const double bmag = BUnitVec_.Norml2();
+   if (!(bmag > 0.0)) { return; }
 
-   // find 2 90 degree from each other vectors: Ex and Ey in stix frame
-   // 90 degrees form B vector
-   // order them the same as xyz coordinate frame
-   double zhat = xyz_[2]/xyz_.Norml2();
-   bool cyl_ = true;
+   const double b[3] = { BUnitVec_[0] / bmag, BUnitVec_[1] / bmag,
+                         (BUnitVec_.Size() > 2) ? BUnitVec_[2] / bmag : 0.0 };
+   double a[3];
+   stix_reference(T, ip, a);
 
-   if (cyl_)
-   {
-      rz_[0] = sqrt(xyz_[0] * xyz_[0] + xyz_[1] * xyz_[1]);
-      rz_[1] = xyz_[2];
-      zhat = xyz_[1]/rz_.Norml2();
-   }
+   double ex[3], ey[3];
+   StixPerpBasis(b, a, ex, ey);
 
-   double theta = acos(zhat*BUnitVec_[2]); // theta = cos^{-1}(zhat*bhat)
-   Vector K(3); K = 0.0; // khat = zhat x bhat
-   K[0] = -BUnitVec_[1]*zhat; K[1] = BUnitVec_[0]*zhat;
-
-   double q0 = cos(theta/2.0);
-   double q1 = sin(theta/2.0)*(K[0]/K.Norml2());
-   double q2 = sin(theta/2.0)*(K[1]/K.Norml2());
-   double q3 = sin(theta/2.0)*(K[2]/K.Norml2());
-
-   if (xdir_)
-   {
-      V[0] = q0*q0 + q1*q1 - q2*q2 - q3*q3;
-      V[1] = 2.0*(q1*q2 - q0*q3);
-      V[2] = 2.0*(q1*q3 - q0*q2);
-      V *= 1/sqrt(2);
-   }
-   else
-   {
-      V[0] = 2.0*(q2*q1 + q0*q3);
-      V[1] = q0*q0 - q1*q1 + q2*q2 - q3*q3;
-      V[2] = 2.0*(q2*q3 - q0*q1);
-      V *= 1/sqrt(2);
-   }
+   const double * e = xdir_ ? ex : ey;
+   for (int i=0; i<3; i++) { V[i] = e[i] * M_SQRT1_2; }
 }
 
 

@@ -528,7 +528,6 @@ void AdaptInitialMesh(ParMesh &pmesh,
                       Coefficient & TiCoef,
                       Coefficient & nueCoef,
                       Coefficient & nuiCoef,
-                      const Vector & numbers,
                       int & size_h1,
                       int & size_l2,
                       Array<int> & density_offsets,
@@ -559,7 +558,6 @@ void Update(ParFiniteElementSpace & H1FESpace,
             Coefficient & TiCoef,
             Coefficient & nueCoef,
             Coefficient & nuiCoef,
-            const Vector & numbers,
             int & size_h1,
             int & size_l2,
             Array<int> & density_offsets,
@@ -599,7 +597,6 @@ int main(int argc, char *argv[])
    int init_amr_max_dofs = 100000;
    int ser_ref_levels = 0;
    int order = 1;
-   int visit_lod = -1;
    int maxit = 100;
    int sol = 7;
    int prec = 1;
@@ -612,6 +609,10 @@ int main(int argc, char *argv[])
    bool pml = false;
    bool port_dbc = false; // false: matched TEM port, true: Dirichlet H port
    bool thermal = false;
+   bool nonTok = false;      // -nonTok: warm k_par from the local L-wave relation
+   double nt_kfloor = 1.0;   // -nt-kfloor: smooth floor on the -nonTok k_parallel
+   double warm_kmin = 1.0;   // -warm-kmin: k_par below which the warm routines use 18 1/m
+   int stix_frame = -1;      // -stix-frame: -1 auto, 0 slab (z), 1 toroidal
    bool coords3d = false;
 
    double freq = 1.0e6;
@@ -638,8 +639,6 @@ int main(int argc, char *argv[])
 
    const char *mdpt_data = "";
    const char *mtpt_data = "";
-   const char *dp_rz_data = "";
-   const char *tp_rz_data = "";
 
    PlasmaProfile::Type dpt_def = PlasmaProfile::CONSTANT;
    PlasmaProfile::Type dpt_vac = PlasmaProfile::CONSTANT;
@@ -765,14 +764,10 @@ int main(int argc, char *argv[])
                   "Frequency in Hertz (of course...)");
    args.AddOption(&mdpt_data, "-mdpt-data", "--mesh-density-data-values",
                   "Input density data.");
-   args.AddOption(&dp_rz_data, "-dp-rz-data", "--density-rz-data",
-                  "Scattered density data file (columns: R Z value), "
-                  "used by density profile type 24 (SCATTERED_RZ).");
    args.AddOption((int*)&dpt_def, "-dp", "--density-profile",
                   "Density Profile Type (for ions): \n"
                   "0 - Constant, 1 - Constant Gradient, "
-                  "2 - Hyprebolic Tangent, 3 - Elliptic Cosine, "
-                  "24 - Scattered RZ data (see -dp-rz-data).");
+                  "2 - Hyprebolic Tangent, 3 - Elliptic Cosine.");
    args.AddOption(&dpp_def, "-dpp", "--density-profile-params",
                   "Density Profile Parameters:\n"
                   "   CONSTANT: density value\n"
@@ -833,14 +828,10 @@ int main(int argc, char *argv[])
                   "radius in x, radius in y, location of center, Bz, placeholder.");
    args.AddOption(&mtpt_data, "-mtpt-data", "--mesh-temperature-data-values",
                   "Input temperature data.");
-   args.AddOption(&tp_rz_data, "-tp-rz-data", "--temperature-rz-data",
-                  "Scattered temperature data file (columns: R Z value), "
-                  "used by temperature profile type 24 (SCATTERED_RZ).");
    args.AddOption((int*)&tpt_def, "-tp", "--temperature-profile",
                   "Temperature Profile Type: \n"
                   "0 - Constant, 1 - Constant Gradient, "
-                  "2 - Hyperbolic Tangent, 3 - Elliptic Cosine, "
-                  "24 - Scattered RZ data (see -tp-rz-data).");
+                  "2 - Hyperbolic Tangent, 3 - Elliptic Cosine.");
    args.AddOption(&tpp_def, "-tpp", "--temperature-profile-params",
                   "Temperature Profile Parameters: \n"
                   "   CONSTANT: temperature value \n"
@@ -1148,13 +1139,30 @@ int main(int argc, char *argv[])
                   "Enable or disable GLVis visualization.");
    args.AddOption(&visit, "-visit", "--visit", "-no-visit", "--no-visit",
                   "Enable or disable VisIt visualization.");
-   args.AddOption(&visit_lod, "-visit-lod", "--visit-levels-of-detail",
-                  "VisIt levels of detail (sub-samples per element edge); "
-                  "default 2*order-1 to resolve the high-order power maps.");
    args.AddOption(&pml, "-pml", "--pml", "-no-pml", "--no-pml",
                   "Enable or disable Cartesian PML");
    args.AddOption(&thermal, "-warm", "--warm", "-cold", "--cold",
                   "Enable or disable thermal corrections to dielectric");
+   args.AddOption(&nonTok, "-nonTok", "--nonTok", "-Tok", "--Tok",
+                  "Enable or disable non tokamak k_|| for thermal dielectric: "
+                  "with -warm, k_|| solves the warm parallel L-wave relation "
+                  "k = (omega/c)|sqrt(L_warm(k))| at each point (cold L "
+                  "away from the ion cyclotron resonances, finite through "
+                  "them; evanescence rate where L < 0), then "
+                  "k_|| = sqrt(k^2 + kfloor^2) with -nt-kfloor.");
+   args.AddOption(&nt_kfloor, "-nt-kfloor", "--nonTok-kpar-floor",
+                  "With -warm -nonTok: smooth lower bound on k_|| [1/m] "
+                  "(keep >= -warm-kmin to avoid the 18 1/m fallback).");
+   args.AddOption(&warm_kmin, "-warm-kmin", "--warm-kpar-min",
+                  "With -warm: k_|| [1/m] below which the warm dielectric "
+                  "falls back to 18 1/m (default 1). Use 0 with -nonTok "
+                  "-nt-kfloor 0 to keep the physical k_||.");
+   args.AddOption(&stix_frame, "-stix-frame", "--stix-frame",
+                  "Toroidal reference of the Stix frame (warm k_perp "
+                  "orientation and E+/E-): -1 auto (toroidal for -cyl, "
+                  "-bp 5 B_EQDSK_POLOIDAL or -bp 9 B_MIR), 0 slab "
+                  "(constant z), 1 toroidal (phi_hat about z; about y with "
+                  "-zyx or B_MIR).");
    args.AddOption(&pa, "-pa", "--partial-assembly", "-no-pa",
                   "--no-partial-assembly", "Enable Partial Assembly.");
    args.AddOption(&device_config, "-d", "--device",
@@ -1218,6 +1226,41 @@ int main(int argc, char *argv[])
    if (bpt == BFieldProfile::CONSTANT)
    {
       BVec = bpp;
+   }
+
+   // Warm k_parallel settings and the Stix frame (see cold_plasma_dielectric_coefs)
+   SetNonTokKfloor(nt_kfloor);
+   SetWarmKparMin(warm_kmin);
+   if (nonTok && !thermal && Mpi::Root())
+   {
+      cout << "Warning: -nonTok only affects the warm dielectric; it has no "
+              "effect without -warm." << endl;
+   }
+   {
+      // Toroidal reference for axisymmetric geometries: -cyl, an EQDSK
+      // poloidal field (axis z, or y with -zyx) or the mirror profile B_MIR
+      // (always axis y: R = sqrt(x^2 + z^2), Z = y). Slab otherwise; this
+      // includes B_TOR, whose field is along phi_hat itself (the constant z
+      // reference then gives k_perp along R), and B_WHAM (x-y slab layout).
+      bool toroidal = (stix_frame == 1);
+      if (stix_frame < 0)
+      {
+         toroidal = cyl ||
+                    bpt == BFieldProfile::B_EQDSK_POLOIDAL ||
+                    bpt == BFieldProfile::B_MIR;
+      }
+      int axis = -1;
+      if (toroidal)
+      {
+         axis = (bpt == BFieldProfile::B_MIR || (coords3d && !cyl)) ? 1 : 2;
+      }
+      SetStixFrameToroidalAxis(axis);
+      if (Mpi::Root())
+      {
+         cout << "Stix frame reference: "
+              << (axis == 2 ? "phi_hat about z" :
+                  axis == 1 ? "phi_hat about y" : "constant z (slab)") << endl;
+      }
    }
 
    if (charges.Size() == 0)
@@ -1606,26 +1649,6 @@ int main(int argc, char *argv[])
       }
    }
 
-   ScatteredRZData *scattered_DENdata = NULL;
-   ScatteredRZData *scattered_TEMPdata = NULL;
-
-   {
-      // Every rank reads the full file; each rank only evaluates it at
-      // its own DOFs during ProjectCoefficient.
-      named_ifgzstream idenrz(dp_rz_data);
-      named_ifgzstream itemprz(tp_rz_data);
-      if (idenrz)
-      {
-         scattered_DENdata = new ScatteredRZData(idenrz);
-         if (Mpi::Root()) { scattered_DENdata->PrintInfo(); }
-      }
-      if (itemprz)
-      {
-         scattered_TEMPdata = new ScatteredRZData(itemprz);
-         if (Mpi::Root()) { scattered_TEMPdata->PrintInfo(); }
-      }
-   }
-
    BFieldProfile::CoordSystem b_coord_sys =
       cyl ? BFieldProfile::POLOIDAL : BFieldProfile::CARTESIAN_3D;
    BFieldProfile BCoef(bpt, bpp, true, false, b_coord_sys, coords3d, eqdsk);
@@ -1663,8 +1686,7 @@ int main(int argc, char *argv[])
       cout << "Creating plasma profile." << endl;
    }
 
-   PlasmaProfile TeCoef(tpt_def, tpp_def, true, coord_sys, coords3d, eqdsk,
-                        interp_TEMPdata, scattered_TEMPdata);
+   PlasmaProfile TeCoef(tpt_def, tpp_def, true, coord_sys, coords3d, eqdsk, interp_TEMPdata);
    if (tpa_vac.Size() > 0)
    {
       TeCoef.SetParams(tpa_vac, tpt_vac, tpp_vac);
@@ -1678,8 +1700,7 @@ int main(int argc, char *argv[])
       TeCoef.SetParams(tpa_cor, tpt_cor, tpp_cor);
    }
 
-   PlasmaProfile rhoCoef(dpt_def, dpp_def, true, coord_sys, coords3d, eqdsk,
-                         interp_DENdata, scattered_DENdata);
+   PlasmaProfile rhoCoef(dpt_def, dpp_def, true, coord_sys, coords3d, eqdsk, interp_DENdata);
    if (dpa_vac.Size() > 0)
    {
       rhoCoef.SetParams(dpa_vac, dpt_vac, dpp_vac);
@@ -1725,21 +1746,17 @@ int main(int argc, char *argv[])
 
    nui_gf.ProjectCoefficient(nuiCoef);
 
-   // Every block holds the same profile (density scaled per species), so
-   // project once into block 0 and copy. This avoids re-evaluating
-   // expensive coefficients (e.g. SCATTERED_RZ) once per species.
-   temperature_gf.MakeRef(&H1FESpace, temperature.GetBlock(0).GetMemory());
-   temperature_gf.ProjectCoefficient(TeCoef);
-   for (int i=1; i<=numbers.Size(); i++)
+   for (int i=0; i<=numbers.Size(); i++)
    {
-      temperature.GetBlock(i) = temperature.GetBlock(0);
+      temperature_gf.MakeRef(&H1FESpace, temperature.GetBlock(i).GetMemory());
+      temperature_gf.ProjectCoefficient(TeCoef);
    }
-   density_gf.MakeRef(&L2FESpace, density.GetBlock(0).GetMemory());
-   density_gf.ProjectCoefficient(rhoCoef);
-   for (int i=1; i<charges.Size(); i++)
+
+   for (int i=0; i<charges.Size(); i++)
    {
-      density.GetBlock(i) = density.GetBlock(0);
-      density.GetBlock(i) *= numbers[i]/numbers[0];
+      density_gf.MakeRef(&L2FESpace, density.GetBlock(i).GetMemory());
+      density_gf.ProjectCoefficient(rhoCoef);
+      density_gf *= numbers[i]/numbers[0];
    }
 
    ColdPlasmaPlaneWaveH HReCoef(wave_type[0], omega, BVec,
@@ -1882,7 +1899,7 @@ int main(int argc, char *argv[])
          AdaptInitialMesh(pmesh, err_fes,
                           H1FESpace, H1VFESpace, HCurlFESpace, HDivFESpace, L2FESpace,
                           BCoef, kReCoef, rhoCoef, TeCoef, TiCoef,
-                          nueCoef, nuiCoef, numbers,
+                          nueCoef, nuiCoef,
                           size_h1, size_l2,
                           density_offsets, temperature_offsets,
                           density, temperature,
@@ -1914,7 +1931,7 @@ int main(int argc, char *argv[])
          AdaptInitialMesh(pmesh, err_fes,
                           H1FESpace, H1VFESpace, HCurlFESpace, HDivFESpace, L2FESpace,
                           BCoef, kReCoef, rhoCoef, TeCoef, TiCoef,
-                          nueCoef, nuiCoef, numbers,
+                          nueCoef, nuiCoef,
                           size_h1, size_l2,
                           density_offsets, temperature_offsets,
                           density, temperature,
@@ -1963,52 +1980,52 @@ int main(int argc, char *argv[])
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, true, thermal, false);
+                                           res_lim, true, thermal, nonTok);
    InverseDielectricTensor epsilonInv_imag(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, false, thermal, false);
+                                           res_lim, false, thermal, nonTok);
    DielectricTensor epsilon_real(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, true, thermal, false);
+                                           res_lim, true, thermal, nonTok);
    DielectricTensor epsilon_imag(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, false, thermal, false);
+                                           res_lim, false, thermal, nonTok);
    SusceptibilityTensor suscept_real(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, true, thermal, false);
+                                           res_lim, true, thermal, nonTok);
    SusceptibilityTensor suscept_imag(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, false, thermal, false);
+                                           res_lim, false, thermal, nonTok);
    SusceptibilityTensorbySpecies suscept_real_electrons(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, true, thermal, false, 0);
+                                           res_lim, true, thermal, nonTok, 0);
    SusceptibilityTensorbySpecies suscept_imag_electrons(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, false, thermal, false, 0);
+                                           res_lim, false, thermal, nonTok, 0);
    SusceptibilityTensorbySpecies suscept_real_ion1(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, true, thermal, false, 1);
+                                           res_lim, true, thermal, nonTok, 1);
    SusceptibilityTensorbySpecies suscept_imag_ion1(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, false, thermal, false, 1);
+                                           res_lim, false, thermal, nonTok, 1);
 
    SusceptibilityTensorbySpecies *suscept_real_ion2 = NULL;
    SusceptibilityTensorbySpecies *suscept_imag_ion2 = NULL;
@@ -2019,12 +2036,12 @@ int main(int argc, char *argv[])
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, true, thermal, false, 2);
+                                           res_lim, true, thermal, nonTok, 2);
       suscept_imag_ion2 = new SusceptibilityTensorbySpecies(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, false, thermal, false, 2);     
+                                           res_lim, false, thermal, nonTok, 2);     
    }
 
    SusceptibilityTensorbySpecies *suscept_real_ion3 = NULL;
@@ -2036,12 +2053,12 @@ int main(int argc, char *argv[])
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, true, thermal, false, 3);
+                                           res_lim, true, thermal, nonTok, 3);
       suscept_imag_ion3 = new SusceptibilityTensorbySpecies(BField, ktherm_gf, nue_gf, nui_gf, density,
                                            temperature, iontemp_gf,
                                            L2FESpace, H1FESpace,
                                            omega, charges, masses, nuprof,
-                                           res_lim, false, thermal, false, 3);
+                                           res_lim, false, thermal, nonTok, 3);
    }
 
    SPDDielectricTensor epsilon_abs(BField, ktherm_gf, nue_gf, nui_gf, density,
@@ -2180,12 +2197,12 @@ int main(int argc, char *argv[])
                                     density, temperature, iontemp_gf,
                                     L2FESpace, H1FESpace,
                                     omega, charges, masses, nuprof, res_lim,
-                                    true, thermal, false);
+                                    true, thermal, nonTok);
       DielectricTensor epsilon_imag(BField, ktherm_gf, nue_gf, nui_gf,
                                     density, temperature, iontemp_gf,
                                     L2FESpace, H1FESpace,
                                     omega, charges, masses, nuprof, res_lim,
-                                    false, thermal, false);
+                                    false, thermal, nonTok);
       DenseMatrix epsInvRe(3,3);
       DenseMatrix epsInvIm(3,3);
       DenseMatrix epsRe(3,3);
@@ -2661,8 +2678,6 @@ int main(int argc, char *argv[])
 
    // Initialize VisIt visualization
    VisItDataCollection visit_dc("STIX3D-DH-AMR-Parallel", &pmesh);
-   visit_dc.SetLevelsOfDetail(visit_lod > 0 ? visit_lod :
-                              std::max(1, 2 * order - 1));
 
    if ( visit )
    {
@@ -2842,7 +2857,7 @@ int main(int argc, char *argv[])
       // Update the magnetostatic solver to reflect the new state of the mesh.
       Update(H1FESpace, H1VFESpace, HCurlFESpace, HDivFESpace, L2FESpace, BCoef,
              kReCoef, rhoCoef, TeCoef, TiCoef,
-             nueCoef, nuiCoef, numbers,
+             nueCoef, nuiCoef,
              size_h1, size_l2,
              density_offsets, temperature_offsets,
              density, temperature,
@@ -2858,7 +2873,7 @@ int main(int argc, char *argv[])
          // Update again after rebalancing
          Update(H1FESpace, H1VFESpace, HCurlFESpace, HDivFESpace, L2FESpace, BCoef,
                 kReCoef, rhoCoef, TeCoef, TiCoef,
-                nueCoef, nuiCoef, numbers,
+                nueCoef, nuiCoef,
                 size_h1, size_l2,
                 density_offsets, temperature_offsets,
                 density, temperature,
@@ -2898,7 +2913,6 @@ void AdaptInitialMesh(ParMesh &pmesh, ParFiniteElementSpace &err_fespace,
                       Coefficient & TiCoef,
                       Coefficient & nueCoef,
                       Coefficient & nuiCoef,
-                      const Vector & numbers,
                       int & size_h1,
                       int & size_l2,
                       Array<int> & density_offsets,
@@ -3006,7 +3020,7 @@ void AdaptInitialMesh(ParMesh &pmesh, ParFiniteElementSpace &err_fespace,
       //     still represent the same function as before refinement.
       Update(H1FESpace, H1VFESpace, HCurlFESpace, HDivFESpace, L2FESpace,
              BCoef, kReCoef, rhoCoef, TeCoef, TiCoef,
-             nueCoef, nuiCoef, numbers,
+             nueCoef, nuiCoef,
              size_h1, size_l2,
              density_offsets, temperature_offsets,
              density, temperature,
@@ -3026,7 +3040,7 @@ void AdaptInitialMesh(ParMesh &pmesh, ParFiniteElementSpace &err_fespace,
          // redistributes the GridFunction among the processors.
          Update(H1FESpace, H1VFESpace, HCurlFESpace, HDivFESpace, L2FESpace,
                 BCoef, kReCoef, rhoCoef, TeCoef, TiCoef,
-                nueCoef, nuiCoef, numbers,
+                nueCoef, nuiCoef,
                 size_h1, size_l2,
                 density_offsets, temperature_offsets,
                 density, temperature,
@@ -3056,7 +3070,6 @@ void Update(ParFiniteElementSpace & H1FESpace,
             Coefficient & TiCoef,
             Coefficient & nueCoef,
             Coefficient & nuiCoef,
-            const Vector & numbers,
             int & size_h1,
             int & size_l2,
             Array<int> & density_offsets,
@@ -3097,14 +3110,10 @@ void Update(ParFiniteElementSpace & H1FESpace,
       density_offsets[i] = density_offsets[i - 1] + size_l2;
    }
    density.Update(density_offsets);
-   // Project once and copy, scaling each species' block by its share of
-   // the electron density (same as the initial projection in main)
-   density_gf.MakeRef(&L2FESpace, density.GetBlock(0).GetMemory());
-   density_gf.ProjectCoefficient(rhoCoef);
-   for (int i=1; i<density_offsets.Size()-1; i++)
+   for (int i=0; i<density_offsets.Size()-1; i++)
    {
-      density.GetBlock(i) = density.GetBlock(0);
-      density.GetBlock(i) *= numbers[i]/numbers[0];
+      density_gf.MakeRef(&L2FESpace, density.GetBlock(i).GetMemory());
+      density_gf.ProjectCoefficient(rhoCoef);
    }
 
    size_h1 = H1FESpace.GetVSize();
@@ -3113,11 +3122,10 @@ void Update(ParFiniteElementSpace & H1FESpace,
       temperature_offsets[i] = temperature_offsets[i - 1] + size_h1;
    }
    temperature.Update(temperature_offsets);
-   temperature_gf.MakeRef(&H1FESpace, temperature.GetBlock(0).GetMemory());
-   temperature_gf.ProjectCoefficient(TeCoef);
-   for (int i=1; i<temperature_offsets.Size()-1; i++)
+   for (int i=0; i<temperature_offsets.Size()-1; i++)
    {
-      temperature.GetBlock(i) = temperature.GetBlock(0);
+      temperature_gf.MakeRef(&H1FESpace, temperature.GetBlock(i).GetMemory());
+      temperature_gf.ProjectCoefficient(TeCoef);
    }
 }
 

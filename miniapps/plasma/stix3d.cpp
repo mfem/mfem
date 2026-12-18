@@ -289,7 +289,8 @@ public:
       }
 
       // On the axis nphi/R is infinite; return 0 so the warm functions use
-      // their k_parallel fallback (-kpar or 18 1/m) there instead.
+      // their k_parallel fallback (-kpar or 18 1/m) there instead (k_par <= 0
+      // always falls back, whatever -warm-kmin is).
       if (r < 1e-12) { return 0.0; }
       return nphi_ / r;
    }
@@ -641,7 +642,6 @@ int main(int argc, char *argv[])
    int init_amr_max_dofs = 100000;
    int ser_ref_levels = 0;
    int order = 1;
-   int visit_lod = -1;
    int maxit = 100;
    int sol = 7;
    int prec = 1;
@@ -668,6 +668,9 @@ int main(int argc, char *argv[])
    Vector kImVec;
    int nphitherm = 45;
    double kpar_warm = 0.0;   // -kpar: warm-plasma k_parallel without a phase factor
+   double nt_kfloor = 1.0;   // -nt-kfloor: smooth floor on the -nonTok k_parallel
+   double warm_kmin = 1.0;   // -warm-kmin: k_par below which the warm routines use -kpar
+   int stix_frame = -1;      // -stix-frame: -1 auto, 0 slab (z), 1 toroidal
 
    Vector numbers;
    Vector charges;
@@ -1188,9 +1191,6 @@ int main(int argc, char *argv[])
                   "Enable or disable GLVis visualization.");
    args.AddOption(&visit, "-visit", "--visit", "-no-visit", "--no-visit",
                   "Enable or disable VisIt visualization.");
-   args.AddOption(&visit_lod, "-visit-lod", "--visit-levels-of-detail",
-                  "VisIt levels of detail (sub-samples per element edge); "
-                  "default 2*order-1 to resolve the high-order power maps.");
    args.AddOption(&pml, "-pml", "--pml", "-no-pml", "--no-pml",
                   "Enable or disable Cartesian PML");
    args.AddOption(&pml_cyl, "-pml-cyl", "--pml-cyl", "-pml-cart", "--pml-cart",
@@ -1199,11 +1199,24 @@ int main(int argc, char *argv[])
                   "Enable or disable thermal corrections to dielectric");
    args.AddOption(&nonTok, "-nonTok", "--nonTok", "-Tok", "--Tok",
                   "Enable or disable non tokamak k_|| for thermal dielectric: "
-                  "with -warm, k_|| = Re(sqrt(L_cold)) omega/c at each point "
-                  "(L_cold: cold-plasma L with the -nep/-nip collision "
-                  "frequencies and the resonance limiter set to zero; with "
-                  "-nuprof 0 the Spitzer e-i collisions remain). Where that "
-                  "is below 1 1/m, -kpar is used (default 18 1/m).");
+                  "with -warm, k_|| solves the warm parallel L-wave relation "
+                  "k = (omega/c)|sqrt(L_warm(k))| at each point (cold L "
+                  "away from the ion cyclotron resonances, finite through "
+                  "them; evanescence rate where L < 0), then "
+                  "k_|| = sqrt(k^2 + kfloor^2) with -nt-kfloor.");
+   args.AddOption(&nt_kfloor, "-nt-kfloor", "--nonTok-kpar-floor",
+                  "With -warm -nonTok: smooth lower bound on k_|| [1/m] "
+                  "(keep >= -warm-kmin to avoid the -kpar fallback).");
+   args.AddOption(&warm_kmin, "-warm-kmin", "--warm-kpar-min",
+                  "With -warm: k_|| [1/m] below which the warm dielectric "
+                  "falls back to -kpar (default 18 1/m). Default 1. Use 0 "
+                  "with -nonTok -nt-kfloor 0 to keep the physical k_||.");
+   args.AddOption(&stix_frame, "-stix-frame", "--stix-frame",
+                  "Toroidal reference of the Stix frame (warm k_perp "
+                  "orientation and E+/E-): -1 auto (toroidal for -cyl, "
+                  "-bp 5 B_EQDSK_POLOIDAL or -bp 9 B_MIR), 0 slab "
+                  "(constant z), 1 toroidal (phi_hat about z; about y with "
+                  "-zyx or B_MIR).");
    args.AddOption(&pa, "-pa", "--partial-assembly", "-no-pa",
                   "--no-partial-assembly", "Enable Partial Assembly.");
    args.AddOption(&device_config, "-d", "--device",
@@ -1269,6 +1282,36 @@ int main(int argc, char *argv[])
    if (bpt == BFieldProfile::CONSTANT)
    {
       BVec = bpp;
+   }
+
+   // Warm k_parallel settings and the Stix frame (see cold_plasma_dielectric_coefs)
+   SetNonTokKfloor(nt_kfloor);
+   SetWarmKparMin(warm_kmin);
+   {
+      // Toroidal reference for axisymmetric geometries: -cyl, an EQDSK
+      // poloidal field (axis z, or y with -zyx) or the mirror profile B_MIR
+      // (always axis y: R = sqrt(x^2 + z^2), Z = y). Slab otherwise; this
+      // includes B_TOR, whose field is along phi_hat itself (the constant z
+      // reference then gives k_perp along R), and B_WHAM (x-y slab layout).
+      bool toroidal = (stix_frame == 1);
+      if (stix_frame < 0)
+      {
+         toroidal = cyl ||
+                    bpt == BFieldProfile::B_EQDSK_POLOIDAL ||
+                    bpt == BFieldProfile::B_MIR;
+      }
+      int axis = -1;
+      if (toroidal)
+      {
+         axis = (bpt == BFieldProfile::B_MIR || (coords3d && !cyl)) ? 1 : 2;
+      }
+      SetStixFrameToroidalAxis(axis);
+      if (Mpi::Root())
+      {
+         cout << "Stix frame reference: "
+              << (axis == 2 ? "phi_hat about z" :
+                  axis == 1 ? "phi_hat about y" : "constant z (slab)") << endl;
+      }
    }
 
    if (charges.Size() == 0)
@@ -1914,15 +1957,17 @@ int main(int argc, char *argv[])
    ParGridFunction ktherm_gf(&H1VFESpace);
    if (thermal && nonTok)
    {
-      // The tensors overwrite k_par with Re(sqrt(L_cold)) omega/c themselves
-      // (nonTok branch in cold_plasma_dielectric_coefs.cpp), so ktherm_gf is
-      // not used for k_par. -kpar only sets the fallback where that is < 1/m.
+      // The tensors overwrite k_par themselves (nontok_kpar in
+      // cold_plasma_dielectric_coefs.cpp: warm L-wave k_par with a smooth
+      // floor), so ktherm_gf is not used for k_par. -kpar is only the
+      // fallback below -warm-kmin.
       ktherm_gf.ProjectCoefficient(kThermalVec);
       if (Mpi::Root())
       {
-         cout << "Warm dielectric (-nonTok): k_parallel = Re(sqrt(L_cold)) "
-              << "omega/c, fallback " << GetWarmKparDefault()
-              << " 1/m where that is below 1 1/m" << endl;
+         cout << "Warm dielectric (-nonTok): k_parallel from the warm "
+              << "L-wave relation, floor " << GetNonTokKfloor()
+              << " 1/m; fallback " << GetWarmKparDefault()
+              << " 1/m below " << GetWarmKparMin() << " 1/m" << endl;
       }
    }
    else if (thermal && kpar_warm > 0.0 && (no_phase_factor || rot_per))
@@ -2529,8 +2574,6 @@ int main(int argc, char *argv[])
 
    // Initialize VisIt visualization
    VisItDataCollection visit_dc("STIX3D-AMR-Parallel", &pmesh);
-   visit_dc.SetLevelsOfDetail(visit_lod > 0 ? visit_lod :
-                              std::max(1, 2 * order - 1));
 
    if ( visit )
    {

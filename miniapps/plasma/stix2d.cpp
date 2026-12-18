@@ -460,6 +460,8 @@ int main(int argc, char *argv[])
    bool pml = false;
    bool thermal = false;
    bool nonTok = false;
+   double nt_kfloor = 1.0;
+   double warm_kmin = 1.0;
    bool coords3d = false;
 
    double freq = 1.0e6;
@@ -940,6 +942,13 @@ int main(int argc, char *argv[])
                   "Enable or disable thermal corrections to dielectric");
    args.AddOption(&nonTok, "-nonTok", "--nonTok", "-Tok", "--Tok",
                   "Enable or disable non tokamak k_|| for thermal dielectric");
+   args.AddOption(&nt_kfloor, "-nt-kfloor", "--nonTok-kpar-floor",
+                  "With -warm -nonTok: smooth lower bound on k_|| [1/m] "
+                  "(keep >= -warm-kmin to avoid the 18 1/m fallback).");
+   args.AddOption(&warm_kmin, "-warm-kmin", "--warm-kpar-min",
+                  "With -warm: k_|| [1/m] below which the warm dielectric "
+                  "falls back to 18 1/m (default 1). Use 0 with -nonTok "
+                  "-nt-kfloor 0 to keep the physical k_|| on the launch side.");
    args.AddOption(&pa, "-pa", "--partial-assembly", "-no-pa",
                   "--no-partial-assembly", "Enable Partial Assembly.");
    args.AddOption(&device_config, "-d", "--device",
@@ -955,6 +964,9 @@ int main(int argc, char *argv[])
       }
       return 1;
    }
+   SetNonTokKfloor(nt_kfloor);
+   SetWarmKparMin(warm_kmin);
+   SetStixFrameCylindrical(cyl);
    Device device(device_config);
    if (Mpi::Root())
    {
@@ -3344,7 +3356,7 @@ void curve_current_source_dip_r(const Vector &x, Vector &j)
 
    double theta = atan2(z, r);
 
-   int pos = 3;
+   int pos = 1;
 
    // position 1:
    // bottom strap:
@@ -3613,12 +3625,14 @@ static void curve_current_source_dip2(const Vector &x, Vector &j, bool imag)
 
 void curve_current_source_r(const Vector &x, Vector &j)
 {
+   //curve_current_source_v0_r(x, j);
    curve_current_source_west_r(x, j);
    //curve_current_source_dip2(x, j, false);
 }
 
 void curve_current_source_i(const Vector &x, Vector &j)
 {
+   //curve_current_source_v0_i(x, j);
    curve_current_source_west_i(x, j);
    //curve_current_source_dip2(x, j, true);
 }
