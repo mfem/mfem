@@ -334,7 +334,7 @@ int main(int argc, char *argv[])
    Mesh mesh;
    if (!mesh_file.empty())
    {
-      mesh = std::move(Mesh(mesh_file));
+      mesh = Mesh(mesh_file);
    }
    else if (strlen(Bpars.external.coll_name) > 0)
    {
@@ -347,7 +347,7 @@ int main(int argc, char *argv[])
          return 1;
       }
 
-      mesh = std::move(Mesh(*B_mesh));
+      mesh = Mesh(*B_mesh);
    }
    else
    {
@@ -356,10 +356,10 @@ int main(int argc, char *argv[])
          case Problem::FastVortex:
          case Problem::SlowVortex:
          case Problem::SineWave:
-            mesh = std::move(Mesh("../../data/periodic-square.mesh"));
+            mesh = Mesh("../../data/periodic-square.mesh");
             break;
          default:
-            mesh = std::move(Mesh("../../data/inline-quad.mesh"));
+            mesh = Mesh("../../data/inline-quad.mesh");
             break;
       }
    }
@@ -1151,8 +1151,8 @@ int ReadVisItMesh(const char * coll_name,
                   std::unique_ptr<VisItDataCollection> &dc,
                   Mesh* &mesh)
 {
-   int err = LoadVisItDC(coll_name, pad_digits_cycle, cycle, dc);
-   if (err) { return err; }
+   int ierr = LoadVisItDC(coll_name, pad_digits_cycle, cycle, dc);
+   if (ierr) { return ierr; }
 
    mesh = dc->GetMesh();
 
@@ -1164,8 +1164,8 @@ int ReadVisItGF(const char * coll_name, const char * field_name,
                 std::unique_ptr<VisItDataCollection> &dc,
                 GridFunction* &gf)
 {
-   int err = LoadVisItDC(coll_name, pad_digits_cycle, cycle, dc);
-   if (err) { return err; }
+   int ierr = LoadVisItDC(coll_name, pad_digits_cycle, cycle, dc);
+   if (ierr) { return ierr; }
 
    if (dc->HasField(field_name))
    {

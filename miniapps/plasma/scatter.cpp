@@ -75,8 +75,6 @@ enum class Problem
    Scattering,
 };
 
-constexpr real_t epsilon = numeric_limits<real_t>::epsilon();
-
 struct Params
 {
    Problem prob{Problem::MaterialWave};
@@ -478,15 +476,15 @@ int main(int argc, char *argv[])
 
    x = 0.;
    GridFunction q_h, p_h, tr_h, E_h, B_h;
-   int i = 0;
-   q_h.MakeRef(V_space, x.GetBlock(i++), 0);
-   p_h.MakeRef(W_space, x.GetBlock(i++), 0);
+   int var = 0;
+   q_h.MakeRef(V_space, x.GetBlock(var++), 0);
+   p_h.MakeRef(W_space, x.GetBlock(var++), 0);
    if (trace_space)
    {
-      tr_h.MakeRef(trace_space, x.GetBlock(i++), 0);
+      tr_h.MakeRef(trace_space, x.GetBlock(var++), 0);
    }
-   E_h.MakeRef(E_space, x.GetBlock(i++), 0);
-   B_h.MakeRef(B_space, x.GetBlock(i++), 0);
+   E_h.MakeRef(E_space, x.GetBlock(var++), 0);
+   B_h.MakeRef(B_space, x.GetBlock(var++), 0);
 
    if (btime)
    {
