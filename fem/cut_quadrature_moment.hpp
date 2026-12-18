@@ -12,16 +12,30 @@
 #ifndef MFEM_CUT_QUADRATURE_MOMENT_HPP
 #define MFEM_CUT_QUADRATURE_MOMENT_HPP
 
-#include "../config/config.hpp"
 #include "../general/array.hpp"
-#include "intrules.hpp"
-#include "eltrans.hpp"
+#include "cut_quadrature.hpp"
 
 namespace mfem
 {
-class ReferenceLevelSet;
 
 #ifdef MFEM_USE_LAPACK
+
+/// Generate cut quadrature using moment fitting.
+class MomentCutQuadratureGenerator : public CutQuadratureGenerator
+{
+public:
+   std::string Name() const override;
+
+protected:
+   CutQuadratureReport CheckSupportImpl(
+      Geometry::Type geometry, const CutDomain &domain, int order,
+      const IntegrationRule *fixed_points) const override;
+
+   CutQuadratureReport GenerateImpl(
+      Geometry::Type geometry, const CutDomain &domain, int order,
+      CutQuadrature &output,
+      const IntegrationRule *fixed_points) const override;
+};
 
 /** @brief Class for subdomain IntegrationRules by means of moment-fitting
 
@@ -48,7 +62,7 @@ protected:
    int nBasisVolume;
    /// IntegrationRule representing the reused IntegrationPoints.
    IntegrationRule ir;
-   /// Optional prescribed volume points supplied by the adapter backend.
+   /// Optional prescribed volume points supplied by the generator.
    const IntegrationRule *fixed_points;
    /// SVD of the matrix for volumetric IntegrationRules.
    DenseMatrixSVD* VolumeSVD;
@@ -1829,4 +1843,3 @@ inline void GetDivFree3DBasis(const Vector& X, DenseMatrix& shape, int Order)
 }
 
 #endif
-

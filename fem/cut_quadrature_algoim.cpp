@@ -14,7 +14,7 @@
 
 namespace mfem
 {
-std::unique_ptr<CutQuadratureBackend> CreateMomentCutQuadratureBackend();
+std::unique_ptr<CutQuadratureGenerator> CreateMomentCutQuadratureGenerator();
 
 namespace
 {
@@ -811,210 +811,153 @@ CutQuadratureReport GenerateAlgoimPolynomial(
 }
 #endif
 
-enum class Algorithm
+}
+
+AlgoimCutQuadratureGenerator::AlgoimCutQuadratureGenerator(
+   Algorithm selected_algorithm) : algorithm(selected_algorithm) { }
+
+std::string AlgoimCutQuadratureGenerator::Name() const
 {
-   Automatic,
-   General,
-   Polynomial
-};
+   return algorithm == Algorithm::General ? "algoim-general" :
+          (algorithm == Algorithm::Polynomial ? "algoim-polynomial" :
+           "algoim-auto");
+}
 
-class AlgoimBackend : public CutQuadratureBackend
+CutQuadratureReport AlgoimCutQuadratureGenerator::CheckSupportImpl(
+   Geometry::Type geometry, const CutDomain &domain, int order,
+   const IntegrationRule *fixed_points) const
 {
-public:
-   explicit AlgoimBackend(Algorithm algorithm) : algorithm(algorithm)
+   if (geometry != Geometry::SQUARE && geometry != Geometry::CUBE)
    {
+      return {CutQuadratureReport::Status::Unsupported,
+              "ALGOIM supports quads and hexes."};
    }
-
-   std::string Name() const override
+   if (fixed_points)
    {
-      return algorithm == Algorithm::General ? "algoim-general" :
-             (algorithm == Algorithm::Polynomial ? "algoim-polynomial" :
-              "algoim-auto");
+      return {CutQuadratureReport::Status::Unsupported,
+              "Unsupported ALGOIM prescribed nodes."};
    }
-
-   CutQuadratureReport CheckSupport(
-      Geometry::Type geometry, const CutDomain &domain, int order,
-      const IntegrationRule *fixed_points) const override
+   const int count = domain.NumConstraints();
+   const bool polynomial = UsePolynomial(domain);
+   if (polynomial)
    {
-      auto report = domain.Validate(geometry);
-      if (!report.Succeeded())
-      {
-         return report;
-      }
-      if (order < 0)
-      {
-         return {CutQuadratureReport::Status::InvalidInput,
-                 "Negative quadrature order."};
-      }
-      if (geometry != Geometry::SQUARE && geometry != Geometry::CUBE)
-      {
-         return {CutQuadratureReport::Status::Unsupported,
-                 "ALGOIM supports quads and hexes."};
-      }
-      if (fixed_points)
-      {
-         return {CutQuadratureReport::Status::Unsupported,
-                 "Unsupported ALGOIM prescribed nodes."};
-      }
-      const int count = domain.NumConstraints();
-      const bool polynomial = UsePolynomial(domain);
-      if (polynomial)
-      {
 #ifndef MFEM_USE_LAPACKE
-         return { CutQuadratureReport::Status::Unsupported,
-                  "Polynomial ALGOIM requires LAPACKE."
-                };
+      return { CutQuadratureReport::Status::Unsupported,
+               "Polynomial ALGOIM requires LAPACKE."
+             };
 #else
-         if (count > 2 || (count > 1 && domain.Codimension()))
-         {
-            return { CutQuadratureReport::Status::Unsupported,
-                     "Polynomial ALGOIM supports two signs or one surface." };
-         }
-         for (int index = 0; index < count; ++index)
-         {
-            if (!dynamic_cast<const PolynomialLevelSet *>(
-                   &domain.GetConstraint(index).level_set.get()))
-            {
-               return { CutQuadratureReport::Status::Unsupported,
-                        "Polynomial ALGOIM requires polynomial inputs." };
-            }
-         }
-#endif
-      }
-      else
+      if (count > 2 || (count > 1 && domain.Codimension()))
       {
-         if (count > 1)
-         {
-            return {CutQuadratureReport::Status::Unsupported,
-                    "General ALGOIM supports one active level set."};
-         }
-         if (count && !SupportsAlgoimIntervals(
-                domain.GetConstraint(0).level_set.get()))
-         {
-            return {CutQuadratureReport::Status::Unsupported,
-                    "General ALGOIM requires interval-capable inputs."};
-         }
+         return { CutQuadratureReport::Status::Unsupported,
+                  "Polynomial ALGOIM supports two signs or one surface." };
       }
-      if (order / 2 + 1 > (polynomial ? 100 : 10))
-      {
-         return {CutQuadratureReport::Status::Unsupported,
-                 "Quadrature order exceeds the selected ALGOIM limit."};
-      }
-      return {};
-   }
-
-   CutQuadratureReport Generate(
-      Geometry::Type geometry, const CutDomain &domain, int order,
-      CutQuadrature &output,
-      const IntegrationRule *fixed_points) const override
-   {
-      output.Clear();
-      IntegrationRule &rule = output.rule;
-      Region &region = output.region;
-      auto report = CheckSupport(geometry, domain, order, fixed_points);
-      if (!report.Succeeded())
-      {
-         return report;
-      }
-      if (!domain.NumConstraints())
-      {
-         rule = IntRules.Get(geometry, order);
-         region = Region::Full;
-      }
-#ifdef MFEM_USE_LAPACKE
-      else if (UsePolynomial(domain))
-      {
-         report = GenerateAlgoimPolynomial(
-                     geometry, domain, order, rule, region);
-      }
-#endif
-      else
-      {
-         report = GenerateAlgoimGeneral(
-                     geometry, domain, order, rule, region);
-      }
-      if (report.Succeeded())
-      {
-         for (int index = 0; index < rule.GetNPoints(); ++index)
-         {
-            const auto &point = rule.IntPoint(index);
-            if (!std::isfinite(point.weight) || !std::isfinite(point.x) ||
-                !std::isfinite(point.y) ||
-                (geometry == Geometry::CUBE && !std::isfinite(point.z)) ||
-                !Geometry::CheckPoint(geometry, point,
-                                      128 *
-                                      std::numeric_limits<real_t>::epsilon()))
-            {
-               report = { CutQuadratureReport::Status::NumericalFailure,
-                          "Invalid ALGOIM quadrature node."
-                        };
-               break;
-            }
-         }
-      }
-      if (!report.Succeeded())
-      {
-         output.Clear();
-      }
-      else
-      {
-         rule.SetOrder(order);
-         for (int index = 0; index < rule.GetNPoints(); ++index)
-         {
-            rule.IntPoint(index).index = index;
-         }
-      }
-      return report;
-   }
-
-private:
-   Algorithm algorithm;
-
-   bool UsePolynomial(const CutDomain &domain) const
-   {
-      if (algorithm != Algorithm::Automatic)
-      {
-         return algorithm == Algorithm::Polynomial;
-      }
-#ifdef MFEM_USE_LAPACKE
-      for (int index = 0; index < domain.NumConstraints(); ++index)
+      for (int index = 0; index < count; ++index)
       {
          if (!dynamic_cast<const PolynomialLevelSet *>(
                 &domain.GetConstraint(index).level_set.get()))
          {
-            return false;
+            return { CutQuadratureReport::Status::Unsupported,
+                     "Polynomial ALGOIM requires polynomial inputs." };
          }
       }
-      return true;
-#else
-      return false;
 #endif
    }
-};
+   else
+   {
+      if (count > 1)
+      {
+         return {CutQuadratureReport::Status::Unsupported,
+                 "General ALGOIM supports one active level set."};
+      }
+      if (count && !SupportsAlgoimIntervals(
+             domain.GetConstraint(0).level_set.get()))
+      {
+         return {CutQuadratureReport::Status::Unsupported,
+                 "General ALGOIM requires interval-capable inputs."};
+      }
+   }
+   if (order / 2 + 1 > (polynomial ? 100 : 10))
+   {
+      return {CutQuadratureReport::Status::Unsupported,
+              "Quadrature order exceeds the selected ALGOIM limit."};
+   }
+   return {};
 }
 
-std::unique_ptr<CutQuadratureBackend> CreateCutQuadratureBackend(
+CutQuadratureReport AlgoimCutQuadratureGenerator::GenerateImpl(
+   Geometry::Type geometry, const CutDomain &domain, int order,
+   CutQuadrature &output, const IntegrationRule *fixed_points) const
+{
+   IntegrationRule &rule = output.rule;
+   Region &region = output.region;
+   CutQuadratureReport report;
+   if (!domain.NumConstraints())
+   {
+      rule = IntRules.Get(geometry, order);
+      region = Region::Full;
+   }
+#ifdef MFEM_USE_LAPACKE
+   else if (UsePolynomial(domain))
+   {
+      report = GenerateAlgoimPolynomial(
+                  geometry, domain, order, rule, region);
+   }
+#endif
+   else
+   {
+      report = GenerateAlgoimGeneral(
+                  geometry, domain, order, rule, region);
+   }
+   return report;
+}
+
+bool AlgoimCutQuadratureGenerator::UsePolynomial(
+   const CutDomain &domain) const
+{
+   if (algorithm != Algorithm::Automatic)
+   {
+      return algorithm == Algorithm::Polynomial;
+   }
+#ifdef MFEM_USE_LAPACKE
+   for (int index = 0; index < domain.NumConstraints(); ++index)
+   {
+      if (!dynamic_cast<const PolynomialLevelSet *>(
+             &domain.GetConstraint(index).level_set.get()))
+      {
+         return false;
+      }
+   }
+   return true;
+#else
+   return false;
+#endif
+}
+
+std::unique_ptr<CutQuadratureGenerator> CreateCutQuadratureGenerator(
    const std::string &name)
 {
    if (name == "moment")
    {
-      return CreateMomentCutQuadratureBackend();
+      return CreateMomentCutQuadratureGenerator();
    }
    if (name == "algoim-auto")
    {
-      return std::unique_ptr<CutQuadratureBackend>
-             (new AlgoimBackend(Algorithm::Automatic));
+      return std::unique_ptr<CutQuadratureGenerator>
+             (new AlgoimCutQuadratureGenerator(
+                 AlgoimCutQuadratureGenerator::Algorithm::Automatic));
    }
    if (name == "algoim-general")
    {
-      return std::unique_ptr<CutQuadratureBackend>
-             (new AlgoimBackend(Algorithm::General));
+      return std::unique_ptr<CutQuadratureGenerator>
+             (new AlgoimCutQuadratureGenerator(
+                 AlgoimCutQuadratureGenerator::Algorithm::General));
    }
 #ifdef MFEM_USE_LAPACKE
    if (name == "algoim-polynomial")
    {
-      return std::unique_ptr<CutQuadratureBackend>
-             (new AlgoimBackend(Algorithm::Polynomial));
+      return std::unique_ptr<CutQuadratureGenerator>
+             (new AlgoimCutQuadratureGenerator(
+                 AlgoimCutQuadratureGenerator::Algorithm::Polynomial));
    }
 #endif
    return nullptr;

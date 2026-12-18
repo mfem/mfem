@@ -1728,160 +1728,154 @@ bool IsZeroAtSamples(const ReferenceLevelSet &level_set,
    return true;
 }
 
-class MomentBackend : public CutQuadratureBackend
-{
-public:
-   std::string Name() const override { return "moment"; }
-
-   CutQuadratureReport CheckSupport(
-      Geometry::Type geometry, const CutDomain &domain, int order,
-      const IntegrationRule *fixed_points) const override
-   {
-      auto report = domain.Validate(geometry);
-      if (!report.Succeeded()) { return report; }
-      if (order < 0)
-      {
-         return MomentFailure(CutQuadratureReport::Status::InvalidInput,
-                              "Negative quadrature order.");
-      }
-      if (order == 0)
-      {
-         return MomentFailure(CutQuadratureReport::Status::Unsupported,
-                              "Requires positive order.");
-      }
-      if (geometry != Geometry::SEGMENT && geometry != Geometry::SQUARE &&
-          geometry != Geometry::CUBE)
-      {
-         return MomentFailure(CutQuadratureReport::Status::Unsupported,
-                              "Supports only segments / quads / hexes.");
-      }
-      if (domain.NumConstraints() > 1)
-      {
-         return MomentFailure(CutQuadratureReport::Status::Unsupported,
-                              "Supports only one level-set constraint.");
-      }
-      if (geometry == Geometry::CUBE &&
-          order + (domain.Codimension() ? 0 : 1) > 7)
-      {
-         return MomentFailure(CutQuadratureReport::Status::Unsupported,
-                              "Order exceeds the 3D basis limit.");
-      }
-      if (fixed_points)
-      {
-         if (!domain.NumConstraints() || domain.Codimension() ||
-             geometry == Geometry::SEGMENT)
-         {
-            return MomentFailure(CutQuadratureReport::Status::Unsupported,
-                                 "Unsupported prescribed moment-fitting "
-                                 "nodes.");
-         }
-         const int needed = SurfaceBasisSize(geometry, order + 1);
-         if (fixed_points->GetNPoints() < needed)
-         {
-            return MomentFailure(CutQuadratureReport::Status::Unsupported,
-                                 "Too few prescribed moment-fitting nodes.");
-         }
-      }
-      return {};
-   }
-
-   CutQuadratureReport Generate(
-      Geometry::Type geometry, const CutDomain &domain, int order,
-      CutQuadrature &output, const IntegrationRule *fixed_points) const override
-   {
-      output.Clear();
-      auto report = CheckSupport(geometry, domain, order, fixed_points);
-      if (!report.Succeeded()) { return report; }
-      if (!domain.NumConstraints())
-      {
-         output.rule = IntRules.Get(geometry, order);
-         output.region = CutQuadrature::Region::Full;
-         report.moment_degree = order;
-         return report;
-      }
-
-      const auto &constraint = domain.GetConstraint(0);
-      if (IsZeroAtSamples(constraint.level_set.get(), geometry))
-      {
-         report.moment_degree = order;
-         if (constraint.sign == CutDomain::LevelSetSign::Zero)
-         {
-            report.status = CutQuadratureReport::Status::DegenerateGeometry;
-            report.message = "Level set is zero at all reference samples.";
-            return report;
-         }
-         if (fixed_points)
-         {
-            output.rule = *fixed_points;
-            for (int index = 0; index < output.GetNPoints(); ++index)
-            {
-               output.rule.IntPoint(index).weight = 0.0;
-            }
-            // Assignment copies the prescribed rule's gathered weight cache.
-            output.rule.InvalidateWeights();
-         }
-         output.region = CutQuadrature::Region::Empty;
-         return report;
-      }
-      if (HasUnresolvedInteriorSign(constraint.level_set.get(), geometry))
-      {
-         report.status = CutQuadratureReport::Status::Unsupported;
-         report.message = "Moment fitting does not support an interface "
-                          "enclosed inside the reference element.";
-         report.moment_degree = order;
-         return report;
-      }
-
-      const real_t sign = constraint.sign == CutDomain::LevelSetSign::Negative ?
-                          -1.0 : 1.0;
-      Mesh mesh = ReferenceMesh(geometry);
-      IsoparametricTransformation transformation;
-      mesh.GetElementTransformation(0, &transformation);
-      MomentFittingIntRules rules(order, constraint.level_set.get(), sign,
-                                  fixed_points);
-      if (constraint.sign == CutDomain::LevelSetSign::Zero)
-      {
-         rules.GetSurfaceIntegrationRule(transformation, output.rule);
-      }
-      else
-      {
-         rules.GetVolumeIntegrationRule(transformation, output.rule);
-      }
-      if (!output.GetNPoints())
-      {
-         output.Clear();
-         report.status = CutQuadratureReport::Status::NumericalFailure;
-         report.message = "Moment-rule construction encountered a "
-                          "numerical failure.";
-         report.moment_degree = order;
-         return report;
-      }
-      if (!HasNonzeroWeight(output.rule))
-      {
-         output.region = CutQuadrature::Region::Empty;
-      }
-      else if (constraint.sign != CutDomain::LevelSetSign::Zero &&
-               IsFullMomentVolume(constraint.level_set.get(),
-                                  constraint.sign, geometry))
-      {
-         output.region = CutQuadrature::Region::Full;
-      }
-      else
-      {
-         output.region = CutQuadrature::Region::Cut;
-      }
-      report.moment_degree = order;
-      return report;
-   }
-};
 #endif
 
 }
 
-std::unique_ptr<CutQuadratureBackend> CreateMomentCutQuadratureBackend()
+#ifdef MFEM_USE_LAPACK
+
+std::string MomentCutQuadratureGenerator::Name() const
+{
+   return "moment";
+}
+
+CutQuadratureReport MomentCutQuadratureGenerator::CheckSupportImpl(
+   Geometry::Type geometry, const CutDomain &domain, int order,
+   const IntegrationRule *fixed_points) const
+{
+   if (order == 0)
+   {
+      return MomentFailure(CutQuadratureReport::Status::Unsupported,
+                           "Requires positive order.");
+   }
+   if (geometry != Geometry::SEGMENT && geometry != Geometry::SQUARE &&
+       geometry != Geometry::CUBE)
+   {
+      return MomentFailure(CutQuadratureReport::Status::Unsupported,
+                           "Supports only segments / quads / hexes.");
+   }
+   if (domain.NumConstraints() > 1)
+   {
+      return MomentFailure(CutQuadratureReport::Status::Unsupported,
+                           "Supports only one level-set constraint.");
+   }
+   if (geometry == Geometry::CUBE &&
+       order + (domain.Codimension() ? 0 : 1) > 7)
+   {
+      return MomentFailure(CutQuadratureReport::Status::Unsupported,
+                           "Order exceeds the 3D basis limit.");
+   }
+   if (fixed_points)
+   {
+      if (!domain.NumConstraints() || domain.Codimension() ||
+          geometry == Geometry::SEGMENT)
+      {
+         return MomentFailure(CutQuadratureReport::Status::Unsupported,
+                              "Unsupported prescribed moment-fitting "
+                              "nodes.");
+      }
+      const int needed = SurfaceBasisSize(geometry, order + 1);
+      if (fixed_points->GetNPoints() < needed)
+      {
+         return MomentFailure(CutQuadratureReport::Status::Unsupported,
+                              "Too few prescribed moment-fitting nodes.");
+      }
+   }
+   return {};
+}
+
+CutQuadratureReport MomentCutQuadratureGenerator::GenerateImpl(
+   Geometry::Type geometry, const CutDomain &domain, int order,
+   CutQuadrature &output, const IntegrationRule *fixed_points) const
+{
+   CutQuadratureReport report;
+   if (!domain.NumConstraints())
+   {
+      output.rule = IntRules.Get(geometry, order);
+      output.region = CutQuadrature::Region::Full;
+      report.moment_degree = order;
+      return report;
+   }
+
+   const auto &constraint = domain.GetConstraint(0);
+   if (IsZeroAtSamples(constraint.level_set.get(), geometry))
+   {
+      report.moment_degree = order;
+      if (constraint.sign == CutDomain::LevelSetSign::Zero)
+      {
+         report.status = CutQuadratureReport::Status::DegenerateGeometry;
+         report.message = "Level set is zero at all reference samples.";
+         return report;
+      }
+      if (fixed_points)
+      {
+         output.rule = *fixed_points;
+         for (int index = 0; index < output.GetNPoints(); ++index)
+         {
+            output.rule.IntPoint(index).weight = 0.0;
+         }
+         // Assignment copies the prescribed rule's gathered weight cache.
+         output.rule.InvalidateWeights();
+      }
+      output.region = CutQuadrature::Region::Empty;
+      return report;
+   }
+   if (HasUnresolvedInteriorSign(constraint.level_set.get(), geometry))
+   {
+      report.status = CutQuadratureReport::Status::Unsupported;
+      report.message = "Moment fitting does not support an interface "
+                       "enclosed inside the reference element.";
+      report.moment_degree = order;
+      return report;
+   }
+
+   const real_t sign = constraint.sign == CutDomain::LevelSetSign::Negative ?
+                       -1.0 : 1.0;
+   Mesh mesh = ReferenceMesh(geometry);
+   IsoparametricTransformation transformation;
+   mesh.GetElementTransformation(0, &transformation);
+   MomentFittingIntRules rules(order, constraint.level_set.get(), sign,
+                               fixed_points);
+   if (constraint.sign == CutDomain::LevelSetSign::Zero)
+   {
+      rules.GetSurfaceIntegrationRule(transformation, output.rule);
+   }
+   else
+   {
+      rules.GetVolumeIntegrationRule(transformation, output.rule);
+   }
+   if (!output.GetNPoints())
+   {
+      report.status = CutQuadratureReport::Status::NumericalFailure;
+      report.message = "Moment-rule construction encountered a "
+                       "numerical failure.";
+      report.moment_degree = order;
+      return report;
+   }
+   if (!HasNonzeroWeight(output.rule))
+   {
+      output.region = CutQuadrature::Region::Empty;
+   }
+   else if (constraint.sign != CutDomain::LevelSetSign::Zero &&
+            IsFullMomentVolume(constraint.level_set.get(),
+                               constraint.sign, geometry))
+   {
+      output.region = CutQuadrature::Region::Full;
+   }
+   else
+   {
+      output.region = CutQuadrature::Region::Cut;
+   }
+   report.moment_degree = order;
+   return report;
+}
+#endif
+
+std::unique_ptr<CutQuadratureGenerator> CreateMomentCutQuadratureGenerator()
 {
 #ifdef MFEM_USE_LAPACK
-   return std::unique_ptr<CutQuadratureBackend>(new MomentBackend);
+   return std::unique_ptr<CutQuadratureGenerator>(
+             new MomentCutQuadratureGenerator);
 #else
    return nullptr;
 #endif

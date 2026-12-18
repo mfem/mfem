@@ -38,7 +38,7 @@ real_t MonomialMoment(const IntegrationRule &rule,
 }
 #endif
 
-class TestCutBackend : public CutQuadratureBackend
+class TestCutGenerator : public CutQuadratureGenerator
 {
 public:
    IntegrationRule rule;
@@ -48,17 +48,17 @@ public:
       return "test";
    }
 
-   CutQuadratureReport CheckSupport(Geometry::Type, const CutDomain &, int,
-                                    const IntegrationRule *) const override
+   CutQuadratureReport CheckSupportImpl(
+      Geometry::Type, const CutDomain &, int,
+      const IntegrationRule *) const override
    {
       return {};
    }
 
-   CutQuadratureReport Generate(Geometry::Type, const CutDomain &, int,
-                                CutQuadrature &output,
-                                const IntegrationRule *) const override
+   CutQuadratureReport GenerateImpl(
+      Geometry::Type, const CutDomain &, int, CutQuadrature &output,
+      const IntegrationRule *) const override
    {
-      output.Clear();
       if (status != CutQuadratureReport::Status::Success)
       {
          return {status, "test"};
@@ -303,25 +303,24 @@ TEST_CASE("Moment cut quadrature reproduces polynomial moments",
    PolynomialLevelSet level_set;
    level_set.Set(field, 0);
 
-   auto backend = CreateCutQuadratureBackend("moment");
-   REQUIRE(backend != nullptr);
-   CutQuadratureGenerator generator(*backend);
+   auto generator = CreateCutQuadratureGenerator("moment");
+   REQUIRE(generator != nullptr);
    CutQuadrature output;
-   auto report = generator.Generate(
+   auto report = generator->Generate(
                     Geometry::SEGMENT, CutDomain::Positive(level_set),
                     2, output);
    REQUIRE(report.Succeeded());
    REQUIRE(report.moment_degree == 2);
    REQUIRE(Measure(output.rule) == MFEM_Approx(0.55).margin(2e-12));
 
-   REQUIRE(generator.Generate(Geometry::SEGMENT,
-                              CutDomain::Negative(level_set), 2,
-                              output).Succeeded());
+   REQUIRE(generator->Generate(Geometry::SEGMENT,
+                               CutDomain::Negative(level_set), 2,
+                               output).Succeeded());
    REQUIRE(Measure(output.rule) == MFEM_Approx(0.45).margin(2e-12));
 
-   REQUIRE(generator.Generate(Geometry::SEGMENT,
-                              CutDomain::Surface(level_set), 2,
-                              output).Succeeded());
+   REQUIRE(generator->Generate(Geometry::SEGMENT,
+                               CutDomain::Surface(level_set), 2,
+                               output).Succeeded());
    REQUIRE(Measure(output.rule) == MFEM_Approx(1.0).margin(2e-12));
    REQUIRE(output.conormals(0)(0, 0) == MFEM_Approx(-1.0));
 
@@ -340,7 +339,7 @@ TEST_CASE("Moment cut quadrature reproduces polynomial moments",
       {
          const auto domain = surface ? CutDomain::Surface(plane) :
                              CutDomain::Positive(plane);
-         report = generator.Generate(geometry, domain, 1, output);
+         report = generator->Generate(geometry, domain, 1, output);
          INFO(report.message);
          REQUIRE(report.Succeeded());
          REQUIRE(report.moment_degree == 1);
@@ -371,8 +370,8 @@ TEST_CASE("Moment cut quadrature reproduces polynomial moments",
                }
          }
       }
-      REQUIRE(generator.Generate(geometry, CutDomain::Negative(plane), 1,
-                                 output).Succeeded());
+      REQUIRE(generator->Generate(geometry, CutDomain::Negative(plane), 1,
+                                  output).Succeeded());
       REQUIRE(Measure(output.rule) == MFEM_Approx(0.45).margin(2e-10));
    }
 
@@ -388,7 +387,7 @@ TEST_CASE("Moment cut quadrature reproduces polynomial moments",
    {
       const auto domain = surface ? CutDomain::Surface(y_plane) :
                           CutDomain::Positive(y_plane);
-      report = generator.Generate(Geometry::CUBE, domain, 1, output);
+      report = generator->Generate(Geometry::CUBE, domain, 1, output);
       INFO(report.message);
       REQUIRE(report.Succeeded());
       REQUIRE(MonomialMoment(output.rule, 0, 1) ==
@@ -399,9 +398,8 @@ TEST_CASE("Moment cut quadrature reproduces polynomial moments",
 TEST_CASE("Moment cut quadrature detects sampled zero level sets",
           "[CutQuadrature]")
 {
-   auto backend = CreateCutQuadratureBackend("moment");
-   REQUIRE(backend != nullptr);
-   CutQuadratureGenerator generator(*backend);
+   auto generator = CreateCutQuadratureGenerator("moment");
+   REQUIRE(generator != nullptr);
 
    for (int dimension : {1, 2, 3})
    {
@@ -425,7 +423,7 @@ TEST_CASE("Moment cut quadrature detects sampled zero level sets",
          CutDomain domain;
          domain.Add(zero, sign);
          const auto report =
-            generator.Generate(geometry, domain, 1, output);
+            generator->Generate(geometry, domain, 1, output);
          INFO(report.message);
          REQUIRE(report.Succeeded());
          REQUIRE(output.region == CutQuadrature::Region::Empty);
@@ -433,7 +431,7 @@ TEST_CASE("Moment cut quadrature detects sampled zero level sets",
       }
 
       const auto report =
-         generator.Generate(geometry, CutDomain::Surface(zero), 1, output);
+         generator->Generate(geometry, CutDomain::Surface(zero), 1, output);
       REQUIRE(report.status ==
               CutQuadratureReport::Status::DegenerateGeometry);
       REQUIRE(output.region == CutQuadrature::Region::Unknown);
@@ -455,18 +453,17 @@ TEST_CASE("Moment cut quadrature preserves prescribed volume nodes",
       gradient = 0.;
       gradient(0) = 1.;
    });
-   auto backend = CreateCutQuadratureBackend("moment");
-   REQUIRE(backend != nullptr);
-   CutQuadratureGenerator generator(*backend);
+   auto generator = CreateCutQuadratureGenerator("moment");
+   REQUIRE(generator != nullptr);
    const IntegrationRule &points = IntRules.Get(Geometry::SQUARE, 4);
    CutQuadrature output;
-   REQUIRE(generator.Generate(Geometry::SQUARE, CutDomain(), 1,
-                              output, &points).status ==
+   REQUIRE(generator->Generate(Geometry::SQUARE, CutDomain(), 1,
+                               output, &points).status ==
            CutQuadratureReport::Status::Unsupported);
    REQUIRE(output.GetNPoints() == 0);
-   REQUIRE(generator.Generate(Geometry::SQUARE,
-                              CutDomain::Positive(level_set), 1,
-                              output, &points).Succeeded());
+   REQUIRE(generator->Generate(Geometry::SQUARE,
+                               CutDomain::Positive(level_set), 1,
+                               output, &points).Succeeded());
    REQUIRE(output.GetNPoints() == points.GetNPoints());
    REQUIRE(Measure(output.rule) == MFEM_Approx(0.5).margin(2e-12));
    for (int index = 0; index < output.GetNPoints(); ++index)
@@ -485,8 +482,8 @@ TEST_CASE("Moment cut quadrature preserves prescribed volume nodes",
    {
       gradient = 0.;
    });
-   REQUIRE(generator.Generate(Geometry::SQUARE, CutDomain::Positive(full), 1,
-                              output, &points).Succeeded());
+   REQUIRE(generator->Generate(Geometry::SQUARE, CutDomain::Positive(full), 1,
+                               output, &points).Succeeded());
    REQUIRE(Measure(output.rule) == MFEM_Approx(1.0).margin(2e-12));
    for (int index = 0; index < output.GetNPoints(); ++index)
    {
@@ -499,10 +496,9 @@ TEST_CASE("Moment cut quadrature preserves prescribed volume nodes",
 TEST_CASE("Cut generator clears failures and supports simplex conormals",
           "[CutQuadrature]")
 {
-   TestCutBackend backend;
-   backend.rule.SetSize(1);
-   backend.rule.IntPoint(0).Set2w(0.25, 0.25, 1.0);
-   CutQuadratureGenerator generator(backend);
+   TestCutGenerator test_generator;
+   test_generator.rule.SetSize(1);
+   test_generator.rule.IntPoint(0).Set2w(0.25, 0.25, 1.0);
    FunctionLevelSet level_set(Geometry::TRIANGLE,
                               [](const IntegrationPoint &point)
    {
@@ -515,29 +511,30 @@ TEST_CASE("Cut generator clears failures and supports simplex conormals",
    });
    const auto domain = CutDomain::Surface(level_set);
    CutQuadrature output;
-   REQUIRE(generator.Generate(Geometry::TRIANGLE, domain, 2,
-                              output).Succeeded());
+   REQUIRE(test_generator.Generate(Geometry::TRIANGLE, domain, 2,
+                                   output).Succeeded());
    REQUIRE(output.conormals(0)(0, 0) == MFEM_Approx(1));
    REQUIRE(output.rule.GetWeights()[0] == 1.0);
-   REQUIRE(backend.rule.GetWeights()[0] == 1.0);
-   backend.rule.IntPoint(0).weight = 2.0;
-   REQUIRE(generator.Generate(Geometry::TRIANGLE, domain, 2,
-                              output).Succeeded());
+   REQUIRE(test_generator.rule.GetWeights()[0] == 1.0);
+   test_generator.rule.IntPoint(0).weight = 2.0;
+   REQUIRE(test_generator.Generate(Geometry::TRIANGLE, domain, 2,
+                                   output).Succeeded());
    REQUIRE(output.rule.GetWeights()[0] == 2.0);
 
-   backend.status = CutQuadratureReport::Status::NumericalFailure;
-   REQUIRE_FALSE(generator.Generate(Geometry::TRIANGLE, domain, 2,
-                                    output).Succeeded());
+   test_generator.status = CutQuadratureReport::Status::NumericalFailure;
+   REQUIRE_FALSE(test_generator.Generate(Geometry::TRIANGLE, domain, 2,
+                                         output).Succeeded());
    REQUIRE(output.GetNPoints() == 0);
    REQUIRE(output.geometry == Geometry::INVALID);
    REQUIRE(output.region == CutQuadrature::Region::Unknown);
-   backend.status = CutQuadratureReport::Status::Success;
-   backend.rule.IntPoint(0).x = 1.1;
-   REQUIRE_FALSE(generator.Generate(Geometry::TRIANGLE, domain, 2,
-                                    output).Succeeded());
-   backend.rule.IntPoint(0).x = std::numeric_limits<real_t>::quiet_NaN();
-   REQUIRE_FALSE(generator.Generate(Geometry::TRIANGLE, domain, 2,
-                                    output).Succeeded());
+   test_generator.status = CutQuadratureReport::Status::Success;
+   test_generator.rule.IntPoint(0).x = 1.1;
+   REQUIRE_FALSE(test_generator.Generate(Geometry::TRIANGLE, domain, 2,
+                                         output).Succeeded());
+   test_generator.rule.IntPoint(0).x =
+      std::numeric_limits<real_t>::quiet_NaN();
+   REQUIRE_FALSE(test_generator.Generate(Geometry::TRIANGLE, domain, 2,
+                                         output).Succeeded());
 }
 
 TEST_CASE("Cut mapping uses generalized Nanson scaling",
@@ -817,9 +814,8 @@ TEST_CASE("Cut mapping remains stable on sheared and embedded elements",
 #ifdef MFEM_USE_ALGOIM
 TEST_CASE("ALGOIM cut phases and planes on tensor cells", "[CutQuadrature]")
 {
-   auto backend = CreateCutQuadratureBackend("algoim-auto");
-   REQUIRE(backend != nullptr);
-   CutQuadratureGenerator generator(*backend);
+   auto generator = CreateCutQuadratureGenerator("algoim-auto");
+   REQUIRE(generator != nullptr);
    for (int dimension : {2, 3})
    {
       const auto geometry = dimension == 2 ? Geometry::SQUARE : Geometry::CUBE;
@@ -843,7 +839,7 @@ TEST_CASE("ALGOIM cut phases and planes on tensor cells", "[CutQuadrature]")
                (domain == 1 ? CutDomain::Negative(level_set) :
                 CutDomain::Surface(level_set));
             CutQuadrature output;
-            auto report = generator.Generate(geometry, cut_domain, 6, output);
+            auto report = generator->Generate(geometry, cut_domain, 6, output);
             INFO(report.message);
             REQUIRE(report.Succeeded());
             REQUIRE(output.rule.GetOrder() == 6);
@@ -904,9 +900,8 @@ TEST_CASE("ALGOIM integrates IntegratedGLL cut phases and interfaces",
                for (const auto &name : names)
                {
                   CAPTURE(dimension, degree, axis, project, name);
-                  auto backend = CreateCutQuadratureBackend(name);
-                  REQUIRE(backend != nullptr);
-                  CutQuadratureGenerator generator(*backend);
+                  auto generator = CreateCutQuadratureGenerator(name);
+                  REQUIRE(generator != nullptr);
                   real_t phases = 0;
                   for (int domain = 0; domain < 3; ++domain)
                   {
@@ -915,8 +910,8 @@ TEST_CASE("ALGOIM integrates IntegratedGLL cut phases and interfaces",
                         (domain == 1 ? CutDomain::Negative(level_set) :
                          CutDomain::Surface(level_set));
                      CutQuadrature output;
-                     auto report = generator.Generate(geometry, cut_domain,
-                                                      6, output);
+                     auto report = generator->Generate(geometry, cut_domain,
+                                                       6, output);
                      INFO(report.message);
                      REQUIRE(report.Succeeded());
                      const real_t exact = domain == 0 ? 0.63 :
@@ -950,8 +945,7 @@ TEST_CASE("ALGOIM integrates IntegratedGLL cut phases and interfaces",
 TEST_CASE("ALGOIM classifies constants and rejects unsupported requests",
           "[CutQuadrature]")
 {
-   auto backend = CreateCutQuadratureBackend("algoim-auto");
-   CutQuadratureGenerator generator(*backend);
+   auto generator = CreateCutQuadratureGenerator("algoim-auto");
    L2_FECollection collection(0, 2);
    const auto &element = *collection.FiniteElementForGeometry(Geometry::SQUARE);
    Vector values(1);
@@ -962,13 +956,13 @@ TEST_CASE("ALGOIM classifies constants and rejects unsupported requests",
       values = value;
       level_set.Set(element, values);
       const auto positive = CutDomain::Positive(level_set);
-      REQUIRE(generator.Generate(Geometry::SQUARE, positive, 2,
-                                 output).Succeeded());
+      REQUIRE(generator->Generate(Geometry::SQUARE, positive, 2,
+                                  output).Succeeded());
       REQUIRE(Measure(output.rule) == MFEM_Approx(value > 0 ? 1 : 0));
       REQUIRE(output.region == (value > 0 ? CutQuadrature::Region::Full :
                                 CutQuadrature::Region::Empty));
       const auto surface = CutDomain::Surface(level_set);
-      auto report = generator.Generate(Geometry::SQUARE, surface, 2, output);
+      auto report = generator->Generate(Geometry::SQUARE, surface, 2, output);
       REQUIRE(report.status ==
               (value == 0 ?
                CutQuadratureReport::Status::DegenerateGeometry :
@@ -976,24 +970,24 @@ TEST_CASE("ALGOIM classifies constants and rejects unsupported requests",
       REQUIRE(output.GetNPoints() == 0);
    }
    const auto positive = CutDomain::Positive(level_set);
-   REQUIRE(generator.Generate(Geometry::SQUARE, positive, -1, output).status ==
+   REQUIRE(generator->Generate(Geometry::SQUARE, positive, -1, output).status ==
            CutQuadratureReport::Status::InvalidInput);
-   REQUIRE(generator.Generate(Geometry::SQUARE, positive, 1000,
-                              output).status ==
+   REQUIRE(generator->Generate(Geometry::SQUARE, positive, 1000,
+                               output).status ==
            CutQuadratureReport::Status::Unsupported);
    IntegrationRule fixed(1);
    fixed.IntPoint(0).Set2(0.2, 0.3);
-   REQUIRE(generator.Generate(Geometry::SQUARE, positive, 4, output,
-                              &fixed).status ==
+   REQUIRE(generator->Generate(Geometry::SQUARE, positive, 4, output,
+                               &fixed).status ==
            CutQuadratureReport::Status::Unsupported);
-   REQUIRE(generator.Generate(Geometry::TRIANGLE, CutDomain(), 2,
-                              output).status ==
+   REQUIRE(generator->Generate(Geometry::TRIANGLE, CutDomain(), 2,
+                               output).status ==
            CutQuadratureReport::Status::Unsupported);
    REQUIRE(output.GetNPoints() == 0);
 #ifdef MFEM_USE_LAPACK
-   REQUIRE(CreateCutQuadratureBackend("moment") != nullptr);
+   REQUIRE(CreateCutQuadratureGenerator("moment") != nullptr);
 #else
-   REQUIRE(CreateCutQuadratureBackend("moment") == nullptr);
+   REQUIRE(CreateCutQuadratureGenerator("moment") == nullptr);
 #endif
 }
 
@@ -1005,8 +999,7 @@ TEST_CASE("ALGOIM curved interfaces converge", "[CutQuadrature]")
 #endif
    for (const auto &name : names)
    {
-      auto backend = CreateCutQuadratureBackend(name);
-      CutQuadratureGenerator generator(*backend);
+      auto generator = CreateCutQuadratureGenerator(name);
       for (int dimension : {2, 3})
       {
          INFO(name << ", dimension = " << dimension);
@@ -1036,8 +1029,8 @@ TEST_CASE("ALGOIM curved interfaces converge", "[CutQuadrature]")
                const auto domain = surface ? CutDomain::Surface(level_set) :
                                    CutDomain::Positive(level_set);
                CutQuadrature output;
-               auto report = generator.Generate(geometry, domain, order,
-                                                output);
+               auto report = generator->Generate(geometry, domain, order,
+                                                 output);
                INFO(report.message);
                REQUIRE(report.Succeeded());
                const real_t exact =
@@ -1089,16 +1082,16 @@ TEST_CASE("General ALGOIM integrates interval-capable analytic functions",
    algoim::Interval<2>::delta() = 0.123;
    for (const char *name : {"algoim-general"})
    {
-      auto backend = CreateCutQuadratureBackend(name);
-      REQUIRE(backend != nullptr);
-      CutQuadratureGenerator generator(*backend);
+      auto generator = CreateCutQuadratureGenerator(name);
+      REQUIRE(generator != nullptr);
       CutQuadrature output;
       real_t phases = 0;
       for (bool positive : {false, true})
       {
          const auto domain = positive ? CutDomain::Positive(level_set) :
                              CutDomain::Negative(level_set);
-         auto report = generator.Generate(Geometry::SQUARE, domain, 12, output);
+         auto report =
+            generator->Generate(Geometry::SQUARE, domain, 12, output);
          INFO(report.message);
          REQUIRE(report.Succeeded());
          const real_t expected = positive ? std::cos(1.0) : 1 - std::cos(1.0);
@@ -1108,8 +1101,8 @@ TEST_CASE("General ALGOIM integrates interval-capable analytic functions",
       }
       REQUIRE(phases == MFEM_Approx(1));
       const auto surface = CutDomain::Surface(level_set);
-      REQUIRE(generator.Generate(Geometry::SQUARE, surface, 12,
-                                 output).Succeeded());
+      REQUIRE(generator->Generate(Geometry::SQUARE, surface, 12,
+                                  output).Succeeded());
       real_t exact_surface = 0;
       const auto &line = IntRules.Get(Geometry::SEGMENT, 60);
       for (int index = 0; index < line.GetNPoints(); ++index)
@@ -1124,8 +1117,8 @@ TEST_CASE("General ALGOIM integrates interval-capable analytic functions",
          REQUIRE(std::abs(level_set.Eval(output.rule.IntPoint(index))) < 1e-12);
          REQUIRE(output.conormals(index)(1, 0) > 0);
       }
-      REQUIRE(generator.Generate(Geometry::SQUARE, surface, 20,
-                                 output).status ==
+      REQUIRE(generator->Generate(Geometry::SQUARE, surface, 20,
+                                  output).status ==
               CutQuadratureReport::Status::Unsupported);
       REQUIRE(output.GetNPoints() == 0);
       REQUIRE(algoim::Interval<2>::delta(1) == 0.123);
@@ -1137,9 +1130,9 @@ TEST_CASE("ALGOIM dispatch depends on configured capabilities and active "
           "inputs",
           "[CutQuadrature]")
 {
-   auto automatic = CreateCutQuadratureBackend("algoim-auto");
-   auto general = CreateCutQuadratureBackend("algoim-general");
-   auto polynomial = CreateCutQuadratureBackend("algoim-polynomial");
+   auto automatic = CreateCutQuadratureGenerator("algoim-auto");
+   auto general = CreateCutQuadratureGenerator("algoim-general");
+   auto polynomial = CreateCutQuadratureGenerator("algoim-polynomial");
    L2_FECollection collection(2, 2);
    PolynomialLevelSet level_set;
    Vector coefficients(9);
@@ -1207,18 +1200,17 @@ TEST_CASE("Cut backends integrate polynomial graphs",
             PolynomialLevelSet level_set;
             level_set.Project(coefficient, identity,
                               *collection.FiniteElementForGeometry(geometry));
-            auto backend = CreateCutQuadratureBackend(name);
-            CutQuadratureGenerator generator(*backend);
+            auto generator = CreateCutQuadratureGenerator(name);
             CutQuadrature output;
             const int order = name == "moment" ? 6 : 12;
-            auto report = generator.Generate(
+            auto report = generator->Generate(
                              geometry, CutDomain::Negative(level_set),
                              order, output);
             INFO(report.message);
             REQUIRE(report.Succeeded());
             REQUIRE(Measure(output.rule) ==
                     MFEM_Approx(1.0/3.0).margin(1e-8));
-            report = generator.Generate(
+            report = generator->Generate(
                         geometry, CutDomain::Surface(level_set),
                         order, output);
             INFO(report.message);
@@ -1254,8 +1246,8 @@ TEST_CASE("Polynomial ALGOIM simplifies equivalent sign constraints",
       PolynomialLevelSet first, second;
       first.Project(coefficient, identity, element);
       const real_t expected = dimension == 2 ? 0.405 : 0.1215;
-      auto backend = CreateCutQuadratureBackend("algoim-polynomial");
-      CutQuadratureGenerator generator(*backend);
+      auto generator =
+         CreateCutQuadratureGenerator("algoim-polynomial");
       for (real_t factor : {2., -2.})
       {
          Vector coefficients(first.GetDofs());
@@ -1269,7 +1261,7 @@ TEST_CASE("Polynomial ALGOIM simplifies equivalent sign constraints",
                                    CutDomain::LevelSetSign::Negative :
                                    CutDomain::LevelSetSign::Positive);
             CutQuadrature output;
-            auto report = generator.Generate(geometry, domain, 8, output);
+            auto report = generator->Generate(geometry, domain, 8, output);
             INFO(report.message);
             REQUIRE(report.Succeeded());
             REQUIRE(Measure(output.rule) ==
@@ -1315,12 +1307,11 @@ TEST_CASE("Polynomial ALGOIM keeps nearby sign constraints distinct",
    const real_t width = 1e-10;
    coefficients -= width;
    second.Set(element, coefficients);
-   auto backend = CreateCutQuadratureBackend("algoim-polynomial");
-   CutQuadratureGenerator generator(*backend);
+   auto generator = CreateCutQuadratureGenerator("algoim-polynomial");
    const auto domain = CutDomain::Positive(first).Add(
                           second, CutDomain::LevelSetSign::Negative);
    CutQuadrature output;
-   auto report = generator.Generate(Geometry::SQUARE, domain, 8, output);
+   auto report = generator->Generate(Geometry::SQUARE, domain, 8, output);
    INFO(report.message);
    REQUIRE(report.Succeeded());
    REQUIRE(output.region == CutQuadrature::Region::Cut);
@@ -1329,7 +1320,7 @@ TEST_CASE("Polynomial ALGOIM keeps nearby sign constraints distinct",
    coefficients += width;
    coefficients -= 1e-15;
    second.Set(element, coefficients);
-   report = generator.Generate(Geometry::SQUARE, domain, 8, output);
+   report = generator->Generate(Geometry::SQUARE, domain, 8, output);
    REQUIRE(report.status == CutQuadratureReport::Status::NumericalFailure);
    REQUIRE(output.region == CutQuadrature::Region::Unknown);
    REQUIRE(output.GetNPoints() == 0);
@@ -1355,12 +1346,11 @@ TEST_CASE("Polynomial ALGOIM rejects unresolved nearly proportional "
    Vector scaled(second.GetDofs());
    scaled *= 0.1;
    second.Set(second.GetFE(), scaled);
-   auto backend = CreateCutQuadratureBackend("algoim-polynomial");
-   CutQuadratureGenerator generator(*backend);
+   auto generator = CreateCutQuadratureGenerator("algoim-polynomial");
    const auto domain = CutDomain::Negative(first).Add(
                           second, CutDomain::LevelSetSign::Negative);
    CutQuadrature output;
-   auto report = generator.Generate(geometry, domain, 8, output);
+   auto report = generator->Generate(geometry, domain, 8, output);
    REQUIRE(report.status == CutQuadratureReport::Status::NumericalFailure);
    REQUIRE(report.message.find("Nearly proportional") != std::string::npos);
    REQUIRE(output.geometry == Geometry::INVALID);
@@ -1394,8 +1384,7 @@ TEST_CASE("Polynomial ALGOIM partitions two level sets and preserves moments",
       third.Set(second.GetFE(), second.GetDofs());
       for (const char *name : {"algoim-polynomial"})
       {
-         auto backend = CreateCutQuadratureBackend(name);
-         CutQuadratureGenerator generator(*backend);
+         auto generator = CreateCutQuadratureGenerator(name);
          for (bool reverse : {false, true})
          {
             real_t total = 0;
@@ -1418,7 +1407,8 @@ TEST_CASE("Polynomial ALGOIM partitions two level sets and preserves moments",
                      domain.Add(first, first_sign).Add(second, second_sign);
                   }
                   CutQuadrature output;
-                  auto report = generator.Generate(geometry, domain, 6, output);
+                  auto report =
+                     generator->Generate(geometry, domain, 6, output);
                   INFO(report.message);
                   REQUIRE(report.Succeeded());
                   const real_t measure =
@@ -1453,16 +1443,16 @@ TEST_CASE("Polynomial ALGOIM partitions two level sets and preserves moments",
          }
          auto domain = CutDomain::Surface(first).Add(
                           second, CutDomain::LevelSetSign::Zero);
-         REQUIRE(backend->CheckSupport(geometry, domain, 2).status ==
+         REQUIRE(generator->CheckSupport(geometry, domain, 2).status ==
                  CutQuadratureReport::Status::Unsupported);
          domain = CutDomain::Surface(first).Add(
                      second, CutDomain::LevelSetSign::Positive);
-         REQUIRE(backend->CheckSupport(geometry, domain, 2).status ==
+         REQUIRE(generator->CheckSupport(geometry, domain, 2).status ==
                  CutQuadratureReport::Status::Unsupported);
          domain = CutDomain::Positive(first)
                   .Add(second, CutDomain::LevelSetSign::Positive)
                   .Add(third, CutDomain::LevelSetSign::Positive);
-         REQUIRE(backend->CheckSupport(geometry, domain, 2).status ==
+         REQUIRE(generator->CheckSupport(geometry, domain, 2).status ==
                  CutQuadratureReport::Status::Unsupported);
       }
    }
@@ -1471,8 +1461,7 @@ TEST_CASE("Polynomial ALGOIM partitions two level sets and preserves moments",
 TEST_CASE("Polynomial ALGOIM intersects genuinely three-dimensional cuts",
           "[CutQuadrature]")
 {
-   auto backend = CreateCutQuadratureBackend("algoim-polynomial");
-   CutQuadratureGenerator generator(*backend);
+   auto generator = CreateCutQuadratureGenerator("algoim-polynomial");
    L2_FECollection collection(2, 3);
    const auto &element = *collection.FiniteElementForGeometry(Geometry::CUBE);
    IsoparametricTransformation identity;
@@ -1491,16 +1480,16 @@ TEST_CASE("Polynomial ALGOIM intersects genuinely three-dimensional cuts",
    const auto domain = CutDomain::Negative(first).Add(
                           second, CutDomain::LevelSetSign::Positive);
    CutQuadrature output;
-   auto report = generator.Generate(Geometry::CUBE, domain, 10, output);
+   auto report = generator->Generate(Geometry::CUBE, domain, 10, output);
    INFO(report.message);
    REQUIRE(report.Succeeded());
    REQUIRE(Measure(output.rule) == MFEM_Approx(5.0/36.0));
 }
 #endif
 #else
-TEST_CASE("Disabled cut backend remains discoverable as unavailable",
+TEST_CASE("Disabled cut generator remains discoverable as unavailable",
           "[CutQuadrature]")
 {
-   REQUIRE(CreateCutQuadratureBackend("algoim-auto") == nullptr);
+   REQUIRE(CreateCutQuadratureGenerator("algoim-auto") == nullptr);
 }
 #endif

@@ -2,10 +2,10 @@
 /** @file
     Single-element cut quadrature.
 
-    Level sets describe one reference element. Backends construct reference
-    rules; the generator supplies reference geometry data; a separate mapping
-    operation supplies physical geometric data. There are no batch methods,
-    mesh caches, version counters, or persistent level-set sources.
+    Level sets describe one reference element. Generators construct reference
+    rules and geometry data; a separate mapping operation supplies physical
+    geometric data. There are no batch methods, mesh caches, version counters,
+    or persistent level-set sources.
 
     This API replaces
     the legacy cut-rule API without compatibility wrappers or dependencies on
@@ -103,7 +103,7 @@ private:
 
     Both callbacks must be nonempty. There is no implicit finite-difference
     gradient. Real-valued callbacks do not satisfy ALGOIM's interval-arithmetic
-    contract; a backend without suitable support must return Unsupported. */
+    contract; a generator without suitable support must return Unsupported. */
 class FunctionLevelSet : public ReferenceLevelSet
 {
 public:
@@ -246,38 +246,62 @@ struct CutQuadrature
    void Clear();
 };
 
-/// Interface for cut-quadrature generation on a reference element.
-/// A backend retains no input references or element-dependent state.
-class CutQuadratureBackend
+/** @brief Generate cut quadrature on a reference element.
+
+    Concrete algorithms retain no input references or element-dependent state.
+    Each call validates its inputs and output, and evaluates reference
+    conormals at active manifold nodes. Prescribed layouts are never replaced
+    by full/empty shortcuts. Referenced level sets must be initialized and
+    defined on the supplied geometry. Concurrent calls require distinct
+    outputs and non-reentrant evaluation state. */
+class CutQuadratureGenerator
 {
 public:
-   virtual ~CutQuadratureBackend() = default;
+   virtual ~CutQuadratureGenerator() = default;
 
-   /// Return the backend name.
+   /// Return the generator name.
    virtual std::string Name() const = 0;
 
-   /// Check whether this backend supports the supplied input types, geometry,
+   /// Check whether this generator supports the supplied input types, geometry,
    /// polynomial spaces, order, constraints, and prescribed points. Success
    /// does not certify geometric regularity, convergence, or exactness.
-   virtual CutQuadratureReport CheckSupport(
+   CutQuadratureReport CheckSupport(
       Geometry::Type geometry, const CutDomain &domain, int order,
-      const IntegrationRule *fixed_points = nullptr) const = 0;
+      const IntegrationRule *fixed_points = nullptr) const;
 
    /// Generate the reference rule and region directly in @a output. This
-   /// method validates its inputs independently of CheckSupport.
+   /// method validates its inputs independently of CheckSupport. Non-null
+   /// @a fixed_points supplies borrowed coordinates for full-dimensional
+   /// weight fitting; its weights are ignored and it must not alias
+   /// @a output.rule.
    /// Weights may be signed. A prescribed point layout keeps its coordinates
    /// and order, using zero weights for an empty domain.
    /// On failure @a output is cleared.
-   virtual CutQuadratureReport Generate(
+   CutQuadratureReport Generate(
       Geometry::Type geometry, const CutDomain &domain, int order,
       CutQuadrature &output,
-      const IntegrationRule *fixed_points = nullptr) const = 0;
+      const IntegrationRule *fixed_points = nullptr) const;
+
+protected:
+   virtual CutQuadratureReport CheckSupportImpl(
+      Geometry::Type geometry, const CutDomain &domain, int order,
+      const IntegrationRule *fixed_points) const = 0;
+
+   virtual CutQuadratureReport GenerateImpl(
+      Geometry::Type geometry, const CutDomain &domain, int order,
+      CutQuadrature &output,
+      const IntegrationRule *fixed_points) const = 0;
+
+private:
+   CutQuadratureReport ValidateRequest(
+      Geometry::Type geometry, const CutDomain &domain, int order,
+      const IntegrationRule *fixed_points) const;
 };
 
-/// Construct a compiled-in backend by name.
-/// Returns nullptr if the name is unknown or the backend is unavailable.
-std::unique_ptr<CutQuadratureBackend>
-CreateCutQuadratureBackend(const std::string &name);
+/// Construct a compiled-in cut-quadrature generator by name.
+/// Returns nullptr if the name is unknown or the generator is unavailable.
+std::unique_ptr<CutQuadratureGenerator>
+CreateCutQuadratureGenerator(const std::string &name);
 
 /// Physical geometric data evaluated at cut-quadrature points.
 struct CutQuadratureMapping
@@ -325,38 +349,6 @@ CutQuadratureReport MapCutQuadrature(ElementTransformation &transformation,
                                      const CutQuadrature &reference,
                                      int requested_data,
                                      CutQuadratureMapping &output);
-
-/** @brief Single-element front end borrowing a backend, not a mesh or source.
-
-    The backend must outlive this object. Each call validates inputs, invokes
-    the backend, and evaluates reference conormals at active manifold nodes.
-    There are no full/empty shortcuts that replace a prescribed node layout.
-    Failures clear @a output. Every referenced level set must be initialized
-    when applicable and defined on the supplied reference geometry.
-
-    Concurrent calls require distinct outputs, transformations, and any
-    non-reentrant level-set/finite-element evaluation state. Const methods do
-    not by themselves guarantee that user callbacks or MFEM elements are safe
-    to share. The generator retains no per-element state. */
-class CutQuadratureGenerator
-{
-public:
-   explicit CutQuadratureGenerator(const CutQuadratureBackend &backend);
-   const CutQuadratureBackend &GetBackend() const { return backend; }
-
-   /// Generate a reference rule of nominal MFEM integration @a order; this is
-   /// not an exactness guarantee on curved domains.
-   /// Non-null @a fixed_points supplies borrowed coordinates for
-   /// full-dimensional weight fitting; its weights are ignored, and backends
-   /// may report this mode as unsupported.
-   CutQuadratureReport Generate(
-      Geometry::Type geometry,
-      const CutDomain &domain, int order, CutQuadrature &output,
-      const IntegrationRule *fixed_points = nullptr) const;
-
-private:
-   const CutQuadratureBackend &backend;
-};
 
 }
 

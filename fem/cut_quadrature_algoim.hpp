@@ -60,7 +60,8 @@ public:
    Interval EvalInterval(const IntervalVector &point) const override
    { return function(point); }
 
-   IntervalVector EvalIntervalGradient(const IntervalVector &point) const override
+   IntervalVector EvalIntervalGradient(
+      const IntervalVector &point) const override
    { return function.grad(point); }
 
 private:
@@ -75,6 +76,38 @@ private:
       if constexpr (Dimension == 3) { result(2) = point.z; }
       return result;
    }
+};
+
+/// Generate cut quadrature using ALGOIM.
+class AlgoimCutQuadratureGenerator : public CutQuadratureGenerator
+{
+public:
+   enum class Algorithm
+   {
+      Automatic,
+      General,
+      Polynomial
+   };
+
+   explicit AlgoimCutQuadratureGenerator(
+      Algorithm algorithm = Algorithm::Automatic);
+
+   std::string Name() const override;
+
+protected:
+   CutQuadratureReport CheckSupportImpl(
+      Geometry::Type geometry, const CutDomain &domain, int order,
+      const IntegrationRule *fixed_points) const override;
+
+   CutQuadratureReport GenerateImpl(
+      Geometry::Type geometry, const CutDomain &domain, int order,
+      CutQuadrature &output,
+      const IntegrationRule *fixed_points) const override;
+
+private:
+   Algorithm algorithm;
+
+   bool UsePolynomial(const CutDomain &domain) const;
 };
 
 }

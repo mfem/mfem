@@ -9,7 +9,7 @@
 
 namespace mfem
 {
-std::unique_ptr<CutQuadratureBackend> CreateMomentCutQuadratureBackend();
+std::unique_ptr<CutQuadratureGenerator> CreateMomentCutQuadratureGenerator();
 
 namespace
 {
@@ -402,15 +402,10 @@ void CutQuadratureMapping::Clear()
    measure_scaling.SetSize(0);
 }
 
-CutQuadratureGenerator::CutQuadratureGenerator(
-   const CutQuadratureBackend &implementation)
-   : backend(implementation) { }
-
-CutQuadratureReport CutQuadratureGenerator::Generate(
+CutQuadratureReport CutQuadratureGenerator::ValidateRequest(
    Geometry::Type geometry, const CutDomain &domain, int order,
-   CutQuadrature &output, const IntegrationRule *fixed_points) const
+   const IntegrationRule *fixed_points) const
 {
-   output.Clear();
    auto report = domain.Validate(geometry);
    if (!report.Succeeded())
    {
@@ -437,18 +432,49 @@ CutQuadratureReport CutQuadratureGenerator::Generate(
          }
       }
    }
-   report = backend.CheckSupport(geometry, domain, order, fixed_points);
+   return {};
+}
+
+CutQuadratureReport CutQuadratureGenerator::CheckSupport(
+   Geometry::Type geometry, const CutDomain &domain, int order,
+   const IntegrationRule *fixed_points) const
+{
+   auto report = ValidateRequest(geometry, domain, order, fixed_points);
    if (!report.Succeeded())
    {
       return report;
    }
-   report = backend.Generate(geometry, domain, order, output, fixed_points);
+   return CheckSupportImpl(geometry, domain, order, fixed_points);
+}
+
+CutQuadratureReport CutQuadratureGenerator::Generate(
+   Geometry::Type geometry, const CutDomain &domain, int order,
+   CutQuadrature &output, const IntegrationRule *fixed_points) const
+{
+   if (fixed_points == &output.rule)
+   {
+      output.Clear();
+      return Failure(CutQuadratureReport::Status::InvalidInput,
+                     "Prescribed nodes alias the output rule.");
+   }
+   output.Clear();
+   auto report = ValidateRequest(geometry, domain, order, fixed_points);
+   if (!report.Succeeded())
+   {
+      return report;
+   }
+   report = CheckSupportImpl(geometry, domain, order, fixed_points);
+   if (!report.Succeeded())
+   {
+      return report;
+   }
+   report = GenerateImpl(geometry, domain, order, output, fixed_points);
    if (!report.Succeeded())
    {
       output.Clear();
       return report;
    }
-   // Backends can replace point weights without changing the number of nodes.
+   // Algorithms can replace point weights without changing the node count.
    output.rule.InvalidateWeights();
 
    auto fail = [&](CutQuadratureReport::Status status, const char *message)
@@ -463,12 +489,12 @@ CutQuadratureReport CutQuadratureGenerator::Generate(
         domain.Codimension() > 0))
    {
       return fail(CutQuadratureReport::Status::NumericalFailure,
-                  "Invalid backend region.");
+                  "Invalid generated region.");
    }
    if (fixed_points && output.GetNPoints() != fixed_points->GetNPoints())
    {
       return fail(CutQuadratureReport::Status::NumericalFailure,
-                  "Backend changed prescribed nodes.");
+                  "Generated rule changed prescribed nodes.");
    }
    output.geometry = geometry;
    output.codimension = domain.Codimension();
@@ -693,10 +719,10 @@ CutQuadratureReport MapCutQuadrature(
 }
 
 #ifndef MFEM_USE_ALGOIM
-std::unique_ptr<CutQuadratureBackend> CreateCutQuadratureBackend(
+std::unique_ptr<CutQuadratureGenerator> CreateCutQuadratureGenerator(
    const std::string &name)
 {
-   return name == "moment" ? CreateMomentCutQuadratureBackend() : nullptr;
+   return name == "moment" ? CreateMomentCutQuadratureGenerator() : nullptr;
 }
 #endif
 }

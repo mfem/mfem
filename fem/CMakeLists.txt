@@ -253,6 +253,7 @@ set(HDRS
   intrules.hpp
   cut_quadrature.hpp
   cut_quadrature_algoim.hpp
+  cut_quadrature_moment.hpp
   kernel_dispatch.hpp
   kernel_reporter.hpp
   kernels.hpp

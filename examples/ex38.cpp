@@ -219,17 +219,18 @@ int main(int argc, char *argv[])
       return 1;
    }
 
-   auto backend = CreateCutQuadratureBackend(method ? "algoim-auto" : "moment");
-   if (!backend)
+   auto generator =
+      CreateCutQuadratureGenerator(method ? "algoim-auto" : "moment");
+   if (!generator)
    {
-      cerr << "The selected cut-quadrature backend is unavailable.\n";
+      cerr << "The selected cut-quadrature generator is unavailable.\n";
       return MFEM_SKIP_RETURN_VALUE;
    }
 
    const int dimension = Dimension(type);
    if (dimension == 1 && method == 1)
    {
-      MFEM_ABORT("The ALGOIM cut-quadrature backend does not support "
+      MFEM_ABORT("The ALGOIM cut-quadrature generator does not support "
                  "one-dimensional elements.");
    }
    Mesh mesh = dimension == 1 ? Mesh::MakeCartesian1D(4) :
@@ -257,21 +258,20 @@ int main(int argc, char *argv[])
    GridFunction field(&space);
    field.ProjectCoefficient(coefficient);
 
-   CutQuadratureGenerator generator(*backend);
    FunctionCoefficient integrand([type](const Vector &point)
    {
       return Integrand(type, point);
    });
    LinearForm surface(&space);
    surface.AddDomainIntegrator(new CutLFIntegrator(field, integrand,
-                                                   generator, order, true));
+                                                   *generator, order, true));
    surface.Assemble();
 
    LinearForm volume(&space);
    if (HasVolumeIntegral(type))
    {
       volume.AddDomainIntegrator(new CutLFIntegrator(field, integrand,
-                                                     generator, order, false));
+                                                     *generator, order, false));
       volume.Assemble();
    }
 
