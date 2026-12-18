@@ -681,9 +681,7 @@ int main(int argc, char *argv[])
 
    // Setup the system operator
 
-   Array<Coefficient*> coeffs;
-   MixedSystemOperator mixed_system_op(ess_flux_tdofs_list, &mixed_system, NULL,
-                                       NULL, NULL, coeffs,
+   MixedSystemOperator mixed_system_op(ess_flux_tdofs_list, &mixed_system, NULL, {},
                                        MixedSystemOperator::SolverType::Newton, false, true);
 
 #ifdef BRAGINSKII_IMEX
