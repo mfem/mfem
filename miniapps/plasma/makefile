@@ -60,19 +60,24 @@ $(SUBDIRS_TPRINT):
 
 # Rules for building the miniapps
 HDG_DEPS = $(SRC)../hdg/mixed_system_op
-HDG_MINIAPPS = braginskii_hdg
+HDG_MINIAPPS = braginskii_hdg scatter
 
 %: $(SRC)%.o $(MFEM_LIB_FILE) $(CONFIG_MK) | lib-common
 	$(MFEM_CXX) $(MFEM_LINK_FLAGS) -o $@ $@.o $(COMMON_LIB) $(MFEM_LIBS)
 
-$(HDG_MINIAPPS): $(HDG_MINIAPPS).o $(HDG_DEPS).o $(MFEM_LIB_FILE) $(CONFIG_MK)
-	$(MFEM_CXX) $(MFEM_LINK_FLAGS) -o $@ $@.o $(HDG_DEPS).o \
+$(HDG_MINIAPPS): %: %.o %_solver.o $(HDG_DEPS).o $(MFEM_LIB_FILE) $(CONFIG_MK)
+	$(MFEM_CXX) $(MFEM_LINK_FLAGS) -o $@ $@.o $@_solver.o $(HDG_DEPS).o \
 	  $(MFEM_LIBS)
 
 %.o: $(SRC)%.cpp $(CONFIG_MK)
 	$(MFEM_CXX) $(MFEM_FLAGS) -c $(<) -o $(@)
 
-$(HDG_MINIAPPS).o: $(HDG_MINIAPPS).cpp $(HDG_DEPS).hpp $(CONFIG_MK)
+$(addsuffix .o,$(HDG_MINIAPPS)): %.o: $(SRC)%.cpp $(SRC)%_solver.hpp \
+   $(HDG_DEPS).hpp $(CONFIG_MK)
+	$(MFEM_CXX) $(MFEM_FLAGS) -c $(<) -o $(@)
+
+$(addsuffix _solver.o,$(HDG_MINIAPPS)): %_solver.o: $(SRC)%_solver.cpp \
+   $(SRC)%_solver.hpp $(HDG_DEPS).hpp $(CONFIG_MK)
 	$(MFEM_CXX) $(MFEM_FLAGS) -c $(<) -o $(@)
 
 # Rules for compiling miniapp dependencies
