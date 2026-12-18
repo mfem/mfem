@@ -177,7 +177,7 @@ void ElementRestriction::TAddMultTranspose(const Vector& x, Vector& y) const
    auto d_indices = indices.Read();
    auto d_x = Reshape(x.Read(), nd, vd, ne);
    auto d_y = Reshape(ADD ? y.ReadWrite() : y.Write(), t?vd:ndofs, t?ndofs:vd);
-   constexpr int MAX_ROW = 8; // e.g. a vertex shared by 8 hexahedra
+   static constexpr int MAX_ROW = 8; // e.g. a vertex shared by 8 hexahedra
    // The batched path below is a GPU optimization: on the CPU (including
    // OpenMP) it does MAX_ROW index and value loads per dof regardless of the
    // row length, which is more work than the general loop, so the CPU
