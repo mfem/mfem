@@ -560,4 +560,12 @@ target_link_libraries(debug_device_tests mfem)
 add_dependencies(debug_device_tests copy_miniapps_multidomain_data)
 add_dependencies(debug_device_tests copy_miniapps_nurbs_data)
 add_dependencies(${MFEM_ALL_TESTS_TARGET_NAME} debug_device_tests)
-add_test(NAME debug_device_tests COMMAND debug_device_tests)
+if (MFEM_USE_MPI)
+  # debug_device_tests calls Mpi::Init(), so run it with the MPI launcher
+  add_test(NAME debug_device_tests
+           COMMAND ${MPIEXEC} ${MPIEXEC_NUMPROC_FLAG} 1
+           ${MPIEXEC_PREFLAGS} $<TARGET_FILE:debug_device_tests>
+           ${MPIEXEC_POSTFLAGS})
+else()
+  add_test(NAME debug_device_tests COMMAND debug_device_tests)
+endif()
