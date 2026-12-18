@@ -122,8 +122,6 @@ enum class discret_type
    LDG,
 };
 
-prob_type prob;
-
 real_t exact_u(const Vector & X);
 void exact_gradu(const Vector & X, Vector &gradu);
 real_t exact_laplacian_u(const Vector & X);
@@ -251,7 +249,7 @@ int main(int argc, char *argv[])
    args.PrintOptions(std::cout);
 
    if (iprob > 1) { iprob = 1; }
-   prob = (prob_type)iprob;
+   prob_type prob = (prob_type)iprob;
 
    discret_type disc = (discret_type) idisc;
    Problem problem = (Problem)iproblem;
@@ -265,7 +263,7 @@ int main(int argc, char *argv[])
    Mesh mesh;
    if (pars.nx <= 0)
    {
-      mesh = std::move(Mesh(mesh_file, 1, 1));
+      mesh = Mesh(mesh_file, 1, 1);
 
       Vector x_min(2), x_max(2);
       mesh.GetBoundingBox(x_min, x_max);
@@ -276,9 +274,9 @@ int main(int argc, char *argv[])
    }
    else
    {
-      mesh = std::move(Mesh::MakeCartesian2D(pars.nx, pars.ny,
-                                             Element::QUADRILATERAL, false,
-                                             pars.sx, pars.sy));
+      mesh = Mesh::MakeCartesian2D(pars.nx, pars.ny,
+                                   Element::QUADRILATERAL, false,
+                                   pars.sx, pars.sy);
    }
    const int dim = mesh.Dimension();
    MFEM_VERIFY(dim > 1, "Dimension = 1 is not supported in this example");
@@ -611,15 +609,15 @@ int main(int argc, char *argv[])
       }
 
       OperatorPtr Ah;
-      Vector X,B;
+      Vector X, RHS;
 
       if (a_dpg)
       {
-         a_dpg->FormLinearSystem(ess_tdof_list,x,Ah,X,B);
+         a_dpg->FormLinearSystem(ess_tdof_list, x, Ah, X, RHS);
       }
       else
       {
-         a_mixed_system->FormLinearSystem(ess_tdof_list, x, Ah, X, B);
+         a_mixed_system->FormLinearSystem(ess_tdof_list, x, Ah, X, RHS);
       }
 
       // Construct preconditioners
@@ -709,7 +707,7 @@ int main(int argc, char *argv[])
       chrono_mult.Clear();
       chrono_mult.Start();
 
-      solver->Mult(B, X);
+      solver->Mult(RHS, X);
 
       chrono_mult.Stop();
 

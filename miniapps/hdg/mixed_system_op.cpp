@@ -1152,7 +1152,8 @@ MixedSystemOperator::SolutionController::SolutionController(
    MixedSystemForm &mixed_system_, BlockVector &x_, const BlockVector &rhs_,
    Type type_,
    real_t rtol_)
-   : mixed_system(mixed_system_), x(x_), rhs(rhs_), type(type_), rtol(rtol_)
+   : mixed_system(mixed_system_), mixed_x(x_), mixed_rhs(rhs_), type(type_),
+     rtol(rtol_)
 {
    switch (type)
    {
@@ -1167,16 +1168,16 @@ MixedSystemOperator::SolutionController::SolutionController(
    }
 }
 
-bool MixedSystemOperator::SolutionController::CheckSolution(const Vector &x,
-                                                            const Vector &y) const
+bool MixedSystemOperator::SolutionController::CheckSolution(const Vector &x_,
+                                                            const Vector &y_) const
 {
    real_t vals[2];
    real_t &diff = vals[0], &sum = vals[1];
 
-   for (int i = 0; i < x.Size(); i++)
+   for (int i = 0; i < x_.Size(); i++)
    {
-      const real_t dx = x(i) - y(i);
-      const real_t avg = (x(i) + y(i)) / 2.;
+      const real_t dx = x_(i) - y_(i);
+      const real_t avg = (x_(i) + y_(i)) / 2.;
       diff += dx*dx;
       sum += avg*avg;
    }
@@ -1191,9 +1192,9 @@ void MixedSystemOperator::SolutionController::MonitorSolution(
 {
    if (type == Type::Native || converged) { return; }
 
-   mixed_system.RecoverFEMSolution(X, rhs, x);
+   mixed_system.RecoverFEMSolution(X, mixed_rhs, mixed_x);
 
-   Vector &sol = x.GetBlock((type == Type::Flux)?(0):(1));
+   Vector &sol = mixed_x.GetBlock((type == Type::Flux)?(0):(1));
 
    if (it > it_prev)
    {
@@ -1224,9 +1225,9 @@ void MixedSystemOperator::ParSolutionController::MonitorSolution(
 {
    if (type == Type::Native || converged) { return; }
 
-   mixed_system.RecoverFEMSolution(X, rhs, x);
+   mixed_system.RecoverFEMSolution(X, mixed_rhs, mixed_x);
 
-   Vector &sol_x = x.GetBlock((type == Type::Flux)?(0):(1));
+   Vector &sol_x = mixed_x.GetBlock((type == Type::Flux)?(0):(1));
    ParFiniteElementSpace *fes = (type == Type::Flux)?
                                 (pmixed_system.ParFluxFESpace()):
                                 (pmixed_system.ParPotentialFESpace());

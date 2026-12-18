@@ -164,8 +164,8 @@ public:
 
    protected:
       MixedSystemForm &mixed_system;
-      BlockVector &x;
-      const BlockVector &rhs;
+      BlockVector &mixed_x;
+      const BlockVector &mixed_rhs;
       Type type;
       real_t rtol;
       int it_prev{};

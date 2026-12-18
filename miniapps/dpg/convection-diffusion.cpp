@@ -618,15 +618,15 @@ int main(int argc, char *argv[])
       }
 
       OperatorPtr Ah;
-      Vector X,B;
+      Vector X, RHS;
 
       if (a_dpg)
       {
-         a_dpg->FormLinearSystem(ess_tdof_list,x,Ah,X,B);
+         a_dpg->FormLinearSystem(ess_tdof_list, x, Ah, X, RHS);
       }
       else
       {
-         a_mixed_system->FormLinearSystem(ess_tdof_list, x, Ah, X, B);
+         a_mixed_system->FormLinearSystem(ess_tdof_list, x, Ah, X, RHS);
       }
 
       // Construct preconditioners
@@ -704,7 +704,7 @@ int main(int argc, char *argv[])
       chrono_mult.Clear();
       chrono_mult.Start();
 
-      solver->Mult(B, X);
+      solver->Mult(RHS, X);
 
       chrono_mult.Stop();
 
