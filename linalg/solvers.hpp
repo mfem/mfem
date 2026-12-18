@@ -641,7 +641,18 @@ public:
    { IterativeSolver::SetOperator(op); UpdateVectors(); }
 
    /** @brief Iterative solution of the linear system using the Conjugate
-       Gradient method. */
+       Gradient method.
+
+       During the iteration, the `norm` argument to
+       IterativeSolverController::MonitorResidual() and
+       IterativeSolverController::MonitorSolution() is the residual inner
+       product `(r, B r)`, where `r` is the residual and `B` is the
+       preconditioner (the identity if none is set). The final call made on
+       exit from the iteration loop receives the square root of the last inner
+       product, which is NaN if that inner product is negative. On early
+       returns before the loop, the final call receives the unrooted initial
+       inner product instead; this includes the case of a negative initial
+       inner product with an indefinite preconditioner. */
    void Mult(const Vector &b, Vector &x) const override;
 };
 
