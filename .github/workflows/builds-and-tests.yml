@@ -91,8 +91,9 @@ jobs:
           - os: windows-latest
             target: opt
             mpi: par
-            config-opts: "-DBUILD_SHARED_LIBS=ON"
-            # config-opts: '-DBUILD_SHARED_LIBS=ON -G "Ninja Multi-Config"'
+            # Static builds avoid MSVC's import-library member limit.
+            config-opts: "-DBUILD_SHARED_LIBS=OFF"
+            # config-opts: '-DBUILD_SHARED_LIBS=OFF -G "Ninja Multi-Config"'
           - os: ubuntu-latest
             target: opt
             codecov: NO

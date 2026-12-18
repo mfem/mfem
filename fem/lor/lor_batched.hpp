@@ -58,7 +58,8 @@ public:
    /// Construct the batched assembly object corresponding to @a fes_ho_.
    BatchedLORAssembly(FiniteElementSpace &fes_ho_);
 
-   /// Returns true if the form @a a supports batched assembly, false otherwise.
+   /// @brief Return whether @a a supports batched assembly and a kernel is
+   /// registered for its finite element family, dimension, and order.
    static bool FormIsSupported(BilinearForm &a);
 
    /// @brief Assemble the given form as a matrix and place the result in @a A.

@@ -9,7 +9,8 @@
 // terms of the BSD-3 license. We welcome feedback and contributions, see file
 // CONTRIBUTING.md for details.
 
-#include "lor_batched.hpp"
+#include "lor_batched_kernels.hpp"
+#include "../kernel_dispatch.hpp"
 #include "../../fem/quadinterpolator.hpp"
 #include "../../general/forall.hpp"
 #include <climits>
@@ -48,30 +49,44 @@ bool HasIntegrators(BilinearForm &a)
    return false;
 }
 
+template <typename LOR_KERNEL>
+static bool HasLORKernel(const FiniteElementSpace &fes)
+{
+   const auto &kernels = internal::BatchedLORAssemblyKernels<LOR_KERNEL>::Get();
+   const auto &table = kernels.GetDispatchTable();
+   const int dim = fes.GetMesh()->Dimension();
+   const int order = fes.GetMaxElementOrder();
+   if (table.find(std::make_tuple(dim, order)) != table.end()) { return true; }
+   KernelReporter::ReportFallback(kernels.kernel_name, dim, order);
+   return false;
+}
+
 bool BatchedLORAssembly::FormIsSupported(BilinearForm &a)
 {
    const FiniteElementCollection *fec = a.FESpace()->FEColl();
-   // Batched LOR kernels are instantiated only up to order 5. Higher-order
-   // spaces are handled by the (order-independent) legacy assembly path in
-   // LORBase::LegacyAssembleSystem, so functionality is preserved while the
-   // CUDA compilation time is kept bounded.
-   if (a.FESpace()->GetMaxElementOrder() > 5) { return false; }
 
    // Batched LOR requires all tensor elements
    if (!UsesTensorBasis(*a.FESpace())) { return false; }
 
-   if (dynamic_cast<const H1_FECollection*>(fec) ||
-       dynamic_cast<const DG_FECollection*>(fec))
+   if (dynamic_cast<const DG_FECollection*>(fec))
    {
-      return HasIntegrators<DiffusionIntegrator, MassIntegrator>(a);
+      return HasIntegrators<DiffusionIntegrator, MassIntegrator>(a) &&
+             HasLORKernel<BatchedLOR_DG>(*a.FESpace());
+   }
+   else if (dynamic_cast<const H1_FECollection*>(fec))
+   {
+      return HasIntegrators<DiffusionIntegrator, MassIntegrator>(a) &&
+             HasLORKernel<BatchedLOR_H1>(*a.FESpace());
    }
    else if (dynamic_cast<const ND_FECollection*>(fec))
    {
-      return HasIntegrators<CurlCurlIntegrator, VectorFEMassIntegrator>(a);
+      return HasIntegrators<CurlCurlIntegrator, VectorFEMassIntegrator>(a) &&
+             HasLORKernel<BatchedLOR_ND>(*a.FESpace());
    }
    else if (dynamic_cast<const RT_FECollection*>(fec))
    {
-      return HasIntegrators<DivDivIntegrator, VectorFEMassIntegrator>(a);
+      return HasIntegrators<DivDivIntegrator, VectorFEMassIntegrator>(a) &&
+             HasLORKernel<BatchedLOR_RT>(*a.FESpace());
    }
    return false;
 }
@@ -565,36 +580,6 @@ void BatchedLORAssembly::SparseIJToCSR(OperatorHandle &A) const
    FillJAndData(*A_mat);
 }
 
-template <int ORDER, int SDIM, typename LOR_KERNEL>
-static void Assemble_(LOR_KERNEL &kernel, int dim)
-{
-   if (dim == 2) { kernel.template Assemble2D<ORDER,SDIM>(); }
-   else if (dim == 3) { kernel.template Assemble3D<ORDER>(); }
-   else { MFEM_ABORT("Unsupported dimension"); }
-}
-
-template <int ORDER, typename LOR_KERNEL>
-static void Assemble_(LOR_KERNEL &kernel, int dim, int sdim)
-{
-   if (sdim == 2) { Assemble_<ORDER,2>(kernel, dim); }
-   else if (sdim == 3) { Assemble_<ORDER,3>(kernel, dim); }
-   else { MFEM_ABORT("Unsupported space dimension."); }
-}
-
-template <typename LOR_KERNEL>
-static void Assemble_(LOR_KERNEL &kernel, int dim, int sdim, int order)
-{
-   switch (order)
-   {
-      case 1: Assemble_<1>(kernel, dim, sdim); break;
-      case 2: Assemble_<2>(kernel, dim, sdim); break;
-      case 3: Assemble_<3>(kernel, dim, sdim); break;
-      case 4: Assemble_<4>(kernel, dim, sdim); break;
-      case 5: Assemble_<5>(kernel, dim, sdim); break;
-      default: MFEM_ABORT("No kernel order " << order << "!");
-   }
-}
-
 template <typename LOR_KERNEL>
 void BatchedLORAssembly::AssemblyKernel(BilinearForm &a)
 {
@@ -604,7 +589,8 @@ void BatchedLORAssembly::AssemblyKernel(BilinearForm &a)
    const int sdim = fes_ho.GetMesh()->SpaceDimension();
    const int order = fes_ho.GetMaxElementOrder();
 
-   Assemble_(kernel, dim, sdim, order);
+   internal::BatchedLORAssemblyKernels<LOR_KERNEL>::Get().Run(
+      dim, order, kernel, sdim);
 }
 
 void BatchedLORAssembly::AssembleWithoutBC(BilinearForm &a, OperatorHandle &A)

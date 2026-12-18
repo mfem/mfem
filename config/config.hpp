@@ -120,10 +120,9 @@ constexpr real_t operator""_r(unsigned long long v)
 // all such variables with MFEM_EXPORT, one can mark the class with MFEM_EXPORT,
 // e.g.:
 //    class MFEM_EXPORT MemoryManager ...
-// Note: MFEM's GitHub CI includes a shared MSVC build that will fail if a
-// variable that needs MFEM_EXPORT does not have it. However, builds with
-// optional external libraries are not tested and may require separate checks to
-// determine the necessity of MFEM_EXPORT.
+// Note: shared MSVC builds will fail if a variable that needs MFEM_EXPORT does
+// not have it. However, builds with optional external libraries are not tested
+// and may require separate checks to determine the necessity of MFEM_EXPORT.
 #if defined(_MSC_VER) && defined(MFEM_SHARED_BUILD)
 #ifdef mfem_EXPORTS
 #define MFEM_EXPORT __declspec(dllexport)

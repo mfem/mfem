@@ -758,6 +758,12 @@ if (MINGW)
 endif()
 if (MSVC)
   target_compile_options(mfem PUBLIC "/wd4819")
+  # Template-heavy kernels can exceed the default COFF section limit.
+  target_compile_options(mfem PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:/bigobj>")
+  if (MFEM_CUDA_COMPILER_IS_NVCC)
+    target_compile_options(mfem PUBLIC
+      "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>")
+  endif()
 endif()
 message(STATUS "TPL_INCLUDE_DIRS = ${TPL_INCLUDE_DIRS}")
 target_include_directories(mfem
