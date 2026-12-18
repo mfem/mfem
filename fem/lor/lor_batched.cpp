@@ -622,32 +622,39 @@ void BatchedLORAssembly::AssembleWithoutBC(BilinearForm &a, OperatorHandle &A)
          AssemblyKernel<BatchedLOR_DG>(a);
       }
       SparseIJToCSR_DG(A);
-      return;
+   }
+   else
+   {
+      if (dynamic_cast<const H1_FECollection*>(fec))
+      {
+         if (HasIntegrators<DiffusionIntegrator, MassIntegrator>(a))
+         {
+            AssemblyKernel<BatchedLOR_H1>(a);
+         }
+      }
+      else if (dynamic_cast<const ND_FECollection*>(fec))
+      {
+         if (HasIntegrators<CurlCurlIntegrator, VectorFEMassIntegrator>(a))
+         {
+            AssemblyKernel<BatchedLOR_ND>(a);
+         }
+      }
+      else if (dynamic_cast<const RT_FECollection*>(fec))
+      {
+         if (HasIntegrators<DivDivIntegrator, VectorFEMassIntegrator>(a))
+         {
+            AssemblyKernel<BatchedLOR_RT>(a);
+         }
+      }
+
+      SparseIJToCSR(A);
    }
 
-   if (dynamic_cast<const H1_FECollection*>(fec))
-   {
-      if (HasIntegrators<DiffusionIntegrator, MassIntegrator>(a))
-      {
-         AssemblyKernel<BatchedLOR_H1>(a);
-      }
-   }
-   else if (dynamic_cast<const ND_FECollection*>(fec))
-   {
-      if (HasIntegrators<CurlCurlIntegrator, VectorFEMassIntegrator>(a))
-      {
-         AssemblyKernel<BatchedLOR_ND>(a);
-      }
-   }
-   else if (dynamic_cast<const RT_FECollection*>(fec))
-   {
-      if (HasIntegrators<DivDivIntegrator, VectorFEMassIntegrator>(a))
-      {
-         AssemblyKernel<BatchedLOR_RT>(a);
-      }
-   }
-
-   SparseIJToCSR(A);
+   // The elementwise matrices are only needed to form the local CSR matrix.
+   // Release them before the (parallel) RAP to reduce peak memory usage. They
+   // are reallocated if this object is used to assemble again.
+   sparse_ij.Destroy();
+   sparse_mapping.DeleteAll();
 }
 
 #ifdef MFEM_USE_MPI

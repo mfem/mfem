@@ -343,6 +343,12 @@ static void TestBatchedLOR_DG(Mesh &mesh, int order)
    SparseMatrix &A2 = a_lor.SpMat();
 
    TestSameMatrices(A1, A2);
+
+   // Reuse the cached batched assembler to check that its assembly buffers are
+   // reallocated after being released.
+   SparseMatrix A1_copy = lor.GetAssembledMatrix(); // deep copy
+   lor.AssembleSystem(a, ess_dofs);
+   TestSameMatrices(A1_copy, lor.GetAssembledMatrix());
 }
 
 TEST_CASE("LOR Batched DG Orientation", "[LOR][BatchedLOR][CUDA]")

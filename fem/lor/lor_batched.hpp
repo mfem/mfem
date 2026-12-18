@@ -42,7 +42,9 @@ protected:
    ///
    /// This is interpreted to have shape (nnz_per_row, ndof_per_el, nel_ho). For
    /// index (i, j, k), this represents row @a j of the @a kth element matrix.
-   /// The column index is given by sparse_mapping(i, j).
+   /// The column index is given by sparse_mapping(i, j). This buffer is
+   /// released once the CSR matrix has been formed and is reallocated by a
+   /// subsequent call to Assemble().
    Vector sparse_ij;
 
    /// @brief The sparsity pattern of the element matrices.
@@ -51,7 +53,8 @@ protected:
    /// ndof_per_el). For local DOF index @a j, sparse_mapping(i, j) is the
    /// column index of the @a ith nonzero in the @a jth row. If the index is
    /// negative, that entry should be skipped (there is no corresponding
-   /// nonzero).
+   /// nonzero). This buffer is released once the CSR matrix has been formed
+   /// and is reallocated by a subsequent call to Assemble().
    Array<int> sparse_mapping;
 
 public:
