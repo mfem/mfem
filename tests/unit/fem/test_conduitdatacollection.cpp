@@ -467,7 +467,7 @@ TEST_CASE("ConduitDataCollectionParMeshRoundTrip",
    CAPTURE(Mpi::WorldSize(), Mpi::WorldRank());
 
    Mesh serial_mesh = Mesh::MakeCartesian2D(8, 8, Element::QUADRILATERAL,
-                                            true, 1.0, 1.0);
+      true, 1.0, 1.0);
    SetBoundaryAttributes(serial_mesh, 1.0, 1.0);
 
    Array<int> partitioning;
@@ -481,7 +481,7 @@ TEST_CASE("ConduitDataCollectionParMeshRoundTrip",
 
    std::unique_ptr<Mesh> roundtrip_base(
       ConduitDataCollection::BlueprintMeshToMesh(MPI_COMM_WORLD,
-                                                 n_mesh, "main", false));
+            n_mesh, "main", false));
    ParMesh *roundtrip = dynamic_cast<ParMesh *>(roundtrip_base.get());
    REQUIRE(roundtrip != nullptr);
    roundtrip->SetPrintShared(false);
@@ -519,16 +519,16 @@ TEST_CASE("ConduitDataCollectionParMeshRoundTrip",
    REQUIRE(original_shared_faces == roundtrip_shared_faces);
 
    const std::string original_vertex_comm = CheckSharedVertexCommunication(
-                                               original);
+         original);
    const std::string roundtrip_vertex_comm = CheckSharedVertexCommunication(
-                                                *roundtrip);
+         *roundtrip);
    INFO("original shared-vertex summary: " << original_vertex_comm);
    INFO("roundtrip shared-vertex summary: " << roundtrip_vertex_comm);
    REQUIRE(original_vertex_comm == roundtrip_vertex_comm);
 
    const std::string original_edge_comm = CheckSharedEdgeCommunication(original);
    const std::string roundtrip_edge_comm = CheckSharedEdgeCommunication(
-                                              *roundtrip);
+         *roundtrip);
    INFO("original shared-edge summary: " << original_edge_comm);
    INFO("roundtrip shared-edge summary: " << roundtrip_edge_comm);
    REQUIRE(original_edge_comm == roundtrip_edge_comm);
@@ -626,12 +626,13 @@ domain00001:
    conduit::Node n_root;
    n_root.parse(mesh_yaml, "yaml");
 
-   const char *domain_name = (Mpi::WorldRank() == 0) ? "domain00000" : "domain00001";
+   const char *domain_name = (Mpi::WorldRank() == 0) ? "domain00000" :
+                             "domain00001";
    std::unique_ptr<Mesh> imported(
       ConduitDataCollection::BlueprintMeshToMesh(MPI_COMM_WORLD,
-                                                 n_root[domain_name],
-                                                 "mesh",
-                                                 false));
+            n_root[domain_name],
+            "mesh",
+            false));
    ParMesh *pmesh = dynamic_cast<ParMesh *>(imported.get());
    REQUIRE(pmesh != nullptr);
 
@@ -713,12 +714,13 @@ domain00001:
    conduit::Node n_root;
    n_root.parse(mesh_yaml, "yaml");
 
-   const char *domain_name = (Mpi::WorldRank() == 0) ? "domain00000" : "domain00001";
+   const char *domain_name = (Mpi::WorldRank() == 0) ? "domain00000" :
+                             "domain00001";
    std::unique_ptr<Mesh> imported(
       ConduitDataCollection::BlueprintMeshToMesh(MPI_COMM_WORLD,
-                                                 n_root[domain_name],
-                                                 "mesh",
-                                                 false));
+            n_root[domain_name],
+            "mesh",
+            false));
    ParMesh *pmesh = dynamic_cast<ParMesh *>(imported.get());
    REQUIRE(pmesh != nullptr);
 
@@ -803,12 +805,13 @@ domain00001:
    conduit::Node n_root;
    n_root.parse(mesh_yaml, "yaml");
 
-   const char *domain_name = (Mpi::WorldRank() == 0) ? "domain00000" : "domain00001";
+   const char *domain_name = (Mpi::WorldRank() == 0) ? "domain00000" :
+                             "domain00001";
    std::unique_ptr<Mesh> imported(
       ConduitDataCollection::BlueprintMeshToMesh(MPI_COMM_WORLD,
-                                                 n_root[domain_name],
-                                                 "mesh",
-                                                 false));
+            n_root[domain_name],
+            "mesh",
+            false));
    ParMesh *pmesh = dynamic_cast<ParMesh *>(imported.get());
    REQUIRE(pmesh != nullptr);
 
@@ -832,7 +835,7 @@ TEST_CASE("ConduitDataCollectionAdjsetMultiNeighborSharedEdges",
    }
 
    Mesh serial_mesh = Mesh::MakeCartesian3D(4, 4, 2, Element::HEXAHEDRON,
-                                            1.0, 1.0, 1.0);
+      1.0, 1.0, 1.0);
 
    int dims[3] = { 2, 2, 1 };
    int *raw_partitioning = serial_mesh.CartesianPartitioning(dims);
@@ -851,9 +854,9 @@ TEST_CASE("ConduitDataCollectionAdjsetMultiNeighborSharedEdges",
 
    std::unique_ptr<Mesh> roundtrip_base(
       ConduitDataCollection::BlueprintMeshToMesh(MPI_COMM_WORLD,
-                                                 n_mesh,
-                                                 "main",
-                                                 false));
+            n_mesh,
+            "main",
+            false));
    ParMesh *roundtrip = dynamic_cast<ParMesh *>(roundtrip_base.get());
    REQUIRE(roundtrip != nullptr);
    roundtrip->SetPrintShared(false);
