@@ -280,7 +280,7 @@ public:
    void EvalP(const DenseMatrix &Jpt, DenseMatrix &P) const override {P=0.0;}
 
    void AssembleH(const DenseMatrix &Jpt, const DenseMatrix &DS,
-                  const real_t weight, DenseMatrix &A) const override {A=0.0;}
+                  const real_t weight, DenseMatrix &A) const override { }
 
    int Id() const override { return 0; }
 };
@@ -670,7 +670,7 @@ public:
    virtual ~TMOP_Metric_080() { delete sh_metric; delete sz_metric; }
 };
 
-/// 2D barrier Shape+Orientation (OS) metric (polyconvex).
+/// 2D non-barrier Shape+Orientation (OS) metric (polyconvex).
 class TMOP_Metric_085 : public TMOP_QualityMetric
 {
 public:
@@ -904,7 +904,7 @@ protected:
 public:
    TMOP_Metric_313(real_t &mindet) : min_detT(mindet) { }
 
-   // W = 1/3 |J|^2 / [det(J)-tau0]^(-2/3).
+   // W = 1/3 |J|^2 / [det(J)-tau0]^(2/3).
    real_t EvalW(const DenseMatrix &Jpt) const override;
 
    void EvalP(const DenseMatrix &Jpt, DenseMatrix &P) const override;
@@ -1003,10 +1003,10 @@ protected:
    mutable InvariantsEvaluator3D<real_t> ie;
 
 public:
-   // W = |J - adjJ^-t|^2.
+   // W = |J - adj(J)^T|^2 / (6 det(J)).
    real_t EvalWMatrixForm(const DenseMatrix &Jpt) const override;
 
-   // W = I1b / (I3b^-1/3) / 6 + I2b (I3b^1/3) / 6 - 1
+   // W = I1b / (I3b^1/3) / 6 + I2b (I3b^1/3) / 6 - 1
    real_t EvalW(const DenseMatrix &Jpt) const override;
 
    void EvalP(const DenseMatrix &Jpt, DenseMatrix &P) const override;
@@ -1213,10 +1213,10 @@ protected:
    mutable InvariantsEvaluator3D<real_t> ie;
 
 public:
-   // W = |J|^3 / 3^(3/2) - det(J).
+   // W = |J|^3 / (3 sqrt(3)) - det(J).
    real_t EvalWMatrixForm(const DenseMatrix &Jpt) const override;
 
-   // W = (I1b/3)^3/2 - 1.
+   // W = |J|^3 / (3 sqrt(3)) - det(J) = (I1/3)^(3/2) - I3b.
    real_t EvalW(const DenseMatrix &Jpt) const override;
 
    void EvalP(const DenseMatrix &Jpt, DenseMatrix &P) const override;
@@ -2009,6 +2009,11 @@ protected:
    // When x_0 != nullptr, the integrator works on the displacements.
    // TODO in MFEM-5.0 make it always work with displacements.
    const GridFunction *x_0;
+
+   // Current node positions, ldof vector.
+   // In the periodic case, this corresponds to an L2 GridFunction.
+   Vector x_loc;
+
    bool periodic = false;
 
    TMOP_QualityMetric *h_metric;
@@ -2046,6 +2051,7 @@ protected:
    Array<GridFunction *> adapt_lim_gf0;   // Owned. Initial fields z_k0(x0).
    Array<GridFunction *> adapt_lim_gf;    // Owned. Remapped fields z_k(x).
    Vector adapt_lim_init_nodes;           // Owned. Initial mesh nodes (ldofs).
+   Vector adapt_lim_field;                // Packed remapping workspace.
    Array<Coefficient *> adapt_lim_coeff;  // Not owned, one per field.
    AdaptivityEvaluator *adapt_lim_eval;   // Not owned. Used for all fields.
    Array<real_t> adapt_lim_delta_max;     // Per-field delta_max_k (>0).
@@ -2062,7 +2068,7 @@ protected:
    real_t surf_fit_normal;                  // Normalization factor.
    GridFunction *surf_fit_grad, *surf_fit_hess; // Owned. Created internally.
    AdaptivityEvaluator *surf_fit_eval_grad, *surf_fit_eval_hess; // Not owned.
-   Array<int> surf_fit_dof_count;            // Number of dofs per node.
+   Array<int> surf_fit_dof_count;            // # of elements sharing each vdof.
    Array<int> surf_fit_marker_dof_index;     // Indices of nodes to fit.
 
    DiscreteAdaptTC *discr_tc;
@@ -2179,10 +2185,13 @@ protected:
                               ElementTransformation &T,
                               const Vector &d_el, DenseMatrix &elmat);
 
+   // Optional grad_log_detW(d,q) supplies Tr[W^{-1} dW/dx_d] for exact action
+   // when integrating over the target.
    void AssembleElemVecAdaptLim(const FiniteElement &el,
                                 IsoparametricTransformation &Tpr,
                                 const IntegrationRule &ir,
-                                const Vector &weights, DenseMatrix &mat);
+                                const Vector &weights, DenseMatrix &mat,
+                                const DenseMatrix *grad_log_detW = nullptr);
    void AssembleElemGradAdaptLim(const FiniteElement &el,
                                  IsoparametricTransformation &Tpr,
                                  const IntegrationRule &ir,
@@ -2204,11 +2213,11 @@ protected:
                           const real_t baseenergy, bool update_stored);
 
    /** @brief Determines the perturbation, h, for FD-based approximation. */
-   void ComputeFDh(const Vector &d, const FiniteElementSpace &fes);
-   void ComputeMinJac(const Vector &x, const FiniteElementSpace &fes);
+   void ComputeFDh(const Vector &xloc, const FiniteElementSpace &fes);
+   void ComputeMinJac(const Vector &xloc, const FiniteElementSpace &fes);
 
-   void UpdateAfterMeshPositionChange(const Vector &d,
-                                      const FiniteElementSpace &d_fes);
+   void UpdateAfterMeshPositionChange(const Vector &dx_loc,
+                                      const FiniteElementSpace &dx_fes);
 
    void DisableLimiting()
    {
@@ -2314,10 +2323,10 @@ protected:
    void ComputeAllElementTargets(const Vector &xe = Vector()) const;
    // Updates the Q-vectors for the metric_coeff and lim_coeff, based on the
    // new physical positions of the quadrature points.
-   void UpdateCoefficientsPA(const Vector &d_loc);
+   void UpdateCoefficientsPA(const Vector &xloc);
 
    // Compute Min(Det(Jpt)) in the mesh, does not reduce over MPI.
-   real_t ComputeMinDetT(const Vector &x, const FiniteElementSpace &fes);
+   real_t ComputeMinDetT(const Vector &xloc, const FiniteElementSpace &fes);
    // Compute Max(mu_hat) for the TMOP_WorstCaseUntangleOptimizer_Metric,
    // does not reduce over MPI.
    real_t ComputeUntanglerMaxMuBarrier(const Vector &x,
@@ -2521,6 +2530,17 @@ public:
        @param[in] coeff   Coefficient c for the above integral. */
    void EnableSurfaceFitting(const GridFunction &pos,
                              const Array<bool> &smarker, Coefficient &coeff);
+
+   /** @brief Disables surface fitting and releases its data.
+
+       Deletes the objects owned for fitting (level-set copy, its gradient and
+       Hessian, the position limiter), nulls the pointers to user objects
+       (positions, marker, coefficient, adaptivity evaluators) and empties the
+       DOF counts and marked-DOF indices. Every EnableSurfaceFitting* call does
+       this before its setup, so state from an earlier call is never reused.
+       The normalization factor is not changed. */
+   void ResetSurfaceFitting();
+
    void GetSurfaceFittingErrors(const Vector &d_loc,
                                 real_t &err_avg, real_t &err_max);
    bool IsSurfaceFittingEnabled()
@@ -2622,7 +2642,7 @@ public:
    /// Computes quantiles needed for UntangleMetrics. Note that in parallel,
    /// the ParFiniteElementSpace must be passed as argument for consistency
    /// across MPI ranks.
-   void ComputeUntangleMetricQuantiles(const Vector &d,
+   void ComputeUntangleMetricQuantiles(const Vector &dx_loc,
                                        const FiniteElementSpace &fes);
 };
 
