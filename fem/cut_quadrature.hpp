@@ -81,8 +81,7 @@ public:
    /// unchanged for the lifetime of the borrowed finite element.
    void Set(const GridFunction &function, int element);
 
-   /// Project coefficient into the supplied reference polynomial space.
-   /// The projection is local; it does not construct a mesh-wide field.
+   /// Project a coefficient locally into the supplied polynomial space.
    void Project(Coefficient &coefficient,
                 ElementTransformation &transformation,
                 const FiniteElement &element);

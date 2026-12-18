@@ -87,54 +87,16 @@ bool IsIntegratedGLL(const FiniteElement &element)
    return tensor && tensor->GetBasisType() == BasisType::IntegratedGLL;
 }
 
-void ConvertPolynomialDofs(const FiniteElement &source, const Vector &values,
-                           const FiniteElement &target, Vector &converted)
-{
-   converted.SetSize(target.GetDof());
-   if (dynamic_cast<const PositiveTensorFiniteElement *>(&target) ||
-       IsIntegratedGLL(target))
-   {
-      L2_FECollection nodal(source.GetOrder(), source.GetDim(),
-                            BasisType::GaussLegendre);
-      const auto &nodes =
-         nodal.FiniteElementForGeometry(source.GetGeomType())->GetNodes();
-      DenseMatrix interpolation(nodes.GetNPoints(), target.GetDof());
-      Vector samples(nodes.GetNPoints()), source_shape(source.GetDof()),
-             target_shape(target.GetDof());
-      for (int index = 0; index < nodes.GetNPoints(); ++index)
-      {
-         const auto &point = nodes.IntPoint(index);
-         source.CalcShape(point, source_shape);
-         samples(index) = source_shape * values;
-         target.CalcShape(point, target_shape);
-         interpolation.SetRow(index, target_shape);
-      }
-      DenseMatrixInverse inverse(interpolation);
-      inverse.Mult(samples, converted);
-   }
-   else
-   {
-      Vector shape(source.GetDof());
-      for (int index = 0; index < target.GetDof(); ++index)
-      {
-         source.CalcShape(target.GetNodes().IntPoint(index), shape);
-         converted(index) = shape * values;
-      }
-   }
-}
-
 bool FactorQR(const DenseMatrix &matrix, DenseMatrix &basis,
               DenseMatrix &triangular, real_t &measure)
 {
-   if (matrix.Width() > matrix.Height())
-   {
-      return false;
-   }
+   if (matrix.Width() > matrix.Height()) { return false; }
+
    basis = matrix;
    triangular.SetSize(matrix.Width());
    triangular = 0.;
    measure = 1;
-   real_t scale = 0;
+   Vector column_norms(basis.Width());
    for (int column = 0; column < basis.Width(); ++column)
    {
       real_t norm = 0;
@@ -146,9 +108,8 @@ bool FactorQR(const DenseMatrix &matrix, DenseMatrix &basis,
          }
          norm = std::hypot(norm, basis(row, column));
       }
-      scale = std::max(scale, norm);
+      column_norms(column) = norm;
    }
-   const real_t tolerance = 64 * std::numeric_limits<real_t>::epsilon() * scale;
    for (int column = 0; column < basis.Width(); ++column)
    {
       for (int pass = 0; pass < 2; ++pass)
@@ -172,6 +133,8 @@ bool FactorQR(const DenseMatrix &matrix, DenseMatrix &basis,
       {
          norm = std::hypot(norm, basis(row, column));
       }
+      const real_t tolerance =
+         100 * std::numeric_limits<real_t>::epsilon() * column_norms(column);
       if (norm <= tolerance || !std::isfinite(norm))
       {
          return false;
@@ -260,14 +223,28 @@ void PolynomialLevelSet::Project(Coefficient &coefficient,
    MFEM_VERIFY(SupportedElement(new_element), "Unsupported projection space.");
    MFEM_VERIFY(transformation.GetGeometryType() == new_element.GetGeomType(),
                "Projection geometry mismatch.");
-   L2_FECollection collection(new_element.GetOrder(), new_element.GetDim());
-   const FiniteElement &nodal = *collection.FiniteElementForGeometry(
-                                   new_element.GetGeomType());
-   Vector values(nodal.GetDof());
-   nodal.Project(coefficient, transformation, values);
-   MFEM_VERIFY(FiniteVector(values), "Nonfinite projected coefficient.");
    Vector projected(new_element.GetDof());
-   ConvertPolynomialDofs(nodal, values, new_element, projected);
+   if (dynamic_cast<const PositiveTensorFiniteElement *>(&new_element) ||
+       IsIntegratedGLL(new_element))
+   {
+      L2_FECollection collection(new_element.GetOrder(), new_element.GetDim(),
+                                 BasisType::GaussLegendre);
+      const FiniteElement &source =
+         *collection.FiniteElementForGeometry(new_element.GetGeomType());
+      Vector source_dofs(source.GetDof());
+      source.Project(coefficient, transformation, source_dofs);
+
+      IsoparametricTransformation identity;
+      identity.SetIdentityTransformation(new_element.GetGeomType());
+      DenseMatrix transfer;
+      new_element.GetTransferMatrix(source, identity, transfer);
+      transfer.Mult(source_dofs, projected);
+   }
+   else
+   {
+      new_element.Project(coefficient, transformation, projected);
+   }
+   MFEM_VERIFY(FiniteVector(projected), "Nonfinite projected coefficient.");
    Set(new_element, projected);
 }
 
