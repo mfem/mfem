@@ -12,6 +12,7 @@
 #include "mfem.hpp"
 #include "unit_tests.hpp"
 #include <sstream>
+#include <memory>
 
 namespace mfem
 {
@@ -288,6 +289,670 @@ TEST_CASE("SparseMatrix cuSPARSE Bug", "[SparseMatrix][GPU]")
 
    y -= d;
    REQUIRE(y.Normlinf() == MFEM_Approx(0.0));
+}
+
+static void TestSparseMatrixMultReuse()
+{
+   const bool reuse = GENERATE(false, true);
+   CAPTURE(reuse);
+   SparseMatrix left(2, 3), right(3, 3);
+   left.Set(0, 0, 2.0);
+   left.Set(0, 1, 3.0);
+   left.Set(1, 1, -1.0);
+   left.Set(1, 2, 4.0);
+   right.Set(0, 2, 5.0);
+   right.Set(1, 0, 7.0);
+   right.Set(1, 2, 11.0);
+   right.Set(2, 1, 13.0);
+   left.Finalize();
+   right.Finalize();
+   left.SortColumnIndices();
+   right.SortColumnIndices();
+   left.ReadI(); left.ReadJ(); left.ReadData();
+   right.ReadI(); right.ReadJ(); right.ReadData();
+
+   std::unique_ptr<SparseMatrix> product(Mult(left, right));
+   product->SortColumnIndices();
+   if (reuse)
+   {
+      *product = 0.0;
+      product->ReadWriteI();
+      product->ReadWriteJ();
+      product->ReadWriteData();
+      if (Device::GetDeviceMemoryClass() == MemoryClass::DEVICE)
+      {
+         REQUIRE(product->GetMemoryI().DeviceIsValid());
+         REQUIRE(product->GetMemoryJ().DeviceIsValid());
+         REQUIRE(product->GetMemoryData().DeviceIsValid());
+         REQUIRE_FALSE(product->GetMemoryI().HostIsValid());
+         REQUIRE_FALSE(product->GetMemoryJ().HostIsValid());
+         REQUIRE_FALSE(product->GetMemoryData().HostIsValid());
+      }
+
+      REQUIRE(Mult(left, right, product.get()) == product.get());
+   }
+
+   const int expected_offsets[] = {0, 2, 5};
+   const int expected_columns[] = {0, 2, 0, 1, 2};
+   const real_t expected_values[] = {21.0, 43.0, -7.0, 52.0, -11.0};
+   const int *offsets = product->HostReadI();
+   const int *columns = product->HostReadJ();
+   const real_t *values = product->HostReadData();
+   for (int row = 0; row <= product->Height(); row++)
+   {
+      CHECK(offsets[row] == expected_offsets[row]);
+   }
+   for (int entry = 0; entry < 5; entry++)
+   {
+      CAPTURE(entry);
+      CHECK(columns[entry] == expected_columns[entry]);
+      CHECK(values[entry] == MFEM_Approx(expected_values[entry]));
+   }
+}
+
+TEST_CASE("SparseMatrix Mult reuses a sorted output graph",
+          "[SparseMatrix][GPU]")
+{
+   TestSparseMatrixMultReuse();
+}
+
+TEST_CASE("Parallel SparseMatrix Mult reuses a sorted output graph",
+          "[SparseMatrix][Parallel][GPU]")
+{
+   TestSparseMatrixMultReuse();
+}
+
+static void TestSparseMatrixMultAtDA()
+{
+   std::unique_ptr<Device> device;
+   if (!Device::IsConfigured())
+   {
+      device.reset(new Device("debug"));
+   }
+
+   SparseMatrix matrix(3, 2);
+   matrix.Set(0, 0, 1.0);
+   matrix.Set(0, 1, 2.0);
+   matrix.Set(1, 1, 3.0);
+   matrix.Set(2, 0, -2.0);
+   matrix.Set(2, 1, 4.0);
+   matrix.Finalize();
+   matrix.SortColumnIndices();
+
+   Vector diagonal(3);
+   diagonal(0) = 2.0;
+   diagonal(1) = 3.0;
+   diagonal(2) = 5.0;
+   diagonal.ReadWrite();
+
+   matrix.ReadWriteI();
+   matrix.ReadWriteJ();
+   matrix.ReadWriteData();
+   if (Device::GetDeviceMemoryClass() == MemoryClass::DEVICE)
+   {
+      REQUIRE(matrix.GetMemoryI().DeviceIsValid());
+      REQUIRE(matrix.GetMemoryJ().DeviceIsValid());
+      REQUIRE(matrix.GetMemoryData().DeviceIsValid());
+      REQUIRE(diagonal.GetMemory().DeviceIsValid());
+      REQUIRE_FALSE(diagonal.GetMemory().HostIsValid());
+   }
+
+   std::unique_ptr<SparseMatrix> product(Mult_AtDA(matrix, diagonal));
+   REQUIRE(product->Height() == 2);
+   REQUIRE(product->Width() == 2);
+   product->HostReadI();
+   product->HostReadJ();
+   product->HostReadData();
+   const DenseMatrix expected({{22.0, -36.0}, {-36.0, 115.0}});
+   for (int row = 0; row < 2; row++)
+   {
+      for (int column = 0; column < 2; column++)
+      {
+         CAPTURE(row, column);
+         CHECK((*product)(row, column) == MFEM_Approx(expected(row, column)));
+      }
+   }
+}
+
+TEST_CASE("SparseMatrix Mult_AtDA with device-valid input",
+          "[SparseMatrix][GPU]")
+{
+   TestSparseMatrixMultAtDA();
+}
+
+TEST_CASE("Parallel SparseMatrix Mult_AtDA with device-valid input",
+          "[SparseMatrix][Parallel][GPU]")
+{
+   TestSparseMatrixMultAtDA();
+}
+
+TEST_CASE("SparseMatrix device Mult and Transpose", "[SparseMatrix][GPU]")
+{
+   // 0: general rectangular case; 1: A has no entries; 2: A*B has no entries.
+   const int test = GENERATE(0, 1, 2);
+   const int m = 5, k = 3, n = 4;
+   SparseMatrix A(m, k), B(k, n);
+   for (int i = 0; i < m && test != 1; i++)
+   {
+      A.Set(i, test == 2 ? 0 : i % k, 1.0 + i);
+   }
+   for (int i = (test == 2) ? 1 : 0; i < k; i++)
+   {
+      B.Set(i, (i + 1) % n, -0.5);
+      B.Set(i, i % n, 2.0);
+   }
+   A.Finalize();
+   B.Finalize();
+
+   // Host results, computed before the operands are moved to the device.
+   std::unique_ptr<SparseMatrix> Ch(Mult(A, B)), Ath(Transpose(A));
+   Ch->SortColumnIndices();
+
+   A.ReadI(); A.ReadJ(); A.ReadData();
+   B.ReadI(); B.ReadJ(); B.ReadData();
+   std::unique_ptr<SparseMatrix> Cd(Mult(A, B)), Atd(Transpose(A));
+
+#if defined(MFEM_USE_HIP) || (defined(MFEM_USE_CUDA) && CUDA_VERSION >= 11000)
+   if (test != 1 && Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK) &&
+       SparseMatrix::use_gpu_vendor_sparse_if_available)
+   {
+      for (const SparseMatrix *X : {Cd.get(), Atd.get()})
+      {
+         REQUIRE(X->GetMemoryI().DeviceIsValid());
+         REQUIRE(X->GetMemoryJ().DeviceIsValid());
+         REQUIRE(X->GetMemoryData().DeviceIsValid());
+         REQUIRE_FALSE(X->GetMemoryI().HostIsValid());
+         REQUIRE_FALSE(X->GetMemoryJ().HostIsValid());
+         REQUIRE_FALSE(X->GetMemoryData().HostIsValid());
+      }
+   }
+#endif
+
+   auto equal = [](const SparseMatrix &X, const SparseMatrix &Y)
+   {
+      REQUIRE(Y.Finalized());
+      REQUIRE(X.Height() == Y.Height());
+      REQUIRE(X.Width() == Y.Width());
+      const int *XI = X.HostReadI(), *YI = Y.HostReadI();
+      const int *XJ = X.HostReadJ(), *YJ = Y.HostReadJ();
+      const real_t *XA = X.HostReadData(), *YA = Y.HostReadData();
+      for (int i = 0; i <= X.Height(); i++) { REQUIRE(XI[i] == YI[i]); }
+      for (int j = 0; j < XI[X.Height()]; j++)
+      {
+         REQUIRE(XJ[j] == YJ[j]);
+         REQUIRE(XA[j] == MFEM_Approx(YA[j]));
+      }
+   };
+   equal(*Ch, *Cd);
+   equal(*Ath, *Atd);
+}
+
+// DeviceMult and DeviceTranspose return device-only CSR. In-tree host readers
+// must use HostRead before reading; writes, such as EliminateRowCol, need
+// HostReadWrite to invalidate the device copy before modifying the host data.
+TEST_CASE("SparseMatrix device-only product through boundary elimination",
+          "[SparseMatrix]")
+{
+   const char *backend = GENERATE("debug", "cpu");
+   CAPTURE(backend);
+   std::unique_ptr<Device> device;
+   if (!Device::IsConfigured())
+   {
+      device.reset(new Device(backend));
+   }
+
+   // Full factors, so the product has a structurally symmetric graph.
+   SparseMatrix A(2, 2), B(2, 2);
+   A.Set(0, 0, 2.0);
+   A.Set(0, 1, 0.5);
+   A.Set(1, 0, -1.0);
+   A.Set(1, 1, 3.0);
+   B.Set(0, 0, 1.0);
+   B.Set(0, 1, 0.25);
+   B.Set(1, 0, 4.0);
+   B.Set(1, 1, -0.5);
+   A.Finalize();
+   B.Finalize();
+
+   std::unique_ptr<SparseMatrix> C(Mult(A, B));
+   SparseMatrix Cref(*C);
+   SparseMatrix Ae_ref(Cref.Height(), Cref.Width());
+   Cref.EliminateRowCol(0, Ae_ref, Operator::DIAG_ONE);
+   Ae_ref.Finalize();
+
+   C->ReadWriteI();
+   C->ReadWriteJ();
+   C->ReadWriteData();
+   if (Device::GetDeviceMemoryClass() == MemoryClass::DEVICE)
+   {
+      REQUIRE(C->GetMemoryI().DeviceIsValid());
+      REQUIRE(C->GetMemoryJ().DeviceIsValid());
+      REQUIRE(C->GetMemoryData().DeviceIsValid());
+      REQUIRE_FALSE(C->GetMemoryI().HostIsValid());
+      REQUIRE_FALSE(C->GetMemoryJ().HostIsValid());
+      REQUIRE_FALSE(C->GetMemoryData().HostIsValid());
+   }
+
+   SparseMatrix Ae(C->Height(), C->Width());
+   C->EliminateRowCol(0, Ae, Operator::DIAG_ONE);
+   Ae.Finalize();
+
+   auto equal = [](const SparseMatrix &X, const SparseMatrix &Y)
+   {
+      REQUIRE(X.Finalized());
+      REQUIRE(Y.Finalized());
+      REQUIRE(X.Height() == Y.Height());
+      REQUIRE(X.Width() == Y.Width());
+      const int *XI = X.HostReadI(), *YI = Y.HostReadI();
+      const int *XJ = X.HostReadJ(), *YJ = Y.HostReadJ();
+      const real_t *XA = X.HostReadData(), *YA = Y.HostReadData();
+      for (int i = 0; i <= X.Height(); i++) { REQUIRE(XI[i] == YI[i]); }
+      for (int j = 0; j < XI[X.Height()]; j++)
+      {
+         REQUIRE(XJ[j] == YJ[j]);
+         REQUIRE(XA[j] == MFEM_Approx(YA[j]));
+      }
+   };
+   equal(*C, Cref);
+   equal(Ae, Ae_ref);
+}
+
+TEST_CASE("SparseMatrix GetRow edits reach device matvec", "[SparseMatrix]")
+{
+   const char *backend = GENERATE("debug", "cpu");
+   CAPTURE(backend);
+   std::unique_ptr<Device> device;
+   if (!Device::IsConfigured())
+   {
+      device.reset(new Device(backend));
+   }
+
+   SparseMatrix matrix(2, 2);
+   matrix.Set(0, 0, 2.0);
+   matrix.Set(1, 1, 4.0);
+   matrix.Finalize();
+
+   Vector input(2), output(2);
+   input(0) = 3.0;
+   input(1) = 5.0;
+   matrix.Mult(input, output);
+   REQUIRE(output.HostRead()[0] == MFEM_Approx(6.0));
+   REQUIRE(output.HostRead()[1] == MFEM_Approx(20.0));
+   if (Device::GetDeviceMemoryClass() == MemoryClass::DEVICE)
+   {
+      REQUIRE(matrix.GetMemoryJ().DeviceIsValid());
+      REQUIRE(matrix.GetMemoryData().DeviceIsValid());
+   }
+
+   Array<int> columns;
+   Vector values;
+   REQUIRE(matrix.GetRow(0, columns, values) == 1);
+   REQUIRE(columns.Size() == 1);
+   REQUIRE(values.Size() == 1);
+
+   real_t expected = 0.0;
+   SECTION("Edit column indices")
+   {
+      columns[0] = 1;
+      expected = 10.0;
+   }
+   SECTION("Edit values")
+   {
+      values(0) = 7.0;
+      expected = 21.0;
+   }
+
+   matrix.Mult(input, output);
+   CHECK(output.HostRead()[0] == MFEM_Approx(expected));
+   CHECK(output.HostRead()[1] == MFEM_Approx(20.0));
+}
+
+TEST_CASE("SparseMatrix host operations with a device-only product", "[SparseMatrix]")
+{
+   const char *backend = GENERATE("debug", "cpu");
+   CAPTURE(backend);
+   std::unique_ptr<Device> device;
+   if (!Device::IsConfigured())
+   {
+      device.reset(new Device(backend));
+   }
+
+   SparseMatrix left(2, 2), right(2, 2);
+   left.Set(0, 0, 2.0);
+   left.Set(0, 1, 0.5);
+   left.Set(1, 0, -1.0);
+   left.Set(1, 1, 3.0);
+   right.Set(0, 0, 1.0);
+   right.Set(0, 1, 0.25);
+   right.Set(1, 0, 4.0);
+   right.Set(1, 1, -0.5);
+   left.Finalize();
+   right.Finalize();
+
+   std::unique_ptr<SparseMatrix> product(Mult(left, right));
+   product->ReadWriteI();
+   product->ReadWriteJ();
+   product->ReadWriteData();
+   if (Device::GetDeviceMemoryClass() == MemoryClass::DEVICE)
+   {
+      REQUIRE(product->GetMemoryI().DeviceIsValid());
+      REQUIRE(product->GetMemoryJ().DeviceIsValid());
+      REQUIRE(product->GetMemoryData().DeviceIsValid());
+      REQUIRE_FALSE(product->GetMemoryI().HostIsValid());
+      REQUIRE_FALSE(product->GetMemoryJ().HostIsValid());
+      REQUIRE_FALSE(product->GetMemoryData().HostIsValid());
+   }
+
+   DenseMatrix expected({{4.0, 0.25}, {11.0, -1.75}});
+   SECTION("ScaleRows")
+   {
+      Vector scales(2);
+      scales(0) = 2.0;
+      scales(1) = -3.0;
+      scales.ReadWrite();
+      product->ScaleRows(scales);
+      expected = DenseMatrix({{8.0, 0.5}, {-33.0, 5.25}});
+   }
+   SECTION("GetRowNorml1")
+   {
+      CHECK(product->GetRowNorml1(0) == MFEM_Approx(4.25));
+      CHECK(product->GetRowNorml1(1) == MFEM_Approx(12.75));
+   }
+   SECTION("Threshold")
+   {
+      product->Threshold(1.0);
+      CHECK(product->NumNonZeroElems() == 3);
+      expected(0, 1) = 0.0;
+   }
+   SECTION("EliminateRowColMultipleRHS")
+   {
+      Vector sol(2);
+      sol(0) = 2.0;
+      sol(1) = -1.0;
+      DenseMatrix rhs({{3.0, 4.0}, {5.0, 6.0}});
+      sol.ReadWrite();
+      rhs.ReadWrite();
+      product->EliminateRowColMultipleRHS(0, sol, rhs);
+      CHECK(rhs(0, 0) == MFEM_Approx(2.0));
+      CHECK(rhs(0, 1) == MFEM_Approx(-1.0));
+      CHECK(rhs(1, 0) == MFEM_Approx(-17.0));
+      CHECK(rhs(1, 1) == MFEM_Approx(17.0));
+      expected = DenseMatrix({{1.0, 0.0}, {0.0, -1.75}});
+   }
+   SECTION("ScaleRow")
+   {
+      product->ScaleRow(0, 2.0);
+      expected = DenseMatrix({{8.0, 0.5}, {11.0, -1.75}});
+   }
+   SECTION("ScaleColumns")
+   {
+      Vector scales(2);
+      scales(0) = 2.0;
+      scales(1) = -3.0;
+      scales.ReadWrite();
+      product->ScaleColumns(scales);
+      expected = DenseMatrix({{8.0, -0.75}, {22.0, 5.25}});
+   }
+
+   Vector input(2), output(2);
+   input = 1.0;
+   product->Mult(input, output);
+   const real_t *output_values = output.HostRead();
+   for (int row = 0; row < 2; row++)
+   {
+      CHECK(output_values[row] ==
+            MFEM_Approx(expected(row, 0) + expected(row, 1)));
+   }
+   const SparseMatrix &result = *product;
+   for (int row = 0; row < 2; row++)
+   {
+      for (int column = 0; column < 2; column++)
+      {
+         CAPTURE(row, column);
+         CHECK(result(row, column) == MFEM_Approx(expected(row, column)));
+      }
+   }
+}
+
+TEST_CASE("SparseMatrix Mult into an operand", "[SparseMatrix]")
+{
+   SparseMatrix A(3, 3), B(3, 3);
+   for (int i = 0; i < 3; i++)
+   {
+      A.Set(i, i, 2.0 + i);
+      B.Set(i, i, 0.5 * (i + 1));
+   }
+   A.Finalize();
+   B.Finalize();
+   std::unique_ptr<SparseMatrix> expected(Mult(A, B));
+
+   auto equal = [](const SparseMatrix &X, const SparseMatrix &Y)
+   {
+      REQUIRE(X.Finalized());
+      REQUIRE(Y.Finalized());
+      REQUIRE(X.Height() == Y.Height());
+      REQUIRE(X.Width() == Y.Width());
+      const int *XI = X.HostReadI(), *YI = Y.HostReadI();
+      const int *XJ = X.HostReadJ(), *YJ = Y.HostReadJ();
+      const real_t *XA = X.HostReadData(), *YA = Y.HostReadData();
+      for (int i = 0; i <= X.Height(); i++) { REQUIRE(XI[i] == YI[i]); }
+      for (int j = 0; j < XI[X.Height()]; j++)
+      {
+         REQUIRE(XJ[j] == YJ[j]);
+         REQUIRE(XA[j] == MFEM_Approx(YA[j]));
+      }
+   };
+
+   SparseMatrix into_A(A);
+   REQUIRE(Mult(into_A, B, &into_A) == &into_A);
+   equal(into_A, *expected);
+
+   SparseMatrix into_B(B);
+   REQUIRE(Mult(A, into_B, &into_B) == &into_B);
+   equal(into_B, *expected);
+
+   // Distinct matrices that share A's value storage.
+   SparseMatrix shared(A);
+   SparseMatrix alias;
+   alias.MakeRef(shared);
+   REQUIRE(Mult(shared, B, &alias) == &alias);
+   equal(alias, *expected);
+}
+
+TEST_CASE("SparseMatrix Mult preserves shared value validity",
+          "[SparseMatrix]")
+{
+   const char *backend = GENERATE("debug", "cpu");
+   CAPTURE(backend);
+   std::unique_ptr<Device> device;
+   if (!Device::IsConfigured())
+   {
+      device.reset(new Device(backend));
+   }
+
+   SparseMatrix left(2, 2), right(2, 2);
+   left.Set(0, 0, 1.0);
+   left.Set(0, 1, 2.0);
+   left.Set(1, 0, 3.0);
+   left.Set(1, 1, 4.0);
+   right.Set(0, 0, 5.0);
+   right.Set(0, 1, 6.0);
+   right.Set(1, 0, 7.0);
+   right.Set(1, 1, 8.0);
+   left.Finalize();
+   right.Finalize();
+   left.SortColumnIndices();
+   right.SortColumnIndices();
+
+   const bool share_left = GENERATE(true, false);
+   CAPTURE(share_left);
+   SparseMatrix &owner = share_left ? left : right;
+   owner.ReadWriteData();
+   if (Device::GetDeviceMemoryClass() == MemoryClass::DEVICE)
+   {
+      REQUIRE(owner.GetMemoryData().DeviceIsValid());
+      REQUIRE_FALSE(owner.GetMemoryData().HostIsValid());
+   }
+   SparseMatrix output;
+   output.MakeRef(owner);
+
+   real_t scale = 1.0;
+   SECTION("Device-valid owner") { }
+   SECTION("Host-updated owner with a stale output alias")
+   {
+      real_t *values = owner.HostReadWriteData();
+      for (int entry = 0; entry < owner.NumNonZeroElems(); entry++)
+      {
+         values[entry] *= 2.0;
+      }
+      scale = 2.0;
+   }
+
+   REQUIRE(Mult(left, right, &output) == &output);
+   const real_t expected[] = {19.0, 22.0, 43.0, 50.0};
+   const real_t *result = output.HostReadData();
+   for (int entry = 0; entry < 4; entry++)
+   {
+      CAPTURE(entry);
+      CHECK(result[entry] == MFEM_Approx(scale * expected[entry]));
+   }
+
+   Vector input(2), action(2);
+   input = 1.0;
+   owner.Mult(input, action);
+   const real_t *owner_action = action.HostRead();
+   CHECK(owner_action[0] == MFEM_Approx(scale * 41.0));
+   CHECK(owner_action[1] == MFEM_Approx(scale * 93.0));
+}
+
+TEST_CASE("SparseMatrix Mult with shifted overlapping value buffers",
+          "[SparseMatrix]")
+{
+   int rows[] = {0, 2, 4};
+   int columns[] = {0, 1, 0, 1};
+   real_t left_values[] = {1.0, 2.0, 3.0, 4.0};
+   real_t right_values[] = {5.0, 6.0, 7.0, 8.0};
+   const real_t expected[] = {19.0, 22.0, 43.0, 50.0};
+   SparseMatrix left(rows, columns, left_values, 2, 2, false, false, true);
+   SparseMatrix right(rows, columns, right_values, 2, 2, false, false, true);
+
+   for (bool overlap_left : {true, false})
+   {
+      for (int input_offset : {0, 1})
+      {
+         CAPTURE(overlap_left, input_offset);
+         real_t shared_values[5] = {};
+         const real_t *input_values = overlap_left ? left_values : right_values;
+         for (int entry = 0; entry < 4; entry++)
+         {
+            shared_values[input_offset + entry] = input_values[entry];
+         }
+         SparseMatrix input(rows, columns, shared_values + input_offset,
+                            2, 2, false, false, true);
+         SparseMatrix output(rows, columns, shared_values + 1 - input_offset,
+                             2, 2, false, false, true);
+
+         REQUIRE(Mult(overlap_left ? input : left,
+                      overlap_left ? right : input, &output) == &output);
+         const real_t *result = output.HostReadData();
+         for (int entry = 0; entry < 4; entry++)
+         {
+            CAPTURE(entry);
+            CHECK(result[entry] == MFEM_Approx(expected[entry]));
+         }
+      }
+   }
+}
+
+TEST_CASE("SparseMatrix Mult with wide unsorted operands", "[SparseMatrix][GPU]")
+{
+   std::unique_ptr<Device> device;
+   if (!Device::IsConfigured())
+   {
+      device.reset(new Device("debug"));
+   }
+
+   const int width = GENERATE(4097, 8193);
+   CAPTURE(width);
+   SparseMatrix left(1, 2);
+   left.Set(0, 0, 2.0);
+   left.Set(0, 1, 3.0);
+   left.Finalize();
+   int *right_rows = Memory<int>(3);
+   int *right_columns = Memory<int>(width);
+   real_t *right_values = Memory<real_t>(width);
+   right_rows[0] = 0;
+   right_rows[1] = right_rows[2] = width;
+   for (int entry = 0; entry < width; entry++)
+   {
+      right_columns[entry] = width - 1 - entry;
+      right_values[entry] = width - entry;
+   }
+   SparseMatrix right(right_rows, right_columns, right_values, 2, width);
+   left.ReadI(); left.ReadJ(); left.ReadData();
+   right.ReadI(); right.ReadJ(); right.ReadData();
+
+   std::unique_ptr<SparseMatrix> product(Mult(left, right));
+   REQUIRE(product->Height() == 1);
+   REQUIRE(product->Width() == width);
+   REQUIRE(product->NumNonZeroElems() == width);
+   product->SortColumnIndices();
+   const int *columns = product->HostReadJ();
+   const real_t *values = product->HostReadData();
+   for (int entry = 0; entry < width; entry++)
+   {
+      REQUIRE(columns[entry] == entry);
+      REQUIRE(values[entry] == MFEM_Approx(2.0 * (entry + 1)));
+   }
+
+   REQUIRE_FALSE(left.ColumnsAreSorted());
+   REQUIRE_FALSE(right.ColumnsAreSorted());
+   REQUIRE(left.HostReadJ()[0] == 1);
+   REQUIRE(left.HostReadJ()[1] == 0);
+   REQUIRE(left.HostReadData()[0] == 3.0);
+   REQUIRE(left.HostReadData()[1] == 2.0);
+   const int *original_columns = right.HostReadJ();
+   const real_t *original_values = right.HostReadData();
+   for (int entry = 0; entry < width; entry++)
+   {
+      REQUIRE(original_columns[entry] == width - 1 - entry);
+      REQUIRE(original_values[entry] == width - entry);
+   }
+}
+
+TEST_CASE("SparseMatrix empty managed product is device-valid",
+          "[SparseMatrix][GPU]")
+{
+   // Nonempty factors whose rows and columns do not meet, so A*B is empty.
+   const int m = 5, k = 3, n = 4;
+   SparseMatrix A(m, k), B(k, n);
+   for (int i = 0; i < m; i++) { A.Set(i, 0, 1.0 + i); }
+   for (int i = 1; i < k; i++)
+   {
+      B.Set(i, (i + 1) % n, -0.5);
+      B.Set(i, i % n, 2.0);
+   }
+   A.Finalize();
+   B.Finalize();
+
+   const bool managed = Device::IsConfigured() &&
+                        Device::GetDeviceMemoryType() == MemoryType::MANAGED &&
+                        Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK);
+   if (managed)
+   {
+      A.ReadI(); A.ReadJ(); A.ReadData();
+      B.ReadI(); B.ReadJ(); B.ReadData();
+   }
+
+   std::unique_ptr<SparseMatrix> C(Mult(A, B));
+   REQUIRE(C);
+   REQUIRE(C->NumNonZeroElems() == 0);
+   if (managed)
+   {
+      REQUIRE(C->GetMemoryI().DeviceIsValid());
+      REQUIRE(C->GetMemoryJ().DeviceIsValid());
+      REQUIRE(C->GetMemoryData().DeviceIsValid());
+   }
 }
 
 } // namespace mfem

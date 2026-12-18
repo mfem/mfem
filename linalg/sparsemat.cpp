@@ -23,6 +23,8 @@
 #include <algorithm>
 #include <limits>
 #include <cstring>
+#include <functional>
+#include <memory>
 
 #if defined(MFEM_USE_CUDA)
 #define MFEM_cu_or_hip(stub) cu##stub
@@ -47,15 +49,15 @@
 #endif // defined(MFEM_USE_CUDA)
 
 #ifdef MFEM_USE_CUDA_OR_HIP
-#define MFEM_CHECK_SPARSE(call)                                          \
-do {                                                                     \
-    auto sparse_status = (call);                                         \
-    if (sparse_status != MFEM_CU_or_HIP(SPARSE_STATUS_SUCCESS))          \
-    {                                                                    \
-      MFEM_VERIFY(sparse_status == MFEM_CU_or_HIP(SPARSE_STATUS_SUCCESS),\
-                  MFEM_cu_or_hip(sparseGetErrorString)(sparse_status));  \
-    }                                                                    \
-} while (0)
+#define MFEM_CHECK_SPARSE(call)                                             \
+   do {                                                                     \
+      auto sparse_status = (call);                                          \
+      if (sparse_status != MFEM_CU_or_HIP(SPARSE_STATUS_SUCCESS))           \
+      {                                                                     \
+         MFEM_VERIFY(sparse_status == MFEM_CU_or_HIP(SPARSE_STATUS_SUCCESS),\
+                     MFEM_cu_or_hip(sparseGetErrorString)(sparse_status));  \
+      }                                                                     \
+   } while (0)
 #endif // MFEM_USE_CUDA_OR_HIP
 
 
@@ -373,8 +375,9 @@ int SparseMatrix::RowSize(const int i) const
       gi = -1-gi;
    }
 
-   if (I)
+   if (!I.Empty())
    {
+      HostReadI();
       return I[gi+1]-I[gi];
    }
 
@@ -392,8 +395,9 @@ int SparseMatrix::MaxRowSize() const
 {
    int max_row_size=0;
    int rowSize=0;
-   if (I)
+   if (!I.Empty())
    {
+      HostReadI();
       for (int i=0; i < height; ++i)
       {
          rowSize = I[i+1]-I[i];
@@ -416,6 +420,8 @@ int *SparseMatrix::GetRowColumns(const int row)
 {
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   HostReadWriteI();
+   HostReadWriteJ();
    return J + I[row];
 }
 
@@ -423,6 +429,8 @@ const int *SparseMatrix::GetRowColumns(const int row) const
 {
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   HostReadI();
+   HostReadJ();
    return J + I[row];
 }
 
@@ -430,6 +438,8 @@ real_t *SparseMatrix::GetRowEntries(const int row)
 {
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   HostReadWriteI();
+   HostReadWriteData();
    return A + I[row];
 }
 
@@ -437,6 +447,8 @@ const real_t *SparseMatrix::GetRowEntries(const int row) const
 {
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   HostReadI();
+   HostReadData();
    return A + I[row];
 }
 
@@ -487,6 +499,14 @@ void SparseMatrix::SortColumnIndices()
       return;
    }
 
+   // A matrix without entries is sorted. The cuSPARSE/hipSPARSE buffer-size
+   // query below is not meaningful for nnz == 0.
+   if (J.Capacity() == 0)
+   {
+      isSorted = true;
+      return;
+   }
+
 #ifdef MFEM_USE_CUDA_OR_HIP
    if ((Device::Allows(Backend::CUDA_MASK) || Device::Allows(Backend::HIP_MASK)) &&
        useGPUSparse)
@@ -499,7 +519,7 @@ void SparseMatrix::SortColumnIndices()
 
       // Get size of temporary buffer needed to sort the column indices,
       // allocate the temporary buffer.
-      size_t pBufferSizeInBytes;
+      size_t pBufferSizeInBytes = 0;
       MFEM_CHECK_SPARSE(MFEM_cu_or_hip(sparseXcsrsort_bufferSizeExt)(handle, m, n,
                                                                      nnzA, d_ia,
                                                                      d_ja, &pBufferSizeInBytes));
@@ -587,6 +607,9 @@ void SparseMatrix::MoveDiagonalFirst()
 {
    MFEM_VERIFY(Finalized(), "Matrix is not Finalized!");
 
+   HostReadWriteI();
+   HostReadWriteJ();
+   HostReadWriteData();
    for (int row = 0, end = 0; row < height; row++)
    {
       int start = end, j;
@@ -628,6 +651,9 @@ real_t &SparseMatrix::operator()(int i, int j)
 
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   HostReadWriteI();
+   HostReadWriteJ();
+   HostReadWriteData();
    for (int k = I[i], end = I[i+1]; k < end; k++)
    {
       if (J[k] == j)
@@ -1055,6 +1081,12 @@ void SparseMatrix::PartAddMult(
 {
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   HostReadI();
+   HostReadJ();
+   HostReadData();
+   rows.HostRead();
+   x.HostRead();
+   y.HostReadWrite();
    for (int i = 0; i < rows.Size(); i++)
    {
       int r = rows[i];
@@ -1207,6 +1239,11 @@ void SparseMatrix::AbsMultTranspose(const Vector &x, Vector &y) const
    }
    else
    {
+      HostReadI();
+      HostReadJ();
+      HostReadData();
+      x.HostRead();
+      y.HostReadWrite();
       for (int i = 0; i < height; i++)
       {
          const real_t xi = x[i];
@@ -1298,8 +1335,10 @@ real_t SparseMatrix::GetRowNorml1(int irow) const
                "row " << irow << " not in matrix with height " << height);
 
    real_t a = 0.0;
-   if (A)
+   if (Finalized())
    {
+      HostReadI();
+      HostReadData();
       for (int j = I[irow], end = I[irow+1]; j < end; j++)
       {
          a += fabs(A[j]);
@@ -1319,6 +1358,9 @@ real_t SparseMatrix::GetRowNorml1(int irow) const
 void SparseMatrix::Threshold(real_t tol, bool fix_empty_rows)
 {
    MFEM_ASSERT(Finalized(), "Matrix must be finalized.");
+   HostReadWriteI();
+   HostReadWriteJ();
+   HostReadWriteData();
    real_t atol;
    atol = std::abs(tol);
 
@@ -1494,6 +1536,12 @@ void SparseMatrix::Finalize(int skip_zeros, bool fix_empty_rows)
 
 void SparseMatrix::GetBlocks(Array2D<SparseMatrix *> &blocks) const
 {
+   if (Finalized())
+   {
+      HostReadI();
+      HostReadJ();
+      HostReadData();
+   }
    int br = blocks.NumRows(), bc = blocks.NumCols();
    int nr = (height + br - 1)/br, nc = (width + bc - 1)/bc;
 
@@ -1596,6 +1644,9 @@ real_t SparseMatrix::IsSymmetric() const
    }
    else if (Finalized())
    {
+      HostReadI();
+      HostReadJ();
+      HostReadData();
       for (int i = 1; i < height; i++)
       {
          for (int j = I[i]; j < I[i+1]; j++)
@@ -1628,6 +1679,9 @@ void SparseMatrix::Symmetrize()
 {
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   HostReadWriteI();
+   HostReadWriteJ();
+   HostReadWriteData();
    int i, j;
    for (i = 1; i < height; i++)
    {
@@ -1670,8 +1724,10 @@ real_t SparseMatrix::MaxNorm() const
 {
    real_t m = 0.0;
 
-   if (A)
+   if (!A.Empty())
    {
+      HostReadI();
+      HostReadData();
       int nnz = I[height];
       for (int j = 0; j < nnz; j++)
       {
@@ -1695,8 +1751,10 @@ int SparseMatrix::CountSmallElems(real_t tol) const
 {
    int counter = 0;
 
-   if (A)
+   if (!A.Empty())
    {
+      HostReadI();
+      HostReadData();
       const int nz = I[height];
       const real_t *Ap = A;
 
@@ -1727,6 +1785,8 @@ int SparseMatrix::CheckFinite() const
    }
    else if (Finalized())
    {
+      HostReadI();
+      HostReadData();
       return mfem::CheckFinite(A, I[height]);
    }
    else
@@ -1777,6 +1837,9 @@ void SparseMatrix::EliminateRow(int row, DiagonalPolicy dpolicy)
 
    if (Rows == NULL)
    {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
       for (int i=I[row]; i < I[row+1]; ++i)
       {
          A[i]=0.0;
@@ -1807,6 +1870,9 @@ void SparseMatrix::EliminateCol(int col, DiagonalPolicy dpolicy)
 
    if (Rows == NULL)
    {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
       const int nnz = I[height];
       for (int jpos = 0; jpos != nnz; ++jpos)
       {
@@ -1842,6 +1908,9 @@ void SparseMatrix::EliminateCols(const Array<int> &cols, const Vector *x,
 {
    if (Rows == NULL)
    {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
       for (int i = 0; i < height; i++)
       {
          for (int jpos = I[i]; jpos != I[i+1]; ++jpos)
@@ -1895,6 +1964,9 @@ void SparseMatrix::EliminateCols(const Array<int> &col_marker, SparseMatrix &Ae)
    }
    else
    {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
       for (int row = 0; row < height; row++)
       {
          for (int j = I[row]; j < I[row+1]; j++)
@@ -2019,8 +2091,13 @@ void SparseMatrix::EliminateRowColMultipleRHS(int rc, const Vector &sol,
                << ") must match rhs width (" << rhs.Width() << ")");
 
    const int num_rhs = rhs.Width();
+   sol.HostRead();
+   rhs.HostReadWrite();
    if (Rows == NULL)
    {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
       for (int j = I[rc]; j < I[rc+1]; j++)
       {
          const int col = J[j];
@@ -2140,6 +2217,9 @@ void SparseMatrix::EliminateRowCol(int rc, DiagonalPolicy dpolicy)
 
    if (Rows == NULL)
    {
+      HostReadI();
+      HostReadJ();
+      HostReadWriteData();
       const auto &II = this->I; // only use const access for I
       const auto &JJ = this->J; // only use const access for J
       for (int j = II[rc]; j < II[rc+1]; j++)
@@ -2221,6 +2301,9 @@ void SparseMatrix::EliminateRowColDiag(int rc, real_t value)
 
    if (Rows == NULL)
    {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
       for (int j = I[rc]; j < I[rc+1]; j++)
       {
          const int col = J[j];
@@ -2327,6 +2410,9 @@ void SparseMatrix::EliminateRowCol(int rc, SparseMatrix &Ae,
    }
    else
    {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
       for (int j = I[rc]; j < I[rc+1]; j++)
       {
          const int col = J[j];
@@ -2416,6 +2502,8 @@ void SparseMatrix::EliminateBC(const Array<int> &ess_dofs,
 
 void SparseMatrix::SetDiagIdentity()
 {
+   HostReadWriteI();
+   HostReadWriteData();
    for (int i = 0; i < height; i++)
    {
       if (I[i+1] == I[i]+1 && fabs(A[I[i]]) < 1e-16)
@@ -2427,6 +2515,9 @@ void SparseMatrix::SetDiagIdentity()
 
 void SparseMatrix::EliminateZeroRows(const real_t threshold)
 {
+   HostReadWriteI();
+   HostReadWriteJ();
+   HostReadWriteData();
    for (int i = 0; i < height; i++)
    {
       real_t zero = 0.0;
@@ -2615,6 +2706,9 @@ real_t SparseMatrix::GetJacobiScaling() const
 {
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   HostReadI();
+   HostReadJ();
+   HostReadData();
    real_t sc = 1.0;
    for (int i = 0; i < height; i++)
    {
@@ -2649,6 +2743,9 @@ void SparseMatrix::Jacobi(const Vector &b, const Vector &x0, Vector &x1,
 {
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   HostReadI();
+   HostReadJ();
+   HostReadData();
    for (int i = 0; i < height; i++)
    {
       int d = -1;
@@ -2826,6 +2923,12 @@ void SparseMatrix::AddSubMatrix(const Array<int> &rows, const Array<int> &cols,
 
 void SparseMatrix::Set(const int i, const int j, const real_t val)
 {
+   if (Finalized())
+   {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
+   }
    real_t a = val;
    int gi, gj, s, t;
 
@@ -2845,6 +2948,12 @@ void SparseMatrix::Set(const int i, const int j, const real_t val)
 
 void SparseMatrix::Add(const int i, const int j, const real_t val)
 {
+   if (Finalized())
+   {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
+   }
    int gi, gj, s, t;
    real_t a = val;
 
@@ -2865,6 +2974,12 @@ void SparseMatrix::Add(const int i, const int j, const real_t val)
 void SparseMatrix::SetSubMatrix(const Array<int> &rows, const Array<int> &cols,
                                 const DenseMatrix &subm, int skip_zeros)
 {
+   if (Finalized())
+   {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
+   }
    int i, j, gi, gj, s, t;
    real_t a;
 
@@ -2906,6 +3021,12 @@ void SparseMatrix::SetSubMatrixTranspose(const Array<int> &rows,
                                          const DenseMatrix &subm,
                                          int skip_zeros)
 {
+   if (Finalized())
+   {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
+   }
    int i, j, gi, gj, s, t;
    real_t a;
 
@@ -2945,6 +3066,12 @@ void SparseMatrix::SetSubMatrixTranspose(const Array<int> &rows,
 void SparseMatrix::GetSubMatrix(const Array<int> &rows, const Array<int> &cols,
                                 DenseMatrix &subm) const
 {
+   if (Finalized())
+   {
+      HostReadI();
+      HostReadJ();
+      HostReadData();
+   }
    int i, j, gi, gj, s, t;
    real_t a;
 
@@ -2987,6 +3114,7 @@ bool SparseMatrix::RowIsEmpty(const int row) const
    }
    else
    {
+      HostReadI();
       return (I[gi] == I[gi+1]);
    }
 }
@@ -3022,10 +3150,12 @@ int SparseMatrix::GetRow(const int row, Array<int> &cols, Vector &srow) const
    }
    else
    {
+      HostReadI();
       j = I[gi];
-      cols.MakeRef(const_cast<int*>((const int*)J) + j, I[gi+1]-j);
+      cols.MakeRef(const_cast<SparseMatrix*>(this)->HostReadWriteJ() + j,
+                   I[gi+1]-j);
       srow.NewDataAndSize(
-         const_cast<real_t*>((const real_t*)A) + j, cols.Size());
+         const_cast<SparseMatrix*>(this)->HostReadWriteData() + j, cols.Size());
       MFEM_ASSERT(row >= 0, "Row not valid: " << row << ", height: " << height);
       return 1;
    }
@@ -3064,6 +3194,9 @@ void SparseMatrix::SetRow(const int row, const Array<int> &cols,
       MFEM_ASSERT(cols.Size() == RowSize(gi), "");
       MFEM_ASSERT(cols.Size() == srow.Size(), "");
 
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
       for (int i = I[gi], j = 0; j < cols.Size(); j++, i++)
       {
          if ((gj=cols[j]) < 0) { gj = -1-gj, t = -s; }
@@ -3129,6 +3262,8 @@ void SparseMatrix::ScaleRow(const int row, const real_t scale)
    }
    else
    {
+      HostReadWriteI();
+      HostReadWriteData();
       int j, end = I[i+1];
 
       for (j = I[i]; j < end; j++)
@@ -3140,6 +3275,7 @@ void SparseMatrix::ScaleRow(const int row, const real_t scale)
 
 void SparseMatrix::ScaleRows(const Vector & sl)
 {
+   sl.HostRead();
    real_t scale;
    if (Rows != NULL)
    {
@@ -3155,6 +3291,8 @@ void SparseMatrix::ScaleRows(const Vector & sl)
    }
    else
    {
+      HostReadWriteI();
+      HostReadWriteData();
       int j, end;
 
       for (int i=0; i < height; ++i)
@@ -3171,6 +3309,7 @@ void SparseMatrix::ScaleRows(const Vector & sl)
 
 void SparseMatrix::ScaleColumns(const Vector & sr)
 {
+   sr.HostRead();
    if (Rows != NULL)
    {
       RowNode *aux;
@@ -3184,6 +3323,9 @@ void SparseMatrix::ScaleColumns(const Vector & sr)
    }
    else
    {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
       int j, end;
 
       for (int i=0; i < height; ++i)
@@ -3204,6 +3346,18 @@ SparseMatrix &SparseMatrix::operator+=(const SparseMatrix &B)
                << height << ", width = " << width << ", B.height = "
                << B.height << ", B.width = " << B.width);
 
+   if (Finalized())
+   {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
+   }
+   if (B.Finalized())
+   {
+      B.HostReadI();
+      B.HostReadJ();
+      B.HostReadData();
+   }
    for (int i = 0; i < height; i++)
    {
       SetColPtr(i);
@@ -3229,6 +3383,18 @@ SparseMatrix &SparseMatrix::operator+=(const SparseMatrix &B)
 
 void SparseMatrix::Add(const real_t a, const SparseMatrix &B)
 {
+   if (Finalized())
+   {
+      HostReadWriteI();
+      HostReadWriteJ();
+      HostReadWriteData();
+   }
+   if (B.Finalized())
+   {
+      B.HostReadI();
+      B.HostReadJ();
+      B.HostReadData();
+   }
    for (int i = 0; i < height; i++)
    {
       B.SetColPtr(i);
@@ -3280,6 +3446,8 @@ SparseMatrix &SparseMatrix::operator*=(real_t a)
 {
    if (Rows == NULL)
    {
+      HostReadWriteI();
+      HostReadWriteData();
       for (int i = 0, nnz = I[height]; i < nnz; i++)
       {
          A[i] *= a;
@@ -3629,8 +3797,10 @@ void SparseMatrix::Destroy()
 int SparseMatrix::ActualWidth() const
 {
    int awidth = 0;
-   if (A)
+   if (Finalized())
    {
+      HostReadI();
+      HostReadJ();
       const int *start_j = J;
       const int *end_j = J + I[height];
       for (const int *jptr = start_j; jptr != end_j; ++jptr)
@@ -3663,11 +3833,213 @@ void SparseMatrixFunction (SparseMatrix & S, real_t (*f)(real_t))
    }
 }
 
+#ifdef MFEM_USE_CUDA_OR_HIP
+#if !defined(MFEM_USE_CUDA) || (CUDA_VERSION >= 11000)
+// Device implementations of the free functions Transpose() and Mult() below.
+// They return NULL when an operand has no entries, so the host implementation
+// is used for such matrices.
+
+/// Whether @a A is a finalized CSR matrix with device-valid arrays.
+static bool HasDeviceCSR(const SparseMatrix &A)
+{
+   return Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK) &&
+          A.Finalized() &&
+          A.GetMemoryI().DeviceIsValid() &&
+          A.GetMemoryJ().DeviceIsValid() &&
+          A.GetMemoryData().DeviceIsValid();
+}
+
+/// The number of stored entries: the last entry of the device row-offset
+/// array, transferred as a single integer.
+static int DeviceNNZ(const SparseMatrix &A)
+{
+   int nnz = 0;
+   MFEM_Cu_or_Hip(MemcpyDtoH)(&nnz, A.ReadI() + A.Height(), sizeof(int));
+   return nnz;
+}
+
+/// A finalized CSR matrix of @a m rows, @a n columns and @a nnz entries,
+/// allocated in device memory.
+static SparseMatrix *NewDeviceCSR(int m, int n, int nnz)
+{
+   SparseMatrix *C = new SparseMatrix;
+   C->OverrideSize(m, n);
+   const MemoryType mt = Device::GetDeviceMemoryType();
+   C->GetMemoryI().New(m + 1, mt);
+   C->GetMemoryJ().New(nnz, mt);
+   C->GetMemoryData().New(nnz, mt);
+   return C;
+}
+
+/// Owner of the vendor sparse descriptors and device buffers of one device
+/// call, released when it goes out of scope, also when a vendor call throws.
+struct DeviceSparseDescriptors
+{
+   MFEM_cu_or_hip(sparseSpMatDescr_t) mat[3] = {};
+   MFEM_cu_or_hip(sparseSpGEMMDescr_t) gemm = nullptr;
+   void *buf[2] = {};
+
+   /// Allocate @a bytes of device workspace in slot @a i, if nonzero.
+   void *Alloc(int i, size_t bytes)
+   {
+      if (bytes > 0) { MFEM_Cu_or_Hip(MemAlloc)(&buf[i], bytes); }
+      return buf[i];
+   }
+
+   ~DeviceSparseDescriptors()
+   {
+      if (gemm) { MFEM_cu_or_hip(sparseSpGEMM_destroyDescr)(gemm); }
+      for (auto m : mat) { if (m) { MFEM_cu_or_hip(sparseDestroySpMat)(m); } }
+      for (void *b : buf) { if (b) { MFEM_Cu_or_Hip(MemFree)(b); } }
+   }
+};
+
+/// C = A^T, computed with cuSPARSE/hipSPARSE csr2csc on the device.
+static SparseMatrix *DeviceTranspose(const SparseMatrix &A,
+                                     MFEM_cu_or_hip(sparseHandle_t) handle)
+{
+   const int m = A.Height(), n = A.Width(), nnz = DeviceNNZ(A);
+   if (nnz == 0) { return nullptr; }
+   const int *d_I = A.ReadI();
+   const int *d_J = A.ReadJ();
+   const real_t *d_A = A.ReadData();
+
+   std::unique_ptr<SparseMatrix> At(NewDeviceCSR(n, m, nnz));
+   int *d_AtI = At->WriteI();
+   int *d_AtJ = At->WriteJ();
+   real_t *d_AtA = At->WriteData();
+
+   size_t buf = 0;
+   MFEM_CHECK_SPARSE(MFEM_cu_or_hip(sparseCsr2cscEx2_bufferSize)(
+                        handle, m, n, nnz, d_A, d_I, d_J, d_AtA, d_AtI, d_AtJ,
+                        MFEM_CUDA_or_HIP_REAL_T,
+                        MFEM_CU_or_HIP(SPARSE_ACTION_NUMERIC),
+                        MFEM_CU_or_HIP(SPARSE_INDEX_BASE_ZERO),
+                        MFEM_CU_or_HIP(SPARSE_CSR2CSC_ALG1), &buf));
+   DeviceSparseDescriptors descrs;
+   void *dBuf = descrs.Alloc(0, buf);
+   MFEM_CHECK_SPARSE(MFEM_cu_or_hip(sparseCsr2cscEx2)(
+                        handle, m, n, nnz, d_A, d_I, d_J, d_AtA, d_AtI, d_AtJ,
+                        MFEM_CUDA_or_HIP_REAL_T,
+                        MFEM_CU_or_HIP(SPARSE_ACTION_NUMERIC),
+                        MFEM_CU_or_HIP(SPARSE_INDEX_BASE_ZERO),
+                        MFEM_CU_or_HIP(SPARSE_CSR2CSC_ALG1), dBuf));
+   MFEM_STREAM_SYNC;
+   At->SortColumnIndices();
+   return At.release();
+}
+
+/// C = A B, computed with cuSPARSE/hipSPARSE SpGEMM on the device.
+static SparseMatrix *DeviceMult(const SparseMatrix &A, const SparseMatrix &B,
+                                MFEM_cu_or_hip(sparseHandle_t) handle)
+{
+   const int m = A.Height(), k = A.Width(), n = B.Width();
+   const int nnzA = DeviceNNZ(A), nnzB = DeviceNNZ(B);
+   if (nnzA == 0 || nnzB == 0) { return nullptr; }
+#ifdef MFEM_USE_HIP
+   if (!A.ColumnsAreSorted())
+   {
+      SparseMatrix sorted(A);
+      sorted.SortColumnIndices();
+      return DeviceMult(sorted, B, handle);
+   }
+   if (!B.ColumnsAreSorted())
+   {
+      SparseMatrix sorted(B);
+      sorted.SortColumnIndices();
+      return DeviceMult(A, sorted, handle);
+   }
+#endif
+   const auto op = MFEM_CU_or_HIP(SPARSE_OPERATION_NON_TRANSPOSE);
+   const auto idx = MFEM_CU_or_HIP(SPARSE_INDEX_32I);
+   const auto base = MFEM_CU_or_HIP(SPARSE_INDEX_BASE_ZERO);
+   const auto typ = MFEM_CUDA_or_HIP_REAL_T;
+   const auto alg = MFEM_CU_or_HIP(SPARSE_SPGEMM_DEFAULT);
+
+   DeviceSparseDescriptors descrs;
+   auto &matA = descrs.mat[0], &matB = descrs.mat[1], &matC = descrs.mat[2];
+   MFEM_CHECK_SPARSE(MFEM_cu_or_hip(sparseCreateCsr)(
+                        &matA, m, k, nnzA,
+                        const_cast<int*>(A.ReadI()),
+                        const_cast<int*>(A.ReadJ()),
+                        const_cast<real_t*>(A.ReadData()),
+                        idx, idx, base, typ));
+   MFEM_CHECK_SPARSE(MFEM_cu_or_hip(sparseCreateCsr)(
+                        &matB, k, n, nnzB,
+                        const_cast<int*>(B.ReadI()),
+                        const_cast<int*>(B.ReadJ()),
+                        const_cast<real_t*>(B.ReadData()),
+                        idx, idx, base, typ));
+   MFEM_CHECK_SPARSE(MFEM_cu_or_hip(sparseCreateCsr)(
+                        &matC, m, n, 0, nullptr, nullptr, nullptr,
+                        idx, idx, base, typ));
+
+   auto &desc = descrs.gemm;
+   MFEM_CHECK_SPARSE(MFEM_cu_or_hip(sparseSpGEMM_createDescr)(&desc));
+
+   const real_t alpha = 1.0, beta = 0.0;
+   size_t buf1 = 0;
+   MFEM_CHECK_SPARSE(MFEM_cu_or_hip(sparseSpGEMM_workEstimation)(
+                        handle, op, op, &alpha, matA, matB, &beta, matC,
+                        typ, alg, desc, &buf1, nullptr));
+   void *dBuf1 = descrs.Alloc(0, buf1);
+   MFEM_CHECK_SPARSE(MFEM_cu_or_hip(sparseSpGEMM_workEstimation)(
+                        handle, op, op, &alpha, matA, matB, &beta, matC,
+                        typ, alg, desc, &buf1, dBuf1));
+
+   size_t buf2 = 0;
+   MFEM_CHECK_SPARSE(MFEM_cu_or_hip(sparseSpGEMM_compute)(
+                        handle, op, op, &alpha, matA, matB, &beta, matC,
+                        typ, alg, desc, &buf2, nullptr));
+   void *dBuf2 = descrs.Alloc(1, buf2);
+   MFEM_CHECK_SPARSE(MFEM_cu_or_hip(sparseSpGEMM_compute)(
+                        handle, op, op, &alpha, matA, matB, &beta, matC,
+                        typ, alg, desc, &buf2, dBuf2));
+
+   int64_t cr = 0, cc = 0, cnnz = 0;
+   MFEM_CHECK_SPARSE(MFEM_cu_or_hip(sparseSpMatGetSize)(matC, &cr, &cc, &cnnz));
+   MFEM_VERIFY(cnnz <= (int64_t) std::numeric_limits<int>::max(),
+               "SparseMatrix::Mult overflow: SpGEMM nnz exceeds 32-bit I");
+
+   std::unique_ptr<SparseMatrix> C(NewDeviceCSR(m, n, (int) cnnz));
+   if (cnnz > 0)
+   {
+      MFEM_CHECK_SPARSE(MFEM_cu_or_hip(sparseCsrSetPointers)(
+                           matC, C->WriteI(), C->WriteJ(), C->WriteData()));
+      MFEM_CHECK_SPARSE(MFEM_cu_or_hip(sparseSpGEMM_copy)(
+                           handle, op, op, &alpha, matA, matB, &beta, matC,
+                           typ, alg, desc));
+   }
+   else
+   {
+      int *d_CI = C->WriteI();
+      // Managed memory starts host-only. Mark J and the values too.
+      C->WriteJ();
+      C->WriteData();
+      mfem::forall(m + 1, [=] MFEM_HOST_DEVICE (int i) { d_CI[i] = 0; });
+   }
+   MFEM_STREAM_SYNC;
+
+   if (cnnz > 0) { C->SortColumnIndices(); }
+   return C.release();
+}
+#endif // !defined(MFEM_USE_CUDA) || (CUDA_VERSION >= 11000)
+#endif // MFEM_USE_CUDA_OR_HIP
+
 SparseMatrix *Transpose (const SparseMatrix &A)
 {
    MFEM_VERIFY(
       A.Finalized(),
       "Finalize must be called before Transpose. Use TransposeRowMatrix instead");
+
+#ifdef MFEM_USE_CUDA_OR_HIP
+#if !defined(MFEM_USE_CUDA) || (CUDA_VERSION >= 11000)
+   if (A.useGPUSparse && SparseMatrix::handle && HasDeviceCSR(A))
+   {
+      if (auto *At = DeviceTranspose(A, SparseMatrix::handle)) { return At; }
+   }
+#endif
+#endif
 
    int i, j, end;
    const int *A_i, *A_j;
@@ -3799,9 +4171,19 @@ SparseMatrix *TransposeAbstractSparseMatrix (const AbstractSparseMatrix &A,
 SparseMatrix *Mult (const SparseMatrix &A, const SparseMatrix &B,
                     SparseMatrix *OAB)
 {
+#ifdef MFEM_USE_CUDA_OR_HIP
+#if !defined(MFEM_USE_CUDA) || (CUDA_VERSION >= 11000)
+   if (OAB == NULL && A.useGPUSparse && B.useGPUSparse &&
+       SparseMatrix::handle && HasDeviceCSR(A) && HasDeviceCSR(B))
+   {
+      MFEM_VERIFY(A.Width() == B.Height(), "Incompatible matrix dimensions");
+      if (auto *C = DeviceMult(A, B, SparseMatrix::handle)) { return C; }
+   }
+#endif
+#endif
    int nrowsA, ncolsA, nrowsB, ncolsB;
    const int *A_i, *A_j, *B_i, *B_j;
-   int *C_i, *C_j, *B_marker;
+   int *C_i, *C_j;
    const real_t *A_data, *B_data;
    real_t *C_data;
    int ia, ib, ic, ja, jb, num_nonzeros;
@@ -3825,7 +4207,7 @@ SparseMatrix *Mult (const SparseMatrix &A, const SparseMatrix &B,
    B_j    = B.HostReadJ();
    B_data = B.HostReadData();
 
-   B_marker = new int[ncolsB];
+   Array<int> B_marker(ncolsB);
 
    for (ib = 0; ib < ncolsB; ib++)
    {
@@ -3876,9 +4258,59 @@ SparseMatrix *Mult (const SparseMatrix &A, const SparseMatrix &B,
                   << " ncolsB = " << ncolsB
                   << ", C->Width() = " << C->Width());
 
-      // C_i    = C->HostReadI(); // not used
-      C_j    = C->HostWriteJ();
+      const int *C_rows = C->HostReadI();
+      const int *C_columns = C->HostReadJ();
+      // The row clear below overwrites C before A and B are read. Copy an
+      // input that uses C's value array, including a matrix that aliases it.
       C_data = C->HostWriteData();
+      const real_t *const C_values = C_data;
+      const int C_nnz = C->NumNonZeroElems();
+      auto overlaps_output = [C_values, C_nnz](const real_t *values, int nnz)
+      {
+         const std::less<const real_t *> less;
+         return nnz > 0 && C_nnz > 0 &&
+                less(values, C_values + C_nnz) && less(C_values, values + nnz);
+      };
+      Vector A_saved, B_saved;
+      const bool overlaps_A = overlaps_output(A_data, A.NumNonZeroElems());
+      const bool overlaps_B = overlaps_output(B_data, B.NumNonZeroElems());
+      if (overlaps_A)
+      {
+         const int nnz = A.NumNonZeroElems();
+         A_saved.SetSize(nnz);
+         for (int i = 0; i < nnz; i++) { A_saved(i) = A_data[i]; }
+         A_data = A_saved.GetData();
+      }
+      if (overlaps_B)
+      {
+         const int nnz = B.NumNonZeroElems();
+         B_saved.SetSize(nnz);
+         for (int i = 0; i < nnz; i++) { B_saved(i) = B_data[i]; }
+         B_data = B_saved.GetData();
+      }
+      for (ic = 0; ic < nrowsA; ic++)
+      {
+         for (int entry = C_rows[ic]; entry < C_rows[ic+1]; entry++)
+         {
+            B_marker[C_columns[entry]] = entry;
+            C_data[entry] = 0.0;
+         }
+         for (ia = A_i[ic]; ia < A_i[ic+1]; ia++)
+         {
+            ja = A_j[ia];
+            for (ib = B_i[ja]; ib < B_i[ja+1]; ib++)
+            {
+               const int entry = B_marker[B_j[ib]];
+               MFEM_VERIFY(entry >= C_rows[ic] && entry < C_rows[ic+1],
+                           "Pre-allocated output matrix has an "
+                           "incompatible graph");
+               C_data[entry] += A_data[ia]*B_data[ib];
+            }
+         }
+      }
+      if (overlaps_A) { A.GetMemoryData().Sync(C->GetMemoryData()); }
+      if (overlaps_B) { B.GetMemoryData().Sync(C->GetMemoryData()); }
+      return C;
    }
 
    counter = 0;
@@ -3897,10 +4329,7 @@ SparseMatrix *Mult (const SparseMatrix &A, const SparseMatrix &B,
             if (B_marker[jb] < row_start)
             {
                B_marker[jb] = counter;
-               if (OAB == NULL)
-               {
-                  C_j[counter] = jb;
-               }
+               C_j[counter] = jb;
                C_data[counter] = a_entry*b_entry;
                counter++;
             }
@@ -3911,15 +4340,6 @@ SparseMatrix *Mult (const SparseMatrix &A, const SparseMatrix &B,
          }
       }
    }
-
-   MFEM_VERIFY(
-      OAB == NULL || counter == OAB->NumNonZeroElems(),
-      "With pre-allocated output matrix, number of non-zeros ("
-      << OAB->NumNonZeroElems()
-      << ") did not match number of entries changed from matrix-matrix multiply, "
-      << counter);
-
-   delete [] B_marker;
 
    return C;
 }
@@ -4090,16 +4510,20 @@ SparseMatrix *RAP(const SparseMatrix &Rt, const SparseMatrix &A,
 SparseMatrix *Mult_AtDA (const SparseMatrix &A, const Vector &D,
                          SparseMatrix *OAtDA)
 {
-   int i, At_nnz, *At_j;
+   int i, At_nnz;
+   const int *At_j;
    real_t *At_data;
+   const real_t *D_data = D.HostRead();
 
    SparseMatrix *At = Transpose (A);
    At_nnz  = At -> NumNonZeroElems();
-   At_j    = At -> GetJ();
-   At_data = At -> GetData();
+   At_j    = At -> HostReadJ();
+   At_data = At -> HostReadWriteData();
+   MFEM_ASSERT(D.Size() == A.Height(),
+               "D.Size() = " << D.Size() << ", A.Height() = " << A.Height());
    for (i = 0; i < At_nnz; i++)
    {
-      At_data[i] *= D(At_j[i]);
+      At_data[i] *= D_data[At_j[i]];
    }
    SparseMatrix *AtDA = Mult (*At, A, OAtDA);
    delete At;
