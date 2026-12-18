@@ -914,20 +914,25 @@ inline MFEM_HOST_DEVICE void GradTranspose3d(const int d1d, const int q1d,
    Grad3d<VDIM, DIM, MQ1, true>(d1d, q1d, smem, B, G, X, Y, c);
 }
 
+// Helpers with an optional BLOCK template parameter: a positive BLOCK must equal
+// the launched thread-block size on every axis (a BLOCK^3 block) and becomes
+// the compile-time thread-loop stride; 0 keeps the runtime block dimensions.
+// Debug builds check this on the device (MFEM_ASSERT_THREAD_BLOCK).
 /// Load B1d matrix into shared memory
-template<int MD1, int MQ1>
+template<int MD1, int MQ1, int BLOCK = 0>
 MFEM_HOST_DEVICE inline void LoadB(const int D1D, const int Q1D,
                                    const ConstDeviceMatrix &b,
                                    real_t (&sB)[MQ1*MD1])
 {
+   MFEM_ASSERT_THREAD_BLOCK(BLOCK);
    const int tidz = MFEM_THREAD_ID(z);
    DeviceMatrix B(sB, D1D, Q1D);
 
    if (tidz == 0)
    {
-      MFEM_FOREACH_THREAD(d,y,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(d,y,D1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(y))
       {
-         MFEM_FOREACH_THREAD(q,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(q,x,Q1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(x))
          {
             B(d,q) = b(q,d);
          }
@@ -959,21 +964,22 @@ MFEM_HOST_DEVICE inline void LoadBt(const int D1D, const int Q1D,
 }
 
 /// Load B1d & G1d matrices into shared memory
-template<int MD1, int MQ1>
+template<int MD1, int MQ1, int BLOCK = 0>
 MFEM_HOST_DEVICE inline void LoadBG(const int D1D, const int Q1D,
                                     const ConstDeviceMatrix &b,
                                     const ConstDeviceMatrix &g,
                                     real_t (&sBG)[2][MQ1*MD1])
 {
+   MFEM_ASSERT_THREAD_BLOCK(BLOCK);
    const int tidz = MFEM_THREAD_ID(z);
    DeviceMatrix B(sBG[0], D1D, Q1D);
    DeviceMatrix G(sBG[1], D1D, Q1D);
 
    if (tidz == 0)
    {
-      MFEM_FOREACH_THREAD(d,y,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(d,y,D1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(y))
       {
-         MFEM_FOREACH_THREAD(q,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(q,x,Q1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(x))
          {
             B(d,q) = b(q,d);
             G(d,q) = g(q,d);
@@ -1552,15 +1558,18 @@ MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D,
 }
 
 /// Load 3D scalar input vector into shared memory, with comp & DeviceTensor
+template<int BLOCK = 0>
 MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D, const int c,
                                    const DeviceTensor<5, const real_t> &x,
                                    DeviceTensor<3> &X)
 {
-   MFEM_FOREACH_THREAD(dz,z,D1D)
+   MFEM_ASSERT_THREAD_BLOCK(BLOCK);
+   MFEM_FOREACH_THREAD_STRIDE(dz,z,D1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(z))
    {
-      MFEM_FOREACH_THREAD(dy,y,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dy,y,D1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(y))
       {
-         MFEM_FOREACH_THREAD(dx,x,D1D)
+         MFEM_FOREACH_THREAD_STRIDE(dx,x,D1D,
+                                    BLOCK ? BLOCK : MFEM_THREAD_SIZE(x))
          {
             X(dx,dy,dz) = x(dx,dy,dz,c,e);
          }
@@ -1576,20 +1585,23 @@ MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D, const int c,
                                    real_t (&sm)[MD1*MD1*MD1])
 {
    DeviceCube X(sm, D1D, D1D, D1D);
-   return LoadX<MD1>(e,D1D,c,x,X);
+   LoadX(e,D1D,c,x,X);
 }
 
 /// 3D Scalar Evaluation, 1/3
+template<int BLOCK = 0>
 MFEM_HOST_DEVICE inline void EvalX(const int D1D, const int Q1D,
                                    ConstDeviceMatrix &B,
                                    const DeviceCube &DDD,
                                    DeviceCube &DDQ)
 {
-   MFEM_FOREACH_THREAD(dz,z,D1D)
+   MFEM_ASSERT_THREAD_BLOCK(BLOCK);
+   MFEM_FOREACH_THREAD_STRIDE(dz,z,D1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(z))
    {
-      MFEM_FOREACH_THREAD(dy,y,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dy,y,D1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(y))
       {
-         MFEM_FOREACH_THREAD(qx,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(qx,x,Q1D,
+                                    BLOCK ? BLOCK : MFEM_THREAD_SIZE(x))
          {
             real_t u = 0.0;
             for (int dx = 0; dx < D1D; ++dx)
@@ -1617,16 +1629,19 @@ MFEM_HOST_DEVICE inline void EvalX(const int D1D, const int Q1D,
 }
 
 /// 3D Scalar Evaluation, 2/3
+template<int BLOCK = 0>
 MFEM_HOST_DEVICE inline void EvalY(const int D1D, const int Q1D,
                                    ConstDeviceMatrix &B,
                                    const DeviceCube &DDQ,
                                    DeviceCube &DQQ)
 {
-   MFEM_FOREACH_THREAD(dz,z,D1D)
+   MFEM_ASSERT_THREAD_BLOCK(BLOCK);
+   MFEM_FOREACH_THREAD_STRIDE(dz,z,D1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(z))
    {
-      MFEM_FOREACH_THREAD(qy,y,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qy,y,Q1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(y))
       {
-         MFEM_FOREACH_THREAD(qx,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(qx,x,Q1D,
+                                    BLOCK ? BLOCK : MFEM_THREAD_SIZE(x))
          {
             real_t u = 0.0;
             for (int dy = 0; dy < D1D; ++dy)
@@ -1654,16 +1669,19 @@ MFEM_HOST_DEVICE inline void EvalY(const int D1D, const int Q1D,
 }
 
 /// 3D Scalar Evaluation, 3/3
+template<int BLOCK = 0>
 MFEM_HOST_DEVICE inline void EvalZ(const int D1D, const int Q1D,
                                    ConstDeviceMatrix &B,
                                    const DeviceCube &DQQ,
                                    DeviceCube &QQQ)
 {
-   MFEM_FOREACH_THREAD(qz,z,Q1D)
+   MFEM_ASSERT_THREAD_BLOCK(BLOCK);
+   MFEM_FOREACH_THREAD_STRIDE(qz,z,Q1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(z))
    {
-      MFEM_FOREACH_THREAD(qy,y,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qy,y,Q1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(y))
       {
-         MFEM_FOREACH_THREAD(qx,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(qx,x,Q1D,
+                                    BLOCK ? BLOCK : MFEM_THREAD_SIZE(x))
          {
             real_t u = 0.0;
             for (int dz = 0; dz < D1D; ++dz)
@@ -1709,20 +1727,22 @@ MFEM_HOST_DEVICE inline void PullEval(const int Q1D,
 }
 
 /// Load 3D input vector into shared memory
-template<int MD1>
+template<int MD1, int BLOCK = 0>
 MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D,
                                    const DeviceTensor<5, const real_t> &X,
                                    real_t (*sm)[MD1*MD1*MD1])
 {
+   MFEM_ASSERT_THREAD_BLOCK(BLOCK);
    DeviceCube Xx(sm[0], D1D, D1D, D1D);
    DeviceCube Xy(sm[1], D1D, D1D, D1D);
    DeviceCube Xz(sm[2], D1D, D1D, D1D);
 
-   MFEM_FOREACH_THREAD(dz,z,D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dz,z,D1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(z))
    {
-      MFEM_FOREACH_THREAD(dy,y,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dy,y,D1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(y))
       {
-         MFEM_FOREACH_THREAD(dx,x,D1D)
+         MFEM_FOREACH_THREAD_STRIDE(dx,x,D1D,
+                                    BLOCK ? BLOCK : MFEM_THREAD_SIZE(x))
          {
             Xx(dx,dy,dz) = X(dx,dy,dz,0,e);
             Xy(dx,dy,dz) = X(dx,dy,dz,1,e);
@@ -1992,12 +2012,13 @@ MFEM_HOST_DEVICE inline void EvalZt(const int D1D, const int Q1D,
 }
 
 /// 3D Gradient, 1/3
-template<int MD1, int MQ1>
+template<int MD1, int MQ1, int BLOCK = 0>
 MFEM_HOST_DEVICE inline void GradX(const int D1D, const int Q1D,
                                    const real_t (*sBG)[MQ1*MD1],
                                    const real_t (*sDDD)[MD1*MD1*MD1],
                                    real_t (*sDDQ)[MD1*MD1*MQ1])
 {
+   MFEM_ASSERT_THREAD_BLOCK(BLOCK);
    ConstDeviceMatrix B(sBG[0], D1D, Q1D);
    ConstDeviceMatrix G(sBG[1], D1D, Q1D);
    ConstDeviceCube Xx(sDDD[0], D1D, D1D, D1D);
@@ -2010,11 +2031,12 @@ MFEM_HOST_DEVICE inline void GradX(const int D1D, const int Q1D,
    DeviceCube XzB(sDDQ[4], Q1D, D1D, D1D);
    DeviceCube XzG(sDDQ[5], Q1D, D1D, D1D);
 
-   MFEM_FOREACH_THREAD(dz,z,D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dz,z,D1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(z))
    {
-      MFEM_FOREACH_THREAD(dy,y,D1D)
+      MFEM_FOREACH_THREAD_STRIDE(dy,y,D1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(y))
       {
-         MFEM_FOREACH_THREAD(qx,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(qx,x,Q1D,
+                                    BLOCK ? BLOCK : MFEM_THREAD_SIZE(x))
          {
             real_t u[3] = {0.0, 0.0, 0.0};
             real_t v[3] = {0.0, 0.0, 0.0};
@@ -2047,12 +2069,13 @@ MFEM_HOST_DEVICE inline void GradX(const int D1D, const int Q1D,
 }
 
 /// 3D Gradient, 2/3
-template<int MD1, int MQ1>
+template<int MD1, int MQ1, int BLOCK = 0>
 MFEM_HOST_DEVICE inline void GradY(const int D1D, const int Q1D,
                                    const real_t (*sBG)[MQ1*MD1],
                                    const real_t (*sDDQ)[MD1*MD1*MQ1],
                                    real_t (*sDQQ)[MD1*MQ1*MQ1])
 {
+   MFEM_ASSERT_THREAD_BLOCK(BLOCK);
    ConstDeviceMatrix B(sBG[0], D1D, Q1D);
    ConstDeviceMatrix G(sBG[1], D1D, Q1D);
    ConstDeviceCube XxB(sDDQ[0], Q1D, D1D, D1D);
@@ -2071,11 +2094,12 @@ MFEM_HOST_DEVICE inline void GradY(const int D1D, const int Q1D,
    DeviceCube XzBG(sDQQ[7], Q1D, Q1D, D1D);
    DeviceCube XzGB(sDQQ[8], Q1D, Q1D, D1D);
 
-   MFEM_FOREACH_THREAD(dz,z,D1D)
+   MFEM_FOREACH_THREAD_STRIDE(dz,z,D1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(z))
    {
-      MFEM_FOREACH_THREAD(qy,y,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qy,y,Q1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(y))
       {
-         MFEM_FOREACH_THREAD(qx,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(qx,x,Q1D,
+                                    BLOCK ? BLOCK : MFEM_THREAD_SIZE(x))
          {
             real_t u[3] = {0.0, 0.0, 0.0};
             real_t v[3] = {0.0, 0.0, 0.0};
@@ -2115,12 +2139,13 @@ MFEM_HOST_DEVICE inline void GradY(const int D1D, const int Q1D,
 }
 
 /// 3D Gradient, 3/3
-template<int MD1, int MQ1>
+template<int MD1, int MQ1, int BLOCK = 0>
 MFEM_HOST_DEVICE inline void GradZ(const int D1D, const int Q1D,
                                    const real_t (*sBG)[MQ1*MD1],
                                    const real_t (*sDQQ)[MD1*MQ1*MQ1],
                                    real_t (*sQQQ)[MQ1*MQ1*MQ1])
 {
+   MFEM_ASSERT_THREAD_BLOCK(BLOCK);
    ConstDeviceMatrix B(sBG[0], D1D, Q1D);
    ConstDeviceMatrix G(sBG[1], D1D, Q1D);
    ConstDeviceCube XxBB(sDQQ[0], Q1D, Q1D, D1D);
@@ -2142,11 +2167,12 @@ MFEM_HOST_DEVICE inline void GradZ(const int D1D, const int Q1D,
    DeviceCube XzBGB(sQQQ[7], Q1D, Q1D, Q1D);
    DeviceCube XzGBB(sQQQ[8], Q1D, Q1D, Q1D);
 
-   MFEM_FOREACH_THREAD(qz,z,Q1D)
+   MFEM_FOREACH_THREAD_STRIDE(qz,z,Q1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(z))
    {
-      MFEM_FOREACH_THREAD(qy,y,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qy,y,Q1D,BLOCK ? BLOCK : MFEM_THREAD_SIZE(y))
       {
-         MFEM_FOREACH_THREAD(qx,x,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(qx,x,Q1D,
+                                    BLOCK ? BLOCK : MFEM_THREAD_SIZE(x))
          {
             real_t u[3] = {0.0, 0.0, 0.0};
             real_t v[3] = {0.0, 0.0, 0.0};
