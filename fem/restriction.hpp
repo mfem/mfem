@@ -24,6 +24,31 @@ enum class ElementDofOrdering;
 
 class FaceQuadratureSpace;
 
+/** @brief Non-owning view of the map between entity (element or face) DOFs
+    and FiniteElementSpace DOFs, as stored by the restrictions.
+
+    The DOF counts and indices are for one copy of the finite element basis,
+    before expansion by FiniteElementSpace::GetVDim(). The basis functions
+    themselves can be scalar- or vector-valued.
+
+    DOF i of entity e is the entity DOF e*dof + i. @a gather_map gives the
+    space DOF of every entity DOF; @a indices lists the entity DOFs of every
+    space DOF k in the range [offsets[k], offsets[k+1]). A negative entry -1-k
+    stands for k with a sign flip. The map encodes signed permutations, as
+    used by Nedelec elements on quadrilaterals and hexahedra. It does not
+    encode a DofTransformation. */
+struct EntityDofMap
+{
+   int ne;      ///< Number of entities
+   int dof;     ///< Number of DOFs per entity before expansion by @a vdim
+   int ndofs;   ///< Number of DOFs of the space (FiniteElementSpace::GetNDofs())
+   int vdim;    ///< Number of copies of the finite element basis
+   bool byvdim; ///< Whether the L-vectors of the space are ordered byVDIM
+   const Array<int> &gather_map; ///< Space dof of each entity dof
+   const Array<int> &offsets;    ///< Ranges in @a indices, ndofs + 1 entries
+   const Array<int> &indices;    ///< Entity dofs of each space dof
+};
+
 /// Abstract base class that defines an interface for element restrictions.
 class ElementRestrictionOperator : public Operator
 {
@@ -32,6 +57,9 @@ public:
    /// of freedom @a y.
    void AddMultTranspose(const Vector &x, Vector &y,
                          const real_t a = 1.0) const override = 0;
+
+   /// The map between the element dofs and the dofs of the space.
+   virtual EntityDofMap GetEntityDofMap() const = 0;
 };
 
 /// Operator that converts FiniteElementSpace L-vectors to E-vectors.
@@ -93,6 +121,8 @@ public:
    /** Fill the J and Data arrays of SparseMatrix corresponding to the sparsity
        pattern given by this ElementRestriction, and the values of ea_data. */
    void FillJAndData(const Vector &ea_data, SparseMatrix &mat) const;
+
+   EntityDofMap GetEntityDofMap() const override;
    /// @private Not part of the public interface (device kernel limitation).
    ///
    /// Performs either MultTranspose or AddMultTranspose depending on the
@@ -119,6 +149,8 @@ class L2ElementRestriction : public ElementRestrictionOperator
    const bool byvdim;
    const int ndof;
    const int ndofs;
+   // The identity map of GetEntityDofMap(), built on first use
+   mutable Array<int> identity, identity_offsets;
 public:
    L2ElementRestriction(const FiniteElementSpace&);
    void Mult(const Vector &x, Vector &y) const override;
@@ -137,6 +169,8 @@ public:
    /** Fill the J and Data arrays of SparseMatrix corresponding to the sparsity
        pattern given by this L2ElementRestriction, and the values of ea_data. */
    void FillJAndData(const Vector &ea_data, SparseMatrix &mat) const;
+
+   EntityDofMap GetEntityDofMap() const override;
    /// @private Not part of the public interface (device kernel limitation).
    ///
    /// Performs either MultTranspose or AddMultTranspose depending on the
@@ -393,6 +427,8 @@ public:
       AddAbsMultTranspose(x, y);
    }
 
+   virtual EntityDofMap GetEntityDofMap() const;
+
 private:
    /** @brief Compute the scatter indices: L-vector to E-vector, and the offsets
        for the gathering: E-vector to L-vector.
@@ -538,6 +574,14 @@ public:
        @param[in]  a Scalar coefficient for addition. */
    void AddMultTranspose(const Vector &x, Vector &y,
                          const real_t a = 1.0) const override;
+
+   /** @brief Return the map from face dofs to the local dofs of element 1.
+
+       Requires L2FaceValues::SingleValued. An EntityDofMap views a single
+       forward map with one local space dof per face dof. The double-valued
+       restriction stores the two sides separately, and the second side may
+       be zero on a boundary face or read from a face neighbor in parallel. */
+   virtual EntityDofMap GetEntityDofMap() const;
 
    /** @brief Fill the I array of SparseMatrix corresponding to the sparsity
        pattern given by this L2FaceRestriction.
@@ -962,6 +1006,9 @@ public:
                      The face_dofs are ordered according to the given
                      ElementDofOrdering. */
    void Mult(const Vector &x, Vector &y) const override;
+
+   /// The map of the boundary faces; interior faces are interpolated.
+   EntityDofMap GetEntityDofMap() const override;
 
    /** @brief Gather the degrees of freedom, i.e. goes from face E-Vector to
        L-Vector.
