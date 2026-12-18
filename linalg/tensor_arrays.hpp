@@ -100,7 +100,7 @@ public:
 
    static constexpr auto tensor_dims = sizeof...(tensor_sizes);
    static constexpr auto total_dims = ndims + tensor_dims;
-   // Note: this method can be replaced with a static constrexpr data member,
+   // Note: this method can be replaced with a static constexpr data member,
    // however, nvcc has issues with that implementation.
    static constexpr auto tensor_sizes_array() noexcept
    {
