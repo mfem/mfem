@@ -20,6 +20,9 @@ TEST_CASE("Tensor array generic tests", "[TensorArray][GPU]")
    const int size = 10;
    static constexpr int dim = 3; // 'static' is needed for MSVC
 
+   Vector s_data(size);
+   s_data.UseDevice(true);
+   s_data = 1_r;
    Vector vec_data(size*dim), mat_data(size*dim*dim);
    vec_data.UseDevice(true);
    vec_data = 1_r;
@@ -29,6 +32,7 @@ TEST_CASE("Tensor array generic tests", "[TensorArray][GPU]")
    vec2_data.UseDevice(true);
    vec2_data = 2_r;
 
+   auto s = make_tensor_array(s_data.Write(), size);
    auto vec = make_tensor_array<dim>(vec_data.ReadWrite(), size);
    auto mat = make_tensor_array<dim,dim>(mat_data.Read(), size);
    auto vec2 = make_tensor_array<dim>(vec2_data.Write(), size);
@@ -38,6 +42,9 @@ TEST_CASE("Tensor array generic tests", "[TensorArray][GPU]")
       // Test the usage of tensor array methods inside a kernel
       auto mat_t = make_tensor_array<dim,dim>(mat.data(), size);
       mat_t.set_layout({0, 2, 1});
+
+      [[maybe_unused]] constexpr auto s_rank = s.rank();
+      [[maybe_unused]] constexpr auto s_tensor_rank = s.tensor_rank();
 
       [[maybe_unused]] constexpr auto v_rank = vec.rank();
       [[maybe_unused]] auto v_size_0 = vec.size(0);
@@ -50,6 +57,8 @@ TEST_CASE("Tensor array generic tests", "[TensorArray][GPU]")
 
       [[maybe_unused]] auto v_get_tensor_i = vec.get_tensor(i);
       [[maybe_unused]] auto m_get_tensor_i = mat.get_tensor(i);
+
+      s(i) = 3_r;
 
       // vec(i)   ->   vec.get_accessor(i)
       // vec2(i)  ->   vec2.get_accessor(i)
