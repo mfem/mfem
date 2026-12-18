@@ -17,6 +17,8 @@
 #include "bilininteg_mass_kernels.hpp"
 #include "bilininteg_mass_pa_simplices.hpp"
 
+#include <typeinfo>
+
 namespace mfem
 {
 
@@ -205,6 +207,36 @@ void MassIntegrator::AddMultPA(const Vector &x, Vector &y) const
          ApplyPAKernels::Run(dim, D1D, Q1D, ne, B, Bt, D, x, y, D1D, Q1D);
       }
    }
+}
+
+bool MassIntegrator::MultPA(const Vector &x, Vector &y) const
+{
+   // A derived class may override AddMultPA() with a different action, which
+   // the overwrite kernels below would silently skip. Only use them for
+   // MassIntegrator itself; derived classes can override MultPA() to opt in.
+   if (typeid(*this) != typeid(MassIntegrator)) { return false; }
+   // Only the specialized 2D/3D tensor-product kernels support overwriting the
+   // output; every other configuration reports "unsupported" so that the
+   // caller falls back to y = 0; AddMultPA(x, y).
+   if (DeviceCanUseCeed() || fespace->UsesRaggedTensorBasis())
+   {
+      return false;
+   }
+#ifdef MFEM_USE_OCCA
+   if (DeviceCanUseOcca()) { return false; }
+#endif
+   // The kernels write ne * dofs1D^dim entries. Any other E-vector size (e.g.
+   // vdim > 1 spaces) would leave part of y stale, so fall back in that case.
+   const int elem_dofs = dim == 2 ? dofs1D * dofs1D : dofs1D * dofs1D * dofs1D;
+   if (x.Size() != ne * elem_dofs || y.Size() != ne * elem_dofs)
+   {
+      return false;
+   }
+   const auto &table = ApplyPAOverwriteKernels::GetDispatchTable();
+   const auto it = table.find(std::make_tuple(dim, dofs1D, quad1D));
+   if (it == table.end()) { return false; }
+   it->second(ne, maps->B, maps->Bt, pa_data, x, y, dofs1D, quad1D);
+   return true;
 }
 
 void MassIntegrator::AddAbsMultPA(const Vector &x, Vector &y) const
