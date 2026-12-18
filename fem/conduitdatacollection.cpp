@@ -168,7 +168,7 @@ void MeshEdges(const mfem::Mesh &mesh, conduit::Node &n_mesh)
 
   @return A vector containing zone numbers in their spatially-sorted order.
  */
-std::vector<conduit::index_t> spatial_ordering(const conduit::Node &n_topo)
+std::vector<conduit::index_t> SpatialOrdering(const conduit::Node &n_topo)
 {
    // Compute centroids on the new topology, to make a new point mesh topology.
    conduit::Node n_centroids;
@@ -308,7 +308,7 @@ void GetExpandedGroupNodes(const conduit::Node &n_adjset,
   @param func The function to call with the ids.
  */
 template <typename FuncType>
-void iterate_element_faces(const conduit::Node &n_topo, FuncType &&func)
+void IterateElementFaces(const conduit::Node &n_topo, FuncType &&func)
 {
    // Iterate over the elements in the topology and for each face or edge,
    // invoke a function.
@@ -393,12 +393,12 @@ inline KeyType makeKey(const conduit::index_t *ids, conduit::index_t nids)
   @return A map of keys to counts.
  */
 template <typename FuncType>
-void iterate_external_faces(const conduit::Node &n_topo, FuncType &&func)
+void IterateExternalFaces(const conduit::Node &n_topo, FuncType &&func)
 {
    KeyCountMap counts;
 
    // Do a pass over the topology faces (or edges) to count how many times they are used.
-   iterate_element_faces(n_topo, [&](conduit::index_t, const conduit::index_t *ids, conduit::index_t nids)
+   IterateElementFaces(n_topo, [&](conduit::index_t, const conduit::index_t *ids, conduit::index_t nids)
    {
       const auto key = makeKey(ids, nids);
       auto it = counts.find(key);
@@ -412,7 +412,7 @@ void iterate_external_faces(const conduit::Node &n_topo, FuncType &&func)
       }
    });
    // Now iterate again and only invoke the function on the external faces/edges.
-   iterate_element_faces(n_topo, [&](conduit::index_t element_number, const conduit::index_t *ids, conduit::index_t nids)
+   IterateElementFaces(n_topo, [&](conduit::index_t element_number, const conduit::index_t *ids, conduit::index_t nids)
    {
       const auto key = makeKey(ids, nids);
       const auto it = counts.find(key);
@@ -434,7 +434,7 @@ void iterate_external_faces(const conduit::Node &n_topo, FuncType &&func)
   @param newTopoName The name for the topology in the output mesh node.
   @param makeEdges Whether we are making edges. This only has an effect in 3D.
  */
-void build_external_mesh(const conduit::Node &n_mesh, const std::string &topoName, conduit::Node &n_output, const std::string &newTopoName, bool makeEdges)
+void BuildExternalMesh(const conduit::Node &n_mesh, const std::string &topoName, conduit::Node &n_output, const std::string &newTopoName, bool makeEdges)
 {
    const conduit::Node &n_topo = n_mesh["topologies/" + topoName];
    const conduit::Node *n_coordset = conduit::blueprint::mesh::utils::find_reference_node(n_topo, "coordset");
@@ -452,7 +452,7 @@ void build_external_mesh(const conduit::Node &n_mesh, const std::string &topoNam
       // This will emit edges or faces depending on the input topo dimension.
       // We will make edges
       std::set<KeyType> edgeExists;
-      iterate_external_faces(n_topo, [&](conduit::index_t element_number, const conduit::index_t *ids, conduit::index_t nids)
+      IterateExternalFaces(n_topo, [&](conduit::index_t element_number, const conduit::index_t *ids, conduit::index_t nids)
       {
          // we have a polygonal shape. Emit lines.
          for(conduit::index_t i = 0; i < nids; i++)
@@ -478,7 +478,7 @@ void build_external_mesh(const conduit::Node &n_mesh, const std::string &topoNam
    {
       shape = (ndims == 3) ? "polygonal" : "line";
       // This will emit edges or faces depending on the input topo dimension.
-      iterate_external_faces(n_topo, [&](conduit::index_t element_number, const conduit::index_t *ids, conduit::index_t nids)
+      IterateExternalFaces(n_topo, [&](conduit::index_t element_number, const conduit::index_t *ids, conduit::index_t nids)
       {
          for(conduit::index_t i = 0; i < nids; i++)
          {
@@ -523,10 +523,10 @@ void build_external_mesh(const conduit::Node &n_mesh, const std::string &topoNam
   @param n_output The output mesh.
   @param newTopoName The name of the new topology in @a n_output.
  */
-void build_external_faces_mesh(const conduit::Node &n_mesh, const std::string &topoName, conduit::Node &n_output, const std::string &newTopoName)
+void BuildExternalFacesMesh(const conduit::Node &n_mesh, const std::string &topoName, conduit::Node &n_output, const std::string &newTopoName)
 {
    const bool makeEdges = false;
-   build_external_mesh(n_mesh, topoName, n_output, newTopoName, makeEdges);
+   BuildExternalMesh(n_mesh, topoName, n_output, newTopoName, makeEdges);
 }
 
 /**
@@ -537,10 +537,10 @@ void build_external_faces_mesh(const conduit::Node &n_mesh, const std::string &t
   @param n_output The output mesh.
   @param newTopoName The name of the new topology in @a n_output.
  */
-void build_external_edges_mesh(const conduit::Node &n_mesh, const std::string &topoName, conduit::Node &n_output, const std::string &newTopoName)
+void BuildExternalEdgesMesh(const conduit::Node &n_mesh, const std::string &topoName, conduit::Node &n_output, const std::string &newTopoName)
 {
    const bool makeEdges = true;
-   build_external_mesh(n_mesh, topoName, n_output, newTopoName, makeEdges);
+   BuildExternalMesh(n_mesh, topoName, n_output, newTopoName, makeEdges);
 }
 
 /**
@@ -552,7 +552,7 @@ void build_external_edges_mesh(const conduit::Node &n_mesh, const std::string &t
   @param newTopoName The name of the new topology in @a n_output.
   @param selectedElements A set containing the elements we will copy (does not determine new element order).
  */
-void extract_mesh_elements(const conduit::Node &n_mesh, const std::string &topoName, conduit::Node &n_output, const std::string &newTopoName, const std::set<conduit::index_t> &selectedElements)
+void ExtractMeshElements(const conduit::Node &n_mesh, const std::string &topoName, conduit::Node &n_output, const std::string &newTopoName, const std::set<conduit::index_t> &selectedElements)
 {
    const conduit::Node &n_topo = n_mesh["topologies/" + topoName];
    const conduit::Node *n_coordset = conduit::blueprint::mesh::utils::find_reference_node(n_topo, "coordset");
@@ -603,12 +603,12 @@ void extract_mesh_elements(const conduit::Node &n_mesh, const std::string &topoN
   @param n_mesh The input mesh.
   @param topoName The name of the topology in n_mesh (must be 3D).
  */
-void reorder_mesh_elements(conduit::Node &n_mesh, const std::string &topoName)
+void ReorderMeshElements(conduit::Node &n_mesh, const std::string &topoName)
 {
    conduit::Node &n_topo = n_mesh["topologies/" + topoName];
 
    // Figure out a spatial ordering for the face topology. Save it as a field.
-   const auto order = spatial_ordering(n_topo);
+   const auto order = SpatialOrdering(n_topo);
 
    const auto conn = n_topo["elements/connectivity"].as_index_t_array();
    const auto sizes = n_topo["elements/sizes"].as_index_t_array();
@@ -658,7 +658,7 @@ void reorder_mesh_elements(conduit::Node &n_mesh, const std::string &topoName)
 
   @return True if all points are selected; false otherwise.
  */
-inline bool allPointsSelected(const std::vector<int> &pointIsSelected, const conduit::index_t *ids, conduit::index_t nids)
+inline bool AllPointsSelected(const std::vector<int> &pointIsSelected, const conduit::index_t *ids, conduit::index_t nids)
 {
    bool selected = true;
    for (int i = 0; i < nids && selected; i++)
@@ -935,7 +935,7 @@ ConduitParMeshBuilder::InitSharedFaces(MPI_Comm comm,
 
    // Build a mesh of the external faces for topoName so we just have to do it once.
    conduit::Node n_external_mesh;
-   build_external_faces_mesh(n_mesh, topoName, n_external_mesh, "external");
+   BuildExternalFacesMesh(n_mesh, topoName, n_external_mesh, "external");
 
    // Process each adjset subset of external.
    ForEachAdjsetMesh(comm,
@@ -1110,7 +1110,7 @@ void ConduitParMeshBuilder::InitSharedEdges(MPI_Comm comm,
 
    // Build a mesh of the external faces for n_topo so we just have to do it once.
    conduit::Node n_external_mesh;
-   build_external_edges_mesh(n_mesh, topoName, n_external_mesh, "external");
+   BuildExternalEdgesMesh(n_mesh, topoName, n_external_mesh, "external");
 
    // Process each adjset subset of the external topology.
    std::vector<std::vector<int>> edgeGroups;
@@ -1307,6 +1307,17 @@ void ConduitParMeshBuilder::ForEachAdjsetMesh(MPI_Comm comm,
    auto match_ptr = std::make_unique<conduit::blueprint::mpi::mesh::utils::query::MatchQuery>(n_mesh, comm);
    match_ptr->selectTopology(topoName);
 
+   auto makeMask = [](conduit::index_t nnodes, const conduit::Node &n_selectedNodes)
+   {
+      std::vector<int> mask(nnodes, 0);
+      const auto values = n_selectedNodes.as_int_accessor();
+      for (conduit::index_t i = 0; i < values.number_of_elements(); i++)
+      {
+         mask[values[i]] = 1;
+      }
+      return mask;
+   };
+
    // Populate the match query with the geometry for each adjset group.
    const conduit::Node &n_groups = n_adjset.fetch_existing("groups");
    const auto numGroups = static_cast<int>(n_groups.number_of_children());
@@ -1320,19 +1331,14 @@ void ConduitParMeshBuilder::ForEachAdjsetMesh(MPI_Comm comm,
       GetExpandedGroupNodes(n_adjset, g, n_selectedNodes);
 
       // Make a mask for the points in the coordset to indicate which are selected in n_selectedNodes.
-      std::vector<int> pointIsSelected(nnodes, 0);
-      const auto values = n_selectedNodes.as_int_accessor();
-      for (conduit::index_t i = 0; i < values.number_of_elements(); i++)
-      {
-         pointIsSelected[values[i]] = 1;
-      }
+      const auto pointIsSelected = makeMask(nnodes, n_selectedNodes);
 
       // Add the geometry for this adjset group to the match query.
       conduit::blueprint::mesh::utils::topology::iterate_elements(
          n_topo,
          [&](conduit::blueprint::mesh::utils::topology::entity &e)
       {
-         if(allPointsSelected(pointIsSelected, e.element_ids.data(), e.element_ids.size()))
+         if(AllPointsSelected(pointIsSelected, e.element_ids.data(), e.element_ids.size()))
          {
             // We have an element that is selected in the adjset.
             // We need to query it in the neighbor's domain.
@@ -1359,12 +1365,7 @@ void ConduitParMeshBuilder::ForEachAdjsetMesh(MPI_Comm comm,
       GetExpandedGroupNodes(n_adjset, g, n_selectedNodes);
 
       // Make a mask for the points in the coordset to indicate which are selected in n_selectedNodes.
-      std::vector<int> pointIsSelected(nnodes, 0);
-      const auto values = n_selectedNodes.as_int_accessor();
-      for (conduit::index_t i = 0; i < values.number_of_elements(); i++)
-      {
-         pointIsSelected[values[i]] = 1;
-      }
+      const auto pointIsSelected = makeMask(nnodes, n_selectedNodes);
 
       // Check all of the elements selected by this adjset group to see whether
       // they exist in the match query.
@@ -1374,7 +1375,7 @@ void ConduitParMeshBuilder::ForEachAdjsetMesh(MPI_Comm comm,
          n_topo,
          [&](conduit::blueprint::mesh::utils::topology::entity &e)
       {
-         if(allPointsSelected(pointIsSelected, e.element_ids.data(), e.element_ids.size()))
+         if(AllPointsSelected(pointIsSelected, e.element_ids.data(), e.element_ids.size()))
          {
             // If the element exists in the query domains, add it to selectedElements.
             bool exists = true;
@@ -1392,10 +1393,10 @@ void ConduitParMeshBuilder::ForEachAdjsetMesh(MPI_Comm comm,
 
       // Select the exterior mesh's selected elements to make n_group_mesh
       conduit::Node n_group_mesh;
-      extract_mesh_elements(n_mesh, "external", n_group_mesh, "group", selectedElements);
+      ExtractMeshElements(n_mesh, "external", n_group_mesh, "group", selectedElements);
 
       // Reorder n_group_mesh spatially in place.
-      reorder_mesh_elements(n_group_mesh, "group");
+      ReorderMeshElements(n_group_mesh, "group");
 
       // Call user-supplied callback on n_group_mesh.
       processGroup(g, n_group_mesh, "group");
