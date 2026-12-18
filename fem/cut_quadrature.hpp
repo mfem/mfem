@@ -246,14 +246,7 @@ struct CutQuadrature
    void Clear();
 };
 
-/** @brief Generate cut quadrature on a reference element.
-
-    Concrete algorithms retain no input references or element-dependent state.
-    Each call validates its inputs and output, and evaluates reference
-    conormals at active manifold nodes. Prescribed layouts are never replaced
-    by full/empty shortcuts. Referenced level sets must be initialized and
-    defined on the supplied geometry. Concurrent calls require distinct
-    outputs and non-reentrant evaluation state. */
+/// Generation of a CutQuadrature on a reference element.
 class CutQuadratureGenerator
 {
 public:
