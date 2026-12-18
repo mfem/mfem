@@ -179,6 +179,8 @@ private:
 #else // Assuming Clang CUDA
 #define MFEM_UNROLL(N) MFEM_PRAGMA(unroll N)
 #endif
+#elif defined(MFEM_USE_HIP) && defined(__HIP_DEVICE_COMPILE__) // HIP (Clang)
+#define MFEM_UNROLL(N) MFEM_PRAGMA(unroll N)
 #else
 #define MFEM_UNROLL(N)
 #endif
