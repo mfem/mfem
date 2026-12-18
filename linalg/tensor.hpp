@@ -2109,5 +2109,115 @@ auto ddot(const isotropic_tensor<S, m, m, m, m>& I,
            I.c2 * sym(A) + I.c3 * antisym(A));
 }
 
+// Implementation of get<I>(...) for tensors.
+
+template <std::size_t I, typename T, int N0, int... Ns>
+MFEM_HOST_DEVICE inline constexpr
+decltype(auto) get(tensor<T, N0, Ns...> &t) noexcept
+{
+   static_assert((N0 > 0) && ((Ns > 0) && ...));
+   static_assert(I < N0);
+   return t[I];
+}
+
+template <std::size_t I, typename T, int N0, int... Ns>
+MFEM_HOST_DEVICE inline constexpr
+decltype(auto) get(const tensor<T, N0, Ns...> &t) noexcept
+{
+   static_assert((N0 > 0) && ((Ns > 0) && ...));
+   static_assert(I < N0);
+   return t[I];
+}
+
+template <std::size_t I, typename T, int N0, int... Ns>
+MFEM_HOST_DEVICE inline constexpr
+decltype(auto) get(tensor<T, N0, Ns...> &&t) noexcept
+{
+   static_assert((N0 > 0) && ((Ns > 0) && ...));
+   static_assert(I < N0);
+   return std::move(t[I]);
+}
+
+template <std::size_t I, typename T, int N0, int... Ns>
+MFEM_HOST_DEVICE inline constexpr
+decltype(auto) get(const tensor<T, N0, Ns...> &&t) noexcept
+{
+   static_assert((N0 > 0) && ((Ns > 0) && ...));
+   static_assert(I < N0);
+   return std::move(t[I]);
+}
+
+namespace detail
+{
+
+template <typename Fn, typename Tuple, std::size_t... Is>
+inline constexpr decltype(auto) apply_impl(Fn &&f, Tuple &&t,
+                                           std::index_sequence<Is...>)
+{
+   using std::get;
+   return std::forward<Fn>(f)(get<Is>(std::forward<Tuple>(t))...);
+}
+
+}  // namespace detail
+
+// Implementation of apply(...) for tensors.
+
+template <typename Fn, typename T, int... Ns>
+inline constexpr decltype(auto) apply(Fn &&f, tensor<T,Ns...> &t)
+{
+   using Tuple = decltype(t);
+   constexpr auto size = std::tuple_size_v<std::decay_t<Tuple>>;
+   return detail::apply_impl(std::forward<Fn>(f), std::forward<Tuple>(t),
+                             std::make_index_sequence<size> {});
+}
+
+template <typename Fn, typename T, int... Ns>
+inline constexpr decltype(auto) apply(Fn &&f, const tensor<T,Ns...> &t)
+{
+   using Tuple = decltype(t);
+   constexpr auto size = std::tuple_size_v<std::decay_t<Tuple>>;
+   return detail::apply_impl(std::forward<Fn>(f), std::forward<Tuple>(t),
+                             std::make_index_sequence<size> {});
+}
+
+template <typename Fn, typename T, int... Ns>
+inline constexpr decltype(auto) apply(Fn &&f, tensor<T,Ns...> &&t)
+{
+   using Tuple = decltype(t);
+   constexpr auto size = std::tuple_size_v<std::decay_t<Tuple>>;
+   return detail::apply_impl(std::forward<Fn>(f), std::forward<Tuple>(t),
+                             std::make_index_sequence<size> {});
+}
+
+template <typename Fn, typename T, int... Ns>
+inline constexpr decltype(auto) apply(Fn &&f, const tensor<T,Ns...> &&t)
+{
+   using Tuple = decltype(t);
+   constexpr auto size = std::tuple_size_v<std::decay_t<Tuple>>;
+   return detail::apply_impl(std::forward<Fn>(f), std::forward<Tuple>(t),
+                             std::make_index_sequence<size> {});
+}
+
 } // namespace future
 } // namespace mfem
+
+
+namespace std
+{
+
+// Implementation of tuple_size and tuple_element for tensors.
+
+template <typename T, int N0, int... Ns>
+struct tuple_size<mfem::future::tensor<T, N0, Ns...> >
+   : integral_constant<
+  std::size_t, ((N0 > 0) && ((Ns > 0) && ...)) ? N0 : 0> {};
+
+template <std::size_t I, typename T, int N0, int... Ns>
+struct tuple_element<I, mfem::future::tensor<T, N0, Ns...>>
+{
+   static_assert((N0 > 0) && ((Ns > 0) && ...));
+   static_assert(I < N0);
+   using type = typename mfem::future::tensor<T, N0, Ns...>::sub_tensor_type;
+};
+
+} // namespace std
