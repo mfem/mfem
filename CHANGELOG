@@ -33,6 +33,10 @@ GPU computing
 
 Discretization improvements
 ---------------------------
+- Fixed partial assembly of MixedVectorGradientIntegrator,
+  MixedVectorCurlIntegrator and MixedVectorWeakCurlIntegrator when the trial
+  and test spaces use different bases.
+
 - Fixed H1 transfer in L2ProjectionGridTransfer on non-conforming meshes in
   serial and parallel. The fully assembled operator now applies inverse lumped
   mass scaling after true-DOF assembly. Element assembly now handles hanging-node
