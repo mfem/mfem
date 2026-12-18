@@ -11,6 +11,8 @@
 
 #include "div_free_solver.hpp"
 
+#include <utility>
+
 using namespace std;
 
 namespace mfem::blocksolvers
@@ -126,7 +128,8 @@ SparseMatrix* AggToInteriorDof(const Array<int>& bdr_truedofs,
    Memory<real_t> D(I[tdof_agg.NumRows()]);
    std::fill_n(D.HostWrite(), I[tdof_agg.NumRows()], 1.0);
 
-   SparseMatrix intdof_agg(I, J, D, tdof_agg.NumRows(), tdof_agg.NumCols());
+   SparseMatrix intdof_agg(std::move(I), std::move(J), std::move(D),
+                           tdof_agg.NumRows(), tdof_agg.NumCols());
    return Transpose(intdof_agg);
 }
 

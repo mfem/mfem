@@ -164,7 +164,8 @@ SparseMatrix::SparseMatrix(int *i, int *j, real_t *data, int m, int n)
    InitGPUSparse();
 }
 
-SparseMatrix::SparseMatrix(Memory<int> i, Memory<int> j, Memory<real_t> data,
+SparseMatrix::SparseMatrix(Memory<int>&& i, Memory<int>&& j,
+                           Memory<real_t>&& data,
                            int m, int n)
    : AbstractSparseMatrix(m, n), I(std::move(i)), J(std::move(j)),
      A(std::move(data)), Rows(NULL), ColPtrJ(NULL), ColPtrNode(NULL), At(NULL),

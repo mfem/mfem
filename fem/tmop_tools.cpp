@@ -61,11 +61,7 @@ void AdvectorCG::ComputeAtNewPosition(const Vector &new_mesh_nodes,
          }
       }
       ComputeAtNewPositionScalar(new_mesh_nodes, new_field_temp);
-      if (fes_ordering == Ordering::byNODES)
-      {
-         new_field_temp.SyncAliasMemory(new_field);
-      }
-      else
+      if (fes_ordering == Ordering::byVDIM)
       {
          const real_t *src = new_field_temp.HostRead();
          real_t *dst = new_field.HostReadWrite();
