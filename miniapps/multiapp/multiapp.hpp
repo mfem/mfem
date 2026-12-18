@@ -31,8 +31,8 @@ struct GraphOperation;
 
 /// Block matrix-matrix multiplication for Array2D of SparseMatrix and HypreParMatrix objects
 /// TODO: Check whether block is identity and handles it accordingly during multiplication
-void Mult(const Array2D<SparseMatrix*> &A, const Array2D<SparseMatrix*> &B, Array2D<SparseMatrix*> &C);
-void Mult(const Array2D<HypreParMatrix*> &A, const Array2D<HypreParMatrix*> &B, Array2D<HypreParMatrix*> &C);
+void Mult(const Array2D<const SparseMatrix*> &A, const Array2D<const SparseMatrix*> &B, Array2D<SparseMatrix*> &C);
+void Mult(const Array2D<const HypreParMatrix*> &A, const Array2D<const HypreParMatrix*> &B, Array2D<HypreParMatrix*> &C);
 
 HypreParMatrix* VectorToHypreParMatrix(const Vector &v, ParFiniteElementSpace *pfes);
 
@@ -56,7 +56,7 @@ auto ArrayToTuple(const Array<T>& v)
     return ArrayToTuple_impl(v,std::make_index_sequence<N>{});
 }
 
-// Pack an iterable item into a MultiVector using template
+// Pack an iterable item into a MultiVector.
 // Check if type is iterable has begin and end methods
 // Also take in a get function that fetches the vector from item
 template <typename R, typename T,
@@ -272,7 +272,7 @@ protected:
     Operator *op; // Optional forward operator (not owned)
 
 public:
-    Array<Field*> inputs, outputs;
+    Array<Field*> inputs, outputs; // Not owned by this class
     ExecuteFunc execute; // forward operation
     GradFunc grad, grad_transpose; // Jacobian application functions
 
@@ -296,19 +296,15 @@ public:
 
     std::tuple<int, int> Sizes() const { return std::make_tuple(inputs.Size(), outputs.Size()); }
 
-    virtual void SetPrimal(MultiVector &x)
+    virtual void Execute(const Array<const Vector*> &x, Array<Vector*> &y, bool reverse = false) const;
+
+    virtual void SetPrimal(const Array<const Vector*> &x)
     { MFEM_ABORT("Function not implemented."); }
 
-    virtual void Execute(const MultiVector &x, MultiVector &y, bool reverse = false) const
-    {
-        MFEM_ASSERT(!reverse, "Reverse execution not supported.");
-        execute(x, y);
-    }
-
-    virtual void Execute(const Array2D<SparseMatrix*> &x, Array2D<SparseMatrix*> &y, bool reverse = false) const
+    virtual void Execute(const Array2D<const SparseMatrix*> &x, Array2D<SparseMatrix*> &y, bool reverse = false) const
     { MFEM_ABORT("Array2D<SparseMatrix*> execution not implemented."); }
 
-    virtual void Execute(const Array2D<HypreParMatrix*> &x, Array2D<HypreParMatrix*> &y, bool reverse = false) const
+    virtual void Execute(const Array2D<const HypreParMatrix*> &x, Array2D<HypreParMatrix*> &y, bool reverse = false) const
     { MFEM_ABORT("Array2D<HypreParMatrix*> execution not implemented."); }
 
     virtual GraphOperation *GetGradient() const;
@@ -317,8 +313,7 @@ public:
 
     Operator &GetOperator() const { return *op; }
 
-    virtual ~GraphOperation() // Do NOT delete op, inputs or outputs - they are not owned;
-    { }
+    virtual ~GraphOperation() { }
 };
 
 
@@ -334,19 +329,17 @@ struct GraphOperationGradient : GraphOperation
     GraphOperationGradient(GraphOperation &primal_op, InputType primal_in, InputType in, OutputType out,
                            GradFunc grad = nullptr, GradFunc grad_transpose = nullptr);
 
-    void Execute(const MultiVector &x, MultiVector &y, bool reverse = false) const override;
+    void Execute(const Array<const Vector*> &x, Array<Vector*> &y, bool reverse = false) const override;
 
     // Compute y = J * x or y = J^T * x depending on the reverse flag
     // where x and y are now block matrices (Array2D of SparseMatrix* or HypreParMatrix*)
-    void Execute(const Array2D<SparseMatrix*> &x, Array2D<SparseMatrix*> &y,
+    void Execute(const Array2D<const SparseMatrix*> &x, Array2D<SparseMatrix*> &y,
                  bool reverse = false) const override;
-    // { MFEM_ABORT("Array2D<SparseMatrix*> execution not implemented."); }
 
-    void Execute(const Array2D<HypreParMatrix*> &x, Array2D<HypreParMatrix*> &y,
+    void Execute(const Array2D<const HypreParMatrix*> &x, Array2D<HypreParMatrix*> &y,
                  bool reverse = false) const override;
-    // { MFEM_ABORT("Array2D<HypreParMatrix*> execution not implemented."); }
 
-    void SetPrimal(MultiVector &x) override;
+    void SetPrimal(const Array<const Vector*> &x) override;
 
     ~GraphOperationGradient() { }
 };
@@ -382,12 +375,6 @@ struct AbstractGraphOperation : GraphOperation
                            GraphOperation(nullptr, in, out, nullptr, nullptr),
                            aux_data(&aux_data), execute(exec), grad(grad), grad_transpose(grad_transpose)
                            { }
-
-    void Execute(const MultiVector &x, MultiVector &y, bool reverse = false) const override
-    {
-        MFEM_ASSERT(!reverse, "Reverse execution is not supported for this operation.");
-        if(execute) { execute(*aux_data, x, y); }
-    }
 };
 
 class GraphOperator : public Operator
@@ -583,7 +570,7 @@ public:
 
 protected:
     // This changes intermediate state; restrict user call
-    virtual void UpdateState(const MultiVector &x)
+    virtual void UpdateState(const Array<const Vector*> &x)
     {
         MFEM_ABORT("Function not overridden for this class.")
     }
@@ -603,11 +590,12 @@ protected:
 
     // Get state memory to copy and store primal in dual graph
     // Get up to the @a igrad-th gradient of the state for a given field
-    virtual void GetState(Field &field, MultiVector &state, int igrad = 0) const
+    virtual void GetState(Field &field, Array<const Vector*> &state, int igrad = 0) const
     {
         MFEM_ASSERT(igrad >= 0, "The ith gradient must be non-negative.");
 
-        state.SetNumBlocks(igrad + 1);
+        // state.SetNumBlocks(igrad + 1);
+        state.SetSize(igrad + 1);
         // MFEM_ASSERT(state.NumBlocks() > igrad, "State size " << state.NumBlocks()
         //             << " is less than the requested gradient indices " << igrad);
 
@@ -621,7 +609,8 @@ protected:
         for(int i = 0; i <= igrad; ++i)
         {
             // Force storage as const to avoid accidental modification of the state memory
-            state.MakeRef(i, std::as_const(*state_memory[idx][i]));
+            // state.MakeRef(i, std::as_const(*state_memory[idx][i]));
+            state[i] = state_memory[idx][i];
         }
     }
 
@@ -670,7 +659,7 @@ public:
     DualGraph(const DAGraph &primal_dag);
     ~DualGraph();
     void Assemble() override;
-    void UpdateState(const MultiVector &x) override;
+    void UpdateState(const Array<const Vector*> &x) override;
 
     template<typename T>
     void Assemble(Array2D<T*> &dfdx, bool clear_memory = false);

@@ -96,7 +96,7 @@ template BlockOperator* Array2DToBlockOperator(const Array2D<HypreParMatrix*> &A
 template void BlockOperatorToArray2D(BlockOperator &B, Array2D<SparseMatrix*> &A);
 template void BlockOperatorToArray2D(BlockOperator &B, Array2D<HypreParMatrix*> &A);
 
-void Mult(const Array2D<SparseMatrix*> &A, const Array2D<SparseMatrix*> &B, Array2D<SparseMatrix*> &C)
+void Mult(const Array2D<const SparseMatrix*> &A, const Array2D<const SparseMatrix*> &B, Array2D<SparseMatrix*> &C)
 {
     int nrow = A.NumRows();
     int ncol = B.NumCols();
@@ -132,7 +132,7 @@ void Mult(const Array2D<SparseMatrix*> &A, const Array2D<SparseMatrix*> &B, Arra
     }
 }
 
-void Mult(const Array2D<HypreParMatrix*> &A, const Array2D<HypreParMatrix*> &B, Array2D<HypreParMatrix*> &C)
+void Mult(const Array2D<const HypreParMatrix*> &A, const Array2D<const HypreParMatrix*> &B, Array2D<HypreParMatrix*> &C)
 {
     int nrow = A.NumRows();
     int ncol = B.NumCols();
@@ -167,6 +167,17 @@ void Mult(const Array2D<HypreParMatrix*> &A, const Array2D<HypreParMatrix*> &B, 
             C(i, j) = sum;
         }
     }
+}
+
+void GraphOperation::Execute(const Array<const Vector*> &x, Array<Vector*> &y, bool reverse) const
+{
+    MFEM_ASSERT(!reverse, "Reverse execution not supported.");
+    MultiVector xmv, ymv;
+    IterableToMultiVector<const Vector&>(x, xmv,
+                          [](const Vector *v) -> const Vector& { return *v; });
+    IterableToMultiVector<Vector&>(y, ymv,
+                          [](Vector *v) -> Vector& { return *v; });
+    execute(xmv, ymv);
 }
 
 GraphOperation *GraphOperation::GetGradient() const
@@ -212,16 +223,16 @@ GraphOperationGradient::GraphOperationGradient(GraphOperation &primal_op, InputT
     }
 }
 
-void GraphOperationGradient::SetPrimal(MultiVector &x)
+void GraphOperationGradient::SetPrimal(const Array<const Vector*> &x)
 {
-    int n = x.NumBlocks();
+    int n = x.Size();
     int nprimal = primal_input.Size();
     MFEM_VERIFY(n == nprimal, "Mismatch in number of blocks and primal input size.");
 
     primal.SetNumBlocks(n);
     for(int i = 0; i < n; i++)
     {
-        primal.MakeRef(i, std::as_const(x[i]));
+        primal.MakeRef(i, std::as_const(*x[i]));
     }
     if(!grad) // Gradient closure was not provided; build and store the Jacobian
     {
@@ -229,21 +240,26 @@ void GraphOperationGradient::SetPrimal(MultiVector &x)
     }
 }
 
-void GraphOperationGradient::Execute(const MultiVector &x, MultiVector &y, bool reverse) const
+void GraphOperationGradient::Execute(const Array<const Vector*> &x, Array<Vector*> &y, bool reverse) const
 {
-    return (reverse) ? execute_transpose(x, y): execute(x, y);
+    MultiVector xmv, ymv;
+    IterableToMultiVector<const Vector&>(x, xmv,
+                          [](const Vector *v) -> const Vector& { return *v; });
+    IterableToMultiVector<Vector&>(y, ymv,
+                          [](Vector *v) -> Vector& { return *v; });
+    return (reverse) ? execute_transpose(xmv, ymv): execute(xmv, ymv);
 }
 
-void GraphOperationGradient::Execute(const Array2D<SparseMatrix*> &x, Array2D<SparseMatrix*> &y,
+void GraphOperationGradient::Execute(const Array2D<const SparseMatrix*> &x, Array2D<SparseMatrix*> &y,
                                      bool reverse) const
 {
     MFEM_ABORT("Array2D<SparseMatrix*> execution not implemented.");
 }
 
-void GraphOperationGradient::Execute(const Array2D<HypreParMatrix*> &x, Array2D<HypreParMatrix*> &y,
+void GraphOperationGradient::Execute(const Array2D<const HypreParMatrix*> &x, Array2D<HypreParMatrix*> &y,
                                      bool reverse) const
 {
-    Array2D<HypreParMatrix*> grad_op;
+    Array2D<const HypreParMatrix*> grad_op;
     BlockOperator *block_op = dynamic_cast<BlockOperator*>(op);
     MFEM_VERIFY(block_op != nullptr, "Operator is not a BlockOperator.");
     BlockOperatorToArray2D(*block_op, grad_op);
@@ -730,7 +746,6 @@ void DAGraph::MultTranspose(const Vector &x, Vector &y) const
     MultTransposeMV(xmv, ymv);
 }
 
-// Backward pass not implemented yet
 void DAGraph::MultTransposeMV(const MultiVector &x, MultiVector &y) const
 {
     MFEM_ASSERT(is_sorted, "Graph is not sorted. Please call Sort().");
@@ -783,7 +798,8 @@ void DAGraph::Execute(const Array<bool> &op_mask, bool reverse) const
 {
     MFEM_ASSERT(is_sorted, "Graph is not sorted. Please call Sort().");
 
-    MultiVector xmv, ymv;
+    Array<const StateType*> xarr;
+    Array<StateType*> yarr;
     const int igrad = GetGradientOrder();
 
     // Determine the iteration order for the operations based on the reverse flag.
@@ -797,28 +813,26 @@ void DAGraph::Execute(const Array<bool> &op_mask, bool reverse) const
     bool use_op_mask = op_mask.Size() == operations.Size();
     for(int iop = istart; iop != iend; iop += istep)
     {
-        // if(op_depth[iop] < upto_depth) { break; } // Stop if depth exceeds upto_depth
         if(use_op_mask && !op_mask[iop]) { continue; } // Skip operation if masked
 
         auto op = operations[iop];
-        auto [isz, osz] = op->Sizes();
         auto [inputs, outputs] = fetch_io(op);
-        xmv.SetNumBlocks(isz); // TODO: isz vs. inputs.Size()
-        ymv.SetNumBlocks(osz); // TODO: osz vs. outputs.Size()
+        xarr.SetSize(inputs.Size());
+        yarr.SetSize(outputs.Size());
         int iin = 0, iout = 0;
         for (auto &f : inputs)
         {
             const int idx = FieldIndex(*f);
-            xmv.MakeRef(iin++,*state_memory[idx][igrad]);
+            xarr[iin++] = state_memory[idx][igrad]; 
         }
 
         for (auto &f : outputs)
         {
             const int idx = FieldIndex(*f);
-            ymv.MakeRef(iout++,*state_memory[idx][igrad]);
+            yarr[iout++] = state_memory[idx][igrad]; 
         }
 
-        op->Execute(xmv, ymv, reverse);
+        op->Execute(xarr, yarr, reverse);
     }
 }
 
@@ -856,11 +870,18 @@ Operator &DAGraph::GetGradientMV(const MultiVector &x) const
     {
         grad_dag = new DualGraph(*this);
         grad_dag->Assemble();
-        grad_dag->UpdateState(x);
+
+        Array<const Vector*> xarr(x.NumBlocks());
+        MultiVectorToIterable(x, xarr,
+                              [](const Vector *&v, const Vector &mv) { v = &mv; });
+        grad_dag->UpdateState(xarr);
     }
     else
     {
-        grad_dag->UpdateState(x);
+        Array<const Vector*> xarr(x.NumBlocks());
+        MultiVectorToIterable(x, xarr,
+                             [](const Vector *&v, const Vector &mv) { v = &mv; });
+        grad_dag->UpdateState(xarr);
     }
 
     if(gradient_mode == GradientMode::ASSEMBLE)
@@ -914,10 +935,10 @@ void DualGraph::Assemble()
     ComputeDepth(reverse);
 }
 
-void DualGraph::UpdateState(const MultiVector &x)
+void DualGraph::UpdateState(const Array<const Vector*> &x)
 {
     auto inputs = dag_op->inputs;
-    MFEM_ASSERT(inputs.Size() == x.NumBlocks(), "Number of input blocks (" << x.NumBlocks()
+    MFEM_ASSERT(inputs.Size() == x.Size(), "Number of input blocks (" << x.Size()
                 << ") must match number of input fields (" << inputs.Size() << ")");
 
     int nop = primal_dag->operations.Size();
@@ -925,58 +946,59 @@ void DualGraph::UpdateState(const MultiVector &x)
 
     // Copy input into the memory for input field (outputs are done below)
     // Fetch grads from primal from igrad = 0 to igrad = ipgrad - 1
-    MultiVector primal_state;
-    if(ipgrad > 0) { primal_state.SetNumBlocks(ipgrad); }
+    Array<const Vector*> primal_state;
+    if(ipgrad > 0) { primal_state.SetSize(ipgrad); }
     int iin = 0, iout = 0;
     for (auto &f : inputs)
     {
         const int idx = FieldIndex(*f);
-        f->MakeCopy(&x[iin++], state_memory[idx][ipgrad]);
+        f->MakeCopy(x[iin++], state_memory[idx][ipgrad]);
         if(ipgrad > 0)
         {   // Get up to ipgrad-1 gradient of the state for input field
             primal_dag->GetState(*f, primal_state, ipgrad-1);
             for (int ig = 0; ig < ipgrad; ig++) // Copy the state to dag's memory
             {
-                f->MakeCopy(&primal_state[ig], state_memory[idx][ig]);
+                f->MakeCopy(primal_state[ig], state_memory[idx][ig]);
             }
         }
     }
 
-    MultiVector xmv, ymv;
+    Array<const Vector*> xarr;
+    Array<Vector*> yarr;
     for (int iop = 0; iop < nop; iop++)
     {
         auto pop = primal_dag->operations[iop];
         auto [isz, osz] = pop->Sizes();
-        xmv.SetNumBlocks(isz);
-        ymv.SetNumBlocks(osz);
+        xarr.SetSize(isz);
+        yarr.SetSize(osz);
 
         iin = 0; iout = 0;
         for (auto &f : pop->inputs)
         {
             const int idx = FieldIndex(*f);
-            xmv.MakeRef(iin++,*state_memory[idx][ipgrad]);
+            xarr[iin++] = state_memory[idx][ipgrad];
         }
 
         for (auto &f : pop->outputs)
         {
             const int idx = FieldIndex(*f);
-            ymv.MakeRef(iout++,*state_memory[idx][ipgrad]);
+            yarr[iout++] = state_memory[idx][ipgrad];
 
             if(ipgrad > 0) //Also store the intermediate and final outputs
             {
                 primal_dag->GetState(*f, primal_state, ipgrad-1);
                 for (int ig = 0; ig < ipgrad; ig++)
                 {
-                    f->MakeCopy(&primal_state[ig], state_memory[idx][ig]);
+                    f->MakeCopy(primal_state[ig], state_memory[idx][ig]);
                 }
             }
         }
 
         if(primal_dag->op_depth[iop] > 0) // Only execute nodes that are not leaves
         {
-            pop->Execute(xmv, ymv);
+            pop->Execute(xarr, yarr);
         }
-        operations[iop]->SetPrimal(xmv);
+        operations[iop]->SetPrimal(xarr);
     }
 }
 
@@ -991,7 +1013,8 @@ void DualGraph::Execute(const Array<bool> &op_mask, bool reverse)
     auto fetch_io = reverse ? [](GraphOperation *op){ return std::make_tuple(op->outputs, op->inputs); }:
                               [](GraphOperation *op){ return std::make_tuple(op->inputs, op->outputs); };
 
-    Array2D<T*> xb, yb;
+    Array2D<const T*> xb;
+    Array2D<T*> yb;
     const int ncol = J_ops.NumCols(); // input or outputs depending on the reverse flag
     bool use_op_mask = (op_mask.Size() == operations.Size());
 
