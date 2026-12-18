@@ -16,6 +16,19 @@
 
 using namespace mfem;
 #ifdef MFEM_USE_GSLIB
+// The version macro lives in the GSLIB header. 1.0.7 has no device kernels;
+// the documented minimum is 1.0.9.
+#ifdef MFEM_HAVE_GCC_PRAGMA_DIAGNOSTIC
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+#include "gslib.h"
+#ifndef GSLIB_RELEASE_VERSION //gslib v1.0.7
+#define GSLIB_RELEASE_VERSION 10007
+#endif
+#ifdef MFEM_HAVE_GCC_PRAGMA_DIAGNOSTIC
+#pragma GCC diagnostic pop
+#endif
 namespace gslib_test
 {
 
@@ -656,6 +669,240 @@ TEST_CASE("GSLIBSurfAABBExpansion",
    {
       REQUIRE(code_with_pad[i] == 1);
    }
+}
+
+// Points that are very close to a face shared with an element that is searched
+// first, and are located (up to a tiny tangential offset) along the normal of
+// a face node. The Newton seed in the neighbor is then a node on the shared
+// face, the first Newton step is rejected, and the seed was previously restored
+// without its face constraint flags, so the neighbor was reported as containing
+// the point. This tests the device kernels, which run on the host with the
+// debug device.
+TEST_CASE("GSLIBFindPointsNearElementBoundary",
+          "[GSLIBFindPointsNearElementBoundary][GSLIB][GPU]")
+{
+#if GSLIB_RELEASE_VERSION >= 10009
+   if (!Device::IsEnabled()) { return; } // the host version is in gslib
+
+   const int dim = GENERATE(2, 3);
+   CAPTURE(dim);
+   const int nex = 2;
+   const int order = 3;
+   // Elements are numbered lexicographically, so that the element on the lower
+   // side of a face is searched first.
+   Mesh mesh = (dim == 2) ?
+               Mesh::MakeCartesian2D(nex, nex, Element::QUADRILATERAL, false,
+                                     1.0, 1.0, false) :
+               Mesh::MakeCartesian3D(nex, nex, nex, Element::HEXAHEDRON,
+                                     1.0, 1.0, 1.0, false);
+   mesh.SetCurvature(order);
+
+   const double *gll = poly1d.GetPoints(order, BasisType::GaussLobatto);
+   const double dists[] = {1e-4, 1e-5};
+   const double offsets[] = {-1e-11, 0.0, 1e-11};
+
+   // Reference positions (in [0,1]^dim) of points close to each face of each
+   // element and inside that element.
+   std::vector<double> ref_pts;
+   std::vector<int> ref_els;
+   const int ntan = order - 1; // interior face nodes per tangential direction
+   const int nt2 = (dim == 3) ? ntan : 1;
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      for (int f = 0; f < 2*dim; f++)
+      {
+         const int dn = f/2; // direction normal to the face
+         for (double dist : dists)
+            for (double offset : offsets)
+               for (int i = 0; i < ntan; i++)
+                  for (int j = 0; j < nt2; j++)
+                  {
+                     double r[3];
+                     const int d1 = (dn + 1) % dim, d2 = (dn + 2) % dim;
+                     r[dn] = (f % 2 == 0) ? dist : 1.0 - dist;
+                     r[d1] = gll[1 + i] + offset;
+                     if (dim == 3) { r[d2] = gll[1 + j] + offset; }
+                     ref_pts.insert(ref_pts.end(), r, r + dim);
+                     ref_els.push_back(e);
+                  }
+      }
+   }
+
+   const int npt = ref_els.size();
+   Vector xyz(npt*dim);
+   {
+      auto h_xyz = xyz.HostWrite();
+      Vector x(dim);
+      for (int i = 0; i < npt; i++)
+      {
+         IntegrationPoint ip;
+         ip.Set(&ref_pts[i*dim], dim);
+         mesh.GetElementTransformation(ref_els[i])->Transform(ip, x);
+         for (int d = 0; d < dim; d++) { h_xyz[i*dim + d] = x(d); }
+      }
+   }
+   xyz.UseDevice(true);
+
+   FindPointsGSLIB finder;
+   finder.Setup(mesh);
+   finder.FindPoints(xyz, Ordering::byVDIM);
+   const Array<unsigned int> &code = finder.GetCode();
+   const Array<unsigned int> &elem = finder.GetElem();
+   const Vector &ref = finder.GetReferencePosition();
+   code.HostRead();
+   elem.HostRead();
+   ref.HostRead();
+
+   int wrong_elem = 0, wrong_code = 0;
+   for (int i = 0; i < npt; i++)
+   {
+      wrong_code += (code[i] != 0); // points are inside the elements
+      wrong_elem += ((int)elem[i] != ref_els[i]);
+      for (int d = 0; d < dim; d++)
+      {
+         // std::max drops a NaN, so test this component on its own.
+         REQUIRE(std::abs(ref(i*dim + d) - ref_pts[i*dim + d]) < 1e-8);
+      }
+   }
+   CAPTURE(npt, wrong_code, wrong_elem);
+   REQUIRE(wrong_code == 0);
+   REQUIRE(wrong_elem == 0);
+
+   finder.FreeData();
+#endif
+}
+
+// X(t) = (t - 8 t^2, 2 t^2) with t = r + 1. The query X(1/4) seeds at
+// t = 0 and rejects the trial at t = 1. A live retry has to keep the saved
+// flags: marking the restored endpoint constrained stops on the seed, and the
+// boundary filter then reports the on-curve point not found.
+TEST_CASE("GSLIBCurvedSegmentRejectedStep",
+          "[GSLIBCurvedSegmentRejectedStep][GSLIB]" GSLIB_TEST_TAG)
+{
+   // Every rank holds this mesh so the surface collectives match.
+   Mesh mesh = Mesh::MakeCartesian1D(1);
+   mesh.SetCurvature(2, false, 2);
+
+   GridFunction *nodes = mesh.GetNodes();
+   const FiniteElementSpace *fes = nodes->FESpace();
+   const IntegrationRule &ir = fes->GetFE(0)->GetNodes();
+   Array<int> vdofs;
+   fes->GetElementVDofs(0, vdofs);
+   const int n = ir.GetNPoints();
+   for (int i = 0; i < n; i++)
+   {
+      const double t = 2.0*ir.IntPoint(i).x;
+      const double xs[2] = {t - 8.0*t*t, 2.0*t*t};
+      for (int d = 0; d < 2; d++)
+      {
+         const int k = vdofs[i + n*d];
+         MFEM_VERIFY(k >= 0, "Unexpected segment node orientation.");
+         (*nodes)(k) = xs[d];
+      }
+   }
+
+   const double t = 0.25;
+   const double s = 0.5*t;
+   Vector xyz({t - 8.0*t*t, 2.0*t*t});
+
+   FindPointsGSLIB finder;
+   // The curve bows outside the oriented box of its nodes. An axis-aligned
+   // box contains the query, so the element is searched.
+   Vector pad(1);
+   pad = 0.0;
+   finder.SetupSurfWithAABBExpansion(mesh, pad);
+   finder.FindPoints(xyz, Ordering::byVDIM);
+   const Array<unsigned int> &code = finder.GetCode();
+   const Vector &ref = finder.GetReferencePosition();
+   const Vector &dist = finder.GetDist();
+   code.HostRead();
+   ref.HostRead();
+   dist.HostRead();
+   CAPTURE(code[0], ref(0), dist(0));
+   REQUIRE(code[0] == 0);
+   REQUIRE(std::abs(ref(0) - s) < 1e-8);
+
+   finder.FreeData();
+}
+
+// The same rejected step on a segment embedded in 3D, and on the extrusion
+// X(t,s) = (t - 8 t^2, 2 t^2, s). Both miss if a live retry is constrained.
+TEST_CASE("GSLIBCurvedSurfaceRejectedStep",
+          "[GSLIBCurvedSurfaceRejectedStep][GSLIB]" GSLIB_TEST_TAG)
+{
+   // Every rank holds this mesh so the surface collectives match.
+   const double tq = 0.25;
+   Vector xyz({tq - 8.0*tq*tq, 2.0*tq*tq, 0.0});
+
+   Mesh seg = Mesh::MakeCartesian1D(1);
+   seg.SetCurvature(2, false, 3);
+   {
+      GridFunction *nodes = seg.GetNodes();
+      const FiniteElementSpace *fes = nodes->FESpace();
+      const IntegrationRule &ir = fes->GetFE(0)->GetNodes();
+      Array<int> vdofs;
+      fes->GetElementVDofs(0, vdofs);
+      const int n = ir.GetNPoints();
+      for (int i = 0; i < n; i++)
+      {
+         const double t = 2.0*ir.IntPoint(i).x;
+         const double xs[3] = {t - 8.0*t*t, 2.0*t*t, 0.0};
+         for (int d = 0; d < 3; d++)
+         {
+            const int k = vdofs[i + n*d];
+            MFEM_VERIFY(k >= 0, "Unexpected segment node orientation.");
+            (*nodes)(k) = xs[d];
+         }
+      }
+   }
+
+   FindPointsGSLIB seg_finder;
+   Vector pad(1);
+   pad = 0.0;
+   seg_finder.SetupSurfWithAABBExpansion(seg, pad);
+   seg_finder.FindPoints(xyz, Ordering::byVDIM);
+   const Array<unsigned int> &seg_code = seg_finder.GetCode();
+   const Vector &seg_ref = seg_finder.GetReferencePosition();
+   seg_code.HostRead();
+   seg_ref.HostRead();
+   REQUIRE(seg_code[0] == 0);
+   REQUIRE(std::abs(seg_ref(0) - 0.5*tq) < 1e-8);
+   seg_finder.FreeData();
+
+   Mesh quad = Mesh::MakeCartesian2D(1, 1, Element::QUADRILATERAL);
+   quad.SetCurvature(2, false, 3);
+   {
+      GridFunction *nodes = quad.GetNodes();
+      const FiniteElementSpace *fes = nodes->FESpace();
+      const IntegrationRule &ir = fes->GetFE(0)->GetNodes();
+      Array<int> vdofs;
+      fes->GetElementVDofs(0, vdofs);
+      const int n = ir.GetNPoints();
+      for (int i = 0; i < n; i++)
+      {
+         const double t = 2.0*ir.IntPoint(i).x;
+         const double sv = 2.0*ir.IntPoint(i).y - 1.0;
+         const double xs[3] = {t - 8.0*t*t, 2.0*t*t, sv};
+         for (int d = 0; d < 3; d++)
+         {
+            const int k = vdofs[i + n*d];
+            MFEM_VERIFY(k >= 0, "Unexpected quad node orientation.");
+            (*nodes)(k) = xs[d];
+         }
+      }
+   }
+
+   FindPointsGSLIB quad_finder;
+   quad_finder.SetupSurfWithAABBExpansion(quad, pad);
+   quad_finder.FindPoints(xyz, Ordering::byVDIM);
+   const Array<unsigned int> &quad_code = quad_finder.GetCode();
+   const Vector &quad_ref = quad_finder.GetReferencePosition();
+   quad_code.HostRead();
+   quad_ref.HostRead();
+   REQUIRE(quad_code[0] == 0);
+   REQUIRE(std::abs(quad_ref(0) - 0.5*tq) < 1e-8);
+   REQUIRE(std::abs(quad_ref(1) - 0.5) < 1e-8);
+   quad_finder.FreeData();
 }
 
 // Generate a 4x4 Quad/Hex Mesh and interpolate point in the center of domain

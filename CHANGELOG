@@ -25,6 +25,10 @@ GPU computing
 - Fixed the Umpire device memory types, which allocated on the device 0 when
   the configured device was another one.
 
+- Fixed FindPointsGSLIB, which could assign a point very close to an element
+  face to a neighboring element. Embedded curve and surface kernels also run
+  on the host. The external patch is the volume path.
+
 Discretization improvements
 ---------------------------
 - Fixed H1 transfer in L2ProjectionGridTransfer on non-conforming meshes in

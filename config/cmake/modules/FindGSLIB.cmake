@@ -28,6 +28,13 @@ if (MFEM_FETCH_GSLIB OR MFEM_FETCH_TPLS)
   endif()
   # define external project and create future include directory so it is present
   # to pass CMake checks at end of MFEM configuration step
+  # gslib has its own makefile. Expand $(MAKE) here: Ninja treats an unescaped
+  # $ in the build command as syntax and refuses the file.
+  find_program(GSLIB_MAKE NAMES gmake make REQUIRED)
+  set(GSLIB_MPI 0)
+  if (MFEM_USE_MPI)
+    set(GSLIB_MPI 1)
+  endif()
   message(STATUS "Will fetch GSLIB ${GSLIB_FETCH_VERSION} to be built with ${GSLIB_FLAGS}")
   set(PREFIX ${CMAKE_BINARY_DIR}/fetch/gslib)
   include(ExternalProject)
@@ -38,7 +45,9 @@ if (MFEM_FETCH_GSLIB OR MFEM_FETCH_TPLS)
     UPDATE_DISCONNECTED TRUE
     PREFIX ${PREFIX}
     CONFIGURE_COMMAND ""
-    BUILD_COMMAND cd ${PREFIX}/src/gslib && $(MAKE) clean && $(MAKE) DESTDIR=${PREFIX} MPI=$<BOOL:${MFEM_USE_MPI}> "CFLAGS=${GSLIB_FLAGS}"
+    BUILD_BYPRODUCTS ${PREFIX}/lib/libgs.a
+    BUILD_COMMAND ${GSLIB_MAKE} -C ${PREFIX}/src/gslib
+                  DESTDIR=${PREFIX} MPI=${GSLIB_MPI} "CFLAGS=${GSLIB_FLAGS}"
     INSTALL_COMMAND "")
   file(MAKE_DIRECTORY ${PREFIX}/include)
   # set imported library target properties
