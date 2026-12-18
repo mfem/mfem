@@ -51,20 +51,16 @@ protected:
    /// Number of elements, defined by distinct knots.
    int NumOfElements;
 
-   // Stores the demko points
+   /// Stores the Demko points, empty if not computed yet.
    mutable Vector demko;
 
-   /// Compute all the Demko points
+   /** @brief Compute all the Demko points and store them in #demko.
+
+       The computation is skipped if the points are already stored. Note that
+       changed knots are not detected. Use ClearDemko() to erase the stored
+       points, this forces the computation the next time the points are
+       needed. */
    void ComputeDemko() const;
-
-#ifdef MFEM_USE_LAPACK
-   // Data for reusing banded matrix factorization in FindInterpolant().
-   mutable DenseMatrix fact_AB; /// Banded matrix factorization
-   mutable Array<int> fact_ipiv; /// Row pivot indices
-#else
-   mutable DenseMatrix A_coll_inv; /// Collocation matrix inverse
-#endif
-
 
 public:
    /// Create an empty KnotVector.
@@ -192,6 +188,13 @@ public:
 
    void GetDemko(Vector &xi) const;
 
+   /** @brief Erase the stored Demko points.
+
+       This forces the points to be recomputed the next time they are needed.
+       This method needs to be called after knots are changed using
+       operator[]. */
+   void ClearDemko() { demko.SetSize(0); }
+
    // The following functions evaluate shape functions, which are B-spline basis
    // functions.
 
@@ -237,12 +240,78 @@ public:
        interpolated curve are returned in @a x in the same form.
        For the knot location one can use  for instance GetBotella, GetDemko or
        GetGreville. The Demko points might be most appropriate.*/
-   void GetInterpolant(Array<Vector*> &x, const Vector &u,
-                       bool reuse_inverse = false) const;
+   MFEM_DEPRECATED void GetInterpolant(Array<Vector*> &x, const Vector &u,
+                                       bool reuse_inverse) const;
 
    /// Different interface to same routine
-   void GetInterpolant(const Vector &x, const Vector &u,
-                       Vector &a, bool reuse_inverse = false) const;
+   MFEM_DEPRECATED  void GetInterpolant(const Vector &x, const Vector &u,
+                                        Vector &a, bool reuse_inverse) const;
+
+   /** @anchor mfem_KnotVector_interpolation
+       @name Methods for interpolating NURBS curves.
+
+       These methods are intended to be used only once. The factorization of
+       the underlying matrix is build and deleted in each routine. When
+       multiple calls to this routines are made consider using
+       GetInterpolationMatrix() or GetInverseInterpolationMatrix() instead.
+       For the knot location @a u one can use for instance GetBotella, GetDemko or
+       GetGreville. The Demko points might be most appropriate. If no knots are
+       specified the routine will use the Demko points.
+
+       The knot locations @a u need to be increasing, with each @a u[i] in the
+       support of shape function i. If increasing points are too bunched to
+       satisfy this, the interpolation matrix is singular.
+
+       The routines use the BandMatrix class, factorization is performed using
+       efficient LAPACK routines if available. Inefficient DenseMatrix routines
+       are used as fall-back.*/
+   ///@{
+   /** @brief Global curve interpolation through the points @a x (overwritten)
+       at the knot location @a u. The control points of the interpolated curve
+       are returned in @a x in the same form.*/
+   void GetInterpolant(Array<Vector*> &x, const Vector &u) const;
+
+   /// Global curve interpolation through the points @a x (overwritten).
+   void GetInterpolant(Array<Vector*> &x) const;
+
+   /// Global curve interpolation through the points @a x at the knot
+   /// location @a u, answer is in @a a.
+   void GetInterpolant(const Vector &x, const Vector &u, Vector &a) const;
+
+   /// Global curve interpolation through the points @a x, answer is in @a a.
+   void GetInterpolant(const Vector &x, Vector &a) const;
+   ///@}
+
+
+   /** @anchor mfem_KnotVector_interpolation_matrix
+       @name Methods to get the interpolation matrix of NURBS curves.
+
+       For the knot location one can use  for instance GetBotella, GetDemko or
+       GetGreville. The Demko points might be most appropriate. If no knots are
+       specified the routine will use the Demko points.
+
+       The knot locations @a u need to be increasing, with each @a u[i] in the
+       support of shape function i. If increasing points are too bunched to
+       satisfy this, the interpolation matrix is singular.
+
+       The routines use the BandMatrix class, factorization is performed using
+       efficient LAPACK routines if available. Inefficient DenseMatrix routines
+       are used as fall-back.*/
+   ///@{
+   /// Compute the global interpolation matrix using knots @a u.
+   void GetInterpolationMatrix(const Vector &u, BandMatrix &A_coll) const;
+
+   /// Compute the inverse global interpolation matrix using knots @a u.
+   /// Caller gets ownership.
+   MatrixInverse *GetInverseInterpolationMatrix(const Vector &u) const;
+
+   /// Compute the global interpolation matrix using Demko points.
+   void GetInterpolationMatrix(BandMatrix &A_coll) const;
+
+   /// Compute the global inverse interpolation matrix using Demko points.
+   /// Caller gets ownership.
+   MatrixInverse *GetInverseInterpolationMatrix() const;
+   ///@}
 
    /** Set @a diff, comprised of knots in @a kv not contained in this KnotVector.
        @a kv must be of the same order as this KnotVector. The current
@@ -301,6 +370,8 @@ public:
    ~KnotVector() { }
 
    /// Access function to knot @a i.
+   /** @note Call ClearDemko() after changing a knot, otherwise previously
+       computed Demko points are not updated. */
    real_t &operator[](int i) { return knot(i); }
 
    /// Const access function to knot @a i.

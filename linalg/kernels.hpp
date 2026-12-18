@@ -185,6 +185,41 @@ void Mult(const int height, const int width, const TA *data, const TX *x, TY *y)
    }
 }
 
+/** @brief Matrix vector multiplication: y = A x, where the matrix A is of size
+    @a height x @a width and @a bandwidth with given @a data, while @a x and @a
+    y specify the data of the input and output vectors. */
+template<typename TA, typename TX, typename TY>
+MFEM_HOST_DEVICE inline
+void BandMult(const int height, const int width, const int bandwidth,
+              const TA *data,
+              const TX *x, TY *y)
+{
+
+   if (width == 0)
+   {
+      for (int row = 0; row < height; row++)
+      {
+         y[row] = 0.0;
+      }
+      return;
+   }
+   int stride = 2*bandwidth + 1;
+   for (int row = 0; row < height; row++)
+   {
+      int start  = std::max(row - bandwidth, 0);
+      int end    = std::min(row + bandwidth, width-1);
+      const TA *d_row  = &data[row*stride];
+
+      TY y_row = 0.0;
+      for (int col = start; col <= end; col++)
+      {
+         y_row += x[col]*d_row[col - row + bandwidth];
+      }
+      y[row] = y_row;
+   }
+}
+
+
 /** @brief Absolute-value matrix vector multiplication: y = |A| x, where the
     matrix A is of size @a height x @a width with given @a data, while @a x and
     @a y specify the data of the input and output vectors. */
