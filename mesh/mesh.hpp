@@ -1999,8 +1999,8 @@ public:
        to the given integration rule.
 
        The mesh node finite element space must use a single tensor-product
-       element geometry with a supported nodal basis. Mixed element geometries
-       and non-tensor-product spaces are not currently supported.
+       element geometry. Only Gauss-Lobatto (BasisType::GaussLobatto) and
+       Bernstein (BasisType::Positive) bases are supported.
 
        The IntegrationRule used with GetFaceGeometricFactors needs to remain
        valid until the internally stored FaceGeometricFactors objects are

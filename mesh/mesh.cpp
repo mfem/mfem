@@ -15528,7 +15528,8 @@ FaceGeometricFactors::FaceGeometricFactors(const Mesh *mesh,
                (UsesTensorBasis(*fespace) &&
                 FaceQuadratureInterpolator::SupportsFESpace(*fespace)),
                "FaceGeometricFactors requires a homogeneous tensor-product "
-               "nodal finite element space.");
+               "nodal finite element space with a Gauss-Lobatto or "
+               "Bernstein basis.");
 
    const FaceRestriction *face_restr = fespace->GetFaceRestriction(
                                           ElementDofOrdering::LEXICOGRAPHIC,
