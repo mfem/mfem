@@ -27,13 +27,47 @@ namespace mfem
 // Level-set sign/root tolerance, SVD cutoff, and edge-orientation threshold.
 #ifdef MFEM_USE_DOUBLE
 constexpr real_t tol_sign = 1e-12;
-constexpr real_t tol_svd = 1e-12;
+constexpr real_t tol_svd_dir = 1e-12;
 constexpr real_t tol_cross = 1e-15;
+constexpr real_t tol_svd_solve = 1.5e-8;
 #else
 constexpr real_t tol_sign = 1e-5;
-constexpr real_t tol_svd = 1e-5;
+constexpr real_t tol_svd_dir = 1e-5;
 constexpr real_t tol_cross = 1e-7;
+constexpr real_t tol_svd_solve = 3.5e-4;
 #endif
+
+bool SolveMomentSystem(DenseMatrixSVD &svd, const Vector &rhs, Vector &solution,
+                       real_t res_tol = std::numeric_limits<real_t>::infinity())
+{
+   const int size = svd.Singularvalues().Size();
+   Vector transformed(size);
+   svd.RightSingularvectors().Mult(rhs, transformed);
+
+   Vector scaled(size);
+   scaled = 0.0;
+   for (int index = 0; index < size; ++index)
+   {
+      if (svd.Singularvalue(index) > tol_svd_dir)
+      {
+         scaled(index) = transformed(index) / svd.Singularvalue(index);
+      }
+      else { transformed(index) = 0.0; }
+   }
+
+   Vector reproduced(size);
+   svd.RightSingularvectors().MultTranspose(transformed, reproduced);
+   reproduced -= rhs;
+   const real_t relative_residual =
+      reproduced.Normlinf() / std::max(real_t(1), rhs.Normlinf());
+   if (!std::isfinite(relative_residual) || relative_residual > res_tol)
+   {
+      return false;
+   }
+
+   svd.LeftSingularvectors().Mult(scaled, solution);
+   return solution.CheckFinite() == 0;
+}
 
 real_t MomentFittingIntRules::Eval(
    ElementTransformation &transformation,
@@ -175,8 +209,10 @@ void MomentFittingIntRules::InitVolume(int order, ElementTransformation& Tr)
       }
 
       // compute the SVD for the matrix
-      VolumeSVD = new DenseMatrixSVD(Mat, 'A', 'A');
-      VolumeSVD->Eval(Mat);
+      DenseMatrix transpose;
+      transpose.Transpose(Mat);
+      VolumeSVD = new DenseMatrixSVD(transpose, 'S', 'S');
+      VolumeSVD->Eval(transpose);
    }
 
 }
@@ -654,21 +690,16 @@ void MomentFittingIntRules::ComputeSurfaceWeights2D(ElementTransformation& Tr)
          }
       }
 
-      // solve the underdetermined linear system
-      Vector temp(nBasis);
-      Vector temp2(ir.GetNPoints());
-      DenseMatrixSVD SVD(Mat, 'A', 'A');
-      SVD.Eval(Mat);
-      SVD.LeftSingularvectors().MultTranspose(RHS, temp);
-      temp2 = 0.;
-      for (int i = 0; i < nBasis; i++)
+      DenseMatrix transpose;
+      transpose.Transpose(Mat);
+      DenseMatrixSVD SVD(transpose, 'S', 'S');
+      SVD.Eval(transpose);
+      // Surface fitting retains the legacy least-squares acceptance.
+      if (!SolveMomentSystem(SVD, RHS, ElemWeights))
       {
-         if (SVD.Singularvalue(i) > tol_svd)
-         {
-            temp2(i) = temp(i) / SVD.Singularvalue(i);
-         }
+         ir.SetSize(0);
+         return;
       }
-      SVD.RightSingularvectors().MultTranspose(temp2, ElemWeights);
    }
 
    // save the weights
@@ -866,30 +897,11 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
          }
       }
 
-      // Solve the underdetermined linear system.
-      Vector temp(nBasisVolume), temp2(ir.GetNPoints());
-      temp2 = 0.;
-      VolumeSVD->LeftSingularvectors().MultTranspose(RHS, temp);
-      for (int i = 0; i < nBasisVolume; i++)
-      {
-         if (VolumeSVD->Singularvalue(i) > tol_svd)
-         {
-            temp2(i) = temp(i) / VolumeSVD->Singularvalue(i);
-         }
-         else { temp(i) = 0.0; }
-      }
-      Vector residual(nBasisVolume);
-      VolumeSVD->LeftSingularvectors().Mult(temp, residual);
-      residual -= RHS;
-      const real_t relative_residual =
-         residual.Normlinf() / std::max(real_t(1), RHS.Normlinf());
-      if (!std::isfinite(relative_residual) ||
-          relative_residual > std::sqrt(std::numeric_limits<real_t>::epsilon()))
+      if (!SolveMomentSystem(*VolumeSVD, RHS, ElemWeights, tol_svd_solve))
       {
          ir.SetSize(0);
          return;
       }
-      VolumeSVD->RightSingularvectors().MultTranspose(temp2, ElemWeights);
    }
 
    for (int ip = 0; ip < ir.GetNPoints(); ip++)
@@ -1053,21 +1065,16 @@ void MomentFittingIntRules::ComputeSurfaceWeights3D(ElementTransformation& Tr)
          }
       }
 
-      // solve the underdetermined linear system
-      Vector temp(nBasis);
-      Vector temp2(ir.GetNPoints());
-      DenseMatrixSVD SVD(Mat, 'A', 'A');
-      SVD.Eval(Mat);
-      SVD.LeftSingularvectors().MultTranspose(RHS, temp);
-      temp2 = 0.;
-      for (int i = 0; i < nBasis; i++)
+      DenseMatrix transpose;
+      transpose.Transpose(Mat);
+      DenseMatrixSVD SVD(transpose, 'S', 'S');
+      SVD.Eval(transpose);
+      // Surface fitting retains the legacy least-squares acceptance.
+      if (!SolveMomentSystem(SVD, RHS, ElemWeights))
       {
-         if (SVD.Singularvalue(i) > tol_svd)
-         {
-            temp2(i) = temp(i) / SVD.Singularvalue(i);
-         }
+         ir.SetSize(0);
+         return;
       }
-      SVD.RightSingularvectors().MultTranspose(temp2, ElemWeights);
    }
 
    // scale the weights
@@ -1223,31 +1230,11 @@ void MomentFittingIntRules::ComputeVolumeWeights3D(ElementTransformation& Tr,
          }
       }
 
-      // solve the underdetermined linear system
-      Vector temp(nBasisVolume);
-      Vector temp2(ir.GetNPoints());
-      VolumeSVD->LeftSingularvectors().MultTranspose(RHS, temp);
-      temp2 = 0.;
-      for (int i = 0; i < nBasisVolume; i++)
-      {
-         if (VolumeSVD->Singularvalue(i) > tol_svd)
-         {
-            temp2(i) = temp(i) / VolumeSVD->Singularvalue(i);
-         }
-         else { temp(i) = 0.0; }
-      }
-      Vector residual(nBasisVolume);
-      VolumeSVD->LeftSingularvectors().Mult(temp, residual);
-      residual -= RHS;
-      const real_t relative_residual =
-         residual.Normlinf() / std::max(real_t(1), RHS.Normlinf());
-      if (!std::isfinite(relative_residual) ||
-          relative_residual > std::sqrt(std::numeric_limits<real_t>::epsilon()))
+      if (!SolveMomentSystem(*VolumeSVD, RHS, ElemWeights, tol_svd_solve))
       {
          ir.SetSize(0);
          return;
       }
-      VolumeSVD->RightSingularvectors().MultTranspose(temp2, ElemWeights);
    }
 
    // scale the weights

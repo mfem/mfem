@@ -26,18 +26,6 @@ bool ValidGeometry(Geometry::Type geometry)
           geometry < Geometry::NUM_GEOMETRIES;
 }
 
-bool FiniteVector(const Vector &values)
-{
-   for (int index = 0; index < values.Size(); ++index)
-   {
-      if (!std::isfinite(values(index)))
-      {
-         return false;
-      }
-   }
-   return true;
-}
-
 bool ValidPoint(Geometry::Type geometry, const IntegrationPoint &point)
 {
    const int dimension = Geometry::Dimension[geometry];
@@ -244,7 +232,8 @@ void PolynomialLevelSet::Project(Coefficient &coefficient,
    {
       new_element.Project(coefficient, transformation, projected);
    }
-   MFEM_VERIFY(FiniteVector(projected), "Nonfinite projected coefficient.");
+   MFEM_VERIFY(projected.CheckFinite() == 0,
+               "Nonfinite projected coefficient.");
    Set(new_element, projected);
 }
 
@@ -546,7 +535,7 @@ CutQuadratureReport CutQuadratureGenerator::Generate(
          }
          condition.level_set.get().EvalGradient(point, normal);
          if (normal.Size() != dimension ||
-             !FiniteVector(normal) || normal.Norml2() == 0)
+             normal.CheckFinite() != 0 || normal.Norml2() == 0)
          {
             return fail(CutQuadratureReport::Status::DegenerateGeometry,
                         "Singular level-set gradient.");
@@ -626,7 +615,7 @@ CutQuadratureReport MapCutQuadrature(
       {
          Vector physical(space_dimension);
          transformation.Transform(point, physical);
-         if (!FiniteVector(physical))
+         if (physical.CheckFinite() != 0)
          {
             return fail(CutQuadratureReport::Status::NumericalFailure,
                         "Nonfinite physical point.");
@@ -694,7 +683,7 @@ CutQuadratureReport MapCutQuadrature(
             {
                Vector normal(space_dimension);
                physical.GetColumn(column, normal);
-               if (!FiniteVector(normal) || normal.Norml2() == 0)
+               if (normal.CheckFinite() != 0 || normal.Norml2() == 0)
                {
                   return fail(CutQuadratureReport::Status::DegenerateGeometry,
                               "Invalid physical conormal.");
