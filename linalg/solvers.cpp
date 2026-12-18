@@ -431,6 +431,21 @@ void OperatorJacobiSmoother::Mult(const Vector &x, Vector &y) const
    MFEM_VERIFY(x.Size() == Width(), "invalid input vector");
    MFEM_VERIFY(y.Size() == Height(), "invalid output vector");
 
+   if (!iterative_mode && &x != &y && x.OwnsData() && y.OwnsData())
+   {
+      // Separate owned buffers need no residual copy or output initialization.
+      const auto DI = dinv.Read();
+      const auto X = x.Read();
+      y.UseDevice(true);
+      auto Y = y.Write();
+      mfem::forall(height, [=] MFEM_HOST_DEVICE (int i)
+      {
+         // Match accumulation into +0, including signed zero.
+         Y[i] = real_t{0} + DI[i] * X[i];
+      });
+      return;
+   }
+
    if (iterative_mode)
    {
       MFEM_VERIFY(oper, "iterative_mode == true requires the forward operator");

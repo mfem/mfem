@@ -14,6 +14,48 @@
 
 using namespace mfem;
 
+TEST_CASE("OperatorJacobiSmoother vector storage", "[OperatorJacobiSmoother]")
+{
+   Vector diag({2.0, -4.0, 8.0});
+   const Array<int> essential({2});
+   OperatorJacobiSmoother smoother(diag, essential, 0.5);
+   Vector x({4.0, 8.0, 6.0});
+   Vector y(3);
+   y = 100.0;
+   smoother.Mult(x, y);
+   const real_t *expected = y.HostRead();
+   REQUIRE(expected[0] == 1.0);
+   REQUIRE(expected[1] == -1.0);
+   REQUIRE(expected[2] == 3.0);
+
+   smoother.Mult(x, x);
+   const real_t *in_place = x.HostRead();
+   REQUIRE(in_place[0] == expected[0]);
+   REQUIRE(in_place[1] == expected[1]);
+   REQUIRE(in_place[2] == expected[2]);
+
+   Vector buffer({4.0, 8.0, 6.0, 0.0});
+   Vector input(buffer, 0, 3);
+   Vector output(buffer, 1, 3);
+   smoother.Mult(input, output);
+   const real_t *aliased = output.HostRead();
+   REQUIRE(aliased[0] == expected[0]);
+   REQUIRE(aliased[1] == expected[1]);
+   REQUIRE(aliased[2] == expected[2]);
+
+   diag.HostRead();
+   SparseMatrix A(diag);
+   smoother.SetOperator(A);
+   smoother.iterative_mode = true;
+   y = 1.0;
+   Vector rhs({4.0, 8.0, 10.0});
+   smoother.Mult(rhs, y);
+   const real_t *updated = y.HostRead();
+   REQUIRE(updated[0] == 1.5);
+   REQUIRE(updated[1] == -0.5);
+   REQUIRE(updated[2] == 2.0);
+}
+
 TEST_CASE("OperatorJacobiSmoother", "[OperatorJacobiSmoother]")
 {
    for (int dimension = 2; dimension < 4; ++dimension)
