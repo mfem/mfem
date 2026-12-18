@@ -12,197 +12,124 @@
 // Implementation of Surface and Cutcell IntegrationRule(s) classes
 
 #include "fem.hpp"
+#include "cut_quadrature.hpp"
+#include "cut_quadrature_moment.hpp"
 #include <cmath>
+#include <limits>
 
 using namespace std;
 
 namespace mfem
 {
 
-void CutIntegrationRules::SetOrder(int order)
-{
-   MFEM_VERIFY(order > 0, "Invalid input");
-   Order = order;
-}
-
-void CutIntegrationRules::SetLevelSetProjectionOrder(int order)
-{
-   MFEM_VERIFY(order > 0, "Invalid input");
-   lsOrder = order;
-}
-
-#ifdef MFEM_USE_ALGOIM
-void AlgoimIntegrationRules::GetSurfaceIntegrationRule(ElementTransformation
-                                                       &Tr,
-                                                       IntegrationRule &result)
-{
-   GenerateLSVector(Tr,LvlSet);
-
-   const int dim=pe->GetDim();
-   int np1d=CutIntegrationRules::Order/2+1;
-   if (dim==2)
-   {
-      LevelSet2D ls(pe,lsvec);
-      auto q = Algoim::quadGen<2>(ls,Algoim::BoundingBox<real_t,2>(0.0,1.0),
-                                  2, -1, np1d);
-      result.SetSize(q.nodes.size());
-      result.SetOrder(CutIntegrationRules::Order);
-      for (size_t i=0; i<q.nodes.size(); i++)
-      {
-         IntegrationPoint& ip=result.IntPoint(i);
-         ip.Set2w(q.nodes[i].x(0),q.nodes[i].x(1),q.nodes[i].w);
-      }
-   }
-   else
-   {
-      LevelSet3D ls(pe,lsvec);
-      auto q = Algoim::quadGen<3>(ls,Algoim::BoundingBox<real_t,3>(0.0,1.0),
-                                  3, -1, np1d);
-
-      result.SetSize(q.nodes.size());
-      result.SetOrder(CutIntegrationRules::Order);
-      for (size_t i=0; i<q.nodes.size(); i++)
-      {
-         IntegrationPoint& ip=result.IntPoint(i);
-         ip.Set(q.nodes[i].x(0),q.nodes[i].x(1),q.nodes[i].x(2),q.nodes[i].w);
-      }
-   }
-
-}
-
-void AlgoimIntegrationRules::GetVolumeIntegrationRule(ElementTransformation &Tr,
-                                                      IntegrationRule &result,
-                                                      const IntegrationRule *sir)
-{
-   GenerateLSVector(Tr,LvlSet);
-
-   const int dim=pe->GetDim();
-   int np1d=CutIntegrationRules::Order/2+1;
-   if (dim==2)
-   {
-      LevelSet2D ls(pe,lsvec);
-      auto q = Algoim::quadGen<2>(ls,Algoim::BoundingBox<real_t,2>(0.0,1.0),
-                                  -1, -1, np1d);
-      result.SetSize(q.nodes.size());
-      result.SetOrder(CutIntegrationRules::Order);
-      for (size_t i=0; i<q.nodes.size(); i++)
-      {
-         IntegrationPoint& ip=result.IntPoint(i);
-         ip.Set2w(q.nodes[i].x(0),q.nodes[i].x(1),q.nodes[i].w);
-      }
-   }
-   else
-   {
-      LevelSet3D ls(pe,lsvec);
-      auto q = Algoim::quadGen<3>(ls,Algoim::BoundingBox<real_t,3>(0.0,1.0),
-                                  -1, -1, np1d);
-
-      result.SetSize(q.nodes.size());
-      result.SetOrder(CutIntegrationRules::Order);
-      for (size_t i=0; i<q.nodes.size(); i++)
-      {
-         IntegrationPoint& ip=result.IntPoint(i);
-         ip.Set(q.nodes[i].x(0),q.nodes[i].x(1),q.nodes[i].x(2),q.nodes[i].w);
-      }
-   }
-
-}
-
-void AlgoimIntegrationRules::GetSurfaceWeights(ElementTransformation &Tr,
-                                               const IntegrationRule &sir,
-                                               Vector &weights)
-{
-   GenerateLSVector(Tr,LvlSet);
-
-   DenseMatrix bmat; // gradients of the shape functions in isoparametric space
-   DenseMatrix pmat; // gradients of the shape functions in physical space
-   Vector inormal; // normal to the level set in isoparametric space
-   Vector tnormal; // normal to the level set in physical space
-   bmat.SetSize(pe->GetDof(),pe->GetDim());
-   pmat.SetSize(pe->GetDof(),pe->GetDim());
-   inormal.SetSize(pe->GetDim());
-   tnormal.SetSize(pe->GetDim());
-
-   weights.SetSize(sir.GetNPoints());
-
-   for (int j = 0; j < sir.GetNPoints(); j++)
-   {
-      const IntegrationPoint &ip = sir.IntPoint(j);
-      Tr.SetIntPoint(&ip);
-      pe->CalcDShape(ip,bmat);
-      Mult(bmat, Tr.InverseJacobian(), pmat);
-      // compute the normal to the LS in isoparametric space
-      bmat.MultTranspose(lsvec,inormal);
-      // compute the normal to the LS in physical space
-      pmat.MultTranspose(lsvec,tnormal);
-      weights[j]= tnormal.Norml2() / inormal.Norml2();
-   }
-
-}
-
-void AlgoimIntegrationRules::GenerateLSVector(ElementTransformation &Tr,
-                                              Coefficient* lvlset)
-{
-   //check if the coefficient is already projected
-   if (currentElementNo==Tr.ElementNo)
-   {
-      if (currentLvlSet==lvlset)
-      {
-         if (currentGeometry==Tr.GetGeometryType())
-         {
-            return;
-         }
-      }
-   }
-
-   currentElementNo=Tr.ElementNo;
-
-   if (currentGeometry!=Tr.GetGeometryType())
-   {
-      delete le;
-      delete pe;
-      currentGeometry=Tr.GetGeometryType();
-      if (Tr.GetGeometryType()==Geometry::Type::SQUARE)
-      {
-         pe=new H1Pos_QuadrilateralElement(lsOrder);
-         le=new H1_QuadrilateralElement(lsOrder);
-      }
-      else if (Tr.GetGeometryType()==Geometry::Type::CUBE)
-      {
-         pe=new H1Pos_HexahedronElement(lsOrder);
-         le=new H1_HexahedronElement(lsOrder);
-      }
-      else
-      {
-         MFEM_ABORT("Currently MFEM + Algoim supports only quads and hexes.");
-      }
-
-      T.SetSize(pe->GetDof());
-      pe->Project(*le,Tr,T);
-      //The transformation matrix depends only on the geometry for change of basis
-   }
-
-   currentLvlSet=lvlset;
-   const IntegrationRule &ir=le->GetNodes();
-   lsvec.SetSize(ir.GetNPoints());
-   lsfun.SetSize(ir.GetNPoints());
-   for (int i=0; i<ir.GetNPoints(); i++)
-   {
-      const IntegrationPoint &ip = ir.IntPoint(i);
-      Tr.SetIntPoint(&ip);
-      lsfun(i)=lvlset->Eval(Tr,ip);
-   }
-   T.Mult(lsfun,lsvec);
-}
-
-#endif
-
 #ifdef MFEM_USE_LAPACK
 
-void MomentFittingIntRules::InitSurface(int order, Coefficient& levelset,
-                                        int lsO, ElementTransformation& Tr)
+// Level-set sign/root tolerance, SVD cutoff, and edge-orientation threshold.
+#ifdef MFEM_USE_DOUBLE
+constexpr real_t tol_sign = 1e-12;
+constexpr real_t tol_svd_dir = 1e-12;
+constexpr real_t tol_cross = 1e-15;
+constexpr real_t tol_svd_solve = 1.5e-8;
+#else
+constexpr real_t tol_sign = 1e-5;
+constexpr real_t tol_svd_dir = 1e-5;
+constexpr real_t tol_cross = 1e-7;
+constexpr real_t tol_svd_solve = 3.5e-4;
+#endif
+
+bool SolveMomentSystem(DenseMatrixSVD &svd, const Vector &rhs, Vector &solution,
+                       real_t res_tol = std::numeric_limits<real_t>::infinity())
 {
-   Init(order, levelset, lsO);
+   const int size = svd.Singularvalues().Size();
+   Vector transformed(size);
+   svd.RightSingularvectors().Mult(rhs, transformed);
+
+   Vector scaled(size);
+   scaled = 0.0;
+   for (int index = 0; index < size; ++index)
+   {
+      if (svd.Singularvalue(index) > tol_svd_dir)
+      {
+         scaled(index) = transformed(index) / svd.Singularvalue(index);
+      }
+      else { transformed(index) = 0.0; }
+   }
+
+   Vector reproduced(size);
+   svd.RightSingularvectors().MultTranspose(transformed, reproduced);
+   reproduced -= rhs;
+   const real_t relative_residual =
+      reproduced.Normlinf() / std::max(real_t(1), rhs.Normlinf());
+   if (!std::isfinite(relative_residual) || relative_residual > res_tol)
+   {
+      return false;
+   }
+
+   svd.LeftSingularvectors().Mult(scaled, solution);
+   return solution.CheckFinite() == 0;
+}
+
+real_t MomentFittingIntRules::Eval(
+   ElementTransformation &transformation,
+   const IntegrationPoint &point) const
+{
+   Vector coordinates(transformation.GetSpaceDim());
+   transformation.Transform(point, coordinates);
+   IntegrationPoint reference;
+   reference.Set(coordinates.GetData(), coordinates.Size());
+   return level_set_sign * level_set.Eval(reference);
+}
+
+bool MomentFittingIntRules::EvalGradient(
+   ElementTransformation &transformation,
+   const IntegrationPoint &point, Vector &gradient) const
+{
+   Vector coordinates(transformation.GetSpaceDim());
+   transformation.Transform(point, coordinates);
+   IntegrationPoint reference;
+   reference.Set(coordinates.GetData(), coordinates.Size());
+   Vector reference_gradient;
+   level_set.EvalGradient(reference, reference_gradient);
+   if (reference_gradient.Size() != transformation.GetSpaceDim())
+   {
+      return false;
+   }
+   for (int component = 0; component < reference_gradient.Size(); ++component)
+   {
+      if (!std::isfinite(reference_gradient(component))) { return false; }
+   }
+   transformation.SetIntPoint(&point);
+   transformation.Jacobian().MultTranspose(reference_gradient, gradient);
+   gradient *= level_set_sign;
+   if (gradient.Size() != transformation.GetDimension())
+   {
+      return false;
+   }
+   for (int component = 0; component < gradient.Size(); ++component)
+   {
+      if (!std::isfinite(gradient(component))) { return false; }
+   }
+   return true;
+}
+
+bool MomentFittingIntRules::EvalUnitNormal(
+   ElementTransformation &transformation,
+   const IntegrationPoint &point, Vector &normal) const
+{
+   if (!EvalGradient(transformation, point, normal)) { return false; }
+   const real_t norm = normal.Norml2();
+   if (!std::isfinite(norm) || norm <= 0.) { return false; }
+   normal *= -1. / norm;
+   for (int component = 0; component < normal.Size(); ++component)
+   {
+      if (!std::isfinite(normal(component))) { return false; }
+   }
+   return true;
+}
+
+void MomentFittingIntRules::InitSurface(int order, ElementTransformation& Tr)
+{
+   Init(order);
    dim = Tr.GetDimension();
    if (Tr.GetDimension() == 1)
    {
@@ -237,13 +164,13 @@ void MomentFittingIntRules::InitSurface(int order, Coefficient& levelset,
          ir = irs.Get(Tr.GetGeometryType(), qorder);
       }
    }
+   if (fixed_points && Tr.GetDimension() > 1) { ir = *fixed_points; }
 }
 
-void MomentFittingIntRules::InitVolume(int order, Coefficient& levelset,
-                                       int lsO, ElementTransformation& Tr)
+void MomentFittingIntRules::InitVolume(int order, ElementTransformation& Tr)
 {
    order++;
-   InitSurface(order, levelset, lsO, Tr);
+   InitSurface(order, Tr);
    Order--;
 
    nBasisVolume = 0;
@@ -282,8 +209,10 @@ void MomentFittingIntRules::InitVolume(int order, Coefficient& levelset,
       }
 
       // compute the SVD for the matrix
-      VolumeSVD = new DenseMatrixSVD(Mat, 'A', 'A');
-      VolumeSVD->Eval(Mat);
+      DenseMatrix transpose;
+      transpose.Transpose(Mat);
+      VolumeSVD = new DenseMatrixSVD(transpose, 'S', 'S');
+      VolumeSVD->Eval(transpose);
    }
 
 }
@@ -339,9 +268,14 @@ void MomentFittingIntRules::ComputeFaceWeights(ElementTransformation& Tr)
 
          // The 3D face integrals are computed as 2D volumetric integrals.
          // The 2D face integrals are computed as 1D volumetric integrals.
-         MomentFittingIntRules FaceRules(Order, *LvlSet, lsOrder);
+         MomentFittingIntRules FaceRules(Order, level_set, level_set_sign);
          IntegrationRule FaceRule;
          FaceRules.GetVolumeIntegrationRule(faceTrafo, FaceRule);
+         if (!FaceRule.GetNPoints())
+         {
+            ir.SetSize(0);
+            return;
+         }
          if (FaceIP.Size() != FaceRule.Size())
          {
             FaceIP.SetSize(FaceRule.Size());
@@ -371,44 +305,129 @@ void MomentFittingIntRules::ComputeFaceWeights(ElementTransformation& Tr)
    mesh->GetElementTransformation(elem, &Trafo);
 }
 
+bool MomentFittingIntRules::
+FindBracketedRoot(ElementTransformation &transformation,
+                  const Vector &positive, const Vector &negative,
+                  Vector &root) const
+{
+   IntegrationPoint point;
+   transformation.TransformBack(positive, point);
+   const real_t positive_value = Eval(transformation, point);
+   transformation.TransformBack(negative, point);
+   const real_t negative_value = Eval(transformation, point);
+   if (!std::isfinite(positive_value) ||
+       !std::isfinite(negative_value))
+   {
+      return false;
+   }
+
+   const real_t scale = std::max(real_t(1),
+                                 std::max(std::abs(positive_value),
+                                          std::abs(negative_value)));
+   const real_t tolerance = tol_sign * scale;
+   if (std::abs(positive_value) <= tolerance)
+   {
+      root = positive;
+      return true;
+   }
+   if (std::abs(negative_value) <= tolerance)
+   {
+      root = negative;
+      return true;
+   }
+   // Exact signs preserve the bracket; tolerance is only for root acceptance.
+   if (positive_value <= 0. || negative_value >= 0.)
+   {
+      return false;
+   }
+
+   Vector positive_point(positive);
+   Vector negative_point(negative);
+   const int maximum_iterations =
+      std::numeric_limits<real_t>::digits + 1;
+   for (int iteration = 0; iteration < maximum_iterations; ++iteration)
+   {
+      root = positive_point;
+      root += negative_point;
+      root *= 0.5;
+
+      bool equals_positive = true;
+      bool equals_negative = true;
+      for (int component = 0; component < root.Size(); ++component)
+      {
+         equals_positive =
+            equals_positive && root(component) == positive_point(component);
+         equals_negative =
+            equals_negative && root(component) == negative_point(component);
+      }
+      if (equals_positive || equals_negative)
+      {
+         return false;
+      }
+
+      transformation.TransformBack(root, point);
+      const real_t value = Eval(transformation, point);
+      if (!std::isfinite(value))
+      {
+         return false;
+      }
+      if (std::abs(value) <= tolerance)
+      {
+         return true;
+      }
+      if (value > 0.)
+      {
+         positive_point = root;
+      }
+      else
+      {
+         negative_point = root;
+      }
+   }
+
+   return false;
+}
+
 void MomentFittingIntRules::ComputeSurfaceWeights1D(ElementTransformation& Tr)
 {
    IntegrationPoint& intp = ir.IntPoint(0);
-
    IntegrationPoint ip0;
    ip0.x = 0.;
    IntegrationPoint ip1;
    ip1.x = 1.;
+   const real_t value0 = Eval(Tr, ip0);
+   const real_t value1 = Eval(Tr, ip1);
    Tr.SetIntPoint(&ip0);
-   if (LvlSet->Eval(Tr, ip0) * LvlSet->Eval(Tr, ip1) < 0.)
+   const bool root0 = std::abs(value0) <= tol_sign;
+   const bool root1 = std::abs(value1) <= tol_sign;
+   if (root0 && root1)
    {
-      IntegrationPoint ip2;
-      ip2.x = .5;
-      while (LvlSet->Eval(Tr, ip2) > tol_1
-             || LvlSet->Eval(Tr, ip2) < -tol_1)
+      ir.SetSize(0);
+      return;
+   }
+   // Surface membership at an endpoint is independent of orientation.
+   if (root0 || root1)
+   {
+      intp.x = root0 ? 0. : 1.;
+      intp.weight = 1. / Tr.Weight();
+   }
+   else if (value0 * value1 < 0.)
+   {
+      Vector point0(Tr.GetSpaceDim());
+      Vector point1(Tr.GetSpaceDim());
+      Tr.Transform(ip0, point0);
+      Tr.Transform(ip1, point1);
+      Vector root(Tr.GetSpaceDim());
+      const bool converged =
+         value0 > 0. ?
+         FindBracketedRoot(Tr, point0, point1, root) :
+         FindBracketedRoot(Tr, point1, point0, root);
+      if (!converged)
       {
-         if (LvlSet->Eval(Tr, ip0) * LvlSet->Eval(Tr, ip2) < 0.)
-         {
-            ip1.x = ip2.x;
-         }
-         else
-         {
-            ip0.x = ip2.x;
-         }
-
-         ip2.x = (ip1.x + ip0.x) / 2.;
+         ir.SetSize(0);
+         return;
       }
-      intp.x = ip2.x;
-      intp.weight = 1. / Tr.Weight();
-   }
-   else if (LvlSet->Eval(Tr, ip0) > 0. && LvlSet->Eval(Tr, ip1) <= tol_1)
-   {
-      intp.x = 1.;
-      intp.weight = 1. / Tr.Weight();
-   }
-   else if (LvlSet->Eval(Tr, ip1) > 0. && LvlSet->Eval(Tr, ip0) <= tol_1)
-   {
-      intp.x = 0.;
+      Tr.TransformBack(root, intp);
       intp.weight = 1. / Tr.Weight();
    }
    else
@@ -416,55 +435,6 @@ void MomentFittingIntRules::ComputeSurfaceWeights1D(ElementTransformation& Tr)
       intp.x = .5;
       intp.weight = 0.;
    }
-}
-
-double bisect(ElementTransformation &Tr, Coefficient *LvlSet)
-{
-   IntegrationPoint intp;
-
-   IntegrationPoint ip0;
-   ip0.x = 0.;
-   IntegrationPoint ip1;
-   ip1.x = 1.;
-   Tr.SetIntPoint(&ip0);
-   if (LvlSet->Eval(Tr, ip0) * LvlSet->Eval(Tr, ip1) < 0.)
-   {
-      IntegrationPoint ip2;
-      ip2.x = .5;
-      while (LvlSet->Eval(Tr, ip2) > 1e-12
-             || LvlSet->Eval(Tr, ip2) < -1e-12)
-      {
-         if (LvlSet->Eval(Tr, ip0) * LvlSet->Eval(Tr, ip2) < 0.)
-         {
-            ip1.x = ip2.x;
-         }
-         else
-         {
-            ip0.x = ip2.x;
-         }
-
-         ip2.x = (ip1.x + ip0.x) / 2.;
-      }
-      intp.x = ip2.x;
-      intp.weight = 1. / Tr.Weight();
-   }
-   else if (LvlSet->Eval(Tr, ip0) > 0. && LvlSet->Eval(Tr, ip1) <= 1e-12)
-   {
-      intp.x = 1.;
-      intp.weight = 1. / Tr.Weight();
-   }
-   else if (LvlSet->Eval(Tr, ip1) > 0. && LvlSet->Eval(Tr, ip0) <= 1e-12)
-   {
-      intp.x = 0.;
-      intp.weight = 1. / Tr.Weight();
-   }
-   else
-   {
-      intp.x = .5;
-      intp.weight = 0.;
-   }
-
-   return intp.x;
 }
 
 void MomentFittingIntRules::ComputeVolumeWeights1D(ElementTransformation& Tr)
@@ -476,14 +446,31 @@ void MomentFittingIntRules::ComputeVolumeWeights1D(ElementTransformation& Tr)
    ip0.x = 0.;
    IntegrationPoint ip1;
    ip1.x = 1.;
+   const real_t value0 = Eval(Tr, ip0);
+   const real_t value1 = Eval(Tr, ip1);
    Tr.SetIntPoint(&ip0);
-   if (LvlSet->Eval(Tr, ip0) * LvlSet->Eval(Tr, ip1) < 0.)
+   if (value0 * value1 < 0.)
    {
-      Vector tempX(ir.GetNPoints());
-      real_t length;
-      if (LvlSet->Eval(Tr, ip0) > 0.)
+      Vector point0(Tr.GetSpaceDim());
+      Vector point1(Tr.GetSpaceDim());
+      Tr.Transform(ip0, point0);
+      Tr.Transform(ip1, point1);
+      Vector root(Tr.GetSpaceDim());
+      const bool converged =
+         value0 > 0. ?
+         FindBracketedRoot(Tr, point0, point1, root) :
+         FindBracketedRoot(Tr, point1, point0, root);
+      if (!converged)
       {
-         length = bisect(Tr, LvlSet);
+         ir.SetSize(0);
+         return;
+      }
+      IntegrationPoint root_point;
+      Tr.TransformBack(root, root_point);
+      const real_t length = value0 > 0. ?
+                            root_point.x : 1. - root_point.x;
+      if (value0 > 0.)
+      {
          for (int ip = 0; ip < ir.GetNPoints(); ip++)
          {
             IntegrationPoint &intp = ir.IntPoint(ip);
@@ -493,17 +480,15 @@ void MomentFittingIntRules::ComputeVolumeWeights1D(ElementTransformation& Tr)
       }
       else
       {
-         length = 1. - bisect(Tr, LvlSet);
          for (int ip = 0; ip < ir.GetNPoints(); ip++)
          {
             IntegrationPoint &intp = ir.IntPoint(ip);
-            intp.x = bisect(Tr, LvlSet) + ir2.IntPoint(ip).x * length;
+            intp.x = root_point.x + ir2.IntPoint(ip).x * length;
             intp.weight = ir2.IntPoint(ip).weight * length;
          }
       }
    }
-   else if (LvlSet->Eval(Tr, ip0) <= -tol_1
-            || LvlSet->Eval(Tr, ip1) <= -tol_1)
+   else if (value0 <= -tol_sign || value1 <= -tol_sign)
    {
       for (int ip = 0; ip < ir.GetNPoints(); ip++)
       {
@@ -568,24 +553,24 @@ void MomentFittingIntRules::ComputeSurfaceWeights2D(ElementTransformation& Tr)
       IntegrationPoint ipB;
       Trafo.TransformBack(pointB, ipB);
 
-      if (LvlSet->Eval(Trafo, ipA) < -tol_1
-          || LvlSet->Eval(Trafo, ipB) < -tol_1)
+      if (Eval(Trafo, ipA) < -tol_sign
+          || Eval(Trafo, ipB) < -tol_sign)
       {
          interior = false;
       }
 
-      if (LvlSet->Eval(Trafo, ipA) > -tol_1
-          && LvlSet->Eval(Trafo, ipB) > -tol_1)
+      if (Eval(Trafo, ipA) > -tol_sign
+          && Eval(Trafo, ipB) > -tol_sign)
       {
          layout = Layout::inside;
       }
-      else if (LvlSet->Eval(Trafo, ipA) > tol_2
-               && LvlSet->Eval(Trafo, ipB) <= 0.)
+      else if (Eval(Trafo, ipA) > tol_cross
+               && Eval(Trafo, ipB) <= 0.)
       {
          layout = Layout::intersected;
       }
-      else if (LvlSet->Eval(Trafo, ipA) <= 0.
-               && LvlSet->Eval(Trafo, ipB) > tol_2)
+      else if (Eval(Trafo, ipA) <= 0.
+               && Eval(Trafo, ipB) > tol_cross)
       {
          layout = Layout::intersected;
          Vector temp(pointA.Size());
@@ -601,34 +586,13 @@ void MomentFittingIntRules::ComputeSurfaceWeights2D(ElementTransformation& Tr)
       // Store the end points of the (1D) intersected edge.
       if (layout == Layout::intersected)
       {
-         Vector pointC(pointA.Size());
-         Vector mid(pointA.Size());
-         pointC = pointA;
-         mid = pointC;
-         mid += pointB;
-         mid /= 2.;
-
-         IntegrationPoint ip;
-         Trafo.TransformBack(mid, ip);
-
-         while (LvlSet->Eval(Trafo, ip) > tol_1
-                || LvlSet->Eval(Trafo, ip) < -tol_1)
+         Vector root(pointA.Size());
+         if (!FindBracketedRoot(Trafo, pointA, pointB, root))
          {
-            if (LvlSet->Eval(Trafo, ip) > tol_1)
-            {
-               pointC = mid;
-            }
-            else
-            {
-               pointB = mid;
-            }
-
-            mid = pointC;
-            mid += pointB;
-            mid /= 2.;
-            Trafo.TransformBack(mid, ip);
+            ir.SetSize(0);
+            return;
          }
-         pointB = mid;
+         pointB = root;
       }
       PointA.SetRow(edge, pointA);
       PointB.SetRow(edge, pointB);
@@ -704,32 +668,16 @@ void MomentFittingIntRules::ComputeSurfaceWeights2D(ElementTransformation& Tr)
    // do integration over the area for integral over interface
    if (element_int && !interior)
    {
-      H1_FECollection fec(lsOrder, 2);
-      FiniteElementSpace fes(const_cast<Mesh*>(Tr.mesh), &fec);
-      GridFunction LevelSet(&fes);
-      LevelSet.ProjectCoefficient(*LvlSet);
       mesh->GetElementTransformation(elem, &Trafo);
-
-      const FiniteElement* fe = fes.GetFE(elem);
       Vector normal(Trafo.GetDimension());
-      Vector gradi(Trafo.GetDimension());
-      DenseMatrix dshape(fe->GetDof(), Trafo.GetDimension());
-      Array<int> dofs;
-      fes.GetElementDofs(elem, dofs);
 
       for (int ip = 0; ip < ir.GetNPoints(); ip++)
       {
-         Trafo.SetIntPoint(&(ir.IntPoint(ip)));
-
-         normal = 0.;
-         fe->CalcDShape(ir.IntPoint(ip), dshape);
-         for (int dof = 0; dof < fe->GetDof(); dof++)
+         if (!EvalUnitNormal(Trafo, ir.IntPoint(ip), normal))
          {
-            dshape.GetRow(dof, gradi);
-            gradi *= LevelSet(dofs[dof]);
-            normal += gradi;
+            ir.SetSize(0);
+            return;
          }
-         normal *= (-1. / normal.Norml2());
 
          DenseMatrix shapes;
          OrthoBasis2D(ir.IntPoint(ip), shapes);
@@ -742,21 +690,16 @@ void MomentFittingIntRules::ComputeSurfaceWeights2D(ElementTransformation& Tr)
          }
       }
 
-      // solve the underdetermined linear system
-      Vector temp(nBasis);
-      Vector temp2(ir.GetNPoints());
-      DenseMatrixSVD SVD(Mat, 'A', 'A');
-      SVD.Eval(Mat);
-      SVD.LeftSingularvectors().MultTranspose(RHS, temp);
-      temp2 = 0.;
-      for (int i = 0; i < nBasis; i++)
+      DenseMatrix transpose;
+      transpose.Transpose(Mat);
+      DenseMatrixSVD SVD(transpose, 'S', 'S');
+      SVD.Eval(transpose);
+      // Surface fitting retains the legacy least-squares acceptance.
+      if (!SolveMomentSystem(SVD, RHS, ElemWeights))
       {
-         if (SVD.Singularvalue(i) > tol_1)
-         {
-            temp2(i) = temp(i) / SVD.Singularvalue(i);
-         }
+         ir.SetSize(0);
+         return;
       }
-      SVD.RightSingularvectors().MultTranspose(temp2, ElemWeights);
    }
 
    // save the weights
@@ -795,7 +738,7 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
    Array<int> verts;
    mesh->GetElementVertices(elem, verts);
 
-   // find the edges that are intersected by he surface and inside the area
+   // find the edges that are intersected by the surface and inside the area.
    for (int edge = 0; edge < me->GetNEdges(); edge++)
    {
       enum class Layout {inside, intersected, outside};
@@ -818,24 +761,22 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
       IntegrationPoint ipB;
       Trafo.TransformBack(pointB, ipB);
 
-      if (LvlSet->Eval(Trafo, ipA) < -tol_1
-          || LvlSet->Eval(Trafo, ipB) < -tol_1)
+      if (Eval(Trafo, ipA) < -tol_sign ||
+          Eval(Trafo, ipB) < -tol_sign)
       {
          interior = false;
       }
 
-      if (LvlSet->Eval(Trafo, ipA) > -tol_1
-          && LvlSet->Eval(Trafo, ipB) > -tol_1)
+      if (Eval(Trafo, ipA) > -tol_sign &&
+          Eval(Trafo, ipB) > -tol_sign)
       {
          layout = Layout::inside;
       }
-      else if (LvlSet->Eval(Trafo, ipA) > tol_2
-               && LvlSet->Eval(Trafo, ipB) <= 0.)
+      else if (Eval(Trafo, ipA) > tol_cross && Eval(Trafo, ipB) <= 0.)
       {
          layout = Layout::intersected;
       }
-      else if (LvlSet->Eval(Trafo, ipA) <= 0.
-               && LvlSet->Eval(Trafo, ipB) > tol_2)
+      else if (Eval(Trafo, ipA) <= 0.0 && Eval(Trafo, ipB) > tol_cross)
       {
          layout = Layout::intersected;
          Vector temp(pointA.Size());
@@ -850,34 +791,13 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
 
       if (layout == Layout::intersected)
       {
-         Vector pointC(pointA.Size());
-         Vector mid(pointA.Size());
-         pointC = pointA;
-         mid = pointC;
-         mid += pointB;
-         mid /= 2.;
-
-         IntegrationPoint ip;
-         Trafo.TransformBack(mid, ip);
-
-         while (LvlSet->Eval(Trafo, ip) > tol_1
-                || LvlSet->Eval(Trafo, ip) < -tol_1)
+         Vector root(pointA.Size());
+         if (!FindBracketedRoot(Trafo, pointA, pointB, root))
          {
-            if (LvlSet->Eval(Trafo, ip) > tol_1)
-            {
-               pointC = mid;
-            }
-            else
-            {
-               pointB = mid;
-            }
-
-            mid = pointC;
-            mid += pointB;
-            mid /= 2.;
-            Trafo.TransformBack(mid, ip);
+            ir.SetSize(0);
+            return;
          }
-         pointB = mid;
+         pointB = root;
       }
 
       PointA.SetRow(edge, pointA);
@@ -896,7 +816,8 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
    // do the integration over the edges
    for (int edge = 0; edge < me->GetNEdges(); edge++)
    {
-      if (edge_int[edge] && !interior)
+      // Prescribed points require boundary moments for a full element too.
+      if (edge_int[edge] && (interior == false || fixed_points))
       {
          Vector point0(Trafo.GetSpaceDim());
          Vector point1(Trafo.GetSpaceDim());
@@ -951,34 +872,19 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
 
    // Integrate over the interface using the already computed surface rule, and
    // solve the linear system for the weights.
-   if (element_int && !interior)
+   // Prescribed points require fitting even when the element is full.
+   if (element_int && (interior == false || fixed_points))
    {
-      H1_FECollection fec(lsOrder, 2);
-      FiniteElementSpace fes(const_cast<Mesh*>(Tr.mesh), &fec);
-      GridFunction LevelSet(&fes);
-      LevelSet.ProjectCoefficient(*LvlSet);
       mesh->GetElementTransformation(elem, &Trafo);
-
-      const FiniteElement* fe = fes.GetFE(elem);
       Vector normal(Trafo.GetDimension());
-      Vector gradi(Trafo.GetDimension());
-      DenseMatrix dshape(fe->GetDof(), Trafo.GetDimension());
-      Array<int> dofs;
-      fes.GetElementDofs(elem, dofs);
 
-      for (int ip = 0; ip < sir->GetNPoints(); ip++)
+      for (int ip = 0; interior == false && ip < sir->GetNPoints(); ip++)
       {
-         Trafo.SetIntPoint(&(sir->IntPoint(ip)));
-
-         normal = 0.;
-         fe->CalcDShape(sir->IntPoint(ip), dshape);
-         for (int dof = 0; dof < fe->GetDof(); dof++)
+         if (!EvalUnitNormal(Trafo, sir->IntPoint(ip), normal))
          {
-            dshape.GetRow(dof, gradi);
-            gradi *= LevelSet(dofs[dof]);
-            normal += gradi;
+            ir.SetSize(0);
+            return;
          }
-         normal *= (-1. / normal.Norml2());
 
          DenseMatrix shapes;
          BasisAD2D(sir->IntPoint(ip), shapes);
@@ -991,19 +897,11 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
          }
       }
 
-      // solve the underdetermined linear system
-      Vector temp(nBasisVolume);
-      Vector temp2(ir.GetNPoints());
-      temp2 = 0.;
-      VolumeSVD->LeftSingularvectors().MultTranspose(RHS, temp);
-      for (int i = 0; i < nBasisVolume; i++)
+      if (!SolveMomentSystem(*VolumeSVD, RHS, ElemWeights, tol_svd_solve))
       {
-         if (VolumeSVD->Singularvalue(i) > tol_1)
-         {
-            temp2(i) = temp(i) / VolumeSVD->Singularvalue(i);
-         }
+         ir.SetSize(0);
+         return;
       }
-      VolumeSVD->RightSingularvectors().MultTranspose(temp2, ElemWeights);
    }
 
    for (int ip = 0; ip < ir.GetNPoints(); ip++)
@@ -1012,7 +910,8 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
       intp.weight = ElemWeights(ip);
    }
 
-   if (interior)
+   // Fully inside the subdomain,  standard positions -> standard integration.
+   if (interior && fixed_points == nullptr)
    {
       int qorder = 0;
       IntegrationRules irs(0, Quadrature1D::GaussLegendre);
@@ -1030,6 +929,7 @@ void MomentFittingIntRules::ComputeVolumeWeights2D(ElementTransformation& Tr,
 void MomentFittingIntRules::ComputeSurfaceWeights3D(ElementTransformation& Tr)
 {
    ComputeFaceWeights(Tr);
+   if (!ir.GetNPoints()) { return; }
 
    int elem = Tr.ElementNo;
    const Mesh* mesh = Tr.mesh;
@@ -1077,18 +977,18 @@ void MomentFittingIntRules::ComputeSurfaceWeights3D(ElementTransformation& Tr)
       IntegrationPoint ipD;
       Trafo.TransformBack(pointD, ipD);
 
-      if (LvlSet->Eval(Trafo, ipA) < -tol_1
-          || LvlSet->Eval(Trafo, ipB) < -tol_1
-          || LvlSet->Eval(Trafo, ipC) < -tol_1
-          || LvlSet->Eval(Trafo, ipD) < -tol_1)
+      if (Eval(Trafo, ipA) < -tol_sign
+          || Eval(Trafo, ipB) < -tol_sign
+          || Eval(Trafo, ipC) < -tol_sign
+          || Eval(Trafo, ipD) < -tol_sign)
       {
          interior = false;
       }
 
-      if (LvlSet->Eval(Trafo, ipA) > -tol_1
-          || LvlSet->Eval(Trafo, ipB) > -tol_1
-          || LvlSet->Eval(Trafo, ipC) > -tol_1
-          || LvlSet->Eval(Trafo, ipD) > -tol_1)
+      if (Eval(Trafo, ipA) > -tol_sign
+          || Eval(Trafo, ipB) > -tol_sign
+          || Eval(Trafo, ipC) > -tol_sign
+          || Eval(Trafo, ipD) > -tol_sign)
       {
          element_int = true;
       }
@@ -1140,35 +1040,19 @@ void MomentFittingIntRules::ComputeSurfaceWeights3D(ElementTransformation& Tr)
    }
 
    // If the element is intersected, form the matrix and solve for the weights.
-   if (element_int && !interior)
+   if (element_int && interior == false)
    {
-      H1_FECollection fec(lsOrder, 3);
-      FiniteElementSpace fes(const_cast<Mesh*>(Tr.mesh), &fec);
-      GridFunction LevelSet(&fes);
-      LevelSet.ProjectCoefficient(*LvlSet);
       mesh->GetElementTransformation(elem, &Trafo);
-
-      const FiniteElement* fe = fes.GetFE(elem);
       Vector normal(Trafo.GetDimension());
-      Vector gradi(Trafo.GetDimension());
-      DenseMatrix dshape(fe->GetDof(), Trafo.GetDimension());
-      Array<int> dofs;
-      fes.GetElementDofs(elem, dofs);
 
       // Form the matrix.
       for (int ip = 0; ip < ir.GetNPoints(); ip++)
       {
-         Trafo.SetIntPoint(&(ir.IntPoint(ip)));
-
-         normal = 0.;
-         fe->CalcDShape(ir.IntPoint(ip), dshape);
-         for (int dof = 0; dof < fe->GetDof(); dof++)
+         if (!EvalUnitNormal(Trafo, ir.IntPoint(ip), normal))
          {
-            dshape.GetRow(dof, gradi);
-            gradi *= LevelSet(dofs[dof]);
-            normal += gradi;
+            ir.SetSize(0);
+            return;
          }
-         normal *= (-1. / normal.Norml2());
 
          DenseMatrix shapes;
          OrthoBasis3D(ir.IntPoint(ip), shapes);
@@ -1181,21 +1065,16 @@ void MomentFittingIntRules::ComputeSurfaceWeights3D(ElementTransformation& Tr)
          }
       }
 
-      // solve the underdetermined linear system
-      Vector temp(nBasis);
-      Vector temp2(ir.GetNPoints());
-      DenseMatrixSVD SVD(Mat, 'A', 'A');
-      SVD.Eval(Mat);
-      SVD.LeftSingularvectors().MultTranspose(RHS, temp);
-      temp2 = 0.;
-      for (int i = 0; i < nBasis; i++)
+      DenseMatrix transpose;
+      transpose.Transpose(Mat);
+      DenseMatrixSVD SVD(transpose, 'S', 'S');
+      SVD.Eval(transpose);
+      // Surface fitting retains the legacy least-squares acceptance.
+      if (!SolveMomentSystem(SVD, RHS, ElemWeights))
       {
-         if (SVD.Singularvalue(i) > tol_1)
-         {
-            temp2(i) = temp(i) / SVD.Singularvalue(i);
-         }
+         ir.SetSize(0);
+         return;
       }
-      SVD.RightSingularvectors().MultTranspose(temp2, ElemWeights);
    }
 
    // scale the weights
@@ -1214,6 +1093,7 @@ void MomentFittingIntRules::ComputeVolumeWeights3D(ElementTransformation& Tr,
    Order++;
    ComputeFaceWeights(Tr);
    Order--;
+   if (!ir.GetNPoints()) { return; }
 
    int elem = Tr.ElementNo;
    const Mesh* mesh = Tr.mesh;
@@ -1259,18 +1139,18 @@ void MomentFittingIntRules::ComputeVolumeWeights3D(ElementTransformation& Tr,
       IntegrationPoint ipD;
       Trafo.TransformBack(pointD, ipD);
 
-      if (LvlSet->Eval(Trafo, ipA) < -tol_1
-          || LvlSet->Eval(Trafo, ipB) < -tol_1
-          || LvlSet->Eval(Trafo, ipC) < -tol_1
-          || LvlSet->Eval(Trafo, ipD) < -tol_1)
+      if (Eval(Trafo, ipA) < -tol_sign
+          || Eval(Trafo, ipB) < -tol_sign
+          || Eval(Trafo, ipC) < -tol_sign
+          || Eval(Trafo, ipD) < -tol_sign)
       {
          interior = false;
       }
 
-      if (LvlSet->Eval(Trafo, ipA) > -tol_1
-          || LvlSet->Eval(Trafo, ipB) > -tol_1
-          || LvlSet->Eval(Trafo, ipC) > -tol_1
-          || LvlSet->Eval(Trafo, ipD) > -tol_1)
+      if (Eval(Trafo, ipA) > -tol_sign
+          || Eval(Trafo, ipB) > -tol_sign
+          || Eval(Trafo, ipC) > -tol_sign
+          || Eval(Trafo, ipD) > -tol_sign)
       {
          element_int = true;
       }
@@ -1324,35 +1204,20 @@ void MomentFittingIntRules::ComputeVolumeWeights3D(ElementTransformation& Tr,
 
    // If the element is intersected, integrate over the cut surface (using the
    // already computed rule) and solve the matrix for the weights.
-   if (element_int && !interior)
+   // Prescribed points require fitting even when the element is full.
+   if (element_int && (interior == false || fixed_points))
    {
-      H1_FECollection fec(lsOrder, 3);
-      FiniteElementSpace fes(const_cast<Mesh*>(Tr.mesh), &fec);
-      GridFunction LevelSet(&fes);
-      LevelSet.ProjectCoefficient(*LvlSet);
       mesh->GetElementTransformation(elem, &Trafo);
-
-      const FiniteElement* fe = fes.GetFE(elem);
       Vector normal(Trafo.GetDimension());
-      Vector gradi(Trafo.GetDimension());
-      DenseMatrix dshape(fe->GetDof(), Trafo.GetDimension());
-      Array<int> dofs;
-      fes.GetElementDofs(elem, dofs);
 
       // Integrate over the cut surface using the already computed rule.
-      for (int ip = 0; ip < sir->GetNPoints(); ip++)
+      for (int ip = 0; interior == false && ip < sir->GetNPoints(); ip++)
       {
-         Trafo.SetIntPoint(&(sir->IntPoint(ip)));
-
-         normal = 0.;
-         fe->CalcDShape(sir->IntPoint(ip), dshape);
-         for (int dof = 0; dof < fe->GetDof(); dof++)
+         if (!EvalUnitNormal(Trafo, sir->IntPoint(ip), normal))
          {
-            dshape.GetRow(dof, gradi);
-            gradi *= LevelSet(dofs[dof]);
-            normal += gradi;
+            ir.SetSize(0);
+            return;
          }
-         normal *= (-1. / normal.Norml2());
 
          DenseMatrix shapes;
          BasisAD3D(sir->IntPoint(ip), shapes);
@@ -1365,17 +1230,11 @@ void MomentFittingIntRules::ComputeVolumeWeights3D(ElementTransformation& Tr,
          }
       }
 
-      // solve the underdetermined linear system
-      Vector temp(nBasisVolume);
-      Vector temp2(ir.GetNPoints());
-      VolumeSVD->LeftSingularvectors().MultTranspose(RHS, temp);
-      temp2 = 0.;
-      for (int i = 0; i < nBasisVolume; i++)
-         if (VolumeSVD->Singularvalue(i) > tol_1)
-         {
-            temp2(i) = temp(i) / VolumeSVD->Singularvalue(i);
-         }
-      VolumeSVD->RightSingularvectors().MultTranspose(temp2, ElemWeights);
+      if (!SolveMomentSystem(*VolumeSVD, RHS, ElemWeights, tol_svd_solve))
+      {
+         ir.SetSize(0);
+         return;
+      }
    }
 
    // scale the weights
@@ -1385,8 +1244,8 @@ void MomentFittingIntRules::ComputeVolumeWeights3D(ElementTransformation& Tr,
       intp.weight = ElemWeights(ip);
    }
 
-   // Fully inside the subdomain -> standard integration.
-   if (interior)
+   // Fully inside the subdomain,  standard positions -> standard integration.
+   if (interior && fixed_points == nullptr)
    {
       int qorder = 0;
       IntegrationRules irs(0, Quadrature1D::GaussLegendre);
@@ -1617,11 +1476,11 @@ void MomentFittingIntRules::BasisAD3D(const IntegrationPoint& ip,
             shape(count, 1) = pow(X(0), (real_t)(expo))
                               * pow(X(1), (real_t)(expo2 + 1))
                               * pow(X(2), (real_t)(c - expo - expo2))
-                              / (6. * (real_t)(expo2 + 1));;
+                              / (6. * (real_t)(expo2 + 1));
             shape(count, 2) = pow(X(0), (real_t)(expo))
                               * pow(X(1), (real_t)(expo2))
                               * pow(X(2), (real_t)(c - expo - expo2 + 1))
-                              / (6. * (real_t)(c - expo + expo2 + 1));;
+                              / (6. * (real_t)(c - expo - expo2 + 1));
             count++;
          }
 }
@@ -1638,19 +1497,13 @@ void MomentFittingIntRules::Clear()
    FaceWeightsComp = 0.;
 }
 
-void MomentFittingIntRules::SetOrder(int order)
-{
-   if (order != Order) { Clear(); }
-   Order = order;
-}
-
 void MomentFittingIntRules::GetSurfaceIntegrationRule(ElementTransformation& Tr,
                                                       IntegrationRule& result)
 {
    if (nBasis == -1 || dim != Tr.GetDimension())
    {
       Clear();
-      InitSurface(Order, *LvlSet, lsOrder, Tr);
+      InitSurface(Order, Tr);
    }
 
    if (Tr.GetDimension() == 3)
@@ -1692,7 +1545,7 @@ void MomentFittingIntRules::GetVolumeIntegrationRule(ElementTransformation& Tr,
    if (nBasis == -1 || nBasisVolume == -1 || dim != Tr.GetDimension())
    {
       Clear();
-      InitVolume(Order, *LvlSet, lsOrder, Tr);
+      InitVolume(Order, Tr);
    }
 
    if (Tr.GetDimension() == 3)
@@ -1707,21 +1560,31 @@ void MomentFittingIntRules::GetVolumeIntegrationRule(ElementTransformation& Tr,
    if (Tr.GetDimension() == 1)
    {
       Clear();
-      InitVolume(Order, *LvlSet, lsOrder, Tr);
+      InitVolume(Order, Tr);
    }
-   else if (sir == NULL)
+   else if (sir == NULL || sir->GetOrder() - 1 != ir.GetOrder())
    {
-      Order++;
-      GetSurfaceIntegrationRule(Tr, SIR);
-      Order--;
-   }
-   else if (sir->GetOrder() - 1 != ir.GetOrder())
-   {
-      Order++;
-      GetSurfaceIntegrationRule(Tr, SIR);
-      Order--;
+      if (fixed_points)
+      {
+         MomentFittingIntRules surface_rules(
+            Order + 1, level_set, level_set_sign);
+         surface_rules.GetSurfaceIntegrationRule(Tr, SIR);
+      }
+      else
+      {
+         Order++;
+         GetSurfaceIntegrationRule(Tr, SIR);
+         Order--;
+      }
    }
    else { SIR = *sir; }
+
+   if (Tr.GetDimension() > 1 && !SIR.GetNPoints())
+   {
+      ir.SetSize(0);
+      result.SetSize(0);
+      return;
+   }
 
    if (Tr.GetDimension() == 1)
    {
@@ -1748,70 +1611,262 @@ void MomentFittingIntRules::GetVolumeIntegrationRule(ElementTransformation& Tr,
    }
 }
 
-void MomentFittingIntRules::GetSurfaceWeights(ElementTransformation& Tr,
-                                              const IntegrationRule &sir,
-                                              Vector &weights)
-{
-   if (nBasis == -1 || dim != Tr.GetDimension())
-   {
-      Clear();
-      InitSurface(Order, *LvlSet, lsOrder, Tr);
-   }
-
-   weights.SetSize(sir.GetNPoints());
-   weights = 0.0;
-
-   bool computeweights = false;
-   for (int ip = 0; ip < sir.GetNPoints(); ip++)
-   {
-      if (sir.IntPoint(ip).weight != 0.)
-      {
-         computeweights = true;
-      }
-   }
-
-   if (Tr.GetDimension() > 1 && computeweights)
-   {
-      int elem = Tr.ElementNo;
-      const Mesh* mesh = Tr.mesh;
-      H1_FECollection fec(lsOrder, Tr.GetDimension());
-      FiniteElementSpace fes(const_cast<Mesh*>(Tr.mesh), &fec);
-      GridFunction LevelSet(&fes);
-      LevelSet.ProjectCoefficient(*LvlSet);
-
-      IsoparametricTransformation Trafo;
-      mesh->GetElementTransformation(elem, &Trafo);
-
-      const FiniteElement* fe = fes.GetFE(elem);
-      Vector normal(Tr.GetDimension());
-      Vector normal2(Tr.GetSpaceDim());
-      Vector gradi(Tr.GetDimension());
-      DenseMatrix dshape(fe->GetDof(), Tr.GetDimension());
-      Array<int> dofs;
-      fes.GetElementDofs(elem, dofs);
-
-      for (int ip = 0; ip < sir.GetNPoints(); ip++)
-      {
-         Trafo.SetIntPoint(&(sir.IntPoint(ip)));
-         LevelSet.GetGradient(Trafo, normal2);
-         real_t normphys = normal2.Norml2();
-
-         normal = 0.;
-         fe->CalcDShape(sir.IntPoint(ip), dshape);
-         for (int dof = 0; dof < fe->GetDof(); dof++)
-         {
-            dshape.GetRow(dof, gradi);
-            gradi *= LevelSet(dofs[dof]);
-            normal += gradi;
-         }
-         real_t normref = normal.Norml2();
-         normal *= (-1. / normal.Norml2());
-
-         weights(ip) = normphys / normref;
-      }
-   }
-}
-
 #endif // MFEM_USE_LAPACK
 
+namespace
+{
+
+#ifdef MFEM_USE_LAPACK
+CutQuadratureReport MomentFailure(CutQuadratureReport::Status status,
+                                  const std::string &message)
+{ return {status, message}; }
+
+Mesh ReferenceMesh(Geometry::Type geometry)
+{
+   if (geometry == Geometry::SEGMENT)
+   { return Mesh::MakeCartesian1D(1); }
+   if (geometry == Geometry::SQUARE)
+   {
+      return Mesh::MakeCartesian2D(1, 1, Element::QUADRILATERAL,
+                                   true, 1.0, 1.0);
+   }
+   return Mesh::MakeCartesian3D(1, 1, 1, Element::HEXAHEDRON,
+                                1.0, 1.0, 1.0);
 }
+
+int SurfaceBasisSize(Geometry::Type geometry, int order)
+{
+   if (geometry == Geometry::SEGMENT) { return 1; }
+   if (geometry == Geometry::SQUARE)
+   { return 2*(order + 1) + order*(order + 1)/2; }
+   static const int sizes[] = {3, 11, 26, 50, 85, 133, 196, 276};
+   return sizes[std::min(order, 7)];
+}
+
+bool HasNonzeroWeight(const IntegrationRule &rule)
+{
+   for (int index = 0; index < rule.GetNPoints(); ++index)
+   { if (rule.IntPoint(index).weight != 0.0) { return true; } }
+   return false;
+}
+
+// Match the vertex-sign convention used by the legacy volume construction.
+bool IsFullMomentVolume(const ReferenceLevelSet &level_set,
+                        CutDomain::LevelSetSign sign,
+                        Geometry::Type geometry)
+{
+   const real_t multiplier = sign == CutDomain::LevelSetSign::Negative ?
+                             -1.0 : 1.0;
+   const IntegrationRule &vertices = *Geometries.GetVertices(geometry);
+   for (int index = 0; index < vertices.GetNPoints(); ++index)
+   {
+      if (multiplier * level_set.Eval(vertices.IntPoint(index)) <=
+          -tol_sign)
+      {
+         return false;
+      }
+   }
+   return true;
+}
+
+// Detect enclosed sign changes that the edge-based moment method cannot find.
+bool HasUnresolvedInteriorSign(const ReferenceLevelSet &level_set,
+                               Geometry::Type geometry)
+{
+   const real_t tol = tol_sign;
+   const IntegrationRule &vertices = *Geometries.GetVertices(geometry);
+   bool positive = true;
+   bool negative = true;
+   for (int index = 0; index < vertices.GetNPoints(); ++index)
+   {
+      const real_t value = level_set.Eval(vertices.IntPoint(index));
+      positive = positive && value > tol;
+      negative = negative && value < -tol;
+   }
+   if (positive == false && negative == false) { return false; }
+
+   const IntegrationRule &interior = IntRules.Get(geometry, 8);
+   for (int index = 0; index < interior.GetNPoints(); ++index)
+   {
+      const real_t value = level_set.Eval(interior.IntPoint(index));
+      if ((positive && value < -tol) || (negative && value > tol))
+      {
+         return true;
+      }
+   }
+   return false;
+}
+
+// This is a simple numerical screen, not a proof for arbitrary callbacks.
+bool IsZeroAtSamples(const ReferenceLevelSet &level_set,
+                     Geometry::Type geometry)
+{
+   const IntegrationRule &vertices = *Geometries.GetVertices(geometry);
+   const IntegrationRule &interior = IntRules.Get(geometry, 7);
+   // Exact zero avoids treating a small nonzero level set as degenerate.
+   for (int index = 0; index < vertices.GetNPoints(); ++index)
+   {
+      if (level_set.Eval(vertices.IntPoint(index)) != 0.0) { return false; }
+   }
+   for (int index = 0; index < interior.GetNPoints(); ++index)
+   {
+      if (level_set.Eval(interior.IntPoint(index)) != 0.0) { return false; }
+   }
+   return true;
+}
+
+#endif
+
+}
+
+#ifdef MFEM_USE_LAPACK
+
+std::string MomentCutQuadratureGenerator::Name() const
+{
+   return "moment";
+}
+
+CutQuadratureReport MomentCutQuadratureGenerator::CheckSupportImpl(
+   Geometry::Type geometry, const CutDomain &domain, int order,
+   const IntegrationRule *fixed_points) const
+{
+   if (order == 0)
+   {
+      return MomentFailure(CutQuadratureReport::Status::Unsupported,
+                           "Requires positive order.");
+   }
+   if (geometry != Geometry::SEGMENT && geometry != Geometry::SQUARE &&
+       geometry != Geometry::CUBE)
+   {
+      return MomentFailure(CutQuadratureReport::Status::Unsupported,
+                           "Supports only segments / quads / hexes.");
+   }
+   if (domain.NumConstraints() > 1)
+   {
+      return MomentFailure(CutQuadratureReport::Status::Unsupported,
+                           "Supports only one level-set constraint.");
+   }
+   if (geometry == Geometry::CUBE &&
+       order + (domain.Codimension() ? 0 : 1) > 7)
+   {
+      return MomentFailure(CutQuadratureReport::Status::Unsupported,
+                           "Order exceeds the 3D basis limit.");
+   }
+   if (fixed_points)
+   {
+      if (!domain.NumConstraints() || domain.Codimension() ||
+          geometry == Geometry::SEGMENT)
+      {
+         return MomentFailure(CutQuadratureReport::Status::Unsupported,
+                              "Unsupported prescribed moment-fitting "
+                              "nodes.");
+      }
+      const int needed = SurfaceBasisSize(geometry, order + 1);
+      if (fixed_points->GetNPoints() < needed)
+      {
+         return MomentFailure(CutQuadratureReport::Status::Unsupported,
+                              "Too few prescribed moment-fitting nodes.");
+      }
+   }
+   return {};
+}
+
+CutQuadratureReport MomentCutQuadratureGenerator::GenerateImpl(
+   Geometry::Type geometry, const CutDomain &domain, int order,
+   CutQuadrature &output, const IntegrationRule *fixed_points) const
+{
+   CutQuadratureReport report;
+   if (!domain.NumConstraints())
+   {
+      output.rule = IntRules.Get(geometry, order);
+      output.region = CutQuadrature::Region::Full;
+      report.moment_degree = order;
+      return report;
+   }
+
+   const auto &constraint = domain.GetConstraint(0);
+   if (IsZeroAtSamples(constraint.level_set.get(), geometry))
+   {
+      report.moment_degree = order;
+      if (constraint.sign == CutDomain::LevelSetSign::Zero)
+      {
+         report.status = CutQuadratureReport::Status::DegenerateGeometry;
+         report.message = "Level set is zero at all reference samples.";
+         return report;
+      }
+      if (fixed_points)
+      {
+         output.rule = *fixed_points;
+         for (int index = 0; index < output.GetNPoints(); ++index)
+         {
+            output.rule.IntPoint(index).weight = 0.0;
+         }
+         // Assignment copies the prescribed rule's gathered weight cache.
+         output.rule.InvalidateWeights();
+      }
+      output.region = CutQuadrature::Region::Empty;
+      return report;
+   }
+   if (HasUnresolvedInteriorSign(constraint.level_set.get(), geometry))
+   {
+      report.status = CutQuadratureReport::Status::Unsupported;
+      report.message = "Moment fitting does not support an interface "
+                       "enclosed inside the reference element.";
+      report.moment_degree = order;
+      return report;
+   }
+
+   const real_t sign = constraint.sign == CutDomain::LevelSetSign::Negative ?
+                       -1.0 : 1.0;
+   Mesh mesh = ReferenceMesh(geometry);
+   IsoparametricTransformation transformation;
+   mesh.GetElementTransformation(0, &transformation);
+   MomentFittingIntRules rules(order, constraint.level_set.get(), sign,
+                               fixed_points);
+   if (constraint.sign == CutDomain::LevelSetSign::Zero)
+   {
+      rules.GetSurfaceIntegrationRule(transformation, output.rule);
+   }
+   else
+   {
+      rules.GetVolumeIntegrationRule(transformation, output.rule);
+   }
+   if (!output.GetNPoints())
+   {
+      report.status = CutQuadratureReport::Status::NumericalFailure;
+      report.message = "Moment-rule construction encountered a "
+                       "numerical failure.";
+      report.moment_degree = order;
+      return report;
+   }
+   if (!HasNonzeroWeight(output.rule))
+   {
+      output.region = CutQuadrature::Region::Empty;
+   }
+   else if (constraint.sign != CutDomain::LevelSetSign::Zero &&
+            IsFullMomentVolume(constraint.level_set.get(),
+                               constraint.sign, geometry))
+   {
+      output.region = CutQuadrature::Region::Full;
+   }
+   else
+   {
+      output.region = CutQuadrature::Region::Cut;
+   }
+   report.moment_degree = order;
+   return report;
+}
+#endif
+
+std::unique_ptr<CutQuadratureGenerator> CreateMomentCutQuadratureGenerator()
+{
+#ifdef MFEM_USE_LAPACK
+   return std::unique_ptr<CutQuadratureGenerator>(
+             new MomentCutQuadratureGenerator);
+#else
+   return nullptr;
+#endif
+}
+
+}
+
