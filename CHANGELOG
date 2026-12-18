@@ -25,6 +25,10 @@ GPU computing
 - Fixed the Umpire device memory types, which allocated on the device 0 when
   the configured device was another one.
 
+- Added new class tensor_ndarray: multi-dimensional array of tensors of the same
+  size supporting both host and device execution. This class is useful for
+  writing concise q-functions for batches of quadrature points.
+
 Discretization improvements
 ---------------------------
 - Fixed H1 transfer in L2ProjectionGridTransfer on non-conforming meshes in
