@@ -14,7 +14,7 @@
 
 #include "tensor.hpp"
 #include "../general/enzyme.hpp"
-#include <array>       // std::array, std::size_t (indirectly)
+#include <cstddef>     // std::size_t
 #include <type_traits> /* std::remove_cv_t, std::remove_reference_t,
                           std::is_const_v */
 #include <utility>     /* std::forward, std::index_sequence,
@@ -26,6 +26,9 @@ namespace mfem
 {
 
 namespace future
+{
+
+namespace detail
 {
 
 template <std::size_t... Is, typename Fn>
@@ -40,8 +43,8 @@ MFEM_ENZYME_INACTIVE
 constexpr inline auto to_multiindex(std::size_t i)
 {
    constexpr auto dims = sizeof...(loop_sizes);
-   constexpr std::array<std::size_t,dims> sizes{loop_sizes...};
-   std::array<std::size_t,dims> is{};  // value initialization with zeros
+   constexpr tensor<std::size_t,dims> sizes{loop_sizes...};
+   tensor<std::size_t,dims> is{};  // value initialization with zeros
    for (std::size_t d = 0; d < dims; d++)
    {
       is[d] = i%sizes[d];
@@ -50,55 +53,33 @@ constexpr inline auto to_multiindex(std::size_t i)
    return is;
 }
 
-
-/// lambda_t:
-/// - input: const std::array<std::size_t,sizeof...(loop_sizes)> &
-/// - output: void
-/// Note: 0D loop executes the lambda one time with an array of dim 0.
+// lambda_t:
+// - input: const tensor<std::size_t,sizeof...(loop_sizes)> &
+// - output: void
+// Note: 0D loop executes the lambda one time with a tensor of dim 0.
 template <int... loop_sizes, typename lambda_t>
-constexpr inline void for_multiindex(lambda_t f)
+constexpr inline void for_multiindex(lambda_t &&f)
 {
    constexpr auto dims = sizeof...(loop_sizes);
    if constexpr (dims == 0)
    {
-      f(std::array<std::size_t,0> {});
+      f(tensor<std::size_t,0> {});
    }
    else
    {
-      if constexpr (std::min({loop_sizes...}) <= 0) { return; }
-      constexpr auto total_loop_size = (loop_sizes * ...);
-      for_unrolled_simple(std::make_index_sequence<total_loop_size> {},
-                          [&f](std::size_t i)
+      if constexpr (std::min({loop_sizes...}) > 0)
       {
-         f(to_multiindex<loop_sizes...>(i));
-      });
+         constexpr auto total_loop_size = (loop_sizes * ...);
+         for_unrolled_simple(std::make_index_sequence<total_loop_size> {},
+                             [&f](std::size_t i)
+         {
+            f(to_multiindex<loop_sizes...>(i));
+         });
+      }
    }
 }
 
-
-namespace detail
-{
-
-template <typename Fn, typename Tuple, std::size_t... Is>
-inline constexpr decltype(auto) apply_impl(Fn&& f, Tuple&& t,
-                                           std::index_sequence<Is...>)
-{
-   using std::get;
-   return std::forward<Fn>(f)(get<Is>(std::forward<Tuple>(t))...);
-}
-
-}  // namespace detail
-
-/// Extend std::apply to work with 0-size arrays and mfem::future::tuple.
-template <typename Fn, typename Tuple>
-inline constexpr decltype(auto) apply(Fn&& f, Tuple&& t)
-{
-   constexpr auto size = std::tuple_size_v<std::remove_reference_t<Tuple>>;
-   if constexpr (size == 0)
-   { return std::forward<Fn>(f)(); }
-   return detail::apply_impl(std::forward<Fn>(f), std::forward<Tuple>(t),
-                             std::make_index_sequence<size> {});
-}
+} // namespace detail
 
 
 /// Multi-dimensional array of tensors of the same size.
@@ -111,6 +92,8 @@ inline constexpr decltype(auto) apply(Fn&& f, Tuple&& t)
 template <typename scalar_t, int ndims, int... tensor_sizes>
 class tensor_ndarray
 {
+   static_assert(ndims >= 0);
+
 public:
    using scalar_type = scalar_t;
    using tensor_type = tensor<std::remove_cv_t<scalar_t>,tensor_sizes...>;
@@ -121,23 +104,23 @@ public:
    // however, nvcc has issues with that implementation.
    static constexpr auto tensor_sizes_array() noexcept
    {
-      return std::array<std::size_t, tensor_dims> {tensor_sizes...};
+      return tensor<std::size_t, tensor_dims> {tensor_sizes...};
    }
 
 private:
    scalar_t *m_data;  /// Global data array. Not owned.
-   std::array<std::size_t,ndims> dyn_sizes;
-   std::array<std::size_t,total_dims> strides;
+   tensor<std::size_t,ndims> dyn_sizes;
+   tensor<std::size_t,total_dims> strides;
 
 public:
    /** @brief Constructor with the default, column-major or left, layout where
        the dynamic dimensions are first, on the left, and the tensor dimensions
        are second. */
    MFEM_HOST_DEVICE
-   tensor_ndarray(scalar_t *ptr, std::array<std::size_t,ndims> dynamic_sizes)
-      : m_data(ptr), dyn_sizes(dynamic_sizes)
+   tensor_ndarray(scalar_t *ptr, tensor<std::size_t,ndims> dynamic_sizes)
+      : m_data(ptr), dyn_sizes(dynamic_sizes), strides{}
    {
-      std::array<std::size_t,total_dims> default_perm;
+      tensor<std::size_t,total_dims> default_perm{};
       for (std::size_t i = 0; i < total_dims; i++)
       {
          default_perm[i] = i;
@@ -166,8 +149,7 @@ public:
    }
 
    /// Number of tensor (static) dimensions.
-   static constexpr std::size_t tensor_rank()
-   { return sizeof...(tensor_sizes); }
+   static constexpr std::size_t tensor_rank() { return tensor_dims; }
 
    /// Tensor size in the @a k-th tensor (static) dimension.
    static constexpr std::size_t tensor_size(int k = 0)
@@ -177,7 +159,7 @@ public:
 
    /// Returns the product of all sizes of the static (tensor) dimensions.
    static constexpr std::size_t total_tensor_size()
-   { return (tensor_sizes * ...); }
+   { return (std::size_t(1) * ... * std::size_t(tensor_sizes)); }
 
    /// Set the global data layout based on the given permutation @a perm.
    /** The entries of @a perm are numbers identifying either a dynamic or a
@@ -195,7 +177,7 @@ public:
        @note This method does not permute the global 1D data array. */
    MFEM_HOST_DEVICE
    MFEM_ENZYME_INACTIVE
-   void set_layout(std::array<std::size_t,rank()+tensor_rank()> perm)
+   void set_layout(tensor<std::size_t,rank()+tensor_rank()> perm)
    {
       std::size_t stride = 1;
       for (std::size_t d_g = 0; d_g < total_dims; d_g++)
@@ -210,11 +192,10 @@ public:
        The total offset in the global data array is the sum of the dynamic and
        static (tensor) offsets. */
    MFEM_HOST_DEVICE
-   std::size_t get_dynamic_offset(
-      const std::array<std::size_t,rank()> &is) const
+   std::size_t get_dynamic_offset(const tensor<std::size_t,rank()> &is) const
    {
       std::size_t dynamic_offset = 0;
-      for (std::size_t d = 0; d < ndims; d++)
+      for (int d = 0; d < ndims; d++)
       {
          dynamic_offset += is[d]*strides[d];
       }
@@ -226,7 +207,7 @@ public:
        dynamic and static (tensor) offsets. */
    MFEM_HOST_DEVICE
    std::size_t get_static_offset(
-      const std::array<std::size_t,tensor_rank()> &js) const
+      const tensor<std::size_t,tensor_rank()> &js) const
    {
       std::size_t static_offset = 0;
       if constexpr (tensor_dims > 0)
@@ -244,13 +225,13 @@ public:
    /** @note Return a const tensor to prevent attempts to assign to the
        temporary object which is considered a mistake. */
    MFEM_HOST_DEVICE
-   const tensor_type get_tensor(std::array<std::size_t,rank()> is) const
+   const tensor_type get_tensor(tensor<std::size_t,rank()> is) const
    {
-      tensor_type result;
+      tensor_type result{};
       const std::size_t dynamic_offset = get_dynamic_offset(is);
-      for_multiindex<tensor_sizes...>(
+      detail::for_multiindex<tensor_sizes...>(
          [&result, this, dynamic_offset](
-            const std::array<std::size_t,tensor_rank()> &js)
+            const tensor<std::size_t,tensor_rank()> &js)
       {
          ::mfem::future::apply(result, js) =
             m_data[dynamic_offset + get_static_offset(js)];
@@ -266,15 +247,15 @@ public:
    const tensor_type get_tensor(index_types... is) const
    {
       static_assert(sizeof...(is) == rank(), "invalid number of indices!");
-      return get_tensor(std::array<std::size_t,rank()> {std::size_t(is)...});
+      return get_tensor(tensor<std::size_t,rank()> {std::size_t(is)...});
    }
 
    /** @brief Returns one of the following depending on the type scalar_t:
-       - get_tensor(std::array<std::size_t,rank()>) iff scalar_t is const,
-       - get_accessor(std::array<std::size_t,rank()>) iff scalar_t is not
+       - get_tensor(tensor<std::size_t,rank()>) iff scalar_t is const,
+       - get_accessor(tensor<std::size_t,rank()>) iff scalar_t is not
          const. */
    MFEM_HOST_DEVICE
-   decltype(auto) operator()(std::array<std::size_t,rank()> is) const
+   decltype(auto) operator()(tensor<std::size_t,rank()> is) const
    {
       if constexpr (std::is_const_v<scalar_t>) { return get_tensor(is); }
       else { return get_accessor(is); }
@@ -295,37 +276,74 @@ public:
    class tensor_accessor
    {
    private:
-      const tensor_ndarray &base_array;
+      tensor<std::size_t,tensor_rank()> strides;
       scalar_t *offset_data;  /// Not owned
 
    public:
       /** @brief Construct a tensor_accessor to @a base for the given dynamic
           multi-index @a is.
 
-          During its life time, this object assumes that the @a base object
-          remains unmodified. */
+          This object is allowed to outlive the @a base array. */
       MFEM_HOST_DEVICE
       tensor_accessor(const tensor_ndarray &base,
-                      const std::array<std::size_t,rank()> &is)
-         : base_array(base)
+                      const tensor<std::size_t,rank()> &is)
+         : strides{}, offset_data(base.data())
       {
-         offset_data = base_array.m_data + base_array.get_dynamic_offset(is);
+         if constexpr (total_tensor_size() != 0)
+         {
+            offset_data += base.get_dynamic_offset(is);
+         }
+         for (std::size_t d = 0; d < tensor_dims; d++)
+         {
+            strides[d] = base.strides[ndims+d];
+         }
+      }
+
+      /// Enable default copy construction: shallow copy
+      MFEM_HOST_DEVICE
+      tensor_accessor(const tensor_accessor &) = default;
+
+      /// Enable default move construction: shallow copy
+      MFEM_HOST_DEVICE
+      tensor_accessor(tensor_accessor &&) = default;
+
+      /// Delete copy assignment to avoid ambiguity that it does deep copy
+      MFEM_HOST_DEVICE
+      tensor_accessor &operator=(const tensor_accessor &) = delete;
+
+      /// Delete move assignment to avoid ambiguity that it does deep copy
+      MFEM_HOST_DEVICE
+      tensor_accessor &operator=(tensor_accessor &&) = delete;
+
+      /// Compute the tensor offset for a given tensor multi-index
+      MFEM_HOST_DEVICE
+      std::size_t get_offset(const tensor<std::size_t,tensor_rank()> &js) const
+      {
+         std::size_t offset = 0;
+         if constexpr (tensor_dims > 0)
+         {
+            for (std::size_t d = 0; d < tensor_dims; d++)
+            {
+               offset += js[d]*strides[d];
+            }
+         }
+         return offset;
       }
 
       /// Read-write access to a particular entry of the referenced tensor.
       /** The returned reference points to the corresponding entry in the global
           data array of the base tensor_ndarray. */
       MFEM_HOST_DEVICE
-      scalar_t &operator()(const std::array<std::size_t,tensor_rank()> &js)
+      scalar_t &operator()(const tensor<std::size_t,tensor_rank()> &js) const
       {
-         return offset_data[base_array.get_static_offset(js)];
+         return offset_data[get_offset(js)];
       }
 
       /// Read-write access to a particular entry of the referenced tensor.
       /** The returned reference points to the corresponding entry in the global
           data array of the base tensor_ndarray. */
       template <typename... index_types> MFEM_HOST_DEVICE
-      scalar_t &operator()(index_types... js)
+      scalar_t &operator()(index_types... js) const
       {
          static_assert(sizeof...(js) == tensor_rank(),
                        "invalid number of indices!");
@@ -337,8 +355,8 @@ public:
       MFEM_HOST_DEVICE
       tensor_accessor &operator=(const tensor_type &rhs)
       {
-         for_multiindex<tensor_sizes...>(
-            [&](const std::array<std::size_t,tensor_rank()> &js)
+         detail::for_multiindex<tensor_sizes...>(
+            [&](const tensor<std::size_t,tensor_rank()> &js)
          {
             operator()(js) = ::mfem::future::apply(rhs, js);
          });
@@ -351,9 +369,25 @@ public:
       template <bool Enable = (sizeof...(tensor_sizes) == 0),
                 std::enable_if_t<Enable, int> = 0>
       MFEM_HOST_DEVICE
-      operator scalar_t &()
+      operator scalar_t &() const
       {
          return *offset_data;
+      }
+
+      /** @brief Return a local tensor extracted from the global data array
+          corresponding to the tensor_accessor. */
+      /** @note Return a const tensor to prevent attempts to assign to the
+          temporary object which is considered a mistake. */
+      MFEM_HOST_DEVICE
+      const tensor_type get_tensor() const
+      {
+         tensor_type result{};
+         detail::for_multiindex<tensor_sizes...>(
+            [&result, this](const tensor<std::size_t,tensor_rank()> &js)
+         {
+            ::mfem::future::apply(result, js) = operator()(js);
+         });
+         return result;
       }
    };
 
@@ -361,7 +395,7 @@ public:
        dynamic multi-index @a is. This object can be used to write tensor
        objects into the global data array of the tensor_ndarray. */
    MFEM_HOST_DEVICE
-   tensor_accessor get_accessor(std::array<std::size_t,rank()> is) const
+   tensor_accessor get_accessor(tensor<std::size_t,rank()> is) const
    {
       return tensor_accessor(*this, is);
    }
@@ -373,7 +407,7 @@ public:
    tensor_accessor get_accessor(index_types... is) const
    {
       static_assert(sizeof...(is) == rank(), "invalid number of indices!");
-      return get_accessor(std::array<std::size_t,rank()> {std::size_t(is)...});
+      return get_accessor(tensor<std::size_t,rank()> {std::size_t(is)...});
    }
 };
 
