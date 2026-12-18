@@ -1585,7 +1585,7 @@ MFEM_HOST_DEVICE inline void LoadX(const int e, const int D1D, const int c,
                                    real_t (&sm)[MD1*MD1*MD1])
 {
    DeviceCube X(sm, D1D, D1D, D1D);
-   return LoadX<MD1>(e,D1D,c,x,X);
+   LoadX(e,D1D,c,x,X);
 }
 
 /// 3D Scalar Evaluation, 1/3
