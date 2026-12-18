@@ -19,6 +19,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace mfem;
@@ -553,6 +554,93 @@ TEST_CASE("ConduitDataCollectionParMeshRoundTrip",
    REQUIRE(original_assembly == roundtrip_assembly);
 }
 
+TEST_CASE("ConduitDataCollectionAdjsetSharedEdgesSimple",
+          "[Parallel][Conduit][Blueprint][ConduitDataCollection]")
+{
+   CAPTURE(Mpi::WorldSize(), Mpi::WorldRank());
+
+   if (Mpi::WorldSize() != 2)
+   {
+      return;
+   }
+
+   static const char *mesh_yaml = R"yaml(
+domain00000:
+  state:
+    domain_id: 0
+    cycle: 0
+    time: 0
+  coordsets:
+    coords:
+      type: explicit
+      values:
+        x: [0.,1.,2.,3.,0.,1.,2.,3.,0.,1.,2.,3.]
+        y: [0.,0.,0.,0.,1.,1.,1.,1.,2.,2.,2.,2.]
+  topologies:
+    mesh:
+      type: unstructured
+      coordset: coords
+      elements:
+        shape: quad
+        connectivity: [0,1,5,4, 1,2,6,5, 2,3,7,6, 4,5,9,8, 6,7,11,10]
+        sizes: [4,4,4,4,4]
+        offsets: [0,4,8,12,16]
+  adjsets:
+    adjset:
+      association: vertex
+      topology: mesh
+      groups:
+        group_0_1:
+          neighbors: 1
+          values: [9,5,6,10]
+domain00001:
+  state:
+    domain_id: 1
+    cycle: 0
+    time: 0
+  coordsets:
+    coords:
+      type: explicit
+      values:
+        x: [1.,2.,1.,2.]
+        y: [1.,1.,2.,2.]
+  topologies:
+    mesh:
+      type: unstructured
+      coordset: coords
+      elements:
+        shape: quad
+        connectivity: [0,1,3,2]
+        sizes: 4
+        offsets: 0
+  adjsets:
+    adjset:
+      association: vertex
+      topology: mesh
+      groups:
+        group_0_1:
+          neighbors: 0
+          values: [2,0,1,3]
+)yaml";
+
+   conduit::Node n_root;
+   n_root.parse(mesh_yaml, "yaml");
+
+   const char *domain_name = (Mpi::WorldRank() == 0) ? "domain00000" : "domain00001";
+   std::unique_ptr<Mesh> imported(
+      ConduitDataCollection::BlueprintMeshToMesh(MPI_COMM_WORLD,
+                                                 n_root[domain_name],
+                                                 "mesh",
+                                                 false));
+   ParMesh *pmesh = dynamic_cast<ParMesh *>(imported.get());
+   REQUIRE(pmesh != nullptr);
+
+   INFO("groups=" << pmesh->GetNGroups());
+   INFO("shared_edges=" << pmesh->GroupNEdges(1));
+   REQUIRE(pmesh->GetNGroups() == 2);
+   REQUIRE(pmesh->GroupNEdges(1) == 3);
+}
+
 TEST_CASE("ConduitDataCollectionAdjsetSharedEdges",
           "[Parallel][Conduit][Blueprint][ConduitDataCollection]")
 {
@@ -638,6 +726,174 @@ domain00001:
    INFO("shared_edges=" << pmesh->GroupNEdges(1));
    REQUIRE(pmesh->GetNGroups() == 2);
    REQUIRE(pmesh->GroupNEdges(1) == 10);
+}
+
+TEST_CASE("ConduitDataCollectionAdjsetSharedFaces",
+          "[Parallel][Conduit][Blueprint][ConduitDataCollection]")
+{
+   CAPTURE(Mpi::WorldSize(), Mpi::WorldRank());
+
+   if (Mpi::WorldSize() != 2)
+   {
+      return;
+   }
+
+   // 2 domains where one partially wraps around the other.
+   static const char *mesh_yaml = R"yaml(
+domain00000:
+  state:
+    domain_id: 0
+    cycle: 0
+    time: 0
+  coordsets:
+    coords:
+      type: explicit
+      values:
+        x: [0.,1.,2.,3.,0.,1.,2.,3.,0.,1.,2.,3.,  0.,1.,2.,3.,0.,1.,2.,3.,0.,1.,2.,3.,  0.,1.,2.,3.,0.,1.,2.,3.,0.,1.,2.,3.]
+        y: [0.,0.,0.,0.,1.,1.,1.,1.,2.,2.,2.,2.,  0.,0.,0.,0.,1.,1.,1.,1.,2.,2.,2.,2.,  0.,0.,0.,0.,1.,1.,1.,1.,2.,2.,2.,2.]
+        z: [0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,  1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,  2.,2.,2.,2.,2.,2.,2.,2.,2.,2.,2.,2.]
+  topologies:
+    mesh:
+      type: unstructured
+      coordset: coords
+      elements:
+        shape: hex
+        connectivity: [0,1,5,4,12,13,17,16, 1,2,6,5,13,14,18,17, 2,3,7,6,14,15,19,18, 4,5,9,8,16,17,21,20, 5,6,10,9,17,18,22,21, 6,7,11,10,18,19,23,22, 12,13,17,16,24,25,29,28, 14,15,19,18,26,27,31,30, 16,17,21,20,28,29,33,32, 18,19,23,22,30,31,35,34]
+        sizes: [8,8,8,8,8,8,8,8,8,8]
+        offsets: [0,8,16,24,32,40,48,56,64,72]
+  adjsets:
+    adjset:
+      association: vertex
+      topology: mesh
+      groups:
+        group_0_1:
+          neighbors: 1
+          values: [13,14,17,18,21,22,25,26,29,30,33,34]
+domain00001:
+  state:
+    domain_id: 1
+    cycle: 0
+    time: 0
+  coordsets:
+    coords:
+      type: explicit
+      values:
+        x: [1.,2.,1.,2.,1.,2., 1.,2.,1.,2.,1.,2.]
+        y: [0.,0.,1.,1.,2.,2., 0.,0.,1.,1.,2.,2.]
+        z: [1.,1.,1.,1.,1.,1., 2.,2.,2.,2.,2.,2.]
+  topologies:
+    mesh:
+      type: unstructured
+      coordset: coords
+      elements:
+        shape: hex
+        connectivity: [0,1,3,2,6,7,9,8, 2,3,5,4,8,9,11,10]
+        sizes: [8,8]
+        offsets: [0,8]
+  adjsets:
+    adjset:
+      association: vertex
+      topology: mesh
+      groups:
+        group_0_1:
+          neighbors: 0
+          values: [0,1,2,3,4,5,6,7,8,9,10,11]
+)yaml";
+
+   conduit::Node n_root;
+   n_root.parse(mesh_yaml, "yaml");
+
+   const char *domain_name = (Mpi::WorldRank() == 0) ? "domain00000" : "domain00001";
+   std::unique_ptr<Mesh> imported(
+      ConduitDataCollection::BlueprintMeshToMesh(MPI_COMM_WORLD,
+                                                 n_root[domain_name],
+                                                 "mesh",
+                                                 false));
+   ParMesh *pmesh = dynamic_cast<ParMesh *>(imported.get());
+   REQUIRE(pmesh != nullptr);
+
+   INFO("groups=" << pmesh->GetNGroups());
+   INFO("shared_tris=" << pmesh->GroupNTriangles(1));
+   INFO("shared_quads=" << pmesh->GroupNQuadrilaterals(1));
+   REQUIRE(pmesh->GetNGroups() == 2);
+   REQUIRE(pmesh->GroupNTriangles(1) == 0);
+   REQUIRE(pmesh->GroupNQuadrilaterals(1) == 6);
+   REQUIRE(pmesh->GroupNEdges(1) == 17);
+}
+
+TEST_CASE("ConduitDataCollectionAdjsetMultiNeighborSharedEdges",
+          "[Parallel][Conduit][Blueprint][ConduitDataCollection]")
+{
+   CAPTURE(Mpi::WorldSize(), Mpi::WorldRank());
+
+   if (Mpi::WorldSize() != 4)
+   {
+      return;
+   }
+
+   Mesh serial_mesh = Mesh::MakeCartesian3D(4, 4, 2, Element::HEXAHEDRON,
+                                            1.0, 1.0, 1.0);
+
+   int dims[3] = { 2, 2, 1 };
+   int *raw_partitioning = serial_mesh.CartesianPartitioning(dims);
+   Array<int> partitioning(serial_mesh.GetNE());
+   for (int e = 0; e < serial_mesh.GetNE(); ++e)
+   {
+      partitioning[e] = raw_partitioning[e];
+   }
+   delete [] raw_partitioning;
+
+   ParMesh original(MPI_COMM_WORLD, serial_mesh, partitioning.GetData());
+   original.SetPrintShared(false);
+
+   conduit::Node n_mesh;
+   ConduitDataCollection::MeshToBlueprintMesh(&original, n_mesh);
+
+   std::unique_ptr<Mesh> roundtrip_base(
+      ConduitDataCollection::BlueprintMeshToMesh(MPI_COMM_WORLD,
+                                                 n_mesh,
+                                                 "main",
+                                                 false));
+   ParMesh *roundtrip = dynamic_cast<ParMesh *>(roundtrip_base.get());
+   REQUIRE(roundtrip != nullptr);
+   roundtrip->SetPrintShared(false);
+
+   auto find_multi_neighbor_edge_group = [](const ParMesh &pmesh)
+   {
+      for (int g = 1; g < pmesh.GetNGroups(); ++g)
+      {
+         if (pmesh.gtopo.GetGroupSize(g) == 4)
+         {
+            return std::make_tuple(g,
+                                   pmesh.GroupNVertices(g),
+                                   pmesh.GroupNEdges(g),
+                                   pmesh.GroupNTriangles(g),
+                                   pmesh.GroupNQuadrilaterals(g));
+         }
+      }
+      return std::make_tuple(-1, -1, -1, -1, -1);
+   };
+
+   const auto original_group = find_multi_neighbor_edge_group(original);
+   const auto roundtrip_group = find_multi_neighbor_edge_group(*roundtrip);
+
+   INFO("original group: g=" << std::get<0>(original_group)
+        << ",v=" << std::get<1>(original_group)
+        << ",e=" << std::get<2>(original_group)
+        << ",t=" << std::get<3>(original_group)
+        << ",q=" << std::get<4>(original_group));
+   INFO("roundtrip group: g=" << std::get<0>(roundtrip_group)
+        << ",v=" << std::get<1>(roundtrip_group)
+        << ",e=" << std::get<2>(roundtrip_group)
+        << ",t=" << std::get<3>(roundtrip_group)
+        << ",q=" << std::get<4>(roundtrip_group));
+
+   REQUIRE(std::get<0>(original_group) != -1);
+   REQUIRE(original_group == roundtrip_group);
+   REQUIRE(std::get<1>(roundtrip_group) == 3);
+   REQUIRE(std::get<2>(roundtrip_group) == 2);
+   REQUIRE(std::get<3>(roundtrip_group) == 0);
+   REQUIRE(std::get<4>(roundtrip_group) == 0);
 }
 
 #endif // MFEM_USE_MPI

@@ -18,6 +18,7 @@
 #ifdef MFEM_USE_MPI
 #include "../mesh/pmesh.hpp"
 #include "../mesh/segment.hpp"
+#include <conduit_blueprint_mpi_mesh_utils.hpp>
 #endif
 
 #include <conduit_relay.hpp>
@@ -25,6 +26,7 @@
 #include <conduit_blueprint_mesh_utils.hpp>
 #include <conduit_blueprint_mesh_utils_iterate_elements.hpp>
 
+#include <functional>
 #include <string>
 #include <map>
 #include <numeric>
@@ -424,6 +426,230 @@ void iterate_external_faces(const conduit::Node &n_topo, FuncType &&func)
 }
 
 /**
+  @brief Builds an external surface mesh consisting of faces (3D only) or edges (2D or 3D).
+
+  @param n_mesh The Blueprint mesh
+  @param topoName The name of the topology to process.
+  @param n_output The output mesh with the new topology (it will reference the input mesh's coordset).
+  @param newTopoName The name for the topology in the output mesh node.
+  @param makeEdges Whether we are making edges. This only has an effect in 3D.
+ */
+void build_external_mesh(const conduit::Node &n_mesh, const std::string &topoName, conduit::Node &n_output, const std::string &newTopoName, bool makeEdges)
+{
+   const conduit::Node &n_topo = n_mesh["topologies/" + topoName];
+   const conduit::Node *n_coordset = conduit::blueprint::mesh::utils::find_reference_node(n_topo, "coordset");
+
+   std::vector<conduit::index_t> connectivity, sizes, offsets;
+   std::vector<int> originalElement;
+
+   const int ndims = conduit::blueprint::mesh::utils::topology::dims(n_topo);
+   std::string shape;
+   conduit::index_t offset = 0;
+   if(ndims == 3 && makeEdges)
+   {
+      shape = "line";
+
+      // This will emit edges or faces depending on the input topo dimension.
+      // We will make edges
+      std::set<KeyType> edgeExists;
+      iterate_external_faces(n_topo, [&](conduit::index_t element_number, const conduit::index_t *ids, conduit::index_t nids)
+      {
+         // we have a polygonal shape. Emit lines.
+         for(conduit::index_t i = 0; i < nids; i++)
+         {
+            const conduit::index_t p[2] = {ids[i], ids[(i + 1) % nids]};
+            const auto key = makeKey(p, 2);
+            // Add the edge the first time we see it.
+            if(edgeExists.find(key) == edgeExists.end())
+            {
+               edgeExists.insert(key);
+
+               connectivity.push_back(p[0]);
+               connectivity.push_back(p[1]);
+               offsets.push_back(offset);
+               sizes.push_back(2);
+               offset += 2;
+               originalElement.push_back(static_cast<int>(element_number));
+            }
+         }
+      });
+   }
+   else
+   {
+      shape = (ndims == 3) ? "polygonal" : "line";
+      // This will emit edges or faces depending on the input topo dimension.
+      iterate_external_faces(n_topo, [&](conduit::index_t element_number, const conduit::index_t *ids, conduit::index_t nids)
+      {
+         for(conduit::index_t i = 0; i < nids; i++)
+         {
+            connectivity.push_back(ids[i]);
+         }
+         offsets.push_back(offset);
+         sizes.push_back(nids);
+         offset += nids;
+         originalElement.push_back(static_cast<int>(element_number));
+      });
+   }
+
+   // Copy state if present.
+   if(n_mesh.has_path("state"))
+   {
+      n_output["state"].set(n_mesh["state"]);
+   }
+
+   // Reference the coordset.
+   n_output["coordsets/" + n_coordset->name()].set_external(*n_coordset);
+
+   // Make the new topology.
+   conduit::Node &n_newTopo = n_output["topologies/" + newTopoName];
+   n_newTopo["type"] = "unstructured";
+   n_newTopo["coordset"] = n_coordset->name();
+   n_newTopo["elements/shape"] = shape;
+   n_newTopo["elements/connectivity"].set(connectivity);
+   n_newTopo["elements/sizes"].set(sizes);
+   n_newTopo["elements/offsets"].set(offsets);
+
+   // Make a field.
+   n_output["fields/originalElement/association"] = "element";
+   n_output["fields/originalElement/topology"] = newTopoName;
+   n_output["fields/originalElement/values"].set(originalElement);
+}
+
+/**
+  @brief Builds a mesh of the external faces of the selected topology in @a n_mesh.
+
+  @param n_mesh The input mesh.
+  @param topoName The name of the topology in n_mesh (must be 3D).
+  @param n_output The output mesh.
+  @param newTopoName The name of the new topology in @a n_output.
+ */
+void build_external_faces_mesh(const conduit::Node &n_mesh, const std::string &topoName, conduit::Node &n_output, const std::string &newTopoName)
+{
+   const bool makeEdges = false;
+   build_external_mesh(n_mesh, topoName, n_output, newTopoName, makeEdges);
+}
+
+/**
+  @brief Builds a mesh of the external edges of the selected topology in @a n_mesh.
+
+  @param n_mesh The input mesh.
+  @param topoName The name of the topology in n_mesh.
+  @param n_output The output mesh.
+  @param newTopoName The name of the new topology in @a n_output.
+ */
+void build_external_edges_mesh(const conduit::Node &n_mesh, const std::string &topoName, conduit::Node &n_output, const std::string &newTopoName)
+{
+   const bool makeEdges = true;
+   build_external_mesh(n_mesh, topoName, n_output, newTopoName, makeEdges);
+}
+
+/**
+  @brief Makes a new mesh topology that contains a subset of elements from the input mesh.
+
+  @param n_mesh The input mesh.
+  @param topoName The name of the topology in n_mesh (must be 3D).
+  @param n_output The output mesh.
+  @param newTopoName The name of the new topology in @a n_output.
+  @param selectedElements A set containing the elements we will copy (does not determine new element order).
+ */
+void extract_mesh_elements(const conduit::Node &n_mesh, const std::string &topoName, conduit::Node &n_output, const std::string &newTopoName, const std::set<conduit::index_t> &selectedElements)
+{
+   const conduit::Node &n_topo = n_mesh["topologies/" + topoName];
+   const conduit::Node *n_coordset = conduit::blueprint::mesh::utils::find_reference_node(n_topo, "coordset");
+
+   std::vector<conduit::index_t> connectivity, sizes, offsets;
+   std::vector<int> originalElement;
+   const auto srcOriginalElement = n_mesh["fields/originalElement/values"].as_int_array();
+   conduit::index_t offset = 0;
+   conduit::blueprint::mesh::utils::topology::iterate_elements(
+      n_topo,
+      [&](conduit::blueprint::mesh::utils::topology::entity &e)
+   {
+      if(selectedElements.find(e.entity_id) != selectedElements.end())
+      {
+         const auto size = static_cast<conduit::index_t>(e.element_ids.size());
+         for(conduit::index_t i = 0; i < size; i++)
+         {
+            connectivity.push_back(e.element_ids[i]);
+         }
+         sizes.push_back(size);
+         offsets.push_back(offset);
+         offset += size;
+         originalElement.push_back(srcOriginalElement[e.entity_id]);
+      }
+   });
+
+   // Reference the coordset.
+   n_output["coordsets/" + n_coordset->name()].set_external(*n_coordset);
+
+   // Make the new topology.
+   conduit::Node &n_newTopo = n_output["topologies/" + newTopoName];
+   n_newTopo["type"] = "unstructured";
+   n_newTopo["coordset"] = n_coordset->name();
+   n_newTopo["elements/shape"] = n_topo["elements/shape"].as_string();
+   n_newTopo["elements/connectivity"].set(connectivity);
+   n_newTopo["elements/sizes"].set(sizes);
+   n_newTopo["elements/offsets"].set(offsets);
+
+   // Make a field.
+   n_output["fields/originalElement/association"] = "element";
+   n_output["fields/originalElement/topology"] = newTopoName;
+   n_output["fields/originalElement/values"].set(originalElement);
+}
+
+/**
+  @brief Reorders a mesh topology spatially in place.
+
+  @param n_mesh The input mesh.
+  @param topoName The name of the topology in n_mesh (must be 3D).
+ */
+void reorder_mesh_elements(conduit::Node &n_mesh, const std::string &topoName)
+{
+   conduit::Node &n_topo = n_mesh["topologies/" + topoName];
+
+   // Figure out a spatial ordering for the face topology. Save it as a field.
+   const auto order = spatial_ordering(n_topo);
+
+   const auto conn = n_topo["elements/connectivity"].as_index_t_array();
+   const auto sizes = n_topo["elements/sizes"].as_index_t_array();
+   const auto offsets = n_topo["elements/offsets"].as_index_t_array();
+   const auto originalElement = n_mesh["fields/originalElement/values"].as_int_array();
+
+   // Reorder the connectivity.
+   // NOTE: we also convert to int here to make some other comparisons easier later.
+   using ConnType = int;
+   std::vector<ConnType> newconn, newsizes, newoffsets;
+   std::vector<int> newOriginalElement;
+   newconn.reserve(conn.number_of_elements());
+   newsizes.reserve(sizes.number_of_elements());
+   newoffsets.reserve(offsets.number_of_elements());
+   newOriginalElement.reserve(originalElement.number_of_elements());
+
+   for (conduit::index_t i = 0; i < sizes.number_of_elements(); i++)
+   {
+      const auto size = static_cast<ConnType>(sizes[order[i]]);
+      const auto offset = static_cast<ConnType>(offsets[order[i]]);
+
+      newoffsets.push_back(static_cast<ConnType>(newconn.size()));
+      newsizes.push_back(size);
+      for (int j = 0; j < size; j++)
+      {
+         newconn.push_back(static_cast<ConnType>(conn[offset + j]));
+      }
+
+      // Make the original element be a different order
+      newOriginalElement.push_back(originalElement[order[i]]);
+   }
+   // Update the connectivity, sizes, offsets with reordered versions.
+   n_topo["elements/connectivity"].set(newconn);
+   n_topo["elements/sizes"].set(newsizes);
+   n_topo["elements/offsets"].set(newoffsets);
+
+   // Update originalElement.
+   n_mesh["fields/originalElement/values"].set(newOriginalElement);
+}
+
+/**
   @brief Returns whether all points in \a ids are selected.
 
   @param pointIsSelected A mask array for all points indicating whether they are selected.
@@ -442,130 +668,6 @@ inline bool allPointsSelected(const std::vector<int> &pointIsSelected, const con
    return selected;
 }
 
-/**
-  @brief Iterates over all external faces (edges in 2D) for each zone in the input
-         topology where all of the face's nodes are selected in the
-         @a n_selectedNodes array. For these selected faces, a function is invoked
-         that lets the function append to the new topology being created in @a n_output.
-
-  @tparam FuncType A callable type that accepts various connectivity-related vectors.
-
-  @param n_topo A node that contains the source Blueprint topology.
-  @param n_selectedNodes A node that contains indices for the selected nodes.
-  @param[out] n_output A node that contains the new topology. It needs to be different
-                       from the node that contains n_topo.
-  @param func The callable type that is invoked for faces whose nodes are all selected.
- */
-template <typename FuncType>
-void extract_topology_with_selected_nodes(const conduit::Node &n_topo,
-                                          const conduit::Node &n_selectedNodes,
-                                          conduit::Node &n_output,
-                                          FuncType &&func)
-{
-   // Get the coordset to get the number of nodes.
-   const conduit::Node *n_coordset =
-      conduit::blueprint::mesh::utils::find_reference_node(n_topo, "coordset");
-   MFEM_ASSERT(n_coordset != nullptr, "Coordset not found.");
-   const auto nnodes = conduit::blueprint::mesh::coordset::length(*n_coordset);
-
-   // Make a mask for the points in the coordset to indicate which are selected in n_selectedNodes.
-   std::vector<int> pointIsSelected(nnodes, 0);
-   const auto values = n_selectedNodes.as_int_accessor();
-   for (conduit::index_t i = 0; i < values.number_of_elements(); i++)
-   {
-      pointIsSelected[values[i]] = 1;
-   }
-
-   // Make a new topology from the selected faces if all points in a zone's face are selected.
-   std::vector<int> conn, sizes, offsets;
-   std::vector<conduit::index_t> originalElement;
-   int counts[] = {0, 0, 0 /*line*/, 0 /*tri*/, 0 /*quad*/, 0 /*polygon*/};
-   const auto nzones = conduit::blueprint::mesh::topology::length(n_topo);
-
-   // Iterate over the external faces (or edges in 2D) and if the entity's points
-   // are all selected, call the supplied function on it.
-   iterate_external_faces(n_topo, [&](conduit::index_t element_number, const conduit::index_t *ids, conduit::index_t nids)
-   {
-     // If all of the points are selected, we can add the entity.
-     if(allPointsSelected(pointIsSelected, ids, nids))
-     {
-        const int index = func(element_number, ids, nids,
-                               conn, sizes, offsets, originalElement);
-
-        counts[index]++;
-     }
-   });
-
-   // Look in counts to determine the spatial dimension.
-   int shapeDimension = 0;
-   shapeDimension = std::max(shapeDimension, 1 * ((counts[2] > 0) ? 1 : 0));
-   shapeDimension = std::max(shapeDimension, 2 * ((counts[3] > 0) ? 1 : 0));
-   shapeDimension = std::max(shapeDimension, 2 * ((counts[4] > 0) ? 1 : 0));
-   shapeDimension = std::max(shapeDimension, 2 * ((counts[5] > 0) ? 1 : 0));
-
-   // Make the output mesh.
-   n_output["coordsets/" + n_coordset->name()].set_external(*n_coordset);
-   conduit::Node &n_new_topo = n_output["topologies/" + n_topo.name()];
-   n_new_topo["coordset"] = n_coordset->name();
-   n_new_topo["type"] = "unstructured";
-   if (shapeDimension == 1)
-   {
-      n_new_topo["elements/shape"] = "line";
-   }
-   else if (shapeDimension == 2)
-   {
-      n_new_topo["elements/shape"] = "polygonal";
-   }
-   else if (nzones > 0)
-   {
-      assert("Unhandled shape type.");
-   }
-   n_new_topo["elements/connectivity"].set(conn);
-   n_new_topo["elements/sizes"].set(sizes);
-   n_new_topo["elements/offsets"].set(offsets);
-
-   const auto newZoneCount = counts[0] + counts[1] + counts[2] + counts[3] +
-                             counts[4] + counts[5];
-   if (newZoneCount > 0)
-   {
-      // Figure out a spatial ordering for the face topology. Save it as a field.
-      const auto order = spatial_ordering(n_new_topo);
-
-      // Reorder the connectivity so it is easier to think about.
-      std::vector<int> newconn, newsizes, newoffsets;
-      std::vector<conduit::index_t> newOriginalElement;
-      newconn.reserve(conn.size());
-      newsizes.reserve(sizes.size());
-      newoffsets.reserve(offsets.size());
-      newOriginalElement.reserve(newOriginalElement.size());
-      for (size_t i = 0; i < sizes.size(); i++)
-      {
-         const auto size = sizes[order[i]];
-         const auto offset = offsets[order[i]];
-
-         newoffsets.push_back(newconn.size());
-         newsizes.push_back(size);
-         for (int j = 0; j < size; j++)
-         {
-            newconn.push_back(conn[offset + j]);
-         }
-
-         // Make the original element be a different order
-         newOriginalElement.push_back(originalElement[order[i]]);
-      }
-      // Update the connectivity, sizes, offsets with reordered versions.
-      n_new_topo["elements/connectivity"].set(newconn);
-      n_new_topo["elements/sizes"].set(newsizes);
-      n_new_topo["elements/offsets"].set(newoffsets);
-
-      newOriginalElement.swap(originalElement);
-   }
-
-   // Save a field that relates the face topology to the original topology zone indices.
-   n_output["fields/originalElement/topology"] = n_topo.name();
-   n_output["fields/originalElement/association"] = "element";
-   n_output["fields/originalElement/values"].set(originalElement);
-}
 }  // end namespace
 
 //---------------------------------------------------------------------------//
@@ -614,45 +716,26 @@ private:
 
      @param comm The MPI communicator to use.
      @param n_adjset The node that contains the adjacency set.
+     @param n_mesh The mesh associated with the adjacency set.
+     @param topoName The name of the relevant topology.
     */
    static void InitSharedFaces([[maybe_unused]] MPI_Comm comm, ParMesh *pmesh,
                                const conduit::Node &n_adjset,
-                               const conduit::Node &n_topology);
+                               const conduit::Node &n_mesh,
+                               const std::string &topoName);
 
    /**
      @brief Initializes the ParMesh's shared edges members from the adjacency set.
 
      @param comm The MPI communicator to use.
      @param n_adjset The node that contains the adjacency set.
+     @param n_mesh The mesh associated with the adjacency set.
+     @param topoName The name of the relevant topology.
     */
    static void InitSharedEdges([[maybe_unused]] MPI_Comm comm, ParMesh *pmesh,
                                const conduit::Node &n_adjset,
-                               const conduit::Node &n_topology);
-
-   /**
-     @brief Makes a new Blueprint topology containing faces based on the adjacency set group.
-
-     @param n_adjset The node that contains the adjacency set.
-     @param group The index of the adjacency set group (starts at 0).
-     @param[out] n_output A new face topology for the adjset group.
-    */
-   static void GetSelectedFaceTopologyFromAdjset(const conduit::Node &n_adjset,
-                                                 const conduit::Node &n_topology,
-                                                 int group,
-                                                 conduit::Node &n_output);
-
-   /**
-     @brief Makes a new Blueprint topology containing edges based on the adjacency set group.
-
-     @param n_adjset The node that contains the adjacency set.
-     @param group The index of the adjacency set group (starts at 0).
-     @param[out] n_output A new edge topology for the adjset group.
-    */
-   static void GetSelectedEdgeTopologyFromAdjset(
-      const conduit::Node &n_adjset,
-      const conduit::Node &n_topology,
-      int group,
-      conduit::Node &n_output);
+                               const conduit::Node &n_mesh,
+                               const std::string &topoName);
 
    /**
      @brief Builds an mfem::Table using values stored in @a values.
@@ -673,6 +756,31 @@ private:
      @return A vector of face vertices.
     */
    static std::vector<int> GetFaceVertices(ParMesh *pmesh, int faceID);
+
+   /**
+     @brief Invoke a function on each adjset mesh, which is the external surface/edge
+            mesh created for the adjset group of @a n_mesh.
+
+     @param comm The MPI communicator to use.
+     @param n_adjset The adjset that is related to @a n_mesh.
+     @param n_mesh The mesh we're querying.
+     @param topoName The topology name in n_mesh.
+     @param processGroup The function to process the group mesh. The function takes the
+                         adjset group index, group mesh Node, and group topology name
+                         as arguments.
+
+     @note This function makes the external surfaces/edges of the input topology once
+           so we do not accidentally include any internal surfaces in the adjset mesh.
+           Then, to be sure, we use a MatchQuery to make sure a surface/edge exists in
+           its opposite domain. Then we make a submesh of the matched surface/edge elements
+           and sort them spatially before passing to a function that will use the group mesh.
+    */
+   static void ForEachAdjsetMesh(MPI_Comm comm,
+                                 const conduit::Node &n_adjset,
+                                 const conduit::Node &n_mesh,
+                                 const std::string &topoName,
+                                 std::function<void(int, const conduit::Node&, const std::string &)> processGroup);
+
 };
 
 //---------------------------------------------------------------------------//
@@ -690,6 +798,7 @@ ConduitParMeshBuilder::Build(MPI_Comm comm, mfem::Mesh &mesh,
       conduit::blueprint::mesh::utils::find_reference_node(n_adjset, "topology");
    MFEM_VERIFY(topology != nullptr,
                "Could not resolve topology referenced by the input adjset.");
+   const conduit::Node &n_mesh = *(topology->parent()->parent());
    if (conduit::blueprint::mesh::adjset::is_pairwise(n_adjset))
    {
       conduit::blueprint::mesh::adjset::to_maxshare(n_adjset, maxshare_adjset);
@@ -706,10 +815,10 @@ ConduitParMeshBuilder::Build(MPI_Comm comm, mfem::Mesh &mesh,
    // due to the partition keeping all zones on this rank (above).
    InitGroupTopology(comm, pmesh, *adjset);
    InitSharedVertices(pmesh, *adjset);
-   InitSharedEdges(comm, pmesh, *adjset, *topology);
+   InitSharedEdges(comm, pmesh, *adjset, n_mesh, topology->name());
    if (mesh.Dimension() == 3)
    {
-      InitSharedFaces(comm, pmesh, *adjset, *topology);
+      InitSharedFaces(comm, pmesh, *adjset, n_mesh, topology->name());
    }
    else
    {
@@ -803,89 +912,12 @@ void ConduitParMeshBuilder::InitSharedVertices(ParMesh *pmesh,
 }
 
 //---------------------------------------------------------------------------//
-void ConduitParMeshBuilder::GetSelectedFaceTopologyFromAdjset(
-   const conduit::Node &n_adjset,
-   const conduit::Node &n_topology,
-   int group,
-   conduit::Node &n_output)
-{
-   conduit::Node n_selected_nodes;
-   GetExpandedGroupNodes(n_adjset, group, n_selected_nodes);
-   extract_topology_with_selected_nodes(
-      n_topology,
-      n_selected_nodes,
-      n_output,
-      // Invoke this on each shape to make a new face in the output topo from the supplied face.
-      [](conduit::index_t elementNumber,
-         const conduit::index_t *faceIds,
-         conduit::index_t nFaceIds,
-         std::vector<int> &connectivity,
-         std::vector<int> &sizes,
-         std::vector<int> &offsets,
-         std::vector<conduit::index_t> &originalElement)
-   {
-      offsets.push_back(connectivity.size());
-      sizes.push_back(nFaceIds);
-      for (conduit::index_t i = 0; i < nFaceIds; i++)
-      {
-         connectivity.push_back(faceIds[i]);
-      }
-      originalElement.push_back(elementNumber);
-      return std::max(nFaceIds, conduit::index_t {5} /*polygon*/);
-   });
-}
-
-//---------------------------------------------------------------------------//
-void ConduitParMeshBuilder::GetSelectedEdgeTopologyFromAdjset(
-   const conduit::Node &n_adjset,
-   const conduit::Node &n_topology,
-   int group,
-   conduit::Node &n_output)
-{
-   conduit::Node n_selected_nodes;
-   GetExpandedGroupNodes(n_adjset, group, n_selected_nodes);
-
-   std::set<std::pair<conduit::index_t, conduit::index_t>> usedEdges;
-
-   extract_topology_with_selected_nodes(
-      n_topology,
-      n_selected_nodes,
-      n_output,
-      // Invoke this on each shape to make new edges in the output topo.
-      [&usedEdges](conduit::index_t elementNumber,
-                   const conduit::index_t *faceIds,
-                   conduit::index_t nFaceIds,
-                   std::vector<int> &connectivity,
-                   std::vector<int> &sizes,
-                   std::vector<int> &offsets,
-                   std::vector<conduit::index_t> &originalElement)
-   {
-      for (conduit::index_t i = 0; i < nFaceIds; i++)
-      {
-         const auto p0 = faceIds[i];
-         const auto p1 = faceIds[(i + 1) % nFaceIds];
-         const auto key = std::make_pair(std::min(p0, p1), std::max(p0, p1));
-         if (usedEdges.find(key) == usedEdges.end())
-         {
-            usedEdges.insert(key);
-
-            offsets.push_back(connectivity.size());
-            sizes.push_back(2);
-            connectivity.push_back(p0);
-            connectivity.push_back(p1);
-            originalElement.push_back(elementNumber);
-         }
-      }
-      return 2;
-   });
-}
-
-//---------------------------------------------------------------------------//
 void
 ConduitParMeshBuilder::InitSharedFaces(MPI_Comm comm,
                                        ParMesh *pmesh,
                                        const conduit::Node &n_adjset,
-                                       const conduit::Node &n_topology)
+                                       const conduit::Node &n_mesh,
+                                       const std::string &topoName)
 {
    const conduit::Node &n_groups = n_adjset.fetch_existing("groups");
    const auto numGroups = static_cast<int>(n_groups.number_of_children());
@@ -900,41 +932,47 @@ ConduitParMeshBuilder::InitSharedFaces(MPI_Comm comm,
    triGroupIDs.resize(numGroups);
    quadGroupIDs.resize(numGroups);
    int triFaces = 0, quadFaces = 0;
-   for (conduit::index_t g = 0; g < numGroups; g++)
+
+   // Build a mesh of the external faces for topoName so we just have to do it once.
+   conduit::Node n_external_mesh;
+   build_external_faces_mesh(n_mesh, topoName, n_external_mesh, "external");
+
+   // Process each adjset subset of external.
+   ForEachAdjsetMesh(comm,
+                     n_adjset,
+                     n_external_mesh,
+                     "external",
+                     [&](int g, const conduit::Node &n_group_mesh, const std::string &groupTopoName)
    {
       auto &triGroup = triGroups[g];
       auto &quadGroup = quadGroups[g];
       auto &triGroupID = triGroupIDs[g];
       auto &quadGroupID = quadGroupIDs[g];
 
-      // Get the faces from this group's adjset
-      conduit::Node n_group_faces;
-      GetSelectedFaceTopologyFromAdjset(n_adjset, n_topology, g, n_group_faces);
-
 #ifdef DEBUG_SHARED_FACES
       std::stringstream ss;
       ss << "group_faces_rank_" << rank << "_group_" << g;
       std::string filename(ss.str());
-      conduit::relay::io::blueprint::save_mesh(n_group_faces, filename, "hdf5");
-      conduit::relay::io::save(n_group_faces, filename + ".yaml", "yaml");
+      conduit::relay::io::blueprint::save_mesh(n_group_mesh, filename, "hdf5");
+      conduit::relay::io::save(n_group_mesh, filename + ".yaml", "yaml");
 #endif
 
       // Check whether the new topology was empty.
-      conduit::Node &n_topo = n_group_faces["topologies"][0];
-      const conduit::Node &n_conn = n_topo["elements/connectivity"];
+      const conduit::Node &n_group_topo = n_group_mesh["topologies/" + groupTopoName];
+      const conduit::Node &n_conn = n_group_topo["elements/connectivity"];
       if (n_conn.dtype().number_of_elements() == 0)
       {
-         continue;
+         return;
       }
 
       // Make accessors for the new topology and its fields.
-      const auto shape = n_topo["elements/shape"].as_string();
-      const auto connectivity = n_topo["elements/connectivity"].as_int_ptr();
-      const auto sizes = n_topo["elements/sizes"].as_int_ptr();
-      const auto numFaces = n_topo["elements/sizes"].dtype().number_of_elements();
-      const auto offsets = n_topo["elements/offsets"].as_int_ptr();
+      const auto shape = n_group_topo["elements/shape"].as_string();
+      const auto connectivity = n_group_topo["elements/connectivity"].as_int_ptr();
+      const auto sizes = n_group_topo["elements/sizes"].as_int_ptr();
+      const auto numFaces = n_group_topo["elements/sizes"].dtype().number_of_elements();
+      const auto offsets = n_group_topo["elements/offsets"].as_int_ptr();
       const auto originalElement =
-         n_group_faces["fields/originalElement/values"].as_index_t_ptr();
+         n_group_mesh["fields/originalElement/values"].as_int_ptr();
 
       // Go through the topology zones (faces) and figure out their matching
       // MFEM face numbers. Put them in their correct group too.
@@ -982,7 +1020,7 @@ ConduitParMeshBuilder::InitSharedFaces(MPI_Comm comm,
          }
          MFEM_ASSERT(mfemFace != -1, "Face not found");
       }
-   }
+   });
 
    // Shared-face tables must exist even when a given face type is absent.
    BuildTable(pmesh->group_stria, triGroups);
@@ -1046,8 +1084,10 @@ ConduitParMeshBuilder::InitSharedFaces(MPI_Comm comm,
 void ConduitParMeshBuilder::InitSharedEdges(MPI_Comm comm,
                                             ParMesh *pmesh,
                                             const conduit::Node &n_adjset,
-                                            const conduit::Node &n_topology)
+                                            const conduit::Node &n_mesh,
+                                            const std::string &topoName)
 {
+   const conduit::Node &n_topology = n_mesh["topologies/" + topoName];
    const conduit::Node &n_groups = n_adjset.fetch_existing("groups");
    const auto numGroups = static_cast<int>(n_groups.number_of_children());
 
@@ -1068,19 +1108,24 @@ void ConduitParMeshBuilder::InitSharedEdges(MPI_Comm comm,
    conduit::relay::io::save(n_mfem, filename + ".yaml", "yaml");
 #endif
 
+   // Build a mesh of the external faces for n_topo so we just have to do it once.
+   conduit::Node n_external_mesh;
+   build_external_edges_mesh(n_mesh, topoName, n_external_mesh, "external");
+
+   // Process each adjset subset of the external topology.
    std::vector<std::vector<int>> edgeGroups;
    std::vector<std::vector<int>> edgeGroupIDs;
    edgeGroups.resize(numGroups);
    edgeGroupIDs.resize(numGroups);
    int edgeCount = 0;
-   for (conduit::index_t g = 0; g < numGroups; g++)
+   ForEachAdjsetMesh(comm,
+                     n_adjset,
+                     n_external_mesh,
+                     "external",
+                     [&](int g, const conduit::Node &n_group_mesh, const std::string &groupTopoName)
    {
       auto &edgeGroup = edgeGroups[g];
       auto &edgeGroupID = edgeGroupIDs[g];
-
-      // Get the edges from this group's adjset
-      conduit::Node n_group_edges;
-      GetSelectedEdgeTopologyFromAdjset(n_adjset, n_topology, g, n_group_edges);
 
 #ifdef DEBUG_SHARED_EDGES
       std::stringstream ss;
@@ -1091,22 +1136,22 @@ void ConduitParMeshBuilder::InitSharedEdges(MPI_Comm comm,
 #endif
 
       // Check whether the new topology was empty, which could happen if the adjset
-      // the topology at a single node.
-      conduit::Node &n_topo = n_group_edges["topologies"][0];
-      const conduit::Node &n_conn = n_topo["elements/connectivity"];
+      // intersects the topology at a single node.
+      const conduit::Node &n_group_topo = n_group_mesh["topologies/" + groupTopoName];
+      const conduit::Node &n_conn = n_group_topo["elements/connectivity"];
       if (n_conn.dtype().number_of_elements() == 0)
       {
-         continue;
+         return;
       }
 
       // Make accessors for the new topology and its fields.
-      const auto shape = n_topo["elements/shape"].as_string();
-      const auto connectivity = n_topo["elements/connectivity"].as_int_ptr();
-      const auto sizes = n_topo["elements/sizes"].as_int_ptr();
-      const auto numFaces = n_topo["elements/sizes"].dtype().number_of_elements();
-      const auto offsets = n_topo["elements/offsets"].as_int_ptr();
+      const auto shape = n_group_topo["elements/shape"].as_string();
+      const auto connectivity = n_group_topo["elements/connectivity"].as_int_ptr();
+      const auto sizes = n_group_topo["elements/sizes"].as_int_ptr();
+      const auto numFaces = n_group_topo["elements/sizes"].dtype().number_of_elements();
+      const auto offsets = n_group_topo["elements/offsets"].as_int_ptr();
       const auto originalElement =
-         n_group_edges["fields/originalElement/values"].as_index_t_ptr();
+         n_group_mesh["fields/originalElement/values"].as_int_ptr();
 
       // Go through the topology zones (edges) in order
       for (int i = 0; i < numFaces; i++)
@@ -1144,7 +1189,7 @@ void ConduitParMeshBuilder::InitSharedEdges(MPI_Comm comm,
          }
          MFEM_ASSERT(mfemEdge != -1, "Unable to match edge.");
       }
-   }
+   });
 
    // Shared-edge tables must exist even when all groups are edge-empty.
    BuildTable(pmesh->group_sedge, edgeGroups);
@@ -1233,6 +1278,128 @@ std::vector<int> ConduitParMeshBuilder::GetFaceVertices(ParMesh *pmesh,
    }
    std::sort(ids.begin(), ids.end());
    return ids;
+}
+
+//---------------------------------------------------------------------------//
+void ConduitParMeshBuilder::ForEachAdjsetMesh(MPI_Comm comm,
+                       const conduit::Node &n_adjset,
+                       const conduit::Node &n_mesh,
+                       const std::string &topoName,
+                       std::function<void(int, const conduit::Node&, const std::string &)> processGroup)
+{
+   // Get the coordset to get the number of nodes.
+   const conduit::Node &n_topo = n_mesh["topologies/" + topoName];
+   const conduit::Node *n_coordset =
+      conduit::blueprint::mesh::utils::find_reference_node(n_topo, "coordset");
+   MFEM_ASSERT(n_coordset != nullptr, "Coordset not found.");
+   const auto nnodes = conduit::blueprint::mesh::coordset::length(*n_coordset);
+
+   // Determine the domain ids of all ranks. If they do not have them, it will use rank.
+   int rank = 0;
+   MPI_Comm_rank(comm, &rank);
+   int domain_id = rank;
+   if(n_mesh.has_path("state/domain_id"))
+   {
+      domain_id = n_mesh["state/domain_id"].to_int();
+   }
+
+   // We will match against the topology across all domains.
+   auto match_ptr = std::make_unique<conduit::blueprint::mpi::mesh::utils::query::MatchQuery>(n_mesh, comm);
+   match_ptr->selectTopology(topoName);
+
+   // Populate the match query with the geometry for each adjset group.
+   const conduit::Node &n_groups = n_adjset.fetch_existing("groups");
+   const auto numGroups = static_cast<int>(n_groups.number_of_children());
+   for (conduit::index_t g = 0; g < numGroups; g++)
+   {
+      const conduit::Node &n_group = n_groups[g];
+      const auto neighbors = n_group["neighbors"].as_int_accessor();
+
+      // Get the selected nodes in this group's adjset
+      conduit::Node n_selectedNodes;
+      GetExpandedGroupNodes(n_adjset, g, n_selectedNodes);
+
+      // Make a mask for the points in the coordset to indicate which are selected in n_selectedNodes.
+      std::vector<int> pointIsSelected(nnodes, 0);
+      const auto values = n_selectedNodes.as_int_accessor();
+      for (conduit::index_t i = 0; i < values.number_of_elements(); i++)
+      {
+         pointIsSelected[values[i]] = 1;
+      }
+
+      // Add the geometry for this adjset group to the match query.
+      conduit::blueprint::mesh::utils::topology::iterate_elements(
+         n_topo,
+         [&](conduit::blueprint::mesh::utils::topology::entity &e)
+      {
+         if(allPointsSelected(pointIsSelected, e.element_ids.data(), e.element_ids.size()))
+         {
+            // We have an element that is selected in the adjset.
+            // We need to query it in the neighbor's domain.
+            for(conduit::index_t ni = 0; ni < neighbors.number_of_elements(); ni++)
+            {
+               match_ptr->add(domain_id, neighbors[ni], e.element_ids);
+            }
+         }
+      });
+   }
+
+   // Execute the match query.
+   match_ptr->execute();
+
+   // Go through the groups again, this time using the match query to make a new
+   // topology for the adjset group and then pass it to a user function to process it.
+   for (conduit::index_t g = 0; g < numGroups; g++)
+   {
+      const conduit::Node &n_group = n_groups[g];
+      const auto neighbors = n_group["neighbors"].as_int_accessor();
+
+      // Get the selected nodes in this group's adjset
+      conduit::Node n_selectedNodes;
+      GetExpandedGroupNodes(n_adjset, g, n_selectedNodes);
+
+      // Make a mask for the points in the coordset to indicate which are selected in n_selectedNodes.
+      std::vector<int> pointIsSelected(nnodes, 0);
+      const auto values = n_selectedNodes.as_int_accessor();
+      for (conduit::index_t i = 0; i < values.number_of_elements(); i++)
+      {
+         pointIsSelected[values[i]] = 1;
+      }
+
+      // Check all of the elements selected by this adjset group to see whether
+      // they exist in the match query.
+      std::set<conduit::index_t> selectedElements;
+      int queryIndex = 0;
+      conduit::blueprint::mesh::utils::topology::iterate_elements(
+         n_topo,
+         [&](conduit::blueprint::mesh::utils::topology::entity &e)
+      {
+         if(allPointsSelected(pointIsSelected, e.element_ids.data(), e.element_ids.size()))
+         {
+            // If the element exists in the query domains, add it to selectedElements.
+            bool exists = true;
+            for(conduit::index_t ni = 0; ni < neighbors.number_of_elements(); ni++)
+            {
+               exists = exists && match_ptr->exists(domain_id, neighbors[ni], queryIndex);
+            }
+            if(exists)
+            {
+               selectedElements.insert(e.entity_id);
+            }
+            queryIndex++;
+         }
+      });
+
+      // Select the exterior mesh's selected elements to make n_group_mesh
+      conduit::Node n_group_mesh;
+      extract_mesh_elements(n_mesh, "external", n_group_mesh, "group", selectedElements);
+
+      // Reorder n_group_mesh spatially in place.
+      reorder_mesh_elements(n_group_mesh, "group");
+
+      // Call user-supplied callback on n_group_mesh.
+      processGroup(g, n_group_mesh, "group");
+   }
 }
 #endif
 
