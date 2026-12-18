@@ -35,7 +35,7 @@
 //               mpirun -np 4 ex1p -pa -d occa-cuda
 //               mpirun -np 4 ex1p -pa -d raja-omp
 //               mpirun -np 4 ex1p -pa -d ceed-cpu
-//               mpirun -np 4 ex1p -pa -d ceed-cpu -o 4 -a
+//               mpirun -np 4 ex1p -pa -d ceed-cpu -o 4
 //               mpirun -np 4 ex1p -pa -d ceed-cpu -m ../../data/square-mixed.mesh
 //               mpirun -np 4 ex1p -pa -d ceed-cpu -m ../../data/fichera-mixed.mesh
 //             * mpirun -np 4 ex1p -pa -d ceed-cuda
