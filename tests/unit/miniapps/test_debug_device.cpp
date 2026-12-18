@@ -118,6 +118,80 @@ TEST_CASE("Array::MakeRef", "[DebugDevice]")
    REQUIRE_NOTHROW(y.Read());
 }
 
+TEST_CASE("Host alias access preserves parent device access",
+          "[DebugDevice][MemoryManager]")
+{
+   const auto page_size = sysconf(_SC_PAGE_SIZE);
+   REQUIRE(page_size > 0);
+   const int page_entries = page_size / sizeof(real_t);
+   const int offset = GENERATE(0, 1);
+   CAPTURE(offset);
+
+   Vector parent(4 * page_entries);
+   parent.UseDevice(true);
+   parent = 2.0;
+   Vector alias;
+   alias.MakeRef(parent, offset, 2 * page_entries + 1);
+   const real_t *alias_data = alias.HostRead();
+   REQUIRE(alias_data[0] == 2.0);
+   REQUIRE(alias_data[alias.Size() - 1] == 2.0);
+
+   SECTION("Device read")
+   {
+      REQUIRE(parent * parent == MFEM_Approx(4.0 * parent.Size()));
+      alias.HostRead();
+      REQUIRE(parent * parent == MFEM_Approx(4.0 * parent.Size()));
+   }
+   SECTION("Device write")
+   {
+      parent = 3.0;
+      REQUIRE(parent * parent == MFEM_Approx(9.0 * parent.Size()));
+   }
+}
+
+TEST_CASE("MarkerToList reuses device-accessed storage",
+          "[DebugDevice][FiniteElementSpace]")
+{
+   const auto page_size = sysconf(_SC_PAGE_SIZE);
+   REQUIRE(page_size > 0);
+   const int marker_size = 2 * page_size / sizeof(int) + 3;
+   Array<int> marker, list;
+   const auto check_conversion = [&](int stride, int size)
+   {
+      marker.SetSize(size);
+      int *marker_data = marker.HostWrite();
+      Array<int> expected;
+      for (int index = 0; index < size; ++index)
+      {
+         const bool marked = stride > 0 && index % stride == 0;
+         marker_data[index] = marked ? (index % 2 == 0 ? 1 : -1) : 0;
+         if (marked) { expected.Append(index); }
+      }
+      marker.Read();
+      FiniteElementSpace::MarkerToList(marker, list);
+      list.HostRead();
+      REQUIRE(list == expected);
+   };
+
+   check_conversion(1, marker_size);
+   list.Read();
+   const int capacity = list.Capacity();
+   const int stride = GENERATE(0, 1, 2, 4);
+   CAPTURE(stride);
+   check_conversion(stride, marker_size);
+   check_conversion(1, marker_size);
+   REQUIRE(list.Capacity() == capacity);
+
+   list.Read();
+   check_conversion(0, 0);
+   check_conversion(1, marker_size);
+   REQUIRE(list.Capacity() == capacity);
+
+   list.Read();
+   check_conversion(1, 2 * marker_size);
+   REQUIRE(list.Capacity() > capacity);
+}
+
 TEST_CASE("DenseMatrixStack data access preserves dimensions", "[DebugDevice]")
 {
    Array<int> ni{2, 1};
