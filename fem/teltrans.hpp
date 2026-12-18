@@ -90,6 +90,7 @@ protected:
    const real_t    *nodes;
 
    const Element* const *elements;
+   const int num_elements;
 
    template <typename vint_t, int NE>
    inline MFEM_ALWAYS_INLINE
@@ -100,7 +101,9 @@ protected:
       {
          for (int j = 0; j < vsize; j++)
          {
-            attrib[i][j] = elements[el+j+i*vsize]->GetAttribute();
+            // Match the last-element padding used for the nodal coordinates.
+            const int index = std::min(el+j+i*vsize, num_elements-1);
+            attrib[i][j] = elements[index]->GetAttribute();
          }
       }
    }
@@ -112,7 +115,7 @@ public:
         fes(mesh.t_fes),
         node_layout(mesh.node_layout),
         nodes(mesh.Nodes.GetData()),               // real_t = double
-        elements(mesh.m_mesh.GetElementsArray())
+        elements(mesh.m_mesh.GetElementsArray()), num_elements(mesh.GetNE())
    { }
 
    /// Evaluate coordinates and/or Jacobian matrices at quadrature points.
