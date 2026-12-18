@@ -14,6 +14,88 @@
 
 using namespace mfem;
 
+TEST_CASE("Array append leaves empty arrays unchanged", "[Array]")
+{
+   Array<int> array;
+   const bool host_valid = array.GetMemory().HostIsValid();
+   const bool device_valid = array.GetMemory().DeviceIsValid();
+   SECTION("Empty array")
+   {
+      Array<int> empty;
+      REQUIRE(array.Append(empty) == 0);
+   }
+   SECTION("Empty array with reserved storage")
+   {
+      Array<int> empty(4, MemoryType::HOST);
+      empty.SetSize(0);
+      REQUIRE(array.Append(empty) == 0);
+   }
+   SECTION("Null pointer")
+   {
+      REQUIRE(array.Append(nullptr, 0) == 0);
+   }
+   SECTION("Self append")
+   {
+      REQUIRE(array.Append(array) == 0);
+   }
+   REQUIRE(array.Size() == 0);
+   REQUIRE(array.Capacity() == 0);
+   REQUIRE(array.GetMemory().HostIsValid() == host_valid);
+   REQUIRE(array.GetMemory().DeviceIsValid() == device_valid);
+}
+
+TEST_CASE("Array append ignores empty input", "[Array][GPU]")
+{
+   const bool on_device = GENERATE(false, true);
+   Array<int> array(3, MemoryType::HOST);
+   auto p = array.GetMemory().Write(on_device);
+   forall_switch(on_device, 3, [=] MFEM_HOST_DEVICE(int i) { p[i] = i + 1; });
+   MFEM_DEVICE_SYNC;
+   const bool host_valid = array.GetMemory().HostIsValid();
+   const bool device_valid = array.GetMemory().DeviceIsValid();
+   SECTION("Empty array")
+   {
+      Array<int> empty;
+      REQUIRE(array.Append(empty) == 3);
+   }
+   SECTION("Null pointer")
+   {
+      REQUIRE(array.Append(nullptr, 0) == 3);
+   }
+   REQUIRE(array.GetMemory().HostIsValid() == host_valid);
+   REQUIRE(array.GetMemory().DeviceIsValid() == device_valid);
+   auto values = array.HostRead();
+   for (int i = 0; i < 3; ++i) { REQUIRE(values[i] == i + 1); }
+}
+
+TEST_CASE("Array append fills an empty destination", "[Array][GPU]")
+{
+   const bool on_device = GENERATE(false, true);
+   Array<int> source(3, MemoryType::HOST);
+   auto p = source.GetMemory().Write(on_device);
+   forall_switch(on_device, 3, [=] MFEM_HOST_DEVICE(int i) { p[i] = i + 1; });
+   MFEM_DEVICE_SYNC;
+   Array<int> destination;
+   bool device_destination = false;
+   SECTION("Null storage") { }
+   SECTION("Reserved host storage") { destination.Reserve(8); }
+   SECTION("Reserved device storage")
+   {
+      destination.Reserve(8);
+      destination.GetMemory().Write(true);
+      device_destination = true;
+   }
+   REQUIRE(destination.Append(source) == 3);
+   REQUIRE(destination.Size() == 3);
+   if (device_destination)
+   {
+      REQUIRE(destination.GetMemory().DeviceIsValid());
+      REQUIRE_FALSE(destination.GetMemory().HostIsValid());
+   }
+   auto values = destination.HostRead();
+   for (int i = 0; i < 3; ++i) { REQUIRE(values[i] == i + 1); }
+}
+
 TEST_CASE("Array init-list and C-style array constructors", "[Array]")
 {
    int ContigData[6] = {6, 5, 4, 3, 2, 1};
