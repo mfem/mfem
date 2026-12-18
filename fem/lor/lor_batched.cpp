@@ -595,10 +595,10 @@ static void Assemble_(LOR_KERNEL &kernel, int dim, int sdim, int order)
    }
 }
 
-template <typename LOR_KERNEL>
-void BatchedLORAssembly::AssemblyKernel(BilinearForm &a)
+template <typename LOR_KERNEL, typename... Args>
+void BatchedLORAssembly::AssemblyKernel(BilinearForm &a, Args... args)
 {
-   LOR_KERNEL kernel(a, fes_ho, X_vert, sparse_ij, sparse_mapping);
+   LOR_KERNEL kernel(a, fes_ho, X_vert, sparse_ij, sparse_mapping, args...);
 
    const int dim = fes_ho.GetMesh()->Dimension();
    const int sdim = fes_ho.GetMesh()->SpaceDimension();
@@ -636,7 +636,7 @@ void BatchedLORAssembly::AssembleWithoutBC(BilinearForm &a, OperatorHandle &A)
    {
       if (HasIntegrators<CurlCurlIntegrator, VectorFEMassIntegrator>(a))
       {
-         AssemblyKernel<BatchedLOR_ND>(a);
+         AssemblyKernel<BatchedLOR_ND>(a, subelement_gauss);
       }
    }
    else if (dynamic_cast<const RT_FECollection*>(fec))
@@ -740,6 +740,13 @@ BatchedLORAssembly::BatchedLORAssembly(FiniteElementSpace &fes_ho_)
    FormLORVertexCoordinates(fes_ho, X_vert);
 }
 
+void BatchedLORAssembly::UseSubelementGaussQuadrature(bool use)
+{
+   MFEM_VERIFY(!use || dynamic_cast<const ND_FECollection*>(fes_ho.FEColl()),
+               "Subelement Gauss quadrature is only supported for ND spaces.");
+   subelement_gauss = use;
+}
+
 IntegrationRule GetLobattoIntRule(Geometry::Type geom, int nd1d)
 {
    IntegrationRules irs(0, Quadrature1D::GaussLobatto);
@@ -756,6 +763,37 @@ IntegrationRule GetCollocatedFaceIntRule(FiniteElementSpace &fes)
 {
    const Geometry::Type geom = fes.GetMesh()->GetTypicalFaceGeometry();
    return GetLobattoIntRule(geom, fes.GetMaxElementOrder() + 1);
+}
+
+IntegrationRule GetLORSubelementGaussIntRule(FiniteElementSpace &fes)
+{
+   Mesh &mesh = *fes.GetMesh();
+   const int dim = mesh.Dimension();
+   MFEM_VERIFY(dim == 2 || dim == 3, "Unsupported dimension.");
+   MFEM_VERIFY(Geometry::IsTensorProduct(mesh.GetTypicalElementGeometry()),
+               "Requires a tensor-product mesh.");
+   const int order = fes.GetMaxElementOrder();
+
+   // Subelement boundaries, the same points as in FormLORVertexCoordinates
+   const IntegrationRule vert = GetLobattoIntRule(Geometry::SEGMENT, order + 1);
+   const IntegrationRule &gauss = IntRules.Get(Geometry::SEGMENT, 3);
+
+   IntegrationRule ir1d(2*order);
+   for (int k = 0; k < order; ++k)
+   {
+      const real_t x0 = vert.IntPoint(k).x;
+      const real_t h = vert.IntPoint(k + 1).x - x0;
+      for (int i = 0; i < 2; ++i)
+      {
+         IntegrationPoint &ip = ir1d.IntPoint(2*k + i);
+         ip.x = x0 + h*gauss.IntPoint(i).x;
+         ip.weight = h*gauss.IntPoint(i).weight;
+      }
+   }
+   // The 2-point Gauss-Legendre rule is exact to order 3 on each subelement
+   ir1d.SetOrder(3);
+   return (dim == 2) ? IntegrationRule(ir1d, ir1d)
+          : IntegrationRule(ir1d, ir1d, ir1d);
 }
 
 } // namespace mfem
