@@ -106,6 +106,9 @@ New and updated examples and miniapps
 
 Miscellaneous
 -------------
+- Sped up SparseMatrix::Threshold by compacting host CSR arrays in place and
+  skipping the copy when no entries are removed.
+
 - Added continuous benchmarking of selected tests/benchmarks in GitHub CI
   using CodSpeed (https://codspeed.io), enabled by the new CMake option
   MFEM_USE_CODSPEED.

@@ -291,3 +291,90 @@ TEST_CASE("SparseMatrix cuSPARSE Bug", "[SparseMatrix][GPU]")
 }
 
 } // namespace mfem
+
+namespace mfem
+{
+
+TEST_CASE("SparseMatrix Threshold", "[SparseMatrix]")
+{
+   auto row_entries = [](const SparseMatrix &A, int row)
+   {
+      std::vector<std::pair<int, real_t>> entries;
+      for (int j = A.GetI()[row]; j < A.GetI()[row+1]; j++)
+      {
+         entries.push_back({A.GetJ()[j], A.GetData()[j]});
+      }
+      std::sort(entries.begin(), entries.end());
+      return entries;
+   };
+
+   SparseMatrix A(4, 4);
+   A.Set(0, 0, 1.0);
+   A.Set(0, 1, 0.0);
+   A.Set(0, 2, 2.0);
+   A.Set(2, 2, 0.0);
+   A.Set(3, 1, 0.001);
+   A.Set(3, 3, -3.0);
+   A.Finalize();
+
+   SECTION("Remove zeros")
+   {
+      SparseMatrix B(A);
+      B.Threshold(0.0);
+      REQUIRE(B.NumNonZeroElems() == 4);
+      REQUIRE(row_entries(B, 0) ==
+      std::vector<std::pair<int, real_t>> {{0, 1.0}, {2, 2.0}});
+      REQUIRE(row_entries(B, 1).empty());
+      REQUIRE(row_entries(B, 2).empty());
+      REQUIRE(row_entries(B, 3) ==
+      std::vector<std::pair<int, real_t>> {{1, 0.001}, {3, -3.0}});
+   }
+
+   SECTION("Fix empty rows")
+   {
+      SparseMatrix B(A);
+      B.Threshold(0.0, true);
+      REQUIRE(B.NumNonZeroElems() == 6);
+      REQUIRE(row_entries(B, 1) ==
+      std::vector<std::pair<int, real_t>> {{1, 0.0}});
+      REQUIRE(row_entries(B, 2) ==
+      std::vector<std::pair<int, real_t>> {{2, 0.0}});
+      REQUIRE(row_entries(B, 0) ==
+      std::vector<std::pair<int, real_t>> {{0, 1.0}, {2, 2.0}});
+      REQUIRE(row_entries(B, 3) ==
+      std::vector<std::pair<int, real_t>> {{1, 0.001}, {3, -3.0}});
+   }
+
+   SECTION("No-op threshold")
+   {
+      SparseMatrix B(2, 2);
+      B.Set(0, 0, 1.0);
+      B.Set(0, 1, -2.0);
+      B.Set(1, 0, 3.0);
+      B.Set(1, 1, 4.0);
+      B.Finalize();
+      const int nnz = B.NumNonZeroElems();
+      std::vector<int> J(B.GetJ(), B.GetJ() + nnz);
+      std::vector<real_t> data(B.GetData(), B.GetData() + nnz);
+      B.Threshold(0.0);
+      REQUIRE(B.NumNonZeroElems() == nnz);
+      REQUIRE(std::equal(J.begin(), J.end(), B.GetJ()));
+      REQUIRE(std::equal(data.begin(), data.end(), B.GetData()));
+   }
+
+   SECTION("Negative tolerance and rectangular matrix")
+   {
+      SparseMatrix B(2, 3);
+      B.Set(0, 0, -1.0);
+      B.Set(0, 1, 0.5);
+      B.Set(1, 2, -0.25);
+      B.Finalize();
+      B.Threshold(-0.5, true);
+      REQUIRE(B.NumNonZeroElems() == 1);
+      REQUIRE(row_entries(B, 0) ==
+      std::vector<std::pair<int, real_t>> {{0, -1.0}});
+      REQUIRE(row_entries(B, 1).empty());
+   }
+}
+
+} // namespace mfem

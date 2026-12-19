@@ -1319,10 +1319,87 @@ real_t SparseMatrix::GetRowNorml1(int irow) const
 void SparseMatrix::Threshold(real_t tol, bool fix_empty_rows)
 {
    MFEM_ASSERT(Finalized(), "Matrix must be finalized.");
-   real_t atol;
-   atol = std::abs(tol);
+   const real_t atol = std::abs(tol);
 
    fix_empty_rows = height == width ? fix_empty_rows : false;
+
+   // On host-only matrices with standard owned storage, compact the CSR arrays
+   // in place. This avoids allocating and copying the entire column/value
+   // arrays when only a few entries are removed.
+   if (!fix_empty_rows &&
+       I.GetHostMemoryType() == MemoryType::HOST && I.OwnsHostPtr() &&
+       !I.UseDevice() &&
+       J.GetHostMemoryType() == MemoryType::HOST && J.OwnsHostPtr() &&
+       !J.UseDevice() &&
+       A.GetHostMemoryType() == MemoryType::HOST && A.OwnsHostPtr() &&
+       !A.UseDevice())
+   {
+      int *ip = I.ReadWrite(MemoryClass::HOST, height+1);
+      int *jp = J.ReadWrite(MemoryClass::HOST, J.Capacity());
+      real_t *ap = A.ReadWrite(MemoryClass::HOST, A.Capacity());
+      int nz = 0;
+      bool sorted = true;
+      int old_begin = ip[0];
+      for (int row = 0; row < height; row++)
+      {
+         const int old_end = ip[row+1];
+         const int row_start = nz;
+         int lastCol = -1;
+         for (int col = old_begin; col < old_end; col++)
+         {
+            if (std::abs(ap[col]) > atol)
+            {
+               const int new_col = jp[col];
+               const real_t new_val = ap[col];
+               if (lastCol > new_col) { sorted = false; }
+               lastCol = new_col;
+               if (nz != col)
+               {
+                  jp[nz] = new_col;
+                  ap[nz] = new_val;
+               }
+               nz++;
+            }
+         }
+         if (fix_empty_rows && nz == row_start)
+         {
+            jp[nz] = row;
+            ap[nz] = 0.0;
+            nz++;
+         }
+         ip[row+1] = nz;
+         old_begin = old_end;
+      }
+      isSorted = sorted;
+      I.SetHostPtrOwner(false);
+      J.SetHostPtrOwner(false);
+      A.SetHostPtrOwner(false);
+      Destroy();
+      I.Wrap(ip, height+1, true);
+      J.Wrap(jp, nz, true);
+      A.Wrap(ap, nz, true);
+      return;
+   }
+
+   // Fast path: if no entry is removed and no row needs a diagonal entry, the
+   // matrix is already in the required state. This avoids a full copy and
+   // reallocation for matrices with no entries below the threshold.
+   bool changed = false;
+   for (int i = 0; i < height; i++)
+   {
+      int kept = 0;
+      for (int j = I[i]; j < I[i+1]; j++)
+      {
+         if (std::abs(A[j]) > atol) { kept++; }
+      }
+      const int old_nnz = I[i+1] - I[i];
+      if (kept != old_nnz || (fix_empty_rows && kept == 0))
+      {
+         changed = true;
+         break;
+      }
+   }
+   if (!changed) { return; }
 
    real_t *newA;
    int *newI, *newJ;
@@ -1345,23 +1422,41 @@ void SparseMatrix::Threshold(real_t tol, bool fix_empty_rows)
 
    newJ = Memory<int>(nz);
    newA = Memory<real_t>(nz);
-   // Assume we're sorted until we find out otherwise
-   isSorted = true;
+   bool sorted = true;
    for (i = 0, nz = 0; i < height; i++)
    {
-      bool found = false;
+      const int old_begin = I[i], old_end = I[i+1];
+      const int new_nnz = newI[i+1] - newI[i];
+      const int old_nnz = old_end - old_begin;
       int lastCol = -1;
-      for (j = I[i]; j < I[i+1]; j++)
+      // When a row keeps all of its entries, copy it directly. The first-entry
+      // check distinguishes the case where a single removed entry is replaced
+      // by an inserted diagonal entry for an empty row.
+      if (new_nnz == old_nnz &&
+          (old_nnz == 0 || std::abs(A[old_begin]) > atol))
+      {
+         for (int k = 0; k < old_nnz; k++)
+         {
+            const int new_col = J[old_begin + k];
+            if (lastCol > new_col) { sorted = false; }
+            lastCol = new_col;
+            newJ[nz + k] = new_col;
+            newA[nz + k] = A[old_begin + k];
+         }
+         nz += old_nnz;
+         continue;
+      }
+
+      bool found = false;
+      for (j = old_begin; j < old_end; j++)
          if (std::abs(A[j]) > atol)
          {
+            const int new_col = J[j];
+            if (lastCol > new_col) { sorted = false; }
+            lastCol = new_col;
             found = true;
-            newJ[nz] = J[j];
+            newJ[nz] = new_col;
             newA[nz] = A[j];
-            if ( lastCol > newJ[nz] )
-            {
-               isSorted = false;
-            }
-            lastCol = newJ[nz];
             nz++;
          }
       if (fix_empty_rows && !found)
@@ -1371,6 +1466,7 @@ void SparseMatrix::Threshold(real_t tol, bool fix_empty_rows)
          nz++;
       }
    }
+   isSorted = sorted;
    Destroy();
    I.Wrap(newI, height+1, true);
    J.Wrap(newJ, I[height], true);
