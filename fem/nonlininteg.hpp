@@ -163,7 +163,41 @@ public:
     for block state vectors. */
 class BlockNonlinearFormIntegrator
 {
+protected:
+   /// Gradient blocks requested by the form; empty means all blocks.
+   Array2D<int> gradient_block_mask;
+
+   /** @brief Return true if gradient block (@a row, @a col) is requested.
+
+       AssembleElementGrad() and AssembleFaceGrad() may skip the work for a
+       block that is not requested and leave its element matrix untouched: the
+       form does not read it. */
+   bool IsGradientBlockEnabled(int row, int col) const
+   {
+      return gradient_block_mask.NumRows() == 0 ||
+             gradient_block_mask(row, col) != 0;
+   }
+
 public:
+   /** @brief Set the gradient blocks requested in the next assembly.
+
+       Called by the form once before a gradient assembly, with nonzero
+       entries for the requested blocks, and once after it with an empty mask,
+       which means all blocks. The mask is copied. It restricts gradient work
+       only, never residual or energy evaluation. Integrators that ignore it
+       remain correct. */
+   virtual void SetGradientBlockMask(const Array2D<int> &mask)
+   { gradient_block_mask = mask; }
+
+   /** @brief Declare the gradient blocks this integrator contributes to.
+
+       @a pattern arrives sized (number of fields) x (number of fields) with
+       all entries set to 1. Set entry (i,j) to 0 if the integrator never
+       contributes to block (i,j). A form that assembles only some gradient
+       blocks skips integrators with no contribution to the requested ones.
+       The default keeps all entries, i.e. the integrator is never skipped. */
+   virtual void GetGradientBlockPattern(Array2D<int> &pattern) const { }
+
    /// Compute the local energy
    virtual real_t GetElementEnergy(const Array<const FiniteElement *>&el,
                                    ElementTransformation &Tr,
