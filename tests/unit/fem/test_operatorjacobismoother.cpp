@@ -23,6 +23,7 @@ TEST_CASE("OperatorJacobiSmoother vector storage", "[OperatorJacobiSmoother]")
    Vector y(3);
    y = 100.0;
    smoother.Mult(x, y);
+   REQUIRE(!x.UseDevice());
    const real_t *expected = y.HostRead();
    REQUIRE(expected[0] == 1.0);
    REQUIRE(expected[1] == -1.0);
@@ -42,6 +43,27 @@ TEST_CASE("OperatorJacobiSmoother vector storage", "[OperatorJacobiSmoother]")
    REQUIRE(aliased[0] == expected[0]);
    REQUIRE(aliased[1] == expected[1]);
    REQUIRE(aliased[2] == expected[2]);
+
+   Vector overlap_buffer({4.0, 8.0, 6.0, 0.0});
+   Vector overlap_input(0), overlap_output(0);
+   overlap_input.NewDataAndSize(overlap_buffer.GetData(), 3);
+   overlap_input.MakeDataOwner();
+   overlap_output.NewDataAndSize(overlap_buffer.GetData() + 1, 3);
+   overlap_output.MakeDataOwner();
+   struct DetachOwners
+   {
+      Vector &a, &b;
+      ~DetachOwners()
+      {
+         a.GetMemory().SetHostPtrOwner(false);
+         b.GetMemory().SetHostPtrOwner(false);
+      }
+   } detach{overlap_input, overlap_output};
+   smoother.Mult(overlap_input, overlap_output);
+   const real_t *overlapping = overlap_output.HostRead();
+   REQUIRE(overlapping[0] == expected[0]);
+   REQUIRE(overlapping[1] == expected[1]);
+   REQUIRE(overlapping[2] == expected[2]);
 
    diag.HostRead();
    SparseMatrix A(diag);
