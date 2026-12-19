@@ -18,6 +18,10 @@
 namespace mfem
 {
 
+/// 2D TMOP PA gradient assembly kernel. The template parameter @a T is the
+/// floating point type used for the computations inside the kernel, including
+/// the metric evaluation (AssembleH). The input/output data use real_t.
+template <typename T>
 class TMOPAssembleGradPA2D
 {
    const mfem::TMOP_Integrator *ti; // not owned
@@ -63,9 +67,9 @@ public:
 
       mfem::forall_2D(NE, Q1D, Q1D, [=] MFEM_HOST_DEVICE(int e)
       {
-         MFEM_SHARED real_t smem[MQ1][MQ1];
-         MFEM_SHARED real_t sB[MD1][MQ1], sG[MD1][MQ1];
-         kernels::internal::m_regs2d_t<2, 2, MQ1> r0, r1;
+         MFEM_SHARED T smem[MQ1][MQ1];
+         MFEM_SHARED T sB[MD1][MQ1], sG[MD1][MQ1];
+         kernels::internal::m_regs2d_t<2, 2, MQ1, T> r0, r1;
 
          kernels::internal::LoadMatrix(D1D, Q1D, b, sB);
          kernels::internal::LoadMatrix(D1D, Q1D, g, sG);
@@ -77,25 +81,29 @@ public:
          {
             MFEM_FOREACH_THREAD_DIRECT(qx, x, Q1D)
             {
-               const real_t *Jtr = &J(0, 0, qx, qy, e);
-               const real_t detJtr =
-                  integ_over_target ? kernels::Det<2>(Jtr) : 1.0;
-               const real_t m_coef = const_m0 ? MC(0, 0, 0) : MC(qx, qy, e);
-               const real_t weight = metric_normal * m_coef * W(qx, qy) * detJtr;
+               const real_t *Jtr_r = &J(0, 0, qx, qy, e);
+               const T Jtr[4] =
+               {
+                  T(Jtr_r[0]), T(Jtr_r[1]), T(Jtr_r[2]), T(Jtr_r[3])
+               };
+               const T detJtr =
+                  integ_over_target ? kernels::Det<2>(Jtr) : T(1.0);
+               const T m_coef = const_m0 ? MC(0, 0, 0) : MC(qx, qy, e);
+               const T weight = T(metric_normal) * m_coef * T(W(qx, qy)) * detJtr;
 
                // Jrt = Jtr^{-1}
-               real_t Jrt[4];
+               T Jrt[4];
                kernels::CalcInverse<2>(Jtr, Jrt);
 
                // Jpr = X^t.DSh
-               const real_t Jpr[4] =
+               const T Jpr[4] =
                {
                   r1[0][0][qy][qx], r1[1][0][qy][qx],
                   r1[0][1][qy][qx], r1[1][1][qy][qx]
                };
 
                // Jpt = Jpr.Jrt
-               real_t Jpt[4];
+               T Jpt[4];
                kernels::Mult(2, 2, 2, Jpr, Jrt, Jpt);
 
                METRIC{}.AssembleH(qx, qy, e, weight, Jpt, w, H);

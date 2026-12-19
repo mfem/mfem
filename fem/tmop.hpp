@@ -1998,7 +1998,7 @@ protected:
    friend class TMOPComboIntegrator;
    friend class TMOPEnergyPA2D;
    friend class TMOPEnergyPA3D;
-   friend class TMOPAssembleGradPA2D;
+   template <typename> friend class TMOPAssembleGradPA2D;
    friend class TMOPAssembleGradPA3D;
    template <typename> friend class TMOPAddMultPA2D;
    friend class TMOPAddMultPA3D;

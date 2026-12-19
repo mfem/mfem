@@ -45,26 +45,40 @@ struct TMOP_PA_Metric_002 : TMOP_PA_Metric_2D
    }
 
    MFEM_HOST_DEVICE void AssembleH(const int qx, const int qy,
-                                   const int e, const real_t weight,
-                                   const real_t (&Jpt)[4], const real_t *w,
+                                   const int e,
+                                   const real_t weight,
+                                   const real_t (&Jpt)[4],
+                                   const real_t *w,
                                    const DeviceTensor<7> &H) const final
    {
+      AssembleH<real_t>(qx, qy, e, weight, Jpt, w, H);
+   }
+
+   /// AssembleH with all computations in the floating point type @a T
+   template <typename T>
+   MFEM_HOST_DEVICE void AssembleH(const int qx, const int qy,
+                                   const int e,
+                                   const T weight,
+                                   const T (&Jpt)[4],
+                                   const real_t *w,
+                                   const DeviceTensor<7> &H) const
+   {
       MFEM_CONTRACT_VAR(w);
-      // 0.5 * weight * dI1b
-      real_t ddI1[4], ddI1b[4], dI2b[4];
-      kernels::InvariantsEvaluator2D ie(
-         Args<>().J(Jpt).ddI1(ddI1).ddI1b(ddI1b).dI2b(dI2b));
-      const real_t half_weight = 0.5 * weight;
+      // T(0.5) * weight * dI1b
+      T ddI1[4], ddI1b[4], dI2b[4];
+      kernels::TInvariantsEvaluator2D<T> ie(
+         Args<T>().J(Jpt).ddI1(ddI1).ddI1b(ddI1b).dI2b(dI2b));
+      const T half_weight = T(0.5) * weight;
       for (int i = 0; i < DIM; i++)
       {
          for (int j = 0; j < DIM; j++)
          {
-            ConstDeviceMatrix ddi1b(ie.Get_ddI1b(i, j), DIM, DIM);
+            DeviceTensor<2, const T> ddi1b(ie.Get_ddI1b(i, j), DIM, DIM);
             for (int r = 0; r < DIM; r++)
             {
                for (int c = 0; c < DIM; c++)
                {
-                  const real_t h = ddi1b(r, c);
+                  const T h = ddi1b(r, c);
                   H(r, c, i, j, qx, qy, e) = half_weight * h;
                }
             }
@@ -75,12 +89,14 @@ struct TMOP_PA_Metric_002 : TMOP_PA_Metric_2D
 
 using metric = TMOP_PA_Metric_002;
 
-using assemble = TMOPAssembleGradPA2D;
+using assemble = TMOPAssembleGradPA2D<double>;
+using assemble_fp32 = TMOPAssembleGradPA2D<float>;
 using energy = TMOPEnergyPA2D;
 using mult = TMOPAddMultPA2D<double>;
 using mult_fp32 = TMOPAddMultPA2D<float>;
 
 MFEM_TMOP_REGISTER_METRIC(metric, assemble, energy, mult, 2)
 MFEM_TMOP_REGISTER_METRIC_INSTANCE(2, metric, mult_fp32)
+MFEM_TMOP_REGISTER_METRIC_INSTANCE(2, metric, assemble_fp32)
 
 } // namespace mfem

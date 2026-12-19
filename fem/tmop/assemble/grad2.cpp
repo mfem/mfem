@@ -19,8 +19,11 @@ void TMOP_Integrator::AssembleGradPA_2D(const Vector &x) const
 {
    const int mid = metric->Id();
 
-   // Calls TMOPAssembleGradPA2D::Mult for the given mid.
-   TMOPAssembleGradPA2D ker(this, x);
+   // Floating point type used inside the kernel (hardcoded for now).
+   using kernel_fp_t = real_t; // double or float
+
+   // Calls TMOPAssembleGradPA2D<kernel_fp_t>::Mult for the given mid.
+   TMOPAssembleGradPA2D<kernel_fp_t> ker(this, x);
    if (mid == 1) { return tmop::Kernel<1>(ker); }
    if (mid == 2) { return tmop::Kernel<2>(ker); }
    if (mid == 7) { return tmop::Kernel<7>(ker); }
