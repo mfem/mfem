@@ -631,7 +631,7 @@ void forall(func_t f,
 #elif defined(MFEM_USE_HIP)
       MFEM_GPU_CHECK(hipGetLastError());
 #endif
-      MFEM_DEVICE_SYNC;
+      Device::StreamSync();
       return;
    }
 #endif
