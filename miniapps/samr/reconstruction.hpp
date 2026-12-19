@@ -5,6 +5,9 @@ using namespace mfem;
 
 class Reconstructor
 {
+   const real_t abs_tol;
+   const real_t rel_tol;
+
    CGSolver cg;
    HypreBoomerAMG boomerAMG;
 
@@ -18,11 +21,9 @@ public:
 
    enum Type {UNCONSTRAINED_L2=0, CONSTRAINED_H1=1};
 
-   Reconstructor(MPI_Comm communicator) : cg(communicator), minres(communicator)
+   Reconstructor(MPI_Comm communicator, real_t atol = 0.0, real_t rtol = 1e-5)
+      : abs_tol(atol), rel_tol(rtol), cg(communicator), minres(communicator)
    {
-      const real_t abs_tol = 0.0;
-      const real_t rel_tol = 1e-5;
-
       cg.iterative_mode = false;
       cg.SetAbsTol(abs_tol);
       cg.SetRelTol(rel_tol);
@@ -83,19 +84,15 @@ private:
       dst.SetFromTrueDofs(dst_dofs);
    }
 
-   class SaddlePointOperator : public Operator
+   class H1ObjectiveGradientOperator :  public Operator
    {
-      ParFiniteElementSpace *fespace;
       ParBilinearForm H;
       OperatorPtr H_op;
-      mutable Vector x0_ldof, z0_ldof;
 
    public:
 
-      SaddlePointOperator(ParFiniteElementSpace *fespace_) :
-         Operator(fespace_->GetTrueVSize() + fespace_->GetNE()),
-         fespace(fespace_), H(fespace), x0_ldof(fespace->GetVSize()),
-         z0_ldof(fespace->GetVSize())
+      H1ObjectiveGradientOperator(ParFiniteElementSpace &fespace) :
+         Operator(fespace.GetTrueVSize()), H(&fespace)
       {
          H.AddDomainIntegrator(new MassIntegrator());
          H.AddDomainIntegrator(new DiffusionIntegrator());
@@ -105,82 +102,93 @@ private:
 
       void Mult(const Vector &x, Vector &result) const override
       {
-         // Create vector views x=[x0;x1] and result=[z0;z1].
-         const Vector x0(const_cast<Vector&>(x), 0, fespace->GetTrueVSize());
-         const Vector x1(const_cast<Vector&>(x), fespace->GetTrueVSize(), fespace->GetNE());
-         Vector z0(result, 0, fespace->GetTrueVSize());
-         Vector z1(result, fespace->GetTrueVSize(), fespace->GetNE());
+         H_op->Mult(x, result);
+      }
+   };
 
-         // Create integrator for forming A_ij = \int_{E_j} u_i dV.
-         ConstantCoefficient one(1.0);
-         DomainLFIntegrator f(one);
+   class AveragingOperator : public Operator
+   {
+      L2_FECollection p0_fecollection;
+      ParFiniteElementSpace p0_fespace;
+      ParMixedBilinearForm A;
+      OperatorPtr A_op;
+
+   public:
+
+      AveragingOperator(ParFiniteElementSpace &fespace) :
+         Operator(fespace.GetNE(), fespace.GetTrueVSize()),
+         p0_fecollection(0, fespace.GetMesh()->Dimension()),
+         p0_fespace(fespace.GetParMesh(), &p0_fecollection),
+         A(&fespace, &p0_fespace)
+      {
+         A.AddDomainIntegrator(new MassIntegrator());
+         A.Assemble();
+         A.FormRectangularSystemMatrix({}, {}, A_op);
+      }
+
+      void Mult(const Vector &x, Vector &result) const override
+      {
+         A_op->Mult(x, result);
+      }
+
+      void MultTranspose(const Vector &x, Vector &result) const override
+      {
+         A_op->MultTranspose(x, result);
+      }
+   };
+
+   class H1SaddlePointOperator : public Operator
+   {
+      H1ObjectiveGradientOperator H;
+      AveragingOperator A;
+
+   public:
+
+      H1SaddlePointOperator(ParFiniteElementSpace &fespace) :
+         Operator(fespace.GetTrueVSize() + fespace.GetNE()), H(fespace),
+         A(fespace)
+      {
+         // nothing else to do
+      }
+
+      void Mult(const Vector &x, Vector &result) const override
+      {
+         // Create vector views x=[x0;x1] and result=[z0;z1].
+         const Vector x0(const_cast<Vector&>(x), 0, H.Height());
+         const Vector x1(const_cast<Vector&>(x), H.Height(), A.Height());
+         Vector z0(result, 0, H.Height());
+         Vector z1(result, H.Height(), A.Height());
 
          // Compute z(0) = H x(0) + A^T x(1) and z(1) = A x(0).
-
-         z0_ldof = 0.0;
-         z1 = 0.0;
-         fespace->GetProlongationMatrix()->Mult(x0, x0_ldof);
-         Array<int> ldof_inds;
-         DofTransformation dof_transformation;
-         for (int element_ind=0; element_ind < fespace->GetNE(); element_ind++)
-         {
-            fespace->GetElementVDofs(element_ind, ldof_inds, dof_transformation);
-            const FiniteElement *el = fespace->GetFE(element_ind);
-            ElementTransformation *Tr = fespace->GetElementTransformation(element_ind);
-            Vector f_element;
-            f.AssembleRHSElementVect(*el, *Tr, f_element);
-            dof_transformation.TransformDual(f_element);
-            z0_ldof.AddElementVector(ldof_inds, x1[element_ind], f_element);
-            for (int k=0; k < ldof_inds.Size(); k++)
-            {
-               z1[element_ind] += f_element[k] * x0_ldof[ldof_inds[k]];
-            }
-         }
-         fespace->GetProlongationMatrix()->MultTranspose(z0_ldof, z0);
-
-         H_op->AddMult(x0, z0);
-
+         H.Mult(x0, z0);
+         A.AddMultTranspose(x1, z0);
+         A.Mult(x0, z1);
       }
    };
 
    void ConstrainedH1Reconstruction(const ParGridFunction &src,
       ParGridFunction &dst)
    {
-      ParFiniteElementSpace* src_fespace = src.ParFESpace();
       ParFiniteElementSpace* dst_fespace = dst.ParFESpace();
-      SaddlePointOperator op(dst_fespace);
-      minres.SetOperator(op);
+      H1SaddlePointOperator S(*dst_fespace);
+      minres.SetOperator(S);
 
       // Create solution and right-hand side vector, with rhs=[w;a].
-      Vector x(op.Width());
-      Vector rhs(op.Height());
+      Vector x(S.Width());
+      Vector rhs(S.Height());
       Vector w(rhs, 0, dst_fespace->GetTrueVSize());
       Vector a(rhs, dst_fespace->GetTrueVSize(), dst_fespace->GetNE());
 
-      // Define w = 0.
+      // Define w = 0
       w = 0.0;
 
-      // Define a where a_i = \int_{E_i} s dV with s being the source field.
-      a = 0.0;
+      // Define a = A*src where A_ij = \int_{E_i} u_j dV with u_j in source
+      // space.
+      ParFiniteElementSpace* src_fespace = src.ParFESpace();
+      AveragingOperator A(*src_fespace);
       Vector src_dofs;
       src.GetTrueDofs(src_dofs);
-      ConstantCoefficient one(1.0);
-      DomainLFIntegrator f(one);
-      Array<int> dof_inds;
-      DofTransformation dof_transformation;
-      for (int element_ind=0; element_ind < src_fespace->GetNE(); element_ind++)
-      {
-         src_fespace->GetElementVDofs(element_ind, dof_inds, dof_transformation);
-         const FiniteElement *el = src_fespace->GetFE(element_ind);
-         ElementTransformation *Tr = src_fespace->GetElementTransformation(element_ind);
-         Vector f_element;
-         f.AssembleRHSElementVect(*el, *Tr, f_element);
-         dof_transformation.TransformDual(f_element);
-         for (int k=0; k < dof_inds.Size(); k++)
-         {
-            a[element_ind] += f_element[k] * src_dofs[dof_inds[k]];
-         }
-      }
+      A.Mult(src_dofs, a);
 
       // Solve for x in T x = rhs.
       minres.Mult(rhs, x);
