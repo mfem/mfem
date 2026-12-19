@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <limits>
 #include <cstring>
+#include <vector>
 
 #if defined(MFEM_USE_CUDA)
 #define MFEM_cu_or_hip(stub) cu##stub
@@ -2207,6 +2208,71 @@ void SparseMatrix::EliminateRowCol(int rc, DiagonalPolicy dpolicy)
                   break;
                }
             }
+         }
+      }
+   }
+}
+
+void SparseMatrix::EliminateRowCol(const Array<int> &rcs,
+                                   DiagonalPolicy dpolicy)
+{
+   if (Rows)
+   {
+      for (int i = 0; i < rcs.Size(); i++)
+      {
+         EliminateRowCol(rcs[i], dpolicy);
+      }
+      return;
+   }
+
+   if (rcs.Size() == 0) { return; }
+
+   const auto &II = this->I; // only use const access for I
+   const auto &JJ = this->J; // only use const access for J
+   const int nnz = II[height];
+   const double avg_row = (height > 0) ? double(nnz) / height : 0.0;
+   // The single-row implementation scans the rows of all neighbors of each
+   // eliminated row. Fall back to it when that is expected to touch fewer
+   // entries than one sweep over the whole matrix.
+   if (double(rcs.Size()) * avg_row * avg_row < double(nnz))
+   {
+      for (int i = 0; i < rcs.Size(); i++)
+      {
+         EliminateRowCol(rcs[i], dpolicy);
+      }
+      return;
+   }
+
+   const int n = std::max(height, width);
+   std::vector<unsigned char> ess(n, 0);
+   for (int i = 0; i < rcs.Size(); i++)
+   {
+      const int rc = rcs[i];
+      MFEM_ASSERT(rc < height && rc >= 0,
+                  "Row " << rc << " not in matrix of height " << height);
+      ess[rc] = 1;
+   }
+   for (int row = 0; row < height; row++)
+   {
+      const bool row_ess = (row < n) ? (ess[row] != 0) : false;
+      for (int j = II[row]; j < II[row+1]; j++)
+      {
+         const int col = JJ[j];
+         if (row_ess)
+         {
+            if (col == row)
+            {
+               if (dpolicy == DIAG_ONE) { A[j] = 1.0; }
+               else if (dpolicy == DIAG_ZERO) { A[j] = 0.0; }
+            }
+            else
+            {
+               A[j] = 0.0;
+            }
+         }
+         else if (col < n && ess[col])
+         {
+            A[j] = 0.0;
          }
       }
    }

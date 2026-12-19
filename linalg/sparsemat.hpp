@@ -514,6 +514,23 @@ public:
    /// Eliminate row @a rc and column @a rc.
    void EliminateRowCol(int rc, DiagonalPolicy dpolicy = DIAG_ONE);
 
+   /** @brief Eliminate the rows and columns listed in @a rcs.
+
+       Equivalent to calling EliminateRowCol(int, DiagonalPolicy) for every
+       entry of @a rcs. For sufficiently large sets on a finalized matrix, all
+       rows and columns are eliminated in a single pass over the CSR data; for
+       small sets, the per-row implementation is used.
+
+       The matrix is assumed to be square with a symmetric sparsity pattern,
+       i.e., element (i, rc) is assembled if and only if element (rc, i) is
+       assembled. Entries of @a rcs must lie in [0, Height()).
+
+       @param rcs Array of row and column indices to eliminate.
+       @param dpolicy Policy for the diagonal entries of the eliminated rows,
+       see EliminateRowCol(int, DiagonalPolicy). */
+   void EliminateRowCol(const Array<int> &rcs,
+                        DiagonalPolicy dpolicy = DIAG_ONE);
+
    /** @brief Similar to EliminateRowCol(int, DiagonalPolicy) + save the
        eliminated entries into @a Ae so that (*this) + Ae is equal to the
        original matrix */

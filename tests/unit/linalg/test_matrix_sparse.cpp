@@ -290,4 +290,70 @@ TEST_CASE("SparseMatrix cuSPARSE Bug", "[SparseMatrix][GPU]")
    REQUIRE(y.Normlinf() == MFEM_Approx(0.0));
 }
 
+TEST_CASE("SparseMatrix batch EliminateRowCol", "[SparseMatrix]")
+{
+   auto make_matrix = [](bool finalize)
+   {
+      SparseMatrix *a = new SparseMatrix(6, 6);
+      for (int i = 0; i < 6; i++)
+      {
+         a->Add(i, i, 2.0 + i);
+         if (i + 1 < 6)
+         {
+            a->Add(i, i + 1, -1.0 - 0.1 * i);
+            a->Add(i + 1, i, -1.0 - 0.1 * i);
+         }
+      }
+      a->Add(0, 5, 0.25);
+      a->Add(5, 0, 0.25);
+      if (finalize) { a->Finalize(0); }
+      return a;
+   };
+
+   Array<int> ess_sets[3];
+   ess_sets[0].Append(0);
+   ess_sets[0].Append(2);
+   ess_sets[0].Append(5);
+   ess_sets[1].Append(3);
+   // ess_sets[2] is empty
+
+   for (int set = 0; set < 3; set++)
+   {
+      const Array<int> &ess = ess_sets[set];
+      for (bool finalized : {false, true})
+      {
+         for (Operator::DiagonalPolicy policy :
+              {Operator::DIAG_ONE, Operator::DIAG_ZERO, Operator::DIAG_KEEP})
+         {
+            CAPTURE(set, finalized, (int) policy);
+            SparseMatrix *batch = make_matrix(finalized);
+            SparseMatrix *ref = make_matrix(finalized);
+            batch->EliminateRowCol(ess, policy);
+            for (int i = 0; i < ess.Size(); i++)
+            {
+               ref->EliminateRowCol(ess[i], policy);
+            }
+            batch->Finalize(0);
+            ref->Finalize(0);
+            const int nnz = batch->NumNonZeroElems();
+            REQUIRE(nnz == ref->NumNonZeroElems());
+            const int *Ib = batch->HostReadI();
+            const int *Jb = batch->HostReadJ();
+            const real_t *Ab = batch->HostReadData();
+            const int *Ir = ref->HostReadI();
+            const int *Jr = ref->HostReadJ();
+            const real_t *Ar = ref->HostReadData();
+            for (int i = 0; i <= 6; i++) { REQUIRE(Ib[i] == Ir[i]); }
+            for (int j = 0; j < nnz; j++)
+            {
+               REQUIRE(Jb[j] == Jr[j]);
+               REQUIRE(Ab[j] == Ar[j]);
+            }
+            delete batch;
+            delete ref;
+         }
+      }
+   }
+}
+
 } // namespace mfem

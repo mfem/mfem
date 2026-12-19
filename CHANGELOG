@@ -99,6 +99,11 @@ Linear and nonlinear solvers
   which all the process layers hold since SuperLU_DIST 9.0, are now freed on all
   of them.
 
+- Added a batch overload of SparseMatrix::EliminateRowCol(const Array<int>&,
+  DiagonalPolicy) that eliminates multiple rows and columns in a single CSR
+  sweep, and used it in NonlinearForm::GetGradient to eliminate the essential
+  true DOFs.
+
 New and updated examples and miniapps
 -------------------------------------
 - Added a new example for solving the biharmonic equation (examples/ex42) based
