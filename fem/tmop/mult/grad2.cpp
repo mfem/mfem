@@ -15,18 +15,15 @@
 #include "../../../general/forall.hpp"
 #include "../../../linalg/kernels.hpp"
 
+#include <type_traits>
+
 namespace mfem
 {
-
-// Floating point type used inside the kernel (hardcoded for now). It is set
-// here, as it is the default type of the registered kernels below.
-using kernel_fp_t = real_t; // double or float
 
 /// 2D TMOP PA gradient multiplication kernel. The template parameter @a T is
 /// the floating point type used for the computations inside the kernel. The
 /// input/output data use real_t.
-template <int MD1, int MQ1, int T_D1D = 0, int T_Q1D = 0,
-          typename T = kernel_fp_t>
+template <int MD1, int MQ1, int T_D1D, int T_Q1D, typename T>
 void TMOP_AddMultGradPA_2D(const int NE,
                            const real_t *b,
                            const real_t *g,
@@ -108,8 +105,19 @@ void TMOP_AddMultGradPA_2D(const int NE,
    });
 }
 
-MFEM_TMOP_MDQ_REGISTER(TMOPMultGradKernels, TMOP_AddMultGradPA_2D)
-MFEM_TMOP_MDQ_SPECIALIZE(TMOPMultGradKernels)
+// Kernels registered for both floating point types
+MFEM_TMOP_MDQ_REGISTER_T(TMOPMultGradKernels_fp64, TMOP_AddMultGradPA_2D,
+                         double)
+MFEM_TMOP_MDQ_SPECIALIZE(TMOPMultGradKernels_fp64)
+MFEM_TMOP_MDQ_REGISTER_T(TMOPMultGradKernels_fp32, TMOP_AddMultGradPA_2D,
+                         float)
+MFEM_TMOP_MDQ_SPECIALIZE(TMOPMultGradKernels_fp32)
+
+/// Kernel table for the given floating point type @a T
+template <typename T>
+using TMOPMultGradKernels =
+   std::conditional_t<std::is_same_v<T, float>, TMOPMultGradKernels_fp32,
+   TMOPMultGradKernels_fp64>;
 
 void TMOP_Integrator::AddMultGradPA_2D(const Vector &R, Vector &C) const
 {
@@ -124,7 +132,10 @@ void TMOP_Integrator::AddMultGradPA_2D(const Vector &R, Vector &C) const
    const auto X = Reshape(R.Read(), d, d, 2, NE);
    auto Y = Reshape(C.ReadWrite(), d, d, 2, NE);
 
-   TMOPMultGradKernels::Run(d, q, NE, b, g, J, H, X, Y, d, q);
+   // Floating point type used inside the kernel (hardcoded for now).
+   using kernel_fp_t = real_t; // double or float
+
+   TMOPMultGradKernels<kernel_fp_t>::Run(d, q, NE, b, g, J, H, X, Y, d, q);
 }
 
 } // namespace mfem

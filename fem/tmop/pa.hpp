@@ -101,6 +101,16 @@ void Kernel(Ker &);
    Ker##_t Name::Fallback(int, int) {                 \
       return Ker<DofQuadLimits::MAX_D1D,              \
                  DofQuadLimits::MAX_Q1D>; }
+// Same as MFEM_TMOP_MDQ_REGISTER, for kernels with an additional (last)
+// template parameter T = floating point type used inside the kernel.
+#define MFEM_TMOP_MDQ_REGISTER_T(Name, Ker, T)              \
+   using Name##_t = decltype(&Ker<1,1,1,1,T>);              \
+   MFEM_REGISTER_KERNELS(Name, Name##_t, (int, int));       \
+   template <int D, int Q>                                  \
+   Name##_t Name::Kernel() { return Ker<D,Q, D,Q, T>; }     \
+   Name##_t Name::Fallback(int, int) {                      \
+      return Ker<DofQuadLimits::MAX_D1D,                    \
+                 DofQuadLimits::MAX_Q1D, 0, 0, T>; }
 // MDQ kernel specializations (fallback versions used otherwise).
 template <typename Kernel>
 int KernelSpecializationsMDQ()
