@@ -7,6 +7,7 @@ int main(int argc, char* argv[])
 {
   Mpi::Init(argc, argv);
   Hypre::Init();
+  mfem::out.precision(8);
 
   int reconstruction_order = 3;
   bool smooth_profile = true;
@@ -128,16 +129,16 @@ int main(int argc, char* argv[])
     const real_t l2_error = u_reconstruction.ComputeL2Error(u_coefficient);
     u_reconstruction.GetElementAverages(error_average);
     error_average -= u_average;
-    const real_t local_avg_error2 = std::pow(error_average.Norml2(),2);
-    real_t global_avg_error2;
-    MPI_Reduce(&local_avg_error2, &global_avg_error2, 1,
-      MPITypeMap<real_t>::mpi_type, MPI_SUM, 0, mesh.GetComm());
+    const real_t local_max_avg_error = error_average.Normlinf();
+    real_t global_max_avg_error;
+    MPI_Reduce(&local_max_avg_error, &global_max_avg_error, 1,
+      MPITypeMap<real_t>::mpi_type, MPI_MAX, 0, mesh.GetComm());
     if (Mpi::Root())
     {
       mfem::out << "Unconstrained L2 Reconstruction L2 Error: " << l2_error
                 << std::endl;
-      mfem::out << "Unconstrained L2 Reconstruction Element Average Error: "
-                << std::sqrt(global_avg_error2) << std::endl;
+      mfem::out << "Unconstrained L2 Reconstruction Max Element Average Error: "
+                << global_max_avg_error << std::endl;
     }
   }
 
@@ -156,16 +157,16 @@ int main(int argc, char* argv[])
     const real_t l2_error = u_reconstruction.ComputeL2Error(u_coefficient);
     u_reconstruction.GetElementAverages(error_average);
     error_average -= u_average;
-    const real_t local_avg_error2 = std::pow(error_average.Norml2(),2);
-    real_t global_avg_error2;
-    MPI_Reduce(&local_avg_error2, &global_avg_error2, 1,
-      MPITypeMap<real_t>::mpi_type, MPI_SUM, 0, mesh.GetComm());
+    const real_t local_max_avg_error = error_average.Normlinf();
+    real_t global_max_avg_error;
+    MPI_Reduce(&local_max_avg_error, &global_max_avg_error, 1,
+      MPITypeMap<real_t>::mpi_type, MPI_MAX, 0, mesh.GetComm());
     if (Mpi::Root())
     {
       mfem::out << "Constrained H1 Reconstruction L2 Error: " << l2_error
                 << std::endl;
-      mfem::out << "Constrained H1 Reconstruction Element Average Error: "
-                << std::sqrt(global_avg_error2) << std::endl;
+      mfem::out << "Constrained H1 Reconstruction Max Element Average Error: "
+                << global_max_avg_error << std::endl;
     }
   }
 
