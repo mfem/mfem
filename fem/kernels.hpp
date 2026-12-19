@@ -145,23 +145,23 @@ struct thread_regs<T, N0, N1, Ns...>
     are accessed with chained operator[] or with a full list of indices in
     operator(). All dimensions must be positive and the rank must be at least
     2. The @warning of thread_regs about host/device layout applies. */
-template <int... Dims>
-struct regs
+template <typename T, int... Dims>
+struct tregs
 {
    static_assert(sizeof...(Dims) >= 2, "regs: the rank must be at least 2");
 };
 
 /// 2D tile of registers mapped onto the (y, x) threads of a kernel
-template <int N0, int N1>
-struct regs<N0, N1> : thread_regs<real_t, N0, N1> { };
+template <typename T, int N0, int N1>
+struct tregs<T, N0, N1> : thread_regs<T, N0, N1> { };
 
 /// Tensor of registers of rank > 2: array of tensors of registers of rank - 1
-template <int N0, int N1, int N2, int... Ns>
-struct regs<N0, N1, N2, Ns...>
+template <typename T, int N0, int N1, int N2, int... Ns>
+struct tregs<T, N0, N1, N2, Ns...>
 {
    static_assert(N0 > 0, "regs: dimensions must be positive");
 
-   using sub_type = regs<N1, N2, Ns...>;
+   using sub_type = tregs<T, N1, N2, Ns...>;
 
    sub_type values[N0];
 
@@ -173,7 +173,7 @@ struct regs<N0, N1, N2, Ns...>
 
    template <typename... index_types>
    MFEM_HOST_DEVICE MFEM_FORCE_INLINE
-   real_t &operator()(int i0, index_types... is)
+   T &operator()(int i0, index_types... is)
    {
       static_assert(sizeof...(is) == 2 + sizeof...(Ns),
                     "regs: invalid number of indices!");
@@ -182,7 +182,7 @@ struct regs<N0, N1, N2, Ns...>
 
    template <typename... index_types>
    MFEM_HOST_DEVICE MFEM_FORCE_INLINE
-   const real_t &operator()(int i0, index_types... is) const
+   const T &operator()(int i0, index_types... is) const
    {
       static_assert(sizeof...(is) == 2 + sizeof...(Ns),
                     "regs: invalid number of indices!");
@@ -190,20 +190,24 @@ struct regs<N0, N1, N2, Ns...>
    }
 };
 
+/// Tensor of real_t registers, see tregs
+template <int... Dims>
+using regs = tregs<real_t, Dims...>;
+
 // Types for tensors mapped to registers
 //  - N is the number of threads in each of the x and y dimensions
 //  - N should not be greater than 32, to have a maximum of 1024 threads
 //  - the prefix gives the value at each point of the grid: s = scalar,
 //    v = vector of size VDIM, m = VDIM x DIM matrix
 // The last two dimensions are the thread dimensions, see regs above.
-template <int N>
-using s_regs2d_t = regs<N, N>;
+template <int N, typename T = real_t>
+using s_regs2d_t = tregs<T, N, N>;
 
-template <int VDIM, int N>
-using v_regs2d_t = regs<VDIM, N, N>;
+template <int VDIM, int N, typename T = real_t>
+using v_regs2d_t = tregs<T, VDIM, N, N>;
 
-template <int VDIM, int DIM, int N>
-using m_regs2d_t = regs<VDIM, DIM, N, N>;
+template <int VDIM, int DIM, int N, typename T = real_t>
+using m_regs2d_t = tregs<T, VDIM, DIM, N, N>;
 
 template <int N>
 using s_regs3d_t = regs<N, N, N>;
@@ -257,9 +261,9 @@ constexpr int SetMaxOf(int n) { return NextMultipleOf<4>(n); }
 #endif // MFEM_DEVICE_COMPILE
 
 /// Load 2D matrix into shared memory
-template <int MQ1, bool TRANSPOSE = false>
+template <int MQ1, bool TRANSPOSE = false, typename T = real_t>
 inline MFEM_HOST_DEVICE void LoadMatrix(const int d1d, const int q1d,
-                                        const real_t *M, real_t (*N)[MQ1])
+                                        const real_t *M, T (*N)[MQ1])
 {
    MFEM_FOREACH_THREAD_DIRECT(dy, y, d1d)
    {
@@ -279,10 +283,10 @@ inline MFEM_HOST_DEVICE void LoadMatrix(const int d1d, const int q1d,
 }
 
 /// Load 2D input VDIM*DIM vector into given register tensor, specific component
-template <int VDIM, int DIM, int MQ1>
+template <int VDIM, int DIM, int MQ1, typename T = real_t>
 inline MFEM_HOST_DEVICE void LoadDofs2d(const int e, const int d1d, const int c,
                                         const DeviceTensor<4, const real_t> &X,
-                                        m_regs2d_t<VDIM, DIM, MQ1> &Y)
+                                        m_regs2d_t<VDIM, DIM, MQ1, T> &Y)
 {
    for (int d = 0; d < DIM; d++)
    {
@@ -298,10 +302,10 @@ inline MFEM_HOST_DEVICE void LoadDofs2d(const int e, const int d1d, const int c,
 }
 
 /// Load 2D input VDIM*DIM vector into given register tensor
-template <int VDIM, int DIM, int MQ1>
+template <int VDIM, int DIM, int MQ1, typename T = real_t>
 inline MFEM_HOST_DEVICE void LoadDofs2d(const int e, const int d1d,
                                         const DeviceTensor<4, const real_t> &X,
-                                        m_regs2d_t<VDIM, DIM, MQ1> &Y)
+                                        m_regs2d_t<VDIM, DIM, MQ1, T> &Y)
 {
    for (int c = 0; c < VDIM; ++c) { LoadDofs2d(e, d1d, c, X, Y); }
 }
@@ -342,17 +346,17 @@ inline MFEM_HOST_DEVICE void LoadDofs2d(const int e, const int d1d,
 }
 
 /// Write 2D vector into given device tensor, with read (i) write (j) indices
-template <int VDIM, int DIM, int MQ1>
+template <int VDIM, int DIM, int MQ1, typename T = real_t>
 inline MFEM_HOST_DEVICE void WriteDofs2d(const int e, const int d1d,
                                          const int i, const int j,
-                                         m_regs2d_t<VDIM, DIM, MQ1> &X,
+                                         m_regs2d_t<VDIM, DIM, MQ1, T> &X,
                                          const DeviceTensor<4, real_t> &Y)
 {
    MFEM_FOREACH_THREAD_DIRECT(dy, y, d1d)
    {
       MFEM_FOREACH_THREAD_DIRECT(dx, x, d1d)
       {
-         real_t y = 0.0;
+         T y = 0.0;
          for (int d = 0; d < DIM; d++) { y += X(i, d, dy, dx); }
          Y(dx, dy, j, e) += y;
       }
@@ -361,9 +365,9 @@ inline MFEM_HOST_DEVICE void WriteDofs2d(const int e, const int d1d,
 }
 
 /// Write 2D VDIM*DIM vector into given device tensor
-template <int VDIM, int DIM, int MQ1>
+template <int VDIM, int DIM, int MQ1, typename T = real_t>
 inline MFEM_HOST_DEVICE void WriteDofs2d(const int e, const int d1d,
-                                         m_regs2d_t<VDIM, DIM, MQ1> &X,
+                                         m_regs2d_t<VDIM, DIM, MQ1, T> &X,
                                          const DeviceTensor<4, real_t> &Y)
 {
    for (int c = 0; c < VDIM; ++c) { WriteDofs2d(e, d1d, c, c, X, Y); }
@@ -514,12 +518,12 @@ inline MFEM_HOST_DEVICE void WriteDofs3d(const int e, const int d1d,
 }
 
 /// 2D scalar contraction, X direction
-template <bool Transpose, int MQ1>
+template <bool Transpose, int MQ1, typename T = real_t>
 inline MFEM_HOST_DEVICE void ContractX2d(const int d1d, const int q1d,
-                                         real_t (&smem)[MQ1][MQ1],
-                                         const real_t (*B)[MQ1],
-                                         const s_regs2d_t<MQ1> &X,
-                                         s_regs2d_t<MQ1> &Y)
+                                         T (&smem)[MQ1][MQ1],
+                                         const T (*B)[MQ1],
+                                         const s_regs2d_t<MQ1, T> &X,
+                                         s_regs2d_t<MQ1, T> &Y)
 {
    MFEM_FOREACH_THREAD_DIRECT(y, y, d1d)
    {
@@ -533,7 +537,7 @@ inline MFEM_HOST_DEVICE void ContractX2d(const int d1d, const int q1d,
    {
       MFEM_FOREACH_THREAD_DIRECT(x, x, (Transpose ? d1d : q1d))
       {
-         real_t u = 0.0;
+         T u = 0.0;
          for (int k = 0; k < (Transpose ? q1d : d1d); ++k)
          {
             u += (Transpose ? B[x][k] : B[k][x]) * smem[y][k];
@@ -545,12 +549,12 @@ inline MFEM_HOST_DEVICE void ContractX2d(const int d1d, const int q1d,
 }
 
 /// 2D scalar contraction, Y direction
-template <bool Transpose, int MQ1>
+template <bool Transpose, int MQ1, typename T = real_t>
 inline MFEM_HOST_DEVICE void ContractY2d(const int d1d, const int q1d,
-                                         real_t (&smem)[MQ1][MQ1],
-                                         const real_t (*B)[MQ1],
-                                         const s_regs2d_t<MQ1> &X,
-                                         s_regs2d_t<MQ1> &Y)
+                                         T (&smem)[MQ1][MQ1],
+                                         const T (*B)[MQ1],
+                                         const s_regs2d_t<MQ1, T> &X,
+                                         s_regs2d_t<MQ1, T> &Y)
 {
    MFEM_FOREACH_THREAD_DIRECT(y, y, (Transpose ? q1d : d1d))
    {
@@ -561,7 +565,7 @@ inline MFEM_HOST_DEVICE void ContractY2d(const int d1d, const int q1d,
    {
       MFEM_FOREACH_THREAD_DIRECT(x, x, q1d)
       {
-         real_t u = 0.0;
+         T u = 0.0;
          for (int k = 0; k < (Transpose ? q1d : d1d); ++k)
          {
             u += (Transpose ? B[y][k] : B[k][y]) * smem[k][x];
@@ -573,10 +577,10 @@ inline MFEM_HOST_DEVICE void ContractY2d(const int d1d, const int q1d,
 }
 
 /// 2D scalar copy
-template <int MQ1>
+template <int MQ1, typename T = real_t>
 inline MFEM_HOST_DEVICE void Copy2d(const int q1d,
-                                    s_regs2d_t<MQ1> &X,
-                                    s_regs2d_t<MQ1> &Y)
+                                    s_regs2d_t<MQ1, T> &X,
+                                    s_regs2d_t<MQ1, T> &Y)
 {
    MFEM_FOREACH_THREAD_DIRECT(y, y, q1d)
    {
@@ -586,13 +590,13 @@ inline MFEM_HOST_DEVICE void Copy2d(const int q1d,
 }
 
 /// 2D scalar contraction: X & Y directions, with additional copy
-template <bool Transpose, int MQ1>
+template <bool Transpose, int MQ1, typename T = real_t>
 inline MFEM_HOST_DEVICE void Contract2d(const int d1d, const int q1d,
-                                        real_t (&smem)[MQ1][MQ1],
-                                        const real_t (*Bx)[MQ1],
-                                        const real_t (*By)[MQ1],
-                                        s_regs2d_t<MQ1> &X,
-                                        s_regs2d_t<MQ1> &Y)
+                                        T (&smem)[MQ1][MQ1],
+                                        const T (*Bx)[MQ1],
+                                        const T (*By)[MQ1],
+                                        s_regs2d_t<MQ1, T> &X,
+                                        s_regs2d_t<MQ1, T> &Y)
 {
    if (!Transpose)
    {
@@ -645,33 +649,35 @@ inline MFEM_HOST_DEVICE void EvalTranspose2d(const int d1d, const int q1d,
 }
 
 /// 2D vector gradient, with component
-template <int VDIM, int DIM, int MQ1, bool Transpose = false>
+template <int VDIM, int DIM, int MQ1, bool Transpose = false,
+          typename T = real_t>
 inline MFEM_HOST_DEVICE void Grad2d(const int d1d, const int q1d,
-                                    real_t (&smem)[MQ1][MQ1],
-                                    const real_t (*B)[MQ1],
-                                    const real_t (*G)[MQ1],
-                                    m_regs2d_t<VDIM, DIM, MQ1> &X,
-                                    m_regs2d_t<VDIM, DIM, MQ1> &Y,
+                                    T (&smem)[MQ1][MQ1],
+                                    const T (*B)[MQ1],
+                                    const T (*G)[MQ1],
+                                    m_regs2d_t<VDIM, DIM, MQ1, T> &X,
+                                    m_regs2d_t<VDIM, DIM, MQ1, T> &Y,
                                     const int c)
 {
 
    for (int d = 0; d < DIM; d++)
    {
-      const real_t (*Bx)[MQ1] = (d == 0) ? G : B;
-      const real_t (*By)[MQ1] = (d == 1) ? G : B;
+      const T (*Bx)[MQ1] = (d == 0) ? G : B;
+      const T (*By)[MQ1] = (d == 1) ? G : B;
       Contract2d<Transpose>(d1d, q1d, smem, Bx, By, X[c][d], Y[c][d]);
    }
 
 }
 
 /// 2D vector gradient
-template <int VDIM, int DIM, int MQ1, bool Transpose = false>
+template <int VDIM, int DIM, int MQ1, bool Transpose = false,
+          typename T = real_t>
 inline MFEM_HOST_DEVICE void Grad2d(const int d1d, const int q1d,
-                                    real_t (&smem)[MQ1][MQ1],
-                                    const real_t (*B)[MQ1],
-                                    const real_t (*G)[MQ1],
-                                    m_regs2d_t<VDIM, DIM, MQ1> &X,
-                                    m_regs2d_t<VDIM, DIM, MQ1> &Y)
+                                    T (&smem)[MQ1][MQ1],
+                                    const T (*B)[MQ1],
+                                    const T (*G)[MQ1],
+                                    m_regs2d_t<VDIM, DIM, MQ1, T> &X,
+                                    m_regs2d_t<VDIM, DIM, MQ1, T> &Y)
 {
    for (int c = 0; c < VDIM; ++c)
    {
@@ -680,26 +686,26 @@ inline MFEM_HOST_DEVICE void Grad2d(const int d1d, const int q1d,
 }
 
 /// 2D vector transposed gradient
-template <int VDIM, int DIM, int MQ1>
+template <int VDIM, int DIM, int MQ1, typename T = real_t>
 inline MFEM_HOST_DEVICE void GradTranspose2d(const int d1d, const int q1d,
-                                             real_t (&smem)[MQ1][MQ1],
-                                             const real_t (*B)[MQ1],
-                                             const real_t (*G)[MQ1],
-                                             m_regs2d_t<VDIM, DIM, MQ1> &X,
-                                             m_regs2d_t<VDIM, DIM, MQ1> &Y)
+                                             T (&smem)[MQ1][MQ1],
+                                             const T (*B)[MQ1],
+                                             const T (*G)[MQ1],
+                                             m_regs2d_t<VDIM, DIM, MQ1, T> &X,
+                                             m_regs2d_t<VDIM, DIM, MQ1, T> &Y)
 {
    constexpr bool Transpose = true;
    Grad2d<VDIM, DIM, MQ1, Transpose>(d1d, q1d, smem, B, G, X, Y);
 }
 
 /// 2D scalar contraction, with component
-template <int VDIM, int DIM, int MQ1>
+template <int VDIM, int DIM, int MQ1, typename T = real_t>
 inline MFEM_HOST_DEVICE void GradTranspose2d(const int d1d, const int q1d,
-                                             real_t (&smem)[MQ1][MQ1],
-                                             const real_t (*B)[MQ1],
-                                             const real_t (*G)[MQ1],
-                                             m_regs2d_t<VDIM, DIM, MQ1> &X,
-                                             m_regs2d_t<VDIM, DIM, MQ1> &Y,
+                                             T (&smem)[MQ1][MQ1],
+                                             const T (*B)[MQ1],
+                                             const T (*G)[MQ1],
+                                             m_regs2d_t<VDIM, DIM, MQ1, T> &X,
+                                             m_regs2d_t<VDIM, DIM, MQ1, T> &Y,
                                              const int c)
 {
    constexpr bool Transpose = true;

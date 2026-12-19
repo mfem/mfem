@@ -19,9 +19,12 @@ void TMOP_Integrator::AddMultPA_2D(const Vector &x, Vector &y) const
 {
    const int mid = metric->Id();
 
-   TMOPAddMultPA2D ker(this, x, y);
+   // Floating point type used inside the kernel (hardcoded for now).
+   using kernel_fp_t = real_t; // double or float
 
-   // Calls TMOPAddMultPA2D::Mult for the given mid.
+   TMOPAddMultPA2D<kernel_fp_t> ker(this, x, y);
+
+   // Calls TMOPAddMultPA2D<kernel_fp_t>::Mult for the given mid.
    if (mid == 1) { return tmop::Kernel<1>(ker); }
    if (mid == 2) { return tmop::Kernel<2>(ker); }
    if (mid == 7) { return tmop::Kernel<7>(ker); }

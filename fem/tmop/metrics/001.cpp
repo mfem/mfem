@@ -22,17 +22,25 @@ struct TMOP_PA_Metric_001 : TMOP_PA_Metric_2D
    MFEM_HOST_DEVICE real_t EvalW(const real_t (&Jpt)[4],
                                  const real_t *) const final
    {
-      kernels::InvariantsEvaluator2D ie(Args().J(Jpt));
+      kernels::InvariantsEvaluator2D ie(Args<>().J(Jpt));
       return ie.Get_I1();
    }
 
    MFEM_HOST_DEVICE void EvalP(const real_t (&Jpt)[4],
                                const real_t *w, real_t (&P)[4]) const final
    {
+      EvalP<real_t>(Jpt, w, P);
+   }
+
+   /// EvalP with all computations in the floating point type @a T
+   template <typename T>
+   MFEM_HOST_DEVICE void EvalP(const T (&Jpt)[4],
+                               const real_t *w, T (&P)[4]) const
+   {
       MFEM_CONTRACT_VAR(w);
-      real_t dI1[4];
-      kernels::InvariantsEvaluator2D ie(Args().J(Jpt).dI1(dI1));
-      kernels::Set(2, 2, 1.0, ie.Get_dI1(), P);
+      T dI1[4];
+      kernels::TInvariantsEvaluator2D<T> ie(Args<T>().J(Jpt).dI1(dI1));
+      kernels::Set(2, 2, T(1.0), ie.Get_dI1(), P);
    }
 
    MFEM_HOST_DEVICE void AssembleH(const int qx,
@@ -46,7 +54,7 @@ struct TMOP_PA_Metric_001 : TMOP_PA_Metric_2D
       MFEM_CONTRACT_VAR(w);
       // weight * ddI1
       real_t ddI1[4];
-      kernels::InvariantsEvaluator2D ie(Args().J(Jpt).ddI1(ddI1));
+      kernels::InvariantsEvaluator2D ie(Args<>().J(Jpt).ddI1(ddI1));
       for (int i = 0; i < DIM; i++)
       {
          for (int j = 0; j < DIM; j++)
@@ -69,8 +77,10 @@ using metric = TMOP_PA_Metric_001;
 
 using assemble = TMOPAssembleGradPA2D;
 using energy = TMOPEnergyPA2D;
-using mult = TMOPAddMultPA2D;
+using mult = TMOPAddMultPA2D<double>;
+using mult_fp32 = TMOPAddMultPA2D<float>;
 
 MFEM_TMOP_REGISTER_METRIC(metric, assemble, energy, mult, 1)
+MFEM_TMOP_REGISTER_METRIC_INSTANCE(1, metric, mult_fp32)
 
 } // namespace mfem

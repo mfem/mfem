@@ -2000,7 +2000,7 @@ protected:
    friend class TMOPEnergyPA3D;
    friend class TMOPAssembleGradPA2D;
    friend class TMOPAssembleGradPA3D;
-   friend class TMOPAddMultPA2D;
+   template <typename> friend class TMOPAddMultPA2D;
    friend class TMOPAddMultPA3D;
 
    // Initial positions of the mesh nodes. Not owned. The pointer is set at the

@@ -22,7 +22,8 @@ namespace mfem
 struct TMOP_PA_Metric_2D
 {
    static constexpr int DIM = 2;
-   using Args = kernels::InvariantsEvaluator2D::Buffers;
+   template <typename T = real_t>
+   using Args = typename kernels::TInvariantsEvaluator2D<T>::Buffers;
 
    virtual MFEM_HOST_DEVICE real_t EvalW(const real_t (&Jpt)[DIM * DIM],
                                          const real_t *w) const

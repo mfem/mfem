@@ -22,7 +22,7 @@ struct TMOP_PA_Metric_077 : TMOP_PA_Metric_2D
    MFEM_HOST_DEVICE real_t EvalW(const real_t (&Jpt)[4],
                                  const real_t *) const final
    {
-      kernels::InvariantsEvaluator2D ie(Args().J(Jpt));
+      kernels::InvariantsEvaluator2D ie(Args<>().J(Jpt));
       const real_t I2b = ie.Get_I2b();
       return 0.5 * (I2b * I2b + 1. / (I2b * I2b) - 2.);
    }
@@ -30,11 +30,21 @@ struct TMOP_PA_Metric_077 : TMOP_PA_Metric_2D
    MFEM_HOST_DEVICE void EvalP(const real_t (&Jpt)[4],
                                const real_t *w, real_t (&P)[4]) const final
    {
+      EvalP<real_t>(Jpt, w, P);
+   }
+
+   /// EvalP with all computations in the floating point type @a T
+   template <typename T>
+   MFEM_HOST_DEVICE void EvalP(const T (&Jpt)[4],
+                               const real_t *w, T (&P)[4]) const
+   {
       MFEM_CONTRACT_VAR(w);
-      real_t dI2[4], dI2b[4];
-      kernels::InvariantsEvaluator2D ie(Args().J(Jpt).dI2(dI2).dI2b(dI2b));
-      const real_t I2 = ie.Get_I2();
-      kernels::Set(2, 2, 0.5 * (1.0 - 1.0 / (I2 * I2)), ie.Get_dI2(), P);
+      T dI2[4], dI2b[4];
+      kernels::TInvariantsEvaluator2D<T> ie(
+         Args<T>().J(Jpt).dI2(dI2).dI2b(dI2b));
+      const T I2 = ie.Get_I2();
+      kernels::Set(2, 2, T(0.5) * (T(1.0) - T(1.0) / (I2 * I2)),
+                   ie.Get_dI2(), P);
    }
 
    MFEM_HOST_DEVICE void AssembleH(const int qx, const int qy,
@@ -47,7 +57,7 @@ struct TMOP_PA_Metric_077 : TMOP_PA_Metric_2D
       MFEM_CONTRACT_VAR(w);
       real_t dI2[4], dI2b[4], ddI2[4];
       kernels::InvariantsEvaluator2D ie(
-         Args().J(Jpt).dI2(dI2).dI2b(dI2b).ddI2(ddI2));
+         Args<>().J(Jpt).dI2(dI2).dI2b(dI2b).ddI2(ddI2));
       const real_t I2 = ie.Get_I2(), I2inv_sq = 1.0 / (I2 * I2);
       ConstDeviceMatrix di2(ie.Get_dI2(), DIM, DIM);
       for (int i = 0; i < DIM; i++)
@@ -73,8 +83,10 @@ using metric = TMOP_PA_Metric_077;
 
 using assemble = TMOPAssembleGradPA2D;
 using energy = TMOPEnergyPA2D;
-using mult = TMOPAddMultPA2D;
+using mult = TMOPAddMultPA2D<double>;
+using mult_fp32 = TMOPAddMultPA2D<float>;
 
 MFEM_TMOP_REGISTER_METRIC(metric, assemble, energy, mult, 77)
+MFEM_TMOP_REGISTER_METRIC_INSTANCE(77, metric, mult_fp32)
 
 } // namespace mfem
