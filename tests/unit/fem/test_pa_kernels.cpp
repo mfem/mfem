@@ -814,6 +814,138 @@ TEST_CASE("PA Markers", "[PartialAssembly], [GPU]")
    REQUIRE(y_fa.Normlinf() == MFEM_Approx(0.0));
 }
 
+TEST_CASE("PA Mixed Markers", "[PartialAssembly], [GPU]")
+{
+   const bool all_tests = launch_all_non_regression_tests;
+
+   auto fname = GENERATE("../../data/star.mesh", "../../data/star-q3.mesh",
+                         "../../data/fichera.mesh", "../../data/fichera-q3.mesh");
+   auto order = !all_tests ? 2 : GENERATE(1, 2, 3);
+   CAPTURE(fname, order);
+
+   Mesh mesh(fname);
+   const int dim = mesh.Dimension();
+   for (int i = 0; i < mesh.GetNE(); ++i) { mesh.SetAttribute(i, 1 + i%2); }
+   mesh.SetAttributes();
+
+   Array<int> marker(2);
+   marker[0] = 0;
+   marker[1] = 1;
+
+   H1_FECollection h1_fec(order, dim);
+   ND_FECollection nd_fec(order, dim);
+   RT_FECollection rt_fec(order - 1, dim);
+   L2_FECollection l2_fec(order - 1, dim);
+   FiniteElementSpace h1_fes(&mesh, &h1_fec);
+   FiniteElementSpace nd_fes(&mesh, &nd_fec);
+   FiniteElementSpace rt_fes(&mesh, &rt_fec);
+   FiniteElementSpace l2_fes(&mesh, &l2_fec);
+
+   ConstantCoefficient two(2.0);
+
+   // Compares the action and its transpose with full and partial assembly
+   auto check_mult = [&](FiniteElementSpace &trial_fes,
+                         FiniteElementSpace &test_fes,
+                         const std::function<void(MixedBilinearForm&)>
+                         &add_integs)
+   {
+      MixedBilinearForm blf_fa(&trial_fes, &test_fes);
+      add_integs(blf_fa);
+      blf_fa.Assemble();
+      blf_fa.Finalize();
+
+      MixedBilinearForm blf_pa(&trial_fes, &test_fes);
+      blf_pa.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+      add_integs(blf_pa);
+      blf_pa.Assemble();
+
+      Vector x(trial_fes.GetVSize());
+      Vector y_fa(test_fes.GetVSize()), y_pa(test_fes.GetVSize());
+      x.Randomize(1);
+      blf_fa.Mult(x, y_fa);
+      blf_pa.Mult(x, y_pa);
+      y_fa -= y_pa;
+      REQUIRE(y_fa.Normlinf() == MFEM_Approx(0.0));
+
+      Vector xt(test_fes.GetVSize());
+      Vector yt_fa(trial_fes.GetVSize()), yt_pa(trial_fes.GetVSize());
+      xt.Randomize(2);
+      blf_fa.MultTranspose(xt, yt_fa);
+      blf_pa.MultTranspose(xt, yt_pa);
+      yt_fa -= yt_pa;
+      REQUIRE(yt_fa.Normlinf() == MFEM_Approx(0.0));
+   };
+
+   // Each form has a marked integrator followed by an unmarked one, so that
+   // the restriction of the first is seen to leave the second in place
+   SECTION("H1 to ND, MixedVectorGradientIntegrator")
+   {
+      check_mult(h1_fes, nd_fes, [&](MixedBilinearForm &blf)
+      {
+         blf.AddDomainIntegrator(new MixedVectorGradientIntegrator, marker);
+         blf.AddDomainIntegrator(new MixedVectorGradientIntegrator(two));
+      });
+   }
+
+   SECTION("ND to RT, VectorFEMassIntegrator")
+   {
+      check_mult(nd_fes, rt_fes, [&](MixedBilinearForm &blf)
+      {
+         blf.AddDomainIntegrator(new VectorFEMassIntegrator, marker);
+         blf.AddDomainIntegrator(new VectorFEMassIntegrator(two));
+      });
+   }
+
+   SECTION("RT to L2, VectorFEDivergenceIntegrator")
+   {
+      check_mult(rt_fes, l2_fes, [&](MixedBilinearForm &blf)
+      {
+         blf.AddDomainIntegrator(new VectorFEDivergenceIntegrator, marker);
+         blf.AddDomainIntegrator(new VectorFEDivergenceIntegrator(two));
+      });
+   }
+
+   SECTION("RT to L2, diagonal of ADA^T")
+   {
+      // The partially assembled diagonal of ADA^T adds those of the
+      // integrators, so a single integrator is compared with the diagonal
+      // computed from the fully assembled matrix
+      MixedBilinearForm blf_fa(&rt_fes, &l2_fes);
+      blf_fa.AddDomainIntegrator(new VectorFEDivergenceIntegrator, marker);
+      blf_fa.Assemble();
+      blf_fa.Finalize();
+
+      MixedBilinearForm blf_pa(&rt_fes, &l2_fes);
+      blf_pa.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+      blf_pa.AddDomainIntegrator(new VectorFEDivergenceIntegrator, marker);
+      blf_pa.Assemble();
+
+      Vector D(rt_fes.GetVSize());
+      D.Randomize(3);
+
+      const SparseMatrix &A = blf_fa.SpMat();
+      const int *I = A.HostReadI();
+      const int *J = A.HostReadJ();
+      const real_t *V = A.HostReadData();
+      const real_t *d_D = D.HostRead();
+      Vector diag_fa(l2_fes.GetVSize());
+      real_t *d_diag_fa = diag_fa.HostWrite();
+      for (int r = 0; r < A.Height(); ++r)
+      {
+         d_diag_fa[r] = 0.0;
+         for (int k = I[r]; k < I[r + 1]; ++k)
+         {
+            d_diag_fa[r] += V[k] * V[k] * d_D[J[k]];
+         }
+      }
+
+      Vector diag_pa(l2_fes.GetVSize());
+      blf_pa.AssembleDiagonal_ADAt(D, diag_pa);
+      diag_fa -= diag_pa;
+      REQUIRE(diag_fa.Normlinf() == MFEM_Approx(0.0));
+   }
+}
+
 TEST_CASE("PA Boundary Mass", "[PartialAssembly], [GPU]")
 {
    const bool all_tests = launch_all_non_regression_tests;
