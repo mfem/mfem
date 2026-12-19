@@ -229,8 +229,9 @@ int main(int argc, char *argv[])
       samrai_time_integrator->getPatchHierarchy());
 
    // Create a field reconstructor for higher-order FE representations
-   Reconstructor reconstructor(
-      samrai_time_integrator->getPatchHierarchy()->getMPI().getCommunicator());
+   const real_t abs_tol = 0.0;
+   const real_t rel_tol = 1e-8;
+   Reconstructor reconstructor(abs_tol, rel_tol);
 
    // Transfer initial SAMRAI state (cell averages) to an MFEM grid function
    // (piecewise-constant representation)

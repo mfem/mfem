@@ -12,6 +12,7 @@ int main(int argc, char* argv[])
   int reconstruction_order = 3;
   bool smooth_profile = true;
   int refinement = 0;
+  bool schur_complement = true;
 
   // Parse command-line options.
   OptionsParser args(argc, argv);
@@ -21,6 +22,9 @@ int main(int argc, char* argv[])
     "Use smooth (or nonsmooth) profile.");
   args.AddOption(&refinement, "-r", "--refinement",
     "Number of uniform refinements to apply to 10x10 mesh.");
+  args.AddOption(&schur_complement, "-sc", "--schur-complement", "-m",
+    "--monolithic",
+    "Use Schur complement solver for constrained H1 reconstruction.");
   args.ParseCheck();
 
   std::function<real_t(const Vector&)> u;
@@ -111,7 +115,7 @@ int main(int argc, char* argv[])
   H1_FECollection fecollection_reconstruction(reconstruction_order, mesh.Dimension());
   ParFiniteElementSpace fespace_reconstruction(&mesh, &fecollection_reconstruction);
   ParGridFunction u_reconstruction(&fespace_reconstruction);
-  Reconstructor reconstructor(mesh.GetComm());
+  Reconstructor reconstructor;
   ParGridFunction error_average(&fespace_average);
 
   // unconstrained L2
@@ -144,7 +148,8 @@ int main(int argc, char* argv[])
 
   // constrained H1
   reconstructor.Reconstruct(u_average, u_reconstruction,
-    Reconstructor::CONSTRAINED_H1);
+    schur_complement ? Reconstructor::CONSTRAINED_H1_SCHUR_COMPLEMENT :
+                       Reconstructor::CONSTRAINED_H1_MONOLITHIC);
   if (streams[3].is_open())
   {
     streams[3].precision(8);
