@@ -646,13 +646,18 @@ public:
        During the iteration, the `norm` argument to
        IterativeSolverController::MonitorResidual() and
        IterativeSolverController::MonitorSolution() is the residual inner
-       product `(r, B r)`, where `r` is the residual and `B` is the
-       preconditioner (the identity if none is set). The final call made on
-       exit from the iteration loop receives the square root of the last inner
-       product, which is NaN if that inner product is negative. On early
-       returns before the loop, the final call receives the unrooted initial
-       inner product instead; this includes the case of a negative initial
-       inner product with an indefinite preconditioner. */
+       product `Dot(r, B r)` computed by IterativeSolver::Dot() using the
+       configured standard, MPI, or custom inner product, where `r` is the
+       residual and `B` is the preconditioner (the identity if none is set). The final call made on exit from the iteration loop receives the
+       square root of the last inner product, which is NaN if that inner
+       product is negative. On early returns before entering the loop (a
+       non-positive initial inner product, initial convergence, controller
+       convergence at iteration 0, or zero initial search-direction
+       curvature), the final call receives the unrooted initial inner product
+       instead. Early returns may invoke the controller twice at iteration 0:
+       the regular check followed by the final call. On early returns,
+       GetFinalNorm() returns sqrt(nom), except when the initial inner product
+       is negative, in which case it returns the unrooted negative value. */
    void Mult(const Vector &b, Vector &x) const override;
 };
 
