@@ -15,12 +15,30 @@
 namespace mfem
 {
 
+namespace
+{
+
+std::uint64_t HashGradientColumns(const int *columns, int size)
+{
+   std::uint64_t hash = 1469598103934665603ULL;
+   for (int i = 0; i < size; i++)
+   {
+      hash ^= static_cast<std::uint64_t>(
+                 static_cast<std::uint32_t>(columns[i]));
+      hash *= 1099511628211ULL;
+   }
+   return hash;
+}
+
+}
+
 void NonlinearForm::SetAssemblyLevel(AssemblyLevel assembly_level)
 {
    if (ext)
    {
       MFEM_ABORT("the assembly level has already been set!");
    }
+   ClearGradientScatterCache();
    assembly = assembly_level;
    switch (assembly)
    {
@@ -436,6 +454,191 @@ void NonlinearForm::Mult(const Vector &x, Vector &y) const
    // In parallel, the result is in 'py' which is an alias for 'aux2'.
 }
 
+void NonlinearForm::ClearGradientScatterCache() const
+{
+   domain_scatter_maps.clear();
+   bdr_scatter_maps.clear();
+   face_scatter_maps.clear();
+   bdr_face_scatter_maps.clear();
+   domain_scatter_positions.clear();
+   bdr_scatter_positions.clear();
+   face_scatter_positions.clear();
+   bdr_face_scatter_positions.clear();
+   gradient_scatter_ready = false;
+   grad_scatter_I = NULL;
+   grad_scatter_J = NULL;
+   grad_scatter_height = 0;
+   grad_scatter_width = 0;
+   grad_scatter_nnz = 0;
+   grad_scatter_J_hash = 0;
+}
+
+bool NonlinearForm::BuildGradientScatterMap(const Array<int> &vdofs,
+                                            GradientScatterMap &map,
+                                            std::vector<int> &positions) const
+{
+   map.ndofs = 0;
+   map.offset = static_cast<int>(positions.size());
+   const int n = vdofs.Size();
+   if (n == 0) { return true; }
+   if (grad_scatter_I == NULL || grad_scatter_J == NULL) { return false; }
+
+   const std::size_t offset = positions.size();
+   positions.resize(offset + static_cast<std::size_t>(n) * n);
+   for (int j = 0; j < n; j++)
+   {
+      int col = vdofs[j];
+      int col_sign = 1;
+      if (col < 0) { col = -1 - col; col_sign = -1; }
+      if (col < 0 || col >= grad_scatter_width)
+      {
+         positions.resize(offset);
+         return false;
+      }
+      for (int i = 0; i < n; i++)
+      {
+         int row = vdofs[i];
+         int row_sign = col_sign;
+         if (row < 0) { row = -1 - row; row_sign = -row_sign; }
+         if (row < 0 || row >= grad_scatter_height)
+         {
+            positions.resize(offset);
+            return false;
+         }
+         const int begin = grad_scatter_I[row];
+         const int end = grad_scatter_I[row + 1];
+         int pos = -1;
+         for (int k = begin; k < end; k++)
+         {
+            if (grad_scatter_J[k] == col) { pos = k; break; }
+         }
+         if (pos < 0)
+         {
+            positions.resize(offset);
+            return false;
+         }
+         positions[offset + static_cast<std::size_t>(j) * n + i] =
+            (row_sign > 0) ? pos : -pos - 1;
+      }
+   }
+   map.ndofs = n;
+   return true;
+}
+
+bool NonlinearForm::PrepareGradientScatterCache() const
+{
+   if (!gradient_scatter_enabled || Grad == NULL || !Grad->Finalized())
+   {
+      return false;
+   }
+
+   const int *I = Grad->HostReadI();
+   const int *J = Grad->HostReadJ();
+   const int height_ = Grad->Height();
+   const int width_ = Grad->Width();
+   const int nnz = Grad->NumNonZeroElems();
+
+   if (gradient_scatter_ready &&
+       I == grad_scatter_I && J == grad_scatter_J &&
+       height_ == grad_scatter_height && width_ == grad_scatter_width &&
+       nnz == grad_scatter_nnz &&
+       HashGradientColumns(J, nnz) == grad_scatter_J_hash)
+   {
+      return true;
+   }
+
+   ClearGradientScatterCache();
+   grad_scatter_I = I;
+   grad_scatter_J = J;
+   grad_scatter_height = height_;
+   grad_scatter_width = width_;
+   grad_scatter_nnz = nnz;
+   grad_scatter_J_hash = HashGradientColumns(J, nnz);
+
+   Mesh *mesh = fes->GetMesh();
+   Array<int> vdofs, vdofs2;
+   DofTransformation doftrans;
+
+   if (dnfi.Size())
+   {
+      domain_scatter_maps.resize(fes->GetNE());
+      for (int i = 0; i < fes->GetNE(); i++)
+      {
+         fes->GetElementVDofs(i, vdofs, doftrans);
+         BuildGradientScatterMap(vdofs, domain_scatter_maps[i],
+                                 domain_scatter_positions);
+      }
+   }
+   if (bnfi.Size())
+   {
+      bdr_scatter_maps.resize(fes->GetNBE());
+      for (int i = 0; i < fes->GetNBE(); i++)
+      {
+         fes->GetBdrElementVDofs(i, vdofs, doftrans);
+         BuildGradientScatterMap(vdofs, bdr_scatter_maps[i],
+                                 bdr_scatter_positions);
+      }
+   }
+   if (fnfi.Size())
+   {
+      face_scatter_maps.resize(mesh->GetNumFaces());
+      for (int i = 0; i < mesh->GetNumFaces(); i++)
+      {
+         FaceElementTransformations *tr =
+            mesh->GetInteriorFaceTransformations(i);
+         if (tr == NULL) { continue; }
+         fes->GetElementVDofs(tr->Elem1No, vdofs);
+         fes->GetElementVDofs(tr->Elem2No, vdofs2);
+         vdofs.Append(vdofs2);
+         BuildGradientScatterMap(vdofs, face_scatter_maps[i],
+                                 face_scatter_positions);
+      }
+   }
+   if (bfnfi.Size())
+   {
+      bdr_face_scatter_maps.resize(fes->GetNBE());
+      for (int i = 0; i < fes->GetNBE(); i++)
+      {
+         FaceElementTransformations *tr = mesh->GetBdrFaceTransformations(i);
+         if (tr == NULL) { continue; }
+         fes->GetElementVDofs(tr->Elem1No, vdofs);
+         BuildGradientScatterMap(vdofs, bdr_face_scatter_maps[i],
+                                 bdr_face_scatter_positions);
+      }
+   }
+   gradient_scatter_ready = true;
+   return true;
+}
+
+void NonlinearForm::AddGradientSubMatrix(const GradientScatterMap &map,
+                                         const std::vector<int> &positions,
+                                         const Array<int> &vdofs,
+                                         const DenseMatrix &elmat,
+                                         real_t *data, int skip_zeros) const
+{
+   if (map.ndofs == vdofs.Size() && map.ndofs > 0 && data != NULL)
+   {
+      const int n = map.ndofs;
+      const int *map_positions = positions.data() + map.offset;
+      const real_t *values = elmat.Data();
+      for (int j = 0; j < n; j++)
+      {
+         const int offset = j * n;
+         for (int i = 0; i < n; i++)
+         {
+            const int pos = map_positions[offset + i];
+            const real_t value = values[offset + i];
+            if (pos >= 0) { data[pos] += value; }
+            else { data[-pos - 1] -= value; }
+         }
+      }
+   }
+   else
+   {
+      Grad->AddSubMatrix(vdofs, vdofs, elmat, skip_zeros);
+   }
+}
+
 Operator &NonlinearForm::GetGradient(const Vector &x, bool finalize) const
 {
    if (ext)
@@ -467,6 +670,9 @@ Operator &NonlinearForm::GetGradient(const Vector &x, bool finalize) const
    {
       *Grad = 0.0;
    }
+
+   const bool use_scatter_cache = PrepareGradientScatterCache();
+   real_t *grad_data = use_scatter_cache ? Grad->HostReadWriteData() : NULL;
 
    if (dnfi.Size())
    {
@@ -509,7 +715,16 @@ Operator &NonlinearForm::GetGradient(const Vector &x, bool finalize) const
 
             dnfi[k]->AssembleElementGrad(*fe, *T, el_x, elmat);
             doftrans.TransformDual(elmat);
-            Grad->AddSubMatrix(vdofs, vdofs, elmat, skip_zeros);
+            if (use_scatter_cache)
+            {
+               AddGradientSubMatrix(domain_scatter_maps[i],
+                                    domain_scatter_positions, vdofs, elmat,
+                                    grad_data, skip_zeros);
+            }
+            else
+            {
+               Grad->AddSubMatrix(vdofs, vdofs, elmat, skip_zeros);
+            }
             // Grad->AddSubMatrix(vdofs, vdofs, elmat, 1);
          }
       }
@@ -556,7 +771,16 @@ Operator &NonlinearForm::GetGradient(const Vector &x, bool finalize) const
 
             bnfi[k]->AssembleElementGrad(*fe, *T, el_x, elmat);
             doftrans.TransformDual(elmat);
-            Grad->AddSubMatrix(vdofs, vdofs, elmat, skip_zeros);
+            if (use_scatter_cache)
+            {
+               AddGradientSubMatrix(bdr_scatter_maps[i],
+                                    bdr_scatter_positions, vdofs, elmat,
+                                    grad_data, skip_zeros);
+            }
+            else
+            {
+               Grad->AddSubMatrix(vdofs, vdofs, elmat, skip_zeros);
+            }
          }
       }
    }
@@ -584,7 +808,16 @@ Operator &NonlinearForm::GetGradient(const Vector &x, bool finalize) const
             for (int k = 0; k < fnfi.Size(); k++)
             {
                fnfi[k]->AssembleFaceGrad(*fe1, *fe2, *tr, el_x, elmat);
-               Grad->AddSubMatrix(vdofs, vdofs, elmat, skip_zeros);
+               if (use_scatter_cache)
+               {
+                  AddGradientSubMatrix(face_scatter_maps[i],
+                                       face_scatter_positions, vdofs, elmat,
+                                       grad_data, skip_zeros);
+               }
+               else
+               {
+                  Grad->AddSubMatrix(vdofs, vdofs, elmat, skip_zeros);
+               }
             }
          }
       }
@@ -638,7 +871,16 @@ Operator &NonlinearForm::GetGradient(const Vector &x, bool finalize) const
                    (*bfnfi_marker[k])[bdr_attr-1] == 0) { continue; }
 
                bfnfi[k]->AssembleFaceGrad(*fe1, *fe2, *tr, el_x, elmat);
-               Grad->AddSubMatrix(vdofs, vdofs, elmat, skip_zeros);
+               if (use_scatter_cache)
+               {
+                  AddGradientSubMatrix(bdr_face_scatter_maps[i],
+                                       bdr_face_scatter_positions, vdofs, elmat,
+                                       grad_data, skip_zeros);
+               }
+               else
+               {
+                  Grad->AddSubMatrix(vdofs, vdofs, elmat, skip_zeros);
+               }
             }
          }
       }
@@ -676,6 +918,7 @@ void NonlinearForm::Update()
    height = width = fes->GetTrueVSize();
    delete cGrad; cGrad = NULL;
    delete Grad; Grad = NULL;
+   ClearGradientScatterCache();
    hGrad.Clear();
    ess_tdof_list.SetSize(0); // essential b.c. will need to be set again
    sequence = fes->GetSequence();

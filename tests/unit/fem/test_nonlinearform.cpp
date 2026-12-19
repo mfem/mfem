@@ -14,6 +14,25 @@
 
 using namespace mfem;
 
+class DummyFaceGradientIntegrator : public NonlinearFormIntegrator
+{
+public:
+   void AssembleFaceGrad(const FiniteElement &, const FiniteElement &,
+                         FaceElementTransformations &, const Vector &elfun,
+                         DenseMatrix &elmat) override
+   {
+      const int n = elfun.Size();
+      elmat.SetSize(n);
+      for (int j = 0; j < n; j++)
+      {
+         for (int i = 0; i < n; i++)
+         {
+            elmat(i,j) = 0.01 * ((i + 2*j + 1) % 7 - 3);
+         }
+      }
+   }
+};
+
 TEST_CASE("NonlinearForm Boundary Integrator", "[NonlinearForm]")
 {
    // See problem description in ex27.
@@ -95,4 +114,123 @@ TEST_CASE("NonlinearForm Boundary Integrator", "[NonlinearForm]")
 
    u2 -= u1;
    REQUIRE(u2.Norml2() == MFEM_Approx(0.0, 1e-5));
+}
+
+TEST_CASE("NonlinearForm gradient assembly cache", "[NonlinearForm]")
+{
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   H1_FECollection fec(1, mesh.Dimension());
+   FiniteElementSpace fespace(&mesh, &fec);
+   Vector x(fespace.GetTrueVSize());
+   x = 1.0;
+
+   Array<int> bdr_marker(mesh.bdr_attributes.Max());
+   bdr_marker = 1;
+
+   auto make_form = [&]()
+   {
+      NonlinearForm *form = new NonlinearForm(&fespace);
+      form->AddDomainIntegrator(new DiffusionIntegrator);
+      form->AddBoundaryIntegrator(new MassIntegrator, bdr_marker);
+      return form;
+   };
+
+   NonlinearForm *reference = make_form();
+   SparseMatrix &reference_grad =
+      dynamic_cast<SparseMatrix&>(reference->GetGradient(x));
+   SparseMatrix expected(reference_grad);
+
+   NonlinearForm *cached = make_form();
+   cached->EnableGradientAssemblyCache();
+   REQUIRE(cached->GradientAssemblyCacheIsEnabled());
+
+   SparseMatrix &first =
+      dynamic_cast<SparseMatrix&>(cached->GetGradient(x));
+   REQUIRE(first.Height() == expected.Height());
+   REQUIRE(first.Width() == expected.Width());
+   REQUIRE(first.NumNonZeroElems() == expected.NumNonZeroElems());
+   for (int i = 0; i < first.Height() + 1; i++)
+   {
+      REQUIRE(first.GetI()[i] == expected.GetI()[i]);
+   }
+   for (int i = 0; i < first.NumNonZeroElems(); i++)
+   {
+      REQUIRE(first.GetJ()[i] == expected.GetJ()[i]);
+      REQUIRE(first.GetData()[i] == MFEM_Approx(expected.GetData()[i]));
+   }
+
+   SparseMatrix &second =
+      dynamic_cast<SparseMatrix&>(cached->GetGradient(x));
+   REQUIRE(second.Height() == expected.Height());
+   REQUIRE(second.Width() == expected.Width());
+   REQUIRE(second.NumNonZeroElems() == expected.NumNonZeroElems());
+   for (int i = 0; i < second.Height() + 1; i++)
+   {
+      REQUIRE(second.GetI()[i] == expected.GetI()[i]);
+   }
+   for (int i = 0; i < second.NumNonZeroElems(); i++)
+   {
+      REQUIRE(second.GetJ()[i] == expected.GetJ()[i]);
+      REQUIRE(second.GetData()[i] == MFEM_Approx(expected.GetData()[i]));
+   }
+
+   cached->EnableGradientAssemblyCache(false);
+   REQUIRE(!cached->GradientAssemblyCacheIsEnabled());
+   SparseMatrix &disabled =
+      dynamic_cast<SparseMatrix&>(cached->GetGradient(x));
+   for (int i = 0; i < disabled.NumNonZeroElems(); i++)
+   {
+      REQUIRE(disabled.GetJ()[i] == expected.GetJ()[i]);
+      REQUIRE(disabled.GetData()[i] == MFEM_Approx(expected.GetData()[i]));
+   }
+
+   delete reference;
+   delete cached;
+}
+
+TEST_CASE("NonlinearForm face gradient assembly cache", "[NonlinearForm]")
+{
+   Mesh mesh = Mesh::MakeCartesian2D(3, 2, Element::QUADRILATERAL);
+   H1_FECollection fec(1, mesh.Dimension());
+   FiniteElementSpace fespace(&mesh, &fec);
+   Vector x(fespace.GetTrueVSize());
+   x = 1.0;
+
+   Array<int> bdr_marker(mesh.bdr_attributes.Max());
+   bdr_marker = 1;
+
+   auto make_form = [&]()
+   {
+      NonlinearForm *form = new NonlinearForm(&fespace);
+      form->AddInteriorFaceIntegrator(new DummyFaceGradientIntegrator);
+      form->AddBdrFaceIntegrator(new DummyFaceGradientIntegrator, bdr_marker);
+      return form;
+   };
+
+   NonlinearForm *reference = make_form();
+   SparseMatrix &reference_grad =
+      dynamic_cast<SparseMatrix&>(reference->GetGradient(x));
+   SparseMatrix expected(reference_grad);
+
+   NonlinearForm *cached = make_form();
+   cached->EnableGradientAssemblyCache();
+   for (int call = 0; call < 2; call++)
+   {
+      SparseMatrix &grad = dynamic_cast<SparseMatrix&>(cached->GetGradient(x));
+      REQUIRE(grad.Height() == expected.Height());
+      REQUIRE(grad.Width() == expected.Width());
+      REQUIRE(grad.NumNonZeroElems() == expected.NumNonZeroElems());
+      for (int i = 0; i < grad.Height() + 1; i++)
+      {
+         REQUIRE(grad.GetI()[i] == expected.GetI()[i]);
+      }
+      for (int i = 0; i < grad.NumNonZeroElems(); i++)
+      {
+         REQUIRE(grad.GetJ()[i] == expected.GetJ()[i]);
+         REQUIRE(grad.GetData()[i] == MFEM_Approx(expected.GetData()[i]));
+      }
+   }
+
+   delete reference;
+   delete cached;
 }
