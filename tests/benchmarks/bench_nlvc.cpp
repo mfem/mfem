@@ -21,12 +21,6 @@
 
 using namespace mfem;
 
-#if defined(MFEM_USE_CUDA_OR_HIP_LANG)
-constexpr bool mfem_use_gpu = true;
-#else
-constexpr bool mfem_use_gpu = false;
-#endif
-
 // Custom benchmark arguments generator ///////////////////////////////////////
 static void CustomArguments(bmi::Benchmark *b) noexcept
 {
@@ -141,42 +135,42 @@ struct VectorConvectionNLFBenchmark
    void Setup()
    {
       nlfi->AssembleGradPA(xe, fes);
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       mdofs += this->MDofs();
    }
 
    void AddMult()
    {
       nlf.AddMult(x, y_pa);
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       mdofs += this->MDofs();
    }
 
    void AddMultPA()
    {
       nlfi->AddMultPA(xe, ye);
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       mdofs += this->MDofs();
    }
 
    void AddMultGrad()
    {
       grad->Mult(dx, y_pa);
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       mdofs += this->MDofs();
    }
 
    void AddMultGradPA()
    {
       nlfi->AddMultGradPA(dxe, ye);
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       mdofs += this->MDofs();
    }
 
    void AssembleGradDiagonal()
    {
-      grad->AssembleDiagonal(ye);
-      MFEM_DEVICE_SYNC;
+      grad->AssembleDiagonal(y_pa);
+      Device::DeviceSync();
       mdofs += this->MDofs();
    }
 

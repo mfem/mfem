@@ -32,11 +32,7 @@
 // Custom benchmark arguments generator
 static void CustomArguments(bmi::Benchmark *b) noexcept
 {
-#if defined(MFEM_USE_CUDA_OR_HIP_LANG)
-   constexpr int MAX_NDOFS = 16 * 1024 * 1024;
-#else
-   constexpr int MAX_NDOFS = 16 * 1024 * 8;
-#endif
+   constexpr int MAX_NDOFS = 16 * 1024 * (mfem_use_gpu ? 1024 : 8);
 
    const auto orders = { 7, 6, 5, 4, 3, 2, 1 };
 
@@ -248,7 +244,7 @@ struct BP : public BakeOff<BFI, VDIM, GLL, SIMPLICES>
    void benchmark() override
    {
       cg.Mult(B, X);
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       mdofs += this->MDofs() * cg.GetNumIterations();
    }
 };
@@ -291,7 +287,7 @@ struct BK : public BakeOff<BFI, VDIM, GLL, SIMPLICES>
    void benchmark() override
    {
       bfi->AddMultPA(xe, ye);
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       mdofs += this->MDofs();
    }
 };
