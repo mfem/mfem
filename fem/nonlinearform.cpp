@@ -12,22 +12,18 @@
 #include "fem.hpp"
 #include "../general/forall.hpp"
 
+#include <cstring>
+
 namespace mfem
 {
 
 namespace
 {
 
-std::uint64_t HashGradientColumns(const int *columns, int size)
+template <typename T>
+void ReleaseVector(std::vector<T> &v)
 {
-   std::uint64_t hash = 1469598103934665603ULL;
-   for (int i = 0; i < size; i++)
-   {
-      hash ^= static_cast<std::uint64_t>(
-                 static_cast<std::uint32_t>(columns[i]));
-      hash *= 1099511628211ULL;
-   }
-   return hash;
+   std::vector<T>().swap(v);
 }
 
 }
@@ -456,21 +452,20 @@ void NonlinearForm::Mult(const Vector &x, Vector &y) const
 
 void NonlinearForm::ClearGradientScatterCache() const
 {
-   domain_scatter_maps.clear();
-   bdr_scatter_maps.clear();
-   face_scatter_maps.clear();
-   bdr_face_scatter_maps.clear();
-   domain_scatter_positions.clear();
-   bdr_scatter_positions.clear();
-   face_scatter_positions.clear();
-   bdr_face_scatter_positions.clear();
+   ReleaseVector(domain_scatter_maps);
+   ReleaseVector(bdr_scatter_maps);
+   ReleaseVector(face_scatter_maps);
+   ReleaseVector(bdr_face_scatter_maps);
+   ReleaseVector(domain_scatter_positions);
+   ReleaseVector(bdr_scatter_positions);
+   ReleaseVector(face_scatter_positions);
+   ReleaseVector(bdr_face_scatter_positions);
+   ReleaseVector(grad_scatter_I);
+   ReleaseVector(grad_scatter_J);
    gradient_scatter_ready = false;
-   grad_scatter_I = NULL;
-   grad_scatter_J = NULL;
    grad_scatter_height = 0;
    grad_scatter_width = 0;
    grad_scatter_nnz = 0;
-   grad_scatter_J_hash = 0;
 }
 
 bool NonlinearForm::BuildGradientScatterMap(const Array<int> &vdofs,
@@ -478,13 +473,13 @@ bool NonlinearForm::BuildGradientScatterMap(const Array<int> &vdofs,
                                             std::vector<int> &positions) const
 {
    map.ndofs = 0;
-   map.offset = static_cast<int>(positions.size());
+   map.offset = positions.size();
    const int n = vdofs.Size();
    if (n == 0) { return true; }
-   if (grad_scatter_I == NULL || grad_scatter_J == NULL) { return false; }
 
    const std::size_t offset = positions.size();
-   positions.resize(offset + static_cast<std::size_t>(n) * n);
+   positions.resize(offset + static_cast<std::size_t>(n) *
+                    static_cast<std::size_t>(n));
    for (int j = 0; j < n; j++)
    {
       int col = vdofs[j];
@@ -517,8 +512,9 @@ bool NonlinearForm::BuildGradientScatterMap(const Array<int> &vdofs,
             positions.resize(offset);
             return false;
          }
-         positions[offset + static_cast<std::size_t>(j) * n + i] =
-            (row_sign > 0) ? pos : -pos - 1;
+         positions[offset + static_cast<std::size_t>(j) *
+                          static_cast<std::size_t>(n) + i] =
+                      (row_sign > 0) ? pos : -pos - 1;
       }
    }
    map.ndofs = n;
@@ -539,21 +535,25 @@ bool NonlinearForm::PrepareGradientScatterCache() const
    const int nnz = Grad->NumNonZeroElems();
 
    if (gradient_scatter_ready &&
-       I == grad_scatter_I && J == grad_scatter_J &&
        height_ == grad_scatter_height && width_ == grad_scatter_width &&
        nnz == grad_scatter_nnz &&
-       HashGradientColumns(J, nnz) == grad_scatter_J_hash)
+       grad_scatter_I.size() == static_cast<std::size_t>(height_ + 1) &&
+       grad_scatter_J.size() == static_cast<std::size_t>(nnz) &&
+       std::memcmp(I, grad_scatter_I.data(),
+                   static_cast<std::size_t>(height_ + 1) * sizeof(int)) == 0 &&
+       (nnz == 0 ||
+        std::memcmp(J, grad_scatter_J.data(),
+                    static_cast<std::size_t>(nnz) * sizeof(int)) == 0))
    {
       return true;
    }
 
    ClearGradientScatterCache();
-   grad_scatter_I = I;
-   grad_scatter_J = J;
+   grad_scatter_I.assign(I, I + height_ + 1);
+   grad_scatter_J.assign(J, J + nnz);
    grad_scatter_height = height_;
    grad_scatter_width = width_;
    grad_scatter_nnz = nnz;
-   grad_scatter_J_hash = HashGradientColumns(J, nnz);
 
    Mesh *mesh = fes->GetMesh();
    Array<int> vdofs, vdofs2;
@@ -616,14 +616,17 @@ void NonlinearForm::AddGradientSubMatrix(const GradientScatterMap &map,
                                          const DenseMatrix &elmat,
                                          real_t *data, int skip_zeros) const
 {
-   if (map.ndofs == vdofs.Size() && map.ndofs > 0 && data != NULL)
+   if (map.ndofs == vdofs.Size() &&
+       elmat.Height() == map.ndofs && elmat.Width() == map.ndofs &&
+       map.ndofs > 0 && data != NULL)
    {
       const int n = map.ndofs;
       const int *map_positions = positions.data() + map.offset;
       const real_t *values = elmat.Data();
       for (int j = 0; j < n; j++)
       {
-         const int offset = j * n;
+         const std::size_t offset =
+            static_cast<std::size_t>(j) * static_cast<std::size_t>(n);
          for (int i = 0; i < n; i++)
          {
             const int pos = map_positions[offset + i];

@@ -18,7 +18,7 @@
 #include "bilinearform.hpp"
 #include "gridfunc.hpp"
 
-#include <cstdint>
+#include <cstddef>
 #include <vector>
 
 namespace mfem
@@ -81,7 +81,7 @@ protected:
       /// Number of rows and columns in the dense submatrix; zero means no map.
       int ndofs = 0;
       /// Offset of this map's positions in the corresponding flat array.
-      int offset = 0;
+      std::size_t offset = 0;
    };
 
    /// Whether the gradient scatter cache is enabled.
@@ -108,13 +108,12 @@ protected:
 
    /// True when the scatter maps match the current #Grad layout.
    mutable bool gradient_scatter_ready = false;
-   /// Cached #Grad layout metadata used to detect structure changes.
-   mutable const int *grad_scatter_I = nullptr;
-   mutable const int *grad_scatter_J = nullptr;
+   /// Cached #Grad CSR row and column arrays used to validate the layout.
+   mutable std::vector<int> grad_scatter_I;
+   mutable std::vector<int> grad_scatter_J;
    mutable int grad_scatter_height = 0;
    mutable int grad_scatter_width = 0;
    mutable int grad_scatter_nnz = 0;
-   mutable std::uint64_t grad_scatter_J_hash = 0;
 
    bool Serial() const { return (!P || cP); }
    const Vector &Prolongate(const Vector &x) const;
@@ -183,12 +182,20 @@ public:
        and boundary submatrix. Subsequent calls reuse those positions instead
        of searching for the entries with SparseMatrix::AddSubMatrix(). The
        cache is only used with AssemblyLevel::LEGACY and is invalidated by
-       Update(), by changes to the integrators, and when the gradient sparsity
+       Update(), SetAssemblyLevel(), changes to the integrators (including
+       access through GetDNFI() or GetBNFI()), and when the gradient sparsity
        pattern changes.
 
-       The cache stores one integer per entry of each element submatrix, so its
-       memory use is roughly sum_e ndofs_e^2 * sizeof(int). It is disabled by
-       default.
+       The cache stores one signed integer per entry of every domain, boundary,
+       interior-face, and boundary-face submatrix, plus copies of the CSR row
+       and column arrays used to validate the layout and small per-submatrix
+       map metadata. Its memory use is roughly
+       (sum_e ndofs_e^2 + sum_b ndofs_b^2 + sum_f (ndofs_f1 + ndofs_f2)^2 +
+       sum_bf ndofs_bf^2 + nnz + Height()) * sizeof(int).
+       It is disabled by default.
+
+       @note The cached maps are updated lazily by GetGradient(), so concurrent
+       calls to GetGradient() on the same NonlinearForm are not thread-safe.
 
        @param enable If true, enable the cache; if false, disable it and release
        any cached maps. */
@@ -221,7 +228,11 @@ public:
    }
 
    /// Access all integrators added with AddDomainIntegrator().
-   Array<NonlinearFormIntegrator*> *GetDNFI() { return &dnfi; }
+   Array<NonlinearFormIntegrator*> *GetDNFI()
+   {
+      ClearGradientScatterCache();
+      return &dnfi;
+   }
    const Array<NonlinearFormIntegrator*> *GetDNFI() const { return &dnfi; }
 
    /// Adds new Boundary Integrator.
@@ -238,7 +249,11 @@ public:
    }
 
    /// Access all integrators added with AddBoundaryIntegrator().
-   Array<NonlinearFormIntegrator*> *GetBNFI() { return &bnfi; }
+   Array<NonlinearFormIntegrator*> *GetBNFI()
+   {
+      ClearGradientScatterCache();
+      return &bnfi;
+   }
    const Array<NonlinearFormIntegrator*> *GetBNFI() const { return &bnfi; }
 
    /// Adds new Interior Face Integrator.
