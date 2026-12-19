@@ -360,6 +360,103 @@ TEST_CASE("SparseMatrix Threshold", "[SparseMatrix]")
       REQUIRE(B.NumNonZeroElems() == nnz);
       REQUIRE(std::equal(J.begin(), J.end(), B.GetJ()));
       REQUIRE(std::equal(data.begin(), data.end(), B.GetData()));
+
+      int *I_sorted = new int[3] {0, 2, 4};
+      int *J_sorted = new int[4] {0, 1, 0, 1};
+      real_t *D_sorted = new real_t[4] {1.0, 2.0, 3.0, 4.0};
+      SparseMatrix sorted(I_sorted, J_sorted, D_sorted, 2, 2,
+                          true, true, false);
+      sorted.Threshold(0.0);
+      REQUIRE(sorted.ColumnsAreSorted());
+
+      int *I_unsorted = new int[3] {0, 2, 4};
+      int *J_unsorted = new int[4] {1, 0, 1, 0};
+      real_t *D_unsorted = new real_t[4] {1.0, 2.0, 3.0, 4.0};
+      SparseMatrix unsorted(I_unsorted, J_unsorted, D_unsorted, 2, 2,
+                            true, true, true);
+      unsorted.Threshold(0.0);
+      REQUIRE(!unsorted.ColumnsAreSorted());
+   }
+
+   SECTION("No-op threshold on non-owned storage")
+   {
+      int *I_sorted = new int[3] {0, 2, 4};
+      int *J_sorted = new int[4] {0, 1, 0, 1};
+      real_t *D_sorted = new real_t[4] {1.0, 2.0, 3.0, 4.0};
+      {
+         SparseMatrix sorted(I_sorted, J_sorted, D_sorted, 2, 2,
+                             false, false, false);
+         sorted.Threshold(0.0);
+         REQUIRE(sorted.ColumnsAreSorted());
+         REQUIRE(sorted.GetJ() == J_sorted);
+         REQUIRE(sorted.GetData() == D_sorted);
+      }
+      delete[] I_sorted;
+      delete[] J_sorted;
+      delete[] D_sorted;
+
+      int *I_unsorted = new int[3] {0, 2, 4};
+      int *J_unsorted = new int[4] {1, 0, 1, 0};
+      real_t *D_unsorted = new real_t[4] {1.0, 2.0, 3.0, 4.0};
+      {
+         SparseMatrix unsorted(I_unsorted, J_unsorted, D_unsorted, 2, 2,
+                               false, false, true);
+         unsorted.Threshold(0.0);
+         REQUIRE(!unsorted.ColumnsAreSorted());
+         REQUIRE(unsorted.GetJ() == J_unsorted);
+         REQUIRE(unsorted.GetData() == D_unsorted);
+      }
+      delete[] I_unsorted;
+      delete[] J_unsorted;
+      delete[] D_unsorted;
+   }
+
+   SECTION("No-op fix empty rows")
+   {
+      SparseMatrix B(2, 2);
+      B.Set(0, 0, 1.0);
+      B.Set(0, 1, -2.0);
+      B.Set(1, 0, 3.0);
+      B.Set(1, 1, 4.0);
+      B.Finalize();
+      const int nnz = B.NumNonZeroElems();
+      const int *J = B.GetJ();
+      const real_t *data = B.GetData();
+      B.Threshold(0.0, true);
+      REQUIRE(B.NumNonZeroElems() == nnz);
+      REQUIRE(B.GetJ() == J);
+      REQUIRE(B.GetData() == data);
+      bool sorted = true;
+      for (int row = 0; row < B.Height(); row++)
+      {
+         for (int j = B.GetI()[row] + 1; j < B.GetI()[row+1]; j++)
+         {
+            if (B.GetJ()[j-1] > B.GetJ()[j]) { sorted = false; }
+         }
+      }
+      REQUIRE(B.ColumnsAreSorted() == sorted);
+   }
+
+   SECTION("Threshold after SpMV")
+   {
+      SparseMatrix B(A);
+      Vector x(B.Width()), y(B.Height());
+      x = 1.0;
+      B.Mult(x, y);
+      REQUIRE(B.GetMemoryI().UseDevice());
+      REQUIRE(B.GetMemoryJ().UseDevice());
+      REQUIRE(B.GetMemoryData().UseDevice());
+      B.Threshold(0.0);
+      REQUIRE(B.NumNonZeroElems() == 4);
+      REQUIRE(row_entries(B, 0) ==
+      std::vector<std::pair<int, real_t>> {{0, 1.0}, {2, 2.0}});
+      REQUIRE(row_entries(B, 1).empty());
+      REQUIRE(row_entries(B, 2).empty());
+      REQUIRE(row_entries(B, 3) ==
+      std::vector<std::pair<int, real_t>> {{1, 0.001}, {3, -3.0}});
+      REQUIRE(B.GetMemoryI().UseDevice());
+      REQUIRE(B.GetMemoryJ().UseDevice());
+      REQUIRE(B.GetMemoryData().UseDevice());
    }
 
    SECTION("Negative tolerance and rectangular matrix")

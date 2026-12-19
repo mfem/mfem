@@ -1326,24 +1326,28 @@ void SparseMatrix::Threshold(real_t tol, bool fix_empty_rows)
    // On host-only matrices with standard owned storage, compact the CSR arrays
    // in place. This avoids allocating and copying the entire column/value
    // arrays when only a few entries are removed.
-   if (!fix_empty_rows &&
-       I.GetHostMemoryType() == MemoryType::HOST && I.OwnsHostPtr() &&
-       !I.UseDevice() &&
-       J.GetHostMemoryType() == MemoryType::HOST && J.OwnsHostPtr() &&
-       !J.UseDevice() &&
-       A.GetHostMemoryType() == MemoryType::HOST && A.OwnsHostPtr() &&
-       !A.UseDevice())
+   const bool host_only =
+      I.GetHostMemoryType() == MemoryType::HOST && I.OwnsHostPtr() &&
+      I.HostIsValid() && !I.DeviceIsValid() &&
+      J.GetHostMemoryType() == MemoryType::HOST && J.OwnsHostPtr() &&
+      J.HostIsValid() && !J.DeviceIsValid() &&
+      A.GetHostMemoryType() == MemoryType::HOST && A.OwnsHostPtr() &&
+      A.HostIsValid() && !A.DeviceIsValid();
+   if (!fix_empty_rows && host_only)
    {
+      const bool use_device_I = I.UseDevice();
+      const bool use_device_J = J.UseDevice();
+      const bool use_device_A = A.UseDevice();
       int *ip = I.ReadWrite(MemoryClass::HOST, height+1);
       int *jp = J.ReadWrite(MemoryClass::HOST, J.Capacity());
       real_t *ap = A.ReadWrite(MemoryClass::HOST, A.Capacity());
       int nz = 0;
       bool sorted = true;
       int old_begin = ip[0];
+      ip[0] = 0;
       for (int row = 0; row < height; row++)
       {
          const int old_end = ip[row+1];
-         const int row_start = nz;
          int lastCol = -1;
          for (int col = old_begin; col < old_end; col++)
          {
@@ -1361,23 +1365,28 @@ void SparseMatrix::Threshold(real_t tol, bool fix_empty_rows)
                nz++;
             }
          }
-         if (fix_empty_rows && nz == row_start)
-         {
-            jp[nz] = row;
-            ap[nz] = 0.0;
-            nz++;
-         }
          ip[row+1] = nz;
          old_begin = old_end;
       }
       isSorted = sorted;
-      I.SetHostPtrOwner(false);
-      J.SetHostPtrOwner(false);
-      A.SetHostPtrOwner(false);
+      // Move the arrays out before Destroy() clears the other matrix storage,
+      // then detach host ownership so they are not freed during cleanup.
+      Memory<int> oldI = std::move(I);
+      Memory<int> oldJ = std::move(J);
+      Memory<real_t> oldA = std::move(A);
+      oldI.SetHostPtrOwner(false);
+      oldJ.SetHostPtrOwner(false);
+      oldA.SetHostPtrOwner(false);
       Destroy();
-      I.Wrap(ip, height+1, true);
-      J.Wrap(jp, nz, true);
-      A.Wrap(ap, nz, true);
+      oldI.Delete();
+      oldJ.Delete();
+      oldA.Delete();
+      I.Wrap(ip, height+1, MemoryType::HOST, true);
+      J.Wrap(jp, nz, MemoryType::HOST, true);
+      A.Wrap(ap, nz, MemoryType::HOST, true);
+      I.UseDevice(use_device_I);
+      J.UseDevice(use_device_J);
+      A.UseDevice(use_device_A);
       return;
    }
 
@@ -1385,12 +1394,19 @@ void SparseMatrix::Threshold(real_t tol, bool fix_empty_rows)
    // matrix is already in the required state. This avoids a full copy and
    // reallocation for matrices with no entries below the threshold.
    bool changed = false;
+   bool sorted = true;
    for (int i = 0; i < height; i++)
    {
       int kept = 0;
+      int lastCol = -1;
       for (int j = I[i]; j < I[i+1]; j++)
       {
-         if (std::abs(A[j]) > atol) { kept++; }
+         if (std::abs(A[j]) > atol)
+         {
+            kept++;
+            if (lastCol > J[j]) { sorted = false; }
+            lastCol = J[j];
+         }
       }
       const int old_nnz = I[i+1] - I[i];
       if (kept != old_nnz || (fix_empty_rows && kept == 0))
@@ -1399,7 +1415,11 @@ void SparseMatrix::Threshold(real_t tol, bool fix_empty_rows)
          break;
       }
    }
-   if (!changed) { return; }
+   if (!changed)
+   {
+      isSorted = sorted;
+      return;
+   }
 
    real_t *newA;
    int *newI, *newJ;
@@ -1422,7 +1442,7 @@ void SparseMatrix::Threshold(real_t tol, bool fix_empty_rows)
 
    newJ = Memory<int>(nz);
    newA = Memory<real_t>(nz);
-   bool sorted = true;
+   sorted = true;
    for (i = 0, nz = 0; i < height; i++)
    {
       const int old_begin = I[i], old_end = I[i+1];
