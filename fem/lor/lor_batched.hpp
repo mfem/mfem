@@ -78,6 +78,11 @@ public:
    const Vector &GetLORVertexCoordinates() { return X_vert; }
 
    /// Specialized implementation of SparseIJToCSR for DG spaces.
+   ///
+   /// @note This is an internal kernel helper; AssemblyKernel must be called
+   /// first to populate @a sparse_ij. DG assembly does not use
+   /// @a sparse_mapping. Assemble() releases the assembly buffers, so this
+   /// method is only valid while they are populated.
    void SparseIJToCSR_DG(OperatorHandle &A) const;
 
 protected:
@@ -102,13 +107,17 @@ public:
 
    /// @brief Fill the I array of the sparse matrix @a A.
    ///
-   /// @note AssemblyKernel must be called first to populate @a sparse_mapping.
+   /// @note This is an internal kernel helper; AssemblyKernel must be called
+   /// first to populate @a sparse_mapping. Assemble() releases the assembly
+   /// buffers, so this method is only valid while they are populated.
    int FillI(SparseMatrix &A) const;
 
    /// @brief Fill the J and data arrays of the sparse matrix @a A.
    ///
-   /// @note AssemblyKernel must be called first to populate @a sparse_mapping
-   /// and @a sparse_ij.
+   /// @note This is an internal kernel helper; AssemblyKernel must be called
+   /// first to populate @a sparse_mapping and @a sparse_ij. Assemble()
+   /// releases the assembly buffers, so this method is only valid while they
+   /// are populated.
    void FillJAndData(SparseMatrix &A) const;
 
 #ifdef MFEM_USE_MPI
