@@ -450,7 +450,7 @@ void MultABt(const int Aheight, const int Awidth, const int Bheight,
       TC *c = ABtdata;
       for (int j = 0; j < Bheight; j++)
       {
-         const real_t bjk = Bdata[j];
+         const TB bjk = Bdata[j];
          for (int i = 0; i < Aheight; i++)
          {
             c[i] += Adata[i] * bjk;
