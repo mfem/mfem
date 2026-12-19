@@ -2182,6 +2182,11 @@ protected:
     scalar coefficient, $u$ is in ($H^1$), and $v$ is a vector with components
     $v_i$ in ($H^1$) or ($L^2$).
 
+    On meshes whose space dimension is larger than their dimension, e.g. surface
+    meshes in 3D, $\nabla u$ is the tangential (surface) gradient and $v$ must
+    have as many components as the space dimension. Partial assembly requires
+    the space dimension to equal the mesh dimension.
+
     See also MixedVectorGradientIntegrator when $v$ is in $H(curl)$. */
 class GradientIntegrator : public BilinearFormIntegrator
 {
