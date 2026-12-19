@@ -6059,3 +6059,59 @@ TEST_CASE("Templated diffusion with a partial element batch",
    actual -= expected;
    REQUIRE(actual.Normlinf() <= tolerance);
 }
+
+TEST_CASE("Templated partial batch extraction", "[PartialAssembly]")
+{
+   Mesh mesh = Mesh::MakeCartesian2D(2, 1, Element::QUADRILATERAL);
+   H1_FECollection fec(1, 2);
+   FiniteElementSpace fes(&mesh, &fec, 2, Ordering::byNODES);
+
+   using FE = H1_FiniteElement<Geometry::SQUARE, 1>;
+   using Space = H1_FiniteElementSpace<FE>;
+   FE fe;
+   Space tfes(fe, fes);
+   using VL = VectorLayout<Ordering::byNODES, 2>;
+   VL vl(fes);
+
+   Vector global(fes.GetVSize());
+   for (int i = 0; i < global.Size(); i++) { global[i] = real_t(i + 1); }
+
+   using vreal_t = FourElementTraits::vreal_t;
+   using Tensor = TTensor3<FE::dofs, 2, 1, vreal_t>;
+   Tensor values;
+   tfes.SetElement(0);
+   tfes.VectorExtract(vl, global, values.layout, values);
+
+   using RefSIMD = AutoSIMD<real_t, 1, sizeof(real_t)>;
+   using RefTensor = TTensor3<FE::dofs, 2, 2, RefSIMD>;
+   RefTensor reference;
+   tfes.VectorExtract(vl, global, reference.layout, reference);
+
+   for (int k = 0; k < 2; k++)
+   {
+      for (int i = 0; i < FE::dofs; i++)
+      {
+         const vreal_t &v = values[values.layout.ind(i,k,0)];
+         const real_t first = reference[reference.layout.ind(i,k,0)][0];
+         const real_t second = reference[reference.layout.ind(i,k,1)][0];
+         REQUIRE(v[0] == first);
+         REQUIRE(v[1] == second);
+         REQUIRE(v[2] == second);
+         REQUIRE(v[3] == second);
+      }
+   }
+
+   using ComponentTensor = TTensor3<FE::dofs, 1, 1, vreal_t>;
+   ComponentTensor components;
+   tfes.ExtractComponents(1, vl, global, components.layout, components);
+   for (int i = 0; i < FE::dofs; i++)
+   {
+      const vreal_t &v = components[components.layout.ind(i,0,0)];
+      const real_t first = reference[reference.layout.ind(i,1,0)][0];
+      const real_t second = reference[reference.layout.ind(i,1,1)][0];
+      REQUIRE(v[0] == first);
+      REQUIRE(v[1] == second);
+      REQUIRE(v[2] == second);
+      REQUIRE(v[3] == second);
+   }
+}

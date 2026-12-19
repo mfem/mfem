@@ -15,6 +15,7 @@
 #include "../config/tconfig.hpp"
 #include "tevaluator.hpp"
 #include "../mesh/element.hpp"
+#include <algorithm>
 
 namespace mfem
 {
@@ -90,19 +91,24 @@ protected:
    const real_t    *nodes;
 
    const Element* const *elements;
-   const int num_elements;
 
    template <typename vint_t, int NE>
    inline MFEM_ALWAYS_INLINE
    void SetAttributes(int el, vint_t (&attrib)[NE]) const
    {
       const int vsize = sizeof(vint_t)/sizeof(attrib[0][0]);
+      const int num_elements = fes.GetNE();
+      const int active = std::min(NE*vsize, num_elements - el);
+      // Empty batches do not read attrib; avoid indexing elements.
+      if (active <= 0) { return; }
       for (int i = 0; i < NE; i++)
       {
          for (int j = 0; j < vsize; j++)
          {
-            // Match the last-element padding used for the nodal coordinates.
-            const int index = std::min(el+j+i*vsize, num_elements-1);
+            const int lane = j + i*vsize;
+            // Match the last active element in this batch, as used for the
+            // nodal coordinates in VectorExtract().
+            const int index = el + std::min(lane, active-1);
             attrib[i][j] = elements[index]->GetAttribute();
          }
       }
@@ -115,7 +121,7 @@ public:
         fes(mesh.t_fes),
         node_layout(mesh.node_layout),
         nodes(mesh.Nodes.GetData()),               // real_t = double
-        elements(mesh.m_mesh.GetElementsArray()), num_elements(mesh.GetNE())
+        elements(mesh.m_mesh.GetElementsArray())
    { }
 
    /// Evaluate coordinates and/or Jacobian matrices at quadrature points.
