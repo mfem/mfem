@@ -24,6 +24,7 @@
 #include <limits>
 #include <cstring>
 #include <vector>
+#include <memory>
 
 #if defined(MFEM_USE_CUDA)
 #define MFEM_cu_or_hip(stub) cu##stub
@@ -2216,6 +2217,14 @@ void SparseMatrix::EliminateRowCol(int rc, DiagonalPolicy dpolicy)
 void SparseMatrix::EliminateRowCol(const Array<int> &rcs,
                                    DiagonalPolicy dpolicy)
 {
+   if (rcs.Size() == 0) { return; }
+
+   for (int i = 0; i < rcs.Size(); i++)
+   {
+      MFEM_VERIFY(rcs[i] >= 0 && rcs[i] < height,
+                  "Row " << rcs[i] << " not in matrix of height " << height);
+   }
+
    if (Rows)
    {
       for (int i = 0; i < rcs.Size(); i++)
@@ -2225,15 +2234,24 @@ void SparseMatrix::EliminateRowCol(const Array<int> &rcs,
       return;
    }
 
-   if (rcs.Size() == 0) { return; }
+   if (height != width)
+   {
+      for (int i = 0; i < rcs.Size(); i++)
+      {
+         EliminateRowCol(rcs[i], dpolicy);
+      }
+      return;
+   }
 
    const auto &II = this->I; // only use const access for I
    const auto &JJ = this->J; // only use const access for J
    const int nnz = II[height];
-   const double avg_row = (height > 0) ? double(nnz) / height : 0.0;
-   // The single-row implementation scans the rows of all neighbors of each
-   // eliminated row. Fall back to it when that is expected to touch fewer
-   // entries than one sweep over the whole matrix.
+
+   // Estimate the per-row work as the number of eliminated rows times the
+   // square of the average row length: the per-row implementation scans each
+   // eliminated row and then searches a neighbor row for each off-diagonal
+   // entry. If that is less than one sweep of the matrix, use it.
+   const double avg_row = (height > 0) ? double(nnz)/height : 0.0;
    if (double(rcs.Size()) * avg_row * avg_row < double(nnz))
    {
       for (int i = 0; i < rcs.Size(); i++)
@@ -2243,23 +2261,89 @@ void SparseMatrix::EliminateRowCol(const Array<int> &rcs,
       return;
    }
 
-   const int n = std::max(height, width);
-   std::vector<unsigned char> ess(n, 0);
+   std::vector<unsigned char> is_ess(height, 0);
+   std::vector<int> incoming_count(height, 0);
+   long long total_incoming = 0;
    for (int i = 0; i < rcs.Size(); i++)
    {
       const int rc = rcs[i];
-      MFEM_ASSERT(rc < height && rc >= 0,
-                  "Row " << rc << " not in matrix of height " << height);
-      ess[rc] = 1;
-   }
-   for (int row = 0; row < height; row++)
-   {
-      const bool row_ess = (row < n) ? (ess[row] != 0) : false;
-      for (int j = II[row]; j < II[row+1]; j++)
+      if (is_ess[rc]) { continue; }
+      is_ess[rc] = 1;
+      for (int j = II[rc]; j < II[rc+1]; j++)
       {
          const int col = JJ[j];
+         if (col != rc)
+         {
+            incoming_count[col]++;
+            total_incoming++;
+         }
+      }
+   }
+
+   std::vector<int> offset(height + 1, 0);
+   for (int row = 0; row < height; row++)
+   {
+      offset[row+1] = offset[row] + incoming_count[row];
+      incoming_count[row] = offset[row];
+   }
+   std::unique_ptr<int[]> incoming(new int[total_incoming]);
+   for (int rc = 0; rc < height; rc++)
+   {
+      if (!is_ess[rc]) { continue; }
+      for (int j = II[rc]; j < II[rc+1]; j++)
+      {
+         const int col = JJ[j];
+         if (col != rc)
+         {
+            incoming[incoming_count[col]++] = rc;
+         }
+      }
+   }
+
+   std::vector<int> mark(height, -1);
+   for (int row = 0; row < height; row++)
+   {
+      const int begin = offset[row];
+      const int end = offset[row+1];
+      const bool row_ess = (is_ess[row] != 0);
+      if (begin == end)
+      {
          if (row_ess)
          {
+            for (int j = II[row]; j < II[row+1]; j++)
+            {
+               const int col = JJ[j];
+               if (col == row)
+               {
+                  if (dpolicy == DIAG_ONE) { A[j] = 1.0; }
+                  else if (dpolicy == DIAG_ZERO) { A[j] = 0.0; }
+               }
+               else
+               {
+                  A[j] = 0.0;
+               }
+            }
+         }
+         continue;
+      }
+
+      int expected = 0;
+      for (int k = begin; k < end; k++)
+      {
+         const int col = incoming[k];
+         if (mark[col] != row)
+         {
+            mark[col] = row;
+            expected++;
+         }
+      }
+
+      int hits = 0;
+      if (row_ess)
+      {
+         for (int j = II[row]; j < II[row+1]; j++)
+         {
+            const int col = JJ[j];
             if (col == row)
             {
                if (dpolicy == DIAG_ONE) { A[j] = 1.0; }
@@ -2269,10 +2353,36 @@ void SparseMatrix::EliminateRowCol(const Array<int> &rcs,
             {
                A[j] = 0.0;
             }
+            if (mark[col] == row)
+            {
+               A[j] = 0.0;
+               mark[col] = -2;
+               hits++;
+            }
          }
-         else if (col < n && ess[col])
+      }
+      else
+      {
+         for (int j = II[row]; j < II[row+1]; j++)
          {
-            A[j] = 0.0;
+            const int col = JJ[j];
+            if (mark[col] == row)
+            {
+               A[j] = 0.0;
+               mark[col] = -2;
+               hits++;
+            }
+         }
+      }
+
+      if (hits != expected)
+      {
+         for (int k = begin; k < end; k++)
+         {
+            const int col = incoming[k];
+            MFEM_VERIFY(mark[col] != row,
+                        "SparseMatrix::EliminateRowCol: missing symmetric "
+                        "entry (" << row << ", " << col << ")");
          }
       }
    }

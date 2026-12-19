@@ -517,13 +517,14 @@ public:
    /** @brief Eliminate the rows and columns listed in @a rcs.
 
        Equivalent to calling EliminateRowCol(int, DiagonalPolicy) for every
-       entry of @a rcs. For sufficiently large sets on a finalized matrix, all
-       rows and columns are eliminated in a single pass over the CSR data; for
-       small sets, the per-row implementation is used.
+       entry of @a rcs. On a finalized square matrix, sufficiently large sets
+       use a batched traversal with an auxiliary reciprocal-entry index; smaller
+       sets and non-square matrices use the per-row implementation.
 
-       The matrix is assumed to be square with a symmetric sparsity pattern,
-       i.e., element (i, rc) is assembled if and only if element (rc, i) is
-       assembled. Entries of @a rcs must lie in [0, Height()).
+       As in EliminateRowCol(int, DiagonalPolicy), an off-diagonal entry of an
+       eliminated row is expected to have a matching entry in the neighbor
+       row; an error is reported if that entry is missing. Entries of @a rcs
+       must lie in [0, Height()).
 
        @param rcs Array of row and column indices to eliminate.
        @param dpolicy Policy for the diagonal entries of the eliminated rows,
