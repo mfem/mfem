@@ -46,8 +46,8 @@ setup:
   extends: .job_on_matrix
   stage: jobs-stage-2
   variables:
-    # We run 2 jobs on 1 node that has 112 threads
-    THREADS: 48
+    # We run 3 jobs on 1 node that has 112 threads
+    THREADS: 36
     # These modules need to be consistent with the uberenv configurations:
     MODULE_LIST: "gcc/10.3.1-magic cuda/12.9.1"
 
