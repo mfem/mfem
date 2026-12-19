@@ -26,6 +26,17 @@ int WhiteNoiseTensorSize(int size_1d, int dimension)
    return size;
 }
 
+void WhiteNoiseSqrtWeights(const Vector &weights, Vector &square_root_weights)
+{
+   square_root_weights.SetSize(weights.Size(), Device::GetMemoryType());
+   const real_t *input = weights.Read();
+   real_t *output = square_root_weights.Write();
+   mfem::forall(weights.Size(), [=] MFEM_HOST_DEVICE(int point)
+   {
+      output[point] = sqrt(input[point]);
+   });
+}
+
 void WhiteNoiseTensorFirst(const DofToQuad &maps, int elements, int components,
                           const Array<int> &markers, const Vector &weights,
                           const Vector &normal_q, Vector &work)
@@ -254,13 +265,7 @@ void QuadratureWhiteNoiseLFIntegrator::Prepare()
       MFEM_VERIFY(std::isfinite(host_weights[point]) && host_weights[point] > 0.0,
                   "White-noise geometric weights must be finite and positive.");
    }
-   square_root_weights.SetSize(weights.Size(), Device::GetMemoryType());
-   const real_t *input = weights.Read();
-   real_t *output = square_root_weights.Write();
-   mfem::forall(weights.Size(), [=] MFEM_HOST_DEVICE(int point)
-   {
-      output[point] = sqrt(input[point]);
-   });
+   WhiteNoiseSqrtWeights(weights, square_root_weights);
    nodes_sequence = mesh.GetNodesSequence();
 }
 
