@@ -25,7 +25,7 @@ void VectorMassIntegrator::AssemblePA(const FiniteElementSpace &fes)
    MFEM_VERIFY(el.GetMapType() == FiniteElement::VALUE,
                "Only value map type supported");
    ElementTransformation &Trans = *mesh->GetTypicalElementTransformation();
-   const auto *ir = IntRule ? IntRule : &MassIntegrator::GetRule(el, el, Trans);
+   const auto *ir = IntRule ? IntRule : &GetRule(el, el, Trans);
 
    if (DeviceCanUseCeed())
    {

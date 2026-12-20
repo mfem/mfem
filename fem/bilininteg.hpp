@@ -2751,6 +2751,14 @@ public:
    int GetVDim() const { return vdim; }
    void SetVDim(int vdim_) { vdim = vdim_; }
 
+   /** @brief Return the default integration rule, of order
+       trial_order + test_order + Trans.OrderW() + Q_order, used by the
+       legacy, partial, element and full assembly when no integration rule
+       has been set. */
+   const IntegrationRule &GetRule(const FiniteElement &trial_fe,
+                                  const FiniteElement &test_fe,
+                                  const ElementTransformation &Trans) const;
+
    void AssembleElementMatrix(const FiniteElement &el,
                               ElementTransformation &Trans,
                               DenseMatrix &elmat) override;

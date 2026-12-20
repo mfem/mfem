@@ -1640,6 +1640,19 @@ const IntegrationRule &ConvectionIntegrator::GetRule(
    return GetRule(el,el,Trans);
 }
 
+const IntegrationRule &VectorMassIntegrator::GetRule(
+   const FiniteElement &trial_fe, const FiniteElement &test_fe,
+   const ElementTransformation &Trans) const
+{
+   const int order = trial_fe.GetOrder() + test_fe.GetOrder() +
+                     Trans.OrderW() + Q_order;
+   if (trial_fe.Space() == FunctionSpace::rQk)
+   {
+      return RefinedIntRules.Get(trial_fe.GetGeomType(), order);
+   }
+   return IntRules.Get(trial_fe.GetGeomType(), order);
+}
+
 void VectorMassIntegrator::AssembleElementMatrix
 ( const FiniteElement &el, ElementTransformation &Trans,
   DenseMatrix &elmat )
@@ -1666,19 +1679,7 @@ void VectorMassIntegrator::AssembleElementMatrix
 
 
    const IntegrationRule *ir = GetIntegrationRule(el, Trans);
-   if (ir == NULL)
-   {
-      int order = 2 * el.GetOrder() + Trans.OrderW() + Q_order;
-
-      if (el.Space() == FunctionSpace::rQk)
-      {
-         ir = &RefinedIntRules.Get(el.GetGeomType(), order);
-      }
-      else
-      {
-         ir = &IntRules.Get(el.GetGeomType(), order);
-      }
-   }
+   if (ir == NULL) { ir = &GetRule(el, el, Trans); }
 
    elmat = 0.0;
    for (int s = 0; s < ir->GetNPoints(); s++)
@@ -1750,20 +1751,7 @@ void VectorMassIntegrator::AssembleElementMatrix2(
 
 
    const IntegrationRule *ir = GetIntegrationRule(trial_fe, test_fe, Trans);
-   if (ir == NULL)
-   {
-      int order = (trial_fe.GetOrder() + test_fe.GetOrder() +
-                   Trans.OrderW() + Q_order);
-
-      if (trial_fe.Space() == FunctionSpace::rQk)
-      {
-         ir = &RefinedIntRules.Get(trial_fe.GetGeomType(), order);
-      }
-      else
-      {
-         ir = &IntRules.Get(trial_fe.GetGeomType(), order);
-      }
-   }
+   if (ir == NULL) { ir = &GetRule(trial_fe, test_fe, Trans); }
 
    elmat = 0.0;
    for (int s = 0; s < ir->GetNPoints(); s++)
