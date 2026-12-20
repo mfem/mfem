@@ -835,8 +835,16 @@ void L2ProjectionGridTransfer::L2ProjectionL2Space::EAL2ProjectionL2Space()
    const int nref = ho2lor.RowSize(0);
    M_ea_lor.SetSize(ndof_lor*ndof_lor*nel_lor, d_mt);
 
+   // The same scalar mass matrix is applied to each vector component, so
+   // assemble it on a scalar space (MassIntegrator::AssembleEA rejects vector
+   // spaces). A serial space suffices and avoids collective construction.
+   std::unique_ptr<FiniteElementSpace> fes_lor_scalar;
+   if (fes_lor.GetVDim() > 1)
+   {
+      fes_lor_scalar.reset(new FiniteElementSpace(mesh_lor, fes_lor.FEColl()));
+   }
    const bool add = false;
-   mi.AssembleEA(fes_lor, M_ea_lor, add);
+   mi.AssembleEA(fes_lor_scalar ? *fes_lor_scalar : fes_lor, M_ea_lor, add);
 
    DenseTensor Minv_ear_lor;
    Minv_ear_lor.SetSize(ndof_lor, ndof_lor, nel_lor, d_mt);
