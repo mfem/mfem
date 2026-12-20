@@ -65,6 +65,11 @@ void ElasticityIntegrator::SetUpAssemblyData(const FiniteElementSpace &fes)
 
    SetUpQuadratureSpaceAndCoefficients(fes);
 
+   // The positive (Bernstein) elements do not provide the
+   // DofToQuad::LEXICOGRAPHIC_FULL map used by the kernels.
+   MFEM_VERIFY(!dynamic_cast<const PositiveFiniteElement*>(
+                  fespace->GetTypicalFE()), "The positive (Bernstein) basis is "
+               "not supported.");
    auto ordering = GetEVectorOrdering(*fespace);
    auto mode = ordering == ElementDofOrdering::NATIVE ? DofToQuad::FULL :
                DofToQuad::LEXICOGRAPHIC_FULL;
@@ -109,6 +114,11 @@ void ElasticityComponentIntegrator::AssemblePA(const FiniteElementSpace &fes)
       IntRule = parent.IntRule;
    }
 
+   // The positive (Bernstein) elements do not provide the
+   // DofToQuad::LEXICOGRAPHIC_FULL map used by the kernels.
+   MFEM_VERIFY(!dynamic_cast<const PositiveFiniteElement*>(
+                  fespace->GetTypicalFE()), "The positive (Bernstein) basis is "
+               "not supported.");
    auto ordering = GetEVectorOrdering(*fespace);
    auto mode = ordering == ElementDofOrdering::NATIVE ? DofToQuad::FULL :
                DofToQuad::LEXICOGRAPHIC_FULL;
