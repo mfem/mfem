@@ -10,6 +10,7 @@
 // CONTRIBUTING.md for details.
 
 #include "mfem.hpp"
+#include "general/forall.hpp"
 #include "linalg/dtensor.hpp"
 #include "unit_tests.hpp"
 
@@ -42,6 +43,48 @@ TEST_CASE("Geometric factor Jacobians", "[Mesh]")
       {
          T.SetIntPoint(&ir[iq]);
          REQUIRE(geom->detJ(iq + i*nq) == MFEM_Approx(T.Weight()));
+      }
+   }
+}
+
+TEST_CASE("Tensor geometric determinants at high orders", "[Mesh][GPU][TensorDetLimits]")
+{
+   const auto &limits = DeviceDofQuadLimits::Get();
+   int dim = 2, sdim = 2, geometry_order = 2, q1d = limits.MAX_Q1D + 1;
+   SECTION("Q10 quadrature on a bilinear quad") { geometry_order = 1; q1d = 11; }
+   SECTION("Oversized quad quadrature") { }
+   SECTION("Oversized surface quadrature") { sdim = 3; }
+   SECTION("Oversized hex quadrature") { dim = sdim = 3; }
+   SECTION("Oversized quad geometry with a small rule")
+   {
+      geometry_order = limits.MAX_D1D;
+      q1d = 3;
+   }
+
+   Mesh mesh = dim == 2 ? Mesh::MakeCartesian2D(2, 1, Element::QUADRILATERAL) :
+               Mesh::MakeCartesian3D(2, 1, 1, Element::HEXAHEDRON);
+   mesh.SetCurvature(geometry_order, false, sdim);
+   mesh.Transform([=](const Vector &x, Vector &mapped)
+   {
+      mapped(0) = x(0)*(1.0 + 0.2*x(1));
+      mapped(1) = x(1) + 0.1*x(0);
+      if (sdim == 3)
+      {
+         mapped(2) = x(0)*x(1);
+         if (dim == 3) { mapped(2) += x(2)*(1.0 + 0.3*x(0)); }
+      }
+   });
+
+   const auto &ir = IntRules.Get(mesh.GetTypicalElementGeometry(), 2*q1d - 2);
+   const auto *geom = mesh.GetGeometricFactors(ir, GeometricFactors::DETERMINANTS);
+   const auto det = Reshape(geom->detJ.HostRead(), ir.Size(), mesh.GetNE());
+   for (int elem = 0; elem < mesh.GetNE(); ++elem)
+   {
+      auto &trans = *mesh.GetElementTransformation(elem);
+      for (int point = 0; point < ir.Size(); ++point)
+      {
+         trans.SetIntPoint(&ir[point]);
+         REQUIRE(det(point, elem) == MFEM_Approx(trans.Weight()));
       }
    }
 }
