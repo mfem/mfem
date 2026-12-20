@@ -439,8 +439,10 @@ void ElasticityAssembleEA_(const int i_block,
                   }
                }
             }
-            if (add) { ematDev(IDof, JDof, e) += sum; }
-            else { ematDev(IDof, JDof, e) = sum; }
+            // IDof is the test (row) and JDof the trial (column) dof. The
+            // entry in row IDof, column JDof is stored at (JDof, IDof).
+            if (add) { ematDev(JDof, IDof, e) += sum; }
+            else { ematDev(JDof, IDof, e) = sum; }
          }
       }
    });
