@@ -42,6 +42,11 @@ namespace mfem
 namespace internal
 {
 
+constexpr int Forall1DGridSize(int count, int block_size)
+{
+   return count > 0 ? 1 + (count - 1) / block_size : 0;
+}
+
 struct DofQuadLimits_CUDA
 {
    static constexpr int MAX_D1D = 14;
@@ -715,9 +720,8 @@ void RajaSeqWrap(const int N, HBODY &&h_body)
 template <typename BODY> __global__ static
 void CuKernel1D(const int N, BODY body)
 {
-   const int k = blockDim.x*blockIdx.x + threadIdx.x;
-   if (k >= N) { return; }
-   body(k);
+   const unsigned index = blockDim.x*blockIdx.x + threadIdx.x;
+   if (index < static_cast<unsigned>(N)) { body(static_cast<int>(index)); }
 }
 
 template <typename BODY> __global__ static
@@ -756,8 +760,8 @@ static void CuKernel3DLaunchBounds(const int N, BODY body)
 template <const int BLCK = MFEM_CUDA_BLOCKS, typename DBODY>
 void CuWrap1D(const int N, DBODY &&d_body)
 {
-   if (N==0) { return; }
-   const int GRID = (N+BLCK-1)/BLCK;
+   const int GRID = internal::Forall1DGridSize(N, BLCK);
+   if (GRID == 0) { return; }
    CuKernel1D<<<GRID,BLCK>>>(N, d_body);
    MFEM_GPU_CHECK(cudaGetLastError());
 }
@@ -879,9 +883,8 @@ struct CuWrap<3, MAX_THREADS_PER_BLOCK>
 template <typename BODY> __global__ static
 void HipKernel1D(const int N, BODY body)
 {
-   const int k = hipBlockDim_x*hipBlockIdx_x + hipThreadIdx_x;
-   if (k >= N) { return; }
-   body(k);
+   const unsigned index = hipBlockDim_x*hipBlockIdx_x + hipThreadIdx_x;
+   if (index < static_cast<unsigned>(N)) { body(static_cast<int>(index)); }
 }
 
 template <typename BODY> __global__ static
@@ -919,8 +922,8 @@ static void HipKernel3DLaunchBounds(const int N, BODY body)
 template <int BLCK = MFEM_HIP_BLOCKS, typename DBODY>
 void HipWrap1D(const int N, DBODY &&d_body)
 {
-   if (N==0) { return; }
-   const int GRID = (N+BLCK-1)/BLCK;
+   const int GRID = internal::Forall1DGridSize(N, BLCK);
+   if (GRID == 0) { return; }
    hipLaunchKernelGGL(HipKernel1D,GRID,BLCK,0,nullptr,N,d_body);
    MFEM_GPU_CHECK(hipGetLastError());
 }

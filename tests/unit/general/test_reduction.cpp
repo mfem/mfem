@@ -398,6 +398,17 @@ TEST_CASE("Reduce ArgMinMax", "[Reduction],[GPU]")
 }
 
 
+TEST_CASE("forall 1D grid size fits the full int range", "[Forall]")
+{
+   constexpr int limit = std::numeric_limits<int>::max();
+   REQUIRE(internal::Forall1DGridSize(std::numeric_limits<int>::min(), 256) == 0);
+   REQUIRE(internal::Forall1DGridSize(0, 256) == 0);
+   REQUIRE(internal::Forall1DGridSize(256, 256) == 1);
+   REQUIRE(internal::Forall1DGridSize(257, 256) == 2);
+   REQUIRE(internal::Forall1DGridSize(limit - 1, 256) == limit / 256 + 1);
+   REQUIRE(internal::Forall1DGridSize(limit, 1) == limit);
+}
+
 TEST_CASE("forall_3d_grid covers all elements", "[GPU]")
 {
    const int grid = GENERATE(0, 128, 256);
