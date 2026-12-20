@@ -833,6 +833,11 @@ EABilinearFormExtension::EABilinearFormExtension(BilinearForm *form)
 
 void EABilinearFormExtension::Assemble()
 {
+   // The element restriction is not set up with libCEED backends (see
+   // SetupRestrictionOperators), and no integrator assembles element matrices
+   // with libCEED. This also covers FABilinearFormExtension::Assemble.
+   MFEM_VERIFY(!DeviceCanUseCeed(), "Element and full assembly are not "
+               "supported with libCEED backends.");
    SetupRestrictionOperators(L2FaceValues::SingleValued);
 
    ne = trial_fes->GetMesh()->GetNE();
