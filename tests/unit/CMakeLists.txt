@@ -275,6 +275,19 @@ if (MFEM_USE_HIP)
     endif()
 endif()
 
+if (MFEM_USE_CUDA OR MFEM_USE_HIP)
+    if (MFEM_USE_CUDA)
+        set_property(SOURCE test_late_gpu_limits.cpp PROPERTY LANGUAGE CUDA)
+    endif()
+    mfem_add_executable(late_gpu_limits_test unit_test_main.cpp test_late_gpu_limits.cpp)
+    target_link_libraries(late_gpu_limits_test mfem)
+    add_dependencies(${MFEM_ALL_TESTS_TARGET_NAME} late_gpu_limits_test)
+    if (MFEM_USE_DOUBLE)
+        add_test(NAME late_gpu_limits_test COMMAND ${CMAKE_COMMAND} -E env
+                 --unset=MFEM_DEVICE $<TARGET_FILE:late_gpu_limits_test>)
+    endif()
+endif()
+
 #-----------------------------------------------------------
 # SERIAL SEDOV + TMOP TESTS:
 #   sedov_tests_{cpu,debug,gpu,gpu_uvm}

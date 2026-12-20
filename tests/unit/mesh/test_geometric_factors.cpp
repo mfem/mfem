@@ -71,7 +71,7 @@ TEST_CASE("Tensor geometric determinants at high orders", "[Mesh][GPU][TensorDet
       if (sdim == 3)
       {
          mapped(2) = x(0)*x(1);
-         if (dim == 3) { mapped(2) += x(2)*(1.0 + 0.3*x(0)); }
+         if (dim == 3) { mapped(2) += x(2)*(1.0 + 0.3*x(0) + 0.2*x(2)); }
       }
    });
 
