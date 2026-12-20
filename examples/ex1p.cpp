@@ -64,6 +64,7 @@
 //               optional connection to the GLVis tool for visualization.
 
 #include "mfem.hpp"
+#include "ex1.hpp"
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -255,14 +256,7 @@ int main(int argc, char *argv[])
    }
    else
    {
-      const auto geometry = fespace.GetTypicalFE()->GetGeomType();
-      const int quadrature_order = 2 * fespace.GetTypicalFE()->GetOrder();
-      const bool simplex = geometry == Geometry::TRIANGLE ||
-                           geometry == Geometry::TETRAHEDRON;
-      const IntegrationRule &rule = simplex ?
-                                    StroudIntRules.Get(geometry, quadrature_order) :
-                                    IntRules.Get(geometry, quadrature_order);
-      noise_space.reset(new QuadratureSpace(pmesh, rule));
+      noise_space.reset(new QuadratureSpace(pmesh, ex1::WhiteNoiseRule(fespace)));
       normal_q.reset(new QuadratureFunction(*noise_space));
       QuadratureGaussianSampler sampler(noise_seed, myid);
       sampler.Generate(0, *normal_q);

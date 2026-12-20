@@ -1,5 +1,8 @@
 #include "mfem.hpp"
+#include "fem/qfunction_random.hpp"
 #include "general/backends.hpp"
+#include "white_noise_cholesky_kernels.hpp"
+#include "white_noise_cholesky_native.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -10,6 +13,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -105,6 +109,11 @@ double Measure(Operation operation)
    return GlobalMax(seconds);
 }
 
+bool IsCholesky(const std::string &method)
+{
+   return method == "cholesky" || method == "chol-mfem";
+}
+
 struct Settings
 {
    const char *geometry = "quad";
@@ -144,14 +153,15 @@ struct Settings
              (layout == "nodes" || layout == "vdim") &&
              (algorithm == "all" || algorithm == "legacy" ||
               algorithm == "uncached" || algorithm == "ordinary" ||
-              algorithm == "fast") &&
+              algorithm == "fast" || IsCholesky(algorithm)) &&
              cells >= 0 && order >= (family == "h1" ? 1 : 0) &&
              order <= (std::numeric_limits<int>::max() - 1) / 2 &&
              components > 0 && samples > 0 && batches > 0 && warmup >= 0 &&
              verification_samples >= 256 && seed > 0 && device_id >= 0 &&
              seed <= std::numeric_limits<int>::max() - (Ranks() - 1) &&
              (algorithm != "legacy" || components == 1) &&
-             (backend == "cpu" || algorithm == "all" || algorithm == "fast");
+             (backend == "cpu" || algorithm == "all" || algorithm == "fast" ||
+              IsCholesky(algorithm));
    }
 };
 
@@ -210,20 +220,55 @@ const IntegrationRule &Rule(const Settings &settings, const Problem &problem)
 struct SampleMethod
 {
    const std::string method;
+   const std::uint64_t seed;
+   const std::uint32_t stream;
    std::unique_ptr<QuadratureSpace> quadrature;
    std::unique_ptr<QuadratureFunction> normals;
    QuadratureGaussianSampler sampler;
    BenchForm rhs;
    Vector true_rhs;
+   const ElementRestrictionOperator *restriction = nullptr;
+   Vector factors, element_normals, element_rhs;
+   int element_dofs = 0;
+   double mass_assembly_ms = 0.0, factor_ms = 0.0;
 
    SampleMethod(const Settings &settings, Problem &problem,
                 const std::string &method_)
-      : method(method_), sampler(std::uint64_t(settings.seed),
-                                 std::uint32_t(Rank())),
+      : method(method_), seed(settings.seed), stream(Rank()), sampler(seed, stream),
         rhs(problem.space.get()), true_rhs(problem.space->GetTrueVSize())
    {
       true_rhs.UseDevice(true);
-      if (method == "legacy")
+      if (IsCholesky(method))
+      {
+         BenchSpace &space = *problem.space;
+         const int elements = space.GetNE();
+         element_dofs = space.GetTypicalFE()->GetDof();
+         const auto vector_size = std::int64_t(element_dofs) * space.GetVDim();
+         MFEM_VERIFY(!elements || vector_size <=
+                     std::numeric_limits<int>::max() / elements,
+                     "Local Cholesky storage exceeds MFEM vector indexing; "
+                     "reduce the mesh size per rank.");
+         restriction = space.GetElementRestriction(ElementDofOrdering::NATIVE);
+         element_normals.SetSize(restriction->Height());
+         element_rhs.SetSize(restriction->Height());
+         rhs.UseDevice(true);
+         mass_assembly_ms = 1000.0 * Measure([&]()
+         {
+            internal::AssembleCholeskyMass(space, Rule(settings, problem), factors);
+         });
+         factor_ms = 1000.0 * Measure([&]()
+         {
+            if (method == "cholesky")
+            {
+               internal::FactorCholeskyNative(factors, element_dofs, elements);
+            }
+            else
+            {
+               internal::FactorCholeskyMFEM(factors, element_dofs, elements);
+            }
+         });
+      }
+      else if (method == "legacy")
       {
 #ifdef MFEM_USE_MPI
          auto *integrator = new WhiteGaussianNoiseDomainLFIntegrator(
@@ -251,7 +296,19 @@ struct SampleMethod
 
    void Generate(std::uint64_t sample)
    {
-      if (normals) { sampler.Generate(sample, *normals); }
+      if (restriction)
+      {
+         internal::FillGaussianVector(seed, stream, sample, element_normals);
+      }
+      else if (normals) { sampler.Generate(sample, *normals); }
+   }
+
+   void AssembleLocal()
+   {
+      if (!restriction) { rhs.Assemble(); return; }
+      internal::ApplyCholesky(factors, element_normals, element_rhs,
+                              element_dofs, rhs.FESpace()->GetVDim());
+      restriction->MultTranspose(element_rhs, rhs);
    }
 
    void AssembleTrue()
@@ -268,22 +325,20 @@ struct SampleMethod
    void Draw(std::uint64_t sample)
    {
       Generate(sample);
-      rhs.Assemble();
+      AssembleLocal();
       AssembleTrue();
    }
 };
 
 struct Verification
 {
-   double relative_error = 0.0;
+   std::optional<double> relative_error;
    double mean_z = 0.0;
    double covariance_z = 0.0;
 };
 
-bool Verify(const Settings &settings, const std::vector<std::string> &methods,
-            std::vector<Verification> &results)
+double CheckQuadrature(const Settings &settings, Problem &problem)
 {
-   Problem problem(settings, 1);
    SampleMethod fast(settings, problem, "fast");
    SampleMethod ordinary(settings, problem, "ordinary");
    SampleMethod uncached(settings, problem, "uncached");
@@ -300,19 +355,97 @@ bool Verify(const Settings &settings, const std::vector<std::string> &methods,
          Vector difference(fast.true_rhs);
          difference -= reference->true_rhs;
          const double error = GlobalMax(difference.Normlinf()) / denominator;
-         if (!std::isfinite(error)) { return false; }
+         if (!std::isfinite(error))
+         {
+            return std::numeric_limits<double>::infinity();
+         }
          relative_error = std::max(relative_error, error);
       }
    }
-   if (relative_error > 5000 * std::numeric_limits<real_t>::epsilon())
-   {
-      if (Rank() == 0)
-      {
-         std::cerr << "Cached/uncached/fast mismatch: " << relative_error << '\n';
-      }
-      return false;
-   }
+   return relative_error;
+}
 
+double CheckCholesky(const Settings &settings, Problem &problem,
+                     SampleMethod &sampling)
+{
+   sampling.Draw(0);
+   Vector difference(sampling.true_rhs);
+   sampling.rhs = 0.0;
+   const real_t *normals = sampling.element_normals.HostRead();
+   MassIntegrator mass;
+   mass.SetIntRule(&Rule(settings, problem));
+   DenseMatrix block;
+   Vector contribution;
+   Array<int> vdofs;
+   for (int elem = 0; elem < problem.space->GetNE(); ++elem)
+   {
+      const auto &element = *problem.space->GetFE(elem);
+      mass.AssembleElementMatrix(element,
+                                 *problem.space->GetElementTransformation(elem), block);
+      CholeskyFactors reference(block.Data());
+      MFEM_VERIFY(reference.Factor(element.GetDof()), "CPU reference is not SPD.");
+      problem.space->GetElementVDofs(elem, vdofs);
+      contribution.SetSize(vdofs.Size());
+      real_t *values = contribution.HostWrite();
+      std::copy_n(normals + elem * vdofs.Size(), vdofs.Size(), values);
+      reference.LMult(element.GetDof(), settings.components, values);
+      sampling.rhs.AddElementVector(vdofs, values);
+   }
+   sampling.AssembleTrue();
+   difference -= sampling.true_rhs;
+   const double scale = GlobalMax(sampling.true_rhs.Normlinf());
+   return GlobalMax(difference.Normlinf()) /
+          std::max(scale, double(std::numeric_limits<real_t>::min()));
+}
+
+bool CheckLocalCurvedMass(const Settings &settings, Problem &problem,
+                          double tolerance)
+{
+   problem.mesh->SetCurvature(2);
+   problem.mesh->Transform([](const Vector &input, Vector &output)
+   {
+      output = input;
+      output[0] += real_t(0.125) * input[1] * (input[0] + input[1]);
+   });
+
+   const auto &space = *problem.space;
+   const auto &rule = Rule(settings, problem);
+   const int elements = space.GetNE(), dofs = space.GetTypicalFE()->GetDof();
+   Vector blocks;
+   internal::AssembleCholeskyMass(space, rule, blocks);
+   const auto native = Reshape(blocks.HostRead(), dofs, dofs, elements);
+
+   MassIntegrator mass;
+   mass.SetIntRule(&rule);
+   DenseMatrix reference;
+   for (int elem = 0; elem < elements; ++elem)
+   {
+      mass.AssembleElementMatrix(*space.GetFE(elem),
+                                 *space.GetElementTransformation(elem), reference);
+      const double scale = reference.MaxMaxNorm();
+      for (int col = 0; col < dofs; ++col)
+      {
+         for (int row = col; row < dofs; ++row)
+         {
+            const real_t actual = native(row, col, elem);
+            if (!(std::abs(actual - reference(row, col)) / scale <= tolerance))
+            {
+               std::cerr << "Rank " << Rank() << ", curved element " << elem
+                         << " mass(" << row << ',' << col << "): " << actual
+                         << ", MassIntegrator: " << reference(row, col) << '\n';
+               return false;
+            }
+         }
+      }
+   }
+   return true;
+}
+
+bool Verify(const Settings &settings, const std::vector<std::string> &methods,
+            std::vector<Verification> &results)
+{
+   Problem problem(settings, 1);
+   const double tolerance = 5000 * std::numeric_limits<real_t>::epsilon();
    constexpr int probe_count = 3;
    std::array<Vector, probe_count> probes;
    for (int probe = 0; probe < probe_count; ++probe)
@@ -366,9 +499,33 @@ bool Verify(const Settings &settings, const std::vector<std::string> &methods,
           expected[column][column] <= 0.0) { return false; }
    }
 
+   std::optional<double> quadrature_error;
    for (const std::string &method : methods)
    {
       SampleMethod sampling(settings, problem, method);
+      Verification verification;
+      auto &error = verification.relative_error;
+      if (IsCholesky(method))
+      {
+         error = CheckCholesky(settings, problem, sampling);
+      }
+      else if (method != "legacy")
+      {
+         if (!quadrature_error)
+         {
+            quadrature_error = CheckQuadrature(settings, problem);
+         }
+         error = quadrature_error;
+      }
+      if (error && (!std::isfinite(*error) || *error > tolerance))
+      {
+         if (Rank() == 0)
+         {
+            std::cerr << method << " mismatch with CPU reference: "
+                      << *error << '\n';
+         }
+         return false;
+      }
       double mean[probe_count] = {};
       double moment[probe_count][probe_count] = {};
       for (int sample = 0; sample < settings.verification_samples; ++sample)
@@ -390,8 +547,6 @@ bool Verify(const Settings &settings, const std::vector<std::string> &methods,
             }
          }
       }
-      Verification verification;
-      verification.relative_error = relative_error;
       for (int row = 0; row < probe_count; ++row)
       {
          const double mean_error = std::sqrt(expected[row][row] /
@@ -417,8 +572,10 @@ bool Verify(const Settings &settings, const std::vector<std::string> &methods,
       }
       if (Rank() == 0)
       {
-         std::cerr << "Verification " << method << ": relative_error="
-                   << relative_error << ", mean_z=" << verification.mean_z
+         std::cerr << "Verification " << method << ": relative_error=";
+         if (error) { std::cerr << *error; }
+         else { std::cerr << "n/a"; }
+         std::cerr << ", mean_z=" << verification.mean_z
                    << ", covariance_z=" << verification.covariance_z << '\n';
       }
       if (verification.mean_z > 7.0 || verification.covariance_z > 7.0)
@@ -426,6 +583,11 @@ bool Verify(const Settings &settings, const std::vector<std::string> &methods,
          return false;
       }
       results.push_back(verification);
+   }
+   if (std::any_of(methods.begin(), methods.end(), IsCholesky))
+   {
+      const bool matches = CheckLocalCurvedMass(settings, problem, tolerance);
+      return GlobalMax(matches ? 0.0 : 1.0) == 0.0;
    }
    return true;
 }
@@ -485,7 +647,7 @@ void Benchmark(const Settings &settings, const std::string &method,
    }
    const BatchTiming assembly = TimeBatches(settings, [&]()
    {
-      sampling->rhs.Assemble();
+      sampling->AssembleLocal();
    });
    const BatchTiming true_assembly = TimeBatches(settings, [&]()
    {
@@ -499,7 +661,12 @@ void Benchmark(const Settings &settings, const std::string &method,
    const long long dofs = problem.space->GetTypicalFE()->GetDof();
    const long long scalar_bytes = sizeof(real_t);
    long long factor_bytes = 0, quadrature_bytes = 0, work_bytes = 0;
-   if (method == "legacy")
+   if (IsCholesky(method))
+   {
+      factor_bytes = sampling->factors.Size() * scalar_bytes;
+      work_bytes = 2LL * sampling->element_rhs.Size() * scalar_bytes;
+   }
+   else if (method == "legacy")
    {
       factor_bytes = elements * dofs * dofs * scalar_bytes;
    }
@@ -549,9 +716,14 @@ void Benchmark(const Settings &settings, const std::string &method,
           << quadrature_bytes << ',' << work_bytes << ','
           << factor_bytes + quadrature_bytes + work_bytes << ','
           << max_rank_bytes
-          << ',' << settings.verification_samples << ','
-          << verification.relative_error << ',' << verification.mean_z << ','
-          << verification.covariance_z << '\n';
+          << ',' << settings.verification_samples << ',';
+      if (verification.relative_error) { csv << *verification.relative_error; }
+      csv << ',' << verification.mean_z << ','
+          << verification.covariance_z << ',';
+      if (IsCholesky(method)) { csv << sampling->mass_assembly_ms; }
+      csv << ',';
+      if (IsCholesky(method)) { csv << sampling->factor_ms; }
+      csv << '\n';
       csv.flush();
       std::cerr << method << ": setup " << setup_ms << " ms; sample "
                 << total.median << " ms [" << total.minimum << ", "
@@ -584,7 +756,8 @@ int main(int argc, char *argv[])
    args.AddOption(&settings.device_id, "-id", "--device-id",
                   "Visible device index.");
    args.AddOption(&settings.method, "-m", "--method",
-                  "all, legacy (Cholesky), uncached, ordinary (cached), or fast.");
+                  "all, cholesky (MFEM CPU factors or CUDA cuSOLVER), chol-mfem "
+                  "(portable), legacy (CPU), uncached, ordinary, or fast.");
    args.AddOption(&settings.samples, "-ns", "--samples",
                   "Samples per timed batch.");
    args.AddOption(&settings.batches, "-nb", "--batches",
@@ -633,6 +806,17 @@ int main(int argc, char *argv[])
    }
    Device device(settings.device, settings.device_id);
    if (Rank() == 0) { device.Print(std::cerr); }
+   const bool native_cholesky = Device::Allows(Backend::CUDA_MASK) ||
+                                !Device::Allows(Backend::DEVICE_MASK);
+   if (std::string(settings.method) == "cholesky" && !native_cholesky)
+   {
+      if (Rank() == 0)
+      {
+         std::cerr << "Native Cholesky requires CPU or CUDA; use chol-mfem "
+                   << "for other devices.\n";
+      }
+      return 1;
+   }
    std::vector<std::string> methods;
    if (std::string(settings.method) == "all")
    {
@@ -642,6 +826,8 @@ int main(int argc, char *argv[])
          methods.push_back("uncached");
          methods.push_back("ordinary");
       }
+      if (native_cholesky) { methods.push_back("cholesky"); }
+      methods.push_back("chol-mfem");
       methods.push_back("fast");
    }
    else { methods.push_back(settings.method); }
@@ -674,7 +860,8 @@ int main(int argc, char *argv[])
            << "true_assembly_ms,"
            << "samples_per_second,factor_bytes_est,quadrature_bytes_est,"
            << "work_bytes_est,sampling_bytes_est,max_rank_sampling_bytes_est,"
-           << "verify_samples,relative_error,mean_z,covariance_z\n";
+           << "verify_samples,relative_error,mean_z,covariance_z,mass_assembly_ms,"
+           << "factor_ms\n";
    }
    for (std::size_t method = 0; method < methods.size(); ++method)
    {

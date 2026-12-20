@@ -1,5 +1,6 @@
 #include "mfem.hpp"
 #include "unit_tests.hpp"
+#include "../../../examples/ex1.hpp"
 #include "fem/qfunction_random.hpp"
 #include "general/forall.hpp"
 #include <algorithm>
@@ -104,13 +105,14 @@ public:
    }
 };
 
-void CheckNoiseCovariance(FiniteElementSpace &space, const IntegrationRule &rule,
+void CheckNoiseCovariance(FiniteElementSpace &space, const IntegrationRule *rule,
                           Array<int> *attributes = nullptr,
                           bool essential_constraints = false,
                           bool use_fast_assembly = true,
                           bool use_basis_cache = true)
 {
-   QuadratureSpace qspace(*space.GetMesh(), rule);
+   QuadratureSpace qspace(*space.GetMesh(),
+                          rule ? *rule : ex1::WhiteNoiseRule(space));
    QuadratureFunction normal_q(qspace, space.GetVDim());
    LinearForm fast(&space);
    auto *noise = new QuadratureWhiteNoiseLFIntegrator(space, normal_q);
@@ -123,7 +125,7 @@ void CheckNoiseCovariance(FiniteElementSpace &space, const IntegrationRule &rule
    BilinearForm mass(&space);
    auto *mass_integrator = new VectorMassIntegrator;
    mass_integrator->SetVDim(space.GetVDim());
-   mass_integrator->SetIntRule(&rule);
+   mass_integrator->SetIntRule(rule);
    if (attributes) { mass.AddDomainIntegrator(mass_integrator, *attributes); }
    else { mass.AddDomainIntegrator(mass_integrator); }
    mass.Assemble();
@@ -291,7 +293,7 @@ TEST_CASE("White-noise deterministic vector covariance", "[WhiteNoisePA][GPU]")
    Mesh mesh = NoiseMesh(geometry);
    auto collection = NoiseCollection(discontinuous, 1, mesh.Dimension());
    FiniteElementSpace space(&mesh, collection.get(), components, ordering);
-   CheckNoiseCovariance(space, NoiseRule(geometry, 2), nullptr, false,
+   CheckNoiseCovariance(space, &NoiseRule(geometry, 2), nullptr, false,
                         use_fast_assembly, use_basis_cache);
 }
 
@@ -331,8 +333,25 @@ TEST_CASE("White-noise curved geometry and refreshed weights",
    before *= std::sqrt(real_t(2.0));
    before -= existing;
    REQUIRE(before.Normlinf() <= noise_tolerance);
-   CheckNoiseCovariance(space, rule, nullptr, false, use_fast_assembly,
+   CheckNoiseCovariance(space, &rule, nullptr, false, use_fast_assembly,
                         use_basis_cache);
+}
+
+TEST_CASE("White-noise example covariance matches the default curved mass",
+          "[WhiteNoisePA][GPU]")
+{
+   const bool use_fast_assembly = GENERATE(false, true);
+   Mesh mesh = Mesh::MakeCartesian2D(1, 1, Element::QUADRILATERAL);
+   mesh.SetCurvature(3);
+   mesh.Transform([](const Vector &input, Vector &output)
+   {
+      output = input;
+      const real_t coord = input[0];
+      output[0] = (coord + coord * coord * coord) / 2;
+   });
+   H1_FECollection collection(1, mesh.Dimension());
+   FiniteElementSpace space(&mesh, &collection);
+   CheckNoiseCovariance(space, nullptr, nullptr, false, use_fast_assembly);
 }
 
 TEST_CASE("White-noise positive simplex bases", "[WhiteNoisePA][GPU]")
@@ -343,7 +362,7 @@ TEST_CASE("White-noise positive simplex bases", "[WhiteNoisePA][GPU]")
    Mesh mesh = NoiseMesh(geometry);
    H1_FECollection collection(2, mesh.Dimension(), BasisType::Positive);
    FiniteElementSpace space(&mesh, &collection, 2, Ordering::byVDIM);
-   CheckNoiseCovariance(space, NoiseRule(geometry, 4), nullptr, false,
+   CheckNoiseCovariance(space, &NoiseRule(geometry, 4), nullptr, false,
                         use_fast_assembly, use_basis_cache);
 }
 
@@ -397,7 +416,7 @@ TEST_CASE("White-noise constrained and marked covariance", "[WhiteNoisePA][GPU]"
    Array<int> attributes(2);
    attributes[0] = 1;
    attributes[1] = 0;
-   CheckNoiseCovariance(space, NoiseRule(Geometry::SQUARE, 4), &attributes, true,
+   CheckNoiseCovariance(space, &NoiseRule(Geometry::SQUARE, 4), &attributes, true,
                         use_fast_assembly, use_basis_cache);
 }
 
@@ -410,7 +429,7 @@ TEST_CASE("White-noise positive underintegration", "[WhiteNoisePA][GPU]")
    Mesh mesh = NoiseMesh(geometry);
    H1_FECollection collection(2, mesh.Dimension());
    FiniteElementSpace space(&mesh, &collection, 2);
-   CheckNoiseCovariance(space, NoiseRule(geometry, 0), nullptr, false,
+   CheckNoiseCovariance(space, &NoiseRule(geometry, 0), nullptr, false,
                         use_fast_assembly, use_basis_cache);
 }
 
@@ -711,7 +730,11 @@ TEST_CASE("Parallel white-noise empty ranks", "[WhiteNoisePA][Parallel][GPU]")
    ParMesh mesh(MPI_COMM_WORLD, serial_mesh, partition.GetData());
    auto collection = NoiseCollection(discontinuous, 1, mesh.Dimension());
    ParFiniteElementSpace space(&mesh, collection.get(), components, ordering);
-   QuadratureSpace qspace(mesh, NoiseRule(geometry, 2));
+   const IntegrationRule &rule = ex1::WhiteNoiseRule(space);
+   const int order = 2 + serial_mesh.GetTypicalElementTransformation()->OrderW();
+   const auto &expected_rule = NoiseRule(geometry, order);
+   REQUIRE(NoiseAllRanks(rule.GetOrder() == expected_rule.GetOrder()));
+   QuadratureSpace qspace(mesh, rule);
    QuadratureFunction normal_q(qspace, components);
    QuadratureGaussianSampler sampler(71, std::uint32_t(space.GetMyRank()));
    sampler.Generate(0, normal_q);

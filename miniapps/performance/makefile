@@ -149,6 +149,12 @@ endif
 
 all: $(MINIAPPS)
 
+white_noise_bench: $(SRC)white_noise_cholesky_kernels.hpp \
+   $(SRC)white_noise_cholesky_native.hpp $(SRC)../../fem/qfunction_random.hpp
+ifeq ($(MFEM_USE_CUDA),YES)
+   white_noise_bench: MFEM_LIBS += -lcusolver
+endif
+
 MFEM_TESTS = MINIAPPS
 include $(MFEM_TEST_MK)
 

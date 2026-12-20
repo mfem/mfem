@@ -6,6 +6,8 @@
 
 namespace mfem
 {
+class Vector;
+
 namespace internal
 {
 
@@ -39,6 +41,9 @@ MFEM_HOST_DEVICE inline PhiloxResult Philox4x32(
    }
    return result;
 }
+
+MFEM_EXPORT void FillGaussianVector(std::uint64_t seed, std::uint32_t stream_id,
+                                    std::uint64_t sample_id, Vector &values);
 
 }
 }
