@@ -916,6 +916,45 @@ TEST_CASE("Vector Mass Assembly Levels", "[AssemblyLevel][GPU]")
    }
 }
 
+TEST_CASE("Vector Mass Assembly Levels Surface Mesh", "[AssemblyLevel][GPU]")
+{
+   // Surface meshes in 3D: a vertical plane, where the planar part of the
+   // Jacobian is singular, and a curved surface.
+   const bool vertical = GENERATE(true, false);
+   CAPTURE(vertical);
+
+   Mesh mesh = Mesh::MakeCartesian2D(2, 3, Element::QUADRILATERAL);
+   mesh.SetCurvature(2, false, 3);
+   mesh.Transform([vertical](const Vector &x, Vector &y)
+   {
+      if (vertical) { y(0) = x(0); y(1) = 0.0; y(2) = x(1); }
+      else { y(0) = x(0); y(1) = cos(x(1)); y(2) = sin(x(1)); }
+   });
+   H1_FECollection fec(1, mesh.Dimension());
+   FiniteElementSpace fes(&mesh, &fec, mesh.Dimension());
+
+   Vector c({1.0, 2.0});
+   VectorConstantCoefficient q(c);
+   BilinearForm a_legacy(&fes);
+   a_legacy.AddDomainIntegrator(new VectorMassIntegrator(q));
+   a_legacy.Assemble();
+   a_legacy.Finalize();
+
+   for (auto level :
+        {
+           AssemblyLevel::PARTIAL, AssemblyLevel::ELEMENT,
+           AssemblyLevel::FULL
+        })
+   {
+      CAPTURE(getString(level));
+      BilinearForm a(&fes);
+      a.SetAssemblyLevel(level);
+      a.AddDomainIntegrator(new VectorMassIntegrator(q));
+      a.Assemble();
+      REQUIRE(RelativeMultError(a, a_legacy) == MFEM_Approx(0.0));
+   }
+}
+
 TEST_CASE("Transpose Assembly Levels", "[AssemblyLevel][GPU]")
 {
    const int dim = GENERATE(2, 3);
