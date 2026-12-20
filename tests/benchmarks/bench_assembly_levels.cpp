@@ -91,7 +91,7 @@ struct BakeOff
    void benchmark_setup()
    {
       setup();
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       mdofs += MDofs();
    }
 
@@ -157,7 +157,7 @@ struct Problem: public BakeOff
          cg.SetMaxIter(max_it);
          cg.SetPrintLevel(print_lvl);
          cg.iterative_mode = false;
-         MFEM_DEVICE_SYNC;
+         Device::DeviceSync();
       }
    }
 
@@ -169,7 +169,7 @@ struct Problem: public BakeOff
    void benchmark_action() override
    {
       cg.Mult(B,X);
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       mdofs += MDofs() * cg.GetNumIterations();
    }
 };
@@ -285,7 +285,7 @@ struct Kernel: public BakeOff
          a.AddDomainIntegrator(new BFI(one, GLL?irGLL:ir));
          a.Assemble();
          a.Mult(x, y);
-         MFEM_DEVICE_SYNC;
+         Device::DeviceSync();
       }
    }
 
@@ -297,7 +297,7 @@ struct Kernel: public BakeOff
    void benchmark_action() override
    {
       a.Mult(x, y);
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       mdofs += MDofs();
    }
 };
