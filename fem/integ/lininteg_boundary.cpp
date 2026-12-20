@@ -180,6 +180,14 @@ static void BLFEvalAssemble(const FiniteElementSpace &fes,
    const MemoryType mt = Device::GetDeviceMemoryType();
    const DofToQuad &maps = el.GetDofToQuad(ir, DofToQuad::TENSOR);
    const int d = maps.ndof, q = maps.nqpt;
+   // The fallback kernels store q values in a local array of size MAX_Q1D (2D),
+   // or q*q and d*q values in shared arrays of sizes MAX_Q1D*MAX_Q1D and
+   // MAX_D1D*MAX_Q1D (3D).
+   const DeviceDofQuadLimits &limits = DeviceDofQuadLimits::Get();
+   MFEM_VERIFY(q <= limits.MAX_Q1D &&
+               (dim == 2 || d*q <= limits.MAX_D1D*limits.MAX_Q1D),
+               "The number of 1D dofs (" << d << ") or quadrature points ("
+               << q << ") exceeds the device limits.");
    int flags = FaceGeometricFactors::DETERMINANTS;
    if (normals || flux) { flags |= FaceGeometricFactors::NORMALS; }
    // Geometry setup can create mesh nodes collectively, so ranks without
