@@ -161,6 +161,14 @@ public:
 
    void Assemble() override;
 
+   /// @brief Assemble the diagonal of the operator from the element matrices.
+   ///
+   /// The diagonal is extracted from the assembled element (and, for non-DG
+   /// spaces, boundary face) matrices, so it is available for every integrator
+   /// that supports element assembly, independently of the integrator's
+   /// support for AssembleDiagonalPA().
+   void AssembleDiagonal(Vector &diag) const override;
+
    void Mult(const Vector &x, Vector &y) const override
    { MultInternal(x, y, false); }
    void AbsMult(const Vector &x, Vector &y) const override

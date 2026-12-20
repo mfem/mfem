@@ -1003,6 +1003,52 @@ void EABilinearFormExtension::Assemble()
    }
 }
 
+// Add the diagonal of the element matrices A (stored as NDOFS x NDOFS x NE) to
+// the E-vector d (stored as NDOFS x NE).
+static void AddEADiagonal(const int NDOFS, const int NE, const Vector &ea,
+                          Vector &d)
+{
+   if (NE == 0) { return; }
+   const auto A = Reshape(ea.Read(), NDOFS, NDOFS, NE);
+   auto D = Reshape(d.ReadWrite(), NDOFS, NE);
+   mfem::forall(NDOFS*NE, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int i = idx % NDOFS;
+      const int e = idx / NDOFS;
+      D(i, e) += A(i, i, e);
+   });
+}
+
+void EABilinearFormExtension::AssembleDiagonal(Vector &y) const
+{
+   MFEM_VERIFY(factorize_face_terms || a->GetFBFI()->Size() == 0,
+               "AssembleDiagonal is not supported with interior face "
+               "integrators for non-DG spaces.");
+
+   // Domain integrators. For DG spaces, ea_data also contains the face terms
+   // coupling the dofs of each element with themselves.
+   if (elem_restrict)
+   {
+      localY = 0.0;
+      AddEADiagonal(elemDofs, ne, ea_data, localY);
+      elem_restrict->AbsMultTranspose(localY, y);
+   }
+   else
+   {
+      y.UseDevice(true); // typically this is a large vector, so store on device
+      y = 0.0;
+      AddEADiagonal(elemDofs, ne, ea_data, y);
+   }
+
+   // Boundary and boundary face integrators for non-DG spaces
+   if (!factorize_face_terms && bdr_face_restrict_lex && ea_data_bdr.Size() > 0)
+   {
+      bdr_face_Y = 0.0;
+      AddEADiagonal(faceDofs, nf_bdr, ea_data_bdr, bdr_face_Y);
+      bdr_face_restrict_lex->AddAbsMultTranspose(bdr_face_Y, y);
+   }
+}
+
 void EABilinearFormExtension::MultInternal(const Vector &x, Vector &y,
                                            const bool useTranspose,
                                            const bool useAbs) const
