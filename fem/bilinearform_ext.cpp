@@ -1001,6 +1001,14 @@ void EABilinearFormExtension::Assemble()
       auto restFbdr = dynamic_cast<const L2FaceRestriction*>(bdr_face_restrict_lex);
       restFbdr->AddFaceMatricesToElementMatrices(ea_data_bdr, ea_data);
    }
+
+   ea_assembled = true;
+}
+
+void EABilinearFormExtension::Update()
+{
+   PABilinearFormExtension::Update();
+   ea_assembled = false;
 }
 
 // Add the diagonal of the element matrices A (stored as NDOFS x NDOFS x NE) to
@@ -1295,8 +1303,9 @@ void EABilinearFormExtension::MultInternal(const Vector &x, Vector &y,
 void EABilinearFormExtension::GetElementMatrices(
    DenseTensor &element_matrices, ElementDofOrdering ordering, bool add_bdr)
 {
-   // Ensure the EA data is assembled
-   if (ea_data.Size() == 0) { Assemble(); }
+   // Ensure the EA data is assembled. The assembly state is not inferred from
+   // the size of ea_data, which is empty on MPI ranks without elements.
+   if (!ea_assembled) { Assemble(); }
 
    const int ndofs = elemDofs;
    const int vdim = trial_fes->GetVDim();
@@ -1311,7 +1320,9 @@ void EABilinearFormExtension::GetElementMatrices(
 
    const int *d_dof_map = nullptr;
    Array<int> dof_map;
-   if (ordering == ElementDofOrdering::NATIVE)
+   // Nothing to reorder on MPI ranks without elements, where GetFE(0) is not
+   // valid.
+   if (ordering == ElementDofOrdering::NATIVE && ne > 0)
    {
       const TensorBasisElement* tbe =
          dynamic_cast<const TensorBasisElement*>(trial_fes->GetFE(0));

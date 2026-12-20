@@ -155,11 +155,17 @@ protected:
    int faceDofs;
    Vector ea_data_int, ea_data_ext, ea_data_bdr;
    bool factorize_face_terms;
+   /// Whether Assemble() has been called since construction or the last
+   /// Update(). This cannot be inferred from the size of @a ea_data, which is
+   /// empty on MPI ranks without elements.
+   bool ea_assembled = false;
 
 public:
    EABilinearFormExtension(BilinearForm *form);
 
    void Assemble() override;
+
+   void Update() override;
 
    /// @brief Assemble the diagonal of the operator from the element matrices.
    ///
