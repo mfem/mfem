@@ -876,7 +876,14 @@ void EABilinearFormExtension::Assemble()
    };
 
    {
-      ea_data.SetSize(ne*elemDofs*elemDofs);
+      // Compute the size in a wider type: e.g. vector spaces with many
+      // high-order elements can exceed the range of int, the size type of
+      // Vector.
+      const long long ea_size = (long long)ne*elemDofs*elemDofs;
+      MFEM_VERIFY(ea_size <= std::numeric_limits<int>::max(),
+                  "The size of the element matrices (" << ea_size
+                  << ") exceeds the maximum Vector size.");
+      ea_data.SetSize((int)ea_size);
       ea_data.UseDevice(true);
       Array<BilinearFormIntegrator*> &integrators = *a->GetDBFI();
       Array<Array<int>*> &markers_array = *a->GetDBFI_Marker();

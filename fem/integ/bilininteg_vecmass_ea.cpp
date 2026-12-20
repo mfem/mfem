@@ -36,7 +36,9 @@ static void EAVectorMassAssemble(const int NE, const int coeff_vdim,
    const bool vector_coeff = coeff_vdim == VDIM;
    MFEM_VERIFY(const_coeff || vector_coeff || coeff_vdim == MAX_COEFF_VDIM,
                "Invalid coefficient dimension.");
-   MFEM_VERIFY(eadata.Size() == VDIM*ND*VDIM*ND*NE, "Invalid E-matrix size.");
+   // Check the size in a wider type, since it may exceed the range of int.
+   MFEM_VERIFY(eadata.Size() == (long long)VDIM*ND*VDIM*ND*NE,
+               "Invalid element matrix size.");
 
    const auto B = Reshape(basis.Read(), Q1D, D1D);
    const auto D = Reshape(padata.Read(), NQ, coeff_vdim, NE);

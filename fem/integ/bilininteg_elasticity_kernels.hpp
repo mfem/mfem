@@ -473,10 +473,18 @@ void ElasticityAssembleEAVector_(const int nDofs,
    MFEM_VERIFY(lambda.Size() == numPoints*numEls &&
                mu.Size() == numPoints*numEls,
                "Lame coefficients must be stored at all quadrature points.");
-   MFEM_VERIFY(emat.Size() == vDofs*vDofs*numEls, "Invalid E-matrix size.");
+   // Check the sizes in a wider type, since they may exceed the range of int.
+   MFEM_VERIFY(emat.Size() == (long long)vDofs*vDofs*numEls,
+               "Invalid element matrix size.");
+   const long long qdata_size = (long long)numPoints*nQData*numEls;
+   const long long pgrad_size = (long long)nDofs*d*numPoints*numEls;
+   MFEM_VERIFY(qdata_size <= std::numeric_limits<int>::max() &&
+               pgrad_size <= std::numeric_limits<int>::max(),
+               "The size of the quadrature data exceeds the maximum Vector "
+               "size.");
 
    // 1. Compute the quadrature point data.
-   Vector qdata(numPoints*nQData*numEls);
+   Vector qdata((int)qdata_size);
    {
       const auto lamDev = Reshape(lambda.Read(), numPoints, numEls);
       const auto muDev = Reshape(mu.Read(), numPoints, numEls);
@@ -505,7 +513,7 @@ void ElasticityAssembleEAVector_(const int nDofs,
 
    // 2. Compute the physical gradients of the basis functions at the
    //    quadrature points, grad(phi_i) = invJ^T G_i.
-   Vector pgrad(nDofs*d*numPoints*numEls);
+   Vector pgrad((int)pgrad_size);
    {
       const auto D = Reshape(qdata.Read(), numPoints, nQData, numEls);
       const auto G = Reshape(maps.G.Read(), numPoints, d, nDofs);
