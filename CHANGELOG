@@ -35,10 +35,11 @@ Discretization improvements
 ---------------------------
 
 - Added element (EA) and full (FA) assembly for ElasticityIntegrator, running
-  on device for any H1 element type and both vector orderings. Element and
-  full assembly now support vector-valued spaces through ElementRestriction,
-  and elasticity partial assembly now also supports Ordering::byVDIM. Examples
-  2 and 2p have a new -fa option to use full assembly.
+  on device for any nodal H1 element type and both vector orderings. Element
+  and full assembly now support vector-valued spaces through
+  ElementRestriction, and elasticity partial assembly now also supports
+  Ordering::byVDIM. Examples 2 and 2p have a new -fa option to use full
+  assembly.
 
 - Added element (EA) and full (FA) assembly for VectorMassIntegrator on tensor
   product elements, with scalar, vector and matrix coefficients.
