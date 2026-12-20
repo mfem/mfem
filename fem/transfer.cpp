@@ -835,8 +835,16 @@ void L2ProjectionGridTransfer::L2ProjectionL2Space::EAL2ProjectionL2Space()
    const int nref = ho2lor.RowSize(0);
    M_ea_lor.SetSize(ndof_lor*ndof_lor*nel_lor, d_mt);
 
+   // The same scalar mass matrix is applied to each vector component, so
+   // assemble it on a scalar space (MassIntegrator::AssembleEA rejects vector
+   // spaces). A serial space suffices and avoids collective construction.
+   std::unique_ptr<FiniteElementSpace> fes_lor_scalar;
+   if (fes_lor.GetVDim() > 1)
+   {
+      fes_lor_scalar.reset(new FiniteElementSpace(mesh_lor, fes_lor.FEColl()));
+   }
    const bool add = false;
-   mi.AssembleEA(fes_lor, M_ea_lor, add);
+   mi.AssembleEA(fes_lor_scalar ? *fes_lor_scalar : fes_lor, M_ea_lor, add);
 
    DenseTensor Minv_ear_lor;
    Minv_ear_lor.SetSize(ndof_lor, ndof_lor, nel_lor, d_mt);
@@ -981,6 +989,68 @@ void L2ProjectionGridTransfer::L2ProjectionL2Space::Mult(
    }
 }
 
+/// Convert an L-vector of the L2 space @a fes into the (nb, vdim, nblocks)
+/// layout expected by BatchedLinAlg (if @a to_blocks is true), or vice versa.
+/// Each block consists of @a nb consecutive scalar DOFs (the DOFs of one coarse
+/// element, or of all fine elements in one coarse element).
+static void L2BlockLayout(const int nb, const FiniteElementSpace &fes,
+                          const bool to_blocks, const Vector &in, Vector &out)
+{
+   const int vdim = fes.GetVDim();
+   const bool t = fes.GetOrdering() == Ordering::byVDIM;
+   const int ndofs = fes.GetNDofs();
+   MFEM_ASSERT(ndofs % nb == 0, "Invalid block size.");
+   if (to_blocks)
+   {
+      const auto d_l = Reshape(in.Read(), t?vdim:ndofs, t?ndofs:vdim);
+      auto d_b = Reshape(out.Write(), nb, vdim, ndofs/nb);
+      mfem::forall(ndofs, [=] MFEM_HOST_DEVICE (int idx)
+      {
+         for (int c = 0; c < vdim; ++c)
+         {
+            d_b(idx % nb, c, idx / nb) = d_l(t?c:idx, t?idx:c);
+         }
+      });
+   }
+   else
+   {
+      const auto d_b = Reshape(in.Read(), nb, vdim, ndofs/nb);
+      auto d_l = Reshape(out.Write(), t?vdim:ndofs, t?ndofs:vdim);
+      mfem::forall(ndofs, [=] MFEM_HOST_DEVICE (int idx)
+      {
+         for (int c = 0; c < vdim; ++c)
+         {
+            d_l(t?c:idx, t?idx:c) = d_b(idx % nb, c, idx / nb);
+         }
+      });
+   }
+}
+
+/// Apply the block-diagonal operator @a A (or its transpose), whose blocks act
+/// on a single component, to all components of the L-vector @a x of the L2
+/// space @a fes_x, writing the L-vector @a y of the L2 space @a fes_y. The
+/// blocks of @a A (or of its transpose) are of size @a nb_y x @a nb_x. For
+/// vdim = 1, the L-vectors already have the layout expected by BatchedLinAlg.
+static void L2BatchedMult(const DenseTensor &A, const bool transpose,
+                          const FiniteElementSpace &fes_x, const int nb_x,
+                          const FiniteElementSpace &fes_y, const int nb_y,
+                          const Vector &x, Vector &y)
+{
+   auto apply = [&](const Vector &xb, Vector &yb)
+   {
+      if (transpose) { BatchedLinAlg::MultTranspose(A, xb, yb); }
+      else { BatchedLinAlg::Mult(A, xb, yb); }
+   };
+   if (fes_x.GetVDim() == 1) { apply(x, y); return; }
+
+   Vector xb(x.Size()), yb(y.Size());
+   xb.UseDevice(true);
+   yb.UseDevice(true);
+   L2BlockLayout(nb_x, fes_x, true, x, xb);
+   apply(xb, yb);
+   L2BlockLayout(nb_y, fes_y, false, yb, y);
+}
+
 void L2ProjectionGridTransfer::L2ProjectionL2Space::EAMult(
    const Vector &x, Vector &y) const
 {
@@ -998,7 +1068,7 @@ void L2ProjectionGridTransfer::L2ProjectionL2Space::EAMult(
 
    DenseTensor R_dt;
    R_dt.NewMemoryAndSize(R.GetMemory(), ndof_lor*nref, ndof_ho, nel_ho, false);
-   BatchedLinAlg::Mult(R_dt, x, y);
+   L2BatchedMult(R_dt, false, fes_ho, ndof_ho, fes_lor, ndof_lor*nref, x, y);
 }
 
 void L2ProjectionGridTransfer::L2ProjectionL2Space::MultTranspose(
@@ -1060,7 +1130,7 @@ void L2ProjectionGridTransfer::L2ProjectionL2Space::EAMultTranspose(
 
    DenseTensor R_dt;
    R_dt.NewMemoryAndSize(R.GetMemory(), ndof_lor*nref, ndof_ho, nel_ho, false);
-   BatchedLinAlg::MultTranspose(R_dt, x, y);
+   L2BatchedMult(R_dt, true, fes_lor, ndof_lor*nref, fes_ho, ndof_ho, x, y);
 }
 
 void L2ProjectionGridTransfer::L2ProjectionL2Space::Prolongate(
@@ -1118,7 +1188,7 @@ void L2ProjectionGridTransfer::L2ProjectionL2Space::EAProlongate(
 
    DenseTensor P_dt;
    P_dt.NewMemoryAndSize(P.GetMemory(), ndof_ho, ndof_lor * nref, nel_ho, false);
-   BatchedLinAlg::Mult(P_dt, x, y);
+   L2BatchedMult(P_dt, false, fes_lor, ndof_lor*nref, fes_ho, ndof_ho, x, y);
 }
 
 void L2ProjectionGridTransfer::L2ProjectionL2Space::ProlongateTranspose(
@@ -1174,7 +1244,7 @@ void L2ProjectionGridTransfer::L2ProjectionL2Space::EAProlongateTranspose(
 
    DenseTensor P_dt;
    P_dt.NewMemoryAndSize(P.GetMemory(), ndof_ho, ndof_lor * nref, nel_ho, false);
-   BatchedLinAlg::MultTranspose(P_dt, x, y);
+   L2BatchedMult(P_dt, true, fes_ho, ndof_ho, fes_lor, ndof_lor*nref, x, y);
 }
 
 L2ProjectionGridTransfer::L2ProjectionH1Space::L2ProjectionH1Space(

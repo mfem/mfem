@@ -1335,6 +1335,76 @@ TEST_CASE("L2 projection EA falls back for triangle bases", "[Transfer]")
    REQUIRE(coarse_ea.Normlinf() == Approx(0.0).margin(1e-12));
 }
 
+TEST_CASE("L2 projection EA on vector L2 spaces", "[Transfer][GPU]")
+{
+   const int dim = GENERATE(2, 3);
+   const int vdim = GENERATE(2, 3);
+   const auto ordering = GENERATE(Ordering::byNODES, Ordering::byVDIM);
+   const bool weighted = GENERATE(false, true);
+   CAPTURE(dim, vdim, ordering, weighted);
+
+   Mesh coarse_mesh = (dim == 2) ?
+                      Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL) :
+                      Mesh::MakeCartesian3D(2, 1, 1, Element::HEXAHEDRON);
+   // Use a non-affine mesh so the element mass matrices are not all equal.
+   coarse_mesh.Transform([](const Vector &x, Vector &y)
+   {
+      y = x;
+      y(0) += 0.1*x(0)*x(1);
+      y(1) += 0.05*x(0)*x(0);
+   });
+   Mesh fine_mesh(coarse_mesh);
+   fine_mesh.UniformRefinement();
+
+   L2_FECollection coarse_fec(2, dim), fine_fec(1, dim);
+   FiniteElementSpace coarse_fes(&coarse_mesh, &coarse_fec, vdim, ordering);
+   FiniteElementSpace fine_fes(&fine_mesh, &fine_fec, vdim, ordering);
+
+   FunctionCoefficient rho([](const Vector &p) { return 1 + p(0) + 2*p(1); });
+   CoefficientWithOrder weight = weighted ? CoefficientWithOrder(rho, 1) :
+                                 nullptr;
+   L2ProjectionGridTransfer standard_transfer(coarse_fes, fine_fes,
+                                              weight, weight);
+   L2ProjectionGridTransfer ea_transfer(coarse_fes, fine_fes, weight, weight);
+   ea_transfer.UseEA(true);
+   // The fine space is large enough for the backward operator.
+   REQUIRE(ea_transfer.SupportsBackwardsOperator());
+
+   Vector coarse_x(coarse_fes.GetVSize()), fine_x(fine_fes.GetVSize());
+   coarse_x.Randomize(1);
+   fine_x.Randomize(2);
+   Vector fine_ref(fine_fes.GetVSize()), fine_ea(fine_fes.GetVSize());
+   Vector coarse_ref(coarse_fes.GetVSize()), coarse_ea(coarse_fes.GetVSize());
+
+   const Operator &F_ref = standard_transfer.ForwardOperator();
+   const Operator &F_ea = ea_transfer.ForwardOperator();
+   F_ref.Mult(coarse_x, fine_ref);
+   F_ea.Mult(coarse_x, fine_ea);
+   fine_ea -= fine_ref;
+   // EA forward transfer matches standard assembly for every component.
+   REQUIRE(fine_ea.Normlinf() <= 1e-11*fine_ref.Normlinf());
+
+   F_ref.MultTranspose(fine_x, coarse_ref);
+   F_ea.MultTranspose(fine_x, coarse_ea);
+   coarse_ea -= coarse_ref;
+   // The transpose of the EA forward transfer matches standard assembly.
+   REQUIRE(coarse_ea.Normlinf() <= 1e-11*coarse_ref.Normlinf());
+
+   const Operator &B_ref = standard_transfer.BackwardOperator();
+   const Operator &B_ea = ea_transfer.BackwardOperator();
+   B_ref.Mult(fine_x, coarse_ref);
+   B_ea.Mult(fine_x, coarse_ea);
+   coarse_ea -= coarse_ref;
+   // EA backward transfer matches standard assembly for every component.
+   REQUIRE(coarse_ea.Normlinf() <= 1e-11*coarse_ref.Normlinf());
+
+   B_ref.MultTranspose(coarse_x, fine_ref);
+   B_ea.MultTranspose(coarse_x, fine_ea);
+   fine_ea -= fine_ref;
+   // The transpose of the EA backward transfer matches standard assembly.
+   REQUIRE(fine_ea.Normlinf() <= 1e-11*fine_ref.Normlinf());
+}
+
 TEST_CASE("Uniform refinement uses active parent geometries", "[Transfer]")
 {
    QuadraticFECollection fec;
