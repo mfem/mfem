@@ -490,9 +490,10 @@ void SumIntegrator::AssembleDiagonalMF(Vector &diag)
 void SumIntegrator::AssembleEA(const FiniteElementSpace &fes, Vector &emat,
                                const bool add)
 {
+   // Only the first integrator may overwrite emat (when add == false).
    for (int i = 0; i < integrators.Size(); i++)
    {
-      integrators[i]->AssembleEA(fes, emat, add);
+      integrators[i]->AssembleEA(fes, emat, add || i > 0);
    }
 }
 
@@ -501,9 +502,11 @@ void SumIntegrator::AssembleEAInteriorFaces(const FiniteElementSpace &fes,
                                             Vector &ea_data_ext,
                                             const bool add)
 {
+   // Only the first integrator may overwrite the data (when add == false).
    for (int i = 0; i < integrators.Size(); i++)
    {
-      integrators[i]->AssembleEAInteriorFaces(fes,ea_data_int,ea_data_ext,add);
+      integrators[i]->AssembleEAInteriorFaces(fes, ea_data_int, ea_data_ext,
+                                              add || i > 0);
    }
 }
 
@@ -511,9 +514,10 @@ void SumIntegrator::AssembleEABoundaryFaces(const FiniteElementSpace &fes,
                                             Vector &ea_data_bdr,
                                             const bool add)
 {
+   // Only the first integrator may overwrite ea_data_bdr (when add == false).
    for (int i = 0; i < integrators.Size(); i++)
    {
-      integrators[i]->AssembleEABoundaryFaces(fes, ea_data_bdr, add);
+      integrators[i]->AssembleEABoundaryFaces(fes, ea_data_bdr, add || i > 0);
    }
 }
 
