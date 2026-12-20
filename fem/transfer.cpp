@@ -1064,7 +1064,9 @@ void L2ProjectionGridTransfer::L2ProjectionL2Space::EAMult(
    const int iho = 0;
    const int nref = ho2lor.RowSize(iho);
    const int ndof_ho = fes_ho.GetFE(iho)->GetDof();
-   const int ndof_lor = fes_lor.GetFE(ho2lor.GetRow(iho)[0])->GetDof();
+   // The first LOR element in iho. Read ho2lor explicitly on the host, since
+   // it is also read on the device.
+   const int ndof_lor = fes_lor.GetFE(ho2lor.HostReadJ()[0])->GetDof();
 
    DenseTensor R_dt;
    R_dt.NewMemoryAndSize(R.GetMemory(), ndof_lor*nref, ndof_ho, nel_ho, false);
@@ -1126,7 +1128,9 @@ void L2ProjectionGridTransfer::L2ProjectionL2Space::EAMultTranspose(
    const int iho = 0;
    const int nref = ho2lor.RowSize(iho);
    const int ndof_ho = fes_ho.GetFE(iho)->GetDof();
-   const int ndof_lor = fes_lor.GetFE(ho2lor.GetRow(iho)[0])->GetDof();
+   // The first LOR element in iho. Read ho2lor explicitly on the host, since
+   // it is also read on the device.
+   const int ndof_lor = fes_lor.GetFE(ho2lor.HostReadJ()[0])->GetDof();
 
    DenseTensor R_dt;
    R_dt.NewMemoryAndSize(R.GetMemory(), ndof_lor*nref, ndof_ho, nel_ho, false);
@@ -1183,7 +1187,9 @@ void L2ProjectionGridTransfer::L2ProjectionL2Space::EAProlongate(
    const int iho = 0;
    const int nref = ho2lor.RowSize(iho);
    const int ndof_ho = fes_ho.GetFE(iho)->GetDof();
-   const int ndof_lor = fes_lor.GetFE(ho2lor.GetRow(iho)[0])->GetDof();
+   // The first LOR element in iho. Read ho2lor explicitly on the host, since
+   // it is also read on the device.
+   const int ndof_lor = fes_lor.GetFE(ho2lor.HostReadJ()[0])->GetDof();
    const int nel_ho = fes_ho.GetMesh()->GetNE();
 
    DenseTensor P_dt;
@@ -1239,7 +1245,9 @@ void L2ProjectionGridTransfer::L2ProjectionL2Space::EAProlongateTranspose(
    const int iho = 0;
    const int nref = ho2lor.RowSize(iho);
    const int ndof_ho = fes_ho.GetFE(iho)->GetDof();
-   const int ndof_lor = fes_lor.GetFE(ho2lor.GetRow(iho)[0])->GetDof();
+   // The first LOR element in iho. Read ho2lor explicitly on the host, since
+   // it is also read on the device.
+   const int ndof_lor = fes_lor.GetFE(ho2lor.HostReadJ()[0])->GetDof();
    const int nel_ho = fes_ho.GetMesh()->GetNE();
 
    DenseTensor P_dt;
