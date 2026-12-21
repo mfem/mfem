@@ -269,9 +269,11 @@ public:
 
        Call this method after solving a linear system constructed using
        Operator::FormLinearSystem() to recover the solution as an input vector,
-       @a x, for this Operator (presumably a finite element grid function). This
-       method has identical signature to the analogous method for bilinear
-       forms, though currently @a b is not used in the implementation. */
+       @a x, for this Operator (presumably a finite element grid function). If
+       no transformations were applied and @a X does not share data with @a x,
+       this method copies @a X into @a x. This method has identical signature to
+       the analogous method for bilinear forms, though currently @a b is not
+       used in the implementation. */
    virtual void RecoverFEMSolution(const Vector &X, const Vector &b, Vector &x);
 
    /** @brief Return in @a A a parallel (on truedofs) version of this square

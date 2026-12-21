@@ -1012,13 +1012,19 @@ void BilinearForm::RecoverFEMSolution(const Vector &X,
          // Primal unknowns recovery
          hybridization->ComputeSolution(b, X, x);
       }
-      else
+      else if (x.Size() == X.Size() && x.GetData() == X.GetData())
       {
          // X and x point to the same data
 
          // If the validity flags of X's Memory were changed (e.g. if it was
          // moved to device memory) then we need to tell x about that.
          x.SyncMemory(X);
+      }
+      else
+      {
+         // X and x do not share data, e.g. when X is a copy made after
+         // FormLinearSystem()
+         x = X;
       }
    }
    else // non-conforming space
