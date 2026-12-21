@@ -121,6 +121,41 @@
 using namespace mfem;
 using namespace std;
 
+class DotProfiler : public InnerProductOperator
+{
+   const FiniteElementSpace &fes;
+   Vector sens;
+public:
+   DotProfiler(const FiniteElementSpace &fes)
+      : fes(fes), sens(fes.GetNE()) { sens = 0.; }
+
+   real_t Eval(const Vector &x, const Vector &y) override
+   {
+      const real_t dot = x * y;
+
+      const int ne = sens.Size();
+      const real_t *xd = x.HostRead();
+      const real_t *yd = y.HostRead();
+      Array<int> vdofs;
+
+      for (int e = 0; e < ne; e++)
+      {
+         real_t sum = 0.;
+         fes.GetElementVDofs(e, vdofs);
+         for (int vdof : vdofs)
+         {
+            sum += xd[vdof] * yd[vdof];
+         }
+         sum *= ne / dot;
+         sens[e] = std::max(sens[e], sqrt(abs(sum)));
+      }
+
+      return dot;
+   }
+
+   const Vector& GetSensitivity() const { return sens; }
+};
+
 int main(int argc, char *argv[])
 {
    // Set the method's default parameters.
@@ -1110,6 +1145,7 @@ int main(int argc, char *argv[])
    // As we use the inexact Newton method to solve the resulting nonlinear
    // system, here we setup the linear solver for the system's Jacobian.
    Solver *S = NULL, *S_prec = NULL;
+   DotProfiler *S_dot = NULL;
 #ifdef MFEM_USE_SINGLE
    const real_t linsol_rtol = 1e-5;
 #else
@@ -1141,6 +1177,8 @@ int main(int argc, char *argv[])
       minres->SetRelTol(linsol_rtol);
       minres->SetAbsTol(0.0);
       minres->SetPrintLevel(linsolver_print);
+      S_dot = new DotProfiler(*x.FESpace());
+      minres->SetInnerProduct(S_dot);
       if (lin_solver == 3 || lin_solver == 4)
       {
          if (pa)
@@ -1266,9 +1304,11 @@ int main(int argc, char *argv[])
          FiniteElementSpace L0FESpace(mesh, &L0FEC);
          const Vector &sens_mult = tmop_integ->GetPrecisionSensitivity_Mult();
          const Vector &sens_gmult = tmop_integ->GetPrecisionSensitivity_GradMult();
+         const Vector &sens_dot = S_dot->GetSensitivity();
          GridFunction sens_mult_gf(&L0FESpace, const_cast<Vector&>(sens_mult));
          GridFunction sens_gmult_gf(&L0FESpace, const_cast<Vector&>(sens_gmult));
-         socketstream vis_sens_mult, vis_sens_gmult;
+         GridFunction sens_dot_gf(&L0FESpace, const_cast<Vector&>(sens_dot));
+         socketstream vis_sens_mult, vis_sens_gmult, vis_sens_dot;
          common::VisualizeField(vis_sens_mult, vishost, visport,
                                 sens_mult_gf,
                                 "Mult Precision Sensitivity",
@@ -1277,6 +1317,11 @@ int main(int argc, char *argv[])
          common::VisualizeField(vis_sens_gmult, vishost, visport,
                                 sens_gmult_gf,
                                 "GradMult Mass Precision Sensitivity",
+                                Wx, Wy, Ww, Wh, "jRmclLA");
+         Wx += Ww;
+         common::VisualizeField(vis_sens_dot, vishost, visport,
+                                sens_dot_gf,
+                                "Dot Precision Sensitivity",
                                 Wx, Wy, Ww, Wh, "jRmclLA");
       }
    }
@@ -1314,6 +1359,7 @@ int main(int argc, char *argv[])
 
    delete S;
    delete S_prec;
+   delete S_dot;
    delete target_c2;
    delete metric2;
    delete metric_coeff1;
