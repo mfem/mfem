@@ -315,7 +315,7 @@ TEST_CASE("SparseMatrix Threshold", "[SparseMatrix]")
    A.Set(2, 2, 0.0);
    A.Set(3, 1, 0.001);
    A.Set(3, 3, -3.0);
-   A.Finalize();
+   A.Finalize(0);
 
    SECTION("Remove zeros")
    {
@@ -443,6 +443,9 @@ TEST_CASE("SparseMatrix Threshold", "[SparseMatrix]")
       Vector x(B.Width()), y(B.Height());
       x = 1.0;
       B.Mult(x, y);
+      B.GetMemoryI().UseDevice(true);
+      B.GetMemoryJ().UseDevice(true);
+      B.GetMemoryData().UseDevice(true);
       REQUIRE(B.GetMemoryI().UseDevice());
       REQUIRE(B.GetMemoryJ().UseDevice());
       REQUIRE(B.GetMemoryData().UseDevice());
@@ -465,6 +468,9 @@ TEST_CASE("SparseMatrix Threshold", "[SparseMatrix]")
       Vector x(B.Width()), y(B.Height());
       x = 1.0;
       B.Mult(x, y);
+      B.GetMemoryI().UseDevice(true);
+      B.GetMemoryJ().UseDevice(true);
+      B.GetMemoryData().UseDevice(true);
       REQUIRE(B.GetMemoryI().UseDevice());
       REQUIRE(B.GetMemoryJ().UseDevice());
       REQUIRE(B.GetMemoryData().UseDevice());
@@ -477,6 +483,22 @@ TEST_CASE("SparseMatrix Threshold", "[SparseMatrix]")
       REQUIRE(B.GetMemoryI().UseDevice());
       REQUIRE(B.GetMemoryJ().UseDevice());
       REQUIRE(B.GetMemoryData().UseDevice());
+   }
+
+   SECTION("Unsorted columns become sorted after removing entries")
+   {
+      int *I = new int[3] {0, 2, 4};
+      int *J = new int[4] {1, 0, 0, 1};
+      real_t *D = new real_t[4] {1.0, 0.0, 3.0, 4.0};
+      SparseMatrix B(I, J, D, 2, 2, true, true, false);
+      REQUIRE(!B.ColumnsAreSorted());
+      B.Threshold(0.0);
+      REQUIRE(B.NumNonZeroElems() == 3);
+      REQUIRE(B.ColumnsAreSorted());
+      REQUIRE(row_entries(B, 0) ==
+      std::vector<std::pair<int, real_t>> {{1, 1.0}});
+      REQUIRE(row_entries(B, 1) ==
+      std::vector<std::pair<int, real_t>> {{0, 3.0}, {1, 4.0}});
    }
 
    SECTION("Negative tolerance and rectangular matrix")
