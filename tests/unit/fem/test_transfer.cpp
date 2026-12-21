@@ -680,11 +680,13 @@ void TestGenericTransfer(Mesh *mesh, int order, int lor)
                                 &nurbs_coll);
    GridFunction nurbs_gf(&nurbs_fes);
 
-   // Define H1 gridfunction on refined mesh
-   Mesh h1_mesh = Mesh::MakeRefined(*mesh, lor, BasisType::GaussLobatto);
+   // Define H1 gridfunctions on the same and on the refined mesh
+   Mesh lor_mesh = Mesh::MakeRefined(*mesh, lor, BasisType::GaussLobatto);
    H1_FECollection h1_coll(order, mesh->Dimension());
    FiniteElementSpace h1_fes(mesh, &h1_coll);
+   FiniteElementSpace lor_fes(&lor_mesh, &h1_coll);
    GridFunction h1_gf(&h1_fes);
+   GridFunction lor_gf(&lor_fes);
 
    // Project coefficient of NURBS gridfunction
    CartesianXCoefficient xcf;
@@ -692,14 +694,38 @@ void TestGenericTransfer(Mesh *mesh, int order, int lor)
    ProductCoefficient  cf(xcf, ycf);
    nurbs_gf.ProjectCoefficient(cf);
 
-   // Transfer NURBS gridfunction to H1 gridfunction
+   // Transfer NURBS gridfunction to H1 gridfunction on the same mesh
    OperatorHandle nurbs_to_h1;
    h1_fes.GetTransferOperator(nurbs_fes, nurbs_to_h1);
 
    nurbs_to_h1.Ptr()->Mult(nurbs_gf, h1_gf);
    REQUIRE(h1_gf.ComputeL2Error(cf) == MFEM_Approx(0.0));
 
-   // Transfer H1 gridfunction to NURBS gridfunction
+   // Transfer NURBS gridfunction to H1 gridfunction on the refined mesh
+   OperatorHandle nurbs_to_lor;
+   lor_fes.GetTransferOperator(nurbs_fes, nurbs_to_lor);
+
+   nurbs_to_lor.Ptr()->Mult(nurbs_gf, lor_gf);
+   REQUIRE(lor_gf.ComputeL2Error(cf) == MFEM_Approx(0.0));
+
+   // The true-dof transfer operator falls back to a matrix-free operator
+   OperatorHandle t_nurbs_to_lor;
+   lor_fes.GetTrueTransferOperator(nurbs_fes, t_nurbs_to_lor);
+   REQUIRE(t_nurbs_to_lor.Ptr()->Height() == lor_fes.GetTrueVSize());
+   REQUIRE(t_nurbs_to_lor.Ptr()->Width() == nurbs_fes.GetTrueVSize());
+
+   // Same transfer using GenericGridTransfer
+   GenericGridTransfer transfer(nurbs_fes, lor_fes);
+   const Operator &forward = transfer.ForwardOperator();
+   REQUIRE(forward.Height() == lor_fes.GetVSize());
+   REQUIRE(forward.Width() == nurbs_fes.GetVSize());
+
+   GridFunction lor_gf2(&lor_fes);
+   forward.Mult(nurbs_gf, lor_gf2);
+   lor_gf2 -= lor_gf;
+   REQUIRE(lor_gf2.Normlinf() == MFEM_Approx(0.0));
+
+   // Transfer H1 gridfunction to NURBS gridfunction on the same mesh
    OperatorHandle h1_to_nurbs;
    nurbs_fes.GetTransferOperator(h1_fes, h1_to_nurbs);
 
@@ -790,7 +816,7 @@ TEST_CASE("Generic Transfer Operator -- Vector", "[Dimension][Order][LOR]")
    // Define H1 gridfunction on refined mesh
    Mesh h1_mesh = Mesh::MakeRefined(mesh, lor, BasisType::GaussLobatto);
    H1_FECollection h1_coll(order, mesh.Dimension());
-   FiniteElementSpace h1_fes(&mesh, h1_fec, dimension);
+   FiniteElementSpace h1_fes(&h1_mesh, h1_fec, dimension);
    GridFunction h1_gf(&h1_fes);
 
    // Project coefficient of NURBS gridfunction

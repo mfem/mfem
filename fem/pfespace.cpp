@@ -5208,7 +5208,10 @@ void ParFiniteElementSpace::GetTrueTransferOperator(
                       Operator::MFEM_SPARSEMAT : Operator::ANY_TYPE);
    GetTransferOperator(coarse_fes, Tgf);
    Dof_TrueDof_Matrix(); // Make sure R is built - we need R in all cases.
-   if (T.Type() == Operator::Hypre_ParCSR)
+   // GetTransferOperator() may return a matrix-free operator even if a
+   // SparseMatrix was requested, e.g. for different FE collections.
+   if (T.Type() == Operator::Hypre_ParCSR &&
+       Tgf.Type() == Operator::MFEM_SPARSEMAT)
    {
       const ParFiniteElementSpace *c_pfes =
          dynamic_cast<const ParFiniteElementSpace *>(&coarse_fes);

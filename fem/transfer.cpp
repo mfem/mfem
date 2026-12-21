@@ -142,7 +142,7 @@ const Operator &GenericGridTransfer::ForwardOperator()
 {
    if (F.Ptr() == nullptr)
    {
-      F.Reset(new GenericTransferOperator(ran_fes, dom_fes));
+      F.Reset(new GenericTransferOperator(dom_fes, ran_fes));
    }
    return *F.Ptr();
 }
@@ -151,7 +151,7 @@ const Operator &GenericGridTransfer::BackwardOperator()
 {
    if (B.Ptr() == nullptr)
    {
-      B.Reset(new GenericTransferOperator(dom_fes, ran_fes));
+      B.Reset(new GenericTransferOperator(ran_fes, dom_fes));
    }
    return *B.Ptr();
 }
@@ -2232,7 +2232,7 @@ GenericTransferOperator::GenericTransferOperator(const FiniteElementSpace&
 
 void GenericTransferOperator::Mult(const Vector& x, Vector& y) const
 {
-   dom_gf->SetFromTrueDofs(x);
+   *dom_gf = x;
    if (dom_cf)
    {
       ran_gf->ProjectCoefficient(*dom_cf);
@@ -2245,7 +2245,7 @@ void GenericTransferOperator::Mult(const Vector& x, Vector& y) const
    {
       MFEM_ABORT("Coefficient not defined");
    }
-   ran_gf->GetTrueDofs(y);
+   y = *ran_gf;
 }
 
 TransferOperator::TransferOperator(const FiniteElementSpace& lFESpace_,

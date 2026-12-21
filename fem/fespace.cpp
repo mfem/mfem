@@ -4123,7 +4123,10 @@ void FiniteElementSpace::GetTrueTransferOperator(
    Operator::Type req_type = T.Type();
    GetTransferOperator(coarse_fes, T);
 
-   if (req_type == Operator::MFEM_SPARSEMAT)
+   // GetTransferOperator() may return a matrix-free operator even if a
+   // SparseMatrix was requested, e.g. for different FE collections.
+   if (req_type == Operator::MFEM_SPARSEMAT &&
+       T.Type() == Operator::MFEM_SPARSEMAT)
    {
       if (GetConformingRestriction())
       {
