@@ -103,6 +103,8 @@ int main(int argc, char *argv[])
       args.PrintOptions(cout);
    }
 
+   MFEM_VERIFY(!(fa && static_cond),
+               "Static condensation is not supported with full assembly!");
    if (amg_elast && !static_cond && reorder_space)
    {
       if (myid == 0)
