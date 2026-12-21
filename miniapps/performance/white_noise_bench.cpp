@@ -131,6 +131,7 @@ struct Settings
    int verification_samples = 4096;
    int seed = 20261115;
    int device_id = 0;
+   bool four_rank_hex = false;
 
    int Dimension() const
    {
@@ -153,15 +154,18 @@ struct Settings
              (layout == "nodes" || layout == "vdim") &&
              (algorithm == "all" || algorithm == "legacy" ||
               algorithm == "uncached" || algorithm == "ordinary" ||
-              algorithm == "fast" || IsCholesky(algorithm)) &&
+              algorithm == "fast" || algorithm == "fused" || IsCholesky(algorithm)) &&
              cells >= 0 && order >= (family == "h1" ? 1 : 0) &&
              order <= (std::numeric_limits<int>::max() - 1) / 2 &&
              components > 0 && samples > 0 && batches > 0 && warmup >= 0 &&
+             (!four_rank_hex || (Ranks() == 4 && shape == "hex" && cells >= 2)) &&
              verification_samples >= 256 && seed > 0 && device_id >= 0 &&
              seed <= std::numeric_limits<int>::max() - (Ranks() - 1) &&
              (algorithm != "legacy" || components == 1) &&
+             (algorithm != "fused" || (backend == "hip" && shape == "hex" &&
+                                       order >= 1 && order <= 10)) &&
              (backend == "cpu" || algorithm == "all" || algorithm == "fast" ||
-              IsCholesky(algorithm));
+              algorithm == "fused" || IsCholesky(algorithm));
    }
 };
 
@@ -184,11 +188,30 @@ struct Problem
 
    Problem(const Settings &settings, int cells)
    {
-      Mesh serial_mesh = MakeMesh(settings, cells);
 #ifdef MFEM_USE_MPI
-      mesh.reset(new ParMesh(MPI_COMM_WORLD, serial_mesh));
+      if (settings.four_rank_hex)
+      {
+         int coarse = cells;
+         while (coarse > 64)
+         {
+            MFEM_VERIFY(coarse % 2 == 0, "Choose n = coarse * 2^k, coarse <= 64.");
+            coarse /= 2;
+         }
+         {
+            Mesh seed_mesh = MakeMesh(settings, coarse);
+            int parts[3] = {2, 2, 1};
+            std::unique_ptr<int[]> partition(seed_mesh.CartesianPartitioning(parts));
+            mesh.reset(new ParMesh(MPI_COMM_WORLD, seed_mesh, partition.get()));
+         }
+         for (int size = coarse; size < cells; size *= 2) { mesh->UniformRefinement(); }
+      }
+      else
+      {
+         Mesh serial_mesh = MakeMesh(settings, cells);
+         mesh.reset(new ParMesh(MPI_COMM_WORLD, serial_mesh));
+      }
 #else
-      mesh.reset(new Mesh(std::move(serial_mesh)));
+      mesh.reset(new Mesh(MakeMesh(settings, cells)));
 #endif
       if (std::string(settings.space) == "h1")
       {
@@ -286,12 +309,13 @@ struct SampleMethod
                                              Rule(settings, problem)));
          normals.reset(new QuadratureFunction(*quadrature,
                                              settings.components));
-         auto *integrator = new QuadratureWhiteNoiseLFIntegrator(
-            *problem.space, *normals);
+         using Kernel = QuadratureWhiteNoiseLFIntegrator::TensorKernel;
+         auto *integrator = new QuadratureWhiteNoiseLFIntegrator(*problem.space,
+                            *normals, method == "fused" ? Kernel::FusedHex : Kernel::Staged);
          integrator->UseBasisCache(method != "uncached");
          rhs.AddDomainIntegrator(integrator);
       }
-      rhs.UseFastAssembly(method == "fast");
+      rhs.UseFastAssembly(method == "fast" || method == "fused");
    }
 
    void Generate(std::uint64_t sample)
@@ -337,7 +361,8 @@ struct Verification
    double covariance_z = 0.0;
 };
 
-double CheckQuadrature(const Settings &settings, Problem &problem)
+double CheckQuadrature(const Settings &settings, Problem &problem,
+                       SampleMethod *fused = nullptr)
 {
    SampleMethod fast(settings, problem, "fast");
    SampleMethod ordinary(settings, problem, "ordinary");
@@ -349,8 +374,9 @@ double CheckQuadrature(const Settings &settings, Problem &problem)
       const double scale = GlobalMax(fast.true_rhs.Normlinf());
       const double minimum_scale = std::numeric_limits<real_t>::min();
       const double denominator = std::max(scale, minimum_scale);
-      for (SampleMethod *reference : {&ordinary, &uncached})
+      for (SampleMethod *reference : {&ordinary, &uncached, fused})
       {
+         if (!reference) { continue; }
          reference->Draw(std::uint64_t(sample));
          Vector difference(fast.true_rhs);
          difference -= reference->true_rhs;
@@ -444,7 +470,7 @@ bool CheckLocalCurvedMass(const Settings &settings, Problem &problem,
 bool Verify(const Settings &settings, const std::vector<std::string> &methods,
             std::vector<Verification> &results)
 {
-   Problem problem(settings, 1);
+   Problem problem(settings, settings.four_rank_hex ? 2 : 1);
    const double tolerance = 5000 * std::numeric_limits<real_t>::epsilon();
    constexpr int probe_count = 3;
    std::array<Vector, probe_count> probes;
@@ -508,6 +534,10 @@ bool Verify(const Settings &settings, const std::vector<std::string> &methods,
       if (IsCholesky(method))
       {
          error = CheckCholesky(settings, problem, sampling);
+      }
+      else if (method == "fused")
+      {
+         error = CheckQuadrature(settings, problem, &sampling);
       }
       else if (method != "legacy")
       {
@@ -678,7 +708,7 @@ void Benchmark(const Settings &settings, const std::string &method,
       if (elements > 0)
       {
          if (method == "uncached") { work_bytes += dofs * scalar_bytes; }
-         if (!settings.Simplex())
+         if (!settings.Simplex() && method != "fused")
          {
             const FiniteElement &element = *problem.space->GetTypicalFE();
             const IntegrationRule &rule = Rule(settings, problem);
@@ -748,6 +778,8 @@ int main(int argc, char *argv[])
    args.AddOption(&settings.space, "-s", "--space", "h1 or value-mapped l2.");
    args.AddOption(&settings.cells, "-n", "--cells",
                   "Cartesian cells per axis; 0 selects 64 in 2D, 16 in 3D.");
+   args.AddOption(&settings.four_rank_hex, "-4rh", "--four-rank-hex", "-no-4rh",
+                  "--default-partition", "Partition a coarse hex cube 2x2x1 across four MPI ranks, then refine in parallel.");
    args.AddOption(&settings.order, "-o", "--order", "Finite element degree.");
    args.AddOption(&settings.components, "-vd", "--vdim", "Vector dimension.");
    args.AddOption(&settings.ordering, "-ord", "--ordering", "nodes or vdim.");
@@ -757,7 +789,8 @@ int main(int argc, char *argv[])
                   "Visible device index.");
    args.AddOption(&settings.method, "-m", "--method",
                   "all, cholesky (MFEM CPU factors or CUDA cuSOLVER), chol-mfem "
-                  "(portable), legacy (CPU), uncached, ordinary, or fast.");
+                  "(portable), legacy (CPU), uncached, ordinary, fast, or "
+                  "fused (opt-in HIP hex Q1-Q10).");
    args.AddOption(&settings.samples, "-ns", "--samples",
                   "Samples per timed batch.");
    args.AddOption(&settings.batches, "-nb", "--batches",
@@ -781,6 +814,7 @@ int main(int argc, char *argv[])
       {
          std::cerr << "Invalid options. Legacy requires scalar spaces; timed "
                    << "legacy/uncached/ordinary require --device cpu. "
+                   << "Fused requires --device hip --geometry hex, order 1-10. "
                    << "Counts must be "
                    << "positive (warmup/cells may be zero); "
                    << "verify-samples >= 256. "

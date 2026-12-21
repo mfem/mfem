@@ -795,6 +795,10 @@ public:
 /// Assemble white-noise loads from supplied standard-normal quadrature entries.
 class QuadratureWhiteNoiseLFIntegrator : public LinearFormIntegrator
 {
+public:
+   enum class TensorKernel { Staged, FusedHex };
+
+private:
    const FiniteElementSpace &space;
    const QuadratureFunction &normal_q;
    const QuadratureSpace *quadrature_space;
@@ -807,6 +811,7 @@ class QuadratureWhiteNoiseLFIntegrator : public LinearFormIntegrator
    const DofToQuad *maps = nullptr;
    const DofToQuad *ordinary_maps = nullptr;
    bool use_basis_cache = true;
+   const TensorKernel tensor_kernel;
    Vector shape;
    Vector square_root_weights;
    Vector first_work;
@@ -828,6 +833,10 @@ public:
    */
    QuadratureWhiteNoiseLFIntegrator(const FiniteElementSpace &fes,
                                    const QuadratureFunction &normal_q);
+
+   QuadratureWhiteNoiseLFIntegrator(const FiniteElementSpace &fes,
+                                   const QuadratureFunction &normal_q,
+                                   TensorKernel kernel);
 
    /** @brief Enable reference-basis cache use in ordinary assembly (default).
 

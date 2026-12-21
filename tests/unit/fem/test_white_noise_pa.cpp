@@ -173,6 +173,37 @@ void CheckNoiseCovariance(FiniteElementSpace &space, const IntegrationRule *rule
 
 }
 
+TEST_CASE("Fused HIP hex matches staged element loads", "[WhiteNoisePA][GPU]")
+{
+   if (!Device::Allows(Backend::HIP_MASK)) { return; }
+   const int order = GENERATE(1, 6, 10);
+   Mesh mesh = NoiseMesh(Geometry::CUBE);
+   const int components = 2;
+   H1_FECollection collection(order, 3);
+   FiniteElementSpace space(&mesh, &collection, components);
+   QuadratureSpace quadrature(mesh, NoiseRule(Geometry::CUBE, 2 * order));
+   QuadratureFunction normals(quadrature, components);
+   QuadratureGaussianSampler sampler(175);
+   sampler.Generate(17, normals);
+   QuadratureWhiteNoiseLFIntegrator staged(space, normals);
+   QuadratureWhiteNoiseLFIntegrator fused(space, normals,
+         QuadratureWhiteNoiseLFIntegrator::TensorKernel::FusedHex);
+   Array<int> markers({0, 1});
+   const int entries = space.GetTypicalFE()->GetDof() * components;
+   Vector reference(entries * mesh.GetNE()), actual(reference.Size());
+   reference = 0.75;
+   actual = 0.75;
+   staged.AssembleDevice(space, markers, reference);
+   fused.AssembleDevice(space, markers, actual);
+   const real_t *expected = reference.HostRead(), *output = actual.HostRead();
+   for (int entry = 0; entry < entries; ++entry)
+   {
+      REQUIRE(output[entry] == real_t(0.75));
+      REQUIRE(std::abs(output[entry + entries] - expected[entry + entries]) <=
+              noise_tolerance);
+   }
+}
+
 TEST_CASE("Quadrature Gaussian Philox known answer", "[WhiteNoisePA][GPU]")
 {
    const std::uint32_t expected[] =

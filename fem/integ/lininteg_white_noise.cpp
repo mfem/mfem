@@ -1,5 +1,6 @@
 #include "../fem.hpp"
 #include "../../general/forall.hpp"
+#include "lininteg_white_noise_fused.hpp"
 #include <cmath>
 #include <limits>
 
@@ -127,13 +128,26 @@ void WhiteNoiseFull(const DofToQuad &maps, int elements, int components,
 
 QuadratureWhiteNoiseLFIntegrator::QuadratureWhiteNoiseLFIntegrator(
    const FiniteElementSpace &fes, const QuadratureFunction &normal_q_)
+   : QuadratureWhiteNoiseLFIntegrator(fes, normal_q_, TensorKernel::Staged)
+{ }
+
+QuadratureWhiteNoiseLFIntegrator::QuadratureWhiteNoiseLFIntegrator(
+   const FiniteElementSpace &fes, const QuadratureFunction &normal_q_,
+   TensorKernel kernel)
    : space(fes), normal_q(normal_q_),
      quadrature_space(dynamic_cast<const QuadratureSpace*>(normal_q.GetSpace())),
      mesh_sequence(fes.GetMesh()->GetSequence()),
      space_sequence(fes.GetSequence()), vector_dimension(fes.GetVDim()),
-     quadrature_size(quadrature_space ? quadrature_space->GetSize() : 0)
+     quadrature_size(quadrature_space ? quadrature_space->GetSize() : 0),
+     tensor_kernel(kernel)
 {
    VerifyBinding();
+   if (tensor_kernel == TensorKernel::FusedHex)
+   {
+      MFEM_VERIFY(Device::Allows(Backend::HIP_MASK) && UsesTensorBasis(space) &&
+                  space.GetTypicalFE()->GetGeomType() == Geometry::CUBE,
+                  "The fused white-noise kernel requires HIP and tensor hexes.");
+   }
    space.GetMesh()->EnsureNodes();
    square_root_weights.UseDevice(true);
    first_work.UseDevice(true);
@@ -239,15 +253,24 @@ void QuadratureWhiteNoiseLFIntegrator::Prepare()
                         "Tensor quadrature must use identical 1D point sets "
                         "in lexicographic order.");
          }
-         const std::int64_t first_size =
-            std::int64_t(normal_q.Size() / maps->nqpt) * maps->ndof;
-         first_work.SetSize(WhiteNoiseSize(first_size), Device::GetMemoryType());
-         if (mesh.Dimension() == 3)
+         if (tensor_kernel == TensorKernel::FusedHex)
          {
-            const std::int64_t second_size =
-               (first_size / maps->nqpt) * maps->ndof;
-            second_work.SetSize(WhiteNoiseSize(second_size),
-                                Device::GetMemoryType());
+            MFEM_VERIFY(maps->ndof == maps->nqpt && maps->ndof >= 2 &&
+                        maps->ndof <= 11, "Fused hex requires Q1-Q10 with "
+                        "one quadrature point per basis function in 1D.");
+         }
+         else
+         {
+            const std::int64_t first_size =
+               std::int64_t(normal_q.Size() / maps->nqpt) * maps->ndof;
+            first_work.SetSize(WhiteNoiseSize(first_size), Device::GetMemoryType());
+            if (mesh.Dimension() == 3)
+            {
+               const std::int64_t second_size =
+                  (first_size / maps->nqpt) * maps->ndof;
+               second_work.SetSize(WhiteNoiseSize(second_size),
+                                   Device::GetMemoryType());
+            }
          }
       }
       else
@@ -284,6 +307,12 @@ void QuadratureWhiteNoiseLFIntegrator::AssembleDevice(
    MFEM_VERIFY(element_rhs.Size() == WhiteNoiseSize(
                   std::int64_t(space.GetTypicalFE()->GetDof()) *
                   vector_dimension * elements), "Invalid element vector size.");
+   if (tensor_kernel == TensorKernel::FusedHex)
+   {
+      internal::WhiteNoiseFusedHex(*maps, elements, vector_dimension, markers,
+                                   square_root_weights, normal_q, element_rhs);
+      return;
+   }
    if (!UsesTensorBasis(space))
    {
       WhiteNoiseFull(*maps, elements, vector_dimension, markers,
