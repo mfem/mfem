@@ -580,9 +580,10 @@ void SumIntegrator::AssembleDiagonalMF(Vector &diag)
 void SumIntegrator::AssembleEA(const FiniteElementSpace &fes, Vector &emat,
                                const bool add)
 {
+   // Only the first integrator may overwrite emat (when add == false).
    for (int i = 0; i < integrators.Size(); i++)
    {
-      integrators[i]->AssembleEA(fes, emat, add);
+      integrators[i]->AssembleEA(fes, emat, add || i > 0);
    }
 }
 
@@ -591,9 +592,11 @@ void SumIntegrator::AssembleEAInteriorFaces(const FiniteElementSpace &fes,
                                             Vector &ea_data_ext,
                                             const bool add)
 {
+   // Only the first integrator may overwrite the data (when add == false).
    for (int i = 0; i < integrators.Size(); i++)
    {
-      integrators[i]->AssembleEAInteriorFaces(fes,ea_data_int,ea_data_ext,add);
+      integrators[i]->AssembleEAInteriorFaces(fes, ea_data_int, ea_data_ext,
+                                              add || i > 0);
    }
 }
 
@@ -601,9 +604,10 @@ void SumIntegrator::AssembleEABoundaryFaces(const FiniteElementSpace &fes,
                                             Vector &ea_data_bdr,
                                             const bool add)
 {
+   // Only the first integrator may overwrite ea_data_bdr (when add == false).
    for (int i = 0; i < integrators.Size(); i++)
    {
-      integrators[i]->AssembleEABoundaryFaces(fes, ea_data_bdr, add);
+      integrators[i]->AssembleEABoundaryFaces(fes, ea_data_bdr, add || i > 0);
    }
 }
 
@@ -1764,6 +1768,19 @@ const IntegrationRule &ConvectionIntegrator::GetRule(
    return GetRule(el,el,Trans);
 }
 
+const IntegrationRule &VectorMassIntegrator::GetRule(
+   const FiniteElement &trial_fe, const FiniteElement &test_fe,
+   const ElementTransformation &Trans) const
+{
+   const int order = trial_fe.GetOrder() + test_fe.GetOrder() +
+                     Trans.OrderW() + Q_order;
+   if (trial_fe.Space() == FunctionSpace::rQk)
+   {
+      return RefinedIntRules.Get(trial_fe.GetGeomType(), order);
+   }
+   return IntRules.Get(trial_fe.GetGeomType(), order);
+}
+
 void VectorMassIntegrator::AssembleElementMatrix
 ( const FiniteElement &el, ElementTransformation &Trans,
   DenseMatrix &elmat )
@@ -1790,19 +1807,7 @@ void VectorMassIntegrator::AssembleElementMatrix
 
 
    const IntegrationRule *ir = GetIntegrationRule(el, Trans);
-   if (ir == NULL)
-   {
-      int order = 2 * el.GetOrder() + Trans.OrderW() + Q_order;
-
-      if (el.Space() == FunctionSpace::rQk)
-      {
-         ir = &RefinedIntRules.Get(el.GetGeomType(), order);
-      }
-      else
-      {
-         ir = &IntRules.Get(el.GetGeomType(), order);
-      }
-   }
+   if (ir == NULL) { ir = &GetRule(el, el, Trans); }
 
    elmat = 0.0;
    for (int s = 0; s < ir->GetNPoints(); s++)
@@ -1874,20 +1879,7 @@ void VectorMassIntegrator::AssembleElementMatrix2(
 
 
    const IntegrationRule *ir = GetIntegrationRule(trial_fe, test_fe, Trans);
-   if (ir == NULL)
-   {
-      int order = (trial_fe.GetOrder() + test_fe.GetOrder() +
-                   Trans.OrderW() + Q_order);
-
-      if (trial_fe.Space() == FunctionSpace::rQk)
-      {
-         ir = &RefinedIntRules.Get(trial_fe.GetGeomType(), order);
-      }
-      else
-      {
-         ir = &IntRules.Get(trial_fe.GetGeomType(), order);
-      }
-   }
+   if (ir == NULL) { ir = &GetRule(trial_fe, test_fe, Trans); }
 
    elmat = 0.0;
    for (int s = 0; s < ir->GetNPoints(); s++)
