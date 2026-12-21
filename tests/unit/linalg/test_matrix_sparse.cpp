@@ -503,8 +503,11 @@ TEST_CASE("SparseMatrix batch EliminateRowCol missing symmetric",
       return a;
    };
 
+   // Use two essential rows so the finalized path takes the batched
+   // implementation instead of the small-set per-row fallback.
    Array<int> ess;
    ess.Append(0);
+   ess.Append(2);
 
    for (bool finalized : {false, true})
    {
