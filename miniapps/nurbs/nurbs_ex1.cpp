@@ -189,7 +189,8 @@ int main(int argc, char *argv[])
    args.AddOption(&mesh_file, "-m", "--mesh",
                   "Mesh file to use.");
    args.AddOption(&mesh_order, "-mo", "--mesh-order",
-                  "Order for the isoparametric  mesh");
+                  "Elevate the NURBS mesh to at least this order,"
+                  " -1 to keep the mesh order.");
    args.AddOption(&ref_levels, "-r", "--refine",
                   "Number of times to refine the mesh uniformly, -1 for auto.");
    args.AddOption(&per_file, "-p", "--per",
@@ -248,14 +249,10 @@ int main(int argc, char *argv[])
    //    in a refinement file. We choose 'ref_levels' to be the largest number
    //    that gives a final mesh with no more than 50,000 elements.
    {
-      if (mesh->NURBSext)
+      // Elevate the degree of all knot vectors to at least 'mesh_order'
+      if (mesh->NURBSext && (mesh_order > 0))
       {
-         const int mesh_order_cur = mesh->NURBSext->GetOrder();
-         if ((mesh_order_cur != NURBSFECollection::VariableOrder) &&
-             (mesh_order > 0))
-         {
-            mesh->DegreeElevate(mesh_order - mesh_order_cur);
-         }
+         mesh->DegreeElevate(mesh_order, mesh_order);
       }
 
       // Mesh refinement as defined in refinement file
