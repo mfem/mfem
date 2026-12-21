@@ -254,8 +254,6 @@ HiopNlpOptimizer::HiopNlpOptimizer(MPI_Comm comm_)
 
 void HiopNlpOptimizer::SetOptimizationProblem(const OptimizationProblem &prob)
 {
-   MFEM_VERIFY(prob.IsFinalized(), "OptimizationProblem must be finalized "
-               "before being passed to HiOp.");
    height = width = prob.GetFieldSizes().Sum();
 
 #ifdef MFEM_USE_MPI

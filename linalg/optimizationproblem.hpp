@@ -149,7 +149,7 @@ public:
        @param[out] Y  Resized to one block of size Height(). */
    void MultMV(const MultiVector &X, MultiVector &Y) const override
    {
-      MFEM_VERIFY(X.NumBlocks() == 1,
+      MFEM_ASSERT(X.NumBlocks() == 1,
                   "LinearMVOperator expects a single input block.");
       Y.SetNumBlocks(1);
       Y[0].SetSize(height);
@@ -234,13 +234,13 @@ public:
       if (derivative_op) { SetDerivative(derivative_op, take_ownership); }
    }
 
-   /** @brief Evaluate the stored callable; abort if the callable is empty.
+   /** @brief Evaluate the stored callable; requires a non-empty callable.
 
        @param[in] x  Input blocks with sizes InputSizes().
        @return The response value. */
    real_t Eval(const MultiVector &x) const override
    {
-      MFEM_VERIFY(eval_func, "Eval function must not be null.");
+      MFEM_ASSERT(eval_func, "Eval function must not be null.");
       return eval_func(x);
    }
 
