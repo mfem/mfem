@@ -167,7 +167,7 @@ const real_t &BandMatrix::Elem(int i, int j) const
 
 BandMatrix &BandMatrix::operator*=(real_t c)
 {
-   int s = GetStoredSize();
+   const int s = GetStoredSize();
    for (int i = 0; i < s; i++)
    {
       data[i] *= c;
@@ -219,12 +219,12 @@ void BandMatrix::Solve(const Vector &x, Vector &y, bool verbose) const
 
 }
 
-void BandMatrix::Inverse(DenseMatrix &dm)
+void BandMatrix::Inverse(DenseMatrix &dm) const
 {
 #ifdef MFEM_DEBUG
    if (Height() <= 0 || Height() != Width())
    {
-      mfem_error("DenseMatrix::Invert(): dimension mismatch");
+      mfem_error("BandMatrix::Inverse(): dimension mismatch");
    }
 #endif
 
@@ -271,7 +271,7 @@ void BandMatrix::Invert(real_t tol, int bw)
 #ifdef MFEM_DEBUG
    if (Height() <= 0 || Height() != Width())
    {
-      mfem_error("DenseMatrix::Invert(): dimension mismatch");
+      mfem_error("BandMatrix::Invert(): dimension mismatch");
    }
 #endif
 
@@ -284,7 +284,7 @@ void BandMatrix::Invert(real_t tol, int bw)
    else
    {
       DenseMatrix ans(height);
-      DenseMatrix I = DenseMatrix::Identity(height);
+      const DenseMatrix I = DenseMatrix::Identity(height);
       if (bw < 0) // Find bandwidth
       {
          int i;
@@ -477,14 +477,13 @@ real_t BandLUFactors::Det(int m) const
 void BandLUFactors::Solve(int m, int n, real_t *X) const
 {
 #ifdef MFEM_USE_LAPACK
-   int bw_ = bw; // avoid const error
+   int bw_ = bw; // non-const copy for the LAPACK interface
    int ldab = 3*bw + 1;
-   bool transpose = false;
-   char trans = transpose ? 'T' : 'N';
+   char trans = 'N';
    int info;
    MFEM_LAPACK_PREFIX(gbtrs_)(&trans, &m, &bw_, &bw_, &n, data, &ldab,
                               ipiv, X, &m, &info);
-   MFEM_ASSERT(info == 0, "BandedFactorizedSolve failed in LAPACK");
+   MFEM_ASSERT(info == 0, "BandLUFactors::Solve failed in LAPACK");
 #else
    mfem_error("BandLUFactors::Solve requires lapack");
 #endif
@@ -520,7 +519,7 @@ BandMatrixInverse::BandMatrixInverse(const BandMatrix &mat)
 
 void BandMatrixInverse::Factor(const BandMatrix &mat)
 {
-   MFEM_VERIFY(mat.height == mat.width, "DenseMatrix is not square!");
+   MFEM_VERIFY(mat.height == mat.width, "BandMatrix is not square!");
    if (width != mat.width ||
        factors->bw != mat.bandwidth )
    {

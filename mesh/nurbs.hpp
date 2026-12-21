@@ -244,8 +244,8 @@ public:
                                        bool reuse_inverse) const;
 
    /// Different interface to same routine
-   MFEM_DEPRECATED  void GetInterpolant(const Vector &x, const Vector &u,
-                                        Vector &a, bool reuse_inverse) const;
+   MFEM_DEPRECATED void GetInterpolant(const Vector &x, const Vector &u,
+                                       Vector &a, bool reuse_inverse) const;
 
    /** @anchor mfem_KnotVector_interpolation
        @name Methods for interpolating NURBS curves.

@@ -32,7 +32,7 @@ private:
    mutable int solve_cnt = 0;
 
    /// Compute the inverse and places it in DenseMatrix @ dm
-   void Inverse(DenseMatrix &dm);
+   void Inverse(DenseMatrix &dm) const;
 
 public:
 
@@ -405,7 +405,7 @@ MFEM_DEPRECATED void BandedFactorizedSolve(int KL, int KU,
 #endif
 
 // Inline methods
-inline real_t &BandMatrix ::operator()(int i, int j)
+inline real_t &BandMatrix::operator()(int i, int j)
 {
    MFEM_ASSERT(data && i >= 0 && i < height
                && j >= 0 && j < width
@@ -413,7 +413,7 @@ inline real_t &BandMatrix ::operator()(int i, int j)
    return data[j - i + bandwidth + i*stride];
 }
 
-inline const real_t &BandMatrix ::operator()(int i, int j) const
+inline const real_t &BandMatrix::operator()(int i, int j) const
 {
    MFEM_ASSERT(data && i >= 0 && i < height && j >= 0 && j < width, "");
    if (j >= i - bandwidth && j <= i + bandwidth)

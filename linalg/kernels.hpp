@@ -194,21 +194,13 @@ void BandMult(const int height, const int width, const int bandwidth,
               const TA *data,
               const TX *x, TY *y)
 {
-
-   if (width == 0)
-   {
-      for (int row = 0; row < height; row++)
-      {
-         y[row] = 0.0;
-      }
-      return;
-   }
-   int stride = 2*bandwidth + 1;
+   const int stride = 2*bandwidth + 1;
    for (int row = 0; row < height; row++)
    {
-      int start  = std::max(row - bandwidth, 0);
-      int end    = std::min(row + bandwidth, width-1);
-      const TA *d_row  = &data[row*stride];
+      // Rows outside the band of any column (start > end) are set to zero
+      const int start = std::max(row - bandwidth, 0);
+      const int end = std::min(row + bandwidth, width-1);
+      const TA *d_row = &data[row*stride];
 
       TY y_row = 0.0;
       for (int col = start; col <= end; col++)

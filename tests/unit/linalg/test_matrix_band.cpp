@@ -11,7 +11,6 @@
 
 #include "mfem.hpp"
 #include "unit_tests.hpp"
-#include "linalg/dtensor.hpp"
 
 
 using namespace mfem;
