@@ -453,74 +453,56 @@ void MemoryManager::MemCopy(void *dst, const void *src, size_t nbytes,
                             MemoryType dst_loc, MemoryType src_loc,
                             bool need_sync)
 {
-   MFEM_MEM_OP_BENCH_SCOPE(10, dst != src);
+   const bool dst_gpu = IsGpuMemory(dst_loc);
+   const bool src_gpu = IsGpuMemory(src_loc);
+   MFEM_MEM_OP_BENCH_SCOPE(10, dst != src && (dst_gpu || src_gpu));
    if (dst == src)
    {
       // A raw host pointer may only be identified as pinned or managed by
       // the other argument's memory type.
-      const auto shared_memory = [](MemoryType mt)
-      {
-         return mt >= MemoryType::HOST_PINNED && IsHostMemory(mt);
-      };
       if (need_sync && nbytes &&
-          (shared_memory(dst_loc) || shared_memory(src_loc)))
+          ((dst_gpu && IsHostMemory(dst_loc)) ||
+           (src_gpu && IsHostMemory(src_loc))))
       {
-         Device::DeviceSync();
+         MFEM_DEVICE_SYNC;
       }
       return;
    }
+   if (dst_gpu || src_gpu)
+   {
 #if defined(MFEM_USE_CUDA)
-   if (Device::Allows(Backend::CUDA_MASK))
-   {
       MFEM_GPU_CHECK(cudaMemcpy(dst, src, nbytes, cudaMemcpyDefault));
-   }
-   else
-   {
-      std::memcpy(dst, src, nbytes);
-   }
 #elif defined(MFEM_USE_HIP)
-   if (Device::Allows(Backend::HIP_MASK))
-   {
       MFEM_GPU_CHECK(hipMemcpy(dst, src, nbytes, hipMemcpyDefault));
+#endif
    }
    else
    {
       std::memcpy(dst, src, nbytes);
    }
-#else
-   std::memcpy(dst, src, nbytes);
-#endif
 }
 
 void MemoryManager::MemCopyAsync(void *dst, const void *src, size_t nbytes,
                                  MemoryType dst_loc, MemoryType src_loc)
 {
-   MFEM_MEM_OP_BENCH_SCOPE(10, dst != src);
+   const bool use_gpu = IsGpuMemory(dst_loc) || IsGpuMemory(src_loc);
+   MFEM_MEM_OP_BENCH_SCOPE(10, dst != src && use_gpu);
    if (dst == src)
    {
       return;
    }
+   if (use_gpu)
+   {
 #if defined(MFEM_USE_CUDA)
-   if (Device::Allows(Backend::CUDA_MASK))
-   {
       MFEM_GPU_CHECK(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDefault));
-   }
-   else
-   {
-      std::memcpy(dst, src, nbytes);
-   }
 #elif defined(MFEM_USE_HIP)
-   if (Device::Allows(Backend::HIP_MASK))
-   {
       MFEM_GPU_CHECK(hipMemcpyAsync(dst, src, nbytes, hipMemcpyDefault));
+#endif
    }
    else
    {
       std::memcpy(dst, src, nbytes);
    }
-#else
-   std::memcpy(dst, src, nbytes);
-#endif
 }
 
 MemoryManager &MemoryManager::Instance()
@@ -888,6 +870,20 @@ char *MemoryManager::Alloc(size_t nbytes, MemoryType type)
          allocs[static_cast<int>(type)]->Alloc(&res, nbytes);
    }
    return static_cast<char *>(res);
+}
+
+void MemoryManager::AllocateSegmentBuffer(RBase::Segment &seg, size_t segment,
+                                          bool on_device)
+{
+   auto &loc = seg.mtypes[on_device];
+   if (loc == MemoryType::DEFAULT || loc == MemoryType::PRESERVE)
+   {
+      loc = GetDualMemoryType(seg.mtypes[!on_device]);
+   }
+   auto &ptr = seg.lowers[on_device];
+   ptr = Alloc(seg.nbytes, loc);
+   segment_maps[on_device].emplace(ptr, segment);
+   MFEM_MEM_OP_DEBUG_ADD(0, ptr, ptr + seg.nbytes, "alloc " << (int)loc);
 }
 
 size_t MemoryManager::RBase::InsertMarker(size_t segment, ptrdiff_t offset,
@@ -1559,18 +1555,7 @@ char *MemoryManager::Write(size_t segment, size_t offset, size_t nbytes,
       auto &seg = storage.GetSegment(segment);
       if (!seg.lowers[on_device])
       {
-         // need to allocate
-         if (seg.mtypes[on_device] == MemoryType::DEFAULT ||
-             seg.mtypes[on_device] == MemoryType::PRESERVE)
-         {
-            seg.mtypes[on_device] = GetDualMemoryType(seg.mtypes[!on_device]);
-         }
-         seg.lowers[on_device] = Alloc(seg.nbytes, seg.mtypes[on_device]);
-         segment_maps[on_device].emplace(seg.lowers[on_device], segment);
-
-         MFEM_MEM_OP_DEBUG_ADD(0, seg.lowers[on_device],
-                               seg.lowers[on_device] + seg.nbytes,
-                               "alloc " << (int)seg.mtypes[on_device]);
+         AllocateSegmentBuffer(seg, segment, on_device);
       }
       // Repeated writes need no tree updates when validity is unchanged.
       if (seg.roots[on_device] ||
@@ -1804,17 +1789,7 @@ char *MemoryManager::ReadWrite(size_t segment, size_t offset, size_t nbytes,
 
       if (!seg.lowers[on_device])
       {
-         // need to allocate
-         if (seg.mtypes[on_device] == MemoryType::DEFAULT ||
-             seg.mtypes[on_device] == MemoryType::PRESERVE)
-         {
-            seg.mtypes[on_device] = GetDualMemoryType(seg.mtypes[!on_device]);
-         }
-         seg.lowers[on_device] = Alloc(seg.nbytes, seg.mtypes[on_device]);
-         segment_maps[on_device].emplace(seg.lowers[on_device], segment);
-         MFEM_MEM_OP_DEBUG_ADD(0, seg.lowers[on_device],
-                               seg.lowers[on_device] + seg.nbytes,
-                               "alloc " << (int)seg.mtypes[on_device]);
+         AllocateSegmentBuffer(seg, segment, on_device);
       }
       MarkValid(segment, on_device, offset, offset + nbytes,
                 [&](auto start, auto stop)
@@ -1829,18 +1804,7 @@ char *MemoryManager::ReadWrite(size_t segment, size_t offset, size_t nbytes,
       {
          if (!seg.lowers[!on_device])
          {
-            // need to allocate
-            if (seg.mtypes[!on_device] == MemoryType::DEFAULT ||
-                seg.mtypes[!on_device] == MemoryType::PRESERVE)
-            {
-               seg.mtypes[!on_device] =
-                  GetDualMemoryType(seg.mtypes[on_device]);
-            }
-            seg.lowers[!on_device] = Alloc(seg.nbytes, seg.mtypes[!on_device]);
-            segment_maps[!on_device].emplace(seg.lowers[!on_device], segment);
-            MFEM_MEM_OP_DEBUG_ADD(0, seg.lowers[!on_device],
-                                  seg.lowers[!on_device] + seg.nbytes,
-                                  "alloc " << (int)seg.mtypes[!on_device]);
+            AllocateSegmentBuffer(seg, segment, !on_device);
          }
          else
          {
@@ -1887,17 +1851,7 @@ const char *MemoryManager::Read(size_t segment, size_t offset, size_t nbytes,
 
       if (!seg.lowers[on_device])
       {
-         // need to allocate
-         if (seg.mtypes[on_device] == MemoryType::DEFAULT ||
-             seg.mtypes[on_device] == MemoryType::PRESERVE)
-         {
-            seg.mtypes[on_device] = GetDualMemoryType(seg.mtypes[!on_device]);
-         }
-         seg.lowers[on_device] = Alloc(seg.nbytes, seg.mtypes[on_device]);
-         segment_maps[on_device].emplace(seg.lowers[on_device], segment);
-         MFEM_MEM_OP_DEBUG_ADD(0, seg.lowers[on_device],
-                               seg.lowers[on_device] + seg.nbytes,
-                               "alloc " << (int)seg.mtypes[on_device]);
+         AllocateSegmentBuffer(seg, segment, on_device);
       }
 
       bool need_sync = false;
@@ -1917,18 +1871,7 @@ const char *MemoryManager::Read(size_t segment, size_t offset, size_t nbytes,
       {
          if (!seg.lowers[!on_device])
          {
-            // need to allocate
-            if (seg.mtypes[!on_device] == MemoryType::DEFAULT ||
-                seg.mtypes[!on_device] == MemoryType::PRESERVE)
-            {
-               seg.mtypes[!on_device] =
-                  GetDualMemoryType(seg.mtypes[on_device]);
-            }
-            seg.lowers[!on_device] = Alloc(seg.nbytes, seg.mtypes[!on_device]);
-            segment_maps[!on_device].emplace(seg.lowers[!on_device], segment);
-            MFEM_MEM_OP_DEBUG_ADD(0, seg.lowers[!on_device],
-                                  seg.lowers[!on_device] + seg.nbytes,
-                                  "alloc " << (int)seg.mtypes[!on_device]);
+            AllocateSegmentBuffer(seg, segment, !on_device);
          }
          else
          {
@@ -2288,12 +2231,8 @@ size_t MemoryManager::CopyImpl(char **dst, MemoryType dloc,
       MFEM_VERIFY(dseg != nullptr, "Attempting to copy into nullptr");
       MFEM_ASSERT(dst == &dseg->lowers[on_device],
                   "dst doesn't correspond to dseg");
-      // perform lazy device allocation of dst
-      dseg->lowers[on_device] = Alloc(dseg->nbytes, dseg->mtypes[on_device]);
-      segment_maps[on_device].emplace(dseg->lowers[on_device], dsegment);
-      MFEM_MEM_OP_DEBUG_ADD(0, dseg->lowers[on_device],
-                            dseg->lowers[on_device] + dseg->nbytes,
-                            "alloc " << (int)dseg->mtypes[on_device]);
+      AllocateSegmentBuffer(*dseg, dsegment, on_device);
+      dloc = dseg->mtypes[on_device];
    }
    if (src0)
    {
@@ -2361,8 +2300,9 @@ void MemoryManager::Copy(size_t dst_seg, size_t src_seg, size_t dst_offset,
    }
 }
 
-void MemoryManager::CopyFromHost(size_t segment, size_t offset, const char *src,
-                                 size_t nbytes)
+void MemoryManager::CopyFromBuffer(size_t segment, size_t offset,
+                                   const char *src, MemoryType src_loc,
+                                   size_t nbytes)
 {
    if (nbytes == 0)
    {
@@ -2374,54 +2314,28 @@ void MemoryManager::CopyFromHost(size_t segment, size_t offset, const char *src,
    {
       if (!dseg.lowers[1])
       {
-         // perform lazy device allocation
-         dseg.lowers[1] = Alloc(dseg.nbytes, dseg.mtypes[1]);
-         segment_maps[1].emplace(dseg.lowers[1], segment);
-         MFEM_MEM_OP_DEBUG_ADD(0, dseg.lowers[1], dseg.lowers[1] + dseg.nbytes,
-                               "alloc " << (int)dseg.mtypes[1]);
+         AllocateSegmentBuffer(dseg, segment, true);
       }
       char *dst = dseg.lowers[1] + offset;
       MFEM_MEM_OP_DEBUG_BATCH_MEM_COPY(2, src, dst, nbytes, "",
-                                       MemoryType::HOST, dseg.mtypes[1]);
-      MemCopy(dst, src, nbytes, dseg.mtypes[1], MemoryType::HOST,
+                                       src_loc, dseg.mtypes[1]);
+      MemCopy(dst, src, nbytes, dseg.mtypes[1], src_loc,
               dst == src && HasValidHostRange(segment, offset, nbytes));
    }
    else
    {
       for (int i = 0; i < 2; ++i)
       {
-         std::vector<std::pair<ptrdiff_t, ptrdiff_t>,
-             AllocatorAdaptor<std::pair<ptrdiff_t, ptrdiff_t>>>
-             copy_segs{AllocatorAdaptor<std::pair<ptrdiff_t, ptrdiff_t>>(
-                          GetTempManagedMemoryType())};
-         CheckValid(segment, i, offset, offset + nbytes,
-                    [&](auto start, auto stop, bool valid)
-         {
-            if (valid)
-            {
-               copy_segs.emplace_back(start, stop);
-            }
-            return false;
-         });
-         if (!dseg.lowers[i] && copy_segs.size())
-         {
-            // perform lazy device allocation
-            dseg.lowers[i] = Alloc(dseg.nbytes, dseg.mtypes[i]);
-            segment_maps[i].emplace(dseg.lowers[i], segment);
-            MFEM_MEM_OP_DEBUG_ADD(0, dseg.lowers[i],
-                                  dseg.lowers[i] + dseg.nbytes,
-                                  "alloc " << (int)dseg.mtypes[i]);
-         }
-         // BatchMemCopy applies the same offsets to source and destination, offset
-         // src so it's canceled out and has no offset applied.
-         BatchMemCopy(dseg.lowers[i], src - offset, dseg.mtypes[i],
-                      MemoryType::HOST, copy_segs, i == 0);
+         const size_t curr = FindMarker(segment, offset, i);
+         CopyImpl(&dseg.lowers[i], dseg.mtypes[i], offset, curr, nbytes,
+                  src, nullptr, src_loc, MemoryType::DEFAULT, 0, 0, 0,
+                  &dseg, segment, i, i == 0);
       }
    }
 }
 
-void MemoryManager::CopyToHost(size_t segment, size_t offset, char *dst,
-                               size_t nbytes)
+void MemoryManager::CopyToBuffer(size_t segment, size_t offset, char *dst,
+                                 MemoryType dst_loc, size_t nbytes)
 {
    if (nbytes == 0)
    {
@@ -2440,7 +2354,7 @@ void MemoryManager::CopyToHost(size_t segment, size_t offset, char *dst,
    }
 
    size_t curr = 0;
-   CopyImpl(&dst, MemoryType::HOST, 0, curr, nbytes, sseg.lowers[0],
+   CopyImpl(&dst, dst_loc, 0, curr, nbytes, sseg.lowers[0],
             sseg.lowers[1], sseg.mtypes[0], sseg.mtypes[1], offset, sh_curr,
             sd_curr, nullptr, 0, false, true);
 }

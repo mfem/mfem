@@ -339,7 +339,7 @@ public:
 #ifdef MFEM_DEBUG
       return data.GetMemory().CheckReadWrite(false, col * height, height);
 #else
-      return &data[col * height];
+      return static_cast<real_t*>(data) + col * height;
 #endif
    }
    const real_t *GetColumn(int col) const
@@ -347,7 +347,7 @@ public:
 #ifdef MFEM_DEBUG
       return data.GetMemory().CheckRead(false, col * height, height);
 #else
-      return &data[col * height];
+      return static_cast<const real_t*>(data) + col * height;
 #endif
    }
 

@@ -209,6 +209,21 @@ private:
    // 1 holds device-only memory spaces
    std::map<const void *, size_t> segment_maps[2];
 
+   void AllocateSegmentBuffer(RBase::Segment &seg, size_t segment,
+                              bool on_device);
+
+   /// Whether this allocation type is backed by the GPU runtime.
+   static bool IsGpuMemory(MemoryType mt)
+   {
+#if defined(MFEM_USE_CUDA) || defined(MFEM_USE_HIP)
+      return mt >= MemoryType::HOST_PINNED && mt < MemoryType::SIZE &&
+             mt != MemoryType::DEVICE_DEBUG && mt != MemoryType::TEMP_DEVICE_DEBUG;
+#else
+      MFEM_CONTRACT_VAR(mt);
+      return false;
+#endif
+   }
+
    /// remove all validity markers for a segment
    void ClearSegment(size_t segment);
    void ClearSegment(RBase::Segment &seg);
@@ -280,10 +295,11 @@ private:
    void Unprotect(char *ptr, MemoryType loc, size_t offset, size_t nbytes);
    void Protect(char *ptr, MemoryType loc, size_t offset, size_t nbytes);
 
-   void CopyFromHost(size_t segment, size_t offset, const char *src,
-                     size_t nbytes);
+   void CopyFromBuffer(size_t segment, size_t offset, const char *src,
+                       MemoryType src_loc, size_t nbytes);
 
-   void CopyToHost(size_t segment, size_t offset, char *dst, size_t nbytes);
+   void CopyToBuffer(size_t segment, size_t offset, char *dst,
+                     MemoryType dst_loc, size_t nbytes);
 
    int CompareHostDevice(size_t segment, size_t offset, size_t nbytes);
 
@@ -646,6 +662,9 @@ protected:
    mutable Flags flags = NONE;
 
    friend class MemoryManager;
+
+   static void CopyUnregistered(T *dst, const T *src, size_t size,
+                                MemoryType dst_loc, MemoryType src_loc);
 
    void EnsureRegistered() const;
 
@@ -1966,16 +1985,7 @@ template <class T> T *Memory<T>::GetRawPointer(bool on_device) const
    auto &seg = inst.storage.GetSegment(segment);
    if (!seg.lowers[on_device])
    {
-      if (seg.mtypes[on_device] == MemoryType::DEFAULT ||
-          seg.mtypes[on_device] == MemoryType::PRESERVE)
-      {
-         seg.mtypes[on_device] = inst.GetDualMemoryType(seg.mtypes[!on_device]);
-      }
-      seg.lowers[on_device] = inst.Alloc(seg.nbytes, seg.mtypes[on_device]);
-      inst.segment_maps[on_device].emplace(seg.lowers[on_device], segment);
-      MFEM_MEM_OP_DEBUG_ADD(0, seg.lowers[on_device],
-                            seg.lowers[on_device] + seg.nbytes,
-                            "alloc " << (int)seg.mtypes[on_device]);
+      inst.AllocateSegmentBuffer(seg, segment, on_device);
    }
    inst.Unprotect(seg.lowers[on_device], seg.mtypes[on_device],
                   offset_ * sizeof(T), size_ * sizeof(T));
@@ -2150,6 +2160,24 @@ template <class T> Memory<T>::~Memory()
    }
 }
 
+template <class T>
+void Memory<T>::CopyUnregistered(T *dst, const T *src, size_t size,
+                                 MemoryType dst_loc, MemoryType src_loc)
+{
+   MFEM_MEM_OP_DEBUG_BATCH_MEM_COPY(2, src, dst, size * sizeof(T), "",
+                                    src_loc, dst_loc);
+   if (dst == src || MemoryManager::IsGpuMemory(dst_loc) ||
+       MemoryManager::IsGpuMemory(src_loc))
+   {
+      MemoryManager::Instance().MemCopy(dst, src, size * sizeof(T), dst_loc,
+                                        src_loc, true);
+   }
+   else
+   {
+      std::copy(src, src + size, dst);
+   }
+}
+
 template <class T> void Memory<T>::CopyFrom(const Memory &src, int size)
 {
    MFEM_MEM_OP_DEBUG(7, "CopyFrom " << size * sizeof(T) << " bytes");
@@ -2171,31 +2199,22 @@ template <class T> void Memory<T>::CopyFrom(const Memory &src, int size)
       }
       else
       {
-         inst.CopyFromHost(segment, offset_ * sizeof(T),
-                           reinterpret_cast<const char *>(src.h_ptr),
-                           size * sizeof(T));
+         inst.CopyFromBuffer(segment, offset_ * sizeof(T),
+                             reinterpret_cast<const char *>(src.h_ptr),
+                             src.h_mt, size * sizeof(T));
       }
    }
    else
    {
       if (src.segment)
       {
-         inst.CopyToHost(src.segment, src.offset_ * sizeof(T),
-                         reinterpret_cast<char *>(h_ptr), size * sizeof(T));
+         inst.CopyToBuffer(src.segment, src.offset_ * sizeof(T),
+                           reinterpret_cast<char *>(h_ptr), h_mt,
+                           size * sizeof(T));
       }
       else
       {
-         MFEM_MEM_OP_DEBUG_BATCH_MEM_COPY(2, src.h_ptr, h_ptr, size * sizeof(T),
-                                          "", src.h_mt, h_mt);
-         if (h_ptr == src.h_ptr)
-         {
-            inst.MemCopy(h_ptr, src.h_ptr, size * sizeof(T), h_mt, src.h_mt,
-                         true);
-         }
-         else
-         {
-            std::copy(src.h_ptr, src.h_ptr + size, h_ptr);
-         }
+         CopyUnregistered(h_ptr, src.h_ptr, size, h_mt, src.h_mt);
       }
    }
 }
@@ -2213,21 +2232,13 @@ template <class T> void Memory<T>::CopyFromHost(const T *src, int size)
    MFEM_ASSERT(size_t(size) <= size_, "out of bounds copy");
    if (segment)
    {
-      inst.CopyFromHost(segment, offset_ * sizeof(T),
-                        reinterpret_cast<const char *>(src), size * sizeof(T));
+      inst.CopyFromBuffer(segment, offset_ * sizeof(T),
+                          reinterpret_cast<const char *>(src), MemoryType::HOST,
+                          size * sizeof(T));
    }
    else if (h_ptr)
    {
-      MFEM_MEM_OP_DEBUG_BATCH_MEM_COPY(2, src, h_ptr, size * sizeof(T), "",
-                                       h_mt, h_mt);
-      if (h_ptr == src)
-      {
-         inst.MemCopy(h_ptr, src, size * sizeof(T), h_mt, MemoryType::HOST, true);
-      }
-      else
-      {
-         std::copy(src, src + size, h_ptr);
-      }
+      CopyUnregistered(h_ptr, src, size, h_mt, MemoryType::HOST);
    }
 }
 
@@ -2249,21 +2260,13 @@ template <class T> void Memory<T>::CopyToHost(T *dst, int size) const
    MFEM_ASSERT(size_t(size) <= size_, "out of bounds copy");
    if (segment)
    {
-      inst.CopyToHost(segment, offset_ * sizeof(T),
-                      reinterpret_cast<char *>(dst), size * sizeof(T));
+      inst.CopyToBuffer(segment, offset_ * sizeof(T),
+                        reinterpret_cast<char *>(dst), MemoryType::HOST,
+                        size * sizeof(T));
    }
    else if (h_ptr)
    {
-      MFEM_MEM_OP_DEBUG_BATCH_MEM_COPY(2, h_ptr, dst, size * sizeof(T), "",
-                                       h_mt, h_mt);
-      if (dst == h_ptr)
-      {
-         inst.MemCopy(dst, h_ptr, size * sizeof(T), MemoryType::HOST, h_mt, true);
-      }
-      else
-      {
-         std::copy(h_ptr, h_ptr + size, dst);
-      }
+      CopyUnregistered(dst, h_ptr, size, MemoryType::HOST, h_mt);
    }
 }
 
