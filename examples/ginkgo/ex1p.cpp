@@ -30,17 +30,17 @@
 //               mpirun -np 4 ex1p -m ../../data/mobius-strip.mesh -o -1 -sc
 //
 // Device sample runs:
-//               mpirun -np 4 ex1p -pa -d cuda
+//               mpirun -np 4 ex1p -pa -d cuda -s 1
 //               mpirun -np 4 ex1p -fa -d cuda
-//               mpirun -np 4 ex1p -pa -d occa-cuda
-//               mpirun -np 4 ex1p -pa -d raja-omp
-//               mpirun -np 4 ex1p -pa -d ceed-cpu
-//               mpirun -np 4 ex1p -pa -d ceed-cpu -o 4
+//               mpirun -np 4 ex1p -pa -d occa-cuda -s 1
+//               mpirun -np 4 ex1p -pa -d raja-omp -s 1
+//               mpirun -np 4 ex1p -pa -d ceed-cpu -s 1
+//               mpirun -np 4 ex1p -pa -d ceed-cpu -o 4 -s 1
 //               mpirun -np 4 ex1p -pa -d ceed-cpu -m ../../data/square-mixed.mesh
 //               mpirun -np 4 ex1p -pa -d ceed-cpu -m ../../data/fichera-mixed.mesh
-//             * mpirun -np 4 ex1p -pa -d ceed-cuda
-//             * mpirun -np 4 ex1p -pa -d ceed-hip
-//               mpirun -np 4 ex1p -pa -d ceed-cuda:/gpu/cuda/shared
+//             * mpirun -np 4 ex1p -pa -d ceed-cuda -s 1
+//             * mpirun -np 4 ex1p -pa -d ceed-hip -s 1
+//               mpirun -np 4 ex1p -pa -d ceed-cuda:/gpu/cuda/shared -s 1
 //               mpirun -np 4 ex1p -pa -d ceed-cuda:/gpu/cuda/shared -m ../../data/square-mixed.mesh
 //               mpirun -np 4 ex1p -pa -d ceed-cuda:/gpu/cuda/shared -m ../../data/fichera-mixed.mesh
 //               mpirun -np 4 ex1p -m ../../data/beam-tet.mesh -pa -d ceed-cpu
