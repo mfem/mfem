@@ -994,7 +994,7 @@ void L2ProjectionGridTransfer::L2ProjectionL2Space::Mult(
 /// Each block consists of @a nb consecutive scalar DOFs (the DOFs of one coarse
 /// element, or of all fine elements in one coarse element).
 static void L2BlockLayout(const int nb, const FiniteElementSpace &fes,
-                          const bool to_blocks, const Vector &in, Vector &out)
+                          const bool to_blocks, const Vector &x, Vector &y)
 {
    const int vdim = fes.GetVDim();
    const bool t = fes.GetOrdering() == Ordering::byVDIM;
@@ -1002,8 +1002,8 @@ static void L2BlockLayout(const int nb, const FiniteElementSpace &fes,
    MFEM_ASSERT(ndofs % nb == 0, "Invalid block size.");
    if (to_blocks)
    {
-      const auto d_l = Reshape(in.Read(), t?vdim:ndofs, t?ndofs:vdim);
-      auto d_b = Reshape(out.Write(), nb, vdim, ndofs/nb);
+      const auto d_l = Reshape(x.Read(), t?vdim:ndofs, t?ndofs:vdim);
+      auto d_b = Reshape(y.Write(), nb, vdim, ndofs/nb);
       mfem::forall(ndofs, [=] MFEM_HOST_DEVICE (int idx)
       {
          for (int c = 0; c < vdim; ++c)
@@ -1014,8 +1014,8 @@ static void L2BlockLayout(const int nb, const FiniteElementSpace &fes,
    }
    else
    {
-      const auto d_b = Reshape(in.Read(), nb, vdim, ndofs/nb);
-      auto d_l = Reshape(out.Write(), t?vdim:ndofs, t?ndofs:vdim);
+      const auto d_b = Reshape(x.Read(), nb, vdim, ndofs/nb);
+      auto d_l = Reshape(y.Write(), t?vdim:ndofs, t?ndofs:vdim);
       mfem::forall(ndofs, [=] MFEM_HOST_DEVICE (int idx)
       {
          for (int c = 0; c < vdim; ++c)
