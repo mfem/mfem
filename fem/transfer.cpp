@@ -2139,8 +2139,11 @@ bool L2ProjectionGridTransfer::SupportsEA() const
 
    if (nel_ho > 0)
    {
+      // The element kernels assume one finite element per space, taken from
+      // its collection, so spaces with per-element orders are not supported.
       supported = nel_lor > 0 && UsesTensorBasis(dom_fes) &&
-                  UsesTensorBasis(ran_fes);
+                  UsesTensorBasis(ran_fes) && !dom_fes.IsVariableOrder() &&
+                  !ran_fes.IsVariableOrder();
       const Geometry::Type geom_ho = mesh_ho.GetElementBaseGeometry(0);
       const int ndof_ho = dom_fes.GetFE(0)->GetDof();
       for (int iho = 1; supported && iho < nel_ho; ++iho)

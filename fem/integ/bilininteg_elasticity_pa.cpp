@@ -58,6 +58,9 @@ void ElasticityIntegrator::SetUpAssemblyData(const FiniteElementSpace &fes)
    MFEM_VERIFY(fespace->GetVDim() == mesh.Dimension(),
                "The vector dimension of the space must equal the mesh "
                "dimension.");
+   MFEM_VERIFY(mesh.SpaceDimension() == mesh.Dimension(),
+               "Meshes embedded in a higher dimensional space are not "
+               "supported.");
    MFEM_VERIFY(mesh.GetNumGeometries(mesh.Dimension()) <= 1,
                "Mixed meshes are not supported.");
    vdim = fespace->GetVDim();
@@ -65,14 +68,16 @@ void ElasticityIntegrator::SetUpAssemblyData(const FiniteElementSpace &fes)
 
    SetUpQuadratureSpaceAndCoefficients(fes);
 
-   // The positive (Bernstein) elements do not provide the
-   // DofToQuad::LEXICOGRAPHIC_FULL map used by the kernels.
-   MFEM_VERIFY(!dynamic_cast<const PositiveFiniteElement*>(
-                  fespace->GetTypicalFE()), "The positive (Bernstein) basis is "
-               "not supported.");
    auto ordering = GetEVectorOrdering(*fespace);
    auto mode = ordering == ElementDofOrdering::NATIVE ? DofToQuad::FULL :
                DofToQuad::LEXICOGRAPHIC_FULL;
+   // The positive (Bernstein) elements do not provide the
+   // DofToQuad::LEXICOGRAPHIC_FULL map, used for the elements with
+   // lexicographic E-vector ordering.
+   MFEM_VERIFY(mode == DofToQuad::FULL ||
+               !dynamic_cast<const PositiveFiniteElement*>(
+                  fespace->GetTypicalFE()), "The positive (Bernstein) basis is "
+               "not supported for this element type.");
    maps = &fespace->GetTypicalFE()->GetDofToQuad(*IntRule, mode);
    geom = mesh.GetGeometricFactors(*IntRule, GeometricFactors::JACOBIANS);
 }
@@ -102,6 +107,9 @@ void ElasticityIntegrator::AddMultTransposePA(const Vector &x, Vector &y) const
 void ElasticityComponentIntegrator::AssemblePA(const FiniteElementSpace &fes)
 {
    fespace = &fes;
+   MFEM_VERIFY(fes.GetMesh()->SpaceDimension() == fes.GetMesh()->Dimension(),
+               "Meshes embedded in a higher dimensional space are not "
+               "supported.");
 
    // Avoid projecting the coefficients more than once. If the coefficients
    // change, the parent ElasticityIntegrator must be reassembled.
@@ -114,14 +122,16 @@ void ElasticityComponentIntegrator::AssemblePA(const FiniteElementSpace &fes)
       IntRule = parent.IntRule;
    }
 
-   // The positive (Bernstein) elements do not provide the
-   // DofToQuad::LEXICOGRAPHIC_FULL map used by the kernels.
-   MFEM_VERIFY(!dynamic_cast<const PositiveFiniteElement*>(
-                  fespace->GetTypicalFE()), "The positive (Bernstein) basis is "
-               "not supported.");
    auto ordering = GetEVectorOrdering(*fespace);
    auto mode = ordering == ElementDofOrdering::NATIVE ? DofToQuad::FULL :
                DofToQuad::LEXICOGRAPHIC_FULL;
+   // The positive (Bernstein) elements do not provide the
+   // DofToQuad::LEXICOGRAPHIC_FULL map, used for the elements with
+   // lexicographic E-vector ordering.
+   MFEM_VERIFY(mode == DofToQuad::FULL ||
+               !dynamic_cast<const PositiveFiniteElement*>(
+                  fespace->GetTypicalFE()), "The positive (Bernstein) basis is "
+               "not supported for this element type.");
    geom = fes.GetMesh()->GetGeometricFactors(*IntRule,
                                              GeometricFactors::JACOBIANS);
    maps = &fespace->GetTypicalFE()->GetDofToQuad(*IntRule, mode);
