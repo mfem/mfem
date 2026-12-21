@@ -523,7 +523,9 @@ public:
 
        As in EliminateRowCol(int, DiagonalPolicy), an off-diagonal entry of an
        eliminated row is expected to have a matching entry in the neighbor
-       row; an error is reported if that entry is missing. Entries of @a rcs
+       row; an error is reported if that entry is missing. For a non-square
+       matrix, an entry in a column with no corresponding row is zeroed in the
+       eliminated row without a reciprocal-entry lookup. Entries of @a rcs
        must lie in [0, Height()).
 
        @param rcs Array of row and column indices to eliminate.

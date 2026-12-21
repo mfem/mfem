@@ -2161,16 +2161,19 @@ void SparseMatrix::EliminateRowCol(int rc, DiagonalPolicy dpolicy)
          else
          {
             A[j] = 0.0;
-            for (int k = II[col]; 1; k++)
+            if (col < height)
             {
-               if (k == II[col+1])
+               for (int k = II[col]; 1; k++)
                {
-                  mfem_error("SparseMatrix::EliminateRowCol() #2");
-               }
-               else if (JJ[k] == rc)
-               {
-                  A[k] = 0.0;
-                  break;
+                  if (k == II[col+1])
+                  {
+                     mfem_error("SparseMatrix::EliminateRowCol() #2");
+                  }
+                  else if (JJ[k] == rc)
+                  {
+                     A[k] = 0.0;
+                     break;
+                  }
                }
             }
          }
@@ -2197,16 +2200,19 @@ void SparseMatrix::EliminateRowCol(int rc, DiagonalPolicy dpolicy)
          else
          {
             aux->Value = 0.0;
-            for (node = Rows[col]; 1; node = node->Prev)
+            if (col < height)
             {
-               if (node == NULL)
+               for (node = Rows[col]; 1; node = node->Prev)
                {
-                  mfem_error("SparseMatrix::EliminateRowCol() #3");
-               }
-               else if (node->Column == rc)
-               {
-                  node->Value = 0.0;
-                  break;
+                  if (node == NULL)
+                  {
+                     mfem_error("SparseMatrix::EliminateRowCol() #3");
+                  }
+                  else if (node->Column == rc)
+                  {
+                     node->Value = 0.0;
+                     break;
+                  }
                }
             }
          }

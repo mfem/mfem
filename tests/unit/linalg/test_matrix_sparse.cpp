@@ -360,56 +360,64 @@ TEST_CASE("SparseMatrix batch EliminateRowCol", "[SparseMatrix]")
 TEST_CASE("SparseMatrix batch EliminateRowCol rectangular",
           "[SparseMatrix]")
 {
-   auto make_matrix = [](bool finalize)
-   {
-      SparseMatrix *a = new SparseMatrix(6, 4);
-      for (int i = 0; i < 6; i++)
-      {
-         for (int j = 0; j < 4; j++)
-         {
-            a->Add(i, j, 1.0 + 0.1 * (i * 4 + j));
-         }
-      }
-      if (finalize) { a->Finalize(0); }
-      return a;
-   };
+   const int heights[2] = {6, 4};
+   const int widths[2] = {4, 6};
 
    Array<int> ess;
    ess.Append(0);
    ess.Append(2);
    ess.Append(2);
 
-   for (bool finalized : {false, true})
+   for (int m = 0; m < 2; m++)
    {
-      for (Operator::DiagonalPolicy policy :
-           {Operator::DIAG_ONE, Operator::DIAG_ZERO, Operator::DIAG_KEEP})
+      const int height = heights[m];
+      const int width = widths[m];
+      auto make_matrix = [height, width](bool finalize)
       {
-         CAPTURE(finalized, (int) policy);
-         SparseMatrix *batch = make_matrix(finalized);
-         SparseMatrix *ref = make_matrix(finalized);
-         batch->EliminateRowCol(ess, policy);
-         for (int i = 0; i < ess.Size(); i++)
+         SparseMatrix *a = new SparseMatrix(height, width);
+         for (int i = 0; i < height; i++)
          {
-            ref->EliminateRowCol(ess[i], policy);
+            for (int j = 0; j < width; j++)
+            {
+               a->Add(i, j, 1.0 + 0.1 * (i * width + j));
+            }
          }
-         batch->Finalize(0);
-         ref->Finalize(0);
-         const int nnz = batch->NumNonZeroElems();
-         REQUIRE(nnz == ref->NumNonZeroElems());
-         const int *Ib = batch->HostReadI();
-         const int *Jb = batch->HostReadJ();
-         const real_t *Ab = batch->HostReadData();
-         const int *Ir = ref->HostReadI();
-         const int *Jr = ref->HostReadJ();
-         const real_t *Ar = ref->HostReadData();
-         for (int i = 0; i <= 6; i++) { REQUIRE(Ib[i] == Ir[i]); }
-         for (int j = 0; j < nnz; j++)
+         if (finalize) { a->Finalize(0); }
+         return a;
+      };
+
+      for (bool finalized : {false, true})
+      {
+         for (Operator::DiagonalPolicy policy :
+              {Operator::DIAG_ONE, Operator::DIAG_ZERO, Operator::DIAG_KEEP})
          {
-            REQUIRE(Jb[j] == Jr[j]);
-            REQUIRE(Ab[j] == Ar[j]);
+            CAPTURE(height, width, finalized, (int) policy);
+            SparseMatrix *batch = make_matrix(finalized);
+            SparseMatrix *ref = make_matrix(finalized);
+            batch->EliminateRowCol(ess, policy);
+            for (int i = 0; i < ess.Size(); i++)
+            {
+               ref->EliminateRowCol(ess[i], policy);
+            }
+            batch->Finalize(0);
+            ref->Finalize(0);
+            const int nnz = batch->NumNonZeroElems();
+            REQUIRE(nnz == ref->NumNonZeroElems());
+            const int *Ib = batch->HostReadI();
+            const int *Jb = batch->HostReadJ();
+            const real_t *Ab = batch->HostReadData();
+            const int *Ir = ref->HostReadI();
+            const int *Jr = ref->HostReadJ();
+            const real_t *Ar = ref->HostReadData();
+            for (int i = 0; i <= height; i++) { REQUIRE(Ib[i] == Ir[i]); }
+            for (int j = 0; j < nnz; j++)
+            {
+               REQUIRE(Jb[j] == Jr[j]);
+               REQUIRE(Ab[j] == Ar[j]);
+            }
+            delete batch;
+            delete ref;
          }
-         delete batch;
-         delete ref;
       }
    }
 }
