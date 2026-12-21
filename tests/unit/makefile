@@ -38,8 +38,8 @@ DATA_DIR = data
 
 MAIN_OBJ = unit_test_main.o
 
-USE_CUDA := $(MFEM_USE_CUDA:NO=)
-USE_HIP := $(MFEM_USE_HIP:NO=)
+USE_CUDA := $(filter YES,$(MFEM_USE_CUDA))
+USE_HIP := $(filter YES,$(MFEM_USE_HIP))
 USE_GPU := $(or $(USE_CUDA),$(USE_HIP))
 
 # Each miniapp has serial/MPI executables with run-time device selection.
@@ -163,9 +163,13 @@ unit_tests-test-seq: unit_tests
 UNIT_TEST_DEVICES = $(if $(USE_GPU),gpu)
 ifeq ($(MFEM_USE_RAJA),YES)
 # Use the backend macros from the RAJA headers on the compiler's include path.
+# Offload compilers can read the input more than once, so use a regular file.
 raja-backend-enabled = $(filter MFEM_RAJA_$1,$(shell \
+   probe_dir=$$(mktemp -d) || exit 1; \
+   trap 'rm -f "$$probe_dir/check.cpp"; rmdir "$$probe_dir"' EXIT; \
    printf '\043include <RAJA/config.hpp>\n\043ifdef RAJA_ENABLE_%s\nMFEM_RAJA_%s\n\043endif\n' $1 $1 \
-   | $(CCC) $(MFEM_FLAGS) -E -x c++ /dev/stdin 2>/dev/null))
+      > "$$probe_dir/check.cpp" && \
+   $(CCC) $(MFEM_FLAGS) -E "$$probe_dir/check.cpp" 2>/dev/null))
 ifneq ($(USE_GPU),)
 RAJA_USE_GPU := $(call raja-backend-enabled,$(if $(USE_HIP),HIP,CUDA))
 UNIT_TEST_DEVICES += $(if $(RAJA_USE_GPU),raja-gpu)
