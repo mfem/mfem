@@ -244,7 +244,7 @@ struct BP : public BakeOff<BFI, VDIM, GLL, SIMPLICES>
    void benchmark() override
    {
       cg.Mult(B, X);
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       mdofs += this->MDofs() * cg.GetNumIterations();
    }
 };
@@ -287,7 +287,7 @@ struct BK : public BakeOff<BFI, VDIM, GLL, SIMPLICES>
    void benchmark() override
    {
       bfi->AddMultPA(xe, ye);
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       mdofs += this->MDofs();
    }
 };
