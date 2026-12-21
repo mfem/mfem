@@ -158,26 +158,26 @@ TEST_CASE("Native NURBS HDF5 round trip", "[NURBS][HDF5]")
                                       "MFEM NURBS NC-patch mesh v1.0", true}));
 
    Mesh original(test.input, 1, 1);
-   REQUIRE(original.NURBSext != nullptr);
-   REQUIRE(original.NURBSext->NonconformingPatches() == test.nc_patch);
+   REQUIRE(original.IsNURBS());
+   REQUIRE(original.NURBSExt()->NonconformingPatches() == test.nc_patch);
 
    original.SaveNURBSHDF5(test.output);
    Mesh restored(test.output, 1, 1);
    Mesh restored2 = Mesh::LoadFromFile(test.output, 1, 1);
 
-   REQUIRE(restored.NURBSext != nullptr);
-   REQUIRE(restored2.NURBSext != nullptr);
-   REQUIRE(restored.NURBSext->NonconformingPatches() == test.nc_patch);
+   REQUIRE(restored.IsNURBS());
+   REQUIRE(restored2.IsNURBS());
+   REQUIRE(restored.NURBSExt()->NonconformingPatches() == test.nc_patch);
    REQUIRE(restored.Dimension() == original.Dimension());
    REQUIRE(restored.SpaceDimension() == original.SpaceDimension());
    REQUIRE(restored.GetNE() == original.GetNE());
    REQUIRE(restored.GetNBE() == original.GetNBE());
-   REQUIRE(restored.NURBSext->GetNP() == original.NURBSext->GetNP());
-   REQUIRE(restored.NURBSext->GetNKV() == original.NURBSext->GetNKV());
+   REQUIRE(restored.NURBSExt()->GetNP() == original.NURBSExt()->GetNP());
+   REQUIRE(restored.NURBSExt()->GetNKV() == original.NURBSExt()->GetNKV());
    REQUIRE(restored2.GetNE() == original.GetNE());
 
-   Vector weight_difference = restored.NURBSext->GetWeights();
-   weight_difference -= original.NURBSext->GetWeights();
+   Vector weight_difference = restored.NURBSExt()->GetWeights();
+   weight_difference -= original.NURBSExt()->GetWeights();
    REQUIRE(weight_difference.Normlinf() == MFEM_Approx(0.0));
 
    Vector node_difference = *restored.GetNodes();

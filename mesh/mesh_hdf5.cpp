@@ -256,7 +256,7 @@ std::string ReadNativeNURBSHDF5(const std::string &filename)
 void Mesh::SaveNURBSHDF5(const std::string &fname,
                          int compression_level) const
 {
-   MFEM_VERIFY(NURBSext, "SaveNURBSHDF5 requires a NURBS mesh");
+   MFEM_VERIFY(IsNURBS(), "SaveNURBSHDF5 requires a NURBS mesh");
    MFEM_VERIFY(compression_level >= -1 && compression_level <= 9,
                "HDF5 compression level must be between -1 and 9");
 
