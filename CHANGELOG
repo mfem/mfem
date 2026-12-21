@@ -99,6 +99,9 @@ Linear and nonlinear solvers
   which all the process layers hold since SuperLU_DIST 9.0, are now freed on all
   of them.
 
+- Added a fused host path to OperatorJacobiSmoother::Mult() for separate
+  owned vectors, avoiding a scratch copy and zero-initialization.
+
 New and updated examples and miniapps
 -------------------------------------
 - Added a new example for solving the biharmonic equation (examples/ex42) based
