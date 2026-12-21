@@ -797,10 +797,10 @@ public:
        @return The constraint value. */
    real_t EvalConstraint(int i, const MultiVector &X) const
    {
-      MFEM_VERIFY(finalized,
+      MFEM_ASSERT(finalized,
                   "OptProblem must be finalized before evaluating "
                   "constraints.");
-      MFEM_VERIFY(i >= 0 && i < constraints.Size(),
+      MFEM_ASSERT(i >= 0 && i < constraints.Size(),
                   "Constraint index out of range.");
       return Eval(constraint_ids[i], X);
    }
@@ -811,7 +811,7 @@ public:
        @param[out] c  Resized to the number of constraints. */
    void EvalConstraints(const MultiVector &X, Vector &c) const
    {
-      MFEM_VERIFY(finalized,
+      MFEM_ASSERT(finalized,
                   "OptProblem must be finalized before evaluating "
                   "constraints.");
       c.SetSize(constraints.Size());
@@ -826,13 +826,13 @@ public:
        @param[out] c  Resized to the number of equality constraints. */
    void EvalEqualityConstraints(const MultiVector &X, Vector &c) const
    {
-      MFEM_VERIFY(finalized,
+      MFEM_ASSERT(finalized,
                   "OptProblem must be finalized before evaluating "
                   "constraints.");
       c.SetSize(num_eq);
       real_t *c_data = c.HostWrite();
       for (int i=0; i<num_eq; i++)
-      { c_data[i] = EvalConstraint(i, X); }
+      { c_data[i] = Eval(constraint_ids[i], X); }
    }
 
    /** @brief Evaluate the inequality constraints.
@@ -841,13 +841,13 @@ public:
        @param[out] c  Resized to the number of inequality constraints. */
    void EvalInequalityConstraints(const MultiVector &X, Vector &c) const
    {
-      MFEM_VERIFY(finalized,
+      MFEM_ASSERT(finalized,
                   "OptProblem must be finalized before evaluating "
                   "constraints.");
       c.SetSize(constraints.Size()-num_eq);
       real_t *c_data = c.HostWrite();
       for (int i=0; i<constraints.Size()-num_eq; i++)
-      { c_data[i] = EvalConstraint(i+num_eq, X); }
+      { c_data[i] = Eval(constraint_ids[i+num_eq], X); }
    }
 
    /** @brief Return a finalized problem with selected fields and responses.

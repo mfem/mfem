@@ -2571,7 +2571,6 @@ int aGMRES(const Operator &A, Vector &x, const Vector &b,
 
 void SLBQPOptimizer::SetOptimizationProblem(const OptimizationProblem &prob)
 {
-   MFEM_VERIFY(prob.IsFinalized(), "Optimization problem must be finalized.");
    MFEM_VERIFY(prob.GetFieldSizes().Size() == 1,
                "SLBQP expects exactly one field.");
    MFEM_VERIFY(prob.GetNumEqualities() == 1 && prob.GetNumConstraints() == 1,

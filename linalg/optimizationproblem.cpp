@@ -285,7 +285,7 @@ void OptimizationProblem::ValidateResponseInputs(int func_id) const
 
 real_t OptimizationProblem::Eval(int i, const MultiVector &X) const
 {
-   MFEM_VERIFY(X.NumBlocks() == field_sizes.Size(),
+   MFEM_ASSERT(X.NumBlocks() == field_sizes.Size(),
                "Input must have one block per field.");
    MultiVector Xsub;
    SubMultiVector(X, func_input_ids[i], Xsub, false);
@@ -311,7 +311,7 @@ void OptimizationProblem::EvalDerivative(int i, const MultiVector &X,
 void OptimizationProblem::EvalDerivativeCompact(int i, const MultiVector &X,
                                                 MultiVector &dfdXin) const
 {
-   MFEM_VERIFY(X.NumBlocks() == field_sizes.Size(),
+   MFEM_ASSERT(X.NumBlocks() == field_sizes.Size(),
                "Input must have one block per field.");
    MultiVector Xin;
    SubMultiVector(X, func_input_ids[i], Xin, false);
@@ -321,20 +321,18 @@ void OptimizationProblem::EvalDerivativeCompact(int i, const MultiVector &X,
 
 real_t OptimizationProblem::EvalObjective(const MultiVector &X) const
 {
-   MFEM_VERIFY(finalized,
+   MFEM_ASSERT(finalized,
                "OptProblem must be finalized before evaluating the objective.");
-   MFEM_VERIFY(obj_id >= 0 && obj_id < (int)funcs.size(),
-               "Objective response is not registered.");
+   MFEM_ASSERT(obj_id >= 0, "Objective response is not registered.");
    return Eval(obj_id, X);
 }
 
 void OptimizationProblem::EvalObjectiveDerivative(const MultiVector &X,
                                                   MultiVector &dfdX) const
 {
-   MFEM_VERIFY(finalized,
+   MFEM_ASSERT(finalized,
                "OptProblem must be finalized before evaluating the objective.");
-   MFEM_VERIFY(obj_id >= 0 && obj_id < (int)funcs.size(),
-               "Objective response is not registered.");
+   MFEM_ASSERT(obj_id >= 0, "Objective response is not registered.");
    EvalDerivative(obj_id, X, dfdX);
 }
 
@@ -342,9 +340,9 @@ void OptimizationProblem::EvalConstraintJacobianTranspose(
    const MultiVector &X, DenseMatrix &JT, int start, int end) const
 {
    if (end == -1) { end = constraints.Size(); }
-   MFEM_VERIFY(finalized,
+   MFEM_ASSERT(finalized,
                "OptProblem must be finalized before evaluating constraints.");
-   MFEM_VERIFY(start >= 0 && end <= constraints.Size() && start <= end,
+   MFEM_ASSERT(start >= 0 && end <= constraints.Size() && start <= end,
                "Invalid range for constraints: [" << start << ", " << end
                << ").");
    const int total_size = field_sizes.Sum();
@@ -382,9 +380,9 @@ OptimizationProblem::GetConstraints() const
 void OptimizationProblem::EvalConstraintDerivative(int i, const MultiVector &X,
                                                    MultiVector &dc_dX) const
 {
-   MFEM_VERIFY(finalized,
+   MFEM_ASSERT(finalized,
                "OptProblem must be finalized before evaluating constraints.");
-   MFEM_VERIFY(i >= 0 && i < constraints.Size(),
+   MFEM_ASSERT(i >= 0 && i < constraints.Size(),
                "Constraint index out of range.");
    EvalDerivative(constraint_ids[i], X, dc_dX);
 }
@@ -518,7 +516,7 @@ void SubOptimizationProblem::ValidateResponseInputs(int func_id) const
 void SubOptimizationProblem::BuildInput(int i, const MultiVector &X,
                                         MultiVector &Xin) const
 {
-   MFEM_VERIFY(X.NumBlocks() == field_sizes.Size(),
+   MFEM_ASSERT(X.NumBlocks() == field_sizes.Size(),
                "Input must have one block per subproblem field.");
    const Array<int> &pids = parent_input_ids[i];
    Xin.SetNumBlocks(pids.Size());
