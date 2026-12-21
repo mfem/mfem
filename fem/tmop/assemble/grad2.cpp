@@ -17,22 +17,27 @@ namespace mfem
 
 void TMOP_Integrator::AssembleGradPA_2D(const Vector &x) const
 {
+   auto KernelMid = [](int mid, auto &ker)
+   {
+      // Calls TMOPAssembleGradPA2D<>::Mult for the given mid.
+      if (mid == 1) { return tmop::Kernel<1>(ker); }
+      if (mid == 2) { return tmop::Kernel<2>(ker); }
+      if (mid == 7) { return tmop::Kernel<7>(ker); }
+      if (mid == 56) { return tmop::Kernel<56>(ker); }
+      if (mid == 77) { return tmop::Kernel<77>(ker); }
+      if (mid == 80) { return tmop::Kernel<80>(ker); }
+      if (mid == 94) { return tmop::Kernel<94>(ker); }
+      MFEM_ABORT("Unsupported TMOP metric " << mid);
+   };
+
    const int mid = metric->Id();
-
-   // Floating point type used inside the kernel (hardcoded for now).
-   using kernel_fp_t = real_t; // double or float
-
-   // Calls TMOPAssembleGradPA2D<kernel_fp_t>::Mult for the given mid.
-   TMOPAssembleGradPA2D<kernel_fp_t> ker(this, x);
-   if (mid == 1) { return tmop::Kernel<1>(ker); }
-   if (mid == 2) { return tmop::Kernel<2>(ker); }
-   if (mid == 7) { return tmop::Kernel<7>(ker); }
-   if (mid == 56) { return tmop::Kernel<56>(ker); }
-   if (mid == 77) { return tmop::Kernel<77>(ker); }
-   if (mid == 80) { return tmop::Kernel<80>(ker); }
-   if (mid == 94) { return tmop::Kernel<94>(ker); }
-
-   MFEM_ABORT("Unsupported TMOP metric " << mid);
+   TMOPAssembleGradPA2D<double> ker(this, x);
+   KernelMid(mid, ker);
+   /*if (PA.prof_grad_assemble.Enabled())
+   {
+      TMOPAssembleGradPA2D<float> ker_f(this, x);
+      KernelMid(mid, ker_f);
+   }*/
 }
 
 } // namespace mfem

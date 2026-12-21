@@ -17,23 +17,30 @@ namespace mfem
 
 void TMOP_Integrator::AddMultPA_2D(const Vector &x, Vector &y) const
 {
+   auto KernelMid = [](int mid, auto &ker)
+   {
+      // Calls TMOPAddMultPA2D<>::Mult for the given mid.
+      if (mid == 1) { return tmop::Kernel<1>(ker); }
+      if (mid == 2) { return tmop::Kernel<2>(ker); }
+      if (mid == 7) { return tmop::Kernel<7>(ker); }
+      if (mid == 56) { return tmop::Kernel<56>(ker); }
+      if (mid == 77) { return tmop::Kernel<77>(ker); }
+      if (mid == 80) { return tmop::Kernel<80>(ker); }
+      if (mid == 94) { return tmop::Kernel<94>(ker); }
+
+      MFEM_ABORT("Unsupported TMOP metric " << mid);
+   };
+
    const int mid = metric->Id();
-
-   // Floating point type used inside the kernel (hardcoded for now).
-   using kernel_fp_t = real_t; // double or float
-
-   TMOPAddMultPA2D<kernel_fp_t> ker(this, x, y);
-
-   // Calls TMOPAddMultPA2D<kernel_fp_t>::Mult for the given mid.
-   if (mid == 1) { return tmop::Kernel<1>(ker); }
-   if (mid == 2) { return tmop::Kernel<2>(ker); }
-   if (mid == 7) { return tmop::Kernel<7>(ker); }
-   if (mid == 56) { return tmop::Kernel<56>(ker); }
-   if (mid == 77) { return tmop::Kernel<77>(ker); }
-   if (mid == 80) { return tmop::Kernel<80>(ker); }
-   if (mid == 94) { return tmop::Kernel<94>(ker); }
-
-   MFEM_ABORT("Unsupported TMOP metric " << mid);
+   TMOPAddMultPA2D<double> ker(this, x, y);
+   KernelMid(mid, ker);
+   if (PA.prof_mult.Enabled())
+   {
+      Vector y_f(y);
+      TMOPAddMultPA2D<float> ker_f(this, x, y_f);
+      KernelMid(mid, ker_f);
+      PA.prof_mult.Profile(x, y, y_f);
+   }
 }
 
 } // namespace mfem

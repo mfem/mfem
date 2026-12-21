@@ -132,10 +132,14 @@ void TMOP_Integrator::AddMultGradPA_2D(const Vector &R, Vector &C) const
    const auto X = Reshape(R.Read(), d, d, 2, NE);
    auto Y = Reshape(C.ReadWrite(), d, d, 2, NE);
 
-   // Floating point type used inside the kernel (hardcoded for now).
-   using kernel_fp_t = real_t; // double or float
-
-   TMOPMultGradKernels<kernel_fp_t>::Run(d, q, NE, b, g, J, H, X, Y, d, q);
+   TMOPMultGradKernels<double>::Run(d, q, NE, b, g, J, H, X, Y, d, q);
+   if (PA.prof_grad_mult.Enabled())
+   {
+      Vector Cf(C);
+      auto Yf = Reshape(Cf.ReadWrite(), d, d, 2, NE);
+      TMOPMultGradKernels<float>::Run(d, q, NE, b, g, J, H, X, Yf, d, q);
+      PA.prof_grad_mult.Profile(R, C, Cf);
+   }
 }
 
 } // namespace mfem

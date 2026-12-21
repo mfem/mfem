@@ -164,6 +164,7 @@ int main(int argc, char *argv[])
    int barrier_type      = 0;
    int worst_case_type   = 0;
    bool detj_bound       = false;
+   bool prec_prof        = false;
 
    // Parse command-line options.
    OptionsParser args(argc, argv);
@@ -324,6 +325,10 @@ int main(int argc, char *argv[])
                   "-no-db", "--no-detj-bound",
                   "Enable or disable strict enforcement of positive Jacobian "
                   "determinants to guarantee mesh validity for tensor-product " "elements.");
+   args.AddOption(&prec_prof, "-pp", "--prec-profile", "-no-pp",
+                  "--no-prec-profile",
+                  "Enable precision profiling (compares double and float "
+                  "precision results of the PA kernels).");
    args.Parse();
    if (!args.Good())
    {
@@ -817,6 +822,8 @@ int main(int argc, char *argv[])
                                        ? untangler_metric
                                        : metric;
    auto tmop_integ = new TMOP_Integrator(metric_to_use, target_c, h_metric);
+   // Profile the precision only in the steps that are visualized.
+   tmop_integ->EnablePrecisionProfiling(prec_prof);
    tmop_integ->IntegrateOverTarget(integ_over_targ);
    if (barrier_type > 0 || worst_case_type > 0)
    {
@@ -1244,6 +1251,35 @@ int main(int argc, char *argv[])
         << " + extra terms: " << fin_energy - fin_metric_energy << endl;
    cout << "The strain energy decreased by: "
         << (init_energy - fin_energy) * 100.0 / init_energy << " %." << endl;
+
+   if (prec_prof)
+   {
+      tmop_integ->ReportPrecisionProfiling();
+      if (visualization)
+      {
+         char vishost[] = "localhost";
+         int  visport   = 19916;
+         int Ww = 300, Wh = 300; // window size
+         int Wx = 0, Wy = 2*Wh;
+         // Piecewise-constant fields of the element precision sensitivities
+         L2_FECollection L0FEC(0, dim);
+         FiniteElementSpace L0FESpace(mesh, &L0FEC);
+         const Vector &sens_mult = tmop_integ->GetPrecisionSensitivity_Mult();
+         const Vector &sens_gmult = tmop_integ->GetPrecisionSensitivity_GradMult();
+         GridFunction sens_mult_gf(&L0FESpace, const_cast<Vector&>(sens_mult));
+         GridFunction sens_gmult_gf(&L0FESpace, const_cast<Vector&>(sens_gmult));
+         socketstream vis_sens_mult, vis_sens_gmult;
+         common::VisualizeField(vis_sens_mult, vishost, visport,
+                                sens_mult_gf,
+                                "Mult Precision Sensitivity",
+                                Wx, Wy, Ww, Wh, "jRmclLA");
+         Wx += Ww;
+         common::VisualizeField(vis_sens_gmult, vishost, visport,
+                                sens_gmult_gf,
+                                "GradMult Mass Precision Sensitivity",
+                                Wx, Wy, Ww, Wh, "jRmclLA");
+      }
+   }
 
    // Visualize the final mesh and metric values.
    if (visualization)

@@ -19,6 +19,52 @@
 namespace mfem
 {
 
+
+void tmop::PrecisionProfiler::Profile(const Vector &in,
+                                      const Vector &out_d, const Vector &out_f)
+{
+   // Element-level relative difference: the l2 norm of the difference of the
+   // element output vectors, divided by the mean absolute value of the
+   // element input vector.
+   const int NE = sens.Size();
+   const int in_sz = in.Size() / NE, out_sz = out_d.Size() / NE;
+   const real_t *x = in.HostRead();
+   const real_t *yd = out_d.HostRead(), *yf = out_f.HostRead();
+   real_t *el_sens = sens.HostReadWrite();
+   for (int e = 0; e < NE; e++)
+   {
+      double diff = 0.0, avg = 0.0;
+      for (int i = 0; i < out_sz; i++)
+      {
+         const double d = yd[e*out_sz + i] - yf[e*out_sz + i];
+         diff += d * d;
+      }
+      for (int i = 0; i < in_sz; i++) { avg += fabs(x[e*in_sz + i]); }
+      diff = sqrt(diff / out_sz);
+      avg /= in_sz;
+      const double rel = (avg > 0.0) ? diff / avg :
+                         (diff > 0.0 ? HUGE_VAL : 0.0);
+      el_sens[e] = std::max(el_sens[e], static_cast<real_t>(rel));
+   }
+}
+
+void tmop::PrecisionProfiler::Report(const char *name) const
+{
+   // Elements with the highest and lowest collected sensitivity.
+   struct { double val; int rank; } loc_max{-1.0, 0}, loc_min{HUGE_VAL, 0};
+   int e_max = -1, e_min = -1;
+   const real_t *el_sens = sens.HostRead();
+   for (int e = 0; e < sens.Size(); e++)
+   {
+      if (el_sens[e] > loc_max.val) { loc_max.val = el_sens[e]; e_max = e; }
+      if (el_sens[e] < loc_min.val) { loc_min.val = el_sens[e]; e_min = e; }
+   }
+
+   mfem::out << name << " sensitivity: max "
+             << loc_max.val << " (element " << e_max << "), min "
+             << loc_min.val << " (element " << e_min << ")" << std::endl;
+}
+
 /* AD related definitions below ========================================*/
 
 /// MFEM native AD-type for first derivatives

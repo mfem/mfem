@@ -22,6 +22,35 @@ namespace mfem
 using AD1Type = future::dual<real_t, real_t>;
 using AD2Type = future::dual<AD1Type, AD1Type>;
 
+namespace tmop
+{
+// Precision profiling of PA kernels: compares the double and float results
+// of a kernel per element (sensitivity) and collects the per-element maximum
+// since the profiling was last enabled. Report() prints the elements with the
+// highest and lowest collected sensitivity.
+class PrecisionProfiler
+{
+   bool enabled = false;
+   Vector sens;
+public:
+   void Init(int NE) { sens.SetSize(NE); sens = 0.0; }
+
+   // Enabling the profiling resets the collected element sensitivities.
+   void Enable(bool enable)
+   {
+      enabled = enable;
+      if (enable) { sens = 0.0; }
+   }
+   bool Enabled() const { return enabled; }
+   const Vector &GetSensitivity() const { return sens; }
+   // Compares the element vectors out_d (double) and out_f (float) computed
+   // from the element vector in.
+   void Profile(const Vector &in, const Vector &out_d, const Vector &out_f);
+   // Prints the extremes of the collected sensitivities (collective in MPI).
+   void Report(const char *name) const;
+};
+} // namespace tmop
+
 /** @brief Abstract class for local mesh quality metrics in the target-matrix
     optimization paradigm (TMOP) by P. Knupp et al. */
 class TMOP_QualityMetric : public HyperelasticModel
@@ -2163,6 +2192,8 @@ protected:
       const GeometricFactors *geom;
       const FiniteElementSpace *fes;
       const IntegrationRule *ir;
+      // Precision profiling: compare the double and float kernel results.
+      mutable tmop::PrecisionProfiler prof_mult, prof_grad_mult, prof_grad_assemble;
    } PA;
 
    void ComputeNormalizationEnergies(const GridFunction &x,
@@ -2591,6 +2622,32 @@ public:
 #ifdef MFEM_USE_MPI
    void ParUpdateAfterMeshTopologyChange();
 #endif
+
+   // When enabled, every Mult/MultTranspose also runs the kernels in double
+   // and float precision and collects the relative difference of the results.
+   // Enabling the profiling resets the collected element sensitivities.
+   void EnablePrecisionProfiling(bool enable)
+   {
+      PA.prof_mult.Enable(enable);
+      PA.prof_grad_mult.Enable(enable);
+      PA.prof_grad_assemble.Enable(enable);
+   }
+
+   // Element sensitivities collected since profiling was last enabled.
+   const Vector &GetPrecisionSensitivity_Mult() const
+   { return PA.prof_mult.GetSensitivity(); }
+   const Vector &GetPrecisionSensitivity_GradMult() const
+   { return PA.prof_grad_mult.GetSensitivity(); }
+   const Vector &GetPrecisionSensitivity_GradAssemble() const
+   { return PA.prof_grad_assemble.GetSensitivity(); }
+
+   // Reports the extremes of the collected sensitivities.
+   void ReportPrecisionProfiling() const
+   {
+      PA.prof_mult.Report("Mult");
+      PA.prof_grad_mult.Report("GradMult");
+      PA.prof_grad_assemble.Report("GradAssemble");
+   }
 
    // PA extension
    using NonlinearFormIntegrator::AssemblePA;
