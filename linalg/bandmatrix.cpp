@@ -397,21 +397,21 @@ void Mult(const BandMatrix &b,  const BandMatrix &c,  DenseMatrix &a)
 }
 
 
-/// C = A + beta*B
+/// C = A + alpha*B
 void Add(const DenseMatrix &A, const BandMatrix &B,
          real_t alpha, DenseMatrix &C)
 {
    Add(1.0, A, alpha, B, C);
 }
 
-/// C = A + beta*B
+/// C = A + alpha*B
 void Add(const BandMatrix &A, const DenseMatrix &B,
          real_t alpha, DenseMatrix &C)
 {
    Add(1.0, A, alpha, B, C);
 }
 
-/// C = A + alpha*A + beta*B
+/// C = alpha*A + beta*B
 void Add(real_t alpha, const DenseMatrix &A,
          real_t beta,  const BandMatrix &B, DenseMatrix &C)
 {

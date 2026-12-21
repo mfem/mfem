@@ -251,15 +251,16 @@ public:
        @name Methods for interpolating NURBS curves.
 
        These methods are intended to be used only once. The factorization of
-       the underlying matrix is build and deleted in each routine. When
-       multiple calls to this routines are made consider using
+       the underlying matrix is built and deleted in each routine. When
+       multiple calls to these routines are made consider using
        GetInterpolationMatrix() or GetInverseInterpolationMatrix() instead.
        For the knot location @a u one can use for instance GetBotella, GetDemko or
-       GetGreville. The Demko points might be most appropriate. If no knots are
-       specified the routine will use the Demko points.
+       GetGreville. The Demko points might be most appropriate. If @a u is not
+       given, the Demko points are used.
 
-       The knot locations @a u need to be increasing, with each @a u[i] in the
-       support of shape function i. If increasing points are too bunched to
+       The knot locations @a u need to be strictly increasing, with one point
+       per control point, and with each @a u[i] in the support of shape
+       function i. If increasing points are too bunched to
        satisfy this, the interpolation matrix is singular.
 
        The routines use the BandMatrix class, factorization is performed using
@@ -287,11 +288,12 @@ public:
        @name Methods to get the interpolation matrix of NURBS curves.
 
        For the knot location one can use  for instance GetBotella, GetDemko or
-       GetGreville. The Demko points might be most appropriate. If no knots are
-       specified the routine will use the Demko points.
+       GetGreville. The Demko points might be most appropriate. If @a u is not
+       given, the Demko points are used.
 
-       The knot locations @a u need to be increasing, with each @a u[i] in the
-       support of shape function i. If increasing points are too bunched to
+       The knot locations @a u need to be strictly increasing, with one point
+       per control point, and with each @a u[i] in the support of shape
+       function i. If increasing points are too bunched to
        satisfy this, the interpolation matrix is singular.
 
        The routines use the BandMatrix class, factorization is performed using

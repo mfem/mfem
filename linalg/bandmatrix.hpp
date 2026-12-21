@@ -20,18 +20,28 @@
 namespace mfem
 {
 
-/// Band matrix storing (2 x bandwidth + 1) numbers per row.
+/** @brief Band matrix storing (2 x bandwidth + 1) numbers per row.
+
+    The entries are stored row by row: entry (i,j), with |i - j| <= bandwidth,
+    is stored at data[i*stride + j - i + bandwidth], with
+    stride = 2*bandwidth + 1. Entries outside the band are zero. */
 class BandMatrix : public Matrix
 {
    friend class BandMatrixInverse;
 
 private:
+   /// Band storage of the entries, see the class description.
    Array<real_t> data;
-   int bandwidth, stride;
+   /// Number of sub- and super-diagonals.
+   int bandwidth;
+   /// Number of stored entries per row: 2*bandwidth + 1.
+   int stride;
+   /// Returned by the const operator() for entries outside the band.
    real_t zero = -0.0;
+   /// Number of calls to Solve(), used to warn about repeated factorizations.
    mutable int solve_cnt = 0;
 
-   /// Compute the inverse and places it in DenseMatrix @ dm
+   /// Compute the inverse and place it in DenseMatrix @a dm.
    void Inverse(DenseMatrix &dm) const;
 
 public:
@@ -40,18 +50,18 @@ public:
        Sets data = NULL and height = width = 0. */
    BandMatrix();
 
-   /// Creates square BandMartix of size s and bandwidth bw.
+   /// Creates square BandMatrix of size s and bandwidth bw.
    explicit BandMatrix(int s, int bw);
 
-   /// Creates a BandMartix of the given height, width and bandwidth bw.
+   /// Creates a BandMatrix of the given height, width and bandwidth bw.
    explicit BandMatrix(int h, int w, int bw);
 
-   /// Creates a BandMartix from a given DenseMartix.
+   /// Creates a BandMatrix from a given DenseMatrix.
    /** If @a bw is not specified (or negative) then the bandwidth is determined.
        If @a bw is specified this bandwidth is used.*/
    explicit BandMatrix(const DenseMatrix &dm, int bw = -1);
 
-   /// Creates a BandMartix with bandwidth @a bw from a given BandMartix.
+   /// Creates a BandMatrix with bandwidth @a bw from a given BandMatrix.
    explicit BandMatrix(const BandMatrix &bm, int bw);
 
    /// Copy constructor: default
@@ -72,25 +82,28 @@ public:
    BandMatrix(real_t *d, int s, int bw)
       : Matrix(s, s) { UseExternalData(d, s, s, bw); }
 
+   /// Same as above, for a rectangular h x w BandMatrix.
    BandMatrix(real_t *d, int h, int w, int bw)
       : Matrix(h, w) { UseExternalData(d, h, w, bw); }
 
    /// Change the data array and the size of the BandMatrix.
-   /** TheBandMatrix does not assume ownership of the data array,
+   /** The BandMatrix does not assume ownership of the data array,
        i.e. it will not delete the data array @a d. This method should not be
-       used withBandMatrix that owns its current data array. */
+       used with a BandMatrix that owns its current data array. */
    void UseExternalData(real_t *d, int h, int w, int bw)
    {
       height = h; width = w; bandwidth = bw; stride = 2*bw + 1;
       data.MakeRef(d, h*stride);
    }
 
-   /// Creates a band matrix from a given DenseMartix.
-   /** The band width is determined using @a tol as tolerance.*/
+   /// Creates a band matrix from a given DenseMatrix.
+   /** The bandwidth is the smallest one that contains all entries with
+       |a_ij| > @a tol. */
    void Reset(const DenseMatrix &dm, real_t tol = 0.0);
 
-   /// Creates a band matrix from a given DenseMartix.
-   /** @a bw is the specified bandwidth.*/
+   /// Creates a band matrix from a given DenseMatrix.
+   /** @a bw is the specified bandwidth, entries outside the band are
+       dropped. */
    void Reset(const DenseMatrix &dm, int bw);
 
    /// Change the data array and the size of the BandMatrix.
@@ -100,11 +113,12 @@ public:
    void Reset(real_t *d, int s, int bw)
    { UseExternalData(d, s, s, bw); }
 
+   /// Same as above, for a rectangular h x w BandMatrix.
    void Reset(real_t *d, int h, int w, int bw)
    { UseExternalData(d, h, w, bw); }
 
    /** Clear the data array and the dimensions of the BandMatrix. This
-       method should not be used withBandMatrix that owns its current
+       method should not be used with a BandMatrix that owns its current
        data array. */
    void ClearExternalData()
    {
@@ -119,8 +133,8 @@ public:
       height = width = bandwidth = stride = 0;
    }
 
-   /// Change the size of the BandMatrix to s x s.
-   int GetBandWidth() const { return bandwidth; };
+   /// Return the bandwidth, i.e. the number of sub- and super-diagonals.
+   int GetBandWidth() const { return bandwidth; }
 
    /// Change the size of the BandMatrix to s x s, with bandwidth bw
    void SetSize(int s, int bw);
@@ -128,7 +142,7 @@ public:
    /// Change the size of the BandMatrix to h x w, with bandwidth bw
    void SetSize(int h, int w, int bw);
 
-   /// Return the number of stored nonzeros in the matrix.
+   /// Return the number of stored entries, Height()*(2*bandwidth + 1).
    int GetStoredSize() const { return Height()*stride; }
 
    /// Returns the matrix data array.
@@ -141,7 +155,7 @@ public:
    Memory<real_t> &GetMemory() { return data.GetMemory(); }
    const Memory<real_t> &GetMemory() const { return data.GetMemory(); }
 
-   /// Return theBandMatrix data (host pointer) ownership flag.
+   /// Return the BandMatrix data (host pointer) ownership flag.
    inline bool OwnsData() const { return data.OwnsData(); }
 
    /// Returns reference to a_{ij}.
@@ -159,8 +173,10 @@ public:
    /// Sets the matrix elements equal to constant c
    BandMatrix &operator=(real_t c);
 
+   /// Multiplies the matrix elements by the constant c
    BandMatrix &operator*=(real_t c);
 
+   /// Return the memory used by the data array, in bytes.
    std::size_t MemoryUsage() const { return data.Capacity() * sizeof(real_t); }
 
    /// Shortcut for mfem::Read(GetMemory(), GetStoredSize(), on_dev).
@@ -195,7 +211,7 @@ public:
 
    /// Matrix vector multiplication with the inverse.
    /** Calls Inverse() to get a MatrixInverse and deletes it afterwards.
-       This routine is unnecesarily inefficient when called multiple times.
+       This routine is unnecessarily inefficient when called multiple times.
        A WARNING message is given if multiple calls are done. This message
        can be suppressed using the @a verbose flag.
        When solving multiple times, please consider using Inverse(),
@@ -204,20 +220,20 @@ public:
 
    /// Returns a pointer to the matrix inverse.
    /** If LAPACK routines are available a BandMatrixInverse is returned,
-       otherwise a DenseInverseMatrix is returned.
-       In the latter case is inefficient and a WARNING is issued.
+       otherwise a DenseMatrixInverse is returned.
+       The latter case is inefficient and a WARNING is issued.
        Caller gets ownership.*/
    MatrixInverse *Inverse() const override;
 
 
    /** @anchor mfem_BandMatrix_Inverse
-       @name Methods for interpolating NURBS curves.
+       @name Approximate inverse using a reduced bandwidth.
 
        If @a tol is zero or negative the inverse of the full matrix is computed.
-       Otherwise the factorisation is computed of a matrix with a reduced
-       bandwidth. This bandwidth is the minimum bandwidth required to achieve
-       the specified tolerance in the Frobenius norm of
-       inv(approx(A))*A - I.
+       Otherwise, approx(A) is this matrix with its bandwidth reduced, and the
+       factorization of approx(A) is returned. The reduced bandwidth is the
+       minimum one for which the Frobenius norm of inv(approx(A))*A - I is
+       below @a tol.
 
        If no reduced bandwidth achieves the tolerance, the inverse of the full
        matrix is returned. This is the most accurate inverse available, but it is
@@ -229,7 +245,7 @@ public:
    ///@{
    /// Returns a pointer to (an approximation of) the matrix inverse. Caller
    /// gets ownership of MatrixInverse object.
-   /// Minimim bandwidth required to achieve tolarnace is returned in @a bw.
+   /// Minimum bandwidth required to achieve tolerance is returned in @a bw.
    MatrixInverse *Inverse(real_t tol, int &bw) const;
 
    /// Returns a pointer to (an approximation of) the matrix inverse. Caller
@@ -242,18 +258,15 @@ public:
    ///@}
 
    /// Replaces the current matrix with its inverse
-   /** If @a tol is negative the exact inverse is computed, otherwise the
-       resulting matrix has the minimum bandwidth to achieve the specified
-       tolerance in the Frobenius norm of approx(inv(A))*A - I.
-       If @a bw is specified this is the bandwidth used, the result is compared
-       with the tolerance. Note that in general the inverse is a matrix with
-       full bandwidth.
-
-       This routine uses Inverse(real_t tol, int &bw). See description of
-       Inverse(real_t tol, int &bw) for relevant performance implications.*/
+   /** The exact inverse is computed first; note that in general it has full
+       bandwidth. If @a tol is zero or negative, the exact inverse is stored
+       (and @a bw is ignored). Otherwise, the inverse is truncated to the
+       minimum bandwidth for which the Frobenius norm of approx(inv(A))*A - I
+       is below @a tol. If @a bw is non-negative, this bandwidth is used
+       instead, and an error is raised if it does not achieve @a tol. */
    void Invert(real_t tol = -1.0, int bw = -1);
 
-   /// Returns a reference to BandMatrix as DenseMatrix.
+   /// Returns a copy of the BandMatrix as a DenseMatrix.
    DenseMatrix ToDenseMatrix() const;
 
    /// Returns the Frobenius norm of inv*A - I.
@@ -270,13 +283,13 @@ void Mult(const BandMatrix &b,  const DenseMatrix &c, DenseMatrix &a);
 void Mult(const DenseMatrix &b, const BandMatrix &c,  DenseMatrix &a);
 void Mult(const BandMatrix &b,  const BandMatrix &c,  DenseMatrix &a);
 
-/// C = A + beta*B
+/// C = A + alpha*B
 void Add(const DenseMatrix &A, const BandMatrix &B,
          real_t alpha, DenseMatrix &C);
 void Add(const BandMatrix &A, const DenseMatrix &B,
          real_t alpha, DenseMatrix &C);
 
-/// C = A + alpha*A + beta*B
+/// C = alpha*A + beta*B
 void Add(real_t alpha, const DenseMatrix &A,
          real_t beta,  const BandMatrix &B, DenseMatrix &C);
 void Add(real_t alpha, const BandMatrix &A,
@@ -287,23 +300,27 @@ void Add(real_t alpha, const BandMatrix &A,
 class BandLUFactors : public Factors
 {
 public:
+   /// Row pivot indices, as returned by LAPACK (1-based).
    int *ipiv = nullptr;
+   /// Base of the pivot indices in #ipiv.
    static constexpr int ipiv_base = 1;
+   /// Bandwidth of the factored matrix; #data has 3*bw + 1 rows (LAPACK).
    int bw = 0;
 
    /** With this constructor, the (public) data and ipiv members should be set
        explicitly before calling class methods. */
    BandLUFactors(): Factors(nullptr) { }
 
+   /// Use external (non-owned) factor data @a data_ and pivots @a ipiv_.
    BandLUFactors(real_t *data_, int *ipiv_) : Factors(data_), ipiv(ipiv_) { }
 
    /**
     * @brief Compute the LU factorization of the current matrix
     *
-    * Factorize the current matrix of size (m x m) using LAPACK
+    * Factorize the current matrix of size (m x m) using LAPACK gbtrf
     *
     * @param [in] m size of the square matrix
-    * @param [in] TOL is unused -- present to match baseclass function signature
+    * @param [in] tol is unused -- present to match baseclass function signature
     *
     * @return status set to true if successful, otherwise, false.
     */
@@ -326,12 +343,17 @@ public:
 class BandMatrixInverse : public MatrixInverse
 {
 private:
+   /// Bandwidth of the factored matrix.
    int bandwidth = -1;
+   /// The LU factors, owned.
    BandLUFactors * factors = nullptr;
-
-   void Init(int m, int bw);
+   /// Whether factors->data and factors->ipiv are owned.
    bool own_data = false;
+   /// Whether the factorization succeeded, see IsFactored().
    bool factored = false;
+
+   /// Allocate #factors for an m x m matrix with bandwidth @a bw.
+   void Init(int m, int bw);
 public:
    /// Default constructor.
    BandMatrixInverse() { Init(0, 0); }
@@ -343,7 +365,7 @@ public:
    /// Same as above.
    BandMatrixInverse(const BandMatrix *mat) : BandMatrixInverse(*mat) { }
 
-   /// Remove the copy constructor and assignement to prevent double frees.
+   /// Remove the copy constructor and assignment to prevent double frees.
    BandMatrixInverse(const BandMatrixInverse&) = delete;
    BandMatrixInverse& operator=(const BandMatrixInverse&) = delete;
 
@@ -366,10 +388,10 @@ public:
    /// Specified @a op operator needs to be a BandMatrix
    void SetOperator(const Operator &op) override;
 
-   /// Matrix vector multiplication with the inverse of dense matrix.
+   /// Matrix vector multiplication with the inverse of the band matrix.
    void Mult(const real_t *x, real_t *y) const;
 
-   /// Matrix vector multiplication with the inverse of dense matrix.
+   /// Matrix vector multiplication with the inverse of the band matrix.
    void Mult(const Vector &x, Vector &y) const override;
 
    /// Multiply the inverse matrix by another matrix: X = A^{-1} B.
@@ -386,10 +408,10 @@ public:
    /// Compute and return the inverse matrix in Ainv.
    void GetInverseMatrix(DenseMatrix &Ainv) const;
 
-   /// Compute the determinant of the original DenseMatrix using the LU factors.
+   /// Compute the determinant of the original BandMatrix using the LU factors.
    real_t Det() const override { return factors->Det(width); }
 
-   /// Destroys dense inverse matrix.
+   /// Destroys band inverse matrix.
    virtual ~BandMatrixInverse();
 };
 
