@@ -111,7 +111,7 @@ public:
       const auto mt = on_device ? GetDeviceMemoryType() : GetHostMemoryType();
       MemoryManager::Instance().MemCopy(dst, ptr, size_ * sizeof(real_t), mt,
                                         on_device ? MemoryType::DEVICE :
-                                        MemoryType::HOST);
+                                        MemoryType::HOST, !on_device);
    }
    /// Export a valid MFEM buffer to PETSc without changing MFEM validity.
    void CopyToPetsc(real_t *ptr, bool on_device) const
@@ -121,7 +121,7 @@ public:
       const auto mt = on_device ? GetDeviceMemoryType() : GetHostMemoryType();
       MemoryManager::Instance().MemCopy(ptr, src, size_ * sizeof(real_t),
                                         on_device ? MemoryType::DEVICE :
-                                        MemoryType::HOST, mt);
+                                        MemoryType::HOST, mt, !on_device);
    }
    void SetHostValid() const
    {

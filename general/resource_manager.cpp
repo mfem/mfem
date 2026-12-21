@@ -450,11 +450,23 @@ void TempAllocator<BaseAlloc, NeedsWait>::Dealloc(void *ptr, size_t)
 }
 
 void MemoryManager::MemCopy(void *dst, const void *src, size_t nbytes,
-                            MemoryType dst_loc, MemoryType src_loc)
+                            MemoryType dst_loc, MemoryType src_loc,
+                            bool need_sync)
 {
-   MFEM_MEM_OP_BENCH_SCOPE(10, true);
+   MFEM_MEM_OP_BENCH_SCOPE(10, dst != src);
    if (dst == src)
    {
+      // A raw host pointer may only be identified as pinned or managed by
+      // the other argument's memory type.
+      const auto shared_memory = [](MemoryType mt)
+      {
+         return mt >= MemoryType::HOST_PINNED && IsHostMemory(mt);
+      };
+      if (need_sync && nbytes &&
+          (shared_memory(dst_loc) || shared_memory(src_loc)))
+      {
+         Device::DeviceSync();
+      }
       return;
    }
 #if defined(MFEM_USE_CUDA)
@@ -483,7 +495,7 @@ void MemoryManager::MemCopy(void *dst, const void *src, size_t nbytes,
 void MemoryManager::MemCopyAsync(void *dst, const void *src, size_t nbytes,
                                  MemoryType dst_loc, MemoryType src_loc)
 {
-   MFEM_MEM_OP_BENCH_SCOPE(10, true);
+   MFEM_MEM_OP_BENCH_SCOPE(10, dst != src);
    if (dst == src)
    {
       return;
@@ -1492,6 +1504,19 @@ bool MemoryManager::IsValid(size_t segment, size_t offset, size_t nbytes,
    return false;
 }
 
+bool MemoryManager::HasValidHostRange(size_t segment, size_t offset,
+                                      size_t nbytes)
+{
+   bool any_valid = false;
+   CheckValid(segment, false, offset, offset + nbytes,
+              [&](auto, auto, bool valid)
+   {
+      any_valid = valid;
+      return valid;
+   });
+   return any_valid;
+}
+
 char *MemoryManager::Write(size_t segment, size_t offset, size_t nbytes,
                            MemoryClass mc)
 {
@@ -1508,6 +1533,22 @@ const char *MemoryManager::Read(size_t segment, size_t offset, size_t nbytes,
                                 MemoryClass mc)
 {
    return Read(segment, offset, nbytes, RWOnDevice(mc));
+}
+
+void MemoryManager::InvalidateOtherBuffer(size_t segment, size_t offset,
+                                          size_t nbytes, bool on_device)
+{
+   const auto &seg = storage.GetSegment(segment);
+   bool was_valid = false;
+   MarkInvalid(segment, !on_device, offset, offset + nbytes,
+   [&](auto, auto) { was_valid = true; });
+   if (!on_device && was_valid && seg.lowers[0] == seg.lowers[1])
+   {
+      // A device reader can still be using the shared buffer when the host
+      // requests write access, even if the host copy was already valid.
+      MemCopy(seg.lowers[0] + offset, seg.lowers[1] + offset, nbytes,
+              seg.mtypes[0], seg.mtypes[1], true);
+   }
 }
 
 char *MemoryManager::Write(size_t segment, size_t offset, size_t nbytes,
@@ -1537,8 +1578,7 @@ char *MemoryManager::Write(size_t segment, size_t offset, size_t nbytes,
       {
          MarkValid(segment, on_device, offset, offset + nbytes,
          [](auto, auto) {});
-         MarkInvalid(segment, !on_device, offset, offset + nbytes,
-         [](auto, auto) {});
+         InvalidateOtherBuffer(segment, offset, nbytes, on_device);
       }
       MFEM_MEM_OP_DEBUG_USE(5, seg.lowers[on_device] + offset,
                             seg.lowers[on_device] + offset + nbytes, " Write");
@@ -1590,7 +1630,7 @@ void MemoryManager::BatchMemCopy(
    char *dst, const char *src, MemoryType dst_loc, MemoryType src_loc,
    const std::vector<std::pair<ptrdiff_t, ptrdiff_t>,
    AllocatorAdaptor<std::pair<ptrdiff_t, ptrdiff_t>>>
-   &copy_segs)
+   &copy_segs, bool need_sync)
 {
 #ifdef MFEM_ENABLE_MEM_OP_DEBUG
    // for debugging
@@ -1609,7 +1649,7 @@ void MemoryManager::BatchMemCopy(
       if (i + 1 == copy_segs.size())
       {
          MemCopy(dst + seg.first, src + seg.first, seg.second - seg.first,
-                 dst_loc, src_loc);
+                 dst_loc, src_loc, need_sync);
       }
       else
       {
@@ -1621,7 +1661,8 @@ void MemoryManager::BatchMemCopy(
 
 void MemoryManager::BatchMemCopy2(
    char *dst, const char *src, MemoryType dst_loc, MemoryType src_loc,
-   const std::vector<ptrdiff_t, AllocatorAdaptor<ptrdiff_t>> &copy_segs)
+   const std::vector<ptrdiff_t, AllocatorAdaptor<ptrdiff_t>> &copy_segs,
+   bool need_sync)
 {
 #ifdef MFEM_ENABLE_MEM_OP_DEBUG
    // for debugging
@@ -1639,7 +1680,7 @@ void MemoryManager::BatchMemCopy2(
       if (i + 3 == copy_segs.size())
       {
          MemCopy(dst + copy_segs[i + 1], src + copy_segs[i], copy_segs[i + 2],
-                 dst_loc, src_loc);
+                 dst_loc, src_loc, need_sync);
       }
       else
       {
@@ -1775,18 +1816,14 @@ char *MemoryManager::ReadWrite(size_t segment, size_t offset, size_t nbytes,
                                seg.lowers[on_device] + seg.nbytes,
                                "alloc " << (int)seg.mtypes[on_device]);
       }
-      bool need_sync = false;
-      if (seg.lowers[0] == seg.lowers[1])
+      MarkValid(segment, on_device, offset, offset + nbytes,
+                [&](auto start, auto stop)
       {
-         MarkValid(segment, on_device, offset, offset + nbytes,
-         [&](auto, auto) { need_sync = true; });
-      }
-      else
-      {
-         MarkValid(segment, on_device, offset, offset + nbytes,
-                   [&](auto start, auto stop)
-         { copy_segs.emplace_back(start, stop); });
-      }
+         if (seg.lowers[0] != seg.lowers[1])
+         {
+            copy_segs.emplace_back(start, stop);
+         }
+      });
       Unprotect(seg.lowers[on_device], seg.mtypes[on_device], offset, nbytes);
       if (copy_segs.size())
       {
@@ -1809,19 +1846,11 @@ char *MemoryManager::ReadWrite(size_t segment, size_t offset, size_t nbytes,
          {
             BatchMemCopy(seg.lowers[on_device], seg.lowers[!on_device],
                          seg.mtypes[on_device], seg.mtypes[!on_device],
-                         copy_segs);
+                         copy_segs, !on_device);
          }
       }
 
-      MarkInvalid(segment, !on_device, offset, offset + nbytes,
-      [&](auto, auto) {});
-      if (!on_device && need_sync)
-      {
-         // TODO: stream or device sync?
-         MFEM_ASSERT(seg.lowers[0] == seg.lowers[1],
-                     "Expected to have h_ptr == d_ptr");
-         MFEM_DEVICE_SYNC;
-      }
+      InvalidateOtherBuffer(segment, offset, nbytes, on_device);
       MFEM_MEM_OP_DEBUG_USE(6, seg.lowers[on_device] + offset,
                             seg.lowers[on_device] + offset + nbytes,
                             " ReadWrite ");
@@ -1905,14 +1934,14 @@ const char *MemoryManager::Read(size_t segment, size_t offset, size_t nbytes,
          {
             BatchMemCopy(seg.lowers[on_device], seg.lowers[!on_device],
                          seg.mtypes[on_device], seg.mtypes[!on_device],
-                         copy_segs);
+                         copy_segs, !on_device);
          }
       }
 
       if (!on_device && need_sync)
       {
-         // TODO: stream or device sync?
-         MFEM_DEVICE_SYNC;
+         MemCopy(seg.lowers[0] + offset, seg.lowers[1] + offset, nbytes,
+                 seg.mtypes[0], seg.mtypes[1], true);
       }
       MFEM_MEM_OP_DEBUG_USE(4, seg.lowers[on_device] + offset,
                             seg.lowers[on_device] + offset + nbytes, " Read");
@@ -1966,8 +1995,13 @@ int MemoryManager::CompareHostDevice(size_t segment, size_t offset,
                                              seg.mtypes[1],
                                              GetTempHostMemoryType());
             // TODO: how to get this to work with debug device?
-            MemCopy(tmp, ptr1, nbytes, GetTempHostMemoryType(), seg.mtypes[1]);
+            MemCopy(tmp, ptr1, nbytes, GetTempHostMemoryType(), seg.mtypes[1],
+                    true);
             ptr1 = tmp;
+         }
+         else
+         {
+            MemCopy(ptr1, ptr1, nbytes, seg.mtypes[1], seg.mtypes[1], true);
          }
          auto res = std::memcmp(ptr0, ptr1, nbytes);
          if (tmp != nullptr)
@@ -1987,7 +2021,7 @@ size_t MemoryManager::CopyImpl(char **dst, MemoryType dloc,
                                MemoryType sloc1, ptrdiff_t src_offset,
                                size_t marker0, size_t marker1,
                                RBase::Segment *dseg, size_t dsegment,
-                               bool on_device)
+                               bool on_device, bool need_sync)
 {
    if (!src0)
    {
@@ -2263,11 +2297,11 @@ size_t MemoryManager::CopyImpl(char **dst, MemoryType dloc,
    }
    if (src0)
    {
-      BatchMemCopy2(*dst, src0, dloc, sloc0, copy0);
+      BatchMemCopy2(*dst, src0, dloc, sloc0, copy0, need_sync);
    }
    if (src1)
    {
-      BatchMemCopy2(*dst, src1, dloc, sloc1, copy1);
+      BatchMemCopy2(*dst, src1, dloc, sloc1, copy1, need_sync);
    }
    return copy0.size() + copy1.size();
 }
@@ -2292,15 +2326,14 @@ void MemoryManager::Copy(size_t dst_seg, size_t src_seg, size_t dst_offset,
       {
          currs[1] = FindMarker(src_seg, src_offset, true);
       }
-      // TODO: is this the right condition for detecting zero-copy dseg?
-      // might want to check the memory space is the same instead
       if (dseg.lowers[1] == dseg.lowers[0] && dseg.lowers[0] != nullptr)
       {
-         // assume dst is valid in either host or device over the entire range
+         // Copy to the shared storage once. Only host-valid ranges can be
+         // accessed on the host without another validity transition.
          CopyImpl(&dseg.lowers[0], dseg.mtypes[1], dst_offset, 0, nbytes,
                   sseg.lowers[1], sseg.lowers[0], sseg.mtypes[1],
                   sseg.mtypes[0], src_offset, currs[1], currs[0], nullptr, 0,
-                  false);
+                  false, HasValidHostRange(dst_seg, dst_offset, nbytes));
       }
       else
       {
@@ -2312,8 +2345,18 @@ void MemoryManager::Copy(size_t dst_seg, size_t src_seg, size_t dst_offset,
             CopyImpl(&dseg.lowers[i], dseg.mtypes[i], dst_offset, curr, nbytes,
                      sseg.lowers[i], sseg.lowers[1 - i], sseg.mtypes[i],
                      sseg.mtypes[1 - i], src_offset, currs[i], currs[1 - i],
-                     &dseg, dst_seg, i);
+                     &dseg, dst_seg, i, i == 0);
          }
+      }
+   }
+   else
+   {
+      const auto &seg = storage.GetSegment(dst_seg);
+      if (seg.lowers[0] && seg.lowers[0] == seg.lowers[1])
+      {
+         MemCopy(seg.lowers[0] + dst_offset, seg.lowers[1] + src_offset, nbytes,
+                 seg.mtypes[0], seg.mtypes[1],
+                 HasValidHostRange(dst_seg, dst_offset, nbytes));
       }
    }
 }
@@ -2329,13 +2372,7 @@ void MemoryManager::CopyFromHost(size_t segment, size_t offset, const char *src,
 
    if (dseg.lowers[0] == dseg.lowers[1])
    {
-      // assume dst is valid in either host or device over the entire range
-      std::vector<std::pair<ptrdiff_t, ptrdiff_t>,
-          AllocatorAdaptor<std::pair<ptrdiff_t, ptrdiff_t>>>
-          copy_segs{AllocatorAdaptor<std::pair<ptrdiff_t, ptrdiff_t>>(
-                       GetTempManagedMemoryType())};
-      copy_segs.emplace_back(offset, offset + nbytes);
-      if (!dseg.lowers[1] && copy_segs.size())
+      if (!dseg.lowers[1])
       {
          // perform lazy device allocation
          dseg.lowers[1] = Alloc(dseg.nbytes, dseg.mtypes[1]);
@@ -2343,10 +2380,11 @@ void MemoryManager::CopyFromHost(size_t segment, size_t offset, const char *src,
          MFEM_MEM_OP_DEBUG_ADD(0, dseg.lowers[1], dseg.lowers[1] + dseg.nbytes,
                                "alloc " << (int)dseg.mtypes[1]);
       }
-      // BatchMemCopy applies the same offsets to source and destination, offset
-      // src so it's canceled out and has no offset applied.
-      BatchMemCopy(dseg.lowers[1], src - offset, dseg.mtypes[1],
-                   MemoryType::HOST, copy_segs);
+      char *dst = dseg.lowers[1] + offset;
+      MFEM_MEM_OP_DEBUG_BATCH_MEM_COPY(2, src, dst, nbytes, "",
+                                       MemoryType::HOST, dseg.mtypes[1]);
+      MemCopy(dst, src, nbytes, dseg.mtypes[1], MemoryType::HOST,
+              dst == src && HasValidHostRange(segment, offset, nbytes));
    }
    else
    {
@@ -2377,7 +2415,7 @@ void MemoryManager::CopyFromHost(size_t segment, size_t offset, const char *src,
          // BatchMemCopy applies the same offsets to source and destination, offset
          // src so it's canceled out and has no offset applied.
          BatchMemCopy(dseg.lowers[i], src - offset, dseg.mtypes[i],
-                      MemoryType::HOST, copy_segs);
+                      MemoryType::HOST, copy_segs, i == 0);
       }
    }
 }
@@ -2404,7 +2442,7 @@ void MemoryManager::CopyToHost(size_t segment, size_t offset, char *dst,
    size_t curr = 0;
    CopyImpl(&dst, MemoryType::HOST, 0, curr, nbytes, sseg.lowers[0],
             sseg.lowers[1], sseg.mtypes[0], sseg.mtypes[1], offset, sh_curr,
-            sd_curr, nullptr, 0, false);
+            sd_curr, nullptr, 0, false, true);
 }
 
 void MemoryManager::SetDeviceMemoryType(size_t segment, MemoryType loc)

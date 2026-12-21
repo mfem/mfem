@@ -245,6 +245,7 @@ private:
    MemoryType GetMemoryType(size_t segment, size_t offset, size_t nbytes);
 
    bool IsValid(size_t segment, size_t offset, size_t nbytes, bool on_device);
+   bool HasValidHostRange(size_t segment, size_t offset, size_t nbytes);
 
    bool CheckRead(size_t segment, size_t offset, size_t nbytes, bool on_device);
    bool CheckReadWrite(size_t segment, size_t offset, size_t nbytes,
@@ -269,7 +270,8 @@ private:
                    size_t marker, size_t nbytes, const char *src0,
                    const char *src1, MemoryType sloc0, MemoryType sloc1,
                    ptrdiff_t src_offset, size_t marker0, size_t marker1,
-                   RBase::Segment *dseg, size_t dsegment, bool on_device);
+                   RBase::Segment *dseg, size_t dsegment, bool on_device,
+                   bool need_sync);
 
    /// copies to the part of dst_seg which is valid
    void Copy(size_t dst_seg, size_t src_seg, size_t dst_offset,
@@ -285,18 +287,22 @@ private:
 
    int CompareHostDevice(size_t segment, size_t offset, size_t nbytes);
 
+   void InvalidateOtherBuffer(size_t segment, size_t offset, size_t nbytes,
+                              bool on_device);
+
    /// @a copy_segs first is start offset, second is stop offset
    void BatchMemCopy(
       char *dst, const char *src, MemoryType dst_loc, MemoryType src_loc,
       const std::vector<std::pair<ptrdiff_t, ptrdiff_t>,
       AllocatorAdaptor<std::pair<ptrdiff_t, ptrdiff_t>>>
-      &copy_segs);
+      &copy_segs, bool need_sync);
 
    /// @a copy_segs is flattened of length 3 * num segments
    /// order: src offset, dst offset, nbytes
    void BatchMemCopy2(
       char *dst, const char *src, MemoryType dst_loc, MemoryType src_loc,
-      const std::vector<ptrdiff_t, AllocatorAdaptor<ptrdiff_t>> &copy_segs);
+      const std::vector<ptrdiff_t, AllocatorAdaptor<ptrdiff_t>> &copy_segs,
+      bool need_sync);
 
    void SetDeviceMemoryType(size_t segment, MemoryType loc);
 
@@ -424,9 +430,11 @@ public:
                   MemoryType hostpinned_loc = MemoryType::DEFAULT,
                   MemoryType managed_loc = MemoryType::DEFAULT);
 
-   /// same restrictions as std::memcpy: dst and src should not overlap
+   /// Copy between non-overlapping buffers or synchronize a shared buffer.
+   /// If @a dst equals @a src, @a need_sync requests GPU synchronization for
+   /// host-pinned or managed memory before the caller accesses it on the host.
    void MemCopy(void *dst, const void *src, size_t nbytes, MemoryType dst_loc,
-                MemoryType src_loc);
+                MemoryType src_loc, bool need_sync = false);
    void MemCopyAsync(void *dst, const void *src, size_t nbytes,
                      MemoryType dst_loc, MemoryType src_loc);
 
@@ -2177,7 +2185,15 @@ template <class T> void Memory<T>::CopyFrom(const Memory &src, int size)
       {
          MFEM_MEM_OP_DEBUG_BATCH_MEM_COPY(2, src.h_ptr, h_ptr, size * sizeof(T),
                                           "", src.h_mt, h_mt);
-         std::copy(src.h_ptr, src.h_ptr + size, h_ptr);
+         if (h_ptr == src.h_ptr)
+         {
+            inst.MemCopy(h_ptr, src.h_ptr, size * sizeof(T), h_mt, src.h_mt,
+                         true);
+         }
+         else
+         {
+            std::copy(src.h_ptr, src.h_ptr + size, h_ptr);
+         }
       }
    }
 }
@@ -2202,7 +2218,14 @@ template <class T> void Memory<T>::CopyFromHost(const T *src, int size)
    {
       MFEM_MEM_OP_DEBUG_BATCH_MEM_COPY(2, src, h_ptr, size * sizeof(T), "",
                                        h_mt, h_mt);
-      std::copy(src, src + size, h_ptr);
+      if (h_ptr == src)
+      {
+         inst.MemCopy(h_ptr, src, size * sizeof(T), h_mt, MemoryType::HOST, true);
+      }
+      else
+      {
+         std::copy(src, src + size, h_ptr);
+      }
    }
 }
 
@@ -2231,7 +2254,14 @@ template <class T> void Memory<T>::CopyToHost(T *dst, int size) const
    {
       MFEM_MEM_OP_DEBUG_BATCH_MEM_COPY(2, h_ptr, dst, size * sizeof(T), "",
                                        h_mt, h_mt);
-      std::copy(h_ptr, h_ptr + size, dst);
+      if (dst == h_ptr)
+      {
+         inst.MemCopy(dst, h_ptr, size * sizeof(T), MemoryType::HOST, h_mt, true);
+      }
+      else
+      {
+         std::copy(h_ptr, h_ptr + size, dst);
+      }
    }
 }
 
