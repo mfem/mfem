@@ -1511,7 +1511,9 @@ public:
        (matrix-free) are supported. When Operator::ANY_TYPE is requested, the
        choice of the particular Operator sub-class is left to the method.  This
        method also works in parallel because the transfer operator is local to
-       the MPI task when the input is a synchronized ParGridFunction. */
+       the MPI task when the input is a synchronized ParGridFunction. If the
+       two spaces use different FiniteElementCollection%s, a matrix-free
+       GenericTransferOperator is returned, regardless of the requested type. */
    void GetTransferOperator(const FiniteElementSpace &coarse_fes,
                             OperatorHandle &T) const;
 

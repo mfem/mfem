@@ -2206,7 +2206,7 @@ GenericTransferOperator::GenericTransferOperator(
      ran_gf(new GridFunction(const_cast<FiniteElementSpace*>(&ran_fes)))
 {
    MFEM_VERIFY(dom_fes.GetVectorDim() == ran_fes.GetVectorDim(),
-               "GenericTransferOperator: domainn and range VectorDim do not match");
+               "GenericTransferOperator: domain and range VectorDim do not match");
 
    if (dom_fes.GetVectorDim() == 1)
    {

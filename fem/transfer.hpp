@@ -118,8 +118,12 @@ public:
 };
 
 
-/** @brief Transfer data between two FiniteElementSpace% based on embedded
-    refined meshes but using arbitrary FiniteElementCollections. */
+/** @brief Transfer data between two FiniteElementSpace%s, possibly using
+    different FiniteElementCollection%s, defined on the same mesh or on a
+    coarse mesh and an embedded refined mesh. */
+/** Both operators are GenericTransferOperator%s. The forward operator requires
+    the range mesh to be equal to, or a refinement of, the domain mesh. Hence,
+    the backward operator is only valid when both spaces use the same mesh. */
 class GenericGridTransfer : public GridTransfer
 {
 protected:
@@ -127,6 +131,7 @@ protected:
    OperatorHandle B; ///< Backward, fine-to-coarse, operator
 
 public:
+   /// Construct a transfer from @a dom_fes to @a ran_fes.
    GenericGridTransfer(FiniteElementSpace &dom_fes,
                        FiniteElementSpace &ran_fes)
       : GridTransfer(dom_fes, ran_fes)
@@ -621,27 +626,33 @@ private:
 };
 
 
-/// Matrix-free transfer operator between finite element spaces
+/** @brief Matrix-free transfer operator between finite element spaces with
+    arbitrary FiniteElementCollection%s. */
+/** The action evaluates the domain GridFunction as a (Vector)
+    GridFunctionCoefficient and projects it onto the range space. The range
+    mesh must be equal to, or a refinement of, the domain mesh, with the
+    CoarseFineTransformations returned by Mesh::GetRefinementTransforms() of
+    the range mesh set accordingly. The operator acts on local (GridFunction)
+    dofs. */
 class GenericTransferOperator : public Operator
 {
 private:
-   std::unique_ptr<GridFunction> dom_gf;
-   std::unique_ptr<GridFunction> ran_gf;
+   std::unique_ptr<GridFunction> dom_gf; ///< Work GridFunction for the input
+   std::unique_ptr<GridFunction> ran_gf; ///< Work GridFunction for the output
 
+   /// Coefficient of @a dom_gf, used if its vector dimension is 1
    std::unique_ptr<Coefficient> dom_cf;
+   /// Vector coefficient of @a dom_gf, used if its vector dimension is > 1
    std::unique_ptr<VectorCoefficient> dom_vcf;
 public:
-   /// Constructs a transfer operator from \p dom_fes to \p ran_fes.
-   /** No matrices are assembled, only the action to a vector is being computed.
-       The assumption is that grid%s are related. Meaning they are either equal
-       or refined. This class leverages GridFunctionCoefficient or
-       GridFunctionCoefficient. Both use RefinedToCoarse to establish a
-       connection between the meshes.*/
+   /// Construct a transfer operator from @a dom_fes to @a ran_fes.
+   /** No matrices are assembled. The spaces must have the same vector
+       dimension and must outlive this object. */
    GenericTransferOperator(const FiniteElementSpace &dom_fes,
                            const FiniteElementSpace &ran_fes);
 
-   /// @brief Interpolation or prolongation of a vector \p x corresponding to
-   /// the coarse space to the vector \p y corresponding to the fine space.
+   /** @brief Transfer the domain GridFunction dofs @a x to the range
+       GridFunction dofs @a y by projection. */
    void Mult(const Vector &x, Vector &y) const override;
 };
 
