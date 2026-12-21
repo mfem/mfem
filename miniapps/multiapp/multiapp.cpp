@@ -169,14 +169,14 @@ void Mult(const Array2D<const HypreParMatrix*> &A, const Array2D<const HypreParM
     }
 }
 
-void GraphOperation::Execute(const Array<const Vector*> &x, Array<Vector*> &y, bool reverse) const
+void GraphOperation::Execute(const Array<const StateType*> &x, Array<StateType*> &y, bool reverse) const
 {
     MFEM_ASSERT(!reverse, "Reverse execution not supported.");
     MultiVector xmv, ymv;
     IterableToMultiVector<const Vector&>(x, xmv,
-                          [](const Vector *v) -> const Vector& { return *v; });
+                          [](const StateType *v) -> const Vector& { return *v; });
     IterableToMultiVector<Vector&>(y, ymv,
-                          [](Vector *v) -> Vector& { return *v; });
+                          [](StateType *v) -> Vector& { return *v; });
     execute(xmv, ymv);
 }
 
@@ -223,7 +223,7 @@ GraphOperationGradient::GraphOperationGradient(GraphOperation &primal_op, InputT
     }
 }
 
-void GraphOperationGradient::SetPrimal(const Array<const Vector*> &x)
+void GraphOperationGradient::SetPrimal(const Array<const StateType*> &x)
 {
     int n = x.Size();
     int nprimal = primal_input.Size();
@@ -240,13 +240,13 @@ void GraphOperationGradient::SetPrimal(const Array<const Vector*> &x)
     }
 }
 
-void GraphOperationGradient::Execute(const Array<const Vector*> &x, Array<Vector*> &y, bool reverse) const
+void GraphOperationGradient::Execute(const Array<const StateType*> &x, Array<StateType*> &y, bool reverse) const
 {
     MultiVector xmv, ymv;
     IterableToMultiVector<const Vector&>(x, xmv,
-                          [](const Vector *v) -> const Vector& { return *v; });
+                          [](const StateType *v) -> const Vector& { return *v; });
     IterableToMultiVector<Vector&>(y, ymv,
-                          [](Vector *v) -> Vector& { return *v; });
+                          [](StateType *v) -> Vector& { return *v; });
     return (reverse) ? execute_transpose(xmv, ymv): execute(xmv, ymv);
 }
 
@@ -871,16 +871,16 @@ Operator &DAGraph::GetGradientMV(const MultiVector &x) const
         grad_dag = new DualGraph(*this);
         grad_dag->Assemble();
 
-        Array<const Vector*> xarr(x.NumBlocks());
+        Array<const StateType*> xarr(x.NumBlocks());
         MultiVectorToIterable(x, xarr,
-                              [](const Vector *&v, const Vector &mv) { v = &mv; });
+                              [](const StateType *&v, const Vector &mv) { v = &mv; });
         grad_dag->UpdateState(xarr);
     }
     else
     {
-        Array<const Vector*> xarr(x.NumBlocks());
+        Array<const StateType*> xarr(x.NumBlocks());
         MultiVectorToIterable(x, xarr,
-                             [](const Vector *&v, const Vector &mv) { v = &mv; });
+                             [](const StateType *&v, const Vector &mv) { v = &mv; });
         grad_dag->UpdateState(xarr);
     }
 
@@ -935,7 +935,7 @@ void DualGraph::Assemble()
     ComputeDepth(reverse);
 }
 
-void DualGraph::UpdateState(const Array<const Vector*> &x)
+void DualGraph::UpdateState(const Array<const StateType*> &x)
 {
     auto inputs = dag_op->inputs;
     MFEM_ASSERT(inputs.Size() == x.Size(), "Number of input blocks (" << x.Size()
@@ -946,7 +946,7 @@ void DualGraph::UpdateState(const Array<const Vector*> &x)
 
     // Copy input into the memory for input field (outputs are done below)
     // Fetch grads from primal from igrad = 0 to igrad = ipgrad - 1
-    Array<const Vector*> primal_state;
+    Array<const StateType*> primal_state;
     if(ipgrad > 0) { primal_state.SetSize(ipgrad); }
     int iin = 0, iout = 0;
     for (auto &f : inputs)
@@ -963,8 +963,8 @@ void DualGraph::UpdateState(const Array<const Vector*> &x)
         }
     }
 
-    Array<const Vector*> xarr;
-    Array<Vector*> yarr;
+    Array<const StateType*> xarr;
+    Array<StateType*> yarr;
     for (int iop = 0; iop < nop; iop++)
     {
         auto pop = primal_dag->operations[iop];

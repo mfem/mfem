@@ -197,7 +197,7 @@ public:
 
     VectorField(int s, MemoryType mtype, int id_ = -1) : Field(id_),
                 size(s), mt(mtype) { MakeIdentity(); }
-    
+
     VectorField(int s, int id_ = -1) : VectorField(s, MemoryType::HOST, id_) { }
 
     /// Make a copy of the state
@@ -262,6 +262,7 @@ protected:
 /// @brief Base class representing a graph operation in the computational graph.
 struct GraphOperation
 {
+    using StateType = Field::StateType;
     // using InputType = std::initializer_list<Field*>;
     using InputType = Array<Field*>;
     using OutputType = InputType;
@@ -296,9 +297,9 @@ public:
 
     std::tuple<int, int> Sizes() const { return std::make_tuple(inputs.Size(), outputs.Size()); }
 
-    virtual void Execute(const Array<const Vector*> &x, Array<Vector*> &y, bool reverse = false) const;
+    virtual void Execute(const Array<const StateType*> &x, Array<StateType*> &y, bool reverse = false) const;
 
-    virtual void SetPrimal(const Array<const Vector*> &x)
+    virtual void SetPrimal(const Array<const StateType*> &x)
     { MFEM_ABORT("Function not implemented."); }
 
     virtual void Execute(const Array2D<const SparseMatrix*> &x, Array2D<SparseMatrix*> &y, bool reverse = false) const
@@ -329,7 +330,7 @@ struct GraphOperationGradient : GraphOperation
     GraphOperationGradient(GraphOperation &primal_op, InputType primal_in, InputType in, OutputType out,
                            GradFunc grad = nullptr, GradFunc grad_transpose = nullptr);
 
-    void Execute(const Array<const Vector*> &x, Array<Vector*> &y, bool reverse = false) const override;
+    void Execute(const Array<const StateType*> &x, Array<StateType*> &y, bool reverse = false) const override;
 
     // Compute y = J * x or y = J^T * x depending on the reverse flag
     // where x and y are now block matrices (Array2D of SparseMatrix* or HypreParMatrix*)
@@ -339,7 +340,7 @@ struct GraphOperationGradient : GraphOperation
     void Execute(const Array2D<const HypreParMatrix*> &x, Array2D<HypreParMatrix*> &y,
                  bool reverse = false) const override;
 
-    void SetPrimal(const Array<const Vector*> &x) override;
+    void SetPrimal(const Array<const StateType*> &x) override;
 
     ~GraphOperationGradient() { }
 };
@@ -570,7 +571,7 @@ public:
 
 protected:
     // This changes intermediate state; restrict user call
-    virtual void UpdateState(const Array<const Vector*> &x)
+    virtual void UpdateState(const Array<const StateType*> &x)
     {
         MFEM_ABORT("Function not overridden for this class.")
     }
@@ -590,7 +591,7 @@ protected:
 
     // Get state memory to copy and store primal in dual graph
     // Get up to the @a igrad-th gradient of the state for a given field
-    virtual void GetState(Field &field, Array<const Vector*> &state, int igrad = 0) const
+    virtual void GetState(Field &field, Array<const StateType*> &state, int igrad = 0) const
     {
         MFEM_ASSERT(igrad >= 0, "The ith gradient must be non-negative.");
 
@@ -659,7 +660,7 @@ public:
     DualGraph(const DAGraph &primal_dag);
     ~DualGraph();
     void Assemble() override;
-    void UpdateState(const Array<const Vector*> &x) override;
+    void UpdateState(const Array<const StateType*> &x) override;
 
     template<typename T>
     void Assemble(Array2D<T*> &dfdx, bool clear_memory = false);
