@@ -84,14 +84,12 @@ BandMatrix::BandMatrix(const BandMatrix &bm, int bw)
 
 void BandMatrix::Reset(const DenseMatrix &dm, real_t tol)
 {
-   real_t tol2 = tol*tol;
-
    int bw = 0;
    for (int i = 0; i < dm.Height(); i++)
    {
       for (int j = 0; j < dm.Width(); j++)
       {
-         if (dm(i,j)*dm(i,j) > tol2)
+         if (std::abs(dm(i,j)) > tol)
          {
             bw = std::max(i - j, bw);
             bw = std::max(j - i, bw);
@@ -464,7 +462,7 @@ real_t BandLUFactors::Det(int m) const
    real_t det = 1.0;
    for (int i = 0; i < m; i++)
    {
-      if (ipiv[i] != i + 1)
+      if (ipiv[i] != i + ipiv_base)
       {
          det *= -data[2*bw + i * ldab];
       }
@@ -604,6 +602,7 @@ void BandMatrixInverse::Mult(const BandMatrix &B, DenseMatrix &X) const
 void BandMatrixInverse::Mult(DenseMatrix &X) const
 {
    MFEM_VERIFY(factored, "Matrix is not factored, or it is singular.");
+   MFEM_ASSERT(X.Height() == width, "incompatible dimensions");
    factors->Solve(width, X.Width(), X.HostReadWrite());
 }
 

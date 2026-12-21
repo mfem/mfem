@@ -1031,6 +1031,10 @@ void KnotVector::GetInterpolant(const Vector &x, Vector &a) const
 void KnotVector::GetInterpolationMatrix(const Vector &u,
                                         BandMatrix &A_coll) const
 {
+   MFEM_VERIFY(u.Size() == NumOfControlPoints,
+               "Number of interpolation points " << u.Size() << " does not "
+               "match the number of control points " << NumOfControlPoints);
+
    // Initialize collocation matrix
    A_coll.SetSize(NumOfControlPoints, Order);
    A_coll = 0.0;
@@ -1039,6 +1043,8 @@ void KnotVector::GetInterpolationMatrix(const Vector &u,
    Vector shape(Order+1);
    for (int i = 0; i < NumOfControlPoints; i++)
    {
+      MFEM_VERIFY(i == 0 || u[i-1] < u[i],
+                  "Interpolation points are not strictly increasing at " << i);
       const int ks = GetSpan(u[i]);
       // For increasing points the matrix is singular if this check fails
       MFEM_VERIFY(i >= ks - Order && i <= ks,

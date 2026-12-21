@@ -287,13 +287,13 @@ void Add(real_t alpha, const BandMatrix &A,
 class BandLUFactors : public Factors
 {
 public:
-   int *ipiv;
+   int *ipiv = nullptr;
    static constexpr int ipiv_base = 1;
-   int bw;
+   int bw = 0;
 
    /** With this constructor, the (public) data and ipiv members should be set
        explicitly before calling class methods. */
-   BandLUFactors(): Factors() { }
+   BandLUFactors(): Factors(nullptr) { }
 
    BandLUFactors(real_t *data_, int *ipiv_) : Factors(data_), ipiv(ipiv_) { }
 
