@@ -25,6 +25,12 @@ GPU computing
 - Fixed the Umpire device memory types, which allocated on the device 0 when
   the configured device was another one.
 
+- Added new static member functions Device::DeviceSync and Device::StreamSync,
+  which synchronize the GPU device or stream only when MFEM's CUDA or HIP
+  backend is enabled. As was the case before, the macros MFEM_DEVICE_SYNC and
+  MFEM_STREAM_SYNC synchronize the device or stream, regardless of the active
+  backend.
+
 - Added new class tensor_ndarray: multi-dimensional array of tensors of the same
   size supporting both host and device execution. This class is useful for
   writing concise q-functions for batches of quadrature points.
