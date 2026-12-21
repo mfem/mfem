@@ -383,12 +383,12 @@ void BatchedLORAssembly::FillJAndData(SparseMatrix &A) const
 
 void BatchedLORAssembly::SparseIJToCSR_DG(OperatorHandle &A) const
 {
-   const int ndof_per_el = fes_ho.GetFE(0)->GetDof();
    const int nel_ho = fes_ho.GetNE();
-   MFEM_VERIFY(nel_ho == 0 || sparse_ij.Size() > 0,
-               "LOR assembly buffers are empty; this internal helper is only "
-               "valid after AssemblyKernel() and before Assemble() releases "
-               "the buffers");
+   MFEM_VERIFY(nel_ho > 0 && sparse_ij.Size() > 0,
+               "LOR assembly buffers are empty or the mesh has no elements; "
+               "this internal helper is only valid after AssemblyKernel() and "
+               "before Assemble() releases the buffers");
+   const int ndof_per_el = fes_ho.GetTypicalFE()->GetDof();
    const int nnz_per_row = sparse_ij.Size()/ndof_per_el/nel_ho;
    const int dim = fes_ho.GetMesh()->Dimension();
    const int nrows = nel_ho*ndof_per_el;
