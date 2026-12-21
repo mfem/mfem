@@ -31,6 +31,10 @@ GPU computing
   MFEM_STREAM_SYNC synchronize the device or stream, regardless of the active
   backend.
 
+- Added new class tensor_ndarray: multi-dimensional array of tensors of the same
+  size supporting both host and device execution. This class is useful for
+  writing concise q-functions for batches of quadrature points.
+
 Discretization improvements
 ---------------------------
 - Fixed H1 transfer in L2ProjectionGridTransfer on non-conforming meshes in

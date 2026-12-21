@@ -73,10 +73,11 @@ list(APPEND HDRS
   sparsemat.hpp
   sparsesmoothers.hpp
   symmat.hpp
+  tensor_arrays.hpp
+  tensor.hpp
   tlayout.hpp
   tmatrix.hpp
   ttensor.hpp
-  tensor.hpp
   vector.hpp
   )
 
