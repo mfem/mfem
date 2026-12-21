@@ -276,7 +276,22 @@ real_t GridFunctionCoefficient::Eval (ElementTransformation &T,
 
 void GridFunctionCoefficient::Project(QuadratureFunction &qf)
 {
-   qf.ProjectGridFunction(*GridF);
+   const int vdim = GridF->VectorDim();
+   if (vdim == 1)
+   {
+      qf.ProjectGridFunction(*GridF);
+      return;
+   }
+   // Project all components of the vector GridFunction and extract the one
+   // used by this coefficient.
+   QuadratureFunction vqf(qf.GetSpace(), vdim);
+   vqf.ProjectGridFunction(*GridF);
+   qf.SetVDim(1);
+   const int n = qf.Size();
+   const int c = Component - 1;
+   const auto d_vqf = Reshape(vqf.Read(), vdim, n);
+   auto d_qf = qf.Write();
+   mfem::forall(n, [=] MFEM_HOST_DEVICE (int i) { d_qf[i] = d_vqf(c, i); });
 }
 
 void TransformedCoefficient::SetTime(real_t t)

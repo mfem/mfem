@@ -40,6 +40,9 @@ GPU computing
 
 Discretization improvements
 ---------------------------
+- Fixed GridFunctionCoefficient::Project for a component of a vector
+  GridFunction, which gave wrong results in the device assembly of linear forms.
+
 - Fixed H1 transfer in L2ProjectionGridTransfer on non-conforming meshes in
   serial and parallel. The fully assembled operator now applies inverse lumped
   mass scaling after true-DOF assembly. Element assembly now handles hanging-node
