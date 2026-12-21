@@ -156,8 +156,6 @@ const Operator &GenericGridTransfer::BackwardOperator()
    return *B.Ptr();
 }
 
-
-
 InterpolationGridTransfer::~InterpolationGridTransfer()
 {
    if (own_mass_integ) { delete mass_integ; }
@@ -2201,16 +2199,8 @@ bool L2ProjectionGridTransfer::SupportsBackwardsOperator() const
    return ran_fes.GetTrueVSize() >= dom_fes.GetTrueVSize();
 }
 
-/*
-
-      :GenericTransferOperator(const_cast<FiniteElementSpace&>(dom_fes),
-                               const_cast<FiniteElementSpace&>(ran_fes)) {};
-
-*/
-
-GenericTransferOperator::GenericTransferOperator(const FiniteElementSpace&
-                                                 dom_fes,
-                                                 const FiniteElementSpace& ran_fes)
+GenericTransferOperator::GenericTransferOperator(
+   const FiniteElementSpace &dom_fes, const FiniteElementSpace &ran_fes)
    : Operator(ran_fes.GetVSize(), dom_fes.GetVSize()),
      dom_gf(new GridFunction(const_cast<FiniteElementSpace*>(&dom_fes))),
      ran_gf(new GridFunction(const_cast<FiniteElementSpace*>(&ran_fes)))
@@ -2221,16 +2211,14 @@ GenericTransferOperator::GenericTransferOperator(const FiniteElementSpace&
    if (dom_fes.GetVectorDim() == 1)
    {
       dom_cf = std::make_unique<GridFunctionCoefficient>(dom_gf.get());
-      ran_cf = std::make_unique<GridFunctionCoefficient>(ran_gf.get());
    }
    else
    {
       dom_vcf = std::make_unique<VectorGridFunctionCoefficient>(dom_gf.get());
-      ran_vcf = std::make_unique<VectorGridFunctionCoefficient>(ran_gf.get());
    }
 }
 
-void GenericTransferOperator::Mult(const Vector& x, Vector& y) const
+void GenericTransferOperator::Mult(const Vector &x, Vector &y) const
 {
    *dom_gf = x;
    if (dom_cf)

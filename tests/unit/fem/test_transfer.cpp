@@ -733,7 +733,7 @@ void TestGenericTransfer(Mesh *mesh, int order, int lor)
    REQUIRE(nurbs_gf.ComputeL2Error(cf) == MFEM_Approx(0.0, 1e-10, 1e-10));
 }
 
-TEST_CASE("Generic Transfer Operator", "[Dimension][Order][LOR]")
+TEST_CASE("Generic Transfer Operator", "[Transfer]")
 {
    Mesh mesh2d("../../data/square-nurbs.mesh", 1, 1);
    mesh2d.UniformRefinement();
@@ -755,7 +755,7 @@ TEST_CASE("Generic Transfer Operator", "[Dimension][Order][LOR]")
    }
 }
 
-TEST_CASE("Generic Transfer Operator -- Vector", "[Dimension][Order][LOR]")
+TEST_CASE("Generic Transfer Operator -- Vector", "[Transfer]")
 {
    dimension = GENERATE(2, 3);
    int order = GENERATE(2, 3, 4);
@@ -782,27 +782,26 @@ TEST_CASE("Generic Transfer Operator -- Vector", "[Dimension][Order][LOR]")
       mesh.UniformRefinement();
    }
 
-   FiniteElementCollection* h1_fec = new H1_FECollection(order, dimension);
-   FiniteElementCollection* nurbs_fec = nullptr;
+   std::unique_ptr<FiniteElementCollection> nurbs_fec;
    int vdim = 1;
    Ordering::Type ordering = Ordering::byVDIM;
    switch (vectorspace)
    {
       case VecSpace::VectorH1vdim:
-         nurbs_fec = new NURBSFECollection(order);
+         nurbs_fec.reset(new NURBSFECollection(order));
          vdim = dimension;
          ordering = Ordering::byVDIM;
          break;
       case VecSpace::VectorH1nodes:
-         nurbs_fec = new NURBSFECollection(order);
+         nurbs_fec.reset(new NURBSFECollection(order));
          vdim = dimension;
          ordering = Ordering::byNODES;
          break;
       case VecSpace::ND:
-         nurbs_fec = new NURBS_HCurlFECollection(order);
+         nurbs_fec.reset(new NURBS_HCurlFECollection(order));
          break;
       case VecSpace::RT:
-         nurbs_fec = new NURBS_HDivFECollection(order);
+         nurbs_fec.reset(new NURBS_HDivFECollection(order));
          break;
       case VecSpace::H1:
          mfem_error("Only for the vector case");
@@ -810,13 +809,13 @@ TEST_CASE("Generic Transfer Operator -- Vector", "[Dimension][Order][LOR]")
 
    // Define NURBS gridfunction
    FiniteElementSpace nurbs_fes(&mesh, new NURBSExtension(mesh.NURBSext, order),
-                                nurbs_fec, vdim, ordering);
+                                nurbs_fec.get(), vdim, ordering);
    GridFunction nurbs_gf(&nurbs_fes);
 
    // Define H1 gridfunction on refined mesh
    Mesh h1_mesh = Mesh::MakeRefined(mesh, lor, BasisType::GaussLobatto);
    H1_FECollection h1_coll(order, mesh.Dimension());
-   FiniteElementSpace h1_fes(&h1_mesh, h1_fec, dimension);
+   FiniteElementSpace h1_fes(&h1_mesh, &h1_coll, dimension);
    GridFunction h1_gf(&h1_fes);
 
    // Project coefficient of NURBS gridfunction
@@ -836,18 +835,6 @@ TEST_CASE("Generic Transfer Operator -- Vector", "[Dimension][Order][LOR]")
 
    // Check
    REQUIRE(h1_gf.ComputeL2Error(cf) == MFEM_Approx(0.0, 1e-10));
-
-   // Transfer NURBS gridfunction to H1 gridfunction
-   /* MultTranspose --> not implemented yet...
-   nurbs_gf = 0.0;
-   nurbs_to_h1.Ptr()->MultTranspose(h1_gf, nurbs_gf);
-
-   // Check
-   REQUIRE(nurbs_gf.ComputeL2Error(cf) == MFEM_Approx(0.0));
-   */
-
-   delete h1_fec;
-   delete nurbs_fec;
 }
 
 
