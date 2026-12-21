@@ -344,14 +344,15 @@ static void TestBatchedLOR_DG(Mesh &mesh, int order)
 
    TestSameMatrices(A1, A2);
 
-   // Reuse the cached batched assembler with a different coefficient and
-   // essential-dof set to check that its assembly buffers are reallocated and
-   // recomputed after being released.
+   // Reuse the cached batched assembler with a different diffusion
+   // coefficient, penalty parameter, and essential-dof set to check that its
+   // assembly buffers are reallocated and recomputed after being released.
    ConstantCoefficient two(2.0);
+   const int kappa2 = 3 * (order + 1) * (order + 1);
    BilinearForm a2(&fespace);
-   a2.AddDomainIntegrator(new DiffusionIntegrator);
-   a2.AddInteriorFaceIntegrator(new DGDiffusionIntegrator(two, sigma, kappa));
-   a2.AddBdrFaceIntegrator(new DGDiffusionIntegrator(two, sigma, kappa));
+   a2.AddDomainIntegrator(new DiffusionIntegrator(two));
+   a2.AddInteriorFaceIntegrator(new DGDiffusionIntegrator(one, sigma, kappa2));
+   a2.AddBdrFaceIntegrator(new DGDiffusionIntegrator(one, sigma, kappa2));
 
    Array<int> ess_dofs2;
    ess_dofs2.Append(0);

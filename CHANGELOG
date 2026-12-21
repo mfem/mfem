@@ -99,6 +99,9 @@ Linear and nonlinear solvers
   which all the process layers hold since SuperLU_DIST 9.0, are now freed on all
   of them.
 
+- Released the elementwise assembly buffers in BatchedLORAssembly before the
+  parallel RAP when building batched LOR systems, reducing peak memory usage.
+
 New and updated examples and miniapps
 -------------------------------------
 - Added a new example for solving the biharmonic equation (examples/ex42) based
