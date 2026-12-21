@@ -1385,11 +1385,17 @@ public:
                            Vector *Vh = NULL, Vector *Vk = NULL);
 
    /// Return true if the mesh is a NURBS mesh.
+   /** A mesh is a NURBS mesh if its Nodes are defined on a NURBS
+       FiniteElementSpace. */
    bool IsNURBS() const;
 
-   NURBSExtension* NURBSExt();
-   const NURBSExtension* NURBSExt() const;
-
+   /** @brief Return the NURBSExtension of the mesh, i.e. the one of the
+       FiniteElementSpace of the Nodes, or NULL if this is not a NURBS mesh. */
+   /** The returned NURBSExtension is owned by the FiniteElementSpace of the
+       Nodes. */
+   NURBSExtension *NURBSExt();
+   /// Const version of NURBSExt().
+   const NURBSExtension *NURBSExt() const;
 
    /// @}
 
@@ -1532,7 +1538,7 @@ public:
    void SetPatchBdrAttribute(int i, int attr);
 
    /** Returns a deep copy of all patches. This method is not const
-       as it first sets the patches in NURBSext using control points
+       as it first sets the patches in NURBSExt() using control points
        defined by Nodes. Caller gets ownership of the returned object,
        and is responsible for deletion.*/
    void GetNURBSPatches(Array<NURBSPatch*> &patches);
@@ -2407,7 +2413,12 @@ public:
    /// Set the mesh nodes ownership flag.
    void SetNodesOwner(bool nodes_owner) { own_nodes = nodes_owner; }
    /// Replace the internal node GridFunction with the given GridFunction.
-   /** Invokes NodesUpdated(). */
+   /** Invokes NodesUpdated().
+
+       For a NURBS mesh, the mesh must own its current Nodes and @a make_owner
+       must be true. If the new @a nodes use the NURBSExtension of the mesh, its
+       ownership is transferred to their FiniteElementSpace. If the new @a nodes
+       are not NURBS, the mesh becomes a standard (non-NURBS) curved mesh. */
    void NewNodes(GridFunction &nodes, bool make_owner = false);
    /** @brief Swap the internal node GridFunction pointer and ownership flag
        members with the given ones. */

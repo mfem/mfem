@@ -2716,12 +2716,8 @@ NURBSExtension *FiniteElementSpace::StealNURBSext()
 void FiniteElementSpace::OwnNURBSext(NURBSExtension *ext)
 {
    MFEM_VERIFY(!own_ext, "FESpace already owns the NURBSExtension");
-
-   if (NURBSext)
-   {
-      MFEM_VERIFY(ext == NURBSext, "Different NURBSExtensions!");
-   }
-
+   MFEM_VERIFY(ext && ext == NURBSext,
+               "the given NURBSExtension is not the one of this space");
    own_ext = 1;
 }
 

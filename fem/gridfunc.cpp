@@ -38,21 +38,11 @@ namespace mfem
 
 using namespace std;
 
-
 GridFunction::GridFunction(Mesh *m, std::istream &input)
-   : Vector()
-{
-   InitFromStream(m, NULL, input);
-}
+   : GridFunction(m, nullptr, input) { }
 
 GridFunction::GridFunction(Mesh *m, NURBSExtension *ext, std::istream &input)
    : Vector()
-{
-   InitFromStream(m, ext, input);
-}
-
-void GridFunction::InitFromStream(Mesh *m, NURBSExtension *ext,
-                                  std::istream &input)
 {
    // Grid functions are stored on the device
    UseDevice(true);
@@ -93,18 +83,10 @@ void GridFunction::InitFromStream(Mesh *m, NURBSExtension *ext,
 }
 
 GridFunction::GridFunction(Mesh *m, GridFunction *gf_array[], int num_pieces)
-{
-   InitFromGFArray(m, NULL, gf_array, num_pieces);
-}
+   : GridFunction(m, nullptr, gf_array, num_pieces) { }
 
 GridFunction::GridFunction(Mesh *m, NURBSExtension *ext,
                            GridFunction *gf_array[], int num_pieces)
-{
-   InitFromGFArray(m, ext, gf_array, num_pieces);
-}
-
-void GridFunction::InitFromGFArray(Mesh *m, NURBSExtension *ext,
-                                   GridFunction *gf_array[], int num_pieces)
 {
    UseDevice(true);
 
