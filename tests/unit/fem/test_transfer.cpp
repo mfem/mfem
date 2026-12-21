@@ -784,32 +784,34 @@ void CheckTracePRefinementTrueTransfer(MeshT &mesh,
    x_f.SetFromTrueDofs(x_f_true);
    x_trace_f.SetFromTrueDofs(x_trace_f_true);
 
-   // zero out interior dofs before and after p-ref to compare with trace
-   Array<int> vdofs;
+   // zero out interior dofs before and after p-ref to compare with trace. The
+   // dof arrays are declared in the loops, since SetSubVector and
+   // GetSubVector may read them on the device.
    for (int i = 0; i < mesh.GetNE(); i++)
    {
-      c_fes.GetElementInteriorVDofs(i, vdofs);
-      x_c.SetSubVector(vdofs, 0.0);
-      f_fes.GetElementInteriorVDofs(i, vdofs);
-      x_f.SetSubVector(vdofs, 0.0);
+      Array<int> c_vdofs, f_vdofs;
+      c_fes.GetElementInteriorVDofs(i, c_vdofs);
+      x_c.SetSubVector(c_vdofs, 0.0);
+      f_fes.GetElementInteriorVDofs(i, f_vdofs);
+      x_f.SetSubVector(f_vdofs, 0.0);
    }
 
    // Embed the trace dofs to a field GridFunction for comparison
-   Array<int> face_vdofs, trace_vdofs;
    Vector values;
    GridFunctionT x_embedded_trace_c(&c_fes); x_embedded_trace_c = 0.0;
    GridFunctionT x_embedded_trace_f(&f_fes); x_embedded_trace_f = 0.0;
    for (int i = 0; i < mesh.GetNumFaces(); i++)
    {
-      c_trace_fes.GetFaceVDofs(i, trace_vdofs);
-      x_trace_c.GetSubVector(trace_vdofs, values);
-      c_fes.GetFaceVDofs(i, face_vdofs);
-      x_embedded_trace_c.SetSubVector(face_vdofs, values);
+      Array<int> c_face_vdofs, c_trace_vdofs, f_face_vdofs, f_trace_vdofs;
+      c_trace_fes.GetFaceVDofs(i, c_trace_vdofs);
+      x_trace_c.GetSubVector(c_trace_vdofs, values);
+      c_fes.GetFaceVDofs(i, c_face_vdofs);
+      x_embedded_trace_c.SetSubVector(c_face_vdofs, values);
 
-      f_trace_fes.GetFaceVDofs(i, trace_vdofs);
-      x_trace_f.GetSubVector(trace_vdofs, values);
-      f_fes.GetFaceVDofs(i, face_vdofs);
-      x_embedded_trace_f.SetSubVector(face_vdofs, values);
+      f_trace_fes.GetFaceVDofs(i, f_trace_vdofs);
+      x_trace_f.GetSubVector(f_trace_vdofs, values);
+      f_fes.GetFaceVDofs(i, f_face_vdofs);
+      x_embedded_trace_f.SetSubVector(f_face_vdofs, values);
    }
 
    x_embedded_trace_c -= x_c;
