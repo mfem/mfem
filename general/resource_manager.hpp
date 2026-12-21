@@ -1231,7 +1231,9 @@ inline void Memory<T>::CopyConvertPtr(const Memory<U> &base)
    }
    h_ptr = reinterpret_cast<T *>(base.h_ptr);
    size_ = base.size_;
-   offset_ = base.offset_;
+   MFEM_ASSERT(base.offset_ * sizeof(T) % sizeof(U) == 0,
+               "CopyConvertPtr modified offset_ to point to a different entry");
+   offset_ = base.offset_ * sizeof(T) / sizeof(U);
    segment = base.segment;
    if (segment)
    {
