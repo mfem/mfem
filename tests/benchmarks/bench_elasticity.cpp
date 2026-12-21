@@ -130,7 +130,6 @@ struct ElasticityBench
 
    void Gradient3D()
    {
-      MFEM_DEVICE_SYNC;
       ApplyGradient3D(ne,
                       maps->B,
                       maps->G,
@@ -138,6 +137,7 @@ struct ElasticityBench
                       geometric_factors->J,
                       geometric_factors->detJ,
                       X, Y, S);
+      Device::DeviceSync();
       mdof += 1e-6 * dofs;
    }
 };
