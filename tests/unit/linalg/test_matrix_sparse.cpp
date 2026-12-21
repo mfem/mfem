@@ -459,6 +459,26 @@ TEST_CASE("SparseMatrix Threshold", "[SparseMatrix]")
       REQUIRE(B.GetMemoryData().UseDevice());
    }
 
+   SECTION("Threshold fix empty rows after SpMV")
+   {
+      SparseMatrix B(A);
+      Vector x(B.Width()), y(B.Height());
+      x = 1.0;
+      B.Mult(x, y);
+      REQUIRE(B.GetMemoryI().UseDevice());
+      REQUIRE(B.GetMemoryJ().UseDevice());
+      REQUIRE(B.GetMemoryData().UseDevice());
+      B.Threshold(0.0, true);
+      REQUIRE(B.NumNonZeroElems() == 6);
+      REQUIRE(row_entries(B, 1) ==
+      std::vector<std::pair<int, real_t>> {{1, 0.0}});
+      REQUIRE(row_entries(B, 2) ==
+      std::vector<std::pair<int, real_t>> {{2, 0.0}});
+      REQUIRE(B.GetMemoryI().UseDevice());
+      REQUIRE(B.GetMemoryJ().UseDevice());
+      REQUIRE(B.GetMemoryData().UseDevice());
+   }
+
    SECTION("Negative tolerance and rectangular matrix")
    {
       SparseMatrix B(2, 3);

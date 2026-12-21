@@ -1333,11 +1333,11 @@ void SparseMatrix::Threshold(real_t tol, bool fix_empty_rows)
       J.HostIsValid() && !J.DeviceIsValid() &&
       A.GetHostMemoryType() == MemoryType::HOST && A.OwnsHostPtr() &&
       A.HostIsValid() && !A.DeviceIsValid();
+   const bool use_device_I = I.UseDevice();
+   const bool use_device_J = J.UseDevice();
+   const bool use_device_A = A.UseDevice();
    if (!fix_empty_rows && host_only)
    {
-      const bool use_device_I = I.UseDevice();
-      const bool use_device_J = J.UseDevice();
-      const bool use_device_A = A.UseDevice();
       int *ip = I.ReadWrite(MemoryClass::HOST, height+1);
       int *jp = J.ReadWrite(MemoryClass::HOST, J.Capacity());
       real_t *ap = A.ReadWrite(MemoryClass::HOST, A.Capacity());
@@ -1390,6 +1390,13 @@ void SparseMatrix::Threshold(real_t tol, bool fix_empty_rows)
       return;
    }
 
+   // Use host pointers for reading the input CSR arrays. This synchronizes
+   // device data if needed and avoids invalid host access on device-valid
+   // arrays.
+   const int *Ip = HostReadI();
+   const int *Jp = HostReadJ();
+   const real_t *Ap = HostReadData();
+
    // Fast path: if no entry is removed and no row needs a diagonal entry, the
    // matrix is already in the required state. This avoids a full copy and
    // reallocation for matrices with no entries below the threshold.
@@ -1399,16 +1406,16 @@ void SparseMatrix::Threshold(real_t tol, bool fix_empty_rows)
    {
       int kept = 0;
       int lastCol = -1;
-      for (int j = I[i]; j < I[i+1]; j++)
+      for (int j = Ip[i]; j < Ip[i+1]; j++)
       {
-         if (std::abs(A[j]) > atol)
+         if (std::abs(Ap[j]) > atol)
          {
             kept++;
-            if (lastCol > J[j]) { sorted = false; }
-            lastCol = J[j];
+            if (lastCol > Jp[j]) { sorted = false; }
+            lastCol = Jp[j];
          }
       }
-      const int old_nnz = I[i+1] - I[i];
+      const int old_nnz = Ip[i+1] - Ip[i];
       if (kept != old_nnz || (fix_empty_rows && kept == 0))
       {
          changed = true;
@@ -1430,8 +1437,8 @@ void SparseMatrix::Threshold(real_t tol, bool fix_empty_rows)
    for (i = 0, nz = 0; i < height; i++)
    {
       bool found = false;
-      for (j = I[i]; j < I[i+1]; j++)
-         if (std::abs(A[j]) > atol)
+      for (j = Ip[i]; j < Ip[i+1]; j++)
+         if (std::abs(Ap[j]) > atol)
          {
             found = true;
             nz++;
@@ -1445,7 +1452,7 @@ void SparseMatrix::Threshold(real_t tol, bool fix_empty_rows)
    sorted = true;
    for (i = 0, nz = 0; i < height; i++)
    {
-      const int old_begin = I[i], old_end = I[i+1];
+      const int old_begin = Ip[i], old_end = Ip[i+1];
       const int new_nnz = newI[i+1] - newI[i];
       const int old_nnz = old_end - old_begin;
       int lastCol = -1;
@@ -1453,15 +1460,15 @@ void SparseMatrix::Threshold(real_t tol, bool fix_empty_rows)
       // check distinguishes the case where a single removed entry is replaced
       // by an inserted diagonal entry for an empty row.
       if (new_nnz == old_nnz &&
-          (old_nnz == 0 || std::abs(A[old_begin]) > atol))
+          (old_nnz == 0 || std::abs(Ap[old_begin]) > atol))
       {
          for (int k = 0; k < old_nnz; k++)
          {
-            const int new_col = J[old_begin + k];
+            const int new_col = Jp[old_begin + k];
             if (lastCol > new_col) { sorted = false; }
             lastCol = new_col;
             newJ[nz + k] = new_col;
-            newA[nz + k] = A[old_begin + k];
+            newA[nz + k] = Ap[old_begin + k];
          }
          nz += old_nnz;
          continue;
@@ -1469,14 +1476,14 @@ void SparseMatrix::Threshold(real_t tol, bool fix_empty_rows)
 
       bool found = false;
       for (j = old_begin; j < old_end; j++)
-         if (std::abs(A[j]) > atol)
+         if (std::abs(Ap[j]) > atol)
          {
-            const int new_col = J[j];
+            const int new_col = Jp[j];
             if (lastCol > new_col) { sorted = false; }
             lastCol = new_col;
             found = true;
             newJ[nz] = new_col;
-            newA[nz] = A[j];
+            newA[nz] = Ap[j];
             nz++;
          }
       if (fix_empty_rows && !found)
@@ -1491,6 +1498,9 @@ void SparseMatrix::Threshold(real_t tol, bool fix_empty_rows)
    I.Wrap(newI, height+1, true);
    J.Wrap(newJ, I[height], true);
    A.Wrap(newA, I[height], true);
+   I.UseDevice(use_device_I);
+   J.UseDevice(use_device_J);
+   A.UseDevice(use_device_A);
 }
 
 void SparseMatrix::Finalize(int skip_zeros, bool fix_empty_rows)
