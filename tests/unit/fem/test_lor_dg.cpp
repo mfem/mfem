@@ -344,11 +344,25 @@ static void TestBatchedLOR_DG(Mesh &mesh, int order)
 
    TestSameMatrices(A1, A2);
 
-   // Reuse the cached batched assembler to check that its assembly buffers are
-   // reallocated after being released.
-   SparseMatrix A1_copy = lor.GetAssembledMatrix(); // deep copy
-   lor.AssembleSystem(a, ess_dofs);
-   TestSameMatrices(A1_copy, lor.GetAssembledMatrix());
+   // Reuse the cached batched assembler with a different coefficient and
+   // essential-dof set to check that its assembly buffers are reallocated and
+   // recomputed after being released.
+   ConstantCoefficient two(2.0);
+   BilinearForm a2(&fespace);
+   a2.AddDomainIntegrator(new DiffusionIntegrator);
+   a2.AddInteriorFaceIntegrator(new DGDiffusionIntegrator(two, sigma, kappa));
+   a2.AddBdrFaceIntegrator(new DGDiffusionIntegrator(two, sigma, kappa));
+
+   Array<int> ess_dofs2;
+   ess_dofs2.Append(0);
+   lor.AssembleSystem(a2, ess_dofs2);
+   SparseMatrix &A3 = lor.GetAssembledMatrix();
+
+   LORDiscretization lor_ref(fespace);
+   lor_ref.AssembleSystem(a2, ess_dofs2);
+   SparseMatrix A2_ref = lor_ref.GetAssembledMatrix(); // deep copy
+   TestSameMatrices(A2_ref, A3);
+   TestSameMatrices(A3, A2_ref);
 }
 
 TEST_CASE("LOR Batched DG Orientation", "[LOR][BatchedLOR][CUDA]")
