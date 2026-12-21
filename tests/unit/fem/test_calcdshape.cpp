@@ -14,6 +14,9 @@
 
 #include <iostream>
 #include <cmath>
+#include <cfenv>
+#include <algorithm>
+#include <limits>
 
 using namespace mfem;
 
@@ -475,4 +478,57 @@ TEST_CASE("CalcDShape vs FD L2",
       TestFDCalcDShape(&fe, &T, order);
    }
 
+}
+
+
+TEST_CASE("CalcDShape Lagrange1D interpolation nodes",
+          "[Lagrange1DFiniteElement]")
+{
+   const int maxOrder = 5;
+   auto order = GENERATE_COPY(range(1, maxOrder + 1));
+   CAPTURE(order);
+   Lagrange1DFiniteElement fe(order);
+   DenseMatrix dshape(order + 1, 1);
+   for (int i = 0; i <= order; ++i)
+   {
+      IntegrationPoint ip;
+      ip.x = fe.GetNodes().IntPoint(i).x;
+      CAPTURE(ip.x);
+      std::feclearexcept(FE_ALL_EXCEPT);
+      fe.CalcDShape(ip, dshape);
+      REQUIRE(std::fetestexcept(FE_DIVBYZERO) == 0);
+      real_t sum = 0.0;
+      const real_t tol = 200 * std::numeric_limits<real_t>::epsilon();
+      const long double xi = fe.GetNodes().IntPoint(i).x;
+      for (int j = 0; j <= order; ++j)
+      {
+         sum += dshape(j, 0);
+         const long double xj = fe.GetNodes().IntPoint(j).x;
+         long double expected = 0.0L;
+         if (j == i)
+         {
+            for (int m = 0; m <= order; ++m)
+            {
+               if (m == j) { continue; }
+               expected += 1.0L / (xj - fe.GetNodes().IntPoint(m).x);
+            }
+         }
+         else
+         {
+            long double num = 1.0L, den = 1.0L;
+            for (int m = 0; m <= order; ++m)
+            {
+               if (m == j) { continue; }
+               const long double xm = fe.GetNodes().IntPoint(m).x;
+               if (m != i) { num *= xi - xm; }
+               den *= xj - xm;
+            }
+            expected = num / den;
+         }
+         const real_t expected_t = static_cast<real_t>(expected);
+         REQUIRE(std::abs(dshape(j, 0) - expected_t) <=
+                 tol * std::max(real_t(1.0), std::abs(expected_t)));
+      }
+      REQUIRE(std::abs(sum) == Approx(0.0).margin(10 * tol));
+   }
 }
