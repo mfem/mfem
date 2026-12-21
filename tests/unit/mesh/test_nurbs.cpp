@@ -650,3 +650,38 @@ TEST_CASE("NURBS NC-patch large meshes", "[MFEMData][NURBS]")
    mesh.NURBSUniformRefinement();
    REQUIRE(mesh.GetNE() == ne * std::pow(2, dim));
 }
+
+TEST_CASE("NURBS mesh and GridFunction save and load", "[NURBS]")
+{
+   // The variable-order mesh writes its Nodes in the FiniteElementSpace v1.0
+   // format.
+   auto mesh_fname = GENERATE("../../data/square-disc-nurbs.mesh",
+                              "../../data/nurbs-segments2d.mesh");
+   Mesh mesh(mesh_fname, 1, 1);
+   REQUIRE(mesh.IsNURBS());
+
+   std::stringstream mesh_stream;
+   mesh_stream << std::setprecision(std::numeric_limits<real_t>::max_digits10);
+   mesh.Print(mesh_stream);
+   Mesh mesh_copy(mesh_stream, 1, 1);
+   REQUIRE(mesh_copy.IsNURBS());
+   REQUIRE(mesh_copy.GetNE() == mesh.GetNE());
+   Vector nodes_diff(*mesh_copy.GetNodes());
+   nodes_diff -= *mesh.GetNodes();
+   REQUIRE(nodes_diff.Normlinf() == MFEM_Approx(0.0));
+
+   FiniteElementSpace fes(&mesh, mesh.GetNodes()->FESpace()->FEColl());
+   GridFunction x(&fes);
+   x.Randomize(1);
+   std::stringstream gf_stream;
+   gf_stream << std::setprecision(std::numeric_limits<real_t>::max_digits10);
+   x.Save(gf_stream);
+   {
+      // The loaded GridFunction must use, but not own, the mesh extension
+      GridFunction y(&mesh, gf_stream);
+      REQUIRE(y.FESpace()->GetNURBSext() == mesh.NURBSExt());
+      y -= x;
+      REQUIRE(y.Normlinf() == MFEM_Approx(0.0));
+   }
+   REQUIRE(mesh.NURBSExt()->GetNE() == mesh.GetNE());
+}

@@ -316,6 +316,27 @@ TEST_CASE("ParMesh MakeRefined tetrahedra shared faces", "[Parallel][ParMesh]")
    REQUIRE(refined.CheckElementOrientation(false) == 0);
 }
 
+TEST_CASE("ParMesh copy of a NURBS mesh", "[Parallel][ParMesh][NURBS]")
+{
+   Mesh mesh("../../data/square-disc-nurbs.mesh", 1, 1);
+   auto pmesh = std::make_unique<ParMesh>(MPI_COMM_WORLD, mesh);
+   ParMesh pmesh_copy(*pmesh);
+
+   // The copy must have its own ParNURBSExtension
+   REQUIRE(pmesh_copy.IsNURBS());
+   REQUIRE(pmesh_copy.NURBSExt() != pmesh->NURBSExt());
+   REQUIRE(dynamic_cast<ParNURBSExtension*>(pmesh_copy.NURBSExt()));
+
+   Vector nodes(*pmesh->GetNodes());
+   pmesh.reset();
+
+   nodes -= *pmesh_copy.GetNodes();
+   REQUIRE(nodes.Normlinf() == MFEM_Approx(0.0));
+   ParFiniteElementSpace fes(&pmesh_copy,
+                             pmesh_copy.GetNodes()->FESpace()->FEColl());
+   REQUIRE(fes.GlobalTrueVSize() > 0);
+}
+
 #endif // MFEM_USE_MPI
 
 } // namespace mfem

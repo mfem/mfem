@@ -118,9 +118,10 @@ void GridFunction::InitFromGFArray(Mesh *m, NURBSExtension *ext,
    fes = new FiniteElementSpace(m, ext, fec_owned, vdim, ordering);
    SetSize(fes->GetVSize());
 
-   if (ext)
+   NURBSExtension *merge_ext = ext ? ext : m->NURBSExt();
+   if (merge_ext)
    {
-      ext->MergeGridFunctions(gf_array, num_pieces, *this);
+      merge_ext->MergeGridFunctions(gf_array, num_pieces, *this);
       return;
    }
 

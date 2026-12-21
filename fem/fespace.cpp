@@ -4824,13 +4824,12 @@ FiniteElementCollection *FiniteElementSpace::Load(Mesh *m, std::istream &input)
 FiniteElementCollection *FiniteElementSpace::Load(Mesh *m, NURBSExtension *ext,
                                                   std::istream &input)
 {
-   // Make sure provided extension matches the mesh nurbs extension
-   if (m->IsNURBS() && (ext != NULL) )
-   {
-      MFEM_VERIFY(m->NURBSExt() == ext,
-                  "FiniteElementSpace::Load() Extension provided and Mesh has its own NURBS extension!!");
-   }
-   if (m->NURBSExt()) { ext = m->NURBSExt(); }
+   // If the mesh is a NURBS mesh, its extension is used. Otherwise, e.g. when
+   // reading the Nodes of a NURBS mesh, the given extension @a ext is used.
+   NURBSExtension *mesh_ext = m->NURBSExt();
+   MFEM_VERIFY(!ext || !mesh_ext || ext == mesh_ext,
+               "the given NURBSExtension differs from the one of the mesh");
+   NURBSExtension *parent_ext = mesh_ext ? mesh_ext : ext;
 
    string buff;
    int fes_format = 0, ord;
@@ -4861,16 +4860,12 @@ FiniteElementCollection *FiniteElementSpace::Load(Mesh *m, NURBSExtension *ext,
    {
       if (nurbs_fec)
       {
-         MFEM_VERIFY(ext, "NURBS FE collection requires a NURBS mesh!");
+         MFEM_VERIFY(parent_ext, "NURBS FE collection requires a NURBS mesh!");
          const int order = nurbs_fec->GetOrder();
-         if (order != ext->GetOrder() &&
+         if (order != parent_ext->GetOrder() &&
              order != NURBSFECollection::VariableOrder)
          {
-            nurbs_ext = new NURBSExtension(ext, order);
-         }
-         else
-         {
-            nurbs_ext = ext;
+            nurbs_ext = new NURBSExtension(parent_ext, order);
          }
       }
    }
@@ -4886,25 +4881,25 @@ FiniteElementCollection *FiniteElementSpace::Load(Mesh *m, NURBSExtension *ext,
          {
             MFEM_VERIFY(nurbs_fec,
                         buff << ": NURBS FE collection is required!");
-            MFEM_VERIFY(ext, buff << ": NURBS mesh is required!");
+            MFEM_VERIFY(parent_ext, buff << ": NURBS mesh is required!");
             MFEM_VERIFY(!nurbs_ext, buff << ": order redefinition!");
             if (buff == "NURBS_order")
             {
                int order;
                input >> order;
-               nurbs_ext = new NURBSExtension(ext, order);
+               nurbs_ext = new NURBSExtension(parent_ext, order);
             }
             else
             {
                Array<int> orders;
-               orders.Load(ext->GetNKV(), input);
-               nurbs_ext = new NURBSExtension(ext, orders);
+               orders.Load(parent_ext->GetNKV(), input);
+               nurbs_ext = new NURBSExtension(parent_ext, orders);
             }
          }
          else if (buff == "NURBS_periodic")
          {
-            MFEM_VERIFY(nurbs_ext, "NURBS_weights: NURBS_orders have to be "
-                        "specified before NURBS_weights!");
+            MFEM_VERIFY(nurbs_ext, "NURBS_periodic: NURBS_order(s) have to be "
+                        "specified before NURBS_periodic!");
             Array<int> master, slave;
             master.Load(input);
             slave.Load(input);
@@ -4932,6 +4927,10 @@ FiniteElementCollection *FiniteElementSpace::Load(Mesh *m, NURBSExtension *ext,
          }
       }
    }
+
+   // Without a new extension, use the given one, which is then owned by this
+   // space; the extension of the mesh is used, but not owned, in Constructor().
+   if (nurbs_fec && !nurbs_ext && !mesh_ext) { nurbs_ext = ext; }
 
    Constructor(m, nurbs_ext, r_fec, vdim, ord);
 

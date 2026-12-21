@@ -60,9 +60,6 @@ ParMesh::ParMesh(const ParMesh &pmesh, bool copy_nodes)
    // Do not copy face-neighbor data (can be generated if needed)
    have_face_nbr_data = false;
 
-   // If pmesh has a ParNURBSExtension, it was copied by the Mesh copy ctor, so
-   // there is no need to do anything here.
-
    // Copy ParNCMesh, if present
    if (pmesh.pncmesh)
    {
@@ -83,8 +80,21 @@ ParMesh::ParMesh(const ParMesh &pmesh, bool copy_nodes)
       const FiniteElementCollection *fec = fes->FEColl();
       FiniteElementCollection *fec_copy =
          FiniteElementCollection::New(fec->Name());
-      ParFiniteElementSpace *pfes_copy =
-         new ParFiniteElementSpace(*fes, *this, fec_copy);
+      ParFiniteElementSpace *pfes_copy;
+      if (pmesh.IsNURBS())
+      {
+         // Deep copy the ParNURBSExtension, owned by the new nodal space
+         const ParNURBSExtension *pNURBSext =
+            dynamic_cast<const ParNURBSExtension *>(pmesh.NURBSExt());
+         MFEM_VERIFY(pNURBSext, "invalid NURBS ParMesh");
+         pfes_copy = new ParFiniteElementSpace(
+            this, new ParNURBSExtension(*pNURBSext), fec_copy,
+            fes->GetVDim(), fes->GetOrdering());
+      }
+      else
+      {
+         pfes_copy = new ParFiniteElementSpace(*fes, *this, fec_copy);
+      }
       Nodes = new ParGridFunction(pfes_copy);
       Nodes->MakeOwner(fec_copy);
       *Nodes = *pmesh.Nodes;
