@@ -1579,38 +1579,6 @@ char *MemoryManager::Write(size_t segment, size_t offset, size_t nbytes,
    return nullptr;
 }
 
-struct BatchCopyKernel
-{
-   char *dst;
-   const char *src;
-   const std::pair<ptrdiff_t, ptrdiff_t> *segs;
-
-   void MFEM_HOST_DEVICE operator()(int seg) const
-   {
-      ptrdiff_t start = segs[seg].first;
-      ptrdiff_t stop = segs[seg].second;
-      MFEM_FOREACH_THREAD(i, x, stop - start)
-      {
-         dst[start + i] = src[start + i];
-      }
-   }
-};
-
-struct BatchCopyKernel2
-{
-   char *dst;
-   const char *src;
-   const ptrdiff_t *segs;
-
-   void MFEM_HOST_DEVICE operator()(int seg) const
-   {
-      ptrdiff_t src_off = segs[3 * seg];
-      ptrdiff_t dst_off = segs[3 * seg + 1];
-      auto nbytes = segs[3 * seg + 2];
-      MFEM_FOREACH_THREAD(i, x, nbytes) { dst[dst_off + i] = src[src_off + i]; }
-   }
-};
-
 void MemoryManager::BatchMemCopy(
    char *dst, const char *src, MemoryType dst_loc, MemoryType src_loc,
    const std::vector<std::pair<ptrdiff_t, ptrdiff_t>,
