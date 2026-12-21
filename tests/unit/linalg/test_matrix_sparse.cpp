@@ -482,4 +482,42 @@ TEST_CASE("SparseMatrix batch EliminateRowCol asymmetric", "[SparseMatrix]")
    }
 }
 
+#ifdef MFEM_USE_EXCEPTIONS
+TEST_CASE("SparseMatrix batch EliminateRowCol missing symmetric",
+          "[SparseMatrix]")
+{
+   const int n = 16;
+   auto make_matrix = [n](bool finalize)
+   {
+      SparseMatrix *a = new SparseMatrix(n, n);
+      for (int i = 0; i < n; i++)
+      {
+         for (int j = 0; j < n; j++)
+         {
+            // Row 0 contains (0, 1) but row 1 omits (1, 0).
+            if (i == 1 && j == 0) { continue; }
+            a->Add(i, j, 1.0);
+         }
+      }
+      if (finalize) { a->Finalize(0); }
+      return a;
+   };
+
+   Array<int> ess;
+   ess.Append(0);
+
+   for (bool finalized : {false, true})
+   {
+      CAPTURE(finalized);
+      SparseMatrix *batch = make_matrix(finalized);
+      REQUIRE_THROWS(batch->EliminateRowCol(ess, Operator::DIAG_ZERO));
+      delete batch;
+
+      SparseMatrix *ref = make_matrix(finalized);
+      REQUIRE_THROWS(ref->EliminateRowCol(0, Operator::DIAG_ZERO));
+      delete ref;
+   }
+}
+#endif
+
 } // namespace mfem
