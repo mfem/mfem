@@ -445,19 +445,9 @@ public:
    bool IsDisabled() const { return role == Role::NONE; }
 
    /// Return the lower bound (or equality target); requires a constraint role.
-   real_t GetLower() const
-   {
-      MFEM_VERIFY(IsEquality() || IsInequality(),
-                  "ResponseRole is not a constraint.");
-      return lower;
-   }
+   real_t GetLower() const { return lower; }
    /// Return the upper bound (or equality target); requires a constraint role.
-   real_t GetUpper() const
-   {
-      MFEM_VERIFY(IsEquality() || IsInequality(),
-                  "ResponseRole is not a constraint.");
-      return upper;
-   }
+   real_t GetUpper() const { return upper; }
 };
 
 
@@ -827,7 +817,7 @@ public:
       c.SetSize(constraints.Size());
       real_t *c_data = c.HostWrite();
       for (int i=0; i<constraints.Size(); i++)
-      { c_data[i] = EvalConstraint(i, X); }
+      { c_data[i] = Eval(constraint_ids[i], X); }
    }
 
    /** @brief Evaluate the equality constraints.

@@ -271,8 +271,6 @@ void HiopNlpOptimizer::Mult(const Vector &xt, Vector &x) const
    // validity check
    MFEM_VERIFY(problem != nullptr,
                "Unspecified OptimizationProblem that must be solved.");
-   MFEM_VERIFY(problem->IsFinalized(), "OptimizationProblem must be finalized "
-               "before being passed to HiOp.");
    MFEM_VERIFY(problem->GetVersion() == hiop_problem->GetVersion(),
                "OptimizationProblem has changed since being passed to HiOp. "
                "Call SetOptimizationProblem() again.");

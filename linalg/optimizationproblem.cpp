@@ -74,8 +74,6 @@ std::shared_ptr<const T> ShareOrCopy(const T &v, bool copy)
 void SubMultiVector(const MultiVector &X, const Array<int> &ids,
                     MultiVector &Xsub, bool copy)
 {
-   MFEM_VERIFY(ids.Size() == 0 || (ids.Min() >= 0 && ids.Max() < X.NumBlocks()),
-               "Field index out of range.");
    Xsub.SetNumBlocks(ids.Size());
    for (int i=0; i<ids.Size(); i++)
    {
@@ -92,8 +90,6 @@ void SubMultiVector(const MultiVector &X, const Array<int> &ids,
 void SubMultiVector(MultiVector &X, const Array<int> &ids,
                     MultiVector &Xsub, bool copy)
 {
-   MFEM_VERIFY(ids.Size() == 0 || (ids.Min() >= 0 && ids.Max() < X.NumBlocks()),
-               "Field index out of range.");
    Xsub.SetNumBlocks(ids.Size());
    for (int i=0; i<ids.Size(); i++)
    {
@@ -229,7 +225,6 @@ void OptimizationProblem::Finalize()
    for (int i=0; i<n_funcs; i++)
    {
       const ResponseRole &role = funcs_roles[i];
-      MFEM_VERIFY(funcs[i], "Response must not be null.");
       ValidateResponseInputs(i);
       if (role.IsObjective())
       {
@@ -290,10 +285,8 @@ void OptimizationProblem::ValidateResponseInputs(int func_id) const
 
 real_t OptimizationProblem::Eval(int i, const MultiVector &X) const
 {
-   MFEM_VERIFY(finalized,
-               "OptProblem must be finalized before evaluating responses.");
-   MFEM_VERIFY(i >= 0 && i < (int)funcs.size(),
-               "Response index out of range.");
+   MFEM_VERIFY(X.NumBlocks() == field_sizes.Size(),
+               "Input must have one block per field.");
    MultiVector Xsub;
    SubMultiVector(X, func_input_ids[i], Xsub, false);
    return funcs[i]->Eval(Xsub);
@@ -302,10 +295,6 @@ real_t OptimizationProblem::Eval(int i, const MultiVector &X) const
 void OptimizationProblem::EvalDerivative(int i, const MultiVector &X,
                                          MultiVector &dfdX) const
 {
-   MFEM_VERIFY(finalized,
-               "OptProblem must be finalized before evaluating responses.");
-   MFEM_VERIFY(i >= 0 && i < (int)funcs.size(),
-               "Response index out of range.");
    const Array<int> &ids = func_input_ids[i];
    dfdX.SetNumBlocks(field_sizes.Size());
    for (int j = 0; j < field_sizes.Size(); j++)
@@ -322,6 +311,8 @@ void OptimizationProblem::EvalDerivative(int i, const MultiVector &X,
 void OptimizationProblem::EvalDerivativeCompact(int i, const MultiVector &X,
                                                 MultiVector &dfdXin) const
 {
+   MFEM_VERIFY(X.NumBlocks() == field_sizes.Size(),
+               "Input must have one block per field.");
    MultiVector Xin;
    SubMultiVector(X, func_input_ids[i], Xin, false);
    auto derivative = funcs[i]->Derivative();
@@ -548,10 +539,6 @@ void SubOptimizationProblem::BuildInput(int i, const MultiVector &X,
 
 real_t SubOptimizationProblem::Eval(int i, const MultiVector &X) const
 {
-   MFEM_VERIFY(finalized,
-               "OptProblem must be finalized before evaluating responses.");
-   MFEM_VERIFY(i >= 0 && i < (int)funcs.size(),
-               "Response index out of range.");
    MultiVector Xin;
    BuildInput(i, X, Xin);
    return funcs[i]->Eval(Xin);
@@ -695,11 +682,10 @@ public:
          }
          in = &z;
       }
-      Y.SetNumBlocks(n);
+      Y.SetSizes(sizes);
       for (int i = 0; i < n; i++)
       {
          Vector &y = Y[i];
-         y.SetSize(sizes[i]);
          bool zero = true;
          for (int j = 0; j < n; j++)
          {
