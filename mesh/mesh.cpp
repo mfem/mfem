@@ -1931,10 +1931,7 @@ void Mesh::DestroyTables()
 
 void Mesh::DestroyPointers()
 {
-   if (own_nodes)
-   {
-      delete Nodes;
-   }
+   if (own_nodes) { delete Nodes; }
 
    delete ncmesh;
 
@@ -4723,8 +4720,6 @@ Mesh::Mesh(const Mesh &mesh, bool copy_nodes)
    mesh.attribute_sets.Copy(attribute_sets);
    mesh.bdr_attribute_sets.Copy(bdr_attribute_sets);
 
-
-
    // Deep copy the NCMesh.
 #ifdef MFEM_USE_MPI
    if (dynamic_cast<const ParMesh*>(&mesh))
@@ -4743,7 +4738,6 @@ Mesh::Mesh(const Mesh &mesh, bool copy_nodes)
    {
       FiniteElementSpace *fes = mesh.Nodes->FESpace();
       const FiniteElementCollection *fec = fes->FEColl();
-
       FiniteElementCollection *fec_copy =
          FiniteElementCollection::New(fec->Name());
 

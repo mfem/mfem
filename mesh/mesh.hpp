@@ -752,7 +752,8 @@ public:
    /** Copy constructor. Performs a deep copy of (almost) all data, so that the
        source mesh can be modified (e.g. deleted, refined) without affecting the
        new mesh. If 'copy_nodes' is false, use a shallow (pointer) copy for the
-       nodes, if present. */
+       nodes, if present. For a NURBS mesh, the NURBSExtension is part of the
+       nodes, so it is also shared when 'copy_nodes' is false. */
    explicit Mesh(const Mesh &mesh, bool copy_nodes = true);
 
    /// Move constructor, useful for using a Mesh as a function return value.

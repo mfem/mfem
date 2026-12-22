@@ -175,7 +175,7 @@ int main(int argc, char *argv[])
    //    (degree elevated) NURBS space associated with the mesh nodes.
    FiniteElementCollection *fec;
    ParFiniteElementSpace *fespace;
-   const bool use_nodal_fespace = pmesh->NURBSExt() && !amg_elast;
+   const bool use_nodal_fespace = pmesh->IsNURBS() && !amg_elast;
    if (use_nodal_fespace)
    {
       fec = NULL;

@@ -3196,7 +3196,6 @@ NURBSExtension::~NURBSExtension()
 void NURBSExtension::Print(std::ostream &os, const std::string &comments) const
 {
    Array<int> kvSpacing;
-
    if (patches.Size() == 0)
    {
       for (int i = 0; i < NumOfKnotVectors; i++)
