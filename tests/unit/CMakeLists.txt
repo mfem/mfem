@@ -55,6 +55,7 @@ set(UNIT_TESTS_SRCS
   linalg/test_amgfsolver.cpp
   linalg/test_cg_indefinite.cpp
   linalg/test_chebyshev.cpp
+  linalg/test_chebyshev4.cpp
   linalg/test_complex_dense_matrix.cpp
   linalg/test_complex_operator.cpp
   linalg/test_constrainedsolver.cpp
@@ -429,6 +430,12 @@ if (MFEM_USE_MPI)
                   ${MPIEXEC_POSTFLAGS})
         endif()
     endforeach()
+    if (MFEM_USE_DOUBLE AND NOT MFEM_MPI_NP EQUAL 2)
+        add_test(NAME chebyshev4_np=2
+                 COMMAND ${MPIEXEC} ${MPIEXEC_NUMPROC_FLAG} 2
+                 ${MPIEXEC_PREFLAGS} $<TARGET_FILE:punit_tests>
+                 ${MPIEXEC_POSTFLAGS} "[Chebyshev4Smoother]")
+    endif()
     if (MFEM_USE_CUDA)
         # pgpu_unit_tests
         set(PGPU_UNIT_TESTS_SRCS pgpu_unit_test_main.cpp)
