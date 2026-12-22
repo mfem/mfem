@@ -1035,9 +1035,99 @@ struct HipWrap<3, MAX_THREADS_PER_BLOCK>
 #endif // defined(MFEM_USE_HIP) && defined(__HIP__)
 
 
+#if defined(MFEM_USE_ENZYME) && defined(MFEM_USE_CUDA_OR_HIP_LANG)
+/// \cond DO_NOT_DOCUMENT
+template <typename BODY> struct EnzymeFwdBody1D
+{
+   BODY body, d_body;
+
+   MFEM_DEVICE static void Wrap1DEnzymeBody(BODY *body, const int k)
+   {
+      (*body)(k);
+   }
+
+   MFEM_DEVICE void operator()(const int k)
+   {
+      __enzyme_fwddiff<void>(
+         (void*)Wrap1DEnzymeBody, enzyme_dup,
+         (void*)&body, (void*)&d_body, enzyme_const, k, enzyme_runtime_activity);
+   }
+};
+
+template <const int BLCK, typename DBODY> struct GpuWrap1DStruct
+{
+#if defined(MFEM_USE_CUDA) && defined(__CUDACC__)
+   static constexpr int ACTUAL_BLCK = BLCK == 0 ? MFEM_CUDA_BLOCKS : BLCK;
+#else
+   static constexpr int ACTUAL_BLCK = BLCK == 0 ? MFEM_HIP_BLOCKS : BLCK;
+#endif
+
+   static void __attribute__((always_inline)) Call(const int N, DBODY *body)
+   {
+      if (N == 0) { return; }
+#if defined(MFEM_USE_CUDA) && defined(__CUDACC__)
+      CuWrap1D<ACTUAL_BLCK>(N, *body);
+#else
+      HipWrap1D<ACTUAL_BLCK>(N, *body);
+#endif
+   }
+
+   static void __attribute__((always_inline)) FwdCall(const int N, int dN,
+                                                      DBODY *body,
+                                                      DBODY *d_body)
+   {
+      MFEM_CONTRACT_VAR(dN);
+      if (N == 0) { return; }
+      EnzymeFwdBody1D<DBODY> fwd_body{*body, *d_body};
+#if defined(MFEM_USE_CUDA) && defined(__CUDACC__)
+      CuWrap1D<ACTUAL_BLCK>(N, fwd_body);
+#else
+      HipWrap1D<ACTUAL_BLCK>(N, fwd_body);
+#endif
+   }
+
+   inline static void *__enzyme_register_derivative_GpuWrap1D[2] =
+   {
+      (void *)&Call, (void *)&FwdCall
+   };
+};
+
+template <const int BLCK, typename DBODY>
+void __attribute__((always_inline)) GpuWrap1DWithEnzyme(const int N,
+                                                        DBODY &&d_body)
+{
+   // TODO
+#if defined(MFEM_USE_RAJA) && defined(RAJA_ENABLE_CUDA) && defined(__CUDACC__)
+   if (Device::Allows(Backend::RAJA_CUDA))
+   {
+      MFEM_ABORT("Enzyme forall does not support Backend::RAJA_CUDA.");
+   }
+#endif
+
+#if defined(MFEM_USE_RAJA) && defined(RAJA_ENABLE_HIP) && defined(__HIP__)
+   if (Device::Allows(Backend::RAJA_HIP))
+   {
+      MFEM_ABORT("Enzyme forall does not support Backend::RAJA_HIP.");
+   }
+#endif
+
+   using DBODY_BASE = std::remove_reference_t<DBODY>;
+   // Taking the address forces instantiation/emission of the registration
+   // global for this lambda type so Enzyme can find the custom
+   // derivative before trying to differentiate the GPU runtime launch
+   // inside it.
+   [[maybe_unused]] auto *enzyme_registration =
+      &GpuWrap1DStruct<BLCK, DBODY_BASE>::__enzyme_register_derivative_GpuWrap1D;
+   MFEM_CONTRACT_VAR(enzyme_registration);
+   GpuWrap1DStruct<BLCK, DBODY_BASE>::Call(N, &d_body);
+}
+/// \endcond
+#endif
+
+
 ///////////////////////////////////////////////////////////////////////////////
 /// Forall host & device kernel dispatch
-template <int DIM, int MAX_THREADS_PER_BLOCK = 0,
+template <int DIM, int MAX_THREADS_PER_BLOCK, bool use_enzyme,
           typename d_lambda, typename h_lambda>
 inline void ForallWrap(const bool use_dev, const int N,
                        d_lambda &&d_body, h_lambda &&h_body,
@@ -1057,7 +1147,18 @@ inline void ForallWrap(const bool use_dev, const int N,
    // If Backend::RAJA_CUDA is allowed, use it
    if (Device::Allows(Backend::RAJA_CUDA))
    {
-      return RajaCuWrap<DIM, MAX_THREADS_PER_BLOCK>::run(N, d_body, X, Y, Z, G);
+      if constexpr (use_enzyme)
+      {
+#ifdef MFEM_USE_ENZYME
+         return GpuWrap1DWithEnzyme<MAX_THREADS_PER_BLOCK>(N, d_body);
+#else
+         MFEM_ABORT("Enzyme not available");
+#endif
+      }
+      else
+      {
+         return RajaCuWrap<DIM, MAX_THREADS_PER_BLOCK>::run(N, d_body, X, Y, Z, G);
+      }
    }
 #endif
 
@@ -1065,7 +1166,18 @@ inline void ForallWrap(const bool use_dev, const int N,
    // If Backend::RAJA_HIP is allowed, use it
    if (Device::Allows(Backend::RAJA_HIP))
    {
-      return RajaHipWrap<DIM, MAX_THREADS_PER_BLOCK>::run(N, d_body, X, Y, Z, G);
+      if constexpr (use_enzyme)
+      {
+#ifdef MFEM_USE_ENZYME
+         return GpuWrap1DWithEnzyme<MAX_THREADS_PER_BLOCK>(N, d_body);
+#else
+         MFEM_ABORT("Enzyme not available");
+#endif
+      }
+      else
+      {
+         return RajaHipWrap<DIM, MAX_THREADS_PER_BLOCK>::run(N, d_body, X, Y, Z, G);
+      }
    }
 #endif
 
@@ -1073,6 +1185,18 @@ inline void ForallWrap(const bool use_dev, const int N,
    // If Backend::CUDA is allowed, use it
    if (Device::Allows(Backend::CUDA))
    {
+      if constexpr (use_enzyme)
+      {
+#ifdef MFEM_USE_ENZYME
+         static_assert(DIM == 1,
+                       "Enzyme CUDA Wrappers are only implemented "
+                       "for one dimensional thread blocks");
+
+         return GpuWrap1DWithEnzyme<MAX_THREADS_PER_BLOCK>(N, d_body);
+#else
+         MFEM_ABORT("Enzyme not available");
+#endif
+      }
       return CuWrap<DIM, MAX_THREADS_PER_BLOCK>::run(N, d_body, X, Y, Z, G);
    }
 #endif
@@ -1081,6 +1205,18 @@ inline void ForallWrap(const bool use_dev, const int N,
    // If Backend::HIP is allowed, use it
    if (Device::Allows(Backend::HIP))
    {
+      if constexpr (use_enzyme)
+      {
+#ifdef MFEM_USE_ENZYME
+         static_assert(DIM == 1,
+                       "Enzyme HIP Wrappers are only implemented "
+                       "for one dimensional thread blocks");
+
+         return GpuWrap1DWithEnzyme<MAX_THREADS_PER_BLOCK>(N, d_body);
+#else
+         MFEM_ABORT("Enzyme not available");
+#endif
+      }
       return HipWrap<DIM, MAX_THREADS_PER_BLOCK>::run(N, d_body, X, Y, Z, G);
    }
 #endif
@@ -1090,17 +1226,47 @@ inline void ForallWrap(const bool use_dev, const int N,
 
 #if defined(MFEM_USE_RAJA) && defined(RAJA_ENABLE_OPENMP)
    // If Backend::RAJA_OMP is allowed, use it
-   if (Device::Allows(Backend::RAJA_OMP)) { return RajaOmpWrap(N, h_body); }
+   if (Device::Allows(Backend::RAJA_OMP))
+   {
+      if constexpr (use_enzyme)
+      {
+         MFEM_ABORT("Enzyme forall does not support Backend::RAJA_OMP.");
+      }
+      else
+      {
+         return RajaOmpWrap(N, h_body);
+      }
+   }
 #endif
 
 #ifdef MFEM_USE_OPENMP
    // If Backend::OMP is allowed, use it
-   if (Device::Allows(Backend::OMP)) { return OmpWrap(N, h_body); }
+   if (Device::Allows(Backend::OMP))
+   {
+      if constexpr (use_enzyme)
+      {
+         MFEM_ABORT("Enzyme forall does not support Backend::OMP.");
+      }
+      else
+      {
+         return OmpWrap(N, h_body);
+      }
+   }
 #endif
 
 #ifdef MFEM_USE_RAJA
    // If Backend::RAJA_CPU is allowed, use it
-   if (Device::Allows(Backend::RAJA_CPU)) { return RajaSeqWrap(N, h_body); }
+   if (Device::Allows(Backend::RAJA_CPU))
+   {
+      if constexpr (use_enzyme)
+      {
+         MFEM_ABORT("Enzyme forall does not support Backend::RAJA_CPU.");
+      }
+      else
+      {
+         return RajaSeqWrap(N, h_body);
+      }
+   }
 #endif
 
 backend_cpu:
@@ -1110,14 +1276,41 @@ backend_cpu:
    for (int k = 0; k < N; k++) { h_body(k); }
 }
 
+template <int DIM, int MAX_THREADS_PER_BLOCK = 0,
+          typename d_lambda, typename h_lambda>
+inline void ForallWrap(const bool use_dev, const int N,
+                       d_lambda &&d_body, h_lambda &&h_body,
+                       const int X=0, const int Y=0, const int Z=0,
+                       const int G=0)
+{
+   ForallWrap<DIM, MAX_THREADS_PER_BLOCK, false>(use_dev, N, d_body, h_body,
+                                                 X, Y, Z, G);
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 /// Forall host & device kernel wrappers
+template <int DIM, int MAX_THREADS_PER_BLOCK, bool use_enzyme, typename lambda>
+inline void ForallWrap(const bool use_dev, const int N, lambda &&body,
+                       const int X=0, const int Y=0, const int Z=0,
+                       const int G=0)
+{
+#if defined(__CUDACC__) || defined(__HIP__)
+   ForallWrap<DIM, MAX_THREADS_PER_BLOCK, use_enzyme>(use_dev, N, body, body, X, Y,
+                                                      Z, G);
+#else
+   // The second body is the only one used for host compilation.
+   // Passing the body twice causes possible issues with Enzyme activity analysis.
+   ForallWrap<DIM, MAX_THREADS_PER_BLOCK, use_enzyme>(use_dev, N, 0, body, X, Y,
+                                                      Z, G);
+#endif
+}
+
 template <int DIM, typename lambda>
 inline void ForallWrap(const bool use_dev, const int N, lambda &&body,
                        const int X=0, const int Y=0, const int Z=0,
                        const int G=0)
 {
-   ForallWrap<DIM>(use_dev, N, body, body, X, Y, Z, G);
+   ForallWrap<DIM, 0, false>(use_dev, N, body, X, Y, Z, G);
 }
 
 template <int DIM, int MAX_THREADS_PER_BLOCK, typename lambda>
@@ -1125,13 +1318,24 @@ inline void ForallWrap(const bool use_dev, const int N, lambda &&body,
                        const int X=0, const int Y=0, const int Z=0,
                        const int G=0)
 {
-   ForallWrap<DIM, MAX_THREADS_PER_BLOCK>(use_dev, N, body, body, X, Y, Z, G);
+   ForallWrap<DIM, MAX_THREADS_PER_BLOCK, false>(use_dev, N, body, X, Y, Z, G);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
 // forall interfaces
+
+/** @brief Run a 1D loop, optionally enabling Enzyme forward differentiation.
+    With @a use_enzyme enabled, the sequential CPU loop and native CUDA and HIP
+    backends are supported. OpenMP and RAJA backends are not supported. */
+template<bool use_enzyme, typename lambda>
+inline void forall(int N, lambda &&body)
+{
+   constexpr int MAX_THREADS_PER_BLOCK = 0;
+   ForallWrap<1, MAX_THREADS_PER_BLOCK, use_enzyme>(true, N, body);
+}
+
 template<typename lambda>
-inline void forall(int N, lambda &&body) { ForallWrap<1>(true, N, body); }
+inline void forall(int N, lambda &&body) { forall<false>(N, body); }
 
 template<typename lambda>
 inline void forall(int Nx, int Ny, lambda &&body)
