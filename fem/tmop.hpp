@@ -2190,6 +2190,8 @@ protected:
       mutable bool Jtr_debug_grad;
       mutable Vector E, O, X0, XL, H, C0, LD, H0, MC, ALC,
               ALF, ALFmF0, ALFG, ALFH, ALD;
+      // H computed by the float GradAssemble kernel (precision profiling)
+      mutable Vector H_f;
       mutable bool AL_grads_assembled;
       const DofToQuad *maps;
       const DofToQuad *maps_lim = nullptr;
@@ -2199,6 +2201,8 @@ protected:
       const IntegrationRule *ir;
       // Precision profiling: compare the double and float kernel results.
       mutable tmop::PrecisionProfiler prof_mult, prof_grad_mult, prof_grad_assemble;
+      // Effect of the GradAssemble precision (H vs H_f) on the diagonal.
+      mutable tmop::PrecisionProfiler prof_grad_diag;
    } PA;
 
    void ComputeNormalizationEnergies(const GridFunction &x,
@@ -2653,12 +2657,20 @@ public:
    const Vector &GetPrecisionDiff_GradMult() const
    { return PA.prof_grad_mult.GetLastDiff(); }
 
+   // Element diagonal E-vector (double H) and its difference to the diagonal
+   // computed with the float H, of the last profiled AssembleGradDiagonalPA.
+   const Vector &GetPrecisionDiag_GradDiag() const
+   { return PA.prof_grad_diag.GetLastInput(); }
+   const Vector &GetPrecisionDiff_GradDiag() const
+   { return PA.prof_grad_diag.GetLastDiff(); }
+
    // Reports the extremes of the collected sensitivities.
    void ReportPrecisionProfiling() const
    {
       PA.prof_mult.Report("Mult");
       PA.prof_grad_mult.Report("GradMult");
       PA.prof_grad_assemble.Report("GradAssemble");
+      PA.prof_grad_diag.Report("GradDiag");
    }
 
    // PA extension

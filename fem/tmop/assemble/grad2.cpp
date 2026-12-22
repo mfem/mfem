@@ -33,11 +33,18 @@ void TMOP_Integrator::AssembleGradPA_2D(const Vector &x) const
    const int mid = metric->Id();
    TMOPAssembleGradPA2D<double> ker(this, x);
    KernelMid(mid, ker);
-   /*if (PA.prof_grad_assemble.Enabled())
+   if (PA.prof_grad_assemble.Enabled())
    {
+      // Compute H with the float kernel into PA.H_f (the kernel writes PA.H,
+      // so the vectors are swapped around the call).
+      PA.H_f.UseDevice(true);
+      PA.H_f.SetSize(PA.H.Size());
+      PA.H.Swap(PA.H_f);
       TMOPAssembleGradPA2D<float> ker_f(this, x);
       KernelMid(mid, ker_f);
-   }*/
+      PA.H.Swap(PA.H_f);
+      PA.prof_grad_assemble.Profile(x, PA.H, PA.H_f);
+   }
 }
 
 } // namespace mfem

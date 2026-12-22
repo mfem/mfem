@@ -240,6 +240,7 @@ void TMOP_Integrator::AssemblePA(const FiniteElementSpace &fes)
    PA.prof_mult.Init(ne);
    PA.prof_grad_mult.Init(ne);
    PA.prof_grad_assemble.Init(ne);
+   PA.prof_grad_diag.Init(ne);
    if (ne == 0) { return; } // Quick return for empty processors
    const int dim = PA.dim = mesh->Dimension();
 

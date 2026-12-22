@@ -121,29 +121,77 @@
 using namespace mfem;
 using namespace std;
 
+// Jacobi smoother that records the vectors of its last application, so that
+// DotProfiler can identify the preconditioned dot products of MINRES.
+class ProfiledJacobi : public OperatorJacobiSmoother
+{
+public:
+   mutable const Vector *last_in = nullptr, *last_out = nullptr;
+
+   void Mult(const Vector &x, Vector &y) const override
+   {
+      OperatorJacobiSmoother::Mult(x, y);
+      last_in = &x; last_out = &y;
+   }
+};
+
 // Inner product for MINRES that profiles the dot products:
 // - nominal: per-element share of the dot product,
 // - alpha: per-element effect of the float vs double GradMult TMOP kernel on
 //   the Lanczos coefficient alpha = z.(A z). Since A z = R^T (A z)_E, we have
 //   z.(A z) = (R z).(A z)_E and the change due to the kernel precision is
 //   delta alpha_e = (R z)_e . (y_d - y_f)_e, where R z is the kernel input.
+// - beta: per-element effect of the float vs double GradAssemble TMOP kernel
+//   (through the diagonal D) on the preconditioned dots beta^2 = v.(P v) and
+//   eta^2 = (P v).v of MINRES with the Jacobi preconditioner P = |D|^{-1}.
+//   To first order, with y = P v and D = R^T d_E (taking sign(D) = 1):
+//   delta beta^2 = -sum_i y_i^2 delta D_i = -sum_e (R (y o y))_e . (d_d - d_f)_e.
 // The returned dot product is always the unmodified (double) one.
 class DotProfiler : public InnerProductOperator
 {
    const FiniteElementSpace &fes;
    const TMOP_Integrator *integ; // not owned, may be null
+   const ProfiledJacobi *prec;   // not owned, may be null
    const Operator *R;            // element restriction (lexicographic)
-   Vector sens, sens_alpha, xe;
-   real_t max_rel_alpha = 0.;
-   int n_alpha = 0;
+   Vector sens, sens_alpha, sens_beta, xe, w;
+   real_t max_rel_alpha = 0., max_rel_beta = 0.;
+   int n_alpha = 0, n_beta = 0;
+
+   void BetaSensitivity(const Vector &y, real_t dot)
+   {
+      const Vector &diff = integ->GetPrecisionDiff_GradDiag();
+      if (diff.Size() != xe.Size()) { return; }
+      const int ne = sens.Size(), n = y.Size();
+
+      // w = y o y, xe = R w
+      w.SetSize(n);
+      const real_t *yd = y.HostRead();
+      for (int i = 0; i < n; i++) { w(i) = yd[i] * yd[i]; }
+      R->Mult(w, xe);
+
+      const int esz = xe.Size() / ne;
+      const real_t *we = xe.HostRead(), *df = diff.HostRead();
+      real_t total = 0.;
+      for (int e = 0; e < ne; e++)
+      {
+         real_t db = 0.;
+         for (int i = e*esz; i < (e+1)*esz; i++) { db -= we[i] * df[i]; }
+         total += db;
+         sens_beta[e] = std::max(sens_beta[e], ne * abs(db / dot));
+      }
+      max_rel_beta = std::max(max_rel_beta, abs(total / dot));
+      n_beta++;
+   }
 
 public:
    DotProfiler(const FiniteElementSpace &fes,
-               const TMOP_Integrator *integ = nullptr)
-      : fes(fes), integ(integ),
+               const TMOP_Integrator *integ = nullptr,
+               const ProfiledJacobi *prec = nullptr)
+      : fes(fes), integ(integ), prec(prec),
         R(fes.GetElementRestriction(ElementDofOrdering::LEXICOGRAPHIC)),
-        sens(fes.GetNE()), sens_alpha(fes.GetNE()), xe(R->Height())
-   { sens = 0.; sens_alpha = 0.; }
+        sens(fes.GetNE()), sens_alpha(fes.GetNE()), sens_beta(fes.GetNE()),
+        xe(R->Height())
+   { sens = 0.; sens_alpha = 0.; sens_beta = 0.; }
 
    real_t Eval(const Vector &x, const Vector &y) override
    {
@@ -165,6 +213,19 @@ public:
             }
             sum *= ne / dot;
             sens[e] = std::max(sens[e], sqrt(abs(sum)));
+         }
+      }
+
+      // Beta/eta sensitivity: only for the dot that pairs the input and the
+      // output of the last Jacobi application (each application used once).
+      if (integ && prec && dot != 0. && prec->last_in)
+      {
+         const Vector *in = prec->last_in, *out = prec->last_out;
+         if ((&x == in && &y == out) || (&x == out && &y == in))
+         {
+            BetaSensitivity(*out, dot);
+            prec->last_in = prec->last_out = nullptr;
+            return dot;
          }
       }
 
@@ -210,6 +271,7 @@ public:
 
    const Vector& GetSensitivity() const { return sens; }
    const Vector& GetSensitivityAlpha() const { return sens_alpha; }
+   const Vector& GetSensitivityBeta() const { return sens_beta; }
 
    void Report() const
    {
@@ -224,6 +286,17 @@ public:
            << "min " << sens_alpha(e_min) << " (element " << e_min << "), "
            << "max total rel. change " << max_rel_alpha
            << " (" << n_alpha << " alpha dots)" << endl;
+      e_max = 0; e_min = 0;
+      for (int e = 0; e < sens_beta.Size(); e++)
+      {
+         if (sens_beta(e) > sens_beta(e_max)) { e_max = e; }
+         if (sens_beta(e) < sens_beta(e_min)) { e_min = e; }
+      }
+      cout << "Dot beta sensitivity: "
+           << "max " << sens_beta(e_max) << " (element " << e_max << "), "
+           << "min " << sens_beta(e_min) << " (element " << e_min << "), "
+           << "max total rel. change " << max_rel_beta
+           << " (" << n_beta << " beta/eta dots)" << endl;
    }
 };
 
@@ -1248,14 +1321,12 @@ int main(int argc, char *argv[])
       minres->SetRelTol(linsol_rtol);
       minres->SetAbsTol(0.0);
       minres->SetPrintLevel(linsolver_print);
-      S_dot = new DotProfiler(*x.FESpace(), pa ? tmop_integ : nullptr);
-      minres->SetInnerProduct(S_dot);
       if (lin_solver == 3 || lin_solver == 4)
       {
          if (pa)
          {
             MFEM_VERIFY(lin_solver != 4, "PA l1-Jacobi is not implemented");
-            auto js = new OperatorJacobiSmoother;
+            auto js = new ProfiledJacobi;
             js->SetPositiveDiagonal(true);
             S_prec = js;
          }
@@ -1267,6 +1338,9 @@ int main(int argc, char *argv[])
          }
          minres->SetPreconditioner(*S_prec);
       }
+      S_dot = new DotProfiler(*x.FESpace(), pa ? tmop_integ : nullptr,
+                              dynamic_cast<ProfiledJacobi *>(S_prec));
+      minres->SetInnerProduct(S_dot);
       S = minres;
    }
 
@@ -1384,8 +1458,11 @@ int main(int argc, char *argv[])
          const Vector &sens_alpha = S_dot->GetSensitivityAlpha();
          GridFunction sens_alpha_gf(&L0FESpace,
                                     const_cast<Vector&>(sens_alpha));
+         const Vector &sens_beta = S_dot->GetSensitivityBeta();
+         GridFunction sens_beta_gf(&L0FESpace,
+                                   const_cast<Vector&>(sens_beta));
          socketstream vis_sens_mult, vis_sens_gmult, vis_sens_dot,
-                      vis_sens_alpha;
+                      vis_sens_alpha, vis_sens_beta;
          common::VisualizeField(vis_sens_mult, vishost, visport,
                                 sens_mult_gf,
                                 "Mult Precision Sensitivity",
@@ -1404,6 +1481,11 @@ int main(int argc, char *argv[])
          common::VisualizeField(vis_sens_alpha, vishost, visport,
                                 sens_alpha_gf,
                                 "Dot alpha Precision Sensitivity",
+                                Wx, Wy, Ww, Wh, "jRmclLA");
+         Wx += Ww;
+         common::VisualizeField(vis_sens_beta, vishost, visport,
+                                sens_beta_gf,
+                                "Dot beta Precision Sensitivity",
                                 Wx, Wy, Ww, Wh, "jRmclLA");
       }
    }

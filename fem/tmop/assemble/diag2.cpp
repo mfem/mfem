@@ -172,8 +172,24 @@ void TMOP_Integrator::AssembleDiagonalPA_2D(Vector &diagonal) const
    const auto G = Reshape(PA.maps->G.Read(), q, d);
    const auto J = Reshape(PA.Jtr.Read(), 2, 2, q, q, NE);
    const auto H = Reshape(PA.H.Read(), 2, 2, 2, 2, q, q, NE);
-   auto D = Reshape(diagonal.ReadWrite(), d, d, 2, NE);
 
+   if (PA.prof_grad_diag.Enabled() && PA.H_f.Size() == PA.H.Size())
+   {
+      // Diagonal with the double and the float H, into zeroed E-vectors.
+      Vector dd(diagonal.Size()), df(diagonal.Size());
+      dd.UseDevice(true); df.UseDevice(true);
+      dd = 0.0; df = 0.0;
+      const auto Hf = Reshape(PA.H_f.Read(), 2, 2, 2, 2, q, q, NE);
+      auto Dd = Reshape(dd.ReadWrite(), d, d, 2, NE);
+      auto Df = Reshape(df.ReadWrite(), d, d, 2, NE);
+      TMOPAssembleDiag2D::Run(d, q, NE, B, G, J, H, Dd, d, q);
+      TMOPAssembleDiag2D::Run(d, q, NE, B, G, J, Hf, Df, d, q);
+      PA.prof_grad_diag.Profile(dd, dd, df);
+      diagonal += dd;
+      return;
+   }
+
+   auto D = Reshape(diagonal.ReadWrite(), d, d, 2, NE);
    TMOPAssembleDiag2D::Run(d, q, NE, B, G, J, H, D, d, q);
 }
 
