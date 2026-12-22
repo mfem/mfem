@@ -13,6 +13,7 @@
 using namespace mfem;
 
 #include "unit_tests.hpp"
+#include <array>
 #include <cstdio>
 #include <iomanip>
 #include <limits>
@@ -649,4 +650,91 @@ TEST_CASE("NURBS NC-patch large meshes", "[MFEMData][NURBS]")
 
    mesh.NURBSUniformRefinement();
    REQUIRE(mesh.GetNE() == ne * std::pow(2, dim));
+}
+
+TEST_CASE("NURBS finite element SetOrder", "[NURBS]")
+{
+   // Knot vectors with a single element on [0,1] and different degrees.
+   const KnotVector kv1(1), kv2(2), kv3(3);
+   const int ijk[3] = {0, 0, 0};
+   IntegrationPoint ip;
+   ip.Set3(0.3, 0.6, 0.8);
+
+   SECTION("Anisotropic 3D element")
+   {
+      NURBS3DFiniteElement fe(1, 2, 3);
+      REQUIRE(fe.KnotVectors().Size() == 3);
+
+      fe.KnotVectors()[0] = &kv1;
+      fe.KnotVectors()[1] = &kv2;
+      fe.KnotVectors()[2] = &kv3;
+      fe.SetOrder();
+      REQUIRE(fe.GetDof() == 2*3*4);
+      REQUIRE(fe.GetOrder() == 3);
+
+      fe.SetIJK(ijk);
+      fe.Weights() = 1.0;
+      Vector shape(fe.GetDof());
+      fe.CalcShape(ip, shape);
+      REQUIRE(shape.Sum() == MFEM_Approx(1.0));
+   }
+
+   SECTION("2D H(div) and H(curl) elements with unequal degrees")
+   {
+      NURBS_HDiv2DFiniteElement hdiv(1);
+      NURBS_HCurl2DFiniteElement hcurl(1);
+      const std::array<std::pair<const FiniteElement*, NURBSFiniteElement*>, 2>
+      elements = {{ {&hdiv, &hdiv}, {&hcurl, &hcurl} }};
+
+      for (const auto &el : elements)
+      {
+         const FiniteElement &fe = *el.first;
+         const NURBSFiniteElement &nurbs_fe = *el.second;
+
+         nurbs_fe.KnotVectors()[0] = &kv3;
+         nurbs_fe.KnotVectors()[1] = &kv1;
+         nurbs_fe.SetOrder();
+         // Shape functions of degrees (3+1,1) and (3,1+1) for the components.
+         REQUIRE(fe.GetDof() == 5*2 + 4*3);
+
+         // Each component of the shape functions is a partition of unity.
+         nurbs_fe.SetIJK(ijk);
+         DenseMatrix vshape(fe.GetDof(), 2);
+         fe.CalcVShape(ip, vshape);
+         for (int d = 0; d < 2; d++)
+         {
+            Vector column;
+            vshape.GetColumnReference(d, column);
+            REQUIRE(column.Sum() == MFEM_Approx(1.0));
+         }
+      }
+   }
+
+   SECTION("Scratch shape after raising the order")
+   {
+      // CalcPhysDShape uses the scratch vshape of the element, which must grow
+      // with the number of dofs.
+      NURBS2DFiniteElement fe(1);
+      fe.KnotVectors()[0] = &kv3;
+      fe.KnotVectors()[1] = &kv3;
+      fe.SetOrder();
+      REQUIRE(fe.GetDof() == 4*4);
+
+      fe.SetIJK(ijk);
+      fe.Weights() = 1.0;
+
+      // A square of size 2, so that the physical gradient is half the
+      // reference gradient.
+      Mesh mesh = Mesh::MakeCartesian2D(1, 1, Element::QUADRILATERAL, false,
+                                        2.0, 2.0);
+      ElementTransformation &T = *mesh.GetElementTransformation(0);
+      T.SetIntPoint(&ip);
+
+      DenseMatrix dshape(fe.GetDof(), 2), phys_dshape(fe.GetDof(), 2);
+      fe.CalcDShape(ip, dshape);
+      fe.CalcPhysDShape(T, phys_dshape);
+      phys_dshape *= 2.0;
+      phys_dshape -= dshape;
+      REQUIRE(phys_dshape.MaxMaxNorm() == MFEM_Approx(0.0));
+   }
 }
