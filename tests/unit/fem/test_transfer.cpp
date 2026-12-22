@@ -725,6 +725,14 @@ void TestGenericTransfer(Mesh *mesh, int order, int lor)
    lor_gf2 -= lor_gf;
    REQUIRE(lor_gf2.Normlinf() == MFEM_Approx(0.0));
 
+   // The backward operator is only supported on the same mesh
+   REQUIRE_FALSE(transfer.SupportsBackwardsOperator());
+   GenericGridTransfer same_mesh_transfer(nurbs_fes, h1_fes);
+   REQUIRE(same_mesh_transfer.SupportsBackwardsOperator());
+   GridFunction nurbs_gf2(&nurbs_fes);
+   same_mesh_transfer.BackwardOperator().Mult(h1_gf, nurbs_gf2);
+   REQUIRE(nurbs_gf2.ComputeL2Error(cf) == MFEM_Approx(0.0, 1e-10, 1e-10));
+
    // Transfer H1 gridfunction to NURBS gridfunction on the same mesh
    OperatorHandle h1_to_nurbs;
    nurbs_fes.GetTransferOperator(h1_fes, h1_to_nurbs);

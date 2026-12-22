@@ -139,7 +139,12 @@ public:
 
    const Operator &ForwardOperator() override;
 
+   /** @brief Return the backward operator, which requires that both spaces use
+       the same mesh, see SupportsBackwardsOperator(). */
    const Operator &BackwardOperator() override;
+
+   /// Return true if both spaces use the same mesh.
+   bool SupportsBackwardsOperator() const override;
 };
 
 

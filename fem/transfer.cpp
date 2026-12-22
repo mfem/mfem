@@ -149,11 +149,18 @@ const Operator &GenericGridTransfer::ForwardOperator()
 
 const Operator &GenericGridTransfer::BackwardOperator()
 {
+   MFEM_VERIFY(SupportsBackwardsOperator(), "the backward operator requires "
+               "both FiniteElementSpaces to use the same mesh");
    if (B.Ptr() == nullptr)
    {
       B.Reset(new GenericTransferOperator(ran_fes, dom_fes));
    }
    return *B.Ptr();
+}
+
+bool GenericGridTransfer::SupportsBackwardsOperator() const
+{
+   return dom_fes.GetMesh() == ran_fes.GetMesh();
 }
 
 InterpolationGridTransfer::~InterpolationGridTransfer()
