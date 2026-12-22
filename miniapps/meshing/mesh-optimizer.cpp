@@ -142,6 +142,78 @@ public:
    using TMOPNewtonSolver::Norm;
 };
 
+// Effect of the float vs double Mult TMOP kernel on the Newton residual norm.
+// The residual is r = R^T y_E (essential dofs zeroed), so a float kernel
+// changes it by dr = R^T (y_d - y_f)_E (essential dofs zeroed). Per element,
+// to first order: delta |r|^2_e = 2 (R r)_e . (y_d - y_f)_e.
+// Also reported: the exact relative change of |r| and the floor |dr|/|r_0|,
+// i.e., the lowest relative tolerance reachable with a float Mult kernel.
+class NormProfiler
+{
+   const Operator *R; // element restriction (lexicographic)
+   const Array<int> &ess_tdofs;
+   Vector sens, re, dr, rf;
+   real_t max_rel = 0., max_floor = 0.;
+   int n = 0;
+
+public:
+   NormProfiler(const FiniteElementSpace &fes, const Array<int> &ess)
+      : R(fes.GetElementRestriction(ElementDofOrdering::LEXICOGRAPHIC)),
+        ess_tdofs(ess), sens(fes.GetNE()), re(R->Height())
+   { sens = 0.; }
+
+   // To be called right after the Mult that computed the residual r.
+   void Profile(const TMOP_Integrator &ti, const Vector &r, real_t norm0)
+   {
+      const Vector &diff = ti.GetPrecisionDiff_Mult();
+      if (diff.Size() != re.Size()) { return; }
+      const real_t rr = r * r;
+      if (rr == 0.) { return; }
+
+      // Per-element first-order change of |r|^2.
+      const int ne = sens.Size(), esz = re.Size() / ne;
+      R->Mult(r, re);
+      const real_t *red = re.HostRead(), *df = diff.HostRead();
+      for (int e = 0; e < ne; e++)
+      {
+         real_t d = 0.;
+         for (int i = e*esz; i < (e+1)*esz; i++) { d += 2. * red[i] * df[i]; }
+         sens[e] = std::max(sens[e], ne * abs(d / rr));
+      }
+
+      // Exact change of the residual: r_f = r - dr.
+      dr.SetSize(r.Size());
+      R->MultTranspose(diff, dr);
+      dr.SetSubVector(ess_tdofs, 0.0);
+      rf.SetSize(r.Size());
+      subtract(r, dr, rf);
+      const real_t nr = sqrt(rr);
+      max_rel = std::max(max_rel, abs(rf.Norml2() - nr) / nr);
+      max_floor = std::max(max_floor, dr.Norml2() / norm0);
+      n++;
+   }
+
+   const Vector &GetSensitivity() const { return sens; }
+
+   void Reset() { sens = 0.; max_rel = max_floor = 0.; n = 0; }
+
+   void Report() const
+   {
+      int e_max = 0, e_min = 0;
+      for (int e = 0; e < sens.Size(); e++)
+      {
+         if (sens(e) > sens(e_max)) { e_max = e; }
+         if (sens(e) < sens(e_min)) { e_min = e; }
+      }
+      cout << "Newton norm sensitivity: "
+           << "max " << sens(e_max) << " (element " << e_max << "), "
+           << "min " << sens(e_min) << " (element " << e_min << "), "
+           << "max rel. change " << max_rel << ", "
+           << "max |dr|/|r_0| " << max_floor
+           << " (" << n << " norms)" << endl;
+   }
+};
+
 // Jacobi smoother that records the vectors of its last application, so that
 // DotProfiler can identify the preconditioned dot products of MINRES.
 class ProfiledJacobi : public OperatorJacobiSmoother
@@ -1407,35 +1479,39 @@ int main(int argc, char *argv[])
    // one Newton iteration. The GLVis windows are updated in each iteration.
    L2_FECollection L0FEC(0, dim);
    FiniteElementSpace L0FESpace(mesh, &L0FEC);
-   socketstream vis_sens[6];
+   socketstream vis_sens[7];
+   NormProfiler solver_norm(*fespace, a.GetEssentialTrueDofs());
    auto ReportSensitivities = [&](int it)
    {
       cout << "Precision sensitivities in Newton iteration " << it << ":\n";
       tmop_integ->ReportPrecisionProfiling();
       if (S_dot) { S_dot->Report(); }
+      solver_norm.Report();
       if (!visualization) { return; }
 
       MFEM_VERIFY(S_dot, "Dot profiling requires MINRES (-ls 2/3).");
-      const Vector *sens[6] =
+      const Vector *sens[7] =
       {
          &tmop_integ->GetPrecisionSensitivity_Mult(),
          &tmop_integ->GetPrecisionSensitivity_GradMult(),
          &tmop_integ->GetPrecisionSensitivity_GradAssemble(),
          &S_dot->GetSensitivity(),
          &S_dot->GetSensitivityAlpha(),
-         &S_dot->GetSensitivityBeta()
+         &S_dot->GetSensitivityBeta(),
+         &solver_norm.GetSensitivity()
       };
-      const char *titles[6] =
+      const char *titles[7] =
       {
          "Mult Precision Sensitivity",
          "GradMult Precision Sensitivity",
          "GradAssemble Precision Sensitivity",
          "Dot Nominal Sensitivity",
          "Dot alpha Precision Sensitivity",
-         "Dot beta Precision Sensitivity"
+         "Dot beta Precision Sensitivity",
+         "Newton norm Precision Sensitivity"
       };
       const int Ww = 300, Wh = 300, Wy = 2*Wh; // window size and position
-      for (int i = 0; i < 6; i++)
+      for (int i = 0; i < 7; i++)
       {
          // Piecewise-constant field of the element precision sensitivities.
          GridFunction gf(&L0FESpace, const_cast<real_t*>(sens[i]->HostRead()));
@@ -1472,6 +1548,12 @@ int main(int argc, char *argv[])
       solver.oper->Mult(dx, r);
       real_t norm = solver.Norm(r);
       const real_t norm0 = norm;
+      if (prec_prof)
+      {
+         solver_norm.Profile(*tmop_integ, r, norm0);
+         cout << "Precision sensitivities of the initial residual:\n";
+         solver_norm.Report();
+      }
       const real_t norm_goal = std::max(solver.rel_tol*norm, solver.abs_tol);
       solver.prec->iterative_mode = false;
 
@@ -1496,6 +1578,7 @@ int main(int argc, char *argv[])
          {
             tmop_integ->EnablePrecisionProfiling(true);
             if (S_dot) { S_dot->Reset(); }
+            solver_norm.Reset();
          }
 
          solver.prec->SetOperator(solver.oper->GetGradient(dx));
@@ -1518,6 +1601,7 @@ int main(int argc, char *argv[])
          solver.oper->Mult(dx, r);
          norm = solver.Norm(r);
 
+         if (prec_prof) { solver_norm.Profile(*tmop_integ, r, norm0); }
          if (prec_prof) { ReportSensitivities(it); }
       }
 

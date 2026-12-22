@@ -2655,6 +2655,9 @@ public:
    // profiled AddMultGradPA call.
    const Vector &GetPrecisionInput_GradMult() const
    { return PA.prof_grad_mult.GetLastInput(); }
+   // Element differences (double - float) of the last profiled AddMultPA call.
+   const Vector &GetPrecisionDiff_Mult() const
+   { return PA.prof_mult.GetLastDiff(); }
    const Vector &GetPrecisionDiff_GradMult() const
    { return PA.prof_grad_mult.GetLastDiff(); }
 
