@@ -144,7 +144,7 @@ void NURBS2DFiniteElement::SetOrder() const
    vshape.SetSize(dof, dim);
 #endif
    u.SetSize(dof);
-   du.SetSize(dof);
+   du.SetSize(dof, dim);
    weights.SetSize(dof);
 }
 
@@ -341,7 +341,7 @@ void NURBS3DFiniteElement::SetOrder() const
    vshape.SetSize(dof, dim);
 #endif
    u.SetSize(dof);
-   du.SetSize(dof);
+   du.SetSize(dof, dim);
    weights.SetSize(dof);
 }
 
@@ -621,7 +621,7 @@ void NURBS_HDiv2DFiniteElement::SetOrder() const
    vshape.SetSize(dof, dim);
 #endif
    u.SetSize(dof);
-   du.SetSize(dof);
+   du.SetSize(dof, dim);
    weights.SetSize(dof);
 }
 
@@ -813,7 +813,7 @@ void NURBS_HDiv3DFiniteElement::SetOrder() const
    vshape.SetSize(dof, dim);
 #endif
    u.SetSize(dof);
-   du.SetSize(dof);
+   du.SetSize(dof, dim);
    weights.SetSize(dof);
 }
 
@@ -1099,7 +1099,7 @@ void NURBS_HCurl2DFiniteElement::SetOrder() const
    vshape.SetSize(dof, dim);
 #endif
    u.SetSize(dof);
-   du.SetSize(dof);
+   du.SetSize(dof, dim);
    weights.SetSize(dof);
 }
 
@@ -1288,7 +1288,7 @@ void NURBS_HCurl3DFiniteElement::SetOrder() const
    vshape.SetSize(dof, dim);
 #endif
    u.SetSize(dof);
-   du.SetSize(dof);
+   du.SetSize(dof, dim);
    weights.SetSize(dof);
 }
 
