@@ -294,6 +294,14 @@ public:
    const Vector& GetSensitivityAlpha() const { return sens_alpha; }
    const Vector& GetSensitivityBeta() const { return sens_beta; }
 
+   // Resets the collected sensitivities and statistics.
+   void Reset()
+   {
+      sens = 0.; sens_alpha = 0.; sens_beta = 0.;
+      max_rel_alpha = max_rel_beta = 0.;
+      n_alpha = n_beta = 0;
+   }
+
    void Report() const
    {
       int e_max = 0, e_min = 0;
@@ -1395,6 +1403,47 @@ int main(int argc, char *argv[])
    if (verbosity_level > 0) { newton_print.Errors().Warnings().Iterations(); }
    else                     { newton_print.Errors().Warnings(); }
    solver.SetPrintLevel(newton_print);
+   // Reporting and visualization of the precision sensitivities collected in
+   // one Newton iteration. The GLVis windows are updated in each iteration.
+   L2_FECollection L0FEC(0, dim);
+   FiniteElementSpace L0FESpace(mesh, &L0FEC);
+   socketstream vis_sens[6];
+   auto ReportSensitivities = [&](int it)
+   {
+      cout << "Precision sensitivities in Newton iteration " << it << ":\n";
+      tmop_integ->ReportPrecisionProfiling();
+      if (S_dot) { S_dot->Report(); }
+      if (!visualization) { return; }
+
+      MFEM_VERIFY(S_dot, "Dot profiling requires MINRES (-ls 2/3).");
+      const Vector *sens[6] =
+      {
+         &tmop_integ->GetPrecisionSensitivity_Mult(),
+         &tmop_integ->GetPrecisionSensitivity_GradMult(),
+         &tmop_integ->GetPrecisionSensitivity_GradAssemble(),
+         &S_dot->GetSensitivity(),
+         &S_dot->GetSensitivityAlpha(),
+         &S_dot->GetSensitivityBeta()
+      };
+      const char *titles[6] =
+      {
+         "Mult Precision Sensitivity",
+         "GradMult Precision Sensitivity",
+         "GradAssemble Precision Sensitivity",
+         "Dot Nominal Sensitivity",
+         "Dot alpha Precision Sensitivity",
+         "Dot beta Precision Sensitivity"
+      };
+      const int Ww = 300, Wh = 300, Wy = 2*Wh; // window size and position
+      for (int i = 0; i < 6; i++)
+      {
+         // Piecewise-constant field of the element precision sensitivities.
+         GridFunction gf(&L0FESpace, const_cast<real_t*>(sens[i]->HostRead()));
+         common::VisualizeField(vis_sens[i], "localhost", 19916, gf, titles[i],
+                                i*Ww, Wy, Ww, Wh, "jRmclLA");
+      }
+   };
+
    // Newton solve for the displacement dx, x = x_0 + dx (inlined bodies of
    // TMOPHRSolver::Mult(), TMOPNewtonSolver::Mult() and NewtonSolver::Mult()
    // for the supported setup below).
@@ -1442,6 +1491,13 @@ int main(int argc, char *argv[])
          if (norm <= norm_goal) { converged = true; break; }
          if (it >= solver.max_iter) { break; }
 
+         // Collect the sensitivities over this iteration only.
+         if (prec_prof)
+         {
+            tmop_integ->EnablePrecisionProfiling(true);
+            if (S_dot) { S_dot->Reset(); }
+         }
+
          solver.prec->SetOperator(solver.oper->GetGradient(dx));
          if (solver.lin_rtol_type)
          {
@@ -1461,6 +1517,8 @@ int main(int argc, char *argv[])
          solver.ProcessNewState(dx);
          solver.oper->Mult(dx, r);
          norm = solver.Norm(r);
+
+         if (prec_prof) { ReportSensitivities(it); }
       }
 
       if (!converged && solver.print_options.warnings)
@@ -1515,68 +1573,6 @@ int main(int argc, char *argv[])
         << " + extra terms: " << fin_energy - fin_metric_energy << endl;
    cout << "The strain energy decreased by: "
         << (init_energy - fin_energy) * 100.0 / init_energy << " %." << endl;
-
-   if (prec_prof)
-   {
-      tmop_integ->ReportPrecisionProfiling();
-      if (S_dot) { S_dot->Report(); }
-      if (visualization)
-      {
-         char vishost[] = "localhost";
-         int  visport   = 19916;
-         int Ww = 300, Wh = 300; // window size
-         int Wx = 0, Wy = 2*Wh;
-         // Piecewise-constant fields of the element precision sensitivities
-         L2_FECollection L0FEC(0, dim);
-         FiniteElementSpace L0FESpace(mesh, &L0FEC);
-         const Vector &sens_mult = tmop_integ->GetPrecisionSensitivity_Mult();
-         GridFunction sens_mult_gf(&L0FESpace, const_cast<Vector&>(sens_mult));
-         const Vector &sens_gmult = tmop_integ->GetPrecisionSensitivity_GradMult();
-         GridFunction sens_gmult_gf(&L0FESpace, const_cast<Vector&>(sens_gmult));
-         const Vector &sens_gasm = tmop_integ->GetPrecisionSensitivity_GradAssemble();
-         GridFunction sens_gasm_gf(&L0FESpace, const_cast<Vector&>(sens_gasm));
-         MFEM_VERIFY(S_dot, "Dot profiling requires MINRES (-ls 2/3).");
-         const Vector &sens_dot = S_dot->GetSensitivity();
-         GridFunction sens_dot_gf(&L0FESpace, const_cast<Vector&>(sens_dot));
-         const Vector &sens_alpha = S_dot->GetSensitivityAlpha();
-         GridFunction sens_alpha_gf(&L0FESpace,
-                                    const_cast<Vector&>(sens_alpha));
-         const Vector &sens_beta = S_dot->GetSensitivityBeta();
-         GridFunction sens_beta_gf(&L0FESpace,
-                                   const_cast<Vector&>(sens_beta));
-         socketstream vis_sens_mult, vis_sens_gmult, vis_sens_gasm, vis_sens_dot,
-                      vis_sens_alpha, vis_sens_beta;
-         common::VisualizeField(vis_sens_mult, vishost, visport,
-                                sens_mult_gf,
-                                "Mult Precision Sensitivity",
-                                Wx, Wy, Ww, Wh, "jRmclLA");
-         Wx += Ww;
-         common::VisualizeField(vis_sens_gmult, vishost, visport,
-                                sens_gmult_gf,
-                                "GradMult Precision Sensitivity",
-                                Wx, Wy, Ww, Wh, "jRmclLA");
-         Wx += Ww;
-         common::VisualizeField(vis_sens_gasm, vishost, visport,
-                                sens_gasm_gf,
-                                "GradAssemble Precision Sensitivity",
-                                Wx, Wy, Ww, Wh, "jRmclLA");
-         Wx += Ww;
-         common::VisualizeField(vis_sens_dot, vishost, visport,
-                                sens_dot_gf,
-                                "Dot Nominal Sensitivity",
-                                Wx, Wy, Ww, Wh, "jRmclLA");
-         Wx += Ww;
-         common::VisualizeField(vis_sens_alpha, vishost, visport,
-                                sens_alpha_gf,
-                                "Dot alpha Precision Sensitivity",
-                                Wx, Wy, Ww, Wh, "jRmclLA");
-         Wx += Ww;
-         common::VisualizeField(vis_sens_beta, vishost, visport,
-                                sens_beta_gf,
-                                "Dot beta Precision Sensitivity",
-                                Wx, Wy, Ww, Wh, "jRmclLA");
-      }
-   }
 
    // Visualize the final mesh and metric values.
    if (visualization)
