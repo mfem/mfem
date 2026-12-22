@@ -482,11 +482,6 @@ private:
    Coefficient *F;
    Vector shape, nor;
 
-   /// Default integration rule for the boundary element @a el, used by both
-   /// AssembleRHSElementVect() and AssembleDevice() so that they agree.
-   static const IntegrationRule &GetDefaultRule(const FiniteElement &el)
-   { return IntRules.Get(el.GetGeomType(), el.GetOrder() + 1); }
-
 public:
    VectorBoundaryFluxLFIntegrator(Coefficient &f, real_t s = 1.0,
                                   const IntegrationRule *ir = NULL)

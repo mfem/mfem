@@ -275,8 +275,10 @@ void VectorBoundaryFluxLFIntegrator::AssembleDevice(
                "The vector dimension of the space must equal the mesh "
                "dimension.");
    const FiniteElement &fe = *fes.GetTypicalBE();
+   const Geometry::Type gtype = fe.GetGeomType();
    // Same default integration rule as AssembleRHSElementVect
-   const IntegrationRule &ir = IntRule ? *IntRule : GetDefaultRule(fe);
+   const IntegrationRule &ir =
+      IntRule ? *IntRule : IntRules.Get(gtype, fe.GetOrder() + 1);
 
    FaceQuadratureSpace qs(mesh, ir, FaceType::Boundary);
    CoefficientVector coeff(*F, qs, CoefficientStorage::COMPRESSED);

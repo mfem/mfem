@@ -627,7 +627,7 @@ void VectorBoundaryFluxLFIntegrator::AssembleRHSElementVect(
    const IntegrationRule *ir = IntRule;
    if (ir == NULL)
    {
-      ir = &GetDefaultRule(el);
+      ir = &IntRules.Get(el.GetGeomType(), el.GetOrder() + 1);
    }
 
    elvect = 0.0;

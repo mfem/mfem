@@ -155,6 +155,11 @@ struct LinearFormExtTest
       {
          lfi_dev = new VectorBoundaryFluxLFIntegrator(fn_coeff, -0.5);
          lfi_std = new VectorBoundaryFluxLFIntegrator(fn_coeff, -0.5);
+         // Use the same boundary integration rule in both assemblies.
+         const IntegrationRule &ir_bdr =
+            IntRules.Get(vfes.GetTypicalBE()->GetGeomType(), q);
+         lfi_dev->SetIntRule(&ir_bdr);
+         lfi_std->SetIntRule(&ir_bdr);
       }
       else { REQUIRE(false); }
 
@@ -468,7 +473,10 @@ TEST_CASE("Fast Vector Boundary Flux LinearForm Empty Rank", "[Parallel][GPU]")
 
    ConstantCoefficient one(1.0);
    ParLinearForm b(&fes);
-   b.AddBoundaryIntegrator(new VectorBoundaryFluxLFIntegrator(one, -0.5));
+   // Set the boundary integration rule explicitly.
+   const IntegrationRule &ir_bdr = IntRules.Get(Geometry::SEGMENT, 2);
+   b.AddBoundaryIntegrator(
+      new VectorBoundaryFluxLFIntegrator(one, -0.5, &ir_bdr));
    b.UseFastAssembly(true);
    b.Assemble();
 
@@ -543,9 +551,11 @@ TEST_CASE("Fast Boundary LinearForm GridFunction Coefficient Empty Rank",
    }
    SECTION("VectorBoundaryFluxLFIntegrator")
    {
+      // Use the same boundary integration rule in both assemblies.
+      const IntegrationRule &ir_bdr = IntRules.Get(Geometry::SEGMENT, 2);
       check(vfes, [&]()
       {
-         return new VectorBoundaryFluxLFIntegrator(gf_coeff, -0.5);
+         return new VectorBoundaryFluxLFIntegrator(gf_coeff, -0.5, &ir_bdr);
       });
    }
 }
