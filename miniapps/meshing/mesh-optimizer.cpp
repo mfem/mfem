@@ -1449,9 +1449,11 @@ int main(int argc, char *argv[])
          L2_FECollection L0FEC(0, dim);
          FiniteElementSpace L0FESpace(mesh, &L0FEC);
          const Vector &sens_mult = tmop_integ->GetPrecisionSensitivity_Mult();
-         const Vector &sens_gmult = tmop_integ->GetPrecisionSensitivity_GradMult();
          GridFunction sens_mult_gf(&L0FESpace, const_cast<Vector&>(sens_mult));
+         const Vector &sens_gmult = tmop_integ->GetPrecisionSensitivity_GradMult();
          GridFunction sens_gmult_gf(&L0FESpace, const_cast<Vector&>(sens_gmult));
+         const Vector &sens_gasm = tmop_integ->GetPrecisionSensitivity_GradAssemble();
+         GridFunction sens_gasm_gf(&L0FESpace, const_cast<Vector&>(sens_gasm));
          MFEM_VERIFY(S_dot, "Dot profiling requires MINRES (-ls 2/3).");
          const Vector &sens_dot = S_dot->GetSensitivity();
          GridFunction sens_dot_gf(&L0FESpace, const_cast<Vector&>(sens_dot));
@@ -1461,7 +1463,7 @@ int main(int argc, char *argv[])
          const Vector &sens_beta = S_dot->GetSensitivityBeta();
          GridFunction sens_beta_gf(&L0FESpace,
                                    const_cast<Vector&>(sens_beta));
-         socketstream vis_sens_mult, vis_sens_gmult, vis_sens_dot,
+         socketstream vis_sens_mult, vis_sens_gmult, vis_sens_gasm, vis_sens_dot,
                       vis_sens_alpha, vis_sens_beta;
          common::VisualizeField(vis_sens_mult, vishost, visport,
                                 sens_mult_gf,
@@ -1471,6 +1473,11 @@ int main(int argc, char *argv[])
          common::VisualizeField(vis_sens_gmult, vishost, visport,
                                 sens_gmult_gf,
                                 "GradMult Precision Sensitivity",
+                                Wx, Wy, Ww, Wh, "jRmclLA");
+         Wx += Ww;
+         common::VisualizeField(vis_sens_gasm, vishost, visport,
+                                sens_gasm_gf,
+                                "GradAssemble Precision Sensitivity",
                                 Wx, Wy, Ww, Wh, "jRmclLA");
          Wx += Ww;
          common::VisualizeField(vis_sens_dot, vishost, visport,
