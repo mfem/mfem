@@ -531,7 +531,7 @@ void SurfaceInterpolator::ComputeNURBS(int coordinate,
             (*x[2])[i] = -1.0 + z + s_ij;
          }
 
-         for (int i = 0; i < dim; i++)
+         for (int i = 0; i < 3; i++)
          {
             Vector tmp(*x[i]);
             A_coll_inv->Mult(tmp, *x[i]);
@@ -559,9 +559,9 @@ void SurfaceInterpolator::ComputeNURBS(int coordinate,
             (*x[1])[j] = (*patch)(i,j,k,1);
             (*x[2])[j] = (*patch)(i,j,k,2);
          }
-         for (int j = 0; j < dim; j++)
+         for (int j = 0; j < 3; j++)
          {
-            Vector tmp(*x[j]);
+            Vector tmp( *x[j]);
             A_coll_inv->Mult(tmp, *x[j]);
          }
          for (int j = 0; j < ncp[1]; ++j)
