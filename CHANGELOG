@@ -25,6 +25,12 @@ GPU computing
 - Fixed the Umpire device memory types, which allocated on the device 0 when
   the configured device was another one.
 
+- Added new static member functions Device::DeviceSync and Device::StreamSync,
+  which synchronize the GPU device or stream only when MFEM's CUDA or HIP
+  backend is enabled. As was the case before, the macros MFEM_DEVICE_SYNC and
+  MFEM_STREAM_SYNC synchronize the device or stream, regardless of the active
+  backend.
+
 Discretization improvements
 ---------------------------
 - Fixed H1 transfer in L2ProjectionGridTransfer on non-conforming meshes in
@@ -44,6 +50,9 @@ Discretization improvements
 
 - Added class VectorQuadratureSpace that represents a vector (multi-component)
   version of the scalar (single-component) class QuadratureSpaceBase.
+
+- Fixed the assembly of vector delta coefficients in LinearForm with high order
+  Nedelec spaces.
 
 Meshing improvements
 --------------------
@@ -115,6 +124,13 @@ Miscellaneous
 
 - Removed the SidreDataCollection class from MFEM in favor of the
   MFEMSidreDataCollection class in the Axom library (https://github.com/llnl/axom).
+
+- Fixed the copy constructor of ComplexGridFunction and ParComplexGridFunction.
+  The implicitly generated one shared the real and imaginary part objects with
+  the original, so writing to either object changed both and the destructors
+  deleted the same two GridFunction objects. ParComplexGridFunction also gained
+  the copy assignment operator and the Vector assignment operator that
+  ComplexGridFunction already has.
 
 - Added DenseMatrixStack for storing stacks of dense matrices with
   layer-specific dimensions, including rectangular local operators.
