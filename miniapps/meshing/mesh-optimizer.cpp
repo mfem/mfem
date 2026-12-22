@@ -116,6 +116,9 @@
 #include "../common/mfem-common.hpp"
 #include <fstream>
 #include <iostream>
+#include <algorithm>
+#include <numeric>
+#include <vector>
 #include "mesh-optimizer.hpp"
 
 using namespace mfem;
@@ -150,17 +153,119 @@ public:
 // i.e., the lowest relative tolerance reachable with a float Mult kernel.
 class NormProfiler
 {
-   const Operator *R; // element restriction (lexicographic)
-   const Array<int> &ess_tdofs;
-   Vector sens, re, dr, rf;
-   real_t max_rel = 0., max_floor = 0.;
-   int n = 0;
+   const Operator *R;           // element restriction (lexicographic)
+   const Array<int> &ess_tdofs; // essential dofs, zeroed in the residual
+   Vector sens; // per-element first-order change of |r|^2, relative, max
+   Vector re;   // E-vector R r of the residual
+   Vector dr;   // change of the residual R^T dy (essential dofs zeroed)
+   Vector rf;   // residual with the float kernel, r - dr
+   Vector est;  // per-element bound of the change of |r|^2 (switching)
+   Vector dyF;  // E-vector of dy on the float elements only (switching)
+   Vector flt;  // indicator of the float elements (1) of the last Switch()
+   real_t max_rel = 0.;   // max relative change of |r| with a float kernel
+   real_t max_floor = 0.; // max |dr|/|r_0|, the reachable rel. tolerance
+   real_t dof_mult;           // maximum dof multiplicity
+   real_t sw_frac = 0.;   // max fraction of float elements in Switch()
+   real_t sw_change = 0.; // max relative change of |r| in Switch()
+   // Totals over the whole run (not reset):
+   long long tot_float = 0; // float / all element evaluations
+   int tot_sw = 0;          // number of Switch() calls
 
 public:
    NormProfiler(const FiniteElementSpace &fes, const Array<int> &ess)
       : R(fes.GetElementRestriction(ElementDofOrdering::LEXICOGRAPHIC)),
-        ess_tdofs(ess), sens(fes.GetNE()), re(R->Height())
-   { sens = 0.; }
+        ess_tdofs(ess), sens(fes.GetNE()), re(R->Height()), flt(fes.GetNE())
+   {
+      sens = 0.; flt = 0.;
+      // Calculate maximum dof multiplicity
+      Vector ones(R->Height()), cnt(R->Width());
+      ones = 1.;
+      R->MultTranspose(ones, cnt);
+      dof_mult = cnt.Max();
+   }
+
+   /** @brief Precision switching of the Mult kernel, based on the double
+       residual r (input/output) and the float-double differences of the last
+       profiled Mult. The contributions of the elements in a set F are replaced
+       by the float ones, r <- r - dr_F, with F chosen greedily (smallest
+       estimates first) such that | |r - dr_F| - |r| | <= tol. This uses the
+       rigorous per-element bound of the change of |r|^2:
+         | |r - dr_F|^2 - |r|^2 | <= sum_{e in F} est_e,
+         est_e = 2 |(R r)_e| |dy_e| + m |dy_e|^2,
+       with m the maximum dof multiplicity, and the budget
+         min((|r| + tol)^2 - |r|^2, |r|^2 - (|r| - tol)^2) = 2 |r| tol - tol^2
+       (zero if tol > 2 |r|), which bounds the change in both directions.
+       Returns the fraction of float elements. */
+   real_t Switch(const TMOP_Integrator &ti, Vector &r, real_t tol)
+   {
+      const Vector &diff = ti.GetPrecisionDiff_Mult();
+      if (diff.Size() != re.Size()) { return 0.; }
+      const int ne = sens.Size(), esz = re.Size() / ne;
+      const real_t nr = r.Norml2();
+      const real_t budget = std::max(real_t(0.), 2. * nr * tol - tol * tol);
+
+      // Per-element estimates.
+      R->Mult(r, re);
+      est.SetSize(ne);
+      const real_t *red = re.HostRead(), *df = diff.HostRead();
+      for (int e = 0; e < ne; e++)
+      {
+         real_t rr_e = 0., dd_e = 0.;
+         for (int i = e*esz; i < (e+1)*esz; i++)
+         {
+            rr_e += red[i] * red[i];
+            dd_e += df[i] * df[i];
+         }
+         est(e) = 2. * sqrt(rr_e * dd_e) + dof_mult * dd_e;
+      }
+
+      // Greedy selection of the float elements.
+      std::vector<int> order(ne);
+      std::iota(order.begin(), order.end(), 0);
+      std::sort(order.begin(), order.end(), [&](int i, int j) { return est(i) < est(j); });
+      dyF.SetSize(re.Size());
+      dyF = 0.;
+      flt = 0.;
+      real_t sum = 0.;
+      int nf = 0;
+      for (int e : order)
+      {
+         if (sum + est(e) > budget) { break; }
+         sum += est(e);
+         flt(e) = 1.;
+         nf++;
+         for (int i = e*esz; i < (e+1)*esz; i++) { dyF(i) = df[i]; }
+      }
+
+      // Mixed precision residual: r <- r - R^T dy_F (essential dofs zeroed).
+      dr.SetSize(r.Size());
+      R->MultTranspose(dyF, dr);
+      dr.SetSubVector(ess_tdofs, 0.0);
+      r -= dr;
+
+      const real_t frac = real_t(nf) / ne;
+      sw_frac = std::max(sw_frac, frac);
+      if (nr > 0.) { sw_change = std::max(sw_change, abs(r.Norml2() - nr) / nr); }
+      tot_float += nf; tot_sw++;
+      return frac;
+   }
+
+   // Prints the float vs. double element evaluations averaged over all
+   // Switch() calls of the run.
+   void ReportTotals() const
+   {
+      const int NE = sens.Size();
+      const long long tot_elem = (long long)NE * tot_sw;
+      if (tot_sw == 0) { return; }
+      cout << "Precision switching totals: "
+           << "float els " << real_t(tot_float) / tot_sw
+           << " (" << 100. * tot_float / tot_elem << " %), "
+           << "double els " << real_t(tot_elem - tot_float) / tot_sw
+           << " (" << 100. * (tot_elem - tot_float) / tot_elem << " %)" << endl;
+   }
+
+   // Indicator of the float elements of the last Switch() call.
+   const Vector &GetFloatElements() const { return flt; }
 
    // To be called right after the Mult that computed the residual r.
    void Profile(const TMOP_Integrator &ti, const Vector &r, real_t norm0)
@@ -190,12 +295,15 @@ public:
       const real_t nr = sqrt(rr);
       max_rel = std::max(max_rel, abs(rf.Norml2() - nr) / nr);
       max_floor = std::max(max_floor, dr.Norml2() / norm0);
-      n++;
    }
 
    const Vector &GetSensitivity() const { return sens; }
 
-   void Reset() { sens = 0.; max_rel = max_floor = 0.; n = 0; }
+   void Reset()
+   {
+      sens = 0.;
+      max_rel = max_floor = sw_frac = sw_change = 0.;
+   }
 
    void Report() const
    {
@@ -210,7 +318,12 @@ public:
            << "min " << sens(e_min) << " (element " << e_min << "), "
            << "max rel. change " << max_rel << ", "
            << "max |dr|/|r_0| " << max_floor
-           << " (" << n << " norms)" << endl;
+           << endl;
+      if (tot_sw > 0)
+      {
+         cout << "Newton norm switching: float elements " << 100. * sw_frac
+              << " %, rel. change of |r| " << sw_change << endl;
+      }
    }
 };
 
@@ -445,6 +558,7 @@ int main(int argc, char *argv[])
    int worst_case_type   = 0;
    bool detj_bound       = false;
    bool prec_prof        = false;
+   real_t prec_switch    = 0.0;
 
    // Parse command-line options.
    OptionsParser args(argc, argv);
@@ -609,7 +723,13 @@ int main(int argc, char *argv[])
                   "--no-prec-profile",
                   "Enable precision profiling (compares double and float "
                   "precision results of the PA kernels).");
+   args.AddOption(&prec_switch, "-psw", "--prec-switch",
+                  "Precision switching of the Mult kernel in the Newton\n\t"
+                  "residual (0 = off, implies -pp): the float element results\n\t"
+                  "are used where |r| changes by at most\n\t"
+                  "theta * max(|r|, Newton goal), theta = this value.");
    args.Parse();
+   if (prec_switch > 0.) { prec_prof = true; }
    if (!args.Good())
    {
       args.PrintUsage(cout);
@@ -1479,7 +1599,7 @@ int main(int argc, char *argv[])
    // one Newton iteration. The GLVis windows are updated in each iteration.
    L2_FECollection L0FEC(0, dim);
    FiniteElementSpace L0FESpace(mesh, &L0FEC);
-   socketstream vis_sens[7];
+   socketstream vis_sens[8];
    NormProfiler solver_norm(*fespace, a.GetEssentialTrueDofs());
    auto ReportSensitivities = [&](int it)
    {
@@ -1490,7 +1610,7 @@ int main(int argc, char *argv[])
       if (!visualization) { return; }
 
       MFEM_VERIFY(S_dot, "Dot profiling requires MINRES (-ls 2/3).");
-      const Vector *sens[7] =
+      const Vector *sens[8] =
       {
          &tmop_integ->GetPrecisionSensitivity_Mult(),
          &tmop_integ->GetPrecisionSensitivity_GradMult(),
@@ -1498,9 +1618,10 @@ int main(int argc, char *argv[])
          &S_dot->GetSensitivity(),
          &S_dot->GetSensitivityAlpha(),
          &S_dot->GetSensitivityBeta(),
-         &solver_norm.GetSensitivity()
+         &solver_norm.GetSensitivity(),
+         &solver_norm.GetFloatElements()
       };
-      const char *titles[7] =
+      const char *titles[8] =
       {
          "Mult Precision Sensitivity",
          "GradMult Precision Sensitivity",
@@ -1508,15 +1629,20 @@ int main(int argc, char *argv[])
          "Dot Nominal Sensitivity",
          "Dot alpha Precision Sensitivity",
          "Dot beta Precision Sensitivity",
-         "Newton norm Precision Sensitivity"
+         "Newton norm Precision Sensitivity",
+         "Newton float elements"
       };
-      const int Ww = 300, Wh = 300, Wy = 2*Wh; // window size and position
-      for (int i = 0; i < 7; i++)
+      const int Ww = 300, Wh = 300; // window size
+      int Wx = 0, Wy = 2*Wh; // window position
+      for (int i = 0; i < 8; i++)
       {
          // Piecewise-constant field of the element precision sensitivities.
          GridFunction gf(&L0FESpace, const_cast<real_t*>(sens[i]->HostRead()));
          common::VisualizeField(vis_sens[i], "localhost", 19916, gf, titles[i],
-                                i*Ww, Wy, Ww, Wh, "jRmclLA");
+                                Wx, Wy, Ww, Wh, "jRmclLA");
+         Wx += Ww;
+         // Wrap after 6 windows per row
+         if ((i+1) % 6 == 0) { Wx = 0; Wy += Wh; }
       }
    };
 
@@ -1555,6 +1681,18 @@ int main(int argc, char *argv[])
          solver_norm.Report();
       }
       const real_t norm_goal = std::max(solver.rel_tol*norm, solver.abs_tol);
+      auto SwitchPrecision = [&]()
+      {
+         if (prec_switch <= 0.) { return; }
+         const real_t tol = prec_switch * std::max(norm, norm_goal);
+         const real_t frac = solver_norm.Switch(*tmop_integ, r, tol);
+         const real_t norm_d = norm;
+         norm = solver.Norm(r);
+         cout << "Precision switching: float elements " << 100. * frac
+              << " %, |r| " << norm_d << " (double) --> " << norm
+              << " (mixed)\n";
+      };
+      SwitchPrecision();
       solver.prec->iterative_mode = false;
 
       bool converged = false;
@@ -1602,6 +1740,7 @@ int main(int argc, char *argv[])
          norm = solver.Norm(r);
 
          if (prec_prof) { solver_norm.Profile(*tmop_integ, r, norm0); }
+         SwitchPrecision();
          if (prec_prof) { ReportSensitivities(it); }
       }
 
@@ -1612,6 +1751,8 @@ int main(int argc, char *argv[])
                    << ",  ||r||/||r_0|| = " << norm/norm0 << '\n'
                    << "Newton: No convergence!\n";
       }
+
+      solver_norm.ReportTotals();
 
       // Final mesh positions.
       x += dx;
