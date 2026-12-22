@@ -159,8 +159,15 @@ public:
    void GetGreville(Vector &xi) const;
 
    /** Gives the knot location where the @a i shape function is maximum.
-       Reverts to the Greville point if knot is repeated @a Order +1 times.
+       These points are called Botella points here, after their use as
+       collocation points by Botella. Reverts to the Greville point if the
+       knot is repeated @a Order times, where the maximum is at that knot.
        For background see:
+
+       Olivier Botella.
+       "A velocity-pressure Navier-Stokes solver using a B-spline collocation
+       method." Center for Turbulence Research, Annual Research Briefs (1999):
+       403-412.
 
        Olivier Botella and Karim Shariff.
        "B-spline methods in fluid dynamics."
@@ -221,7 +228,6 @@ public:
        space. The function gives the knot span @a ks, the coordinate in the
        knot span @a xi, and the coordinate of the maximum in parameter space
        @a u.
-       The main purpose of this function is its use in FindInterpolant.
        Use GetBotella instead for each shape function separately, perhaps in
        conjunction with GetSpan and GetRefPoint.*/
    MFEM_DEPRECATED void FindMaxima(Array<int> &ks, Vector &xi, Vector &u) const;
@@ -231,19 +237,21 @@ public:
        vectors with spatial coordinates. The control points of the interpolated
        curve are returned in @a x in the same form.
        Use GetInterpolant instead. For the knot location one can use either
-       GetBotella, GetDemko or GetGreville. FindInterpolant uses the Botella
-       points, however, the Demko points might be more appropriate. */
+       GetBotella, GetDemko or GetGreville. FindInterpolant uses the Demko
+       points. The flag @a reuse_inverse is ignored. */
    MFEM_DEPRECATED void FindInterpolant(Array<Vector*> &x, bool reuse_inverse);
 
    /** @brief Global curve interpolation through the points @a x (overwritten)
        at the knot location @a u. The control points of the
        interpolated curve are returned in @a x in the same form.
        For the knot location one can use  for instance GetBotella, GetDemko or
-       GetGreville. The Demko points might be most appropriate.*/
+       GetGreville. The Demko points might be most appropriate.
+       The flag @a reuse_inverse is ignored, use GetInterpolationMatrix or
+       GetInverseInterpolationMatrix to reuse the factorization. */
    MFEM_DEPRECATED void GetInterpolant(Array<Vector*> &x, const Vector &u,
                                        bool reuse_inverse) const;
 
-   /// Different interface to same routine
+   /// Different interface to same routine, @a reuse_inverse is ignored.
    MFEM_DEPRECATED void GetInterpolant(const Vector &x, const Vector &u,
                                        Vector &a, bool reuse_inverse) const;
 
