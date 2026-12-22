@@ -121,6 +121,27 @@
 using namespace mfem;
 using namespace std;
 
+// TMOPNewtonSolver with public access to the protected members used by the
+// Newton iteration inlined in main().
+class TMOPNewtonSolverInl : public TMOPNewtonSolver
+{
+public:
+   using TMOPNewtonSolver::TMOPNewtonSolver;
+   using TMOPNewtonSolver::x_0;
+   using TMOPNewtonSolver::r;
+   using TMOPNewtonSolver::c;
+   using TMOPNewtonSolver::lin_rtol_type;
+   using TMOPNewtonSolver::AdaptiveLinRtolPreSolve;
+   using TMOPNewtonSolver::AdaptiveLinRtolPostSolve;
+   using TMOPNewtonSolver::oper;
+   using TMOPNewtonSolver::prec;
+   using TMOPNewtonSolver::print_options;
+   using TMOPNewtonSolver::max_iter;
+   using TMOPNewtonSolver::rel_tol;
+   using TMOPNewtonSolver::abs_tol;
+   using TMOPNewtonSolver::Norm;
+};
+
 // Jacobi smoother that records the vectors of its last application, so that
 // DotProfiler can identify the preconditioned dot products of MINRES.
 class ProfiledJacobi : public OperatorJacobiSmoother
@@ -1349,7 +1370,7 @@ int main(int argc, char *argv[])
    //
    const IntegrationRule &ir =
       irules->Get(mesh->GetTypicalElementGeometry(), quad_order);
-   TMOPNewtonSolver solver(ir, solver_type);
+   TMOPNewtonSolverInl solver(ir, solver_type);
    // Provide all integration rules in case of a mixed mesh.
    solver.SetIntegrationRules(*irules, quad_order);
    // Specify linear solver when we use a Newton-based solver.
@@ -1374,26 +1395,86 @@ int main(int argc, char *argv[])
    if (verbosity_level > 0) { newton_print.Errors().Warnings().Iterations(); }
    else                     { newton_print.Errors().Warnings(); }
    solver.SetPrintLevel(newton_print);
-   // hr-adaptivity solver.
-   // If hr-adaptivity is disabled, r-adaptivity is done once using the
-   // TMOPNewtonSolver.
-   // Otherwise, "hr_iter" iterations of r-adaptivity are done followed by
-   // "h_per_r_iter" iterations of h-adaptivity after each r-adaptivity.
-   // The solver terminates if an h-adaptivity iteration does not modify
-   // any element in the mesh.
-   TMOPHRSolver hr_solver(*mesh, a, solver,
-                          x, move_bnd, hradaptivity,
-                          mesh_poly_deg, h_metric_id,
-                          n_hr_iter, n_h_iter);
-   hr_solver.AddGridFunctionForUpdate(&x0);
-   hr_solver.AddFESpaceForUpdate(&fes_h1);
-   if (adapt_lim_const > 0.)
+   // Newton solve for the displacement dx, x = x_0 + dx (inlined bodies of
+   // TMOPHRSolver::Mult(), TMOPNewtonSolver::Mult() and NewtonSolver::Mult()
+   // for the supported setup below).
+   MFEM_VERIFY(!hradaptivity, "hr-adaptivity is not supported.");
+   MFEM_VERIFY(solver_type == 0, "Only the Newton solver is supported.");
+   MFEM_VERIFY(combomet == 0, "Combo integrators are not supported.");
+   MFEM_VERIFY(!periodic, "Periodic meshes are not supported.");
+   MFEM_VERIFY(!fespace->GetProlongationMatrix(),
+               "Non-conforming meshes are not supported.");
    {
-      hr_solver.AddGridFunctionForUpdate(&adapt_lim_gf0_1);
-      hr_solver.AddGridFunctionForUpdate(&adapt_lim_gf0_2);
-      hr_solver.AddFESpaceForUpdate(&ind_fes);
+      solver.SetOperator(a);
+      const Vector b; // zero right-hand side
+
+      // Initial mesh positions.
+      solver.x_0.SetSpace(fespace);
+      solver.x_0 = x;
+      tmop_integ->SetInitialMeshPos(&solver.x_0);
+
+      // Newton iteration for the displacement, starting from zero:
+      // dx_{i+1} = dx_i - s_i [DF(dx_i)]^{-1} F(dx_i).
+      Vector dx(solver.Height()); dx = 0.0;
+      Vector &r = solver.r, &c = solver.c;
+      const bool print_it = solver.print_options.iterations;
+
+      solver.ProcessNewState(dx);
+      solver.oper->Mult(dx, r);
+      real_t norm = solver.Norm(r);
+      const real_t norm0 = norm;
+      const real_t norm_goal = std::max(solver.rel_tol*norm, solver.abs_tol);
+      solver.prec->iterative_mode = false;
+
+      bool converged = false;
+      int it;
+      for (it = 0; true; it++)
+      {
+         MFEM_VERIFY(IsFinite(norm), "norm = " << norm);
+         if (print_it)
+         {
+            mfem::out << "Newton iteration " << setw(2) << it
+                      << " : ||r|| = " << norm;
+            if (it > 0) { mfem::out << ", ||r||/||r_0|| = " << norm/norm0; }
+            mfem::out << '\n';
+         }
+
+         if (norm <= norm_goal) { converged = true; break; }
+         if (it >= solver.max_iter) { break; }
+
+         solver.prec->SetOperator(solver.oper->GetGradient(dx));
+         if (solver.lin_rtol_type)
+         {
+            solver.AdaptiveLinRtolPreSolve(dx, it, norm);
+         }
+         solver.prec->Mult(r, c); // c = [DF(dx_i)]^{-1} F(dx_i)
+         if (solver.lin_rtol_type)
+         {
+            solver.AdaptiveLinRtolPostSolve(c, r, it, norm);
+         }
+
+         // Line search.
+         const real_t c_scale = solver.ComputeScalingFactor(dx, b);
+         if (c_scale == 0.0) { break; }
+         add(dx, -c_scale, c, dx);
+
+         solver.ProcessNewState(dx);
+         solver.oper->Mult(dx, r);
+         norm = solver.Norm(r);
+      }
+
+      if (!converged && solver.print_options.warnings)
+      {
+         mfem::out << "Newton: Number of iterations: " << it << '\n'
+                   << "   ||r|| = " << norm
+                   << ",  ||r||/||r_0|| = " << norm/norm0 << '\n'
+                   << "Newton: No convergence!\n";
+      }
+
+      // Final mesh positions.
+      x += dx;
+      tmop_integ->SetInitialMeshPos(nullptr);
    }
-   hr_solver.Mult();
 
    // Save the optimized mesh to a file. This output can be viewed later
    // using GLVis: "glvis -m optimized.mesh".
