@@ -1560,9 +1560,10 @@ void Memory<T>::CheckedWrap(T *h_ptr_, T *d_ptr, size_t size, MemoryType loc,
 
    size_t h_offset = 0, d_offset = 0;
    const size_t h_segment = find_segment(h_ptr_, false, h_offset);
-   const size_t d_segment = find_segment(d_ptr, true, d_offset);
-   const size_t new_segment = h_segment ? h_segment : d_segment;
-   if (!new_segment)
+   // previously registered segment, if any
+   const size_t reg_segment = h_segment ? h_segment : find_segment(d_ptr, true,
+                                                                   d_offset);
+   if (!reg_segment)
    {
       offset_ = 0;
       Wrap(h_ptr_, d_ptr, size, loc, inst.GetDualMemoryType(loc), own,
@@ -1570,7 +1571,7 @@ void Memory<T>::CheckedWrap(T *h_ptr_, T *d_ptr, size_t size, MemoryType loc,
       return;
    }
 
-   auto &seg = inst.storage.GetSegment(new_segment);
+   auto &seg = inst.storage.GetSegment(reg_segment);
    const size_t new_offset = h_segment ? h_offset : d_offset;
    MFEM_VERIFY(!h_segment || !d_segment ||
                (h_segment == d_segment && h_offset == d_offset),
@@ -1589,7 +1590,7 @@ void Memory<T>::CheckedWrap(T *h_ptr_, T *d_ptr, size_t size, MemoryType loc,
    h_mt = seg.mtypes[0];
    size_ = size;
    offset_ = new_offset;
-   segment = new_segment;
+   segment = reg_segment;
    flags = own ? static_cast<Flags>(OWNS_HOST | OWNS_DEVICE) : NONE;
    if (own)
    {

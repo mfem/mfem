@@ -489,6 +489,8 @@ void SundialsNVector::_SetDataAndSize_()
          size = SUN_Hip_OR_Cuda(N_VGetLength)(local_x);
          data.CheckedWrap(h_ptr, d_ptr, size, Device::GetHostMemoryType(), false, false,
                           true);
+         // CheckedWrap preserves existing validity when it reuses a registration.
+         if (d_ptr && size) { data.Write(true, size); }
          UseDevice(true);
          break;
       }
