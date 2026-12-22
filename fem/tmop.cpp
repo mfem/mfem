@@ -31,12 +31,16 @@ void tmop::PrecisionProfiler::Profile(const Vector &in,
    const real_t *x = in.HostRead();
    const real_t *yd = out_d.HostRead(), *yf = out_f.HostRead();
    real_t *el_sens = sens.HostReadWrite();
+   last_in = in;
+   last_diff.SetSize(out_d.Size());
+   real_t *ldiff = last_diff.HostWrite();
    for (int e = 0; e < NE; e++)
    {
       double diff = 0.0, avg = 0.0;
       for (int i = 0; i < out_sz; i++)
       {
          const double d = yd[e*out_sz + i] - yf[e*out_sz + i];
+         ldiff[e*out_sz + i] = d;
          diff += d * d;
       }
       for (int i = 0; i < in_sz; i++) { avg += fabs(x[e*in_sz + i]); }

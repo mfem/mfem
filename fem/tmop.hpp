@@ -32,6 +32,7 @@ class PrecisionProfiler
 {
    bool enabled = false;
    Vector sens;
+   Vector last_in, last_diff; // input and out_d - out_f of the last Profile()
 public:
    void Init(int NE) { sens.SetSize(NE); sens = 0.0; }
 
@@ -43,6 +44,10 @@ public:
    }
    bool Enabled() const { return enabled; }
    const Vector &GetSensitivity() const { return sens; }
+   // Input and difference out_d - out_f (before any threshold replacement) of
+   // the last call to Profile().
+   const Vector &GetLastInput() const { return last_in; }
+   const Vector &GetLastDiff() const { return last_diff; }
    // Compares the element vectors out_d (double) and out_f (float) computed
    // from the element vector in.
    void Profile(const Vector &in, const Vector &out_d, const Vector &out_f);
@@ -2640,6 +2645,13 @@ public:
    { return PA.prof_grad_mult.GetSensitivity(); }
    const Vector &GetPrecisionSensitivity_GradAssemble() const
    { return PA.prof_grad_assemble.GetSensitivity(); }
+
+   // Input E-vector and element differences (double - float) of the last
+   // profiled AddMultGradPA call.
+   const Vector &GetPrecisionInput_GradMult() const
+   { return PA.prof_grad_mult.GetLastInput(); }
+   const Vector &GetPrecisionDiff_GradMult() const
+   { return PA.prof_grad_mult.GetLastDiff(); }
 
    // Reports the extremes of the collected sensitivities.
    void ReportPrecisionProfiling() const

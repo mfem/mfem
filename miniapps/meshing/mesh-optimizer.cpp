@@ -121,39 +121,110 @@
 using namespace mfem;
 using namespace std;
 
+// Inner product for MINRES that profiles the dot products:
+// - nominal: per-element share of the dot product,
+// - alpha: per-element effect of the float vs double GradMult TMOP kernel on
+//   the Lanczos coefficient alpha = z.(A z). Since A z = R^T (A z)_E, we have
+//   z.(A z) = (R z).(A z)_E and the change due to the kernel precision is
+//   delta alpha_e = (R z)_e . (y_d - y_f)_e, where R z is the kernel input.
+// The returned dot product is always the unmodified (double) one.
 class DotProfiler : public InnerProductOperator
 {
    const FiniteElementSpace &fes;
-   Vector sens;
+   const TMOP_Integrator *integ; // not owned, may be null
+   const Operator *R;            // element restriction (lexicographic)
+   Vector sens, sens_alpha, xe;
+   real_t max_rel_alpha = 0.;
+   int n_alpha = 0;
+
 public:
-   DotProfiler(const FiniteElementSpace &fes)
-      : fes(fes), sens(fes.GetNE()) { sens = 0.; }
+   DotProfiler(const FiniteElementSpace &fes,
+               const TMOP_Integrator *integ = nullptr)
+      : fes(fes), integ(integ),
+        R(fes.GetElementRestriction(ElementDofOrdering::LEXICOGRAPHIC)),
+        sens(fes.GetNE()), sens_alpha(fes.GetNE()), xe(R->Height())
+   { sens = 0.; sens_alpha = 0.; }
 
    real_t Eval(const Vector &x, const Vector &y) override
    {
       const real_t dot = x * y;
-
       const int ne = sens.Size();
-      const real_t *xd = x.HostRead();
-      const real_t *yd = y.HostRead();
-      Array<int> vdofs;
 
-      for (int e = 0; e < ne; e++)
+      // Nominal sensitivity.
       {
-         real_t sum = 0.;
-         fes.GetElementVDofs(e, vdofs);
-         for (int vdof : vdofs)
+         const real_t *xd = x.HostRead();
+         const real_t *yd = y.HostRead();
+         Array<int> vdofs;
+         for (int e = 0; e < ne; e++)
          {
-            sum += xd[vdof] * yd[vdof];
+            real_t sum = 0.;
+            fes.GetElementVDofs(e, vdofs);
+            for (int vdof : vdofs)
+            {
+               sum += xd[vdof] * yd[vdof];
+            }
+            sum *= ne / dot;
+            sens[e] = std::max(sens[e], sqrt(abs(sum)));
          }
-         sum *= ne / dot;
-         sens[e] = std::max(sens[e], sqrt(abs(sum)));
+      }
+
+      // Alpha sensitivity: only for the dot that pairs with the last profiled
+      // GradMult, i.e. when R x equals the input of that kernel call.
+      if (integ && dot != 0.)
+      {
+         const Vector &in = integ->GetPrecisionInput_GradMult();
+         const Vector &diff = integ->GetPrecisionDiff_GradMult();
+         if (in.Size() == xe.Size() && diff.Size() == xe.Size())
+         {
+            R->Mult(x, xe);
+            const real_t *xed = xe.HostRead(), *ind = in.HostRead();
+            real_t dn = 0., nn = 0.;
+            for (int i = 0; i < xe.Size(); i++)
+            {
+               dn = std::max(dn, abs(xed[i] - ind[i]));
+               nn = std::max(nn, abs(ind[i]));
+            }
+            if (dn <= 1e-12 * nn)
+            {
+               const int esz = xe.Size() / ne;
+               const real_t *df = diff.HostRead();
+               real_t total = 0.;
+               for (int e = 0; e < ne; e++)
+               {
+                  real_t da = 0.;
+                  for (int i = e*esz; i < (e+1)*esz; i++)
+                  {
+                     da += xed[i] * df[i];
+                  }
+                  total += da;
+                  sens_alpha[e] = std::max(sens_alpha[e], ne * abs(da / dot));
+               }
+               max_rel_alpha = std::max(max_rel_alpha, abs(total / dot));
+               n_alpha++;
+            }
+         }
       }
 
       return dot;
    }
 
    const Vector& GetSensitivity() const { return sens; }
+   const Vector& GetSensitivityAlpha() const { return sens_alpha; }
+
+   void Report() const
+   {
+      int e_max = 0, e_min = 0;
+      for (int e = 0; e < sens_alpha.Size(); e++)
+      {
+         if (sens_alpha(e) > sens_alpha(e_max)) { e_max = e; }
+         if (sens_alpha(e) < sens_alpha(e_min)) { e_min = e; }
+      }
+      cout << "Dot alpha sensitivity: "
+           << "max " << sens_alpha(e_max) << " (element " << e_max << "), "
+           << "min " << sens_alpha(e_min) << " (element " << e_min << "), "
+           << "max total rel. change " << max_rel_alpha
+           << " (" << n_alpha << " alpha dots)" << endl;
+   }
 };
 
 int main(int argc, char *argv[])
@@ -1177,7 +1248,7 @@ int main(int argc, char *argv[])
       minres->SetRelTol(linsol_rtol);
       minres->SetAbsTol(0.0);
       minres->SetPrintLevel(linsolver_print);
-      S_dot = new DotProfiler(*x.FESpace());
+      S_dot = new DotProfiler(*x.FESpace(), pa ? tmop_integ : nullptr);
       minres->SetInnerProduct(S_dot);
       if (lin_solver == 3 || lin_solver == 4)
       {
@@ -1293,6 +1364,7 @@ int main(int argc, char *argv[])
    if (prec_prof)
    {
       tmop_integ->ReportPrecisionProfiling();
+      if (S_dot) { S_dot->Report(); }
       if (visualization)
       {
          char vishost[] = "localhost";
@@ -1304,11 +1376,16 @@ int main(int argc, char *argv[])
          FiniteElementSpace L0FESpace(mesh, &L0FEC);
          const Vector &sens_mult = tmop_integ->GetPrecisionSensitivity_Mult();
          const Vector &sens_gmult = tmop_integ->GetPrecisionSensitivity_GradMult();
-         const Vector &sens_dot = S_dot->GetSensitivity();
          GridFunction sens_mult_gf(&L0FESpace, const_cast<Vector&>(sens_mult));
          GridFunction sens_gmult_gf(&L0FESpace, const_cast<Vector&>(sens_gmult));
+         MFEM_VERIFY(S_dot, "Dot profiling requires MINRES (-ls 2/3).");
+         const Vector &sens_dot = S_dot->GetSensitivity();
          GridFunction sens_dot_gf(&L0FESpace, const_cast<Vector&>(sens_dot));
-         socketstream vis_sens_mult, vis_sens_gmult, vis_sens_dot;
+         const Vector &sens_alpha = S_dot->GetSensitivityAlpha();
+         GridFunction sens_alpha_gf(&L0FESpace,
+                                    const_cast<Vector&>(sens_alpha));
+         socketstream vis_sens_mult, vis_sens_gmult, vis_sens_dot,
+                      vis_sens_alpha;
          common::VisualizeField(vis_sens_mult, vishost, visport,
                                 sens_mult_gf,
                                 "Mult Precision Sensitivity",
@@ -1316,12 +1393,17 @@ int main(int argc, char *argv[])
          Wx += Ww;
          common::VisualizeField(vis_sens_gmult, vishost, visport,
                                 sens_gmult_gf,
-                                "GradMult Mass Precision Sensitivity",
+                                "GradMult Precision Sensitivity",
                                 Wx, Wy, Ww, Wh, "jRmclLA");
          Wx += Ww;
          common::VisualizeField(vis_sens_dot, vishost, visport,
                                 sens_dot_gf,
-                                "Dot Precision Sensitivity",
+                                "Dot Nominal Sensitivity",
+                                Wx, Wy, Ww, Wh, "jRmclLA");
+         Wx += Ww;
+         common::VisualizeField(vis_sens_alpha, vishost, visport,
+                                sens_alpha_gf,
+                                "Dot alpha Precision Sensitivity",
                                 Wx, Wy, Ww, Wh, "jRmclLA");
       }
    }
