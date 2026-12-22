@@ -47,10 +47,11 @@ TEST_CASE("Array append leaves empty arrays unchanged", "[Array]")
 TEST_CASE("Array append ignores empty input", "[Array][GPU]")
 {
    const bool on_device = GENERATE(false, true);
+   if (on_device && !Device::Allows(Backend::DEVICE_MASK)) { return; }
    Array<int> array(3, MemoryType::HOST);
    auto p = array.GetMemory().Write(on_device);
    forall_switch(on_device, 3, [=] MFEM_HOST_DEVICE(int i) { p[i] = i + 1; });
-   MFEM_DEVICE_SYNC;
+   if (on_device) { Device::DeviceSync(); }
    const bool host_valid = array.GetMemory().HostIsValid();
    const bool device_valid = array.GetMemory().DeviceIsValid();
    SECTION("Empty array")
@@ -70,20 +71,25 @@ TEST_CASE("Array append ignores empty input", "[Array][GPU]")
 
 TEST_CASE("Array append fills an empty destination", "[Array][GPU]")
 {
+   const bool device_enabled = Device::Allows(Backend::DEVICE_MASK);
    const bool on_device = GENERATE(false, true);
+   if (on_device && !device_enabled) { return; }
    Array<int> source(3, MemoryType::HOST);
    auto p = source.GetMemory().Write(on_device);
    forall_switch(on_device, 3, [=] MFEM_HOST_DEVICE(int i) { p[i] = i + 1; });
-   MFEM_DEVICE_SYNC;
+   if (on_device) { Device::DeviceSync(); }
    Array<int> destination;
    bool device_destination = false;
    SECTION("Null storage") { }
    SECTION("Reserved host storage") { destination.Reserve(8); }
-   SECTION("Reserved device storage")
+   if (device_enabled)
    {
-      destination.Reserve(8);
-      destination.GetMemory().Write(true);
-      device_destination = true;
+      SECTION("Reserved device storage")
+      {
+         destination.Reserve(8);
+         destination.GetMemory().Write(true);
+         device_destination = true;
+      }
    }
    REQUIRE(destination.Append(source) == 3);
    REQUIRE(destination.Size() == 3);

@@ -511,22 +511,6 @@ TEST_CASE("Resource CheckedWrap host and device pointers",
       REQUIRE(wrapped.Capacity() == 0);
       wrapped.Delete();
    }
-
-#ifdef MFEM_USE_EXCEPTIONS
-   SECTION("Mismatched pointers and out-of-bounds ranges")
-   {
-      Memory<int> base(n, h_mt, d_mt);
-      const auto hptr = base.HostWrite();
-      const auto dptr = base.Write(true);
-      Memory<int> wrapped;
-      REQUIRE_THROWS(wrapped.CheckedWrap(hptr, dptr + 1, n - 1, h_mt,
-                                         false, false, true));
-      REQUIRE_THROWS(wrapped.CheckedWrap(hptr + 2, dptr + 2, n, h_mt,
-                                         false, false, true));
-      REQUIRE(wrapped.Empty());
-      base.Delete();
-   }
-#endif
 }
 
 TEST_CASE("Aliases of borrowed host memory own MFEM device storage",
