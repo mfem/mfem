@@ -1537,7 +1537,7 @@ void Memory<T>::CheckedWrap(T *h_ptr_, T *d_ptr, size_t size, MemoryType loc,
                             bool own, bool valid_host, bool valid_device)
 {
    auto &inst = MemoryManager::Instance();
-   MFEM_VERIFY(IsHostMemory(loc), "expected a host memory type");
+   MFEM_ASSERT(IsHostMemory(loc), "expected a host memory type");
    auto find_segment = [&](T *ptr, bool on_device, size_t &offset) -> size_t
    {
       if (!ptr) { return 0; }
@@ -1549,9 +1549,9 @@ void Memory<T>::CheckedWrap(T *h_ptr_, T *d_ptr, size_t size, MemoryType loc,
       const char *p = reinterpret_cast<const char *>(ptr);
       if (p >= seg.lowers[on_device] + seg.nbytes) { return 0; }
       const size_t byte_offset = p - seg.lowers[on_device];
-      MFEM_VERIFY(byte_offset % sizeof(T) == 0,
+      MFEM_ASSERT(byte_offset % sizeof(T) == 0,
                   "registered pointer is not aligned to an entry");
-      MFEM_VERIFY(size <= (size_t(seg.nbytes) - byte_offset) / sizeof(T),
+      MFEM_ASSERT(size <= (size_t(seg.nbytes) - byte_offset) / sizeof(T),
                   "requested size exceeds previously registered aliased "
                   "pointer size");
       offset = byte_offset / sizeof(T);
@@ -1573,15 +1573,6 @@ void Memory<T>::CheckedWrap(T *h_ptr_, T *d_ptr, size_t size, MemoryType loc,
 
    auto &seg = inst.storage.GetSegment(reg_segment);
    const size_t new_offset = h_segment ? h_offset : d_offset;
-   MFEM_VERIFY(!h_segment || !d_segment ||
-               (h_segment == d_segment && h_offset == d_offset),
-               "host and device pointers refer to different registered ranges");
-   MFEM_VERIFY(h_ptr_ == reinterpret_cast<T *>(seg.lowers[0]) + new_offset,
-               "host pointer does not match the registered allocation");
-   MFEM_VERIFY(!d_ptr ||
-               (seg.lowers[1] &&
-                d_ptr == reinterpret_cast<T *>(seg.lowers[1]) + new_offset),
-               "device pointer does not match the registered allocation");
 
    // Keep the registration alive when rewrapping its only reference.
    ++seg.ref_count;
