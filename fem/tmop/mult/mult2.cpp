@@ -32,11 +32,14 @@ void TMOP_Integrator::AddMultPA_2D(const Vector &x, Vector &y) const
    };
 
    const int mid = metric->Id();
+   const bool prof = PA.prof_mult.Enabled();
+   // The float copy must be taken before the double kernel adds into y.
+   Vector y_f;
+   if (prof) { y_f = y; }
    TMOPAddMultPA2D<double> ker(this, x, y);
    KernelMid(mid, ker);
-   if (PA.prof_mult.Enabled())
+   if (prof)
    {
-      Vector y_f(y);
       TMOPAddMultPA2D<float> ker_f(this, x, y_f);
       KernelMid(mid, ker_f);
       PA.prof_mult.Profile(x, y, y_f);

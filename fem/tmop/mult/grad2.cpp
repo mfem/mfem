@@ -132,10 +132,13 @@ void TMOP_Integrator::AddMultGradPA_2D(const Vector &R, Vector &C) const
    const auto X = Reshape(R.Read(), d, d, 2, NE);
    auto Y = Reshape(C.ReadWrite(), d, d, 2, NE);
 
+   const bool prof = PA.prof_grad_mult.Enabled();
+   // The float copy must be taken before the double kernel adds into C.
+   Vector Cf;
+   if (prof) { Cf = C; }
    TMOPMultGradKernels<double>::Run(d, q, NE, b, g, J, H, X, Y, d, q);
-   if (PA.prof_grad_mult.Enabled())
+   if (prof)
    {
-      Vector Cf(C);
       auto Yf = Reshape(Cf.ReadWrite(), d, d, 2, NE);
       TMOPMultGradKernels<float>::Run(d, q, NE, b, g, J, H, X, Yf, d, q);
       PA.prof_grad_mult.Profile(R, C, Cf);
