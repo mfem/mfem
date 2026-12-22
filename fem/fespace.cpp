@@ -4821,7 +4821,9 @@ FiniteElementCollection *FiniteElementSpace::Load(Mesh *m, NURBSExtension *ext,
                                                   std::istream &input)
 {
    // If the mesh is a NURBS mesh, its extension is used. Otherwise, e.g. when
-   // reading the Nodes of a NURBS mesh, the given extension @a ext is used.
+   // reading the Nodes of a NURBS mesh, the given extension @a ext is used. In
+   // that case, the space must use @a ext itself: an extension derived from
+   // it, with another order, would share its topology, see the header.
    NURBSExtension *mesh_ext = m->NURBSExt();
    MFEM_VERIFY(!ext || !mesh_ext || ext == mesh_ext,
                "the given NURBSExtension differs from the one of the mesh");
@@ -4861,6 +4863,8 @@ FiniteElementCollection *FiniteElementSpace::Load(Mesh *m, NURBSExtension *ext,
          if (order != parent_ext->GetOrder() &&
              order != NURBSFECollection::VariableOrder)
          {
+            MFEM_VERIFY(mesh_ext, "the order of the Nodes of a NURBS mesh must "
+                        "be the order of its NURBSExtension");
             nurbs_ext = new NURBSExtension(parent_ext, order);
          }
       }
@@ -4879,6 +4883,8 @@ FiniteElementCollection *FiniteElementSpace::Load(Mesh *m, NURBSExtension *ext,
                         buff << ": NURBS FE collection is required!");
             MFEM_VERIFY(parent_ext, buff << ": NURBS mesh is required!");
             MFEM_VERIFY(!nurbs_ext, buff << ": order redefinition!");
+            MFEM_VERIFY(mesh_ext, buff << ": not supported for the Nodes of a "
+                        "NURBS mesh");
             if (buff == "NURBS_order")
             {
                int order;

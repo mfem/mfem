@@ -144,6 +144,8 @@ public:
    GridFunction(Mesh *m, std::istream &input);
    /** @brief Same as above, using the NURBSExtension @a ext if @a m is not (yet)
        a NURBS mesh, see FiniteElementSpace::Load(). */
+   /** This is used to read the Nodes of a NURBS mesh; the stream must then use
+       the order of @a ext. */
    GridFunction(Mesh *m, NURBSExtension *ext, std::istream &input);
 
    GridFunction(Mesh *m, GridFunction *gf_array[], int num_pieces);

@@ -1651,7 +1651,14 @@ public:
    /** This is used to read the Nodes of a NURBS mesh. If the mesh has a
        NURBSExtension, @a ext must be NULL or the same as that extension. If
        @a ext is used, the FiniteElementSpace takes ownership of it. The
-       returned FiniteElementCollection is owned by the caller. */
+       returned FiniteElementCollection is owned by the caller.
+
+       When @a ext is used, the space must have the same NURBS space as
+       @a ext: the stream must not set another order, through the order of the
+       NURBS FiniteElementCollection or the v1.0 keywords "NURBS_order" or
+       "NURBS_orders". Such a stream is rejected, because the Nodes of a NURBS
+       mesh define its NURBSExtension. Streams written by Mesh::Print() always
+       satisfy this. */
    FiniteElementCollection *Load(Mesh *m, NURBSExtension *ext,
                                  std::istream &input);
 
