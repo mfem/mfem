@@ -168,12 +168,14 @@ UNIT_TEST_DEVICES = $(if $(USE_GPU),gpu)
 ifeq ($(MFEM_USE_RAJA),YES)
 # Use the backend macros from the RAJA headers on the compiler's include path.
 # Offload compilers can read the input more than once, so use a regular file.
+# Use grep to limit the input to $(filter ...) to avoid stack overflow.
 raja-backend-enabled = $(filter MFEM_RAJA_$1,$(shell \
    probe_dir=$$(mktemp -d) || exit 1; \
    trap 'rm -f "$$probe_dir/check.cpp"; rmdir "$$probe_dir"' EXIT; \
    printf '\043include <RAJA/config.hpp>\n\043ifdef RAJA_ENABLE_%s\nMFEM_RAJA_%s\n\043endif\n' $1 $1 \
       > "$$probe_dir/check.cpp" && \
-   $(CCC) $(MFEM_FLAGS) -E "$$probe_dir/check.cpp" 2>/dev/null))
+   $(CCC) $(MFEM_FLAGS) -E "$$probe_dir/check.cpp" 2>/dev/null \
+      | grep MFEM_RAJA_$1))
 ifneq ($(USE_GPU),)
 RAJA_USE_GPU := $(call raja-backend-enabled,$(if $(USE_HIP),HIP,CUDA))
 UNIT_TEST_DEVICES += $(if $(RAJA_USE_GPU),raja-gpu)
