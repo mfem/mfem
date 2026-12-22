@@ -729,6 +729,8 @@ void MemoryManager::Destroy()
    allocs[static_cast<int>(MemoryType::TEMP_DEVICE_UMPIRE)] = nullptr;
 #endif
 #endif
+   for (auto& v : memory_types) { v = MemoryType::HOST; }
+   for (auto& v : temp_memory_types) { v = MemoryType::TEMP_HOST; }
 }
 
 void MemoryManager::Dealloc(char *ptr, size_t nbytes, MemoryType type)
