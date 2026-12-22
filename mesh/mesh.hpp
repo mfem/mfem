@@ -2416,10 +2416,12 @@ public:
    /// Replace the internal node GridFunction with the given GridFunction.
    /** Invokes NodesUpdated().
 
-       For a NURBS mesh, the mesh must own its current Nodes and @a make_owner
-       must be true. If the new @a nodes use the NURBSExtension of the mesh, its
-       ownership is transferred to their FiniteElementSpace. If the new @a nodes
-       are not NURBS, the mesh becomes a standard (non-NURBS) curved mesh. */
+       For a NURBS mesh, the NURBSExtension is owned by the FiniteElementSpace
+       of the Nodes. If the new @a nodes use the same FiniteElementSpace or the
+       same NURBSExtension, its ownership is transferred to them; this requires
+       that the mesh owns its current Nodes and that @a make_owner is true. If
+       the new @a nodes are not NURBS, the mesh becomes a standard (non-NURBS)
+       curved mesh. */
    void NewNodes(GridFunction &nodes, bool make_owner = false);
    /** @brief Swap the internal node GridFunction pointer and ownership flag
        members with the given ones. */
@@ -2447,7 +2449,8 @@ public:
    void EnsureNodes();
 
    /// Set the curvature of the mesh nodes using the given polynomial degree.
-   /** Creates a nodal GridFunction if one doesn't already exist.
+   /** Creates a nodal GridFunction if one doesn't already exist. A NURBS mesh
+       becomes a standard (non-NURBS) curved mesh.
 
        @param[in]  order       Polynomial degree of the nodal FE space. If this
                                value is <= 0 then the method will remove the

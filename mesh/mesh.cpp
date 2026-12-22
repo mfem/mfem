@@ -10192,16 +10192,16 @@ void Mesh::SetNodes(const Vector &node_coord)
 
 void Mesh::NewNodes(GridFunction &nodes, bool make_owner)
 {
-   // The NURBSExtension of a NURBS mesh is owned by the FESpace of its Nodes,
-   // which are owned by the mesh. If the new nodes use the same extension, its
-   // ownership is transferred to their FESpace, which must be owned by them.
+   // The NURBSExtension of a NURBS mesh is owned by the FESpace of its Nodes.
+   // If the new nodes use the same FESpace or the same extension, the
+   // ownership moves to the new nodes, so the mesh must own the old and the new
+   // nodes. New nodes with another (or no) extension need no transfer.
    if (IsNURBS())
    {
-      MFEM_VERIFY(own_nodes,  "NURBS mesh needs to own the old Nodes");
-      MFEM_VERIFY(make_owner, "NURBS mesh needs to own the new Nodes");
-
       if (Nodes->FESpace() == nodes.FESpace())
       {
+         MFEM_VERIFY(own_nodes && make_owner, "the mesh must own the old and "
+                     "the new Nodes when they share the NURBS FESpace");
          MFEM_ASSERT(Nodes->FESpace()->FEColl() == nodes.FESpace()->FEColl(),
                      "FECollections must be the same if spaces are the same");
          nodes.MakeOwner(Nodes->OwnFEC());
@@ -10209,12 +10209,10 @@ void Mesh::NewNodes(GridFunction &nodes, bool make_owner)
       }
       else if (nodes.FESpace()->GetNURBSext() == NURBSExt())
       {
+         MFEM_VERIFY(own_nodes && make_owner, "the mesh must own the old and "
+                     "the new Nodes when they share the NURBSExtension");
          MFEM_VERIFY(nodes.OwnFEC(), "New nodes must own their FESpace");
          nodes.FESpace()->OwnNURBSext(Nodes->FESpace()->StealNURBSext());
-      }
-      else if (!nodes.FESpace()->IsNURBS())
-      {
-         MFEM_WARNING("Downgrading NURBS mesh to standard mesh");
       }
    }
 

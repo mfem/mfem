@@ -685,3 +685,29 @@ TEST_CASE("NURBS mesh and GridFunction save and load", "[NURBS]")
    }
    REQUIRE(mesh.NURBSExt()->GetNE() == mesh.GetNE());
 }
+
+TEST_CASE("NURBS mesh with non-owned standard Nodes", "[NURBS]")
+{
+   // Replacing the Nodes of a NURBS mesh by standard Nodes, which the mesh does
+   // not own, converts it to a standard curved mesh.
+   Mesh mesh("../../data/square-disc-nurbs.mesh", 1, 1);
+   REQUIRE(mesh.IsNURBS());
+   real_t area = 0.0;
+   for (int e = 0; e < mesh.GetNE(); e++) { area += mesh.GetElementVolume(e); }
+
+   const int dim = mesh.Dimension();
+   H1_FECollection fec(3, dim);
+   FiniteElementSpace fes(&mesh, &fec, dim);
+   GridFunction nodes(&fes);
+   mesh.SetNodalGridFunction(&nodes);
+   REQUIRE_FALSE(mesh.IsNURBS());
+   REQUIRE(mesh.GetNodes() == &nodes);
+   REQUIRE_FALSE(mesh.OwnsNodes());
+
+   real_t new_area = 0.0;
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      new_area += mesh.GetElementVolume(e);
+   }
+   REQUIRE(new_area == MFEM_Approx(area, 1e-2));
+}
