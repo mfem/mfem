@@ -789,3 +789,43 @@ TEST_CASE("ComplexDenseMatrix", "[ComplexDenseMatrix]")
       delete BinvA;
    }
 }
+
+TEST_CASE("ComplexLUFactors singular pivot initialization",
+          "[ComplexDenseMatrix]")
+{
+   const int m = 3;
+   real_t AData[m*m] = { 0.0, 0.0, 0.0,
+                         1.0, 0.0, 0.0,
+                         0.0, 1.0, 0.0
+                       };
+   real_t BData[m*m] = { 0.0, 0.0, 0.0,
+                         0.0, 0.0, 0.0,
+                         0.0, 0.0, 0.0
+                       };
+   int ipiv[m] = { -1, -1, -1 };
+
+   ComplexLUFactors lu(AData, BData, ipiv);
+   REQUIRE_FALSE(lu.Factor(m));
+   for (int i = 0; i < m; i++)
+   {
+      REQUIRE(ipiv[i] == i + ComplexLUFactors::ipiv_base);
+   }
+
+#ifndef MFEM_USE_LAPACK
+   // Failure after a successful first pivot: the untouched entry must still
+   // have been initialized to its identity pivot index.
+   real_t CData_r[m*m] = { 1.0, 0.0, 0.0,
+                           0.0, 0.0, 0.0,
+                           0.0, 0.0, 2.0
+                         };
+   real_t CData_i[m*m] = { 0.0, 0.0, 0.0,
+                           0.0, 0.0, 0.0,
+                           0.0, 0.0, 0.0
+                         };
+   int ipivC[m] = { -1, -1, -1 };
+   ComplexLUFactors luC(CData_r, CData_i, ipivC);
+   REQUIRE_FALSE(luC.Factor(m));
+   REQUIRE(ipivC[2] == 2 + ComplexLUFactors::ipiv_base);
+   REQUIRE(ipivC[1] == 1 + ComplexLUFactors::ipiv_base);
+#endif
+}

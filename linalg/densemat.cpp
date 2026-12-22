@@ -3464,6 +3464,12 @@ void RAP(const DenseMatrix &Rt, const DenseMatrix &A,
 
 bool LUFactors::Factor(int m, real_t TOL)
 {
+   // Initialize the pivots to the identity so that a failed factorization,
+   // which can stop early, does not leave uninitialized entries in ipiv.
+   for (int i = 0; i < m; i++)
+   {
+      ipiv[i] = i + ipiv_base;
+   }
 #ifdef MFEM_USE_LAPACK
    int info = 0;
    if (m) { MFEM_LAPACK_PREFIX(getrf_)(&m, &m, data, &m, ipiv, &info); }
