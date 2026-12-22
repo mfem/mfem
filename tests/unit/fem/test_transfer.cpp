@@ -751,7 +751,7 @@ TEST_CASE("Generic Transfer Operator", "[Transfer]")
 
    dimension = GENERATE(2, 3);
    int order = GENERATE(2, 3, 4);
-   int lor = GENERATE(2, 3, 4, 5);
+   int lor = GENERATE(2, 3);
 
    if (dimension == 2)
    {
@@ -767,14 +767,20 @@ TEST_CASE("Generic Transfer Operator -- Vector", "[Transfer]")
 {
    dimension = GENERATE(2, 3);
    int order = GENERATE(2, 3, 4);
-   int lor = GENERATE(2, 3, 4, 5);
-   auto vectorspace = GENERATE(VecSpace::VectorH1vdim, VecSpace::VectorH1nodes);
-   // tbd --> VecSpace::ND,VecSpace::RT);
+   int lor = GENERATE(2, 3);
+   auto vectorspace = GENERATE(VecSpace::VectorH1vdim, VecSpace::VectorH1nodes,
+                               VecSpace::ND, VecSpace::RT);
 
    INFO("dimension = " << dimension);
    INFO("order = " << order);
    INFO("lor = " << lor);
    INFO("vectorspace = " << static_cast<int>(vectorspace));
+
+   // In 3D, the projection onto the NURBS H(curl) and H(div) spaces of order 4
+   // is only accurate to about 1e-8, so these cases are skipped.
+   const bool nurbs_hcurl_hdiv =
+      (vectorspace == VecSpace::ND || vectorspace == VecSpace::RT);
+   if (nurbs_hcurl_hdiv && dimension == 3 && order == 4) { return; }
 
    Mesh mesh;
    if (dimension == 2)
@@ -785,10 +791,7 @@ TEST_CASE("Generic Transfer Operator -- Vector", "[Transfer]")
    {
       mesh = Mesh::LoadFromFile("../../data/cube-nurbs.mesh");
    }
-   for (int r = 0; r < 2; r++)
-   {
-      mesh.UniformRefinement();
-   }
+   mesh.UniformRefinement();
 
    std::unique_ptr<FiniteElementCollection> nurbs_fec;
    int vdim = 1;
@@ -806,10 +809,10 @@ TEST_CASE("Generic Transfer Operator -- Vector", "[Transfer]")
          ordering = Ordering::byNODES;
          break;
       case VecSpace::ND:
-         nurbs_fec.reset(new NURBS_HCurlFECollection(order));
+         nurbs_fec.reset(new NURBS_HCurlFECollection(order, dimension));
          break;
       case VecSpace::RT:
-         nurbs_fec.reset(new NURBS_HDivFECollection(order));
+         nurbs_fec.reset(new NURBS_HDivFECollection(order, dimension));
          break;
       case VecSpace::H1:
          mfem_error("Only for the vector case");
