@@ -17,6 +17,7 @@
 #include "qspace.hpp"
 #include "fe/face_map_utils.hpp"
 #include "../general/forall.hpp"
+#include "../general/scan.hpp"
 
 #include <climits>
 
@@ -328,177 +329,303 @@ static MFEM_HOST_DEVICE int GetAndIncrementNnzIndex(const int i_L, int* I)
    return ind;
 }
 
-int ElementRestriction::FillI(SparseMatrix &mat) const
+static MFEM_HOST_DEVICE int DofToVDof(const int dof, const int c,
+                                      const int ndofs, const int vdim,
+                                      const bool byvdim)
 {
-   const int all_dofs = ndofs;
-   const int vd = vdim;
-   const int elt_dofs = dof;
-   auto I = mat.ReadWriteI();
-   auto d_offsets = offsets.Read();
-   auto d_indices = indices.Read();
-   auto d_gather_map = gather_map.Read();
+   return byvdim ? dof*vdim + c : c*ndofs + dof;
+}
 
-   Array<int> ij_elts(indices.Size() * 2);
-   auto d_ij_elts = Reshape(ij_elts.Write(), indices.Size(), 2);
+static MFEM_HOST_DEVICE int SignedIndexSign(const int i)
+{
+   return (i >= 0) ? 1 : -1;
+}
 
-   mfem::forall(vd*all_dofs+1, [=] MFEM_HOST_DEVICE (int i_L)
+
+// The I array of FillSparseMatrix()
+static int FillEntityI(const EntityDofMap &test, const EntityDofMap &trial,
+                       SparseMatrix &mat)
+{
+   const int ne = test.ne;
+   const int test_all_dofs = test.ndofs;
+   const int test_vd = test.vdim;
+   const int trial_vd = trial.vdim;
+   const int test_elt_dofs = test.dof;
+   const int trial_elt_dofs = trial.dof;
+   const bool test_byvdim = test.byvdim;
+   auto I = mat.WriteI();
+   auto test_offsets = test.offsets.Read();
+   auto test_indices = test.indices.Read();
+   auto test_gather_map = test.gather_map.Read();
+   auto trial_offsets = trial.offsets.Read();
+   auto trial_indices = trial.indices.Read();
+   auto trial_gather_map = trial.gather_map.Read();
+
+   Array<int> test_elts(test.indices.Size());
+   Array<int> trial_elts(trial.indices.Size());
+   auto d_test_elts = test_elts.Write();
+   auto d_trial_elts = trial_elts.Write();
+
+   const int height = mat.Height();
+   mfem::forall(height+1, [=] MFEM_HOST_DEVICE (int i_L)
    {
       I[i_L] = 0;
    });
-   mfem::forall(ne*elt_dofs, [=] MFEM_HOST_DEVICE (int l_dof)
+   mfem::forall(ne*test_elt_dofs*test_vd, [=] MFEM_HOST_DEVICE (int iE)
    {
-      const int e = l_dof/elt_dofs;
-      const int i = l_dof%elt_dofs;
+      const int e = iE/(test_elt_dofs*test_vd);
+      const int it = iE%(test_elt_dofs*test_vd);
+      const int i = it%test_elt_dofs;
+      const int test_c = it/test_elt_dofs;
 
-      const int i_gm = e*elt_dofs + i;
-      const int i_L = d_gather_map[i_gm];
-      const int i_offset = d_offsets[i_L];
-      const int i_next_offset = d_offsets[i_L+1];
+      const int i_gm = e*test_elt_dofs + i;
+      const int i_dof = UnsignIndex(test_gather_map[i_gm]);
+      const int i_L = DofToVDof(i_dof, test_c, test_all_dofs, test_vd,
+                                test_byvdim);
+      const int i_offset = test_offsets[i_dof];
+      const int i_next_offset = test_offsets[i_dof+1];
       const int i_nbElts = i_next_offset - i_offset;
 
-      int *i_elts = &d_ij_elts(i_offset, 0);
+      int *i_elts = &d_test_elts[i_offset];
       for (int e_i = 0; e_i < i_nbElts; ++e_i)
       {
-         const int i_E = d_indices[i_offset+e_i];
-         i_elts[e_i] = i_E/elt_dofs;
+         const int i_loc = UnsignIndex(test_indices[i_offset+e_i]);
+         i_elts[e_i] = i_loc/test_elt_dofs;
       }
-      for (int j = 0; j < elt_dofs; j++)
+      for (int trial_c = 0; trial_c < trial_vd; ++trial_c)
       {
-         const int j_gm = e*elt_dofs + j;
-         const int j_L = d_gather_map[j_gm];
-         const int j_offset = d_offsets[j_L];
-         const int j_next_offset = d_offsets[j_L+1];
-         const int j_nbElts = j_next_offset - j_offset;
-         if (i_nbElts == 1 || j_nbElts == 1) // no assembly required
+         MFEM_CONTRACT_VAR(trial_c);
+         for (int j = 0; j < trial_elt_dofs; j++)
          {
-            GetAndIncrementNnzIndex(i_L, I);
-         }
-         else // assembly required
-         {
-            int *j_elts = &d_ij_elts(j_offset, 1);
-            for (int e_j = 0; e_j < j_nbElts; ++e_j)
-            {
-               const int j_E = d_indices[j_offset+e_j];
-               const int elt = j_E/elt_dofs;
-               j_elts[e_j] = elt;
-            }
-            int min_e = GetMinElt(i_elts, i_nbElts, j_elts, j_nbElts);
-            if (e == min_e) // add the nnz only once
+            const int j_gm = e*trial_elt_dofs + j;
+            const int j_dof = UnsignIndex(trial_gather_map[j_gm]);
+            const int j_offset = trial_offsets[j_dof];
+            const int j_next_offset = trial_offsets[j_dof+1];
+            const int j_nbElts = j_next_offset - j_offset;
+            if (i_nbElts == 1 || j_nbElts == 1)
             {
                GetAndIncrementNnzIndex(i_L, I);
+            }
+            else
+            {
+               int *j_elts = &d_trial_elts[j_offset];
+               for (int e_j = 0; e_j < j_nbElts; ++e_j)
+               {
+                  const int j_loc = UnsignIndex(trial_indices[j_offset+e_j]);
+                  j_elts[e_j] = j_loc/trial_elt_dofs;
+               }
+               const int min_e = GetMinElt(i_elts, i_nbElts,
+                                           j_elts, j_nbElts);
+               if (e == min_e) { GetAndIncrementNnzIndex(i_L, I); }
             }
          }
       }
    });
-   // We need to sum the entries of I, we do it on CPU as it is very sequential.
-   auto h_I = mat.HostReadWriteI();
-   const int nTdofs = vd*all_dofs;
-   int sum = 0;
-   for (int i = 0; i < nTdofs; i++)
+
+   // The prefix sum turns the counts into the row offsets, and the last entry
+   // of I, which is zero, into the number of entries.
+   ExclusiveScan(true, I, I, height + 1, 0);
+   // Only the number of entries goes to the host, to size J and data: an alias
+   // of the last entry of I copies it alone. Delete() unregisters the alias.
+   Memory<int> last(mat.GetMemoryI(), height, 1);
+   const int nnz = mfem::Read(last, 1, false)[0];
+   last.Delete();
+   return nnz;
+}
+
+
+// mat_ea(i, ic, j, jc, e) gives the test/trial entry in either storage layout.
+template <typename EntityMatrix>
+static void FillEntityJAndData(const EntityMatrix &mat_ea,
+                               const EntityDofMap &test, const EntityDofMap &trial,
+                               SparseMatrix &mat)
+{
+   const int ne = test.ne;
+   const int test_all_dofs = test.ndofs;
+   const int trial_all_dofs = trial.ndofs;
+   const int test_vd = test.vdim;
+   const int trial_vd = trial.vdim;
+   const int test_elt_dofs = test.dof;
+   const int trial_elt_dofs = trial.dof;
+   const bool test_byvdim = test.byvdim;
+   const bool trial_byvdim = trial.byvdim;
+   auto I = mat.ReadI();
+   auto J = mat.WriteJ();
+   auto Data = mat.WriteData();
+   auto test_offsets = test.offsets.Read();
+   auto test_indices = test.indices.Read();
+   auto test_gather_map = test.gather_map.Read();
+   auto trial_offsets = trial.offsets.Read();
+   auto trial_indices = trial.indices.Read();
+   auto trial_gather_map = trial.gather_map.Read();
+
+
+   Array<int> test_el(test.indices.Size() * 3);
+   Array<int> trial_el(trial.indices.Size() * 3);
+   auto d_test_el = Reshape(test_el.Write(), test.indices.Size(), 3);
+   auto d_trial_el = Reshape(trial_el.Write(), trial.indices.Size(), 3);
+
+   // The next free entry of every row, which leaves I untouched
+   const int nTdofs = test_vd*test_all_dofs;
+   Array<int> next(nTdofs);
+   auto d_next = next.Write();
+   mfem::forall(nTdofs, [=] MFEM_HOST_DEVICE (int i) { d_next[i] = I[i]; });
+
+   mfem::forall(ne*test_elt_dofs*test_vd, [=] MFEM_HOST_DEVICE (int iE)
    {
-      const int nnz = h_I[i];
-      h_I[i] = sum;
-      sum+=nnz;
-   }
-   h_I[nTdofs] = sum;
-   // We return the number of nnz
-   return h_I[nTdofs];
+      const int e = iE/(test_elt_dofs*test_vd);
+      const int it = iE%(test_elt_dofs*test_vd);
+      const int i = it%test_elt_dofs;
+      const int test_c = it/test_elt_dofs;
+
+      const int i_gm = e*test_elt_dofs + i;
+      const int i_gm_s = test_gather_map[i_gm];
+      const int i_dof = UnsignIndex(i_gm_s);
+      const int i_sgn = SignedIndexSign(i_gm_s);
+      const int i_L = DofToVDof(i_dof, test_c, test_all_dofs, test_vd,
+                                test_byvdim);
+      const int i_offset = test_offsets[i_dof];
+      const int i_next_offset = test_offsets[i_dof+1];
+      const int i_nbElts = i_next_offset - i_offset;
+
+      int *i_elts = &d_test_el(i_offset, 0);
+      int *i_B = &d_test_el(i_offset, 1);
+      int *i_sgns = &d_test_el(i_offset, 2);
+      for (int e_i = 0; e_i < i_nbElts; ++e_i)
+      {
+         const int i_idx_s = test_indices[i_offset+e_i];
+         const int i_idx = UnsignIndex(i_idx_s);
+         i_elts[e_i] = i_idx/test_elt_dofs;
+         i_B[e_i] = i_idx%test_elt_dofs;
+         i_sgns[e_i] = SignedIndexSign(i_idx_s);
+      }
+      for (int trial_c = 0; trial_c < trial_vd; ++trial_c)
+      {
+         for (int j = 0; j < trial_elt_dofs; j++)
+         {
+            const int j_gm = e*trial_elt_dofs + j;
+            const int j_gm_s = trial_gather_map[j_gm];
+            const int j_dof = UnsignIndex(j_gm_s);
+            const int j_sgn = SignedIndexSign(j_gm_s);
+            const int j_L = DofToVDof(j_dof, trial_c, trial_all_dofs,
+                                      trial_vd, trial_byvdim);
+            const int j_offset = trial_offsets[j_dof];
+            const int j_next_offset = trial_offsets[j_dof+1];
+            const int j_nbElts = j_next_offset - j_offset;
+            if (i_nbElts == 1 || j_nbElts == 1)
+            {
+               const int nnz = GetAndIncrementNnzIndex(i_L, d_next);
+               J[nnz] = j_L;
+               Data[nnz] = i_sgn*j_sgn*mat_ea(i, test_c, j, trial_c, e);
+            }
+            else
+            {
+               int *j_elts = &d_trial_el(j_offset, 0);
+               int *j_B = &d_trial_el(j_offset, 1);
+               int *j_sgns = &d_trial_el(j_offset, 2);
+               for (int e_j = 0; e_j < j_nbElts; ++e_j)
+               {
+                  const int j_idx_s = trial_indices[j_offset+e_j];
+                  const int j_idx = UnsignIndex(j_idx_s);
+                  j_elts[e_j] = j_idx/trial_elt_dofs;
+                  j_B[e_j] = j_idx%trial_elt_dofs;
+                  j_sgns[e_j] = SignedIndexSign(j_idx_s);
+               }
+               const int min_e = GetMinElt(i_elts, i_nbElts,
+                                           j_elts, j_nbElts);
+               if (e == min_e)
+               {
+                  real_t val = 0.0;
+                  for (int k = 0; k < i_nbElts; k++)
+                  {
+                     const int e_i = i_elts[k];
+                     const int i_Bloc = i_B[k];
+                     for (int l = 0; l < j_nbElts; l++)
+                     {
+                        const int e_j = j_elts[l];
+                        const int j_Bloc = j_B[l];
+                        if (e_i == e_j)
+                        {
+                           val += i_sgns[k]*j_sgns[l]*
+                                  mat_ea(i_Bloc, test_c, j_Bloc, trial_c, e_i);
+                        }
+                     }
+                  }
+                  const int nnz = GetAndIncrementNnzIndex(i_L, d_next);
+                  J[nnz] = j_L;
+                  Data[nnz] = val;
+               }
+            }
+         }
+      }
+   });
+}
+
+// AssembleEA supplies one scalar block, even for spaces with vdim > 1.
+static EntityDofMap ScalarElementMap(const ElementRestriction &restriction)
+{
+   EntityDofMap map = restriction.GetEntityDofMap();
+   map.vdim = 1;
+   return map;
+}
+
+int ElementRestriction::FillI(SparseMatrix &mat) const
+{
+   const auto map = ScalarElementMap(*this);
+   return FillEntityI(map, map, mat);
 }
 
 void ElementRestriction::FillJAndData(const Vector &ea_data,
                                       SparseMatrix &mat) const
 {
-   const int all_dofs = ndofs;
-   const int vd = vdim;
-   const int elt_dofs = dof;
-   auto I = mat.ReadWriteI();
-   auto J = mat.WriteJ();
-   auto Data = mat.WriteData();
-   auto d_offsets = offsets.Read();
-   auto d_indices = indices.Read();
-   auto d_gather_map = gather_map.Read();
-   auto mat_ea = Reshape(ea_data.Read(), elt_dofs, elt_dofs, ne);
-
-   Array<int> ij_B_el(indices.Size() * 4);
-   auto d_ij_B_el = Reshape(ij_B_el.Write(), indices.Size(), 4);
-
-   mfem::forall(ne*elt_dofs, [=] MFEM_HOST_DEVICE (int l_dof)
+   const auto map = ScalarElementMap(*this);
+   const auto ea = Reshape(ea_data.Read(), dof, dof, ne);
+   // AssembleEA stores the trial (column) dof first.
+   auto entry = [=] MFEM_HOST_DEVICE (int i, int, int j, int, int e)
    {
-      const int e = l_dof/elt_dofs;
-      const int i = l_dof%elt_dofs;
+      return ea(j, i, e);
+   };
+   FillEntityJAndData(entry, map, map, mat);
+}
 
-      const int i_gm = e*elt_dofs + i;
-      const int i_L = d_gather_map[i_gm];
-      const int i_offset = d_offsets[i_L];
-      const int i_next_offset = d_offsets[i_L+1];
-      const int i_nbElts = i_next_offset - i_offset;
+/** @brief Fill @a mat with the entity matrices @a ea_data of the entities of
+    @a test and @a trial, adding up the entries of the dofs that entities
+    share.
 
-      int *i_elts = &d_ij_B_el(i_offset, 0);
-      int *i_B = &d_ij_B_el(i_offset, 1);
-      for (int e_i = 0; e_i < i_nbElts; ++e_i)
-      {
-         const int i_E = d_indices[i_offset+e_i];
-         i_elts[e_i] = i_E/elt_dofs;
-         i_B[e_i]    = i_E%elt_dofs;
-      }
-      for (int j = 0; j < elt_dofs; j++)
-      {
-         const int j_gm = e*elt_dofs + j;
-         const int j_L = d_gather_map[j_gm];
-         const int j_offset = d_offsets[j_L];
-         const int j_next_offset = d_offsets[j_L+1];
-         const int j_nbElts = j_next_offset - j_offset;
-         if (i_nbElts == 1 || j_nbElts == 1) // no assembly required
-         {
-            const int nnz = GetAndIncrementNnzIndex(i_L, I);
-            J[nnz] = j_L;
-            Data[nnz] = mat_ea(j,i,e);
-         }
-         else // assembly required
-         {
-            int *j_elts = &d_ij_B_el(j_offset, 2);
-            int *j_B = &d_ij_B_el(j_offset, 3);
-            for (int e_j = 0; e_j < j_nbElts; ++e_j)
-            {
-               const int j_E = d_indices[j_offset+e_j];
-               const int elt = j_E/elt_dofs;
-               j_elts[e_j] = elt;
-               j_B[e_j]    = j_E%elt_dofs;
-            }
-            int min_e = GetMinElt(i_elts, i_nbElts, j_elts, j_nbElts);
-            if (e == min_e) // add the nnz only once
-            {
-               real_t val = 0.0;
-               for (int k = 0; k < i_nbElts; k++)
-               {
-                  const int e_i = i_elts[k];
-                  const int i_Bloc = i_B[k];
-                  for (int l = 0; l < j_nbElts; l++)
-                  {
-                     const int e_j = j_elts[l];
-                     const int j_Bloc = j_B[l];
-                     if (e_i == e_j)
-                     {
-                        val += mat_ea(j_Bloc, i_Bloc, e_i);
-                     }
-                  }
-               }
-               const int nnz = GetAndIncrementNnzIndex(i_L, I);
-               J[nnz] = j_L;
-               Data[nnz] = val;
-            }
-         }
-      }
-   });
-   // We need to shift again the entries of I, we do it on CPU as it is very
-   // sequential.
-   auto h_I = mat.HostReadWriteI();
-   const int size = vd*all_dofs;
-   for (int i = 0; i < size; i++)
-   {
-      h_I[size-i] = h_I[size-(i+1)];
-   }
-   h_I[0] = 0;
+    The entity matrices are stored as test_dof x test_vdim x trial_dof x
+    trial_vdim x ne. Any orientation transformations not encoded in @a test
+    or @a trial must already have been applied to these matrices. The size
+    of @a mat has to be set; its I, J and data arrays are replaced.
+
+    Intentionally not exposed in the public interface.
+    */
+void FillSparseMatrix(const Vector &ea_data, const EntityDofMap &test,
+                      const EntityDofMap &trial, SparseMatrix &mat)
+{
+   MFEM_VERIFY(test.ne == trial.ne, "test and trial entity counts differ");
+   MFEM_VERIFY(ea_data.Size() == static_cast<int>(test.dof)*test.vdim*
+               trial.dof*trial.vdim*test.ne,
+               "the entity matrices do not match the test and trial maps");
+   MFEM_VERIFY(mat.Height() == test.vdim*test.ndofs &&
+               mat.Width() == trial.vdim*trial.ndofs,
+               "the size of mat does not match the test and trial spaces");
+   const MemoryType memory_i = mat.GetMemoryI().GetMemoryType();
+   const MemoryType memory_j = mat.GetMemoryJ().GetMemoryType();
+   const MemoryType memory_data = mat.GetMemoryData().GetMemoryType();
+   mat.Clear();
+   mat.OverrideSize(test.vdim*test.ndofs, trial.vdim*trial.ndofs);
+   mat.GetMemoryI().New(mat.Height()+1, memory_i);
+   const int nnz = FillEntityI(test, trial, mat);
+   mat.GetMemoryJ().New(nnz, memory_j);
+   mat.GetMemoryData().New(nnz, memory_data);
+   const auto entry = Reshape(ea_data.Read(), test.dof, test.vdim,
+                              trial.dof, trial.vdim, test.ne);
+   FillEntityJAndData(entry, test, trial, mat);
+}
+
+EntityDofMap ElementRestriction::GetEntityDofMap() const
+{
+   return {ne, dof, ndofs, vdim, byvdim, gather_map, offsets, indices};
 }
 
 L2ElementRestriction::L2ElementRestriction(const FiniteElementSpace &fes)
@@ -605,6 +732,20 @@ void L2ElementRestriction::FillJAndData(const Vector &ea_data,
          Data[offset+j] = mat_ea(j,i,e);
       }
    });
+}
+
+EntityDofMap L2ElementRestriction::GetEntityDofMap() const
+{
+   // Element dof e*ndof + i is the space dof e*ndof + i, of no other element
+   if (identity_offsets.Size() == 0)
+   {
+      MFEM_ASSERT(ndofs == ne*ndof, "unexpected number of dofs");
+      identity.SetSize(ndofs);
+      identity_offsets.SetSize(ndofs + 1);
+      for (int i = 0; i < ndofs; i++) { identity[i] = i; }
+      for (int i = 0; i <= ndofs; i++) { identity_offsets[i] = i; }
+   }
+   return {ne, ndof, ndofs, vdim, byvdim, identity, identity_offsets, identity};
 }
 
 ConformingFaceRestriction::ConformingFaceRestriction(
@@ -738,6 +879,12 @@ void ConformingFaceRestriction::AddAbsMultTranspose(
    ConformingFaceRestriction_AddMultTranspose(
       ndofs, face_dofs, nf, vdim, byvdim, gather_offsets, gather_indices, x, y,
       false, a);
+}
+
+EntityDofMap ConformingFaceRestriction::GetEntityDofMap() const
+{
+   return {nf, face_dofs, ndofs, vdim, byvdim, scatter_indices, gather_offsets,
+           gather_indices};
 }
 
 void ConformingFaceRestriction::CheckFESpace(const ElementDofOrdering
@@ -1115,6 +1262,14 @@ void L2FaceRestriction::AddMultTranspose(const Vector& x, Vector& y,
    {
       SingleValuedConformingAddMultTranspose(x, y);
    }
+}
+
+EntityDofMap L2FaceRestriction::GetEntityDofMap() const
+{
+   MFEM_VERIFY(m == L2FaceValues::SingleValued,
+               "EntityDofMap requires a SingleValued L2 face restriction.");
+   return {nf, face_dofs, ndofs, vdim, byvdim, scatter_indices1, gather_offsets,
+           gather_indices};
 }
 
 void L2FaceRestriction::FillI(SparseMatrix &mat,
@@ -1777,6 +1932,13 @@ void NCL2FaceRestriction::Mult(const Vector& x, Vector& y) const
    {
       SingleValuedConformingMult(x, y);
    }
+}
+
+EntityDofMap NCL2FaceRestriction::GetEntityDofMap() const
+{
+   MFEM_VERIFY(type == FaceType::Boundary,
+               "the interior faces of a nonconforming mesh are interpolated");
+   return L2FaceRestriction::GetEntityDofMap();
 }
 
 void NCL2FaceRestriction::SingleValuedNonconformingTransposeInterpolation(
