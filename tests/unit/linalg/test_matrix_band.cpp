@@ -67,6 +67,12 @@ TEST_CASE("BandMatrix", "[BandMatrix]")
       DenseMatrix diff(size);
       Add(dm, bm_big, -1.0, diff);
       REQUIRE(diff.FNorm() == MFEM_Approx(0.0));
+
+      // Same for the BandMatrix constructor
+      BandMatrix bm_big2(bm, 2*size);
+      REQUIRE(bm_big2.GetBandWidth() == size - 1);
+      Add(dm, bm_big2, -1.0, diff);
+      REQUIRE(diff.FNorm() == MFEM_Approx(0.0));
    }
 
    SECTION("Mult")

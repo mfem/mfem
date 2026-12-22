@@ -59,7 +59,8 @@ BandMatrix::BandMatrix(const BandMatrix &bm, int bw)
    : Matrix(bm.Height(), bm.Width())
 {
    MFEM_ASSERT(bw >= 0, "Negative Bandwidth is not allowed");
-   bandwidth = bw;
+   // A larger bandwidth holds no additional entries
+   bandwidth = std::min(bw, std::max(std::max(height, width) - 1, 0));
    stride = 2*bandwidth + 1;
    if (Height() > 0)
    {

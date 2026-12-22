@@ -62,6 +62,8 @@ public:
    explicit BandMatrix(const DenseMatrix &dm, int bw = -1);
 
    /// Creates a BandMatrix with bandwidth @a bw from a given BandMatrix.
+   /** Entries outside the band are dropped. A bandwidth larger than
+       max(height, width) - 1 is reduced to this value, as in Reset(). */
    explicit BandMatrix(const BandMatrix &bm, int bw);
 
    /// Copy constructor: default
