@@ -833,10 +833,22 @@ EABilinearFormExtension::EABilinearFormExtension(BilinearForm *form)
 
 void EABilinearFormExtension::Assemble()
 {
+   // The element restriction is not set up with libCEED backends (see
+   // SetupRestrictionOperators), and no integrator assembles element matrices
+   // with libCEED. This also covers FABilinearFormExtension::Assemble.
+   MFEM_VERIFY(!DeviceCanUseCeed(), "Element and full assembly are not "
+               "supported with libCEED backends.");
    SetupRestrictionOperators(L2FaceValues::SingleValued);
 
    ne = trial_fes->GetMesh()->GetNE();
-   elemDofs = trial_fes->GetTypicalFE()->GetDof();
+   // For vector spaces, the element matrices couple all the vector components
+   // of the element dofs, ordered as in the E-vector (see ElementRestriction).
+   elemDofs = trial_fes->GetTypicalFE()->GetDof() * trial_fes->GetVDim();
+   MFEM_VERIFY(trial_fes->GetVDim() == 1 ||
+               (a->GetBBFI()->Size() == 0 && a->GetFBFI()->Size() == 0 &&
+                a->GetBFBFI()->Size() == 0),
+               "Element assembly of boundary and face integrators is not "
+               "supported for vector spaces.");
 
    Vector ea_data_tmp;
 
@@ -869,7 +881,14 @@ void EABilinearFormExtension::Assemble()
    };
 
    {
-      ea_data.SetSize(ne*elemDofs*elemDofs);
+      // Compute the size in a wider type: e.g. vector spaces with many
+      // high-order elements can exceed the range of int, the size type of
+      // Vector.
+      const long long ea_size = (long long)ne*elemDofs*elemDofs;
+      MFEM_VERIFY(ea_size <= std::numeric_limits<int>::max(),
+                  "The size of the element matrices (" << ea_size
+                  << ") exceeds the maximum Vector size.");
+      ea_data.SetSize((int)ea_size);
       ea_data.UseDevice(true);
       Array<BilinearFormIntegrator*> &integrators = *a->GetDBFI();
       Array<Array<int>*> &markers_array = *a->GetDBFI_Marker();
@@ -981,6 +1000,60 @@ void EABilinearFormExtension::Assemble()
    {
       auto restFbdr = dynamic_cast<const L2FaceRestriction*>(bdr_face_restrict_lex);
       restFbdr->AddFaceMatricesToElementMatrices(ea_data_bdr, ea_data);
+   }
+
+   ea_assembled = true;
+}
+
+void EABilinearFormExtension::Update()
+{
+   PABilinearFormExtension::Update();
+   ea_assembled = false;
+}
+
+// Add the diagonal of the element matrices A (stored as NDOFS x NDOFS x NE) to
+// the E-vector d (stored as NDOFS x NE).
+static void AddEADiagonal(const int NDOFS, const int NE, const Vector &ea,
+                          Vector &d)
+{
+   if (NE == 0) { return; }
+   const auto A = Reshape(ea.Read(), NDOFS, NDOFS, NE);
+   auto D = Reshape(d.ReadWrite(), NDOFS, NE);
+   mfem::forall(NDOFS*NE, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int i = idx % NDOFS;
+      const int e = idx / NDOFS;
+      D(i, e) += A(i, i, e);
+   });
+}
+
+void EABilinearFormExtension::AssembleDiagonal(Vector &y) const
+{
+   MFEM_VERIFY(factorize_face_terms || a->GetFBFI()->Size() == 0,
+               "AssembleDiagonal is not supported with interior face "
+               "integrators for non-DG spaces.");
+
+   // Domain integrators. For DG spaces, ea_data also contains the face terms
+   // coupling the dofs of each element with themselves.
+   if (elem_restrict)
+   {
+      localY = 0.0;
+      AddEADiagonal(elemDofs, ne, ea_data, localY);
+      elem_restrict->AbsMultTranspose(localY, y);
+   }
+   else
+   {
+      y.UseDevice(true); // typically this is a large vector, so store on device
+      y = 0.0;
+      AddEADiagonal(elemDofs, ne, ea_data, y);
+   }
+
+   // Boundary and boundary face integrators for non-DG spaces
+   if (!factorize_face_terms && bdr_face_restrict_lex && ea_data_bdr.Size() > 0)
+   {
+      bdr_face_Y = 0.0;
+      AddEADiagonal(faceDofs, nf_bdr, ea_data_bdr, bdr_face_Y);
+      bdr_face_restrict_lex->AddAbsMultTranspose(bdr_face_Y, y);
    }
 }
 
@@ -1230,10 +1303,13 @@ void EABilinearFormExtension::MultInternal(const Vector &x, Vector &y,
 void EABilinearFormExtension::GetElementMatrices(
    DenseTensor &element_matrices, ElementDofOrdering ordering, bool add_bdr)
 {
-   // Ensure the EA data is assembled
-   if (ea_data.Size() == 0) { Assemble(); }
+   // Ensure the EA data is assembled. The assembly state is not inferred from
+   // the size of ea_data, which is empty on MPI ranks without elements.
+   if (!ea_assembled) { Assemble(); }
 
    const int ndofs = elemDofs;
+   const int vdim = trial_fes->GetVDim();
+   const int scalar_ndofs = ndofs / vdim;
    element_matrices.SetSize(ndofs, ndofs, ne);
    const int N = element_matrices.TotalSize();
 
@@ -1244,7 +1320,9 @@ void EABilinearFormExtension::GetElementMatrices(
 
    const int *d_dof_map = nullptr;
    Array<int> dof_map;
-   if (ordering == ElementDofOrdering::NATIVE)
+   // Nothing to reorder on MPI ranks without elements, where GetFE(0) is not
+   // valid.
+   if (ordering == ElementDofOrdering::NATIVE && ne > 0)
    {
       const TensorBasisElement* tbe =
          dynamic_cast<const TensorBasisElement*>(trial_fes->GetFE(0));
@@ -1265,11 +1343,13 @@ void EABilinearFormExtension::GetElementMatrices(
          const int e = idx / ndofs / ndofs;
          const int i = idx % ndofs;
          const int j = (idx / ndofs) % ndofs;
-         const int ii_s = d_dof_map[i];
-         const int ii = (ii_s >= 0) ? ii_s : -1 - ii_s;
+         // The dof map acts on the scalar dofs of each vector component
+         const int ci = i / scalar_ndofs, cj = j / scalar_ndofs;
+         const int ii_s = d_dof_map[i % scalar_ndofs];
+         const int ii = ((ii_s >= 0) ? ii_s : -1 - ii_s) + ci*scalar_ndofs;
          const int s_i = (ii_s >= 0) ? 1 : -1;
-         const int jj_s = d_dof_map[j];
-         const int jj = (jj_s >= 0) ? jj_s : -1 - jj_s;
+         const int jj_s = d_dof_map[j % scalar_ndofs];
+         const int jj = ((jj_s >= 0) ? jj_s : -1 - jj_s) + cj*scalar_ndofs;
          const int s_j = (jj_s >= 0) ? 1 : -1;
          d_element_matrices(ii, jj, e) = s_i*s_j*d_ea_data(j, i, e);
       });
@@ -1380,6 +1460,9 @@ void FABilinearFormExtension::Assemble()
 {
    EABilinearFormExtension::Assemble();
    FiniteElementSpace &fes = *a->FESpace();
+   MFEM_VERIFY(!fes.IsDGSpace() || fes.GetVDim() == 1,
+               "Full assembly of DG spaces is not supported for vector "
+               "spaces.");
    int width = fes.GetVSize();
    int height = fes.GetVSize();
    bool keep_nbr_block = false;

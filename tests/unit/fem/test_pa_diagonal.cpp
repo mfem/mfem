@@ -418,6 +418,51 @@ TEST_CASE("Elasticity Diagonal PA",
    REQUIRE(diag_fa.Normlinf() == MFEM_Approx(0.0));
 }
 
+TEST_CASE("Elasticity Diagonal accumulate",
+          "[AssembleDiagonal][PartialAssembly][ElasticityPA][GPU]")
+{
+   // The diagonal of the elasticity integrator must be added to the diagonal of
+   // the integrators preceding it. Element and full assembly inherit the
+   // diagonal assembly from partial assembly.
+   const auto assembly = GENERATE(AssemblyLevel::PARTIAL,
+                                  AssemblyLevel::ELEMENT,
+                                  AssemblyLevel::FULL);
+   const auto dim = GENERATE(2, 3);
+   const auto order = GENERATE(1, 2);
+   const auto ordering = GENERATE(Ordering::byNODES, Ordering::byVDIM);
+   const bool mass_first = GENERATE(true, false);
+   CAPTURE(assembly, dim, order, ordering, mass_first);
+
+   Mesh mesh = dim == 2
+               ? Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL)
+               : Mesh::MakeCartesian3D(2, 2, 2, Element::HEXAHEDRON);
+
+   H1_FECollection fec(order, dim);
+   FiniteElementSpace fes(&mesh, &fec, dim, ordering);
+
+   // Scale the mass term to be comparable to the elasticity term.
+   ConstantCoefficient rho(100.0), lambda(1.0), mu(1.0);
+
+   BilinearForm form(&fes), form_ref(&fes);
+   form.SetAssemblyLevel(assembly);
+   for (BilinearForm *a : {&form_ref, &form})
+   {
+      if (mass_first) { a->AddDomainIntegrator(new VectorMassIntegrator(rho)); }
+      a->AddDomainIntegrator(new ElasticityIntegrator(lambda, mu));
+      if (!mass_first) { a->AddDomainIntegrator(new VectorMassIntegrator(rho)); }
+      a->Assemble();
+   }
+   form_ref.Finalize();
+
+   Vector diag(fes.GetVSize()), diag_ref(fes.GetVSize());
+   form.AssembleDiagonal(diag);
+   form_ref.SpMat().GetDiag(diag_ref);
+
+   const real_t ref_norm = diag_ref.Normlinf();
+   diag -= diag_ref;
+   REQUIRE(diag.Normlinf() / ref_norm == MFEM_Approx(0.0));
+}
+
 TEST_CASE("Hcurl/Hdiv diagonal PA",
           "[GPU][PartialAssembly][AssembleDiagonal]")
 {
@@ -603,6 +648,75 @@ TEST_CASE("Hcurl nonlinear diagonal PA",
    state = 0.0;
    nlf_pa.GetGradient(state).AssembleDiagonal(diag_pa);
    REQUIRE(diag_pa.Sum() == MFEM_Approx(8.));
+}
+
+TEST_CASE("Element and Full Assembly Diagonal", "[AssembleDiagonal][GPU]")
+{
+   const int dim = GENERATE(2, 3);
+   // 0: vector mass and elasticity, also compared with partial assembly
+   // 1: vector mass with a vector coefficient (no partial assembly diagonal)
+   // 2: DG mass and trace terms (partial assembly omits the face terms)
+   const int problem = GENERATE(0, 1, 2);
+   CAPTURE(dim, problem);
+
+   Mesh mesh = (dim == 2) ?
+               Mesh::MakeCartesian2D(3, 3, Element::QUADRILATERAL) :
+               Mesh::MakeCartesian3D(2, 2, 2, Element::HEXAHEDRON);
+   const int order = 2;
+   std::unique_ptr<FiniteElementCollection> fec;
+   if (problem == 2)
+   {
+      fec.reset(new L2_FECollection(order, dim, BasisType::GaussLobatto));
+   }
+   else { fec.reset(new H1_FECollection(order, dim)); }
+   FiniteElementSpace fes(&mesh, fec.get(), (problem == 2) ? 1 : dim);
+
+   Vector c(dim);
+   for (int i = 0; i < dim; i++) { c(i) = 1.0 + i; }
+   VectorConstantCoefficient vq(c);
+   ConstantCoefficient one(1.0), two(2.0);
+   auto add_integrators = [&](BilinearForm &a)
+   {
+      if (problem == 0)
+      {
+         a.AddDomainIntegrator(new VectorMassIntegrator(one));
+         a.AddDomainIntegrator(new ElasticityIntegrator(two, one));
+      }
+      else if (problem == 1)
+      {
+         a.AddDomainIntegrator(new VectorMassIntegrator(vq));
+      }
+      else
+      {
+         a.AddDomainIntegrator(new MassIntegrator);
+         a.AddInteriorFaceIntegrator(new DGTraceIntegrator(vq, 1.0, -0.5));
+         a.AddBdrFaceIntegrator(new DGTraceIntegrator(vq, 1.0, -0.5));
+      }
+   };
+
+   BilinearForm a_legacy(&fes);
+   add_integrators(a_legacy);
+   a_legacy.Assemble();
+   a_legacy.Finalize();
+   Vector diag_legacy(fes.GetTrueVSize());
+   a_legacy.AssembleDiagonal(diag_legacy);
+
+   std::vector<AssemblyLevel> levels = {AssemblyLevel::ELEMENT,
+                                        AssemblyLevel::FULL
+                                       };
+   if (problem == 0) { levels.push_back(AssemblyLevel::PARTIAL); }
+   for (const AssemblyLevel level : levels)
+   {
+      CAPTURE(int(level));
+      BilinearForm a(&fes);
+      a.SetAssemblyLevel(level);
+      add_integrators(a);
+      a.Assemble();
+      Vector diag(fes.GetTrueVSize());
+      a.AssembleDiagonal(diag);
+      diag -= diag_legacy;
+      REQUIRE(diag.Norml2() / diag_legacy.Norml2() == MFEM_Approx(0.0));
+   }
 }
 
 } // namespace assemblediagonalpa

@@ -155,11 +155,25 @@ protected:
    int faceDofs;
    Vector ea_data_int, ea_data_ext, ea_data_bdr;
    bool factorize_face_terms;
+   /// Whether Assemble() has been called since construction or the last
+   /// Update(). This cannot be inferred from the size of @a ea_data, which is
+   /// empty on MPI ranks without elements.
+   bool ea_assembled = false;
 
 public:
    EABilinearFormExtension(BilinearForm *form);
 
    void Assemble() override;
+
+   void Update() override;
+
+   /// @brief Assemble the diagonal of the operator from the element matrices.
+   ///
+   /// The diagonal is extracted from the assembled element (and, for non-DG
+   /// spaces, boundary face) matrices, so it is available for every integrator
+   /// that supports element assembly, independently of the integrator's
+   /// support for AssembleDiagonalPA().
+   void AssembleDiagonal(Vector &diag) const override;
 
    void Mult(const Vector &x, Vector &y) const override
    { MultInternal(x, y, false); }
