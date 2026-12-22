@@ -183,6 +183,11 @@ Miscellaneous
 - Added DenseMatrixStack for storing stacks of dense matrices with
   layer-specific dimensions, including rectangular local operators.
 
+- Fixed the CMake FindPETSc module to detect PETSc installed with --prefix,
+  where the configuration files are directly under PETSC_DIR without a
+  PETSC_ARCH subdirectory, and clarified the error message for an invalid
+  PETSC_DIR/PETSC_ARCH pair.
+
 
 Version 4.10, released on Sep 1, 2026
 =====================================
