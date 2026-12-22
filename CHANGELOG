@@ -137,7 +137,9 @@ Miscellaneous
 
 - Added the classes BandMatrix and BandMatrixInverse for matrices with a small
   bandwidth. The inverse uses the LAPACK band solvers, without LAPACK the matrix
-  is converted to a DenseMatrix.
+  is converted to a DenseMatrix. The functions BandedSolve and
+  BandedFactorizedSolve are deprecated, use BandMatrix and BandMatrixInverse
+  instead.
 
 
 Version 4.10, released on Sep 1, 2026

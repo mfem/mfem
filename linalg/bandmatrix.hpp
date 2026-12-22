@@ -58,7 +58,7 @@ public:
 
    /// Creates a BandMatrix from a given DenseMatrix.
    /** If @a bw is not specified (or negative) then the bandwidth is determined.
-       If @a bw is specified this bandwidth is used.*/
+       If @a bw is specified this bandwidth is used, see Reset(). */
    explicit BandMatrix(const DenseMatrix &dm, int bw = -1);
 
    /// Creates a BandMatrix with bandwidth @a bw from a given BandMatrix.
@@ -99,12 +99,15 @@ public:
    /// Creates a band matrix from a given DenseMatrix.
    /** The bandwidth is the smallest one that contains all entries with
        |a_ij| > @a tol. */
-   void Reset(const DenseMatrix &dm, real_t tol = 0.0);
+   void ResetWithTolerance(const DenseMatrix &dm, real_t tol = 0.0);
 
    /// Creates a band matrix from a given DenseMatrix.
    /** @a bw is the specified bandwidth, entries outside the band are
-       dropped. */
-   void Reset(const DenseMatrix &dm, int bw);
+       dropped. If @a bw is negative the bandwidth is determined as in
+       ResetWithTolerance() with tolerance 0. A bandwidth larger than
+       max(height, width) - 1 holds no additional entries, and is reduced to
+       this value, so GetBandWidth() may return less than @a bw. */
+   void Reset(const DenseMatrix &dm, int bw = -1);
 
    /// Change the data array and the size of the BandMatrix.
    /** The BandMatrix does not assume ownership of the data array,
@@ -258,12 +261,22 @@ public:
    ///@}
 
    /// Replaces the current matrix with its inverse
-   /** The exact inverse is computed first; note that in general it has full
-       bandwidth. If @a tol is zero or negative, the exact inverse is stored
-       (and @a bw is ignored). Otherwise, the inverse is truncated to the
-       minimum bandwidth for which the Frobenius norm of approx(inv(A))*A - I
-       is below @a tol. If @a bw is non-negative, this bandwidth is used
-       instead, and an error is raised if it does not achieve @a tol. */
+   /** The exact inverse inv(A) is always computed first, as a DenseMatrix;
+       note that in general it has full bandwidth. It is then stored as a
+       BandMatrix, approx(inv(A)), with entries outside the band dropped:
+
+       | @a tol | @a bw | Stored bandwidth                                  |
+       |--------|-------|---------------------------------------------------|
+       | <= 0   | < 0   | Bandwidth of inv(A): the exact inverse            |
+       | <= 0   | >= 0  | @a bw, the accuracy is not checked                |
+       | > 0    | < 0   | Minimum bandwidth with error below @a tol         |
+       | > 0    | >= 0  | @a bw, an error is raised if error >= @a tol      |
+
+       The error is the Frobenius norm of approx(inv(A))*A - I. A non-negative
+       @a bw larger than Height() - 1 is reduced to Height() - 1, see Reset().
+
+       Note that this truncates the inverse of A, while Inverse(tol, bw)
+       computes the inverse of A with a reduced bandwidth. */
    void Invert(real_t tol = -1.0, int bw = -1);
 
    /// Returns a copy of the BandMatrix as a DenseMatrix.
@@ -416,15 +429,6 @@ public:
 };
 
 
-
-#ifdef MFEM_USE_LAPACK
-MFEM_DEPRECATED void BandedSolve(int KL, int KU,
-                                 DenseMatrix &AB, DenseMatrix &B,
-                                 Array<int> &ipiv);
-MFEM_DEPRECATED void BandedFactorizedSolve(int KL, int KU,
-                                           DenseMatrix &AB,DenseMatrix &B,
-                                           bool transpose, Array<int> &ipiv);
-#endif
 
 // Inline methods
 inline real_t &BandMatrix::operator()(int i, int j)

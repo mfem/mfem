@@ -23,7 +23,8 @@ BandMatrix::BandMatrix() : Matrix(0) { bandwidth = stride = 0;}
 BandMatrix::BandMatrix(int s, int bw) : Matrix(s)
 {
    MFEM_ASSERT(s >= 0, "invalid BandMatrix size: " << s);
-   MFEM_ASSERT(s > bw, "invalid bandwidth size: " << bw);
+   MFEM_ASSERT(s > bw || (s == 0 && bw == 0),
+               "invalid bandwidth size: " << bw);
    MFEM_ASSERT(bw >= 0, "invalid bandwidth size: " << bw);
    bandwidth = bw; stride = 2*bw + 1;
    if (s > 0)
@@ -37,7 +38,8 @@ BandMatrix::BandMatrix(int h, int w, int bw) : Matrix(h,w)
 {
    MFEM_ASSERT(h >= 0, "invalid BandMatrix size: " << h);
    MFEM_ASSERT(w >= 0, "invalid BandMatrix size: " << w);
-   MFEM_ASSERT(w > bw, "invalid bandwidth size: " << bw);
+   MFEM_ASSERT(w > bw || (w == 0 && bw == 0),
+               "invalid bandwidth size: " << bw);
    MFEM_ASSERT(bw >= 0, "invalid bandwidth size: " << bw);
    bandwidth = bw; stride = 2*bw + 1;
    if (h > 0)
@@ -50,14 +52,7 @@ BandMatrix::BandMatrix(int h, int w, int bw) : Matrix(h,w)
 BandMatrix::BandMatrix(const DenseMatrix &dm, int bw)
    : Matrix(dm.Height(), dm.Width())
 {
-   if (bw >= 0)
-   {
-      Reset(dm, bw);
-   }
-   else
-   {
-      Reset(dm, real_t(0.0));
-   }
+   Reset(dm, bw);
 }
 
 BandMatrix::BandMatrix(const BandMatrix &bm, int bw)
@@ -82,7 +77,7 @@ BandMatrix::BandMatrix(const BandMatrix &bm, int bw)
    }
 }
 
-void BandMatrix::Reset(const DenseMatrix &dm, real_t tol)
+void BandMatrix::ResetWithTolerance(const DenseMatrix &dm, real_t tol)
 {
    int bw = 0;
    for (int i = 0; i < dm.Height(); i++)
@@ -102,11 +97,16 @@ void BandMatrix::Reset(const DenseMatrix &dm, real_t tol)
 
 void BandMatrix::Reset(const DenseMatrix &dm, int bw)
 {
-   MFEM_ASSERT(bw >= 0, "Negative Bandwidth is not allowed");
+   if (bw < 0)
+   {
+      ResetWithTolerance(dm, 0.0);
+      return;
+   }
    height = dm.Height();
    width = dm.Width();
 
-   bandwidth = bw;
+   // A larger bandwidth holds no additional entries
+   bandwidth = std::min(bw, std::max(std::max(height, width) - 1, 0));
 
    stride = 2*bandwidth + 1;
    if (Height() > 0)
@@ -134,7 +134,8 @@ void BandMatrix::SetSize(int h, int w, int bw)
 {
    MFEM_ASSERT(h >= 0, "invalid BandMatrix size: " << h);
    MFEM_ASSERT(w >= 0, "invalid BandMatrix size: " << w);
-   MFEM_ASSERT(w > bw, "invalid bandwidth size: " << bw);
+   MFEM_ASSERT(w > bw || (w == 0 && bw == 0),
+               "invalid bandwidth size: " << bw);
    MFEM_ASSERT(bw >= 0, "invalid bandwidth size: " << bw);
    if (Height() == h && Width() == w && bandwidth == bw)
    {
@@ -275,11 +276,13 @@ void BandMatrix::Invert(real_t tol, int bw)
    }
 #endif
 
+   // Compute the exact inverse, then truncate it, see the table in the header
    DenseMatrix inv(height);
    Inverse(inv);
    if (tol <= 0.0)
    {
-      Reset(inv, real_t(0.0));
+      // No accuracy required: exact inverse (bw < 0) or truncated to bw
+      Reset(inv, bw);
    }
    else
    {

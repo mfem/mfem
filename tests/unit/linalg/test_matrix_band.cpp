@@ -51,6 +51,24 @@ TEST_CASE("BandMatrix", "[BandMatrix]")
       REQUIRE(diff.FNorm() == MFEM_Approx(0.0));
    }
 
+   SECTION("Reset")
+   {
+      // An int argument is a bandwidth, a real_t argument a tolerance
+      BandMatrix bm_bw;
+      bm_bw.Reset(dm, 0);
+      REQUIRE(bm_bw.GetBandWidth() == 0);
+      BandMatrix bm_tol;
+      bm_tol.ResetWithTolerance(dm, 0.0);
+      REQUIRE(bm_tol.GetBandWidth() == bandwidth);
+
+      // A bandwidth larger than size - 1 is reduced to size - 1
+      BandMatrix bm_big(dm, 2*size);
+      REQUIRE(bm_big.GetBandWidth() == size - 1);
+      DenseMatrix diff(size);
+      Add(dm, bm_big, -1.0, diff);
+      REQUIRE(diff.FNorm() == MFEM_Approx(0.0));
+   }
+
    SECTION("Mult")
    {
       Vector x(size);
@@ -107,6 +125,19 @@ TEST_CASE("BandMatrix", "[BandMatrix]")
       ans -= DenseMatrix::Identity(size);
       REQUIRE(ans.FNorm() == MFEM_Approx(0.0, 1e-6, 1e-6));
    }
+}
+
+TEST_CASE("Empty BandMatrix", "[BandMatrix]")
+{
+   BandMatrix bm(0, 0);
+   REQUIRE(bm.Height() == 0);
+   REQUIRE(bm.Width() == 0);
+   REQUIRE(bm.GetBandWidth() == 0);
+
+   bm.SetSize(2, 1);
+   bm.SetSize(0, 0, 0);
+   REQUIRE(bm.Height() == 0);
+   REQUIRE(bm.Width() == 0);
 }
 
 TEST_CASE("Approximate inverse of BandMatrix", "[BandMatrix]")
@@ -183,6 +214,28 @@ TEST_CASE("Approximate inverse of BandMatrix", "[BandMatrix]")
       }
    }
 
+
+   SECTION("Approx Inverse -- truncate without tolerance")
+   {
+      // Without tolerance the exact inverse is truncated to the given bandwidth
+      BandMatrix exact(bm);
+      exact.Invert();
+      for (int bw = 0; bw < size; bw++)
+      {
+         BandMatrix ainv(bm);
+         ainv.Invert(-1.0, bw);
+         REQUIRE(ainv.GetBandWidth() == bw);
+
+         DenseMatrix diff = ainv.ToDenseMatrix();
+         diff -= BandMatrix(exact, bw).ToDenseMatrix();
+         REQUIRE(diff.FNorm() == MFEM_Approx(0.0));
+      }
+
+      // A larger bandwidth is reduced to size - 1
+      BandMatrix ainv(bm);
+      ainv.Invert(0.0, 2*size);
+      REQUIRE(ainv.GetBandWidth() == size - 1);
+   }
 
    SECTION("Approx Inverse -- reduce bandwidth of input")
    {
