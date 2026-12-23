@@ -153,6 +153,15 @@ public:
 // i.e., the lowest relative tolerance reachable with a float Mult kernel.
 class NormProfiler
 {
+public:
+   /// Selection of the float elements in Switch().
+   enum Selection
+   {
+      UNIFORM = 0, ///< uniform threshold budget / ne (one pass), conservative
+      GREEDY = 1, ///< smallest estimates first (sorting), the largest set
+   };
+
+private:
    const Operator *R;           // element restriction (lexicographic)
    const Array<int> &ess_tdofs; // essential dofs, zeroed in the residual
    Vector sens; // per-element first-order change of |r|^2, relative, max
@@ -187,8 +196,11 @@ public:
    /** @brief Precision switching of the Mult kernel, based on the double
        residual r (input/output) and the float-double differences of the last
        profiled Mult. The contributions of the elements in a set F are replaced
-       by the float ones, r <- r - dr_F, with F chosen greedily (smallest
-       estimates first) such that | |r - dr_F| - |r| | <= tol. This uses the
+       by the float ones, r <- r - dr_F, such that | |r - dr_F| - |r| | <= tol.
+       The set F is selected by the method @a sel, see Selection:
+         UNIFORM: est_e <= budget / ne (one pass, conservative).
+         GREEDY:  smallest estimates first (sorting, the largest F),
+       This uses the
        rigorous per-element bound of the change of |r|^2:
          | |r - dr_F|^2 - |r|^2 | <= sum_{e in F} est_e,
          est_e = 2 |(R r)_e| |dy_e| + m |dy_e|^2,
@@ -196,7 +208,8 @@ public:
          min((|r| + tol)^2 - |r|^2, |r|^2 - (|r| - tol)^2) = 2 |r| tol - tol^2
        (zero if tol > 2 |r|), which bounds the change in both directions.
        Returns the fraction of float elements. */
-   real_t Switch(const TMOP_Integrator &ti, Vector &r, real_t tol)
+   real_t Switch(const TMOP_Integrator &ti, Vector &r, real_t tol,
+                 int sel = Selection::UNIFORM)
    {
       const Vector &diff = ti.GetPrecisionDiff_Mult();
       if (diff.Size() != re.Size()) { return 0.; }
@@ -219,23 +232,42 @@ public:
          est(e) = 2. * sqrt(rr_e * dd_e) + dof_mult * dd_e;
       }
 
-      // Greedy selection of the float elements.
-      std::vector<int> order(ne);
-      std::iota(order.begin(), order.end(), 0);
-      std::sort(order.begin(), order.end(), [&](int i, int j) { return est(i) < est(j); });
+      // Selection of the float elements.
       dyF.SetSize(re.Size());
       dyF = 0.;
       flt = 0.;
-      real_t sum = 0.;
       int nf = 0;
-      for (int e : order)
+      auto AddFloat = [&](int e)
       {
-         if (sum + est(e) > budget) { break; }
-         sum += est(e);
          flt(e) = 1.;
          nf++;
          for (int i = e*esz; i < (e+1)*esz; i++) { dyF(i) = df[i]; }
+      };
+      if (sel == UNIFORM)
+      {
+         // Uniform threshold: at most ne elements, each within budget / ne.
+         const real_t t = budget / ne;
+         for (int e = 0; e < ne; e++)
+         {
+            if (est(e) <= t) { AddFloat(e); }
+         }
       }
+      else if (sel == GREEDY)
+      {
+         // Greedy: smallest estimates first, while the budget allows.
+         std::vector<int> order(ne);
+         std::iota(order.begin(), order.end(), 0);
+         std::sort(order.begin(), order.end(),
+         [&](int i, int j) { return est(i) < est(j); });
+         real_t sum = 0.;
+         for (int e : order)
+         {
+            if (sum + est(e) > budget) { break; }
+            sum += est(e);
+            AddFloat(e);
+         }
+      }
+      else { MFEM_ABORT("Unknown precision switching selection " << int(sel)); }
 
       // Mixed precision residual: r <- r - R^T dy_F (essential dofs zeroed).
       dr.SetSize(r.Size());
@@ -559,6 +591,7 @@ int main(int argc, char *argv[])
    bool detj_bound       = false;
    bool prec_prof        = false;
    real_t prec_switch    = 0.0;
+   int prec_switch_sel   = NormProfiler::Selection::UNIFORM;
 
    // Parse command-line options.
    OptionsParser args(argc, argv);
@@ -723,6 +756,9 @@ int main(int argc, char *argv[])
                   "--no-prec-profile",
                   "Enable precision profiling (compares double and float "
                   "precision results of the PA kernels).");
+   args.AddOption(&prec_switch_sel, "-pss", "--prec-switch-select",
+                  "Selection of the float elements in precision switching:\n\t"
+                  "0 - uniform threshold budget/ne, 1 - greedy (sorting).");
    args.AddOption(&prec_switch, "-psw", "--prec-switch",
                   "Precision switching of the Mult kernel in the Newton\n\t"
                   "residual (0 = off, implies -pp): the float element results\n\t"
@@ -1686,7 +1722,7 @@ int main(int argc, char *argv[])
       {
          if (prec_switch <= 0.) { return; }
          const real_t tol = prec_switch * std::max(norm, norm_goal);
-         const real_t frac = solver_norm.Switch(*tmop_integ, r, tol);
+         const real_t frac = solver_norm.Switch(*tmop_integ, r, tol, prec_switch_sel);
          const real_t norm_d = norm;
          norm = solver.Norm(r);
          cout << "Precision switching: float elements " << 100. * frac
