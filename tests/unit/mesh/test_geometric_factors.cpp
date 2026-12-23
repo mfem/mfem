@@ -90,3 +90,49 @@ TEST_CASE("Face geometric factor Jacobians", "[Mesh]")
       ++idx;
    }
 }
+
+TEST_CASE("Geometric parameters finite near-collinear Jacobian", "[Mesh]")
+{
+   Mesh mesh = Mesh::MakeCartesian3D(1, 1, 1, Element::HEXAHEDRON,
+                                     1.0, 1.0, 1.0);
+   DenseMatrix J(3, 3);
+   J = 0.0;
+   // Near-collinear columns chosen so their normalized dot product rounds
+   // slightly above 1 in both double and single precision. Only the
+   // cosine arguments are clamped; orientation is not defined for exactly
+   // collinear or zero columns.
+   J(0,0) = MFEM_PRECISION_SWITCH(0.9034701816518086, -0.0135010481f);
+   J(1,0) = MFEM_PRECISION_SWITCH(0.09401229776087457, 0.822194457f);
+   J(2,0) = MFEM_PRECISION_SWITCH(-0.7434992493538084, -0.971920729f);
+   J(0,1) = MFEM_PRECISION_SWITCH(0.9034701724345549, -0.0135010472f);
+   J(1,1) = MFEM_PRECISION_SWITCH(0.09401229318361631, 0.822194517f);
+   J(2,1) = MFEM_PRECISION_SWITCH(-0.7434992471518571, -0.971920609f);
+   J(0,2) = 0.0;
+   J(1,2) = 1.0;
+   J(2,2) = 0.0;
+
+   real_t volume;
+   Vector aspr, skew, ori;
+   mesh.GetGeometricParametersFromJacobian(J, volume, aspr, skew, ori);
+   const real_t pi = real_t(3.14159265358979323846);
+   REQUIRE(std::isfinite(volume));
+   REQUIRE(volume > 0.0);
+   REQUIRE(std::isfinite(aspr(0)));
+   REQUIRE(std::isfinite(aspr(1)));
+   REQUIRE(std::isfinite(aspr(2)));
+   REQUIRE(std::isfinite(aspr(3)));
+   REQUIRE(std::isfinite(skew(0)));
+   REQUIRE(std::isfinite(skew(1)));
+   REQUIRE(std::isfinite(skew(2)));
+   REQUIRE(std::isfinite(ori(0)));
+   REQUIRE(std::isfinite(ori(1)));
+   REQUIRE(std::isfinite(ori(2)));
+   REQUIRE(std::isfinite(ori(3)));
+   REQUIRE(skew(0) >= real_t(0.0));
+   REQUIRE(skew(0) <= pi);
+   REQUIRE(skew(1) == MFEM_Approx(
+              MFEM_PRECISION_SWITCH(1.4906205599141544, 0.868706882)));
+   REQUIRE(ori(3) == MFEM_Approx(
+              MFEM_PRECISION_SWITCH(2.3463708154877723, 1.74893212f),
+              MFEM_PRECISION_SWITCH(1e-12, 1e-5)));
+}
