@@ -749,7 +749,7 @@ void TMOPNewtonSolver::Mult(const Vector &b, Vector &x) const
       // Form the final mesh using the computed displacement.
       if (periodic)
       {
-         Vector dx_loc(nlf->FESpace()->GetVSize());
+         dx_loc.SetSize(nlf->FESpace()->GetVSize(), dx);
          const Operator *Pd = nlf->FESpace()->GetProlongationMatrix();
          if (Pd) { Pd->Mult(dx, dx_loc); }
          else    { dx_loc = dx; }
@@ -932,7 +932,7 @@ void TMOPNewtonSolver::ProcessNewState(const Vector &dx) const
       }
    }
 
-   Vector dx_loc(nlf->Prolongate(dx));
+   dx_loc = nlf->Prolongate(dx);
 
    const FiniteElementSpace *dx_fes = nlf->FESpace();
    for (int i = 0; i < integs.Size(); i++)

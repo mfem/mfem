@@ -90,7 +90,7 @@ int main (int argc, char *argv[])
    // Move the mesh nodes to have non-trivial problem.
    coord_x.HostReadWrite();
    const int N = coord_x.Size() / dim;
-   double a, b, c;
+   double a, b, q;
    for (int i = 0; i < N; i++)
    {
       double x = coord_x(i);
@@ -104,11 +104,11 @@ int main (int argc, char *argv[])
       {
          // a adds deformation inside.
          // b pulls the top-right corner out.
-         // c adds boundary deformation.
-         // a = 0.0, b = 0.5, c = 0.0; // linear.
-         a = 0.2, b = 0.5, c = 1.5; // curved.
-         coord_x(i)     = x + a * sin(0.5 * M_PI * x) * sin(c * M_PI * y)   + b * x * y;
-         coord_x(i + N) = y + a * sin(c * M_PI * x)   * sin(0.5 * M_PI * y) + b * x * y;
+         // q adds boundary deformation.
+         // a = 0.0, b = 0.5, q = 0.0; // linear.
+         a = 0.2, b = 0.5, q = 1.5; // curved.
+         coord_x(i)     = x + a * sin(0.5 * M_PI * x) * sin(q * M_PI * y)   + b * x * y;
+         coord_x(i + N) = y + a * sin(q * M_PI * x)   * sin(0.5 * M_PI * y) + b * x * y;
       }
 
       else if (dim == 3)
@@ -116,14 +116,14 @@ int main (int argc, char *argv[])
          double z = coord_x(i + 2*N);
          z = z + z * (1 - z) * 0.4;
 
-         // a, b, and c have similar actions to 2D case.
-         a = 0.2, b = 0.1, c = 1.1;
+         // a, b, and q have similar actions to the 2D case.
+         a = 0.2, b = 0.1, q = 1.1;
 
-         coord_x(i)       = x + a * sin(0.5 * M_PI * x) * sin(c * M_PI * y) * sin(
-                               c * M_PI * z) + b * x * y * z;
-         coord_x(i + N)   = y + a * sin(c * M_PI * x) * sin(0.5 * M_PI * y) * sin(
-                               c * M_PI * z) + b * x * y * z;
-         coord_x(i + 2*N) = z + a * sin(c * M_PI * x) * sin(c * M_PI * y) * sin(
+         coord_x(i)       = x + a * sin(0.5 * M_PI * x) * sin(q * M_PI * y) * sin(
+                               q * M_PI * z) + b * x * y * z;
+         coord_x(i + N)   = y + a * sin(q * M_PI * x) * sin(0.5 * M_PI * y) * sin(
+                               q * M_PI * z) + b * x * y * z;
+         coord_x(i + 2*N) = z + a * sin(q * M_PI * x) * sin(q * M_PI * y) * sin(
                                0.5 * M_PI * z) + b * x * y * z;
       }
 
@@ -355,8 +355,8 @@ int main (int argc, char *argv[])
 
    if (dim == 2)
    {
-      owned_surfaces.emplace_back(new Curve_Sine_Top(a, b, c));
-      owned_surfaces.emplace_back(new Curve_Sine_Right(a, b, c));
+      owned_surfaces.emplace_back(new Curve_Sine_Top(a, b, q));
+      owned_surfaces.emplace_back(new Curve_Sine_Right(a, b, q));
       owned_surfaces.emplace_back(new Line_Bottom);
       owned_surfaces.emplace_back(new Line_Left);
    }
@@ -364,23 +364,23 @@ int main (int argc, char *argv[])
    {
       // Each 2D surface and 1D edge of cube has its own AnalyticSurface.
       owned_surfaces.emplace_back(new AxisAlignedPlane(0, 0.0));
-      owned_surfaces.emplace_back(new CubeFace_X(a, b, c));
+      owned_surfaces.emplace_back(new CubeFace_X(a, b, q));
       owned_surfaces.emplace_back(new AxisAlignedPlane(1, 0.0));
-      owned_surfaces.emplace_back(new CubeFace_Y(a, b, c));
+      owned_surfaces.emplace_back(new CubeFace_Y(a, b, q));
       owned_surfaces.emplace_back(new AxisAlignedPlane(2, 0.0));
-      owned_surfaces.emplace_back(new CubeFace_Z(a, b, c));
+      owned_surfaces.emplace_back(new CubeFace_Z(a, b, q));
       owned_surfaces.emplace_back(new AxisAlignedEdge(2, 0.0, 0.0));
       owned_surfaces.emplace_back(new AxisAlignedEdge(2, 0.0, 1.0));
       owned_surfaces.emplace_back(new AxisAlignedEdge(2, 1.0, 0.0));
-      owned_surfaces.emplace_back(new CubeEdge_XY(a, b, c));
+      owned_surfaces.emplace_back(new CubeEdge_XY(a, b, q));
       owned_surfaces.emplace_back(new AxisAlignedEdge(1, 0.0, 0.0));
       owned_surfaces.emplace_back(new AxisAlignedEdge(1, 0.0, 1.0));
       owned_surfaces.emplace_back(new AxisAlignedEdge(1, 1.0, 0.0));
-      owned_surfaces.emplace_back(new CubeEdge_XZ(a, b, c));
+      owned_surfaces.emplace_back(new CubeEdge_XZ(a, b, q));
       owned_surfaces.emplace_back(new AxisAlignedEdge(0, 0.0, 0.0));
       owned_surfaces.emplace_back(new AxisAlignedEdge(0, 0.0, 1.0));
       owned_surfaces.emplace_back(new AxisAlignedEdge(0, 1.0, 0.0));
-      owned_surfaces.emplace_back(new CubeEdge_YZ(a, b, c));
+      owned_surfaces.emplace_back(new CubeEdge_YZ(a, b, q));
    }
    for (auto &surface : owned_surfaces)
    {

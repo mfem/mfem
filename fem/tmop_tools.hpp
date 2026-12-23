@@ -215,7 +215,7 @@ protected:
 
    MemoryType temp_mt = MemoryType::DEFAULT;
 
-   // Storage for the local displacement used by ProcessNewState(). Keeping
+   // Storage for the local state used by ProcessNewState(). Keeping
    // this vector avoids reallocating it on every Newton iteration.
    mutable Vector dx_loc;
 
