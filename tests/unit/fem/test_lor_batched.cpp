@@ -131,9 +131,73 @@ std::unique_ptr<MatrixCoefficient> make_matrix_coeff(int dim)
    return std::make_unique<MatrixFunctionCoefficient>(dim, matrix_fn(dim));
 }
 
+/// @brief Grid function versions of the coefficients above, used to test
+/// subelement Gauss quadrature.
+///
+/// With subelement Gauss quadrature, legacy assembly evaluates a
+/// FunctionCoefficient at the Gauss points of the straight-sided LOR elements,
+/// while batched assembly evaluates it at the same reference points of the
+/// curved high-order element. On curved meshes these are different physical
+/// points, so the two matrices differ. A grid function coefficient maps the LOR
+/// points back to the high-order element, so both evaluate it at the same
+/// points.
+class GridFunctionCoefficients
+{
+   const int sdim;
+   H1_FECollection fec;
+   FiniteElementSpace fes_scalar, fes_vector;
+   std::vector<std::unique_ptr<GridFunction>> gfs;
+   std::vector<std::unique_ptr<Coefficient>> components;
+   int seed = 1;
+
+   GridFunction *NewGridFunction(FiniteElementSpace &fes)
+   {
+      gfs.push_back(std::make_unique<GridFunction>(&fes));
+      gfs.back()->Randomize(seed++);
+      *gfs.back() += 2.0; // keep the coefficients away from zero
+      return gfs.back().get();
+   }
+
+public:
+   GridFunctionCoefficients(Mesh &mesh)
+      : sdim(mesh.SpaceDimension()), fec(2, mesh.Dimension()),
+        fes_scalar(&mesh, &fec), fes_vector(&mesh, &fec, sdim) { }
+
+   /// Replace @a c with a coefficient of the same kind. The new coefficient
+   /// is valid while this object exists.
+   void Replace(std::unique_ptr<Coefficient> &c)
+   {
+      c = std::make_unique<GridFunctionCoefficient>(NewGridFunction(fes_scalar));
+   }
+
+   void Replace(std::unique_ptr<VectorCoefficient> &c)
+   {
+      c = std::make_unique<VectorGridFunctionCoefficient>(
+             NewGridFunction(fes_vector));
+   }
+
+   void Replace(std::unique_ptr<MatrixCoefficient> &c)
+   {
+      // Symmetric, as assumed by the batched kernels
+      auto m = std::make_unique<MatrixArrayCoefficient>(sdim);
+      for (int i = 0; i < sdim; i++)
+      {
+         for (int j = i; j < sdim; j++)
+         {
+            components.push_back(std::make_unique<GridFunctionCoefficient>(
+                                    NewGridFunction(fes_scalar)));
+            m->Set(i, j, components.back().get(), false);
+            m->Set(j, i, components.back().get(), false);
+         }
+      }
+      c = std::move(m);
+   }
+};
+
 template <typename FE_COLL, typename INTEG_1, typename INTEG_2,
           typename MK_COEFF_1, typename MK_COEFF_2>
-void TestBatchedLOR(MK_COEFF_1 mk_coeff_1, MK_COEFF_2 mk_coeff_2)
+void TestBatchedLOR(MK_COEFF_1 mk_coeff_1, MK_COEFF_2 mk_coeff_2,
+                    bool subelement_gauss = false)
 {
    const int order = 5;
    const auto mesh_fname = GENERATE(
@@ -152,8 +216,14 @@ void TestBatchedLOR(MK_COEFF_1 mk_coeff_1, MK_COEFF_2 mk_coeff_2)
    Array<int> ess_dofs;
    fespace.GetBoundaryTrueDofs(ess_dofs);
 
+   GridFunctionCoefficients gf_coeffs(mesh);
    auto coeff_1 = mk_coeff_1(mesh.SpaceDimension());
    auto coeff_2 = mk_coeff_2(mesh.SpaceDimension());
+   if (subelement_gauss)
+   {
+      gf_coeffs.Replace(coeff_1);
+      gf_coeffs.Replace(coeff_2);
+   }
 
    // curl-curl can accept matrix coefficients in 3D only
    if (std::is_same_v<INTEG_2,CurlCurlIntegrator> &&
@@ -168,6 +238,7 @@ void TestBatchedLOR(MK_COEFF_1 mk_coeff_1, MK_COEFF_2 mk_coeff_2)
    a.AddDomainIntegrator(new INTEG_2(*coeff_2));
 
    LORDiscretization lor(fespace);
+   lor.UseSubelementGaussQuadrature(subelement_gauss);
 
    // Sanity check that the LOR mesh is valid
    IntegrationRules irs(0, Quadrature1D::GaussLobatto);
@@ -200,26 +271,29 @@ TEST_CASE("LOR Batched H1", "[LOR][BatchedLOR][GPU]")
 
 TEST_CASE("LOR Batched ND", "[LOR][BatchedLOR][GPU]")
 {
-   TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
-      make_scalar_coeff, make_scalar_coeff);
-   TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
-      make_vector_coeff, make_scalar_coeff);
-   TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
-      make_matrix_coeff, make_scalar_coeff);
+   const bool subelement_gauss = GENERATE(false, true);
+   CAPTURE(subelement_gauss);
 
    TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
-      make_scalar_coeff, make_vector_coeff);
+      make_scalar_coeff, make_scalar_coeff, subelement_gauss);
    TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
-      make_vector_coeff, make_vector_coeff);
+      make_vector_coeff, make_scalar_coeff, subelement_gauss);
    TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
-      make_matrix_coeff, make_vector_coeff);
+      make_matrix_coeff, make_scalar_coeff, subelement_gauss);
 
    TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
-      make_scalar_coeff, make_matrix_coeff);
+      make_scalar_coeff, make_vector_coeff, subelement_gauss);
    TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
-      make_vector_coeff, make_matrix_coeff);
+      make_vector_coeff, make_vector_coeff, subelement_gauss);
    TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
-      make_matrix_coeff, make_matrix_coeff);
+      make_matrix_coeff, make_vector_coeff, subelement_gauss);
+
+   TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
+      make_scalar_coeff, make_matrix_coeff, subelement_gauss);
+   TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
+      make_vector_coeff, make_matrix_coeff, subelement_gauss);
+   TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
+      make_matrix_coeff, make_matrix_coeff, subelement_gauss);
 }
 
 TEST_CASE("LOR Batched RT", "[LOR][BatchedLOR][GPU]")
@@ -235,7 +309,7 @@ TEST_CASE("LOR Batched RT", "[LOR][BatchedLOR][GPU]")
 #ifdef MFEM_USE_MPI
 
 template <typename FE_COLL, typename INTEG_1, typename INTEG_2>
-void ParTestBatchedLOR()
+void ParTestBatchedLOR(bool subelement_gauss = false)
 {
    const bool all_tests = launch_all_non_regression_tests;
    const int order = !all_tests ? 5 : GENERATE(1,3,5);
@@ -271,6 +345,7 @@ void ParTestBatchedLOR()
    a.AddDomainIntegrator(new INTEG_1(diff_coeff));
    a.AddDomainIntegrator(new INTEG_2(mass_coeff));
    ParLORDiscretization lor(fespace);
+   lor.UseSubelementGaussQuadrature(subelement_gauss);
 
    lor.LegacyAssembleSystem(a, ess_dofs);
    HypreParMatrix A1 = lor.GetAssembledMatrix(); // deep copy
@@ -288,7 +363,10 @@ TEST_CASE("Parallel LOR Batched H1", "[LOR][BatchedLOR][Parallel][GPU]")
 
 TEST_CASE("Parallel LOR Batched ND", "[LOR][BatchedLOR][Parallel][GPU]")
 {
-   ParTestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>();
+   const bool subelement_gauss = GENERATE(false, true);
+   CAPTURE(subelement_gauss);
+   ParTestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
+      subelement_gauss);
 }
 
 TEST_CASE("Parallel LOR Batched RT", "[LOR][BatchedLOR][Parallel][GPU]")

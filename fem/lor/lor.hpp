@@ -69,6 +69,9 @@ protected:
    class BatchedLORAssembly *batched_lor = nullptr;
    OperatorHandle A;
    mutable Array<int> perm;
+   /// Whether subelements use the Gauss-Legendre rule, see
+   /// UseSubelementGaussQuadrature.
+   bool subelement_gauss = false;
 
    /// Constructs the local DOF (ldof) permutation. In parallel this is used as
    /// an intermediate step in computing the DOF permutation (see
@@ -111,6 +114,16 @@ public:
 
    /// Assembles the LOR system corresponding to @a a_ho using the legacy method.
    void LegacyAssembleSystem(BilinearForm &a_ho, const Array<int> &ess_dofs);
+
+   /// @brief Integrate each LOR subelement with the 2-point Gauss-Legendre rule
+   /// in each direction instead of the default vertex (2-point Gauss-Lobatto)
+   /// rule.
+   ///
+   /// Variable coefficients are then sampled inside each subelement rather
+   /// than only at its vertices. Applies to both batched and legacy assembly,
+   /// from the next call to AssembleSystem or LegacyAssembleSystem. Only
+   /// supported for ND spaces on tensor-product meshes.
+   void UseSubelementGaussQuadrature(bool use = true);
 
    /// @brief Returns the permutation that maps LOR DOFs to high-order DOFs.
    ///
@@ -279,8 +292,12 @@ public:
    ///
    /// Assembles the LOR matrices for the form @a a_ho and the associated
    /// discrete gradient matrix and vertex coordinate vectors.
+   /// If @a subelement_gauss is true, the LOR matrix is integrated with the
+   /// 2-point Gauss-Legendre rule on each subelement, see
+   /// LORBase::UseSubelementGaussQuadrature.
    LORSolver(ParBilinearForm &a_ho, const Array<int> &ess_tdof_list,
-             int ref_type=BasisType::GaussLobatto);
+             int ref_type=BasisType::GaussLobatto,
+             bool subelement_gauss=false);
 
    /// Calls HypreAMS::SetOperator.
    void SetOperator(const Operator &op);

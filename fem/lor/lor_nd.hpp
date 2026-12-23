@@ -21,6 +21,9 @@ namespace mfem
 // classes BatchedLORAssembly and BatchedLORKernel .
 class BatchedLOR_ND : BatchedLORKernel
 {
+   /// Use the subelement Gauss-Legendre rule, see
+   /// BatchedLORAssembly::UseSubelementGaussQuadrature.
+   const bool use_gauss;
 public:
    template <int ORDER, int SDIM> void Assemble2D();
    template <int ORDER> void Assemble3D();
@@ -28,8 +31,12 @@ public:
                  FiniteElementSpace &fes_ho_,
                  Vector &X_vert_,
                  Vector &sparse_ij_,
-                 Array<int> &sparse_mapping_)
-      : BatchedLORKernel(fes_ho_, X_vert_, sparse_ij_, sparse_mapping_)
+                 Array<int> &sparse_mapping_,
+                 bool use_gauss_ = false)
+      : BatchedLORKernel(fes_ho_, X_vert_, sparse_ij_, sparse_mapping_,
+                         use_gauss_ ? GetLORSubelementGaussIntRule(fes_ho_)
+                         : GetCollocatedIntRule(fes_ho_)),
+        use_gauss(use_gauss_)
    {
       ProjectLORCoefficient<VectorFEMassIntegrator>(a, c1);
       ProjectLORCoefficient<CurlCurlIntegrator>(a, c2);
