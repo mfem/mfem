@@ -168,6 +168,15 @@ __device__ void abort_msg(T & msg)
       printf(__VA_ARGS__);     \
       asm("trap;");            \
    }
+#elif defined(MFEM_USE_HIP) && defined(__HIP_DEVICE_COMPILE__) && \
+      defined(MFEM_USE_ENZYME)
+// The lambda hides the HIP printf and abort code from Enzyme
+#define MFEM_ABORT_KERNEL(...)                                        \
+   {                                                                  \
+      [&]() __attribute__((noinline, enzyme_inactive, enzyme_nofree,  \
+                           enzyme_notypeanalysis))                    \
+      { printf(__VA_ARGS__); abort(); }();                            \
+   }
 #elif defined(MFEM_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
 #define MFEM_ABORT_KERNEL(...) \
    {                           \
