@@ -1346,6 +1346,18 @@ void LinearWedgeFiniteElement::CalcDShape(const IntegrationPoint &ip,
    dshape(5,2) =  ip.y;
 }
 
+void LinearWedgeFiniteElement::CalcHessian(const IntegrationPoint &ip,
+                                           DenseMatrix &h) const
+{
+   h = 0.0;
+   h(0,2) =  1.;   h(0,4) =  1.;
+   h(1,2) = -1.;
+                   h(2,4) = -1.;
+   h(3,2) = -1.;   h(3,4) = -1.;
+   h(4,2) =  1.;
+                   h(5,4) =  1.;
+}
+
 void LinearWedgeFiniteElement::GetFaceDofs (int face, int **dofs, int *ndofs)
 const
 {

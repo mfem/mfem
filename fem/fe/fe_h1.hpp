@@ -134,6 +134,7 @@ private:
 #ifndef MFEM_THREAD_SAFE
    mutable Vector t_shape, s_shape;
    mutable DenseMatrix t_dshape, s_dshape;
+   mutable DenseMatrix t_ddshape, s_ddshape;
 #endif
    Array<int> t_dof, s_dof;
 
@@ -147,6 +148,8 @@ public:
    void CalcShape(const IntegrationPoint &ip, Vector &shape) const override;
    void CalcDShape(const IntegrationPoint &ip,
                    DenseMatrix &dshape) const override;
+   void CalcHessian(const IntegrationPoint &ip,
+                    DenseMatrix &ddshape) const override;
 };
 
 /** Arbitrary order H1 basis functions defined on pyramid-shaped elements

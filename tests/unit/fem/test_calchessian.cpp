@@ -154,11 +154,13 @@ TEST_CASE("CalcHessian",
           "[Linear3DFiniteElement]"
           "[BiLinear2DFiniteElement]"
           "[TriLinear3DFiniteElement]"
+          "[LinearWedgeFiniteElement]"
           "[H1_SegmentElement]"
           "[H1_QuadrilateralElement]"
           "[H1_HexahedronElement]"
           "[H1_TriangleElement]"
           "[H1_TetrahedronElement]"
+          "[H1_WedgeElement]"
           "[NURBS1DFiniteElement]"
           "[NURBS2DFiniteElement]"
           "[NURBS3DFiniteElement]")
@@ -200,6 +202,13 @@ TEST_CASE("CalcHessian",
       TestCalcHessian(&fe);
    }
 
+   SECTION("LinearWedgeFiniteElement")
+   {
+      mfem::out<<"LinearWedgeFiniteElement"<<std::endl;
+      LinearWedgeFiniteElement fe;
+      TestCalcHessian(&fe);
+   }
+
    // H1 Elements
    SECTION("H1_SegmentElement")
    {
@@ -238,6 +247,14 @@ TEST_CASE("CalcHessian",
       int order = GENERATE(1,2,3,4,5);
       mfem::out<<"H1_TetrahedronElement = "<<order<<std::endl;
       H1_TetrahedronElement fe(order);
+      TestCalcHessian(&fe);
+   }
+
+   SECTION("H1_WedgeElement")
+   {
+      int order = GENERATE(1,2,3,4,5);
+      mfem::out<<"H1_WedgeElement = "<<order<<std::endl;
+      H1_WedgeElement fe(order);
       TestCalcHessian(&fe);
    }
 

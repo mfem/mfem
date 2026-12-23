@@ -872,6 +872,8 @@ H1_WedgeElement::H1_WedgeElement(const int p,
    s_shape.SetSize(SegmentFE.GetDof());
    t_dshape.SetSize(TriangleFE.GetDof(), 2);
    s_dshape.SetSize(SegmentFE.GetDof(), 1);
+   t_ddshape.SetSize(TriangleFE.GetDof(), 3);
+   s_ddshape.SetSize(SegmentFE.GetDof(), 1);
 #endif
 
    t_dof.SetSize(dof);
@@ -1037,6 +1039,39 @@ void H1_WedgeElement::CalcDShape(const IntegrationPoint &ip,
       dshape(i, 0) = t_dshape(t_dof[i],0) * s_shape[s_dof[i]];
       dshape(i, 1) = t_dshape(t_dof[i],1) * s_shape[s_dof[i]];
       dshape(i, 2) = t_shape[t_dof[i]] * s_dshape(s_dof[i],0);
+   }
+}
+
+void H1_WedgeElement::CalcHessian(const IntegrationPoint &ip,
+                                  DenseMatrix &ddshape) const
+{
+#ifdef MFEM_THREAD_SAFE
+   Vector      t_shape(TriangleFE.GetDof());
+   DenseMatrix t_dshape(TriangleFE.GetDof(), 2);
+   DenseMatrix t_ddshape(TriangleFE.GetDof(), 3);
+   Vector      s_shape(SegmentFE.GetDof());
+   DenseMatrix s_dshape(SegmentFE.GetDof(), 1);
+   DenseMatrix s_ddshape(SegmentFE.GetDof(), 1);
+#endif
+
+   IntegrationPoint ipz; ipz.x = ip.z; ipz.y = 0.0; ipz.z = 0.0;
+
+   TriangleFE.CalcShape(ip, t_shape);
+   TriangleFE.CalcDShape(ip, t_dshape);
+   TriangleFE.CalcHessian(ip, t_ddshape);
+   SegmentFE.CalcShape(ipz, s_shape);
+   SegmentFE.CalcDShape(ipz, s_dshape);
+   SegmentFE.CalcHessian(ipz, s_ddshape);
+
+   for (int i=0; i<dof; i++)
+   {
+      const int t = t_dof[i], s = s_dof[i];
+      ddshape(i, 0) = t_ddshape(t,0) * s_shape[s];
+      ddshape(i, 1) = t_ddshape(t,1) * s_shape[s];
+      ddshape(i, 2) = t_dshape(t,0)  * s_dshape(s,0);
+      ddshape(i, 3) = t_ddshape(t,2) * s_shape[s];
+      ddshape(i, 4) = t_dshape(t,1)  * s_dshape(s,0);
+      ddshape(i, 5) = t_shape[t]     * s_ddshape(s,0);
    }
 }
 
