@@ -21,9 +21,85 @@
 namespace mfem
 {
 
+/// Nonlinear transformation between a parametric state and the state
+/// seen by finite element integrators.
+/// The transformation acts on local (L-vector) states. This means that it is
+/// applied after true-dof prolongation and before element restriction.
+/// Here @a t and @a x denote parametric and physical states, @a dt and @a dx
+/// their tangent vectors, and @a rt and @a rx their dual vectors.
+class ParametricStateTransformation
+{
+protected:
+   mutable const Vector *eval_point = nullptr;
+
+public:
+   virtual ~ParametricStateTransformation() = default;
+
+   /// Transform the parametric state @a t to the physical state @a x = Phi(t).
+   virtual void TransformState(const Vector &t, Vector &x) const = 0;
+
+   /// Push forward a parametric tangent: @a dx = DPhi(@a t) @a dt.
+   virtual void PushForwardTangent(const Vector &t, const Vector &dt,
+                                   Vector &dx) const = 0;
+
+   /// Pull back the physical dual vector: @a rt = DPhi(@a t)^T @a rx.
+   virtual void PullBackDual(const Vector &t, const Vector &rx,
+                             Vector &rt) const = 0;
+
+   /// Cache @a t as the state at which repeated transformation actions are
+   /// evaluated.
+   virtual void CacheEvalPoint(const Vector &t) const
+   { eval_point = &t; }
+
+   /// Apply the tangent push-forward at the cached evaluation point.
+   virtual void PushForwardTangentAtEvalPoint(const Vector &dt,
+                                              Vector &dx) const
+   {
+      MFEM_VERIFY(eval_point, "evaluation point is not set");
+      PushForwardTangent(*eval_point, dt, dx);
+   }
+
+   /// Apply the dual pullback at the cached evaluation point.
+   virtual void PullBackDualAtEvalPoint(const Vector &rx,
+                                        Vector &rt) const
+   {
+      MFEM_VERIFY(eval_point, "evaluation point is not set");
+      PullBackDual(*eval_point, rx, rt);
+   }
+
+   /// Apply the Hessian of the pulled-back energy to a tangent vector.
+   /// Given @a dx = DPhi(t) dt, @a hx_dx = Hx dx, and the physical dual vector
+   /// @a rx, compute
+   /// @a rt = DPhi(t)^T hx_dx + rx : D2Phi(t)[dt].
+   virtual void PullBackHessianAction(const Vector &t, const Vector &rx,
+                                      const Vector &dt,
+                                      const Vector &hx_dx,
+                                      Vector &rt) const = 0;
+
+   /// Apply the pulled-back Hessian at the cached evaluation point.
+   virtual void PullBackHessianActionAtEvalPoint(
+      const Vector &rx, const Vector &dt, const Vector &hx_dx,
+      Vector &rt) const
+   {
+      MFEM_VERIFY(eval_point, "evaluation point is not set");
+      PullBackHessianAction(*eval_point, rx, dt, hx_dx, rt);
+   }
+
+   /// Transform a physical state to a parametric state, when supported.
+   virtual void InverseTransformState(const Vector &, Vector &)
+   { MFEM_ABORT("The inverse parametric transformation is not implemented."); }
+};
+
+namespace internal
+{
+class ParametricFormHelper;
+}
+
 class NonlinearForm : public Operator
 {
 protected:
+   friend class internal::ParametricFormHelper;
+
    /// The assembly level.
    AssemblyLevel assembly;
 
@@ -73,7 +149,12 @@ protected:
    const SparseMatrix *cP; // not owned
 
    bool Serial() const { return (!P || cP); }
-   const Vector &Prolongate(const Vector &x) const;
+
+   /// Optionally process a local residual before restriction to true dofs.
+   virtual void ProcessLocalResidual(Vector &) const { }
+
+   /// Return the local gradient without restriction or essential conditions.
+   Operator &GetLocalGradientOperator(const Vector &x) const;
 
 public:
    /// Construct a NonlinearForm on the given FiniteElementSpace, @a f.
@@ -85,6 +166,9 @@ public:
         sequence(f->GetSequence()), P(f->GetProlongationMatrix()),
         cP(dynamic_cast<const SparseMatrix*>(P))
    { }
+
+   /// Prolongate a true-dof state to the local state seen by the integrators.
+   virtual const Vector &Prolongate(const Vector &x) const;
 
    /// Set the desired assembly level. The default is AssemblyLevel::LEGACY.
    /** For nonlinear operators, the "matrix" assembly levels usually do not make
@@ -249,6 +333,87 @@ public:
    /** @brief Destroy the NonlinearForm including the owned
        NonlinearFormIntegrator%s and gradient Operator. */
    virtual ~NonlinearForm();
+};
+
+
+namespace internal
+{
+
+/// Shared state and operations for serial and parallel parametric forms.
+class ParametricFormHelper
+{
+private:
+   ParametricStateTransformation *transformation; // not owned
+
+   Vector param_state;
+   Vector phys_state;
+   Vector phys_residual;
+   Vector param_residual;
+   Vector residual_work;
+   Operator *param_grad; // owned
+
+public:
+   /// Construct the helper with a non-owning state transformation.
+   explicit ParametricFormHelper(ParametricStateTransformation &trans);
+
+   /// The helper owns gradient state and therefore cannot be copied.
+   ParametricFormHelper(const ParametricFormHelper &) = delete;
+   ParametricFormHelper &operator=(const ParametricFormHelper &) = delete;
+
+   /// Return the parameter-to-physical state transformation.
+   const ParametricStateTransformation &GetStateTransformation() const
+   { return *transformation; }
+
+   /// Transform and store a local parametric state as a physical state.
+   const Vector &TransformState(const Vector &t, int state_size);
+
+   /// Pull a physical local dual vector back to the parametric space.
+   void PullBackDual(Vector &rx);
+
+   /// Construct the pulled-back true-dof gradient operator.
+   Operator &GetGradient(const NonlinearForm &form, const Vector &t,
+                         const Operator *prolongation,
+                         const Array<int> &ess_tdofs);
+
+   /// Delete the currently stored pulled-back gradient operator.
+   void ResetGradient();
+
+   /// Destroy the helper and its stored gradient operator.
+   ~ParametricFormHelper();
+};
+
+}
+
+
+/// Nonlinear form whose true-dof state is represented in parametric
+/// coordinates.
+/// The parameter-to-physical transformation is applied to the local vector,
+/// after prolongation and before the element-level nonlinear integrators.
+class ParametricNonlinearForm : public NonlinearForm
+{
+protected:
+   mutable internal::ParametricFormHelper parametric;
+
+   /// Pull back the physical local residual to a parametric dual vector.
+   void ProcessLocalResidual(Vector &rx) const override;
+
+public:
+   /// Construct the form with its parameter-to-physical transformation.
+   ParametricNonlinearForm(FiniteElementSpace *fes,
+                           ParametricStateTransformation &trans);
+
+   /// Prolongate and transform the parametric state to the physical state.
+   const Vector &Prolongate(const Vector &t) const override;
+
+   /// Return the parameter-to-physical transformation.
+   const ParametricStateTransformation &GetStateTransformation() const
+   { return parametric.GetStateTransformation(); }
+
+   /// Standard gradient evaluation + pullback to parametric tangent/dual space.
+   Operator &GetGradient(const Vector &t) const override;
+
+   /// Update the standard form and reset the transformed gradient.
+   void Update() override;
 };
 
 

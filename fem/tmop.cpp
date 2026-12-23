@@ -19,7 +19,7 @@
 namespace mfem
 {
 
-/* AD related definitions below ========================================*/
+/* AD related definitions below */
 
 /// MFEM native AD-type for first derivatives
 using AD1Type = future::dual<real_t, real_t>;
@@ -4717,6 +4717,7 @@ void TMOP_Integrator::AssembleElementVectorExact(const FiniteElement &el,
                                                  Vector &elvect)
 {
    const int dof = el.GetDof(), dim = el.GetDim();
+
    const int el_id = T.ElementNo;
 
    // Form the Vector of node positions, depending on what's the input.
@@ -4741,7 +4742,7 @@ void TMOP_Integrator::AssembleElementVectorExact(const FiniteElement &el,
    Jpt.SetSize(dim);
    P.SetSize(dim);
    PMatI.UseExternalData(elfun.GetData(), dof, dim);
-   elvect.SetSize(dof*dim);
+   elvect.SetSize(dof * dim);
    PMatO.UseExternalData(elvect.GetData(), dof, dim);
 
    const IntegrationRule &ir = ActionIntegrationRule(el);
@@ -4752,7 +4753,7 @@ void TMOP_Integrator::AssembleElementVectorExact(const FiniteElement &el,
    Vector weights(nqp);
    DenseTensor Jtr(dim, dim, nqp);
    DenseTensor dJtr(dim, dim, dim*nqp);
-   targetC->ComputeElementTargets(el_id, el, ir, elfun, Jtr);
+   targetC->ComputeElementTargets(T.ElementNo, el, ir, elfun, Jtr);
 
    // Limited case.
    DenseMatrix pos0;
@@ -4825,7 +4826,21 @@ void TMOP_Integrator::AssembleElementVectorExact(const FiniteElement &el,
 
       if (metric_coeff) { weight_m *= metric_coeff->Eval(*Tpr, ip); }
       P *= weight_m;
-      AddMultABt(DS, P, PMatO); // w_q det(W) dmu/dx : dA/dx Winv
+
+      // Assemble the physical-coordinate residual first. The constrained
+      // parameter residual is obtained by a local chain-rule transform below.
+      for (int i = 0; i < dof; i++)
+      {
+         for (int c = 0; c < dim; c++)
+         {
+            real_t d = 0.0;
+            for (int k = 0; k < dim; k++)
+            {
+               d += DS(i, k) * P(c, k);
+            }
+            PMatO(i, c) += d;
+         }
+      }
 
       if (exact_action)
       {
@@ -5031,7 +5046,7 @@ void TMOP_Integrator::AssembleElementGradExact(const FiniteElement &el,
                {
                   for (int d2 = 0; d2 < dim; d2++)
                   {
-                     elmat(d1*dof + i, d2*dof + j) += w * hess(d1, d2);
+                     elmat(d1 * dof + i, d2 * dof + j) += w * hess(d1, d2);
                   }
                }
             }
@@ -5039,8 +5054,14 @@ void TMOP_Integrator::AssembleElementGradExact(const FiniteElement &el,
       }
    }
 
-   if (adapt_lim_gf.Size() > 0) { AssembleElemGradAdaptLim(el, *Tpr, ir, weights, elmat); }
-   if (surf_fit_gf || surf_fit_pos) { AssembleElemGradSurfFit(el, *Tpr, elmat);}
+   if (adapt_lim_gf.Size() > 0)
+   {
+      AssembleElemGradAdaptLim(el, *Tpr, ir, weights, elmat);
+   }
+   if (surf_fit_gf || surf_fit_pos)
+   {
+      AssembleElemGradSurfFit(el, *Tpr, elmat);
+   }
 
    delete Tpr;
 }
@@ -5918,6 +5939,7 @@ UpdateAfterMeshPositionChange(const Vector &dx_loc,
    }
    else
    {
+      // Parametric forms pass an absolute physical state when x_0 is null.
       x_loc.SetSize(dx_loc.Size(), dx_loc);
       x_loc.UseDevice(dx_loc.UseDevice());
       x_loc = dx_loc;

@@ -19,6 +19,26 @@ namespace mfem
 
 using namespace mfem;
 
+namespace
+{
+
+bool IsParametricForm(const Operator *oper)
+{
+   if (dynamic_cast<const ParametricNonlinearForm *>(oper))
+   {
+      return true;
+   }
+#ifdef MFEM_USE_MPI
+   if (dynamic_cast<const ParametricParNonlinearForm *>(oper))
+   {
+      return true;
+   }
+#endif
+   return false;
+}
+
+}
+
 void AdvectorCG::SetInitialField(const Vector &init_nodes,
                                  const Vector &init_field)
 {
@@ -457,28 +477,18 @@ real_t TMOPNewtonSolver::ComputeScalingFactor(const Vector &d_in,
       energy_in = nlf->GetEnergy(d_in);
    }
 
-   // Get the local prolongation of the solution vector.
+   // Get the local state seen by the integrators.
    Vector d_loc(fes->GetVSize(), (temp_mt == MemoryType::DEFAULT) ?
                 /* */            Device::GetDeviceMemoryType() : temp_mt);
-   if (serial)
-   {
-      const SparseMatrix *cP = fes->GetConformingProlongation();
-      if (!cP) { d_loc = d_in; }
-      else     { cP->Mult(d_in, d_loc); }
-   }
-#ifdef MFEM_USE_MPI
-   else
-   {
-      fes->GetProlongationMatrix()->Mult(d_in, d_loc);
-   }
-#endif
+   d_loc = nlf->Prolongate(d_in);
 
    real_t scale = 1.0;
    bool fitting = IsSurfaceFittingEnabled();
    real_t init_fit_avg_err, init_fit_max_err = 0.0;
    if (fitting && surf_fit_converge_error)
    {
-      GetSurfaceFittingError(d_loc, init_fit_avg_err, init_fit_max_err);
+      GetSurfaceFittingError(d_loc, init_fit_avg_err,
+                             init_fit_max_err);
       // Check for convergence
       if (init_fit_max_err < surf_fit_max_err_limit)
       {
@@ -549,15 +559,7 @@ real_t TMOPNewtonSolver::ComputeScalingFactor(const Vector &d_in,
       // Form limited (line-search) displacement d_out = d_in - scale * c,
       // and the corresponding mesh positions x_out = x_0 + d_out.
       add(d_in, -scale, c, d_out);
-      if (serial)
-      {
-         const SparseMatrix *cP = fes->GetConformingProlongation();
-         if (!cP) { d_loc = d_out; }
-         else     { cP->Mult(d_out, d_loc); }
-      }
-#ifdef MFEM_USE_MPI
-      else { fes->GetProlongationMatrix()->Mult(d_out, d_loc); }
-#endif
+      d_loc = nlf->Prolongate(d_out);
 
       // Check the changes in detJ.
       min_detT_out =
@@ -705,34 +707,58 @@ void TMOPNewtonSolver::Mult(const Vector &b, Vector &x) const
       x_0 = x;
    }
 
-   // Pass down the initial position to the integrators.
    const Array<NonlinearFormIntegrator*> &integs = *nlf->GetDNFI();
+
+   // A parametric form transforms the absolute parametric state to physical
+   // coordinates before calling the integrators.
+   parametric = IsParametricForm(oper);
+
+   // Pass down the initial position for the displacement-based path. The
+   // parametric form passes absolute physical positions to the integrators.
    for (int i = 0; i < integs.Size(); i++)
    {
       auto ti = dynamic_cast<TMOP_Integrator *>(integs[i]);
-      if (ti) { ti->SetInitialMeshPos(&x_0); }
+      if (ti) { ti->SetInitialMeshPos(parametric ? nullptr : &x_0); }
       auto co = dynamic_cast<TMOPComboIntegrator *>(integs[i]);
-      if (co) { co->SetInitialMeshPos(&x_0); }
+      if (co) { co->SetInitialMeshPos(parametric ? nullptr : &x_0); }
    }
 
-   // Solve for the displacement, which always starts from zero.
-   Vector dx(height); dx = 0.0;
-   if (solver_type == 0)      { NewtonSolver::Mult(b, dx); }
-   else if (solver_type == 1) { LBFGSSolver::Mult(b, dx); }
-   else { MFEM_ABORT("Invalid solver_type"); }
+   MFEM_VERIFY((periodic && parametric) == false,
+               "Periodic meshes + parametrization is not supported");
 
-   // Form the final mesh using the computed displacement.
-   if (periodic)
+   if (parametric)
    {
-      dx_loc.SetSize(nlf->FESpace()->GetVSize(), dx);
-      const Operator *Pd = nlf->FESpace()->GetProlongationMatrix();
-      if (Pd) { Pd->Mult(dx, dx_loc); }
-      else    { dx_loc = dx; }
-
-      GetPeriodicPositions(x_0, dx_loc, *fes_mesh_nodes,
-                           *nlf->FESpace(), x);
+      // Parametric nonlinear forms act on the absolute parametric state.
+      // Preserve the caller's iterative-mode setting around this solve.
+      TMOPNewtonSolver *self = const_cast<TMOPNewtonSolver *>(this);
+      const bool old_iterative_mode = self->iterative_mode;
+      self->iterative_mode = true;
+      if (solver_type == 0)      { NewtonSolver::Mult(b, x); }
+      else if (solver_type == 1) { LBFGSSolver::Mult(b, x); }
+      else { MFEM_ABORT("Invalid solver_type"); }
+      self->iterative_mode = old_iterative_mode;
    }
-   else { x += dx; }
+   else
+   {
+      // Solve for the displacement, which always starts from zero.
+      Vector dx(height); dx = 0.0;
+      if (solver_type == 0)      { NewtonSolver::Mult(b, dx); }
+      else if (solver_type == 1) { LBFGSSolver::Mult(b, dx); }
+      else { MFEM_ABORT("Invalid solver_type"); }
+
+      // Form the final mesh using the computed displacement.
+      if (periodic)
+      {
+         dx_loc.SetSize(nlf->FESpace()->GetVSize(), dx);
+         const Operator *Pd = nlf->FESpace()->GetProlongationMatrix();
+         if (Pd) { Pd->Mult(dx, dx_loc); }
+         else    { dx_loc = dx; }
+
+         GetPeriodicPositions(x_0, dx_loc, *fes_mesh_nodes,
+                              *nlf->FESpace(), x);
+      }
+      else { x += dx; }
+   }
 
    // Make sure the pointers don't use invalid memory (x_0_loc is gone).
    for (int i = 0; i < integs.Size(); i++)
@@ -906,15 +932,7 @@ void TMOPNewtonSolver::ProcessNewState(const Vector &dx) const
       }
    }
 
-   // dx is a tdof Vector.
-   const Operator *P = nlf->GetProlongation();
-   const int local_size = P ? P->Height() : dx.Size();
-   dx_loc.SetSize(local_size, dx.GetMemory().GetMemoryType());
-   if (P)
-   {
-      P->Mult(dx, dx_loc);
-   }
-   else { dx_loc = dx; }
+   dx_loc = nlf->Prolongate(dx);
 
    const FiniteElementSpace *dx_fes = nlf->FESpace();
    for (int i = 0; i < integs.Size(); i++)
@@ -937,7 +955,8 @@ void TMOPNewtonSolver::ProcessNewState(const Vector &dx) const
             ati[j]->UpdateAfterMeshPositionChange(dx_loc, *dx_fes);
             if (compute_metric_quantile_flag)
             {
-               ati[j]->ComputeUntangleMetricQuantiles(dx_loc, *dx_fes);
+               ati[j]->ComputeUntangleMetricQuantiles(dx_loc,
+                                                      *dx_fes);
             }
          }
       }
@@ -950,7 +969,8 @@ void TMOPNewtonSolver::ProcessNewState(const Vector &dx) const
    if (surf_fit_coeff_update)
    {
       // Get surface fitting errors.
-      GetSurfaceFittingError(dx_loc, surf_fit_avg_err, surf_fit_max_err);
+      GetSurfaceFittingError(dx_loc, surf_fit_avg_err,
+                             surf_fit_max_err);
       // Get array with surface fitting weights.
       Array<real_t> fitweights;
       GetSurfaceFittingWeight(fitweights);
@@ -1026,29 +1046,39 @@ real_t TMOPNewtonSolver::ComputeMinDet(const Vector &d_loc,
 {
    real_t min_detJ = infinity();
    const int NE = fes.GetNE(), dim = fes.GetMesh()->Dimension();
-   Array<int> xdofs;
-   DenseMatrix Jpr(dim);
    const bool mixed_mesh = fes.GetMesh()->GetNumGeometries(dim) > 1;
-   if (dim == 1 || mixed_mesh ||
+
+   if (parametric || dim == 1 || mixed_mesh ||
        UsesTensorBasis(fes) == false || fes.IsVariableOrder())
    {
+      Array<int> xdofs;
+      DenseMatrix Jpr(dim);
+
       for (int i = 0; i < NE; i++)
       {
          const int dof = fes.GetFE(i)->GetDof();
          DenseMatrix dshape(dof, dim), pos(dof, dim);
          Vector posV(pos.Data(), dof * dim);
 
-         x_0.GetElementDofValues(i, posV);
-         if (periodic)
-         {
-            auto n_el = dynamic_cast<const NodalFiniteElement *>(fes.GetFE(i));
-            n_el->ReorderLexToNative(dim, posV);
-         }
-
-         Vector d_loc_el;
          fes.GetElementVDofs(i, xdofs);
-         d_loc.GetSubVector(xdofs, d_loc_el);
-         posV += d_loc_el;
+         if (parametric)
+         {
+            d_loc.GetSubVector(xdofs, posV);
+         }
+         else
+         {
+            x_0.GetElementDofValues(i, posV);
+            if (periodic)
+            {
+               auto n_el =
+                  dynamic_cast<const NodalFiniteElement *>(fes.GetFE(i));
+               n_el->ReorderLexToNative(dim, posV);
+            }
+
+            Vector d_loc_el;
+            d_loc.GetSubVector(xdofs, d_loc_el);
+            posV += d_loc_el;
+         }
 
          const IntegrationRule &irule = GetIntegrationRule(*fes.GetFE(i));
          const int nsp = irule.GetNPoints();
@@ -1102,16 +1132,23 @@ real_t TMOPNewtonSolver::ComputeDetJptLowerBound(const Vector &d_loc,
       pos.SetSize(dof, dim);
       Vector posV(pos.Data(), dof * dim);
 
-      x_0.GetElementDofValues(e, posV);
-      if (periodic)
-      {
-         auto n_el = dynamic_cast<const NodalFiniteElement *>(fe);
-         n_el->ReorderLexToNative(dim, posV);
-      }
-
       fes.GetElementVDofs(e, xdofs);
-      d_loc.GetSubVector(xdofs, d_loc_el);
-      posV += d_loc_el;
+      if (parametric)
+      {
+         d_loc.GetSubVector(xdofs, posV);
+      }
+      else
+      {
+         x_0.GetElementDofValues(e, posV);
+         if (periodic)
+         {
+            auto n_el = dynamic_cast<const NodalFiniteElement *>(fe);
+            n_el->ReorderLexToNative(dim, posV);
+         }
+
+         d_loc.GetSubVector(xdofs, d_loc_el);
+         posV += d_loc_el;
+      }
 
       const IntegrationRule &irule = det_fes->GetFE(e)->GetNodes();
       const int nsp = irule.GetNPoints();

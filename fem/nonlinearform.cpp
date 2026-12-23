@@ -15,6 +15,164 @@
 namespace mfem
 {
 
+namespace
+{
+
+class ParametricGradientOperator : public Operator
+{
+private:
+   const Operator *prolongation;
+   const Operator &phys_grad;
+   const ParametricStateTransformation &transformation;
+   Vector param_state;
+   Vector phys_residual;
+   Array<int> ess_tdofs;
+
+   mutable Vector true_direction;
+   mutable Vector param_direction;
+   mutable Vector phys_direction;
+   mutable Vector phys_action;
+   mutable Vector param_action;
+
+public:
+   ParametricGradientOperator(
+      const Operator *prolongation_, const Operator &phys_grad_,
+      const ParametricStateTransformation &transformation_,
+      const Vector &param_state_, const Vector &phys_residual_,
+      const Array<int> &ess_tdofs_)
+      : Operator(prolongation_ ? prolongation_->Width() : phys_grad_.Width()),
+        prolongation(prolongation_), phys_grad(phys_grad_),
+        transformation(transformation_), param_state(param_state_),
+        phys_residual(phys_residual_), ess_tdofs(Device::GetMemoryType())
+   {
+      ess_tdofs_.Copy(ess_tdofs);
+      ess_tdofs.UseDevice(true);
+
+      const MemoryType mt = Device::GetMemoryType();
+      const int local_size = prolongation ? prolongation->Height() : Width();
+      true_direction.SetSize(Width(), mt);
+      param_direction.SetSize(local_size, mt);
+      phys_direction.SetSize(phys_grad.Width(), mt);
+      phys_action.SetSize(phys_grad.Height(), mt);
+      param_action.SetSize(local_size, mt);
+      true_direction.UseDevice(true);
+      param_direction.UseDevice(true);
+      phys_direction.UseDevice(true);
+      phys_action.UseDevice(true);
+      param_action.UseDevice(true);
+
+      // Prepare state-dependent transformation data for repeated actions.
+      transformation.CacheEvalPoint(param_state);
+   }
+
+   void Mult(const Vector &direction, Vector &action) const override
+   {
+      // Apply homogeneous essential conditions to the true-dof tangent.
+      true_direction = direction;
+      const int num_ess_tdofs = ess_tdofs.Size();
+      const int *ess = ess_tdofs.Read();
+      real_t *true_dir = true_direction.ReadWrite();
+      mfem::forall(num_ess_tdofs, [=] MFEM_HOST_DEVICE(int i)
+      { true_dir[ess[i]] = 0.0; });
+
+      // Prolongate the true-dof tangent to the local parametric tangent.
+      if (prolongation)
+      {
+         param_direction.SetSize(prolongation->Height());
+         prolongation->Mult(true_direction, param_direction);
+      }
+      else
+      {
+         param_direction = true_direction;
+      }
+
+      // Push the local parametric tangent forward to the physical tangent.
+      transformation.PushForwardTangentAtEvalPoint(param_direction,
+                                                   phys_direction);
+
+      // Apply the physical gradient to the physical tangent.
+      phys_action.SetSize(phys_grad.Height());
+      phys_grad.Mult(phys_direction, phys_action);
+
+      // Pull the physical action back to a local parametric dual vector.
+      transformation.PullBackHessianActionAtEvalPoint(
+         phys_residual, param_direction, phys_action, param_action);
+
+      // Restrict the local parametric dual vector to true dofs.
+      if (prolongation)
+      {
+         action.SetSize(prolongation->Width());
+         prolongation->MultTranspose(param_action, action);
+      }
+      else
+      {
+         action = param_action;
+      }
+
+      // Restore the identity action on essential true dofs.
+      const real_t *dir = direction.Read();
+      real_t *act = action.ReadWrite();
+      mfem::forall(num_ess_tdofs, [=] MFEM_HOST_DEVICE(int i)
+      { act[ess[i]] = dir[ess[i]]; });
+   }
+};
+
+}
+
+internal::ParametricFormHelper::ParametricFormHelper(
+   ParametricStateTransformation &trans)
+   : transformation(&trans), param_grad(nullptr) { }
+
+const Vector &internal::ParametricFormHelper::TransformState(
+   const Vector &t, int state_size)
+{
+   param_state = t;
+   transformation->TransformState(param_state, phys_state);
+   MFEM_VERIFY(phys_state.Size() == state_size,
+               "Wrong transformed state size");
+   return phys_state;
+}
+
+void internal::ParametricFormHelper::PullBackDual(Vector &rx)
+{
+   phys_residual = rx;
+   MFEM_VERIFY(param_state.Size() == phys_residual.Size(),
+               "Incompatible local state and residual sizes: "
+               << param_state.Size() << " != " << phys_residual.Size());
+   transformation->PullBackDual(param_state, phys_residual, param_residual);
+   rx = param_residual;
+}
+
+Operator &internal::ParametricFormHelper::GetGradient(
+   const NonlinearForm &form, const Vector &t, const Operator *prolongation,
+   const Array<int> &ess_tdofs)
+{
+   residual_work.SetSize(form.Height());
+   form.NonlinearForm::Mult(t, residual_work);
+   Operator &phys_gradient = form.GetLocalGradientOperator(t);
+   if (auto *sparse_gradient = dynamic_cast<SparseMatrix *>(&phys_gradient))
+   {
+      if (!sparse_gradient->Finalized()) { sparse_gradient->Finalize(0); }
+   }
+
+   delete param_grad;
+   param_grad = new ParametricGradientOperator(prolongation, phys_gradient,
+                                               *transformation, param_state,
+                                               phys_residual, ess_tdofs);
+   return *param_grad;
+}
+
+void internal::ParametricFormHelper::ResetGradient()
+{
+   delete param_grad;
+   param_grad = nullptr;
+}
+
+internal::ParametricFormHelper::~ParametricFormHelper()
+{
+   delete param_grad;
+}
+
 void NonlinearForm::SetAssemblyLevel(AssemblyLevel assembly_level)
 {
    if (ext)
@@ -225,6 +383,7 @@ void NonlinearForm::Mult(const Vector &x, Vector &y) const
    if (ext)
    {
       ext->Mult(px, py);
+      ProcessLocalResidual(py);
       if (Serial())
       {
          if (cP) { cP->MultTranspose(py, y); }
@@ -420,6 +579,8 @@ void NonlinearForm::Mult(const Vector &x, Vector &y) const
          }
       }
    }
+
+   ProcessLocalResidual(py);
 
    if (Serial())
    {
@@ -669,6 +830,12 @@ Operator &NonlinearForm::GetGradient(const Vector &x, bool finalize) const
    return *mGrad;
 }
 
+Operator &NonlinearForm::GetLocalGradientOperator(const Vector &x) const
+{
+   if (ext) { return ext->GetGradient(Prolongate(x)); }
+   return GetGradient(x, false);
+}
+
 void NonlinearForm::Update()
 {
    if (sequence == fes->GetSequence()) { return; }
@@ -703,6 +870,33 @@ NonlinearForm::~NonlinearForm()
       for (int i = 0; i < bfnfi.Size(); i++) { delete bfnfi[i]; }
    }
    delete ext;
+}
+
+
+ParametricNonlinearForm::ParametricNonlinearForm(
+   FiniteElementSpace *fes, ParametricStateTransformation &trans)
+   : NonlinearForm(fes), parametric(trans) { }
+
+const Vector &ParametricNonlinearForm::Prolongate(const Vector &t) const
+{
+   return parametric.TransformState(NonlinearForm::Prolongate(t),
+                                    fes->GetVSize());
+}
+
+void ParametricNonlinearForm::ProcessLocalResidual(Vector &rx) const
+{
+   parametric.PullBackDual(rx);
+}
+
+Operator &ParametricNonlinearForm::GetGradient(const Vector &t) const
+{
+   return parametric.GetGradient(*this, t, P, ess_tdof_list);
+}
+
+void ParametricNonlinearForm::Update()
+{
+   parametric.ResetGradient();
+   NonlinearForm::Update();
 }
 
 

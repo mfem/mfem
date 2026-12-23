@@ -1,0 +1,490 @@
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
+// at the Lawrence Livermore National Laboratory. All Rights reserved. See files
+// LICENSE and NOTICE for details. LLNL-CODE-806117.
+//
+// This file is part of the MFEM library. For more information and source code
+// availability visit https://mfem.org/.
+//
+// MFEM is free software; you can redistribute it and/or modify it under the
+// terms of the BSD-3 license. We welcome feedback and contributions, see file
+// CONTRIBUTING.md for details.
+
+#include "analyticsurf.hpp"
+#include "../../general/forall.hpp"
+
+#include <algorithm>
+#include <utility>
+
+namespace mfem
+{
+
+AnalyticCompositeSurface::AnalyticCompositeSurface
+(const Array<AnalyticSurface *> &surf, Array<int> dof_surface)
+   : surfaces(surf), dof_to_surface(std::move(dof_surface))
+{
+   for (int i = 0; i < dof_to_surface.Size(); i++)
+   {
+      MFEM_VERIFY(dof_to_surface[i] >= -1 &&
+                  dof_to_surface[i] < surfaces.Size(),
+                  "Invalid analytic surface index.");
+   }
+}
+
+const AnalyticSurface *AnalyticCompositeSurface::GetSurface(int dof_id) const
+{
+   if (surfaces.Size() == 0)       { return nullptr; }
+   if (dof_to_surface[dof_id] < 0) { return nullptr; }
+
+   return surfaces[dof_to_surface[dof_id]];
+}
+
+void AnalyticCompositeSurface::AssembleMapJacobian(const Vector &t,
+                                                   int dim) const
+{
+   const int ndof = dof_to_surface.Size();
+   MFEM_VERIFY(t.Size() == dim * ndof, "invalid parametric state size");
+   map_jac.SetSize(dim * dim * ndof, Device::GetMemoryType());
+   map_jac.UseDevice(true);
+   real_t *J = map_jac.HostWrite();
+   std::fill(J, J + map_jac.Size(), 0.0);
+
+   const real_t *T = t.HostRead();
+   for (int i = 0; i < ndof; i++)
+   {
+      const AnalyticSurface *surface = GetSurface(i);
+      if (!surface)
+      {
+         for (int d = 0; d < dim; d++)
+         {
+            J[i + ndof * (d + dim * d)] = 1.0;
+         }
+         continue;
+      }
+
+      double param[3] = { 0.0, 0.0, 0.0 };
+      for (int d = 0; d < dim; d++) { param[d] = T[i + d * ndof]; }
+
+      DenseMatrix deriv;
+      surface->Deriv_1(param, deriv);
+      const int nparam = surface->NumParams();
+      MFEM_VERIFY(deriv.Height() == dim && nparam <= dim,
+                  "invalid analytic surface derivative");
+      for (int c = 0; c < dim; c++)
+      {
+         for (int a = 0; a < nparam; a++)
+         {
+            J[i + ndof * (c + dim * a)] = deriv(c, a);
+         }
+      }
+   }
+}
+
+void AnalyticCompositeSurface::AssembleMapHessian(const Vector &t,
+                                                  int dim) const
+{
+   const int ndof = dof_to_surface.Size();
+   MFEM_VERIFY(t.Size() == dim * ndof, "invalid parametric state size");
+   map_hess.SetSize(dim * dim * dim * ndof, Device::GetMemoryType());
+   map_hess.UseDevice(true);
+   real_t *H = map_hess.HostWrite();
+   std::fill(H, H + map_hess.Size(), 0.0);
+
+   const real_t *T = t.HostRead();
+   for (int i = 0; i < ndof; i++)
+   {
+      const AnalyticSurface *surface = GetSurface(i);
+      if (!surface) { continue; }
+
+      double param[3] = { 0.0, 0.0, 0.0 };
+      for (int d = 0; d < dim; d++) { param[d] = T[i + d * ndof]; }
+
+      DenseTensor deriv;
+      surface->Deriv_2(param, deriv);
+      const int nparam = surface->NumParams();
+      MFEM_VERIFY(deriv.SizeI() == dim && deriv.SizeJ() == nparam &&
+                  deriv.SizeK() == nparam && nparam <= dim,
+                  "invalid analytic surface second derivative");
+      for (int c = 0; c < dim; c++)
+      {
+         for (int a = 0; a < nparam; a++)
+         {
+            for (int b = 0; b < nparam; b++)
+            {
+               H[i + ndof * (c + dim * (a + dim * b))] = deriv(c, a, b);
+            }
+         }
+      }
+   }
+}
+
+void AnalyticCompositeSurface::ConvertPhysCoordToParam(const Vector &coord_x,
+                                                       Vector &coord_t)
+{
+   coord_t = coord_x;
+   coord_x.HostRead();
+   coord_t.HostReadWrite();
+   for (int s = 0; s < surfaces.Size(); s++)
+   {
+      surfaces[s]->ConvertPhysCoordToParam(coord_x, coord_t,
+                                           dof_to_surface, s);
+   }
+}
+
+void AnalyticCompositeSurface::ConvertParamCoordToPhys(const Vector &coord_t,
+                                                       Vector &coord_x) const
+{
+   coord_x = coord_t;
+   coord_t.HostRead();
+   coord_x.HostReadWrite();
+   for (int s = 0; s < surfaces.Size(); s++)
+   {
+      surfaces[s]->ConvertParamCoordToPhys(coord_t, coord_x,
+                                           dof_to_surface, s);
+   }
+}
+
+void AnalyticCompositeSurface::PushForwardTangent(const Vector &t,
+                                                  const Vector &dt,
+                                                  Vector &dx) const
+{
+   MFEM_VERIFY(t.Size() == dt.Size(), "incompatible state and direction");
+   MFEM_VERIFY(dof_to_surface.Size() > 0 &&
+               t.Size() % dof_to_surface.Size() == 0,
+               "invalid parametric state size");
+
+   const int ndof = dof_to_surface.Size();
+   const int dim = t.Size() / ndof;
+   AssembleMapJacobian(t, dim);
+
+   ApplyMapJacobian(dt, dx, dim);
+}
+
+void AnalyticCompositeSurface::ApplyMapJacobian(const Vector &dt, Vector &dx,
+                                                int dim) const
+{
+   const int ndof = dof_to_surface.Size();
+   dx.SetSize(dt.Size(), Device::GetMemoryType());
+   dx.UseDevice(true);
+   const real_t *J = map_jac.Read();
+   const real_t *DT = dt.Read();
+   real_t *DX = dx.Write();
+
+   mfem::forall(ndof, [=] MFEM_HOST_DEVICE (int i)
+   {
+      for (int c = 0; c < dim; c++)
+      {
+         real_t value = 0.0;
+         for (int a = 0; a < dim; a++)
+         {
+            value += J[i + ndof * (c + dim * a)] * DT[i + a * ndof];
+         }
+         DX[i + c * ndof] = value;
+      }
+   });
+}
+
+void AnalyticCompositeSurface::PullBackDual(const Vector &t,
+                                            const Vector &rx,
+                                            Vector &rt) const
+{
+   MFEM_VERIFY(t.Size() == rx.Size(), "incompatible state and dual vector");
+   MFEM_VERIFY(dof_to_surface.Size() > 0 &&
+               t.Size() % dof_to_surface.Size() == 0,
+               "invalid parametric state size");
+
+   const int ndof = dof_to_surface.Size();
+   const int dim = t.Size() / ndof;
+   AssembleMapJacobian(t, dim);
+
+   rt.SetSize(t.Size(), Device::GetMemoryType());
+   rt.UseDevice(true);
+   const real_t *J = map_jac.Read();
+   const real_t *RX = rx.Read();
+   real_t *RT = rt.Write();
+
+   mfem::forall(ndof, [=] MFEM_HOST_DEVICE (int i)
+   {
+      for (int a = 0; a < dim; a++)
+      {
+         real_t value = 0.0;
+         for (int c = 0; c < dim; c++)
+         {
+            value += J[i + ndof * (c + dim * a)] * RX[i + c * ndof];
+         }
+         RT[i + a * ndof] = value;
+      }
+   });
+}
+
+void AnalyticCompositeSurface::CacheEvalPoint(const Vector &t) const
+{
+   MFEM_VERIFY(dof_to_surface.Size() > 0 &&
+               t.Size() % dof_to_surface.Size() == 0,
+               "invalid parametric state size");
+
+   const int dim = t.Size() / dof_to_surface.Size();
+   AssembleMapJacobian(t, dim);
+   AssembleMapHessian(t, dim);
+   map_dim = dim;
+   ParametricStateTransformation::CacheEvalPoint(t);
+}
+
+void AnalyticCompositeSurface::PushForwardTangentAtEvalPoint(
+   const Vector &dt, Vector &dx) const
+{
+   MFEM_VERIFY(eval_point && dt.Size() == map_dim * dof_to_surface.Size(),
+               "incompatible state and direction");
+
+   ApplyMapJacobian(dt, dx, map_dim);
+}
+
+void AnalyticCompositeSurface::PullBackHessianAction(
+   const Vector &t, const Vector &rx, const Vector &dt,
+   const Vector &hx_dx, Vector &rt) const
+{
+   MFEM_VERIFY(t.Size() == rx.Size() && t.Size() == dt.Size() &&
+               t.Size() == hx_dx.Size(),
+               "incompatible gradient action vectors");
+   MFEM_VERIFY(dof_to_surface.Size() > 0 &&
+               t.Size() % dof_to_surface.Size() == 0,
+               "invalid parametric state size");
+
+   const int ndof = dof_to_surface.Size();
+   const int dim = t.Size() / ndof;
+   AssembleMapJacobian(t, dim);
+   AssembleMapHessian(t, dim);
+
+   ApplyMapHessianAction(rx, dt, hx_dx, rt, dim);
+}
+
+void AnalyticCompositeSurface::ApplyMapHessianAction(
+   const Vector &rx, const Vector &dt, const Vector &hx_dx, Vector &rt,
+   int dim) const
+{
+   const int ndof = dof_to_surface.Size();
+   rt.SetSize(rx.Size(), Device::GetMemoryType());
+   rt.UseDevice(true);
+   const real_t *J = map_jac.Read();
+   const real_t *H = map_hess.Read();
+   const real_t *RX = rx.Read();
+   const real_t *DT = dt.Read();
+   const real_t *HX_DX = hx_dx.Read();
+   real_t *RT = rt.Write();
+
+   mfem::forall(ndof, [=] MFEM_HOST_DEVICE (int i)
+   {
+      for (int a = 0; a < dim; a++)
+      {
+         real_t value = 0.0;
+         for (int c = 0; c < dim; c++)
+         {
+            value += J[i + ndof * (c + dim * a)] * HX_DX[i + c * ndof];
+            for (int b = 0; b < dim; b++)
+            {
+               value += RX[i + c * ndof] *
+                        H[i + ndof * (c + dim * (a + dim * b))] *
+                        DT[i + b * ndof];
+            }
+         }
+         RT[i + a * ndof] = value;
+      }
+   });
+}
+
+void AnalyticCompositeSurface::PullBackHessianActionAtEvalPoint(
+   const Vector &rx, const Vector &dt, const Vector &hx_dx, Vector &rt) const
+{
+   const int ndof = dof_to_surface.Size();
+   MFEM_VERIFY(eval_point && rx.Size() == map_dim * ndof &&
+               dt.Size() == rx.Size() && hx_dx.Size() == rx.Size(),
+               "incompatible gradient action vectors");
+
+   ApplyMapHessianAction(rx, dt, hx_dx, rt, map_dim);
+}
+
+void Analytic2DCurve::ConvertPhysCoordToParam(const Vector &coord_x,
+                                              Vector &coord_t,
+                                              const Array<int> &dof_to_surface,
+                                              int surface_id)
+{
+   const int ndof = coord_x.Size() / 2;
+   double t;
+   dists.SetSize(ndof);
+   dists = 0.0;
+   dists.HostReadWrite();
+   for (int i = 0; i < ndof; i++)
+   {
+      if (dof_to_surface[i] == surface_id)
+      {
+         t_of_xy(coord_x(i), coord_x(ndof + i), dists(i), t);
+         coord_t(i)        = t;
+         coord_t(ndof + i) = 0.0;
+      }
+   }
+}
+
+void Analytic2DCurve::ConvertParamCoordToPhys(const Vector &coord_t,
+                                              Vector &coord_x,
+                                              const Array<int> &dof_to_surface,
+                                              int surface_id) const
+{
+   const int ndof = coord_x.Size() / 2;
+   dists.HostRead();
+   double x, y;
+   for (int i = 0; i < ndof; i++)
+   {
+      if (dof_to_surface[i] == surface_id)
+      {
+         xy_of_t(coord_t(i), dists(i), x, y);
+         coord_x(i)        = x;
+         coord_x(ndof + i) = y;
+      }
+   }
+}
+
+void Analytic2DCurve::Deriv_1(const double *param, DenseMatrix &deriv) const
+{
+   deriv.SetSize(2, 1);
+   deriv(0, 0) = dx_dt(param[0]);
+   deriv(1, 0) = dy_dt(param[0]);
+}
+
+void Analytic2DCurve::Deriv_2(const double *param, DenseTensor &deriv) const
+{
+   deriv.SetSize(2, 1, 1);
+   deriv(0, 0, 0) = dx_dtdt(param[0]);
+   deriv(1, 0, 0) = dy_dtdt(param[0]);
+}
+
+void Analytic3DCurve::ConvertPhysCoordToParam(const Vector &coord_x,
+                                              Vector &coord_t,
+                                              const Array<int> &dof_to_surface,
+                                              int surface_id)
+{
+   const int ndof = coord_x.Size() / 3;
+   double t;
+   dists.SetSize(2 * ndof);
+   dists = 0.0;
+   dists.HostReadWrite();
+   for (int i = 0; i < ndof; i++)
+   {
+      if (dof_to_surface[i] == surface_id)
+      {
+         t_of_xyz(coord_x(i), coord_x(ndof + i), coord_x(2 * ndof + i),
+                  dists(i), dists(ndof + i), t);
+         coord_t(i)            = t;
+         coord_t(ndof + i)     = 0.0;
+         coord_t(2 * ndof + i) = 0.0;
+      }
+   }
+}
+
+void Analytic3DCurve::ConvertParamCoordToPhys(const Vector &coord_t,
+                                              Vector &coord_x,
+                                              const Array<int> &dof_to_surface,
+                                              int surface_id) const
+{
+   const int ndof = coord_x.Size() / 3;
+   dists.HostRead();
+   double x, y, z;
+   for (int i = 0; i < ndof; i++)
+   {
+      if (dof_to_surface[i] == surface_id)
+      {
+         xyz_of_t(coord_t(i), dists(i), dists(ndof + i),
+                  x, y, z);
+         coord_x(i)            = x;
+         coord_x(ndof + i)     = y;
+         coord_x(2 * ndof + i) = z;
+      }
+   }
+}
+
+void Analytic3DCurve::Deriv_1(const double *param, DenseMatrix &deriv) const
+{
+   deriv.SetSize(3, 1);
+   deriv(0, 0) = dx_dt(param[0]);
+   deriv(1, 0) = dy_dt(param[0]);
+   deriv(2, 0) = dz_dt(param[0]);
+}
+
+void Analytic3DCurve::Deriv_2(const double *param, DenseTensor &deriv) const
+{
+   deriv.SetSize(3, 1, 1);
+   deriv(0, 0, 0) = dx_dtdt(param[0]);
+   deriv(1, 0, 0) = dy_dtdt(param[0]);
+   deriv(2, 0, 0) = dz_dtdt(param[0]);
+}
+
+void Analytic3DSurface::ConvertPhysCoordToParam(const Vector &coord_x,
+                                                Vector &coord_t,
+                                                const Array<int> &dof_to_surface,
+                                                int surface_id)
+{
+   const int ndof = coord_x.Size() / 3;
+   double u, v;
+   dists.SetSize(ndof);
+   dists = 0.0;
+   dists.HostReadWrite();
+   for (int i = 0; i < ndof; i++)
+   {
+      if (dof_to_surface[i] == surface_id)
+      {
+         uv_of_xyz(coord_x(i), coord_x(ndof + i), coord_x(2 * ndof + i),
+                   dists(i), u, v);
+         coord_t(i)            = u;
+         coord_t(ndof + i)     = v;
+         coord_t(2 * ndof + i) = 0.0;
+      }
+   }
+}
+
+void Analytic3DSurface::ConvertParamCoordToPhys(const Vector &coord_t,
+                                                Vector &coord_x,
+                                                const Array<int> &dof_to_surface,
+                                                int surface_id) const
+{
+   const int ndof = coord_x.Size() / 3;
+   dists.HostRead();
+   double x, y, z;
+   for (int i = 0; i < ndof; i++)
+   {
+      if (dof_to_surface[i] == surface_id)
+      {
+         xyz_of_uv(coord_t(i), coord_t(ndof + i), dists(i), x, y, z);
+         coord_x(i)            = x;
+         coord_x(ndof + i)     = y;
+         coord_x(2 * ndof + i) = z;
+      }
+   }
+}
+
+void Analytic3DSurface::Deriv_1(const double *param, DenseMatrix &deriv) const
+{
+   deriv.SetSize(3, 2);
+   deriv(0, 0) = dx_du(param[0], param[1]);
+   deriv(1, 0) = dy_du(param[0], param[1]);
+   deriv(2, 0) = dz_du(param[0], param[1]);
+   deriv(0, 1) = dx_dv(param[0], param[1]);
+   deriv(1, 1) = dy_dv(param[0], param[1]);
+   deriv(2, 1) = dz_dv(param[0], param[1]);
+}
+
+void Analytic3DSurface::Deriv_2(const double *param, DenseTensor &deriv) const
+{
+   deriv.SetSize(3, 2, 2);
+   deriv(0, 0, 0) = dx_dudu(param[0], param[1]);
+   deriv(1, 0, 0) = dy_dudu(param[0], param[1]);
+   deriv(2, 0, 0) = dz_dudu(param[0], param[1]);
+   deriv(0, 0, 1) = dx_dudv(param[0], param[1]);
+   deriv(1, 0, 1) = dy_dudv(param[0], param[1]);
+   deriv(2, 0, 1) = dz_dudv(param[0], param[1]);
+   deriv(0, 1, 0) = deriv(0, 0, 1);
+   deriv(1, 1, 0) = deriv(1, 0, 1);
+   deriv(2, 1, 0) = deriv(2, 0, 1);
+   deriv(0, 1, 1) = dx_dvdv(param[0], param[1]);
+   deriv(1, 1, 1) = dy_dvdv(param[0], param[1]);
+   deriv(2, 1, 1) = dz_dvdv(param[0], param[1]);
+}
+
+} // namespace mfem
