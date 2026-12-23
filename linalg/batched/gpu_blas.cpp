@@ -91,6 +91,9 @@ void GPUBlasBatchedLinAlg::AddMult(const DenseTensor &A, const Vector &x,
    const int n = tr ? A.SizeI() : A.SizeJ();
    const int n_mat = A.SizeK();
    const int k = x.Size() / n / n_mat;
+   // A is stored column-major with leading dimension A.SizeI(), also when
+   // applying its transpose.
+   const int lda = A.SizeI();
 
    auto d_A = A.Read();
    auto d_x = x.Read(); // Shape: (n, k, n_mat)
@@ -101,7 +104,7 @@ void GPUBlasBatchedLinAlg::AddMult(const DenseTensor &A, const Vector &x,
 
    const blasStatus_t status = MFEM_GPUBLAS_PREFIX(gemmStridedBatched)(
                                   GPUBlas::Handle(), op_A, op_B, m, k, n,
-                                  &alpha, d_A, m, m*n, d_x, n, n*k, &beta, d_y,
+                                  &alpha, d_A, lda, m*n, d_x, n, n*k, &beta, d_y,
                                   m, m*k, n_mat);
    MFEM_VERIFY(status == MFEM_BLAS_SUCCESS, "GPU BLAS error.");
 }

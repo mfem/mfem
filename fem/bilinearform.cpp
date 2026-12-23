@@ -522,9 +522,11 @@ void BilinearForm::Assemble(int skip_zeros)
             elmat.SetSize(0);
             for (int k = 0; k < domain_integs.Size(); k++)
             {
-               if (domain_integs_marker[k]) { domain_integs_marker[k]->HostRead(); }
-               if ((domain_integs_marker[k] == NULL ||
-                    (*(domain_integs_marker[k]))[elem_attr-1] == 1)
+               // Read the marker through a const pointer, since it may also
+               // be valid on the device.
+               const Array<int> *marker = domain_integs_marker[k];
+               if (marker) { marker->HostRead(); }
+               if ((marker == NULL || (*marker)[elem_attr-1] == 1)
                    && !domain_integs[k]->Patchwise())
                {
                   domain_integs[k]->AssembleElementMatrix(*fes->GetFE(i),

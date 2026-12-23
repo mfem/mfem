@@ -364,6 +364,126 @@ TEST_CASE("QuadratureFunction::ProjectGridFunction",
    }
 }
 
+// Return the maximum difference of @a qf and the function @a f at the
+// quadrature points.
+static real_t QuadratureFunctionError(
+   QuadratureFunction &qf, std::function<real_t(const Vector &)> f)
+{
+   QuadratureSpaceBase &qs = *qf.GetSpace();
+   real_t error = 0.0;
+   Vector values, x;
+   qf.HostReadWrite();
+   for (int i = 0; i < qs.GetNE(); ++i)
+   {
+      const IntegrationRule &ir = qs.GetIntRule(i);
+      ElementTransformation &T = *qs.GetTransformation(i);
+      qf.GetValues(i, values);
+      for (int iq = 0; iq < ir.Size(); ++iq)
+      {
+         T.SetIntPoint(&ir[iq]);
+         T.Transform(ir[iq], x);
+         error = std::max(error,
+                          std::abs(f(x) - values[qs.GetPermutedIndex(i, iq)]));
+      }
+   }
+   return error;
+}
+
+TEST_CASE("GridFunctionCoefficient::Project Fallback",
+          "[Coefficient][QuadratureFunction][GPU]")
+{
+   // Linear fields, which the spaces below represent exactly.
+   auto f = [](const Vector &x) { return 1 + 2*x(0) - 0.5*x(1); };
+   auto f_comp = [](const Vector &x, int c)
+   {
+      return c + (c + 1)*x(0) - 0.5*c*x(1);
+   };
+
+   SECTION("GridFunction on a coarser mesh")
+   {
+      Mesh coarse_mesh = Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL);
+      Mesh fine_mesh(coarse_mesh);
+      fine_mesh.UniformRefinement();
+      H1_FECollection fec(1, 2);
+      FiniteElementSpace fes(&coarse_mesh, &fec);
+      GridFunction gf(&fes);
+      FunctionCoefficient f_coeff(f);
+      gf.ProjectCoefficient(f_coeff);
+      GridFunctionCoefficient coeff(&gf);
+
+      SECTION("QuadratureSpace")
+      {
+         QuadratureSpace qs(&fine_mesh, 2);
+         // The vector dimension of the QuadratureFunction is reset to 1.
+         QuadratureFunction qf(qs, 2);
+         coeff.Project(qf);
+         REQUIRE(qf.GetVDim() == 1);
+         REQUIRE(QuadratureFunctionError(qf, f) < 1e-12);
+      }
+
+      SECTION("Vector GridFunction")
+      {
+         FiniteElementSpace vfes(&coarse_mesh, &fec, 2);
+         GridFunction vgf(&vfes);
+         VectorFunctionCoefficient vf_coeff(2, [&](const Vector &x, Vector &v)
+         {
+            for (int c = 0; c < 2; c++) { v(c) = f_comp(x, c + 1); }
+         });
+         vgf.ProjectCoefficient(vf_coeff);
+         GridFunctionCoefficient vcoeff(&vgf, 2);
+         auto f_2 = [&](const Vector &x) { return f_comp(x, 2); };
+         QuadratureSpace qs(&fine_mesh, 2);
+         QuadratureFunction qf(qs);
+         vcoeff.Project(qf);
+         REQUIRE(QuadratureFunctionError(qf, f_2) < 1e-12);
+      }
+   }
+
+   SECTION("Component of a vector GridFunction")
+   {
+      const bool tri = GENERATE(false, true);
+      const bool l2 = GENERATE(false, true);
+      const int vdim = GENERATE(2, 3, 4);
+      CAPTURE(tri, l2, vdim);
+      Mesh mesh = Mesh::MakeCartesian2D(
+                     2, 2, tri ? Element::TRIANGLE : Element::QUADRILATERAL);
+      H1_FECollection h1_fec(1, 2);
+      L2_FECollection l2_fec(1, 2);
+      const FiniteElementCollection *fec = &h1_fec;
+      if (l2) { fec = &l2_fec; }
+      FiniteElementSpace fes(&mesh, fec, vdim);
+      GridFunction gf(&fes);
+      VectorFunctionCoefficient vf_coeff(vdim, [&](const Vector &x, Vector &v)
+      {
+         for (int c = 0; c < vdim; c++) { v(c) = f_comp(x, c + 1); }
+      });
+      gf.ProjectCoefficient(vf_coeff);
+      const int comp = vdim;
+      GridFunctionCoefficient coeff(&gf, comp);
+      auto f_c = [&](const Vector &x) { return f_comp(x, comp); };
+
+      SECTION("QuadratureSpace")
+      {
+         QuadratureSpace qs(&mesh, 2);
+         QuadratureFunction qf(qs);
+         coeff.Project(qf);
+         REQUIRE(QuadratureFunctionError(qf, f_c) < 1e-12);
+      }
+
+      // GridFunction::GetValue does not support discontinuous fields on faces.
+      if (!l2)
+      {
+         SECTION("FaceQuadratureSpace")
+         {
+            FaceQuadratureSpace qs(mesh, 2, FaceType::Boundary);
+            QuadratureFunction qf(qs);
+            coeff.Project(qf);
+            REQUIRE(QuadratureFunctionError(qf, f_c) < 1e-12);
+         }
+      }
+   }
+}
+
 TEST_CASE("QuadratureFunction::ProjectGridFunction Integral",
           "[Coefficient][QuadratureFunction]")
 {

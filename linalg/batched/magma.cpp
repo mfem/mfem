@@ -63,6 +63,9 @@ void MagmaBatchedLinAlg::AddMult(const DenseTensor &A, const Vector &x,
    const int n = tr ? A.SizeI() : A.SizeJ();
    const int n_mat = A.SizeK();
    const int k = x.Size() / n / n_mat;
+   // A is stored column-major with leading dimension A.SizeI(), also when
+   // applying its transpose.
+   const int lda = A.SizeI();
 
    auto d_A = A.Read();
    auto d_x = x.Read(); // Shape (n, k, n_mat);
@@ -71,7 +74,7 @@ void MagmaBatchedLinAlg::AddMult(const DenseTensor &A, const Vector &x,
    magma_trans_t magma_op = tr ? MagmaTrans : MagmaNoTrans;
 
    MFEM_MAGMABLAS_PREFIX(gemm_batched_strided)(
-      magma_op, MagmaNoTrans, m, k, n, alpha, d_A, m, m*n, d_x, n, n*k,
+      magma_op, MagmaNoTrans, m, k, n, alpha, d_A, lda, m*n, d_x, n, n*k,
       beta, d_y, m, m*k, n_mat, Magma::Queue());
 }
 

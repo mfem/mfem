@@ -25,6 +25,13 @@ GPU computing
 - Fixed the Umpire device memory types, which allocated on the device 0 when
   the configured device was another one.
 
+- Fixed the element assembly of L2ProjectionGridTransfer for vector L2 spaces,
+  which gave wrong results for Ordering::byVDIM, weighted transfers and
+  non-affine meshes.
+
+- Fixed the transposed batched matrix product for non-square matrices in the
+  GPU BLAS and MAGMA backends of BatchedLinAlg.
+
 - Added new static member functions Device::DeviceSync and Device::StreamSync,
   which synchronize the GPU device or stream only when MFEM's CUDA or HIP
   backend is enabled. As was the case before, the macros MFEM_DEVICE_SYNC and
@@ -33,6 +40,9 @@ GPU computing
 
 Discretization improvements
 ---------------------------
+- Fixed GridFunctionCoefficient::Project for a component of a vector
+  GridFunction, which gave wrong results in the device assembly of linear forms.
+
 - Fixed H1 transfer in L2ProjectionGridTransfer on non-conforming meshes in
   serial and parallel. The fully assembled operator now applies inverse lumped
   mass scaling after true-DOF assembly. Element assembly now handles hanging-node

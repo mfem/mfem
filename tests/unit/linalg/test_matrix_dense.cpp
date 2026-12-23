@@ -536,6 +536,54 @@ TEST_CASE("Batched Linear Algebra",
    }
 }
 
+TEST_CASE("Batched Linear Algebra Non-Square",
+          "[DenseMatrix][GPU]")
+{
+   auto backend = GENERATE(BatchedLinAlg::NATIVE,
+                           BatchedLinAlg::GPU_BLAS,
+                           BatchedLinAlg::MAGMA);
+   // More rows than columns, or more columns than rows.
+   const bool tall = GENERATE(true, false);
+   // Skip unavailable backends
+   if (!BatchedLinAlg::IsAvailable(backend)) { return; }
+   CAPTURE(backend, tall);
+
+   const int m = tall ? 5 : 3, n = tall ? 3 : 5, n_mat = 4, n_rhs = 2;
+   DenseTensor A(m, n, n_mat);
+   Vector x(n*n_rhs*n_mat), xt(m*n_rhs*n_mat);
+   Vector y(m*n_rhs*n_mat), yt(n*n_rhs*n_mat);
+   Vector(A.Data(), A.TotalSize()).Randomize(1);
+   x.Randomize(2);
+   xt.Randomize(3);
+
+   // y = A x and yt = A^T xt, for each matrix and right-hand side
+   BatchedLinAlg::Get(backend).Mult(A, x, y);
+   BatchedLinAlg::Get(backend).MultTranspose(A, xt, yt);
+   const auto h_A = Reshape(A.HostRead(), m, n, n_mat);
+   const auto h_x = Reshape(x.HostRead(), n, n_rhs, n_mat);
+   const auto h_xt = Reshape(xt.HostRead(), m, n_rhs, n_mat);
+   const auto h_y = Reshape(y.HostRead(), m, n_rhs, n_mat);
+   const auto h_yt = Reshape(yt.HostRead(), n, n_rhs, n_mat);
+   for (int e = 0; e < n_mat; ++e)
+   {
+      for (int r = 0; r < n_rhs; ++r)
+      {
+         for (int i = 0; i < m; ++i)
+         {
+            real_t val = 0.0;
+            for (int j = 0; j < n; ++j) { val += h_A(i, j, e)*h_x(j, r, e); }
+            REQUIRE(h_y(i, r, e) == MFEM_Approx(val));
+         }
+         for (int j = 0; j < n; ++j)
+         {
+            real_t val = 0.0;
+            for (int i = 0; i < m; ++i) { val += h_A(i, j, e)*h_xt(i, r, e); }
+            REQUIRE(h_yt(j, r, e) == MFEM_Approx(val));
+         }
+      }
+   }
+}
+
 #ifdef MFEM_USE_EXCEPTIONS
 namespace
 {
