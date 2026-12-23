@@ -58,6 +58,11 @@ void PADiffusionSetup3D(const int Q1D,
                         const Vector &c,
                         Vector &d);
 
+void PAConstantDiffusionMassSetup(int dim, int quad1D, int ne,
+                                  const Array<real_t> &weights,
+                                  const Vector &jacobians, real_t diffusion,
+                                  real_t mass, Vector &metric, Vector &reaction);
+
 #ifdef MFEM_USE_OCCA
 // OCCA 2D Assemble kernel
 void OccaPADiffusionSetup2D(const int D1D,

@@ -116,6 +116,7 @@ set(UNIT_TESTS_SRCS
   fem/test_datacollection.cpp
   fem/test_derefine.cpp
   fem/test_dgmassinv.cpp
+  fem/test_diffusion_mass_pa.cpp
   fem/test_doftrans.cpp
   fem/test_domain_int.cpp
   fem/test_eigs.cpp
@@ -235,6 +236,19 @@ add_dependencies(unit_tests copy_miniapps_nurbs_data)
 #   ctest -R unit_tests [-V]
 if (MFEM_USE_DOUBLE) # otherwise returns MFEM_SKIP_RETURN_VALUE
     add_test(NAME unit_tests COMMAND unit_tests)
+    set(diffusion_mass_pa_devices debug)
+    if (MFEM_USE_CUDA)
+        list(APPEND diffusion_mass_pa_devices cuda)
+    endif()
+    if (MFEM_USE_HIP)
+        list(APPEND diffusion_mass_pa_devices hip)
+    endif()
+    foreach(device IN LISTS diffusion_mass_pa_devices)
+        add_test(NAME diffusion_mass_pa_${device} COMMAND unit_tests
+                 "[DiffusionMassIntegrator][NativePA]" -w NoTests)
+        set_tests_properties(diffusion_mass_pa_${device} PROPERTIES
+                             ENVIRONMENT "MFEM_DEVICE=${device}")
+    endforeach()
 endif()
 
 #-----------------------------------------------------------

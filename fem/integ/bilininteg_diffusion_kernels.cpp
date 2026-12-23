@@ -12,6 +12,8 @@
 #include "bilininteg_diffusion_kernels.hpp"
 #include "bilininteg_diffusion_pa_simplices.hpp" // IWYU pragma: keep
 
+#include <limits>
+
 namespace mfem
 {
 
@@ -143,17 +145,33 @@ void PADiffusionSetup(const int dim,
    }
 }
 
-template<>
-void PADiffusionSetup2D<2>(const int Q1D,
-                           const int coeffDim,
-                           const int NE,
-                           const Array<real_t> &w,
-                           const Vector &j,
-                           const Vector &c,
-                           Vector &d)
+struct ConstantMassOutput
 {
+   real_t coefficient;
+   real_t *values;
+   int *invalid;
+
+   MFEM_HOST_DEVICE bool Store(int element, int offset, real_t weight,
+                               real_t det) const
+   {
+      if (!(det > 0 && det <= std::numeric_limits<real_t>::max()))
+      {
+         invalid[element] = 1;
+         return false;
+      }
+      values[offset] = weight * det * coefficient;
+      return true;
+   }
+};
+
+template <bool WithMass>
+static void DiffusionSetupQuad(int Q1D, int coeff_dim, int NE,
+                               const Array<real_t> &w, const Vector &j,
+                               const Vector &c, Vector &d, ConstantMassOutput mass)
+{
+   const int coeffDim = WithMass ? 1 : coeff_dim;
    const bool symmetric = (coeffDim != 4);
-   const bool const_c = c.Size() == coeffDim;
+   const bool const_c = WithMass || c.Size() == coeffDim;
    const auto W = Reshape(w.Read(), Q1D,Q1D);
    const auto J = Reshape(j.Read(), Q1D,Q1D,2,2,NE);
    const auto C = const_c ? Reshape(c.Read(), coeffDim,1,1,1) :
@@ -176,7 +194,11 @@ void PADiffusionSetup2D<2>(const int Q1D,
             const real_t J21 = J(qx,qy,1,0,e);
             const real_t J12 = J(qx,qy,0,1,e);
             const real_t J22 = J(qx,qy,1,1,e);
-            const real_t w_detJ = W(qx,qy) / ((J11*J22)-(J21*J12));
+            const real_t detJ = (J11*J22)-(J21*J12);
+            const real_t weight = W(qx,qy);
+            if (WithMass && !mass.Store(e, qx + Q1D*(qy + Q1D*e), weight, detJ))
+            { continue; }
+            const real_t w_detJ = weight / detJ;
             if (coeffDim == 3 || coeffDim == 4) // Matrix coefficient
             {
                // First compute entries of R = MJ^{-T}, without det J factor.
@@ -212,6 +234,14 @@ void PADiffusionSetup2D<2>(const int Q1D,
          }
       }
    });
+}
+
+template<>
+void PADiffusionSetup2D<2>(const int Q1D, const int coeffDim, const int NE,
+                           const Array<real_t> &w, const Vector &j,
+                           const Vector &c, Vector &d)
+{
+   DiffusionSetupQuad<false>(Q1D, coeffDim, NE, w, j, c, d, {});
 }
 
 template<>
@@ -259,16 +289,14 @@ void PADiffusionSetup2D<3>(const int Q1D,
    });
 }
 
-void PADiffusionSetup3D(const int Q1D,
-                        const int coeffDim,
-                        const int NE,
-                        const Array<real_t> &w,
-                        const Vector &j,
-                        const Vector &c,
-                        Vector &d)
+template <bool WithMass>
+static void DiffusionSetupHex(int Q1D, int coeff_dim, int NE,
+                              const Array<real_t> &w, const Vector &j,
+                              const Vector &c, Vector &d, ConstantMassOutput mass)
 {
+   const int coeffDim = WithMass ? 1 : coeff_dim;
    const bool symmetric = (coeffDim != 9);
-   const bool const_c = c.Size() == coeffDim;
+   const bool const_c = WithMass || c.Size() == coeffDim;
    const auto W = Reshape(w.Read(), Q1D,Q1D,Q1D);
    const auto J = Reshape(j.Read(), Q1D,Q1D,Q1D,3,3,NE);
    const auto C = const_c ? Reshape(c.Read(), coeffDim,1,1,1,1) :
@@ -301,7 +329,10 @@ void PADiffusionSetup3D(const int Q1D,
                const real_t detJ = J11 * (J22 * J33 - J32 * J23) -
                                    J21 * (J12 * J33 - J32 * J13) +
                                    J31 * (J12 * J23 - J22 * J13);
-               const real_t w_detJ = W(qx,qy,qz) / detJ;
+               const real_t weight = W(qx,qy,qz);
+               if (WithMass && !mass.Store(e, qx + Q1D*(qy + Q1D*(qz + Q1D*e)),
+                                           weight, detJ)) { continue; }
+               const real_t w_detJ = weight / detJ;
                // adj(J)
                const real_t A11 = (J22 * J33) - (J23 * J32);
                const real_t A12 = (J32 * J13) - (J12 * J33);
@@ -383,6 +414,37 @@ void PADiffusionSetup3D(const int Q1D,
          }
       }
    });
+}
+
+void PADiffusionSetup3D(const int Q1D, const int coeffDim, const int NE,
+                        const Array<real_t> &w, const Vector &j,
+                        const Vector &c, Vector &d)
+{
+   DiffusionSetupHex<false>(Q1D, coeffDim, NE, w, j, c, d, {});
+}
+
+void PAConstantDiffusionMassSetup(int dim, int quad1D, int ne,
+                                  const Array<real_t> &weights,
+                                  const Vector &jacobians, real_t diffusion,
+                                  real_t mass, Vector &metric, Vector &reaction)
+{
+   Vector coefficient(&diffusion, 1);
+   Array<int> invalid(ne);
+   invalid = 0;
+   const ConstantMassOutput output{mass, reaction.HostWrite(), invalid.HostReadWrite()};
+   if (dim == 2)
+   {
+      DiffusionSetupQuad<true>(quad1D, 1, ne, weights, jacobians, coefficient,
+                               metric, output);
+   }
+   else
+   {
+      DiffusionSetupHex<true>(quad1D, 1, ne, weights, jacobians, coefficient,
+                              metric, output);
+   }
+   const int bad = invalid.Find(1);
+   MFEM_VERIFY(bad == -1, "DiffusionMassIntegrator PA: invalid Jacobian "
+               "determinant on element " << bad);
 }
 
 #ifdef MFEM_USE_OCCA

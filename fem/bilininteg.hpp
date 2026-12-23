@@ -2571,6 +2571,47 @@ protected:
    }
 };
 
+/** @brief Scalar diffusion and reaction integrator for
+    $(a\nabla u,\nabla v) + (c u,v)$, with no sign restriction on $c$.
+
+    Both terms use the prescribed integration rule, or MassIntegrator::GetRule
+    by default. The coefficients and any prescribed rule are not owned.
+    Reassemble after changing the coefficients, geometry, or integration rule.
+
+    Partial assembly uses MFEM's native CPU, CUDA, HIP, or debug backend on
+    full-dimensional quadrilaterals or hexahedra with a uniform-order scalar H1
+    tensor basis. The native device apply supports at most 14 degrees of freedom
+    and 14 quadrature points per coordinate direction. Use one rule for the
+    space, with identical 1D quadrature points in each direction and x varying
+    fastest. If geometry orders lead to different default rules, prescribe a
+    common rule explicitly. */
+class DiffusionMassIntegrator : public BilinearFormIntegrator
+{
+private:
+   Coefficient &diffusion_coeff, &mass_coeff;
+   const DofToQuad *maps = nullptr;
+   int dim = 0, ne = -1, e_size = 0;
+   Vector diffusion_data, mass_data;
+
+protected:
+   const IntegrationRule *GetDefaultIntegrationRule(
+      const FiniteElement &trial_fe, const FiniteElement &test_fe,
+      const ElementTransformation &trans) const override
+   { return &MassIntegrator::GetRule(trial_fe, test_fe, trans); }
+
+public:
+   DiffusionMassIntegrator(Coefficient &diffusion, Coefficient &mass,
+                           const IntegrationRule *ir = nullptr);
+
+   void AssembleElementMatrix(const FiniteElement &el, ElementTransformation &trans,
+                              DenseMatrix &elmat) override;
+   using BilinearFormIntegrator::AssemblePA;
+   void AssemblePA(const FiniteElementSpace &fes) override;
+   void AssembleDiagonalPA(Vector &diag) override;
+   void AddMultPA(const Vector &x, Vector &y) const override;
+   void AddMultTransposePA(const Vector &x, Vector &y) const override;
+};
+
 /** Mass integrator $(u, v)$ restricted to the boundary of a domain */
 class BoundaryMassIntegrator : public MassIntegrator
 {
