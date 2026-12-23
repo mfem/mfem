@@ -173,11 +173,13 @@ void CheckNoiseCovariance(FiniteElementSpace &space, const IntegrationRule *rule
 
 }
 
-TEST_CASE("Fused HIP hex matches staged element loads", "[WhiteNoisePA][GPU]")
+TEST_CASE("Fused hex matches staged element loads", "[WhiteNoisePA][GPU]")
 {
-   if (!Device::Allows(Backend::HIP_MASK)) { return; }
-   const int order = GENERATE(1, 6, 10);
+   if (Device::Allows(Backend::DEVICE_MASK) && !Device::Allows(Backend::HIP_MASK)) { return; }
+   const int order = GENERATE(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+   const int first_active = GENERATE(0, 1);
    Mesh mesh = NoiseMesh(Geometry::CUBE);
+   mesh.GetVertex(mesh.GetNV() - 1)[2] += 0.125;
    const int components = 2;
    H1_FECollection collection(order, 3);
    FiniteElementSpace space(&mesh, &collection, components);
@@ -188,7 +190,7 @@ TEST_CASE("Fused HIP hex matches staged element loads", "[WhiteNoisePA][GPU]")
    QuadratureWhiteNoiseLFIntegrator staged(space, normals);
    QuadratureWhiteNoiseLFIntegrator fused(space, normals,
          QuadratureWhiteNoiseLFIntegrator::TensorKernel::FusedHex);
-   Array<int> markers({0, 1});
+   Array<int> markers({first_active, 1});
    const int entries = space.GetTypicalFE()->GetDof() * components;
    Vector reference(entries * mesh.GetNE()), actual(reference.Size());
    reference = 0.75;
@@ -196,11 +198,10 @@ TEST_CASE("Fused HIP hex matches staged element loads", "[WhiteNoisePA][GPU]")
    staged.AssembleDevice(space, markers, reference);
    fused.AssembleDevice(space, markers, actual);
    const real_t *expected = reference.HostRead(), *output = actual.HostRead();
-   for (int entry = 0; entry < entries; ++entry)
+   for (int entry = 0; entry < actual.Size(); ++entry)
    {
-      REQUIRE(output[entry] == real_t(0.75));
-      REQUIRE(std::abs(output[entry + entries] - expected[entry + entries]) <=
-              noise_tolerance);
+      if (!first_active && entry < entries) { REQUIRE(output[entry] == real_t(0.75)); }
+      else { REQUIRE(std::abs(output[entry] - expected[entry]) <= noise_tolerance); }
    }
 }
 

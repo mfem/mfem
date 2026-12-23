@@ -194,7 +194,6 @@ set(HDRS
   bilinearform_ext.hpp
   bilininteg.hpp
   integ/lininteg_domain_kernels.hpp
-  integ/lininteg_white_noise_fused.hpp
   integ/bilininteg_dgdiffusion_kernels.hpp
   integ/bilininteg_dgtrace_kernels.hpp
   integ/bilininteg_vecdiffusion_kernels.hpp

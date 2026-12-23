@@ -1,6 +1,5 @@
 #include "../fem.hpp"
 #include "../../general/forall.hpp"
-#include "lininteg_white_noise_fused.hpp"
 #include <cmath>
 #include <limits>
 
@@ -124,6 +123,152 @@ void WhiteNoiseFull(const DofToQuad &maps, int elements, int components,
    });
 }
 
+#if defined(MFEM_USE_HIP) && defined(__HIP__)
+template <int Width>
+void WhiteNoiseFusedHexKernel(int elements, int components, const int *active,
+                              const real_t *basis, const real_t *scale,
+                              const real_t *normals, real_t *result)
+{
+   HipWrap2D(elements * components, [=] MFEM_DEVICE (int group)
+   {
+      const int element = group / components;
+      if (!active[element]) { return; }
+      const int component = group % components;
+      const int column_x = hipThreadIdx_x, column_y = hipThreadIdx_y;
+      constexpr int plane = Width * Width, volume = plane * Width;
+      const int column = column_x + Width * column_y;
+      MFEM_SHARED real_t shape[Width][Width];
+      MFEM_SHARED real_t weighted[Width][Width];
+      MFEM_SHARED real_t after_x[Width][Width];
+      shape[column_y][column_x] = basis[column];
+      real_t sums[Width] = {};
+      for (int point_z = 0; point_z < Width; ++point_z)
+      {
+         const int point = column + plane * point_z + volume * element;
+         weighted[column_y][column_x] = scale[point] *
+                                        normals[component + components * point];
+         MFEM_SYNC_THREAD;
+         real_t sum_x = 0.0;
+         for (int point_x = 0; point_x < Width; ++point_x)
+         {
+            sum_x += shape[column_x][point_x] * weighted[column_y][point_x];
+         }
+         after_x[column_y][column_x] = sum_x;
+         MFEM_SYNC_THREAD;
+         real_t sum_y = 0.0;
+         for (int point_y = 0; point_y < Width; ++point_y)
+         {
+            sum_y += shape[column_y][point_y] * after_x[point_y][column_x];
+         }
+         for (int dof_z = 0; dof_z < Width; ++dof_z)
+         {
+            sums[dof_z] += shape[dof_z][point_z] * sum_y;
+         }
+      }
+      for (int dof_z = 0; dof_z < Width; ++dof_z)
+      {
+         result[column + plane * dof_z + volume * group] += sums[dof_z];
+      }
+   }, Width, Width, 1);
+}
+#endif
+
+template <int Width, int Columns, bool Add>
+void WhiteNoiseContractRows(const real_t *basis, const real_t *source,
+                            real_t *target)
+{
+   for (int dof = 0; dof < Width; ++dof)
+   {
+      real_t sums[Columns] = {};
+      for (int point = 0; point < Width; ++point)
+      {
+         for (int column = 0; column < Columns; ++column)
+         {
+            sums[column] += basis[Width * dof + point] *
+                            source[Columns * point + column];
+         }
+      }
+      for (int column = 0; column < Columns; ++column)
+      {
+         if (Add) { target[Columns * dof + column] += sums[column]; }
+         else { target[Columns * dof + column] = sums[column]; }
+      }
+   }
+}
+
+template <int Width>
+void WhiteNoiseFusedHexApply(bool on_device, int elements, int components,
+                             const int *active, const real_t *basis,
+                             const real_t *scale, const real_t *normals,
+                             real_t *result)
+{
+   if (on_device)
+   {
+#if defined(MFEM_USE_HIP) && defined(__HIP__)
+      WhiteNoiseFusedHexKernel<Width>(elements, components, active, basis,
+                                      scale, normals, result);
+#else
+      MFEM_ABORT("The fused device kernel requires a HIP build.");
+#endif
+      return;
+   }
+
+   auto assemble = [=](int element)
+   {
+      if (!active[element]) { return; }
+      constexpr int plane = Width * Width, volume = plane * Width;
+      for (int component = 0; component < components; ++component)
+      {
+         real_t after_y[volume];
+         for (int point_z = 0; point_z < Width; ++point_z)
+         {
+            real_t after_x[plane];
+            for (int point_y = 0; point_y < Width; ++point_y)
+            {
+               const int offset = volume * element + plane * point_z +
+                                  Width * point_y;
+               real_t weighted[Width];
+               for (int point_x = 0; point_x < Width; ++point_x)
+               {
+                  const int point = offset + point_x;
+                  weighted[point_x] = scale[point] *
+                                      normals[component + components * point];
+               }
+               WhiteNoiseContractRows<Width, 1, false>(
+                  basis, weighted, after_x + Width * point_y);
+            }
+            WhiteNoiseContractRows<Width, Width, false>(
+               basis, after_x, after_y + plane * point_z);
+         }
+         real_t *output = result + volume * (component + components * element);
+         WhiteNoiseContractRows<Width, plane, true>(basis, after_y, output);
+      }
+   };
+#ifdef MFEM_USE_OPENMP
+   if (Device::Allows(Backend::OMP_MASK)) { return OmpWrap(elements, assemble); }
+#endif
+   for (int element = 0; element < elements; ++element) { assemble(element); }
+}
+
+void WhiteNoiseFusedHex(const DofToQuad &maps, int elements, int components,
+                        const Array<int> &markers, const Vector &weights,
+                        const Vector &normals, Vector &element_rhs)
+{
+   using Kernel = decltype(&WhiteNoiseFusedHexApply<2>);
+   static constexpr Kernel kernels[] =
+   {
+      WhiteNoiseFusedHexApply<2>, WhiteNoiseFusedHexApply<3>,
+      WhiteNoiseFusedHexApply<4>, WhiteNoiseFusedHexApply<5>,
+      WhiteNoiseFusedHexApply<6>, WhiteNoiseFusedHexApply<7>,
+      WhiteNoiseFusedHexApply<8>, WhiteNoiseFusedHexApply<9>,
+      WhiteNoiseFusedHexApply<10>, WhiteNoiseFusedHexApply<11>
+   };
+   const bool on_device = Device::Allows(Backend::HIP_MASK);
+   kernels[maps.ndof - 2](on_device, elements, components, markers.Read(on_device),
+                          maps.B.Read(on_device), weights.Read(on_device),
+                          normals.Read(on_device), element_rhs.ReadWrite(on_device));
+}
+
 }
 
 QuadratureWhiteNoiseLFIntegrator::QuadratureWhiteNoiseLFIntegrator(
@@ -144,9 +289,10 @@ QuadratureWhiteNoiseLFIntegrator::QuadratureWhiteNoiseLFIntegrator(
    VerifyBinding();
    if (tensor_kernel == TensorKernel::FusedHex)
    {
-      MFEM_VERIFY(Device::Allows(Backend::HIP_MASK) && UsesTensorBasis(space) &&
+      MFEM_VERIFY((!Device::Allows(Backend::DEVICE_MASK) ||
+                   Device::Allows(Backend::HIP_MASK)) && UsesTensorBasis(space) &&
                   space.GetTypicalFE()->GetGeomType() == Geometry::CUBE,
-                  "The fused white-noise kernel requires HIP and tensor hexes.");
+                  "The fused white-noise kernel requires tensor hexes on CPU or HIP.");
    }
    space.GetMesh()->EnsureNodes();
    square_root_weights.UseDevice(true);
@@ -309,8 +455,8 @@ void QuadratureWhiteNoiseLFIntegrator::AssembleDevice(
                   vector_dimension * elements), "Invalid element vector size.");
    if (tensor_kernel == TensorKernel::FusedHex)
    {
-      internal::WhiteNoiseFusedHex(*maps, elements, vector_dimension, markers,
-                                   square_root_weights, normal_q, element_rhs);
+      WhiteNoiseFusedHex(*maps, elements, vector_dimension, markers,
+                         square_root_weights, normal_q, element_rhs);
       return;
    }
    if (!UsesTensorBasis(space))
