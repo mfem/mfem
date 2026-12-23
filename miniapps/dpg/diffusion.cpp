@@ -1078,7 +1078,7 @@ TFunc GetTFun(Problem prob, const ProblemParams &params)
 
             const real_t dr = std::min(r - r0 + dr01, r1 + dr01 - r) / dr01;
             const real_t dth = (theta - theta0 + dtheta0) / dtheta0;
-            return std::min(1., dr) * std::min(1., dth) * t_0;
+            return std::min(1_r, dr) * std::min(1_r, dth) * t_0;
          };
       case Problem::DiffusionRingGauss:
          return [=](const Vector &x, real_t t) -> real_t
