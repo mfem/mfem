@@ -946,7 +946,7 @@ void TMOPNewtonSolver::ProcessNewState(const Vector &dx) const
             if (compute_metric_quantile_flag)
             {
                ati[j]->ComputeUntangleMetricQuantiles(dx_loc,
-                                                       *dx_fes);
+                                                      *dx_fes);
             }
          }
       }

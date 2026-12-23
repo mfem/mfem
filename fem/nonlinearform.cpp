@@ -136,9 +136,9 @@ Operator &internal::ParametricFormHelper::GetGradient(
    }
 
    delete param_grad;
-   param_grad = new ParametricGradientOperator(
-                   prolongation, phys_gradient, *transformation, param_state,
-                   phys_residual, ess_tdofs);
+   param_grad = new ParametricGradientOperator(prolongation, phys_gradient,
+                                               *transformation, param_state,
+                                               phys_residual, ess_tdofs);
    return *param_grad;
 }
 

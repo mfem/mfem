@@ -24,7 +24,7 @@ using namespace std;
 // The distance is the error in y.
 class Line_Bottom : public Analytic2DCurve
 {
-   public:
+public:
    void t_of_xy(double x, double y, double &dist, double &t) const override
    {
       t    = x;
@@ -47,7 +47,7 @@ class Line_Bottom : public Analytic2DCurve
 // The distance is the error in x.
 class Line_Left : public Analytic2DCurve
 {
-   public:
+public:
    void t_of_xy(double x, double y, double &dist, double &t) const override
    {
       t    = y;
@@ -75,7 +75,7 @@ private:
 
 public:
    Curve_Sine_Top(double a_, double b_, double c_)
-    : a(a_), b(b_), c(c_), x_scale(1.0 + a * sin(c * M_PI) + b) { }
+      : a(a_), b(b_), c(c_), x_scale(1.0 + a * sin(c * M_PI) + b) { }
 
    void t_of_xy(double x, double y, double &dist, double &t) const override
    {
@@ -108,7 +108,7 @@ private:
 
 public:
    Curve_Sine_Right(double a_, double b_, double c_)
-    : a(a_), b(b_), c(c_), y_scale(1.0 + a * sin(c * M_PI) + b) { }
+      : a(a_), b(b_), c(c_), y_scale(1.0 + a * sin(c * M_PI) + b) { }
 
    void t_of_xy(double x, double y, double &dist, double &t) const override
    {

@@ -45,16 +45,16 @@ int main (int argc, char *argv[])
    args.AddOption(&dim, "-dim", "--dimension",
                   "Dimension of the Cartesian mesh (2 or 3).");
    args.AddOption(&rs_levels, "-rs", "--refine-serial",
-       "Number of times to refine the mesh uniformly in serial.");
+                  "Number of times to refine the mesh uniformly in serial.");
    args.AddOption(&mesh_poly_deg, "-o", "--order",
-       "Polynomial degree of mesh finite element space.");
+                  "Polynomial degree of mesh finite element space.");
    args.AddOption(&quad_order, "-qo", "--quad_order",
-		 "Order of the quadrature rule.");
+                  "Order of the quadrature rule.");
    args.AddOption(&d, "-dist", "--distance",
                   "Physical distance for limiting.");
    args.AddOption(&glvis, "-vis", "--visualization", "-no-vis",
-		 "--no-visualization",
-		 "Enable or disable GLVis visualization.");
+                  "--no-visualization",
+                  "Enable or disable GLVis visualization.");
    args.AddOption(&pa, "-pa", "--partial-assembly", "-no-pa",
                   "--no-partial-assembly", "Enable partial assembly.");
    args.AddOption(&device_config, "-d", "--device",
@@ -118,9 +118,12 @@ int main (int argc, char *argv[])
          // a, b, and c have similar actions to 2D case.
          a = 0.2, b = 0.1, c = 1.1;
 
-         coord_x(i)       = x + a * sin(0.5 * M_PI * x) * sin(c * M_PI * y) * sin(c * M_PI * z) + b * x * y * z;
-         coord_x(i + N)   = y + a * sin(c * M_PI * x) * sin(0.5 * M_PI * y) * sin(c * M_PI * z) + b * x * y * z;
-         coord_x(i + 2*N) = z + a * sin(c * M_PI * x) * sin(c * M_PI * y) * sin(0.5 * M_PI * z) + b * x * y * z;
+         coord_x(i)       = x + a * sin(0.5 * M_PI * x) * sin(c * M_PI * y) * sin(
+                               c * M_PI * z) + b * x * y * z;
+         coord_x(i + N)   = y + a * sin(c * M_PI * x) * sin(0.5 * M_PI * y) * sin(
+                               c * M_PI * z) + b * x * y * z;
+         coord_x(i + 2*N) = z + a * sin(c * M_PI * x) * sin(c * M_PI * y) * sin(
+                               0.5 * M_PI * z) + b * x * y * z;
       }
 
    }
@@ -133,7 +136,7 @@ int main (int argc, char *argv[])
    for (int e = 0; e < NE; e++)
    {
       const IntegrationRule &ir =
-          IntRules.Get(pfes_mesh.GetFE(0)->GetGeomType(), quad_order);
+         IntRules.Get(pfes_mesh.GetFE(0)->GetGeomType(), quad_order);
       ElementTransformation *transf = pmesh.GetElementTransformation(e);
       for (int j = 0; j < ir.GetNPoints(); j++)
       {
@@ -339,8 +342,8 @@ int main (int argc, char *argv[])
    {
       socketstream vis1, vis2, vis3;
       common::VisualizeField(vis1, "localhost", 19916, fit_marker_vis_gf,
-			     "Target positions (DOFS with value 1)",
-			     0, 0, 400, 400, (dim == 2) ? "Rjm" : "");
+                             "Target positions (DOFS with value 1)",
+                             0, 0, 400, 400, (dim == 2) ? "Rjm" : "");
       common::VisualizeMesh(vis2, "localhost", 19916, pmesh, "Initial mesh",
                             400, 0, 400, 400, (dim == 2) ? "me" : "M");
    }
@@ -422,7 +425,7 @@ int main (int argc, char *argv[])
    nlf->AddDomainIntegrator(integ);
    if (pa) { nlf->Setup(); }
    const IntegrationRule &ir =
-    IntRules.Get(pfes_mesh.GetFE(0)->GetGeomType(), quad_order);
+      IntRules.Get(pfes_mesh.GetFE(0)->GetGeomType(), quad_order);
    TMOPNewtonSolver solver(pfes_mesh.GetComm(), ir, 0);
    solver.SetOperator(*nlf);
    solver.SetPreconditioner(minres);
@@ -437,7 +440,7 @@ int main (int argc, char *argv[])
    solver.Mult(zero, coord_t.GetTrueVector());
    coord_t.SetFromTrueVector();
    coord_x = nlf->Prolongate(coord_t.GetTrueVector());
-   if(glvis)
+   if (glvis)
    {
       socketstream vis2;
       common::VisualizeMesh(vis2, "localhost", 19916, pmesh, "Final mesh",

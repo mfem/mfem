@@ -22,8 +22,8 @@ namespace mfem
 {
 
 AnalyticCompositeSurface::AnalyticCompositeSurface
-    (const Array<AnalyticSurface *> &surf, Array<int> dof_surface)
-    : surfaces(surf), dof_to_surface(std::move(dof_surface))
+(const Array<AnalyticSurface *> &surf, Array<int> dof_surface)
+   : surfaces(surf), dof_to_surface(std::move(dof_surface))
 {
    for (int i = 0; i < dof_to_surface.Size(); i++)
    {
@@ -65,8 +65,8 @@ void AnalyticCompositeSurface::ConvertParamCoordToPhys(const Vector &coord_t,
 }
 
 void AnalyticCompositeSurface::PushForwardTangent(const Vector &t,
-                                                   const Vector &dt,
-                                                   Vector &dx) const
+                                                  const Vector &dt,
+                                                  Vector &dx) const
 {
    MFEM_VERIFY(t.Size() == dt.Size(), "incompatible state and direction");
    MFEM_VERIFY(dof_to_surface.Size() > 0 &&
