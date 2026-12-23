@@ -1,0 +1,90 @@
+Options used:
+   --mesh 
+   --ncells-x 10
+   --ncells-y 10
+   --size-x 1
+   --size-y 1
+   --serial-ref-levels -1
+   --parallel-ref-levels 0
+   --order 3
+   --no-discontinuous
+   --no-broken-RT
+   --centered
+   --problem 2
+   --time-final 1
+   --ntimesteps 0
+   --ode-solver 1
+   --kappa 1
+   --velocity 1
+   --stab_diff 0.5
+   --no-bc-neumann
+   --no-reduction
+   --no-hybridization
+   --trace-DG
+   --no-trace-ess-bc
+   --nonlinear
+   --no-nonlinear-flux
+   --no-nonlinear-pot
+   --nonlinear-convection
+   --no-nonlinear-diffusion
+   --hdg_scheme 4
+   --nonlinear-solver 0
+   --no-partial-assembly
+   --device cpu
+   --no-reconstruct
+   --no-mfem
+   --no-visit
+   --no-paraview
+   --no-visualization
+   --no-analytic
+   --serial-format
+Device configuration: cpu
+Memory configuration: host-std
+Mesh::GeneratePartitioning(...): edgecut = 10
+
+
+MFEM Warning: Upwinded flux is implemented only component-wise.
+ ... in function: mfem::ComponentwiseUpwindFlux::ComponentwiseUpwindFlux(const mfem::FluxFunction&)
+ ... in file: fem/hyperbolic.cpp:1463
+
+
+
+MFEM Warning: Upwinded flux is implemented only component-wise.
+ ... in function: mfem::ComponentwiseUpwindFlux::ComponentwiseUpwindFlux(const mfem::FluxFunction&)
+ ... in file: fem/hyperbolic.cpp:1463
+
+***********************************************************
+dim(V) = 1660
+dim(W) = 800
+dim(V+W) = 2460
+***********************************************************
+A linear solver is used for a non-linear problem!
+A linear solver is used for a non-linear problem!
+Assembly took 0.0345606s.
+Preconditioner took 0.10971s.
+   Pass :  1   Iteration :   0  ||B r|| = 1.87853
+   Pass :  1   Iteration :   1  ||B r|| = 1.87656
+   Pass :  1   Iteration :   2  ||B r|| = 0.10899
+   Pass :  1   Iteration :   3  ||B r|| = 0.0952808
+   Pass :  1   Iteration :   4  ||B r|| = 0.014642
+   Pass :  1   Iteration :   5  ||B r|| = 0.0117757
+   Pass :  1   Iteration :   6  ||B r|| = 0.00281656
+   Pass :  1   Iteration :   7  ||B r|| = 0.00171777
+   Pass :  1   Iteration :   8  ||B r|| = 0.00150791
+   Pass :  1   Iteration :   9  ||B r|| = 0.000551721
+   Pass :  1   Iteration :  10  ||B r|| = 0.000420954
+   Pass :  1   Iteration :  11  ||B r|| = 0.000227183
+   Pass :  1   Iteration :  12  ||B r|| = 9.86548e-05
+   Pass :  1   Iteration :  13  ||B r|| = 9.2491e-05
+   Pass :  1   Iteration :  14  ||B r|| = 4.55817e-05
+   Pass :  1   Iteration :  15  ||B r|| = 2.3481e-05
+   Pass :  1   Iteration :  16  ||B r|| = 2.34597e-05
+   Pass :  1   Iteration :  17  ||B r|| = 1.05104e-05
+   Pass :  1   Iteration :  18  ||B r|| = 5.82539e-06
+   Pass :  1   Iteration :  19  ||B r|| = 5.70134e-06
+   Pass :  1   Iteration :  20  ||B r|| = 2.40425e-06
+   Pass :  1   Iteration :  21  ||B r|| = 1.39713e-06
+GMRES+HypreAMG converged in 21 iterations with a residual norm of 1.39713e-06.
+Solver took 0.907864s.
+|| q_h - q_ex || / || q_ex || = 1.40537e-06
+|| t_h - t_ex || / || t_ex || = 4.56634e-07

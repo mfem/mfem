@@ -18,7 +18,7 @@ CONFIG_MK = $(MFEM_BUILD_DIR)/config/config.mk
 MFEM_LIB_FILE = mfem_is_not_built
 -include $(CONFIG_MK)
 
-SEQ_MINIAPPS = 
+SEQ_MINIAPPS = braginskii_hdg scatter
 PAR_MINIAPPS = 
 ifeq ($(MFEM_USE_MPI),NO)
    MINIAPPS = $(SEQ_MINIAPPS)
@@ -49,7 +49,7 @@ COMMON_LIB += $(if $(MFEM_SHARED:YES=),,\
 %: %.cpp
 %.o: %.cpp
 
-all: $(MINIAPPS) $(SUBDIRS_ALL) 
+all: $(MINIAPPS) $(SUBDIRS_ALL)
 
 .PHONY: $(SUBDIRS_ALL) $(SUBDIRS_TEST) $(SUBDIRS_TEST_NOCLEAN) \
    $(SUBDIRS_CLEAN) $(SUBDIRS_TPRINT)
@@ -59,8 +59,30 @@ $(SUBDIRS_TPRINT):
 	@$(MAKE) -C $(@D) $(@F)
 
 # Rules for building the miniapps
-%: $(SRC)%.cpp $(MFEM_LIB_FILE) $(CONFIG_MK) | lib-common
-	$(MFEM_CXX) $(MFEM_LINK_FLAGS) $< -o $@ $(COMMON_LIB) $(MFEM_LIBS)
+HDG_DEPS = $(SRC)../hdg/mixed_system_op
+HDG_MINIAPPS = braginskii_hdg scatter
+
+%: $(SRC)%.o $(MFEM_LIB_FILE) $(CONFIG_MK) | lib-common
+	$(MFEM_CXX) $(MFEM_LINK_FLAGS) -o $@ $@.o $(COMMON_LIB) $(MFEM_LIBS)
+
+$(HDG_MINIAPPS): %: %.o %_solver.o $(HDG_DEPS).o $(MFEM_LIB_FILE) $(CONFIG_MK)
+	$(MFEM_CXX) $(MFEM_LINK_FLAGS) -o $@ $@.o $@_solver.o $(HDG_DEPS).o \
+	  $(MFEM_LIBS)
+
+%.o: $(SRC)%.cpp $(CONFIG_MK)
+	$(MFEM_CXX) $(MFEM_FLAGS) -c $(<) -o $(@)
+
+$(addsuffix .o,$(HDG_MINIAPPS)): %.o: $(SRC)%.cpp $(SRC)%_solver.hpp \
+   $(HDG_DEPS).hpp $(CONFIG_MK)
+	$(MFEM_CXX) $(MFEM_FLAGS) -c $(<) -o $(@)
+
+$(addsuffix _solver.o,$(HDG_MINIAPPS)): %_solver.o: $(SRC)%_solver.cpp \
+   $(SRC)%_solver.hpp $(HDG_DEPS).hpp $(CONFIG_MK)
+	$(MFEM_CXX) $(MFEM_FLAGS) -c $(<) -o $(@)
+
+# Rules for compiling miniapp dependencies
+$(HDG_DEPS).o: $(HDG_DEPS).cpp $(HDG_DEPS).hpp $(CONFIG_MK)
+	$(MFEM_CXX) $(MFEM_FLAGS) -c $(<) -o $(@)
 
 # Rule for building lib-common
 lib-common:
@@ -74,8 +96,13 @@ test-print: $(SUBDIRS_TPRINT)
 
 # Testing: Specific execution options
 RUN_MPI = $(MFEM_MPIEXEC) $(MFEM_MPIEXEC_NP) $(MFEM_MPI_NP)
+braginskii_hdg-test-seq: braginskii_hdg
+	@$(call mfem-test,$<,, Braginskii HDG miniapp,\
+	-p 1 -o 2 -s 32 -k 2e-2 -r 2 -hb -dg -dt 2e-3 -c 0)
 
-# Testing: "test" target and mfem-test* variables are defined in config/test.mk
+scatter-test-seq: scatter
+	@$(call mfem-test,$<,, EM scattering miniapp,\
+	-p 1 -o 2 -nx 10 -hb -brt -nt 40 -k 1e-1 -tf 0.4)
 
 # Generate an error message if the MFEM library is not built and exit
 $(MFEM_LIB_FILE):

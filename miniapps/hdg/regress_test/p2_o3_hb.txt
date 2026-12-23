@@ -1,0 +1,87 @@
+Options used:
+   --mesh 
+   --ncells-x 10
+   --ncells-y 10
+   --size-x 1
+   --size-y 1
+   --ref-levels -1
+   --delta-random 0
+   --order 3
+   --no-discontinuous
+   --no-broken-RT
+   --centered
+   --problem 2
+   --time-final 1
+   --ntimesteps 0
+   --ode-solver 1
+   --kappa 1
+   --velocity 1
+   --stab_diff 0.5
+   --bc-neumann
+   --no-reduction
+   --hybridization
+   --trace-DG
+   --no-trace-ess-bc
+   --no-nonlinear
+   --no-nonlinear-flux
+   --no-nonlinear-pot
+   --no-nonlinear-convection
+   --no-nonlinear-diffusion
+   --hdg_scheme 1
+   --nonlinear-solver 0
+   --no-partial-assembly
+   --device cpu
+   --no-reconstruct
+   --no-mfem
+   --no-visit
+   --no-paraview
+   --no-visualization
+   --no-analytic
+Device configuration: cpu
+Memory configuration: host-std
+Hybridization init took 0.0709324s.
+***********************************************************
+dim(V) = 3280
+dim(W) = 1600
+dim(M) = 880
+dim(V+W+M) = 5760
+***********************************************************
+Assembly took 0.283211s.
+Preconditioner took 1.5277e-05s.
+   Pass :  1   Iteration :   0  ||B r|| = 3.39878
+   Pass :  1   Iteration :   1  ||B r|| = 0.0499897
+   Pass :  1   Iteration :   2  ||B r|| = 0.0290577
+   Pass :  1   Iteration :   3  ||B r|| = 0.0215616
+   Pass :  1   Iteration :   4  ||B r|| = 0.0171777
+   Pass :  1   Iteration :   5  ||B r|| = 0.0134744
+   Pass :  1   Iteration :   6  ||B r|| = 0.0113726
+   Pass :  1   Iteration :   7  ||B r|| = 0.00934595
+   Pass :  1   Iteration :   8  ||B r|| = 0.0077467
+   Pass :  1   Iteration :   9  ||B r|| = 0.00735329
+   Pass :  1   Iteration :  10  ||B r|| = 0.00673103
+   Pass :  1   Iteration :  11  ||B r|| = 0.00637046
+   Pass :  1   Iteration :  12  ||B r|| = 0.00579771
+   Pass :  1   Iteration :  13  ||B r|| = 0.00529376
+   Pass :  1   Iteration :  14  ||B r|| = 0.00429036
+   Pass :  1   Iteration :  15  ||B r|| = 0.0035599
+   Pass :  1   Iteration :  16  ||B r|| = 0.00256465
+   Pass :  1   Iteration :  17  ||B r|| = 0.00138596
+   Pass :  1   Iteration :  18  ||B r|| = 0.000901503
+   Pass :  1   Iteration :  19  ||B r|| = 0.000641822
+   Pass :  1   Iteration :  20  ||B r|| = 0.000482587
+   Pass :  1   Iteration :  21  ||B r|| = 0.000263354
+   Pass :  1   Iteration :  22  ||B r|| = 0.000165132
+   Pass :  1   Iteration :  23  ||B r|| = 9.60509e-05
+   Pass :  1   Iteration :  24  ||B r|| = 6.4964e-05
+   Pass :  1   Iteration :  25  ||B r|| = 3.71167e-05
+   Pass :  1   Iteration :  26  ||B r|| = 2.05453e-05
+   Pass :  1   Iteration :  27  ||B r|| = 1.48284e-05
+   Pass :  1   Iteration :  28  ||B r|| = 9.71634e-06
+   Pass :  1   Iteration :  29  ||B r|| = 6.94902e-06
+   Pass :  1   Iteration :  30  ||B r|| = 5.72047e-06
+   Pass :  1   Iteration :  31  ||B r|| = 4.95519e-06
+   Pass :  1   Iteration :  32  ||B r|| = 3.18527e-06
+GMRES+GS converged in 32 iterations with a residual norm of 3.18527e-06.
+Solver took 0.020674s.
+|| q_h - q_ex || / || q_ex || = 0.000148388
+|| t_h - t_ex || / || t_ex || = 5.30541e-05
