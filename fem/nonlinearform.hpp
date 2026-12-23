@@ -57,9 +57,16 @@ public:
    { MFEM_ABORT("The inverse parametric transformation is not implemented."); }
 };
 
+namespace internal
+{
+class ParametricFormHelper;
+}
+
 class NonlinearForm : public Operator
 {
 protected:
+   friend class internal::ParametricFormHelper;
+
    /// The assembly level.
    AssemblyLevel assembly;
 
@@ -109,10 +116,12 @@ protected:
    const SparseMatrix *cP; // not owned
 
    bool Serial() const { return (!P || cP); }
-   virtual const Vector &Prolongate(const Vector &x) const;
 
    /// Optionally process a local residual before restriction to true dofs.
    virtual void ProcessLocalResidual(Vector &) const { }
+
+   /// Return the local gradient without restriction or essential conditions.
+   Operator &GetLocalGradientOperator(const Vector &x) const;
 
 public:
    /// Construct a NonlinearForm on the given FiniteElementSpace, @a f.
@@ -124,6 +133,9 @@ public:
         sequence(f->GetSequence()), P(f->GetProlongationMatrix()),
         cP(dynamic_cast<const SparseMatrix*>(P))
    { }
+
+   /// Prolongate a true-dof state to the local state seen by the integrators.
+   virtual const Vector &Prolongate(const Vector &x) const;
 
    /// Set the desired assembly level. The default is AssemblyLevel::LEGACY.
    /** For nonlinear operators, the "matrix" assembly levels usually do not make
@@ -350,9 +362,6 @@ class ParametricNonlinearForm : public NonlinearForm
 protected:
    mutable internal::ParametricFormHelper parametric;
 
-   /// Standard prolongation + transformation to physical.
-   const Vector &Prolongate(const Vector &t) const override;
-
    /// Pull back the physical local residual to a parametric dual vector.
    void ProcessLocalResidual(Vector &rx) const override;
 
@@ -361,6 +370,9 @@ public:
    ParametricNonlinearForm(
       FiniteElementSpace *f,
       ParametricStateTransformation &transformation_);
+
+   /// Prolongate and transform the parametric state to the physical state.
+   const Vector &Prolongate(const Vector &t) const override;
 
    /// Return the parameter-to-physical transformation.
    const ParametricStateTransformation &GetStateTransformation() const

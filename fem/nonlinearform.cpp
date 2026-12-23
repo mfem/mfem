@@ -129,15 +129,15 @@ Operator &internal::ParametricFormHelper::GetGradient(
 {
    residual_work.SetSize(form.Height());
    form.NonlinearForm::Mult(t, residual_work);
-   Operator &local_gradient = form.NonlinearForm::GetGradient(t, false);
-   SparseMatrix *phys_gradient = dynamic_cast<SparseMatrix *>(&local_gradient);
-   MFEM_VERIFY(phys_gradient != nullptr,
-               "Expected a local sparse physical gradient");
-   if (!phys_gradient->Finalized()) { phys_gradient->Finalize(0); }
+   Operator &phys_gradient = form.GetLocalGradientOperator(t);
+   if (auto *sparse_gradient = dynamic_cast<SparseMatrix *>(&phys_gradient))
+   {
+      if (!sparse_gradient->Finalized()) { sparse_gradient->Finalize(0); }
+   }
 
    delete param_grad;
    param_grad = new ParametricGradientOperator(
-                   prolongation, *phys_gradient, *transformation, param_state,
+                   prolongation, phys_gradient, *transformation, param_state,
                    phys_residual, ess_tdofs);
    return *param_grad;
 }
@@ -810,6 +810,12 @@ Operator &NonlinearForm::GetGradient(const Vector &x, bool finalize) const
    return *mGrad;
 }
 
+Operator &NonlinearForm::GetLocalGradientOperator(const Vector &x) const
+{
+   if (ext) { return ext->GetGradient(Prolongate(x)); }
+   return GetGradient(x, false);
+}
+
 void NonlinearForm::Update()
 {
    if (sequence == fes->GetSequence()) { return; }
@@ -854,9 +860,6 @@ ParametricNonlinearForm::ParametricNonlinearForm(
 
 const Vector &ParametricNonlinearForm::Prolongate(const Vector &t) const
 {
-   MFEM_VERIFY(ext == nullptr,
-               "ParametricNonlinearForm supports only full assembly.");
-
    return parametric.TransformState(NonlinearForm::Prolongate(t),
                                     fes->GetVSize());
 }

@@ -22,22 +22,19 @@ using namespace mfem;
 namespace
 {
 
-const ParametricStateTransformation *GetStateTransformation(
-   const Operator *oper)
+bool IsParametricForm(const Operator *oper)
 {
-   if (const auto *form =
-          dynamic_cast<const ParametricNonlinearForm *>(oper))
+   if (dynamic_cast<const ParametricNonlinearForm *>(oper))
    {
-      return &form->GetStateTransformation();
+      return true;
    }
 #ifdef MFEM_USE_MPI
-   if (const auto *form =
-          dynamic_cast<const ParametricParNonlinearForm *>(oper))
+   if (dynamic_cast<const ParametricParNonlinearForm *>(oper))
    {
-      return &form->GetStateTransformation();
+      return true;
    }
 #endif
-   return nullptr;
+   return false;
 }
 
 }
@@ -470,37 +467,17 @@ real_t TMOPNewtonSolver::ComputeScalingFactor(const Vector &d_in,
       energy_in = nlf->GetEnergy(d_in);
    }
 
-   // Get the local prolongation of the solution vector.
+   // Get the local state seen by the integrators.
    Vector d_loc(fes->GetVSize(), (temp_mt == MemoryType::DEFAULT) ?
                 /* */            Device::GetDeviceMemoryType() : temp_mt);
-   if (serial)
-   {
-      const SparseMatrix *cP = fes->GetConformingProlongation();
-      if (!cP) { d_loc = d_in; }
-      else     { cP->Mult(d_in, d_loc); }
-   }
-#ifdef MFEM_USE_MPI
-   else
-   {
-      fes->GetProlongationMatrix()->Mult(d_in, d_loc);
-   }
-#endif
-
-   Vector physical_state;
-   const Vector *integrator_state = &d_loc;
-   const auto *state_transformation = GetStateTransformation(oper);
-   if (state_transformation)
-   {
-      state_transformation->TransformState(d_loc, physical_state);
-      integrator_state = &physical_state;
-   }
+   d_loc = nlf->Prolongate(d_in);
 
    real_t scale = 1.0;
    bool fitting = IsSurfaceFittingEnabled();
    real_t init_fit_avg_err, init_fit_max_err = 0.0;
    if (fitting && surf_fit_converge_error)
    {
-      GetSurfaceFittingError(*integrator_state, init_fit_avg_err,
+      GetSurfaceFittingError(d_loc, init_fit_avg_err,
                              init_fit_max_err);
       // Check for convergence
       if (init_fit_max_err < surf_fit_max_err_limit)
@@ -572,20 +549,7 @@ real_t TMOPNewtonSolver::ComputeScalingFactor(const Vector &d_in,
       // Form limited (line-search) displacement d_out = d_in - scale * c,
       // and the corresponding mesh positions x_out = x_0 + d_out.
       add(d_in, -scale, c, d_out);
-      if (serial)
-      {
-         const SparseMatrix *cP = fes->GetConformingProlongation();
-         if (!cP) { d_loc = d_out; }
-         else     { cP->Mult(d_out, d_loc); }
-      }
-#ifdef MFEM_USE_MPI
-      else { fes->GetProlongationMatrix()->Mult(d_out, d_loc); }
-#endif
-
-      if (state_transformation)
-      {
-         state_transformation->TransformState(d_loc, physical_state);
-      }
+      d_loc = nlf->Prolongate(d_out);
 
       // Check the changes in detJ.
       min_detT_out =
@@ -623,7 +587,7 @@ real_t TMOPNewtonSolver::ComputeScalingFactor(const Vector &d_in,
       // converge based on error.
       if (fitting && surf_fit_converge_error)
       {
-         GetSurfaceFittingError(*integrator_state, avg_fit_err, max_fit_err);
+         GetSurfaceFittingError(d_loc, avg_fit_err, max_fit_err);
          if (max_fit_err >= 1.2*init_fit_max_err)
          {
             if (print_options.iterations)
@@ -738,7 +702,7 @@ void TMOPNewtonSolver::Mult(const Vector &b, Vector &x) const
    // A parametric form transforms the absolute parametric state to physical
    // coordinates before calling the integrators. The legacy PA path still
    // performs its parametrization inside the TMOP integrator.
-   parametric_form = GetStateTransformation(oper) != nullptr;
+   parametric_form = IsParametricForm(oper);
 
    auto integ = dynamic_cast<TMOP_Integrator *>(integs[0]);
    parametric = parametric_form ||
@@ -963,22 +927,7 @@ void TMOPNewtonSolver::ProcessNewState(const Vector &dx) const
       }
    }
 
-   Vector dx_loc;
-   const Operator *P = nlf->GetProlongation();
-   if (P)
-   {
-      dx_loc.SetSize(P->Height());
-      P->Mult(dx, dx_loc);
-   }
-   else { dx_loc = dx; }
-
-   Vector physical_state;
-   const Vector *integrator_state = &dx_loc;
-   if (const auto *transformation = GetStateTransformation(oper))
-   {
-      transformation->TransformState(dx_loc, physical_state);
-      integrator_state = &physical_state;
-   }
+   Vector dx_loc(nlf->Prolongate(dx));
 
    const FiniteElementSpace *dx_fes = nlf->FESpace();
    for (int i = 0; i < integs.Size(); i++)
@@ -986,10 +935,10 @@ void TMOPNewtonSolver::ProcessNewState(const Vector &dx) const
       ti = dynamic_cast<TMOP_Integrator *>(integs[i]);
       if (ti)
       {
-         ti->UpdateAfterMeshPositionChange(*integrator_state, *dx_fes);
+         ti->UpdateAfterMeshPositionChange(dx_loc, *dx_fes);
          if (compute_metric_quantile_flag)
          {
-            ti->ComputeUntangleMetricQuantiles(*integrator_state, *dx_fes);
+            ti->ComputeUntangleMetricQuantiles(dx_loc, *dx_fes);
          }
       }
       co = dynamic_cast<TMOPComboIntegrator *>(integs[i]);
@@ -998,10 +947,10 @@ void TMOPNewtonSolver::ProcessNewState(const Vector &dx) const
          Array<TMOP_Integrator *> ati = co->GetTMOPIntegrators();
          for (int j = 0; j < ati.Size(); j++)
          {
-            ati[j]->UpdateAfterMeshPositionChange(*integrator_state, *dx_fes);
+            ati[j]->UpdateAfterMeshPositionChange(dx_loc, *dx_fes);
             if (compute_metric_quantile_flag)
             {
-               ati[j]->ComputeUntangleMetricQuantiles(*integrator_state,
+               ati[j]->ComputeUntangleMetricQuantiles(dx_loc,
                                                        *dx_fes);
             }
          }
@@ -1015,7 +964,7 @@ void TMOPNewtonSolver::ProcessNewState(const Vector &dx) const
    if (surf_fit_coeff_update)
    {
       // Get surface fitting errors.
-      GetSurfaceFittingError(*integrator_state, surf_fit_avg_err,
+      GetSurfaceFittingError(dx_loc, surf_fit_avg_err,
                              surf_fit_max_err);
       // Get array with surface fitting weights.
       Array<real_t> fitweights;
@@ -1094,19 +1043,11 @@ real_t TMOPNewtonSolver::ComputeMinDet(const Vector &d_loc,
    const int NE = fes.GetNE(), dim = fes.GetMesh()->Dimension();
    const bool mixed_mesh = fes.GetMesh()->GetNumGeometries(dim) > 1;
 
-   const ParametricStateTransformation *state_transformation =
-      GetStateTransformation(oper);
-   Vector physical_state;
-   if (state_transformation)
-   {
-      state_transformation->TransformState(d_loc, physical_state);
-   }
-
    if (parametric || dim == 1 || mixed_mesh ||
        UsesTensorBasis(fes) == false || fes.IsVariableOrder())
    {
       const AnalyticCompositeSurface *surf = nullptr;
-      if (parametric && !state_transformation)
+      if (parametric && !parametric_form)
       {
          const NonlinearForm *nlf = dynamic_cast<const NonlinearForm *>(oper);
          const Array<NonlinearFormIntegrator*> &integs = *nlf->GetDNFI();
@@ -1124,9 +1065,9 @@ real_t TMOPNewtonSolver::ComputeMinDet(const Vector &d_loc,
          Vector posV(pos.Data(), dof * dim);
 
          fes.GetElementVDofs(i, xdofs);
-         if (state_transformation)
+         if (parametric_form)
          {
-            physical_state.GetSubVector(xdofs, posV);
+            d_loc.GetSubVector(xdofs, posV);
          }
          else
          {
@@ -1193,14 +1134,6 @@ real_t TMOPNewtonSolver::ComputeDetJptLowerBound(const Vector &d_loc,
    DenseMatrix dshape, Jpr, pos;
    Vector d_loc_el, detvals;
 
-   const ParametricStateTransformation *state_transformation =
-      GetStateTransformation(oper);
-   Vector physical_state;
-   if (state_transformation)
-   {
-      state_transformation->TransformState(d_loc, physical_state);
-   }
-
    for (int e = 0; e < fes.GetNE(); e++)
    {
       const FiniteElement *fe = fes.GetFE(e);
@@ -1211,9 +1144,9 @@ real_t TMOPNewtonSolver::ComputeDetJptLowerBound(const Vector &d_loc,
       Vector posV(pos.Data(), dof * dim);
 
       fes.GetElementVDofs(e, xdofs);
-      if (state_transformation)
+      if (parametric_form)
       {
-         physical_state.GetSubVector(xdofs, posV);
+         d_loc.GetSubVector(xdofs, posV);
       }
       else
       {

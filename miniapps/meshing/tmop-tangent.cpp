@@ -401,7 +401,6 @@ int main (int argc, char *argv[])
                             pfes_mesh.GetComm());
    target.SetNodes(coord_x);
    auto integ = new TMOP_Integrator(metric, &target, nullptr);
-   if (pa) { integ->EnableTangentialMovement(surfaces); }
 
    ParFiniteElementSpace pfes_dist(&pmesh, pfes_mesh.FEColl(), 1);
    ParGridFunction dist(&pfes_dist);
@@ -417,15 +416,8 @@ int main (int argc, char *argv[])
 
    // Nonlinear solver.
    std::unique_ptr<ParNonlinearForm> nlf;
-   if (pa)
-   {
-      nlf.reset(new ParNonlinearForm(&pfes_mesh));
-      nlf->SetAssemblyLevel(AssemblyLevel::PARTIAL);
-   }
-   else
-   {
-      nlf.reset(new ParametricParNonlinearForm(&pfes_mesh, surfaces));
-   }
+   nlf.reset(new ParametricParNonlinearForm(&pfes_mesh, surfaces));
+   if (pa) { nlf->SetAssemblyLevel(AssemblyLevel::PARTIAL); }
    nlf->SetEssentialVDofs(ess_vdofs);
    nlf->AddDomainIntegrator(integ);
    if (pa) { nlf->Setup(); }
@@ -444,7 +436,7 @@ int main (int argc, char *argv[])
    coord_t.SetTrueVector();
    solver.Mult(zero, coord_t.GetTrueVector());
    coord_t.SetFromTrueVector();
-   surfaces.TransformState(coord_t, coord_x);
+   coord_x = nlf->Prolongate(coord_t.GetTrueVector());
    if(glvis)
    {
       socketstream vis2;

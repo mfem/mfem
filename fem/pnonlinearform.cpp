@@ -251,9 +251,6 @@ ParametricParNonlinearForm::ParametricParNonlinearForm(
 
 const Vector &ParametricParNonlinearForm::Prolongate(const Vector &t) const
 {
-   MFEM_VERIFY(ext == nullptr,
-               "ParametricParNonlinearForm supports only full assembly.");
-
    return parametric.TransformState(NonlinearForm::Prolongate(t),
                                     fes->GetVSize());
 }

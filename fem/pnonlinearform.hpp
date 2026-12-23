@@ -80,9 +80,6 @@ class ParametricParNonlinearForm : public ParNonlinearForm
 protected:
    mutable internal::ParametricFormHelper parametric;
 
-   /// Standard prolongation + transformation to physical.
-   const Vector &Prolongate(const Vector &t) const override;
-
    /// Pull back the physical local residual to a parametric dual vector.
    void ProcessLocalResidual(Vector &rx) const override;
 
@@ -90,6 +87,9 @@ public:
    /// Construct the form with its parameter-to-physical transformation.
    ParametricParNonlinearForm(ParFiniteElementSpace *pf,
                               ParametricStateTransformation &transformation_);
+
+   /// Prolongate and transform the parametric state to the physical state.
+   const Vector &Prolongate(const Vector &t) const override;
 
    /// Return the parameter-to-physical transformation.
    const ParametricStateTransformation &GetStateTransformation() const
