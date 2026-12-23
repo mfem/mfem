@@ -434,7 +434,8 @@ void ImplEval2D(const int NE, const int vdim, const QVectorLayout q_layout,
                   const real_t dE = j(0,0)*j(0,0) + j(1,0)*j(1,0) + j(2,0)*j(2,0);
                   const real_t dF = j(0,0)*j(0,1) + j(1,0)*j(1,1) + j(2,0)*j(2,1);
                   const real_t dG = j(0,1)*j(0,1) + j(1,1)*j(1,1) + j(2,1)*j(2,1);
-                  det(q,e) = std::sqrt(dE*dG - dF*dF);
+                  const real_t rad = dE*dG - dF*dF;
+                  det(q,e) = std::sqrt(rad < 0.0 ? 0.0 : rad);
                }
             }
          }

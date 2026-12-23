@@ -12,6 +12,8 @@
 #include "mfem.hpp"
 #include "unit_tests.hpp"
 
+#include "fem/qinterp/det.hpp"
+
 using namespace mfem;
 
 static bool H1testQuadratureInterpolator(const int dim, const int p,
@@ -735,5 +737,80 @@ TEST_CASE("QuadratureInterpolator", "[QuadratureInterpolator][GPU]")
       {
          REQUIRE(norm_d < 1e-12);
       }
+   }
+}
+
+TEST_CASE("QuadratureInterpolator surface determinant nonnegative",
+          "[QuadratureInterpolator]")
+{
+   const real_t u[3] =
+   {
+      real_t(-0.84025131563732658), real_t(-0.4214010514818749),
+      real_t(0.49027521773594041)
+   };
+   const real_t v[3] =
+   {
+      real_t(-0.84025124937376816), real_t(-0.42140101869054553),
+      real_t(0.49027518867482373)
+   };
+
+   SECTION("Det2DSurface kernel")
+   {
+      constexpr int D1D = 2;
+      constexpr int Q1D = 1;
+      constexpr int NE = 1;
+      const real_t b[D1D] = {1.0, 0.0};
+      const real_t g[D1D] = {0.0, 1.0};
+      real_t x[D1D*D1D*3*NE] = {};
+      for (int s = 0; s < 3; s++)
+      {
+         x[1 + 0 + 4*s] = u[s];
+         x[0 + 2 + 4*s] = v[s];
+      }
+      real_t y[1] = {0.0};
+
+      internal::quadrature_interpolator::Det2DSurface<D1D,Q1D>(
+         NE, b, g, x, y, D1D, Q1D);
+
+      REQUIRE(std::isfinite(y[0]));
+      REQUIRE(y[0] >= 0.0);
+      REQUIRE(y[0] < 1e-6);
+   }
+
+   SECTION("Eval2D determinant")
+   {
+      Mesh mesh(2, 3, 1, 0, 3);
+      mesh.AddVertex(Vertex(0.0, 0.0, 0.0)());
+      mesh.AddVertex(Vertex(1.0, 0.0, 0.0)());
+      mesh.AddVertex(Vertex(0.0, 1.0, 0.0)());
+      int idx[3] = {0, 1, 2};
+      mesh.AddTriangle(idx, 1);
+      mesh.FinalizeTopology();
+
+      H1_FECollection fec(1, 2);
+      FiniteElementSpace fes(&mesh, &fec, 3);
+      Array<int> dofs;
+      fes.GetElementDofs(0, dofs);
+      REQUIRE(dofs.Size() == 3);
+      Vector e_vec(fes.GetNDofs()*3);
+      e_vec = 0.0;
+      for (int c = 0; c < 3; c++)
+      {
+         e_vec(fes.DofToVDof(dofs[1], c)) = u[c];
+         e_vec(fes.DofToVDof(dofs[2], c)) = v[c];
+      }
+
+      const IntegrationRule &ir = IntRules.Get(Geometry::TRIANGLE, 1);
+      const QuadratureInterpolator *qi = fes.GetQuadratureInterpolator(ir);
+      Vector q_val, q_der;
+      Vector q_det(ir.GetNPoints());
+      qi->Mult(e_vec, QuadratureInterpolator::DETERMINANTS,
+               q_val, q_der, q_det);
+      q_det.HostRead();
+
+      REQUIRE(q_det.Size() == 1);
+      REQUIRE(std::isfinite(q_det[0]));
+      REQUIRE(q_det[0] >= 0.0);
+      REQUIRE(q_det[0] < 1e-6);
    }
 }

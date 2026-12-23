@@ -373,3 +373,24 @@ TEST_CASE("Tensor make_tensor and outer of arbitrary rank", "[Tensor]")
                }
    REQUIRE(abs_err == 0_r);
 }
+
+TEST_CASE("Tensor weight nonnegative radicand", "[Tensor]")
+{
+   tensor<real_t, 3, 2> A;
+   A(0,0) = real_t(-0.84025131563732658);  A(1,0) = real_t(-0.4214010514818749);
+   A(2,0) = real_t(0.49027521773594041);
+   A(0,1) = real_t(-0.84025124937376816);  A(1,1) = real_t(-0.42140101869054553);
+   A(2,1) = real_t(0.49027518867482373);
+   const real_t w = weight(A);
+   REQUIRE(std::isfinite(w));
+   REQUIRE(w >= 0.0);
+   REQUIRE(w < 1e-6);
+
+   tensor<real_t, 3, 2> N{};
+   N(0,0) = std::numeric_limits<real_t>::quiet_NaN();
+   REQUIRE(std::isnan(weight(N)));
+
+   tensor<real_t, 3, 2> B{};
+   B(0,0) = 1.0; B(1,1) = 1.0;
+   REQUIRE(weight(B) == MFEM_Approx(1.0));
+}

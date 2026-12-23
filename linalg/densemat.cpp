@@ -571,7 +571,9 @@ real_t DenseMatrix::Weight() const
       real_t E = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
       real_t G = d[3] * d[3] + d[4] * d[4] + d[5] * d[5];
       real_t F = d[0] * d[3] + d[1] * d[4] + d[2] * d[5];
-      return sqrt(E * G - F * F);
+      // Clamp negative round-off; NaN is preserved.
+      const real_t rad = E * G - F * F;
+      return sqrt(rad < 0.0 ? 0.0 : rad);
    }
    mfem_error("DenseMatrix::Weight(): mismatched or unsupported dimensions");
    return 0.0;

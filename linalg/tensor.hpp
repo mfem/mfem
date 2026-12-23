@@ -1098,7 +1098,8 @@ constexpr T weight(const tensor<T, n, m>& A)
       T E = A[0][0] * A[0][0] + A[1][0] * A[1][0] + A[2][0] * A[2][0];
       T G = A[0][1] * A[0][1] + A[1][1] * A[1][1] + A[2][1] * A[2][1];
       T F = A[0][0] * A[0][1] + A[1][0] * A[1][1] + A[2][0] * A[2][1];
-      return std::sqrt(E * G - F * F);
+      const T rad = E * G - F * F;
+      return std::sqrt(rad < T{} ? T{} : rad);
    }
    // Never reached because of the static_assert, but avoids compiler warning.
    return T{};
