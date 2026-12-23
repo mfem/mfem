@@ -26,7 +26,7 @@
 //
 // Device sample runs:
 //
-// Description:  This miniapp solves asymptotic heat diffusion problem with
+// Description:  This miniapp solves an asymptotic heat diffusion problem with
 //               anisotropic conductivity in the mixed formulation corresponding
 //               to the system
 //
@@ -34,8 +34,8 @@
 //                                   ∇⋅q + a T = -f
 //
 //               with essential (RT) / natural (DG) Neumann boundary condition
-//               q⋅n = 0, where n is the outer normal, or Dirichlet b.c. T =
-//               = <given temperature>. The tensor k represents the heat
+//               q⋅n = 0, where n is the outward pointing normal, or Dirichlet
+//               b.c. T = <given temperature>. The tensor k represents the heat
 //               conductivity, where its symmetric and antisymmetric parts can
 //               be adjusted. The scalar a is the heat capacity, which can be
 //               zero, changing the problem to steady-state, indefinite,
@@ -70,7 +70,7 @@
 //               (heat flux q) and piecewise discontinuous polynomials
 //               (temperature T). Alternatively, the piecewise discontinuous
 //               polynomials are used for both quantities with stabilization,
-//               yielding the Local Discontinous Galerkin method. Optionally,
+//               yielding the Local Discontinuous Galerkin method. Optionally,
 //               the mixed system is algebraically reduced or hybridized with
 //               DG interface elements or H1 trace elements.
 //
@@ -138,7 +138,7 @@ int main(int argc, char *argv[])
    StopWatch chrono;
 
    // 1. Parse command-line options.
-   const char *mesh_file = "";
+   string mesh_file = "";
    int nx = 0;
    int ny = 0;
    int ref_levels = -1;
@@ -268,35 +268,12 @@ int main(int argc, char *argv[])
    args.AddOption(&hdg_tmop_scaling, "-ts", "--tmop-scaling",
                   "HDG TMOP scaling (1=default)");
 
-   args.Parse();
-   if (!args.Good())
-   {
-      args.PrintUsage(cout);
-      return 1;
-   }
-   args.PrintOptions(cout);
+   args.ParseCheck();
 
    // 2. Set the problem options
    pars.prob = (Problem)iproblem;
    const Problem &problem = pars.prob;
    bool bnldiff = nonlinear_diff;
-   switch (problem)
-   {
-      case Problem::SineDiffusion:
-      case Problem::DiffusionRing:
-      case Problem::DiffusionRingGauss:
-      case Problem::DiffusionRingSine:
-      case Problem::BoundaryLayer:
-      case Problem::SteadyPeak:
-      case Problem::SteadyVaryingAngle:
-      case Problem::Sovinec:
-      case Problem::SingleNull:
-      case Problem::DoubleNull:
-         break;
-      default:
-         cerr << "Unknown problem" << endl;
-         return 1;
-   }
 
    if (trace_ess_bc && !dg && !brt)
    {
@@ -335,7 +312,7 @@ int main(int argc, char *argv[])
    }
 
    Mesh mesh;
-   if (strlen(mesh_file) > 0)
+   if (!mesh_file.empty())
    {
       mesh = Mesh(mesh_file, 1, 1);
 
@@ -387,13 +364,16 @@ int main(int argc, char *argv[])
       case Problem::SteadyVaryingAngle:
          bdr_is_dirichlet = -1;
          break;
+      default:
+         cerr << "Unknown problem" << endl;
+         return 1;
    }
 
    // 6. Refine the mesh to increase the resolution. In this example we do
    //    'ref_levels' of uniform refinement. We choose 'ref_levels' to be the
    //    largest number that gives a final mesh with no more than 10,000
    //    elements.
-   if (strlen(mesh_file) > 0)
+   if (!mesh_file.empty())
    {
       if (ref_levels < 0)
       {
@@ -435,7 +415,8 @@ int main(int argc, char *argv[])
    //    heat flux or discontinuous Galerkin alternatively. The temperature is
    //    always discretized by discontinuous Galerkin elements.
    unique_ptr<FiniteElementCollection> V_coll; // Heat flux FE collection
-   unique_ptr<FiniteElementCollection> V_coll_dg; // DG heat flux FE colection
+   unique_ptr<FiniteElementCollection> V_coll_dg,
+              V_coll_dgs; // proxy DG heat flux FE collection
    if (dg)
    {
       // In the case of LDG formulation, we chose a closed basis as it
@@ -450,6 +431,10 @@ int main(int argc, char *argv[])
       // for visualization with an older version of GLVIs without support of
       // this element family.
       V_coll_dg = make_unique<L2_FECollection>(order+1, dim);
+      if (reconstruct)
+      {
+         V_coll_dgs = make_unique<L2_FECollection>(order+2, dim);
+      }
    }
    else
    {
@@ -464,6 +449,8 @@ int main(int argc, char *argv[])
                                                   (dg)?(dim):(1));
    auto V_space_dg = (V_coll_dg)?(make_unique<FiniteElementSpace>(
                                      &mesh, V_coll_dg.get(), dim)):(nullptr);
+   auto V_space_dgs = (V_coll_dgs)?(make_unique<FiniteElementSpace>(
+                                       &mesh, V_coll_dgs.get(), dim)):(nullptr);
    // Temperature FE space
    auto W_space = make_unique<FiniteElementSpace>(&mesh, W_coll.get());
 
@@ -706,25 +693,16 @@ int main(int argc, char *argv[])
    Array<int> block_offsets(MixedSystemOperator::ConstructOffsets(*mixed_system));
 
    cout << "***********************************************************\n";
-   if (!reduction || (reduction && !dg && !brt))
+   cout << "dim(V) = " << block_offsets[1] - block_offsets[0] << "\n";
+   cout << "dim(W) = " << block_offsets[2] - block_offsets[1] << "\n";
+   if (hybridization)
    {
-      cout << "dim(V) = " << block_offsets[1] - block_offsets[0] << "\n";
+      cout << "dim(M) = " << block_offsets[3] - block_offsets[2] << "\n";
+      cout << "dim(V+W+M) = " << block_offsets.Last() << "\n";
    }
-   if (!reduction || (reduction && (dg || brt)))
+   else
    {
-      cout << "dim(W) = " << block_offsets[2] - block_offsets[1] << "\n";
-   }
-   if (!reduction)
-   {
-      if (hybridization)
-      {
-         cout << "dim(M) = " << block_offsets[3] - block_offsets[2] << "\n";
-         cout << "dim(V+W+M) = " << block_offsets.Last() << "\n";
-      }
-      else
-      {
-         cout << "dim(V+W) = " << block_offsets.Last() << "\n";
-      }
+      cout << "dim(V+W) = " << block_offsets.Last() << "\n";
    }
    cout << "***********************************************************\n";
 
@@ -895,7 +873,7 @@ int main(int argc, char *argv[])
 
       // 16. Solve the steady/asymptotic problem
 
-      Vector dx(x.Size()); dx = 0.;
+      Vector dx(x.Size(), mt); dx = 0.;
       op.SetTime(1.);
       op.ImplicitSolve(1., x, dx);
       x += dx;
@@ -928,6 +906,8 @@ int main(int argc, char *argv[])
          cout << "|| t_h - t_ex || / || t_ex || = " << err_t / norm_t << "\n";
       }
 
+      // (Reconstruct super-convergent quantities)
+
       if (reconstruct)
       {
          mixed_system->Reconstruct(x, x.GetBlock(2), qt_h, q_hs, t_hs, tr_hs);
@@ -942,7 +922,7 @@ int main(int argc, char *argv[])
 
       // 18. Project the fluxes
 
-      GridFunction q_vh;
+      GridFunction q_vh, q_vhs;
 
       if (V_space_dg)
       {
@@ -953,6 +933,20 @@ int main(int argc, char *argv[])
       else
       {
          q_vh.MakeRef(V_space.get(), q_h, 0);
+      }
+
+      if (reconstruct)
+      {
+         if (V_space_dgs)
+         {
+            VectorGridFunctionCoefficient coeff(&q_hs);
+            q_vhs.SetSpace(V_space_dgs.get());
+            q_vhs.ProjectCoefficient(coeff);
+         }
+         else
+         {
+            q_vhs.MakeRef(q_hs.FESpace(), q_hs, 0);
+         }
       }
 
       // 19. Project the analytic solution
@@ -994,6 +988,25 @@ int main(int argc, char *argv[])
          ofstream t_ofs(ss.str());
          t_ofs.precision(8);
          t_h.Save(t_ofs);
+
+         if (reconstruct)
+         {
+            ss.str("");
+            ss << "sol_qs";
+            if (amr_nrefs > 0) { ss << "_" << amr_it; }
+            ss << ".gf";
+            ofstream qs_ofs(ss.str());
+            qs_ofs.precision(8);
+            q_vhs.Save(qs_ofs);
+
+            ss.str("");
+            ss << "sol_ts";
+            if (amr_nrefs > 0) { ss << "_" << amr_it; }
+            ss << ".gf";
+            ofstream ts_ofs(ss.str());
+            ts_ofs.precision(8);
+            t_hs.Save(ts_ofs);
+         }
       }
 
       // 21. Save data in the VisIt format
@@ -1004,6 +1017,11 @@ int main(int argc, char *argv[])
          {
             visit_dc.RegisterField("heat flux", &q_vh);
             visit_dc.RegisterField("temperature", &t_h);
+            if (reconstruct)
+            {
+               visit_dc.RegisterField("recon. heat flux", &q_vhs);
+               visit_dc.RegisterField("recon. temperature", &t_hs);
+            }
             if (analytic)
             {
                visit_dc.RegisterField("heat flux analytic", &q_a);
@@ -1026,6 +1044,11 @@ int main(int argc, char *argv[])
             paraview_dc.SetHighOrderOutput(true);
             paraview_dc.RegisterField("heat flux",&q_vh);
             paraview_dc.RegisterField("temperature",&t_h);
+            if (reconstruct)
+            {
+               paraview_dc.RegisterField("recon. heat flux", &q_vhs);
+               paraview_dc.RegisterField("recon. temperature", &t_hs);
+            }
             if (analytic)
             {
                paraview_dc.RegisterField("heat flux analytic", &q_a);
@@ -1046,7 +1069,7 @@ int main(int argc, char *argv[])
          {
             static socketstream qt_sock, qs_sock, ts_sock;
             VisualizeField(qt_sock, qt_h, "Total flux", amr_it);
-            VisualizeField(qs_sock, q_hs, "Recon. flux", amr_it);
+            VisualizeField(qs_sock, q_vhs, "Recon. heat flux", amr_it);
             VisualizeField(ts_sock, t_hs, "Recon. temperature", amr_it);
          }
          if (analytic)
@@ -1099,6 +1122,7 @@ int main(int argc, char *argv[])
          X_fes->Update();
          V_space->Update();
          if (V_space_dg) { V_space_dg->Update(); }
+         if (V_space_dgs) { V_space_dgs->Update(); }
          W_space->Update();
          if (hybridization) { trace_space->Update(); }
          if (reconstruct)
@@ -1829,6 +1853,12 @@ bool VisualizeField(socketstream &sout, const GridFunction &gf,
 {
    const char vishost[] = "localhost";
    const int visport = 19916;
+   static int visidx = 0; // index of the window
+   const int Ww = 400, Wh = 350; // window size
+   const int offx = Ww+10; // window offsets x
+   const int offy = Ww+100; // window offsets y
+   const int Wnx = 5; // number of windows in row
+
    if (!sout.is_open())
    {
       sout.open(vishost, visport);
@@ -1848,6 +1878,14 @@ bool VisualizeField(socketstream &sout, const GridFunction &gf,
       if (iter == 0)
       {
          sout << "window_title '" << name << "'\n";
+
+         const int Wx = (visidx % Wnx) * offx;
+         const int Wy = (visidx / Wnx) * offy;
+         visidx++;
+         sout << "window_geometry "
+              << Wx << " " << Wy << " "
+              << Ww << " " << Wh << "\n";
+
          if (gf.VectorDim() > 1)
          {
             sout << "keys Rljvvvvvmmc" << endl;
