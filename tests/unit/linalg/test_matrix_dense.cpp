@@ -542,11 +542,13 @@ TEST_CASE("Batched Linear Algebra Non-Square",
    auto backend = GENERATE(BatchedLinAlg::NATIVE,
                            BatchedLinAlg::GPU_BLAS,
                            BatchedLinAlg::MAGMA);
+   // More rows than columns, or more columns than rows.
+   const bool tall = GENERATE(true, false);
    // Skip unavailable backends
    if (!BatchedLinAlg::IsAvailable(backend)) { return; }
-   CAPTURE(backend);
+   CAPTURE(backend, tall);
 
-   const int m = 5, n = 3, n_mat = 4, n_rhs = 2;
+   const int m = tall ? 5 : 3, n = tall ? 3 : 5, n_mat = 4, n_rhs = 2;
    DenseTensor A(m, n, n_mat);
    Vector x(n*n_rhs*n_mat), xt(m*n_rhs*n_mat);
    Vector y(m*n_rhs*n_mat), yt(n*n_rhs*n_mat);

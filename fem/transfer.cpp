@@ -1028,24 +1028,29 @@ static void L2BlockLayout(const int nb, const FiniteElementSpace &fes,
 
 /// Apply the block-diagonal operator @a A (or its transpose), whose blocks act
 /// on a single component, to all components of the L-vector @a x of the L2
-/// space @a fes_x, writing the L-vector @a y of the L2 space @a fes_y. The
-/// blocks of @a A (or of its transpose) are of size @a nb_y x @a nb_x. For
+/// space @a fes_x, writing the L-vector @a y of the L2 space @a fes_y. For
 /// vdim = 1, the L-vectors already have the layout expected by BatchedLinAlg.
+/// Otherwise, the work vectors @a xb and @a yb are used for that layout; they
+/// are resized if needed, so that they can be reused across applications.
 static void L2BatchedMult(const DenseTensor &A, const bool transpose,
-                          const FiniteElementSpace &fes_x, const int nb_x,
-                          const FiniteElementSpace &fes_y, const int nb_y,
-                          const Vector &x, Vector &y)
+                          const FiniteElementSpace &fes_x,
+                          const FiniteElementSpace &fes_y,
+                          const Vector &x, Vector &y, Vector &xb, Vector &yb)
 {
-   auto apply = [&](const Vector &xb, Vector &yb)
+   auto apply = [&](const Vector &u, Vector &v)
    {
-      if (transpose) { BatchedLinAlg::MultTranspose(A, xb, yb); }
-      else { BatchedLinAlg::Mult(A, xb, yb); }
+      if (transpose) { BatchedLinAlg::MultTranspose(A, u, v); }
+      else { BatchedLinAlg::Mult(A, u, v); }
    };
    if (fes_x.GetVDim() == 1) { apply(x, y); return; }
 
-   Vector xb(x.Size()), yb(y.Size());
+   // The blocks of x and y have the dimensions of the blocks of A.
+   const int nb_x = transpose ? A.SizeI() : A.SizeJ();
+   const int nb_y = transpose ? A.SizeJ() : A.SizeI();
    xb.UseDevice(true);
    yb.UseDevice(true);
+   xb.SetSize(x.Size());
+   yb.SetSize(y.Size());
    L2BlockLayout(nb_x, fes_x, true, x, xb);
    apply(xb, yb);
    L2BlockLayout(nb_y, fes_y, false, yb, y);
@@ -1070,7 +1075,7 @@ void L2ProjectionGridTransfer::L2ProjectionL2Space::EAMult(
 
    DenseTensor R_dt;
    R_dt.NewMemoryAndSize(R.GetMemory(), ndof_lor*nref, ndof_ho, nel_ho, false);
-   L2BatchedMult(R_dt, false, fes_ho, ndof_ho, fes_lor, ndof_lor*nref, x, y);
+   L2BatchedMult(R_dt, false, fes_ho, fes_lor, x, y, blocks_ho, blocks_lor);
 }
 
 void L2ProjectionGridTransfer::L2ProjectionL2Space::MultTranspose(
@@ -1134,7 +1139,7 @@ void L2ProjectionGridTransfer::L2ProjectionL2Space::EAMultTranspose(
 
    DenseTensor R_dt;
    R_dt.NewMemoryAndSize(R.GetMemory(), ndof_lor*nref, ndof_ho, nel_ho, false);
-   L2BatchedMult(R_dt, true, fes_lor, ndof_lor*nref, fes_ho, ndof_ho, x, y);
+   L2BatchedMult(R_dt, true, fes_lor, fes_ho, x, y, blocks_lor, blocks_ho);
 }
 
 void L2ProjectionGridTransfer::L2ProjectionL2Space::Prolongate(
@@ -1194,7 +1199,7 @@ void L2ProjectionGridTransfer::L2ProjectionL2Space::EAProlongate(
 
    DenseTensor P_dt;
    P_dt.NewMemoryAndSize(P.GetMemory(), ndof_ho, ndof_lor * nref, nel_ho, false);
-   L2BatchedMult(P_dt, false, fes_lor, ndof_lor*nref, fes_ho, ndof_ho, x, y);
+   L2BatchedMult(P_dt, false, fes_lor, fes_ho, x, y, blocks_lor, blocks_ho);
 }
 
 void L2ProjectionGridTransfer::L2ProjectionL2Space::ProlongateTranspose(
@@ -1252,7 +1257,7 @@ void L2ProjectionGridTransfer::L2ProjectionL2Space::EAProlongateTranspose(
 
    DenseTensor P_dt;
    P_dt.NewMemoryAndSize(P.GetMemory(), ndof_ho, ndof_lor * nref, nel_ho, false);
-   L2BatchedMult(P_dt, true, fes_ho, ndof_ho, fes_lor, ndof_lor*nref, x, y);
+   L2BatchedMult(P_dt, true, fes_ho, fes_lor, x, y, blocks_ho, blocks_lor);
 }
 
 L2ProjectionGridTransfer::L2ProjectionH1Space::L2ProjectionH1Space(
@@ -2214,6 +2219,14 @@ bool L2ProjectionGridTransfer::SupportsEA() const
       supported = nel_lor > 0 && UsesTensorBasis(dom_fes) &&
                   UsesTensorBasis(ran_fes) && !dom_fes.IsVariableOrder() &&
                   !ran_fes.IsVariableOrder();
+      const bool h1 = !force_l2_space && dom_fes.FEColl()->GetContType() ==
+                      FiniteElementCollection::CONTINUOUS;
+      // The L2 version assumes that the elements do not share DOFs.
+      const bool l2 = dom_fes.FEColl()->GetContType() ==
+                      FiniteElementCollection::DISCONTINUOUS &&
+                      ran_fes.FEColl()->GetContType() ==
+                      FiniteElementCollection::DISCONTINUOUS;
+      supported = supported && (h1 || l2);
       // The element kernels evaluate the basis functions on the reference
       // element, which is only valid for the VALUE map type.
       supported = supported &&
@@ -2293,6 +2306,13 @@ const Operator &L2ProjectionGridTransfer::BackwardOperator()
 
 void L2ProjectionGridTransfer::BuildF()
 {
+   const bool h1 = !force_l2_space && dom_fes.FEColl()->GetContType() ==
+                   FiniteElementCollection::CONTINUOUS;
+   // The scalar spaces used by the assembly have the collection's order.
+   MFEM_VERIFY(!h1 || (!dom_fes.IsVariableOrder() &&
+                       !ran_fes.IsVariableOrder()),
+               "L2ProjectionGridTransfer does not support variable-order "
+               "H1 spaces.");
    const bool use_supported_ea = use_ea && SupportsEA();
    if (use_ea && !use_supported_ea)
    {
@@ -2315,8 +2335,7 @@ void L2ProjectionGridTransfer::BuildF()
       }
    }
 
-   if (!force_l2_space &&
-       dom_fes.FEColl()->GetContType() == FiniteElementCollection::CONTINUOUS)
+   if (h1)
    {
       if (!Parallel())
       {

@@ -316,6 +316,10 @@ public:
       /// index given by offsets[i].
       mutable Array<real_t> R, P;
 
+      /// Work vectors of the element assembly versions for vector spaces: the
+      /// high-order and the low-order L-vectors in the layout of BatchedLinAlg.
+      mutable Vector blocks_ho, blocks_lor;
+
       const bool use_ea;
 
    public:
