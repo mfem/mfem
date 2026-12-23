@@ -70,7 +70,7 @@ struct TMOP
    {
       tic_toc.Start();
       nlfi.AddMultPA(xe,ye);
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       tic_toc.Stop();
       mdof += 1e-6 * dofs;
    }
@@ -79,7 +79,7 @@ struct TMOP
    {
       tic_toc.Start();
       nlfi.AddMultGradPA(xe,ye);
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       tic_toc.Stop();
       mdof += 1e-6 * dofs;
    }
@@ -88,7 +88,7 @@ struct TMOP
    {
       tic_toc.Start();
       const double energy = nlfi.GetLocalStateEnergyPA(xe);
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       tic_toc.Stop();
       MFEM_CONTRACT_VAR(energy);
       mdof += 1e-6 * dofs;
@@ -98,7 +98,7 @@ struct TMOP
    {
       tic_toc.Start();
       nlfi.AssembleGradDiagonalPA(de);
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       tic_toc.Stop();
       mdof += 1e-6 * dofs;
    }
