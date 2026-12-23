@@ -892,9 +892,15 @@ real_t TMOP_Metric_skew3D::EvalW(const DenseMatrix &Jpt) const
    real_t cos_Jpr_12 = (col1 * col2) / (norm_c1 * norm_c2),
           cos_Jpr_13 = (col1 * col3) / (norm_c1 * norm_c3),
           cos_Jpr_23 = (col2 * col3) / (norm_c2 * norm_c3);
-   real_t sin_Jpr_12 = std::sqrt(1.0 - cos_Jpr_12 * cos_Jpr_12),
-          sin_Jpr_13 = std::sqrt(1.0 - cos_Jpr_13 * cos_Jpr_13),
-          sin_Jpr_23 = std::sqrt(1.0 - cos_Jpr_23 * cos_Jpr_23);
+   auto sin_angle = [](real_t c)
+   {
+      if (c > 1.0) { c = 1.0; }
+      if (c < -1.0) { c = -1.0; }
+      return std::sqrt(1.0 - c*c);
+   };
+   real_t sin_Jpr_12 = sin_angle(cos_Jpr_12),
+          sin_Jpr_13 = sin_angle(cos_Jpr_13),
+          sin_Jpr_23 = sin_angle(cos_Jpr_23);
 
    Jtr->GetColumn(0, col1);
    Jtr->GetColumn(1, col2);
@@ -905,9 +911,9 @@ real_t TMOP_Metric_skew3D::EvalW(const DenseMatrix &Jpt) const
    real_t cos_Jtr_12 = (col1 * col2) / (norm_c1 * norm_c2),
           cos_Jtr_13 = (col1 * col3) / (norm_c1 * norm_c3),
           cos_Jtr_23 = (col2 * col3) / (norm_c2 * norm_c3);
-   real_t sin_Jtr_12 = std::sqrt(1.0 - cos_Jtr_12 * cos_Jtr_12),
-          sin_Jtr_13 = std::sqrt(1.0 - cos_Jtr_13 * cos_Jtr_13),
-          sin_Jtr_23 = std::sqrt(1.0 - cos_Jtr_23 * cos_Jtr_23);
+   real_t sin_Jtr_12 = sin_angle(cos_Jtr_12),
+          sin_Jtr_13 = sin_angle(cos_Jtr_13),
+          sin_Jtr_23 = sin_angle(cos_Jtr_23);
 
    return (3.0 - cos_Jpr_12 * cos_Jtr_12 - sin_Jpr_12 * sin_Jtr_12
            - cos_Jpr_13 * cos_Jtr_13 - sin_Jpr_13 * sin_Jtr_13
