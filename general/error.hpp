@@ -18,6 +18,7 @@
 #if defined(MFEM_USE_HIP)
 #include <hip/hip_runtime.h>
 #endif
+#include "enzyme.hpp"
 
 namespace mfem
 {
@@ -171,11 +172,10 @@ __device__ void abort_msg(T & msg)
 #elif defined(MFEM_USE_HIP) && defined(__HIP_DEVICE_COMPILE__) && \
       defined(MFEM_USE_ENZYME)
 // The lambda hides the HIP printf and abort code from Enzyme
-#define MFEM_ABORT_KERNEL(...)                                        \
-   {                                                                  \
-      [&]() __attribute__((noinline, enzyme_inactive, enzyme_nofree,  \
-                           enzyme_notypeanalysis))                    \
-      { printf(__VA_ARGS__); abort(); }();                            \
+#define MFEM_ABORT_KERNEL(...)             \
+   {                                       \
+      [&]() MFEM_ENZYME_OPAQUE             \
+      { printf(__VA_ARGS__); abort(); }(); \
    }
 #elif defined(MFEM_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
 #define MFEM_ABORT_KERNEL(...) \

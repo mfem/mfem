@@ -92,10 +92,20 @@ void __enzyme_double(void *ptr, std::size_t size);
 #define MFEM_ENZYME_INACTIVE   __attribute__((enzyme_inactive))
 #define MFEM_ENZYME_FN_LIKE(x)   __attribute__((enzyme_function_like(#x)))
 
+// Hides a function body from Enzyme
+// enzyme_inactive and enzyme_nofree break the HIP device link in optimized builds
+#ifdef __OPTIMIZE__
+#define MFEM_ENZYME_OPAQUE   __attribute__((noinline, enzyme_notypeanalysis))
+#else
+#define MFEM_ENZYME_OPAQUE   __attribute__((noinline, enzyme_inactive, \
+                                            enzyme_nofree, enzyme_notypeanalysis))
+#endif
+
 #else // MFEM_USE_ENZYME
 
 #define MFEM_ENZYME_INACTIVENOFREE
 #define MFEM_ENZYME_INACTIVE
+#define MFEM_ENZYME_OPAQUE
 #define MFEM_ENZYME_FN_LIKE(x)
 #define MFEM_ENZYME_INTEGER(x)
 #define MFEM_ENZYME_REAL(x)
