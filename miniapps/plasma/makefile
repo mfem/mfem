@@ -96,8 +96,13 @@ test-print: $(SUBDIRS_TPRINT)
 
 # Testing: Specific execution options
 RUN_MPI = $(MFEM_MPIEXEC) $(MFEM_MPIEXEC_NP) $(MFEM_MPI_NP)
+braginskii_hdg-test-seq: braginskii_hdg
+	@$(call mfem-test,$<,, Braginskii HDG miniapp,\
+	-p 1 -o 2 -s 32 -k 2e-2 -r 2 -hb -dg -dt 2e-3 -c 0)
 
-# Testing: "test" target and mfem-test* variables are defined in config/test.mk
+scatter-test-seq: scatter
+	@$(call mfem-test,$<,, EM scattering miniapp,\
+	-p 1 -o 2 -nx 10 -hb -brt -nt 40 -k 1e-1 -tf 0.4)
 
 # Generate an error message if the MFEM library is not built and exit
 $(MFEM_LIB_FILE):
