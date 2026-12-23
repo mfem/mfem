@@ -55,9 +55,7 @@ static void ParDerefMultKernelImpl(const ParDerefineMatrixOp &op,
                            : (col * vdims + vdim)];
          }
       });
-      // TODO: is this needed so we can send the packed data correctly?
-      // unclear for GPU-aware MPI, definitely required otherwise
-      MFEM_DEVICE_SYNC;
+      Device::StreamSync();
    }
    // initialize off-diagonal receive and send
    op.requests.clear();
@@ -66,6 +64,7 @@ static void ParDerefMultKernelImpl(const ParDerefineMatrixOp &op,
       auto vdims = op.fespace->GetVDim();
       auto rcv = Device::GetGPUAwareMPI() ? op.xghost_recv.Write()
                  : op.xghost_recv.HostWrite();
+      op.recv_segments.HostRead();
       for (int i = 0; i < op.recv_ranks.Size(); ++i)
       {
          op.requests.emplace_back();
@@ -82,6 +81,7 @@ static void ParDerefMultKernelImpl(const ParDerefineMatrixOp &op,
       // only is a GPU mem ptr if GPU-aware MPI is enabled
       auto dst = Device::GetGPUAwareMPI() ? op.xghost_send.Write()
                  : op.xghost_send.HostWrite();
+      op.send_segments.HostRead();
       for (int i = 0; i < op.send_ranks.Size(); ++i)
       {
          op.requests.emplace_back();
@@ -169,7 +169,7 @@ void ParDerefineMatrixOp::Mult(const Vector &x, Vector &y) const
    MultKernel::Run(fespace->GetOrdering(), is_dg, *this, x, y);
    // use this to prevent xghost* from being re-purposed for subsequent Mult
    // calls
-   MFEM_DEVICE_SYNC;
+   Device::StreamSync();
 }
 
 ParDerefineMatrixOp::ParDerefineMatrixOp(ParFiniteElementSpace &fespace_,
@@ -330,19 +330,15 @@ ParDerefineMatrixOp::ParDerefineMatrixOp(ParFiniteElementSpace &fespace_,
    block_off_diag_widths.SetSize(num_offdiagonal_blocks);
    block_off_diag_widths.HostWrite();
    pack_col_idcs.SetSize(send_len);
-   // memory manager doesn't appear to have a graceful fallback for
-   // HOST_PINNED if not built with CUDA or HIP
-#if defined(MFEM_USE_CUDA) || defined(MFEM_USE_HIP)
-   xghost_send.SetSize(send_len * fespace->GetVDim(),
-                       Device::GetGPUAwareMPI() ? MemoryType::DEFAULT
-                       : MemoryType::HOST_PINNED);
-   xghost_recv.SetSize(recv_len * fespace->GetVDim(),
-                       Device::GetGPUAwareMPI() ? MemoryType::DEFAULT
-                       : MemoryType::HOST_PINNED);
-#else
-   xghost_send.SetSize(send_len * fespace->GetVDim());
-   xghost_recv.SetSize(recv_len * fespace->GetVDim());
-#endif
+
+   // Use pinned memory when GPU is enabled, but not GPU-aware MPI
+   const bool use_pinned =
+      Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK) &&
+      !Device::GetGPUAwareMPI();
+   const MemoryType mt = use_pinned ? MemoryType::HOST_PINNED
+                         : Device::GetHostMemoryType();
+   xghost_send.SetSize(send_len * fespace->GetVDim(), mt);
+   xghost_recv.SetSize(recv_len * fespace->GetVDim(), mt);
    send_permutations.SetSize(send_len);
    send_segment_idcs.SetSize(send_len);
    block_offsets.SetSize(num_diagonal_blocks);
