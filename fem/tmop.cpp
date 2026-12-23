@@ -3734,12 +3734,6 @@ void TMOP_Integrator::ReleasePADeviceMemory(bool copy_to_host)
          PA.Jtr_needs_update = true;
       }
       PA.Jtr.GetMemory().DeleteDevice(copy_to_host);
-      PA.tan_X.GetMemory().DeleteDevice(copy_to_host);
-      PA.tan_R.GetMemory().DeleteDevice(copy_to_host);
-      PA.tan_J.GetMemory().DeleteDevice(copy_to_host);
-      PA.tan_H.GetMemory().DeleteDevice(copy_to_host);
-      PA.tan_D.GetMemory().DeleteDevice(copy_to_host);
-      PA.tan_C.GetMemory().DeleteDevice(copy_to_host);
    }
 }
 
@@ -4175,8 +4169,6 @@ void TMOP_Integrator::GetSurfaceFittingErrors(const Vector &d_loc,
 {
    MFEM_VERIFY(periodic == false,
                "Fitting is not supported for periodic meshes.");
-   MFEM_VERIFY(tan_analytic_surf == nullptr,
-               "Fitting is not supported for parametrized optimization.");
 
    Vector pos(d_loc.Size());
    if (x_0) { add(*x_0, d_loc, pos); }
@@ -5832,8 +5824,6 @@ UpdateAfterMeshPositionChange(const Vector &d, const FiniteElementSpace &d_fes)
 {
    if (discr_tc) { PA.Jtr_needs_update = true; }
 
-   if (PA.enabled) { UpdateCoefficientsPA(d); }
-
    Ordering::Type ordering = d_fes.GetOrdering();
 
    // Update the finite difference delta if FD are used.
@@ -5855,6 +5845,8 @@ UpdateAfterMeshPositionChange(const Vector &d, const FiniteElementSpace &d_fes)
       // The input is an absolute physical state, as used by a parametric form.
       x_loc = d;
    }
+
+   if (PA.enabled) { UpdateCoefficientsPA(x_loc); }
 
    // Update the target constructor if it's a discrete one.
    if (discr_tc)

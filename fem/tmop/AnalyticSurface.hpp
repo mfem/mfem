@@ -51,14 +51,6 @@ public:
                                         const Array<int> &dof_to_surface,
                                         int surface_id) const = 0;
 
-   // Go from parametric to physical coordinates on a single element with given
-   // vdofs.
-   virtual void ConvertParamToPhys(const Array<int> &vdofs,
-                                   const Vector &coord_t,
-                                   Vector &coord_x,
-                                   const Array<int> &dof_to_surface,
-                                   int surface_id) const = 0;
-
    /// Number of free parameters stored for each constrained node.
    virtual int NumParams() const = 0;
 
@@ -94,10 +86,6 @@ public:
    void ConvertParamCoordToPhys(const Vector &coord_t,
                                 Vector &coord_x) const;
 
-   void ConvertParamToPhys(const Array<int> &vdofs,
-                           const Vector &coord_t,
-                           Vector &coord_x) const;
-
    void TransformState(const Vector &t, Vector &x) const override
    { ConvertParamCoordToPhys(t, x); }
 
@@ -129,13 +117,6 @@ public:
                                 Vector &coord_x,
                                 const Array<int> &dof_to_surface,
                                 int surface_id) const override;
-
-   // t -> (x, y) on a single element given by vdofs.
-   void ConvertParamToPhys(const Array<int> &vdofs,
-                           const Vector &coord_t,
-                           Vector &coord_x,
-                           const Array<int> &dof_to_surface,
-                           int surface_id) const override;
 
    int NumParams() const override { return 1; }
 
@@ -171,13 +152,6 @@ public:
                                 Vector &coord_x,
                                 const Array<int> &dof_to_surface,
                                 int surface_id) const override;
-
-   // t -> (x,y,z) on a single element given by vdofs.
-   void ConvertParamToPhys(const Array<int> &vdofs,
-                           const Vector &coord_t,
-                           Vector &coord_x,
-                           const Array<int> &dof_to_surface,
-                           int surface_id) const override;
 
    int NumParams() const override { return 1; }
 
@@ -215,13 +189,6 @@ public:
                                 Vector &coord_x,
                                 const Array<int> &dof_to_surface,
                                 int surface_id) const override;
-
-   // (u,v) -> (x,y,z) on a single element given by vdofs.
-   void ConvertParamToPhys(const Array<int> &vdofs,
-                           const Vector &coord_t,
-                           Vector &coord_x,
-                           const Array<int> &dof_to_surface,
-                           int surface_id) const override;
 
    int NumParams() const override { return 2; }
 

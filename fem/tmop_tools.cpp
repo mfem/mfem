@@ -700,28 +700,23 @@ void TMOPNewtonSolver::Mult(const Vector &b, Vector &x) const
    const Array<NonlinearFormIntegrator*> &integs = *nlf->GetDNFI();
 
    // A parametric form transforms the absolute parametric state to physical
-   // coordinates before calling the integrators. The legacy PA path still
-   // performs its parametrization inside the TMOP integrator.
-   parametric_form = IsParametricForm(oper);
-
-   auto integ = dynamic_cast<TMOP_Integrator *>(integs[0]);
-   parametric = parametric_form ||
-                (integ && integ->GetAnalyticSurface() != nullptr);
+   // coordinates before calling the integrators.
+   parametric = IsParametricForm(oper);
 
    // Pass down the initial position for the displacement-based path. The
    // parametric form passes absolute physical positions to the integrators.
    for (int i = 0; i < integs.Size(); i++)
    {
       auto ti = dynamic_cast<TMOP_Integrator *>(integs[i]);
-      if (ti) { ti->SetInitialMeshPos(parametric_form ? nullptr : &x_0); }
+      if (ti) { ti->SetInitialMeshPos(parametric ? nullptr : &x_0); }
       auto co = dynamic_cast<TMOPComboIntegrator *>(integs[i]);
-      if (co) { co->SetInitialMeshPos(parametric_form ? nullptr : &x_0); }
+      if (co) { co->SetInitialMeshPos(parametric ? nullptr : &x_0); }
    }
 
    MFEM_VERIFY((periodic && parametric) == false,
                "Periodic meshes + parametrization is not supported");
 
-   if (parametric_form)
+   if (parametric)
    {
       // Parametric nonlinear forms act on the absolute parametric state.
       // Preserve the caller's iterative-mode setting around this solve.
@@ -1046,15 +1041,6 @@ real_t TMOPNewtonSolver::ComputeMinDet(const Vector &d_loc,
    if (parametric || dim == 1 || mixed_mesh ||
        UsesTensorBasis(fes) == false || fes.IsVariableOrder())
    {
-      const AnalyticCompositeSurface *surf = nullptr;
-      if (parametric && !parametric_form)
-      {
-         const NonlinearForm *nlf = dynamic_cast<const NonlinearForm *>(oper);
-         const Array<NonlinearFormIntegrator*> &integs = *nlf->GetDNFI();
-         auto ti = dynamic_cast<TMOP_Integrator *>(integs[0]);
-         surf = ti->GetAnalyticSurface();
-      }
-
       Array<int> xdofs;
       DenseMatrix Jpr(dim);
 
@@ -1065,7 +1051,7 @@ real_t TMOPNewtonSolver::ComputeMinDet(const Vector &d_loc,
          Vector posV(pos.Data(), dof * dim);
 
          fes.GetElementVDofs(i, xdofs);
-         if (parametric_form)
+         if (parametric)
          {
             d_loc.GetSubVector(xdofs, posV);
          }
@@ -1082,13 +1068,6 @@ real_t TMOPNewtonSolver::ComputeMinDet(const Vector &d_loc,
             Vector d_loc_el;
             d_loc.GetSubVector(xdofs, d_loc_el);
             posV += d_loc_el;
-
-            if (parametric)
-            {
-               Vector convertedX(posV.Size());
-               surf->ConvertParamToPhys(xdofs, posV, convertedX);
-               posV = convertedX;
-            }
          }
 
          const IntegrationRule &irule = GetIntegrationRule(*fes.GetFE(i));
@@ -1144,7 +1123,7 @@ real_t TMOPNewtonSolver::ComputeDetJptLowerBound(const Vector &d_loc,
       Vector posV(pos.Data(), dof * dim);
 
       fes.GetElementVDofs(e, xdofs);
-      if (parametric_form)
+      if (parametric)
       {
          d_loc.GetSubVector(xdofs, posV);
       }

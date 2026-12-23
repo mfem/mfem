@@ -64,18 +64,6 @@ void AnalyticCompositeSurface::ConvertParamCoordToPhys(const Vector &coord_t,
    }
 }
 
-void AnalyticCompositeSurface::ConvertParamToPhys(const Array<int> &vdofs,
-                                                  const Vector &coord_t,
-                                                  Vector &coord_x) const
-{
-   coord_x = coord_t;
-   for (int s = 0; s < surfaces.Size(); s++)
-   {
-      surfaces[s]->ConvertParamToPhys(vdofs, coord_t, coord_x,
-                                      dof_to_surface, s);
-   }
-}
-
 void AnalyticCompositeSurface::PushForwardTangent(const Vector &t,
                                                    const Vector &dt,
                                                    Vector &dx) const
@@ -260,25 +248,6 @@ void Analytic2DCurve::ConvertParamCoordToPhys(const Vector &coord_t,
    }
 }
 
-void Analytic2DCurve::ConvertParamToPhys(const Array<int> &vdofs,
-                                         const Vector &coord_t,
-                                         Vector &coord_x,
-                                         const Array<int> &dof_to_surface,
-                                         int surface_id) const
-{
-   const int ndof = vdofs.Size() / 2;
-   double x, y;
-   for (int i = 0; i < ndof; i++)
-   {
-      if (dof_to_surface[vdofs[i]] == surface_id)
-      {
-         xy_of_t(coord_t(i), dists(vdofs[i]), x, y);
-         coord_x(i)        = x;
-         coord_x(ndof + i) = y;
-      }
-   }
-}
-
 void Analytic2DCurve::Deriv_1(const double *param, DenseMatrix &deriv) const
 {
    deriv.SetSize(2, 1);
@@ -328,27 +297,6 @@ void Analytic3DCurve::ConvertParamCoordToPhys(const Vector &coord_t,
       {
          xyz_of_t(coord_t(i), dists(i), dists(ndof + i),
                   x, y, z);
-         coord_x(i)            = x;
-         coord_x(ndof + i)     = y;
-         coord_x(2 * ndof + i) = z;
-      }
-   }
-}
-
-void Analytic3DCurve::ConvertParamToPhys(const Array<int> &vdofs,
-                                         const Vector &coord_t,
-                                         Vector &coord_x,
-                                         const Array<int> &dof_to_surface,
-                                         int surface_id) const
-{
-   const int ndof = vdofs.Size() / 3;
-   double x, y, z;
-   for (int i = 0; i < ndof; i++)
-   {
-      if (dof_to_surface[vdofs[i]] == surface_id)
-      {
-         xyz_of_t(coord_t(i), dists(vdofs[i]),
-                  dists(dof_to_surface.Size() + vdofs[i]), x, y, z);
          coord_x(i)            = x;
          coord_x(ndof + i)     = y;
          coord_x(2 * ndof + i) = z;
@@ -406,27 +354,6 @@ void Analytic3DSurface::ConvertParamCoordToPhys(const Vector &coord_t,
       if (dof_to_surface[i] == surface_id)
       {
          xyz_of_uv(coord_t(i), coord_t(ndof + i), dists(i), x, y, z);
-         coord_x(i)            = x;
-         coord_x(ndof + i)     = y;
-         coord_x(2 * ndof + i) = z;
-      }
-   }
-}
-
-void Analytic3DSurface::ConvertParamToPhys(const Array<int> &vdofs,
-                                           const Vector &coord_t,
-                                           Vector &coord_x,
-                                           const Array<int> &dof_to_surface,
-                                           int surface_id) const
-{
-   const int ndof = vdofs.Size() / 3;
-   double x, y, z;
-   for (int i = 0; i < ndof; i++)
-   {
-      if (dof_to_surface[vdofs[i]] == surface_id)
-      {
-         xyz_of_uv(coord_t(i), coord_t(ndof + i), dists(vdofs[i]),
-                  x, y, z);
          coord_x(i)            = x;
          coord_x(ndof + i)     = y;
          coord_x(2 * ndof + i) = z;
