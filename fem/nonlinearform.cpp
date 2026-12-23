@@ -62,7 +62,7 @@ public:
       param_action.UseDevice(true);
 
       // Prepare state-dependent transformation data for repeated actions.
-      transformation.SetEvalPoint(param_state);
+      transformation.CacheEvalPoint(param_state);
    }
 
    void Mult(const Vector &direction, Vector &action) const override
@@ -120,8 +120,8 @@ public:
 }
 
 internal::ParametricFormHelper::ParametricFormHelper(
-   ParametricStateTransformation &transformation_)
-   : transformation(&transformation_), param_grad(nullptr) { }
+   ParametricStateTransformation &trans)
+   : transformation(&trans), param_grad(nullptr) { }
 
 const Vector &internal::ParametricFormHelper::TransformState(
    const Vector &t, int state_size)
@@ -874,9 +874,8 @@ NonlinearForm::~NonlinearForm()
 
 
 ParametricNonlinearForm::ParametricNonlinearForm(
-   FiniteElementSpace *f,
-   ParametricStateTransformation &transformation_)
-   : NonlinearForm(f), parametric(transformation_) { }
+   FiniteElementSpace *fes, ParametricStateTransformation &trans)
+   : NonlinearForm(fes), parametric(trans) { }
 
 const Vector &ParametricNonlinearForm::Prolongate(const Vector &t) const
 {

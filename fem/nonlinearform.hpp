@@ -46,8 +46,9 @@ public:
    virtual void PullBackDual(const Vector &t, const Vector &rx,
                              Vector &rt) const = 0;
 
-   /// Set @a t as the state at which repeated transformation actions are evaluated.
-   virtual void SetEvalPoint(const Vector &t) const
+   /// Cache @a t as the state at which repeated transformation actions are
+   /// evaluated.
+   virtual void CacheEvalPoint(const Vector &t) const
    { eval_point = &t; }
 
    /// Apply the tangent push-forward at the cached evaluation point.
@@ -353,8 +354,7 @@ private:
 
 public:
    /// Construct the helper with a non-owning state transformation.
-   explicit ParametricFormHelper(
-      ParametricStateTransformation &transformation_);
+   explicit ParametricFormHelper(ParametricStateTransformation &trans);
 
    /// The helper owns gradient state and therefore cannot be copied.
    ParametricFormHelper(const ParametricFormHelper &) = delete;
@@ -399,9 +399,8 @@ protected:
 
 public:
    /// Construct the form with its parameter-to-physical transformation.
-   ParametricNonlinearForm(
-      FiniteElementSpace *f,
-      ParametricStateTransformation &transformation_);
+   ParametricNonlinearForm(FiniteElementSpace *fes,
+                           ParametricStateTransformation &trans);
 
    /// Prolongate and transform the parametric state to the physical state.
    const Vector &Prolongate(const Vector &t) const override;

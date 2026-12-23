@@ -221,7 +221,7 @@ void AnalyticCompositeSurface::PullBackDual(const Vector &t,
    });
 }
 
-void AnalyticCompositeSurface::SetEvalPoint(const Vector &t) const
+void AnalyticCompositeSurface::CacheEvalPoint(const Vector &t) const
 {
    MFEM_VERIFY(dof_to_surface.Size() > 0 &&
                t.Size() % dof_to_surface.Size() == 0,
@@ -231,7 +231,7 @@ void AnalyticCompositeSurface::SetEvalPoint(const Vector &t) const
    AssembleMapJacobian(t, dim);
    AssembleMapHessian(t, dim);
    map_dim = dim;
-   ParametricStateTransformation::SetEvalPoint(t);
+   ParametricStateTransformation::CacheEvalPoint(t);
 }
 
 void AnalyticCompositeSurface::PushForwardTangentAtEvalPoint(
