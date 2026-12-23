@@ -398,6 +398,37 @@ TEST_CASE("White-noise positive simplex bases", "[WhiteNoisePA][GPU]")
                         use_fast_assembly, use_basis_cache);
 }
 
+TEST_CASE("White-noise simplex rules larger than a thread block",
+          "[WhiteNoisePA][GPU]")
+{
+   const auto geometry = GENERATE(Geometry::TRIANGLE, Geometry::TETRAHEDRON);
+   Mesh mesh = NoiseMesh(geometry);
+   mesh.SetCurvature(2);
+   mesh.Transform([](const Vector &input, Vector &output)
+   {
+      output = input;
+      output[0] += 0.1_r * input[0] * input[1];
+   });
+   H1_FECollection collection(geometry == Geometry::TRIANGLE ? 10 : 2,
+                              mesh.Dimension());
+   FiniteElementSpace space(&mesh, &collection);
+   QuadratureSpace qspace(mesh, NoiseRule(geometry, 20));
+   QuadratureFunction normals(qspace);
+   QuadratureGaussianSampler(731).Generate(0, normals);
+   LinearForm reference(&space);
+   reference.AddDomainIntegrator(new NoiseReferenceIntegrator(qspace, normals));
+   reference.Assemble();
+   for (bool fast : {false, true})
+   {
+      LinearForm actual(&space);
+      actual.AddDomainIntegrator(new QuadratureWhiteNoiseLFIntegrator(space, normals));
+      actual.UseFastAssembly(fast);
+      actual.Assemble();
+      actual -= reference;
+      REQUIRE(actual.Normlinf() <= noise_tolerance);
+   }
+}
+
 TEST_CASE("White-noise combines with deterministic tensor loads",
           "[WhiteNoisePA][GPU]")
 {
