@@ -3108,6 +3108,7 @@ protected:
    int dim, ne, nq, dofs1D, dofs1Dtest, quad1D;
    FiniteElement::DerivType trial_fetype, test_fetype;
    bool symmetric = true; ///< False if using a nonsymmetric matrix coefficient
+   bool same_basis = false; ///< True if trial and test use the same bases
 
 public:
    VectorFEMassIntegrator() { Init(NULL, NULL, NULL); }

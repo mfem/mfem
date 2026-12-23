@@ -168,6 +168,8 @@ void VectorFEMassIntegrator::AssemblePA(const FiniteElementSpace &trial_fes,
    mapsCtest = &test_el->GetDofToQuad(*ir, DofToQuad::TENSOR);
    mapsOtest = &test_el->GetDofToQuadOpen(*ir, DofToQuad::TENSOR);
    dofs1Dtest = mapsCtest->ndof;
+   same_basis = (&trial_el->GetBasis1D() == &test_el->GetBasis1D() &&
+                 &trial_el->GetOpenBasis1D() == &test_el->GetOpenBasis1D());
 
    MFEM_VERIFY(dofs1D == mapsO->ndof + 1 && quad1D == mapsO->nqpt, "");
 
@@ -320,6 +322,17 @@ void VectorFEMassIntegrator::AssembleDiagonalPA(Vector& diag)
 void VectorFEMassIntegrator::AddMultPA(const Vector &x, Vector &y) const
 {
    const bool scalar_coeff = !(DQ || MQ);
+   if (!same_basis)
+   {
+      // The shared-memory kernels assume identical trial and test bases.
+      const ApplyKernelType kernel =
+         ApplyPAKernels::Fallback(trial_fetype, test_fetype, dim,
+                                  dofs1D, dofs1Dtest, quad1D);
+      kernel(ne, symmetric, scalar_coeff, mapsO->B, mapsC->B,
+             mapsOtest->Bt, mapsCtest->Bt, pa_data, x, y,
+             dofs1D, dofs1Dtest, quad1D);
+      return;
+   }
    ApplyPAKernels::Run(trial_fetype, test_fetype, dim, dofs1D, dofs1Dtest,
                        quad1D, ne, symmetric, scalar_coeff, mapsO->B, mapsC->B,
                        mapsOtest->Bt, mapsCtest->Bt, pa_data, x, y, dofs1D,
@@ -343,6 +356,15 @@ void VectorFEMassIntegrator::AddAbsMultPA(const Vector &x, Vector &y) const
    absBto_t.Abs();
    absBtc_t.Abs();
 
+   if (!same_basis)
+   {
+      const ApplyKernelType kernel =
+         ApplyPAKernels::Fallback(trial_fetype, test_fetype, dim,
+                                  dofs1D, dofs1Dtest, quad1D);
+      kernel(ne, symmetric, scalar_coeff, absBo, absBc, absBto_t, absBtc_t,
+             abs_pa_data, x, y, dofs1D, dofs1Dtest, quad1D);
+      return;
+   }
    ApplyPAKernels::Run(trial_fetype, test_fetype, dim, dofs1D, dofs1Dtest,
                        quad1D, ne, symmetric, scalar_coeff, absBo, absBc,
                        absBto_t, absBtc_t, abs_pa_data, x, y, dofs1D,
@@ -379,6 +401,17 @@ void VectorFEMassIntegrator::AddMultTransposePA(const Vector &x,
       if (MQ && dynamic_cast<SymmetricMatrixCoefficient*>(MQ) == NULL)
       {
          MFEM_ABORT("VectorFEMassIntegrator transpose not implemented for asymmetric MatrixCoefficient");
+      }
+      if (!same_basis)
+      {
+         const bool scalar_coeff = !(DQ || MQ);
+         const ApplyKernelType kernel =
+            ApplyPAKernels::Fallback(test_fetype, trial_fetype, dim,
+                                     dofs1Dtest, dofs1D, quad1D);
+         kernel(ne, symmetric, scalar_coeff, mapsOtest->B, mapsCtest->B,
+                mapsO->Bt, mapsC->Bt, pa_data, x, y,
+                dofs1Dtest, dofs1D, quad1D);
+         return;
       }
       AddMultPA(x, y);
    }
