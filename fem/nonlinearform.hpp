@@ -29,6 +29,9 @@ namespace mfem
 /// their tangent vectors, and @a rt and @a rx their dual vectors.
 class ParametricStateTransformation
 {
+protected:
+   mutable const Vector *eval_point = nullptr;
+
 public:
    virtual ~ParametricStateTransformation() = default;
 
@@ -43,6 +46,26 @@ public:
    virtual void PullBackDual(const Vector &t, const Vector &rx,
                              Vector &rt) const = 0;
 
+   /// Set @a t as the state at which repeated transformation actions are evaluated.
+   virtual void SetEvalPoint(const Vector &t) const
+   { eval_point = &t; }
+
+   /// Apply the tangent push-forward at the cached evaluation point.
+   virtual void PushForwardTangentAtEvalPoint(const Vector &dt,
+                                              Vector &dx) const
+   {
+      MFEM_VERIFY(eval_point, "evaluation point is not set");
+      PushForwardTangent(*eval_point, dt, dx);
+   }
+
+   /// Apply the dual pullback at the cached evaluation point.
+   virtual void PullBackDualAtEvalPoint(const Vector &rx,
+                                        Vector &rt) const
+   {
+      MFEM_VERIFY(eval_point, "evaluation point is not set");
+      PullBackDual(*eval_point, rx, rt);
+   }
+
    /// Apply the Hessian of the pulled-back energy to a tangent vector.
    /// Given @a dx = DPhi(t) dt, @a hx_dx = Hx dx, and the physical dual vector
    /// @a rx, compute
@@ -51,6 +74,15 @@ public:
                                       const Vector &dt,
                                       const Vector &hx_dx,
                                       Vector &rt) const = 0;
+
+   /// Apply the pulled-back Hessian at the cached evaluation point.
+   virtual void PullBackHessianActionAtEvalPoint(
+      const Vector &rx, const Vector &dt, const Vector &hx_dx,
+      Vector &rt) const
+   {
+      MFEM_VERIFY(eval_point, "evaluation point is not set");
+      PullBackHessianAction(*eval_point, rx, dt, hx_dx, rt);
+   }
 
    /// Transform a physical state to a parametric state, when supported.
    virtual void InverseTransformState(const Vector &, Vector &)

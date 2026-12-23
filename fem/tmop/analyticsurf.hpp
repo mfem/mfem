@@ -72,6 +72,23 @@ class AnalyticCompositeSurface : public ParametricStateTransformation
 protected:
    const Array<AnalyticSurface *> &surfaces;
    Array<int> dof_to_surface;
+   mutable Vector map_jac;
+   mutable Vector map_hess;
+   mutable int map_dim = 0;
+
+   /// Assemble the nodal Jacobians of the parameter-to-physical map.
+   void AssembleMapJacobian(const Vector &t, int dim) const;
+
+   /// Assemble the nodal Hessians of the parameter-to-physical map.
+   void AssembleMapHessian(const Vector &t, int dim) const;
+
+   /// Apply the cached nodal Jacobians to a tangent vector.
+   void ApplyMapJacobian(const Vector &dt, Vector &dx, int dim) const;
+
+   /// Apply the cached pulled-back Hessian to a tangent vector.
+   void ApplyMapHessianAction(const Vector &rx, const Vector &dt,
+                              const Vector &hx_dx, Vector &rt,
+                              int dim) const;
 
 public:
    AnalyticCompositeSurface(const Array<AnalyticSurface *> &surf,
@@ -97,6 +114,15 @@ public:
 
    void PullBackDual(const Vector &t, const Vector &rx,
                      Vector &rt) const override;
+
+   void SetEvalPoint(const Vector &t) const override;
+
+   void PushForwardTangentAtEvalPoint(const Vector &dt,
+                                      Vector &dx) const override;
+
+   void PullBackHessianActionAtEvalPoint(
+      const Vector &rx, const Vector &dt, const Vector &hx_dx,
+      Vector &rt) const override;
 
    void PullBackHessianAction(const Vector &t, const Vector &rx,
                               const Vector &dt, const Vector &hx_dx,

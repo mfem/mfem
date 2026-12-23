@@ -26,7 +26,7 @@ private:
    const ParametricStateTransformation &transformation;
    Vector param_state;
    Vector phys_residual;
-   const Array<int> &ess_tdofs;
+   Array<int> ess_tdofs;
 
    mutable Vector true_direction;
    mutable Vector param_direction;
@@ -43,16 +43,37 @@ public:
       : Operator(prolongation_ ? prolongation_->Width() : phys_grad_.Width()),
         prolongation(prolongation_), phys_grad(phys_grad_),
         transformation(transformation_), param_state(param_state_),
-        phys_residual(phys_residual_), ess_tdofs(ess_tdofs_) { }
+        phys_residual(phys_residual_), ess_tdofs(Device::GetMemoryType())
+   {
+      ess_tdofs_.Copy(ess_tdofs);
+      ess_tdofs.UseDevice(true);
+
+      const MemoryType mt = Device::GetMemoryType();
+      const int local_size = prolongation ? prolongation->Height() : Width();
+      true_direction.SetSize(Width(), mt);
+      param_direction.SetSize(local_size, mt);
+      phys_direction.SetSize(phys_grad.Width(), mt);
+      phys_action.SetSize(phys_grad.Height(), mt);
+      param_action.SetSize(local_size, mt);
+      true_direction.UseDevice(true);
+      param_direction.UseDevice(true);
+      phys_direction.UseDevice(true);
+      phys_action.UseDevice(true);
+      param_action.UseDevice(true);
+
+      // Prepare state-dependent transformation data for repeated actions.
+      transformation.SetEvalPoint(param_state);
+   }
 
    void Mult(const Vector &direction, Vector &action) const override
    {
       // Apply homogeneous essential conditions to the true-dof tangent.
       true_direction = direction;
-      for (int i = 0; i < ess_tdofs.Size(); i++)
-      {
-         true_direction(ess_tdofs[i]) = 0.0;
-      }
+      const int num_ess_tdofs = ess_tdofs.Size();
+      const int *ess = ess_tdofs.Read();
+      real_t *true_dir = true_direction.ReadWrite();
+      mfem::forall(num_ess_tdofs, [=] MFEM_HOST_DEVICE(int i)
+      { true_dir[ess[i]] = 0.0; });
 
       // Prolongate the true-dof tangent to the local parametric tangent.
       if (prolongation)
@@ -66,17 +87,16 @@ public:
       }
 
       // Push the local parametric tangent forward to the physical tangent.
-      transformation.PushForwardTangent(param_state, param_direction,
-                                        phys_direction);
+      transformation.PushForwardTangentAtEvalPoint(param_direction,
+                                                   phys_direction);
 
       // Apply the physical gradient to the physical tangent.
       phys_action.SetSize(phys_grad.Height());
       phys_grad.Mult(phys_direction, phys_action);
 
       // Pull the physical action back to a local parametric dual vector.
-      transformation.PullBackHessianAction(param_state, phys_residual,
-                                           param_direction, phys_action,
-                                           param_action);
+      transformation.PullBackHessianActionAtEvalPoint(
+         phys_residual, param_direction, phys_action, param_action);
 
       // Restrict the local parametric dual vector to true dofs.
       if (prolongation)
@@ -90,10 +110,10 @@ public:
       }
 
       // Restore the identity action on essential true dofs.
-      for (int i = 0; i < ess_tdofs.Size(); i++)
-      {
-         action(ess_tdofs[i]) = direction(ess_tdofs[i]);
-      }
+      const real_t *dir = direction.Read();
+      real_t *act = action.ReadWrite();
+      mfem::forall(num_ess_tdofs, [=] MFEM_HOST_DEVICE(int i)
+      { act[ess[i]] = dir[ess[i]]; });
    }
 };
 

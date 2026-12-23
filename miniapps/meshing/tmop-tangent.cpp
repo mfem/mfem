@@ -88,6 +88,7 @@ int main (int argc, char *argv[])
    pmesh.SetNodalGridFunction(&coord_x);
 
    // Move the mesh nodes to have non-trivial problem.
+   coord_x.HostReadWrite();
    const int N = coord_x.Size() / dim;
    double a, b, c;
    for (int i = 0; i < N; i++)
@@ -158,6 +159,7 @@ int main (int argc, char *argv[])
    ParFiniteElementSpace pfes_scalar(&pmesh, &fec_mesh, 1);
    ParGridFunction fit_marker_vis_gf(&pfes_scalar);
    fit_marker_vis_gf = 0.0;
+   fit_marker_vis_gf.HostReadWrite();
 
    if (dim == 2)
    {

@@ -15,7 +15,9 @@
 // testbed platforms, in support of the nation's exascale computing imperative.
 
 #include "analyticsurf.hpp"
+#include "../../general/forall.hpp"
 
+#include <algorithm>
 #include <utility>
 
 namespace mfem
@@ -41,11 +43,91 @@ const AnalyticSurface *AnalyticCompositeSurface::GetSurface(int dof_id) const
    return surfaces[dof_to_surface[dof_id]];
 }
 
+void AnalyticCompositeSurface::AssembleMapJacobian(const Vector &t,
+                                                   int dim) const
+{
+   const int ndof = dof_to_surface.Size();
+   MFEM_VERIFY(t.Size() == dim * ndof, "invalid parametric state size");
+   map_jac.SetSize(dim * dim * ndof, Device::GetMemoryType());
+   map_jac.UseDevice(true);
+   real_t *J = map_jac.HostWrite();
+   std::fill(J, J + map_jac.Size(), 0.0);
+
+   const real_t *T = t.HostRead();
+   for (int i = 0; i < ndof; i++)
+   {
+      const AnalyticSurface *surface = GetSurface(i);
+      if (!surface)
+      {
+         for (int d = 0; d < dim; d++)
+         {
+            J[i + ndof * (d + dim * d)] = 1.0;
+         }
+         continue;
+      }
+
+      double param[3] = { 0.0, 0.0, 0.0 };
+      for (int d = 0; d < dim; d++) { param[d] = T[i + d * ndof]; }
+
+      DenseMatrix deriv;
+      surface->Deriv_1(param, deriv);
+      const int nparam = surface->NumParams();
+      MFEM_VERIFY(deriv.Height() == dim && nparam <= dim,
+                  "invalid analytic surface derivative");
+      for (int c = 0; c < dim; c++)
+      {
+         for (int a = 0; a < nparam; a++)
+         {
+            J[i + ndof * (c + dim * a)] = deriv(c, a);
+         }
+      }
+   }
+}
+
+void AnalyticCompositeSurface::AssembleMapHessian(const Vector &t,
+                                                  int dim) const
+{
+   const int ndof = dof_to_surface.Size();
+   MFEM_VERIFY(t.Size() == dim * ndof, "invalid parametric state size");
+   map_hess.SetSize(dim * dim * dim * ndof, Device::GetMemoryType());
+   map_hess.UseDevice(true);
+   real_t *H = map_hess.HostWrite();
+   std::fill(H, H + map_hess.Size(), 0.0);
+
+   const real_t *T = t.HostRead();
+   for (int i = 0; i < ndof; i++)
+   {
+      const AnalyticSurface *surface = GetSurface(i);
+      if (!surface) { continue; }
+
+      double param[3] = { 0.0, 0.0, 0.0 };
+      for (int d = 0; d < dim; d++) { param[d] = T[i + d * ndof]; }
+
+      DenseTensor deriv;
+      surface->Deriv_2(param, deriv);
+      const int nparam = surface->NumParams();
+      MFEM_VERIFY(deriv.SizeI() == dim && deriv.SizeJ() == nparam &&
+                  deriv.SizeK() == nparam && nparam <= dim,
+                  "invalid analytic surface second derivative");
+      for (int c = 0; c < dim; c++)
+      {
+         for (int a = 0; a < nparam; a++)
+         {
+            for (int b = 0; b < nparam; b++)
+            {
+               H[i + ndof * (c + dim * (a + dim * b))] = deriv(c, a, b);
+            }
+         }
+      }
+   }
+}
 
 void AnalyticCompositeSurface::ConvertPhysCoordToParam(const Vector &coord_x,
                                                        Vector &coord_t)
 {
    coord_t = coord_x;
+   coord_x.HostRead();
+   coord_t.HostReadWrite();
    for (int s = 0; s < surfaces.Size(); s++)
    {
       surfaces[s]->ConvertPhysCoordToParam(coord_x, coord_t,
@@ -57,6 +139,8 @@ void AnalyticCompositeSurface::ConvertParamCoordToPhys(const Vector &coord_t,
                                                        Vector &coord_x) const
 {
    coord_x = coord_t;
+   coord_t.HostRead();
+   coord_x.HostReadWrite();
    for (int s = 0; s < surfaces.Size(); s++)
    {
       surfaces[s]->ConvertParamCoordToPhys(coord_t, coord_x,
@@ -75,38 +159,33 @@ void AnalyticCompositeSurface::PushForwardTangent(const Vector &t,
 
    const int ndof = dof_to_surface.Size();
    const int dim = t.Size() / ndof;
-   dx.SetSize(t.Size());
-   dx = 0.0;
+   AssembleMapJacobian(t, dim);
 
-   for (int i = 0; i < ndof; i++)
+   ApplyMapJacobian(dt, dx, dim);
+}
+
+void AnalyticCompositeSurface::ApplyMapJacobian(const Vector &dt, Vector &dx,
+                                                int dim) const
+{
+   const int ndof = dof_to_surface.Size();
+   dx.SetSize(dt.Size(), Device::GetMemoryType());
+   dx.UseDevice(true);
+   const real_t *J = map_jac.Read();
+   const real_t *DT = dt.Read();
+   real_t *DX = dx.Write();
+
+   mfem::forall(ndof, [=] MFEM_HOST_DEVICE (int i)
    {
-      const AnalyticSurface *surface = GetSurface(i);
-      if (!surface)
-      {
-         for (int d = 0; d < dim; d++)
-         {
-            dx(i + d * ndof) = dt(i + d * ndof);
-         }
-         continue;
-      }
-
-      double param[3] = { 0.0, 0.0, 0.0 };
-      for (int d = 0; d < dim; d++) { param[d] = t(i + d * ndof); }
-
-      DenseMatrix deriv;
-      surface->Deriv_1(param, deriv);
-      MFEM_VERIFY(deriv.Height() == dim &&
-                  surface->NumParams() <= dim,
-                  "invalid analytic surface derivative");
       for (int c = 0; c < dim; c++)
       {
-         for (int a = 0; a < surface->NumParams(); a++)
+         real_t value = 0.0;
+         for (int a = 0; a < dim; a++)
          {
-            dx(i + c * ndof) +=
-               deriv(c, a) * dt(i + a * ndof);
+            value += J[i + ndof * (c + dim * a)] * DT[i + a * ndof];
          }
+         DX[i + c * ndof] = value;
       }
-   }
+   });
 }
 
 void AnalyticCompositeSurface::PullBackDual(const Vector &t,
@@ -120,38 +199,48 @@ void AnalyticCompositeSurface::PullBackDual(const Vector &t,
 
    const int ndof = dof_to_surface.Size();
    const int dim = t.Size() / ndof;
-   rt.SetSize(t.Size());
-   rt = 0.0;
+   AssembleMapJacobian(t, dim);
 
-   for (int i = 0; i < ndof; i++)
+   rt.SetSize(t.Size(), Device::GetMemoryType());
+   rt.UseDevice(true);
+   const real_t *J = map_jac.Read();
+   const real_t *RX = rx.Read();
+   real_t *RT = rt.Write();
+
+   mfem::forall(ndof, [=] MFEM_HOST_DEVICE (int i)
    {
-      const AnalyticSurface *surface = GetSurface(i);
-      if (!surface)
+      for (int a = 0; a < dim; a++)
       {
-         for (int d = 0; d < dim; d++)
-         {
-            rt(i + d * ndof) = rx(i + d * ndof);
-         }
-         continue;
-      }
-
-      double param[3] = { 0.0, 0.0, 0.0 };
-      for (int d = 0; d < dim; d++) { param[d] = t(i + d * ndof); }
-
-      DenseMatrix deriv;
-      surface->Deriv_1(param, deriv);
-      MFEM_VERIFY(deriv.Height() == dim &&
-                  surface->NumParams() <= dim,
-                  "invalid analytic surface derivative");
-      for (int a = 0; a < surface->NumParams(); a++)
-      {
+         real_t value = 0.0;
          for (int c = 0; c < dim; c++)
          {
-            rt(i + a * ndof) +=
-               deriv(c, a) * rx(i + c * ndof);
+            value += J[i + ndof * (c + dim * a)] * RX[i + c * ndof];
          }
+         RT[i + a * ndof] = value;
       }
-   }
+   });
+}
+
+void AnalyticCompositeSurface::SetEvalPoint(const Vector &t) const
+{
+   MFEM_VERIFY(dof_to_surface.Size() > 0 &&
+               t.Size() % dof_to_surface.Size() == 0,
+               "invalid parametric state size");
+
+   const int dim = t.Size() / dof_to_surface.Size();
+   AssembleMapJacobian(t, dim);
+   AssembleMapHessian(t, dim);
+   map_dim = dim;
+   ParametricStateTransformation::SetEvalPoint(t);
+}
+
+void AnalyticCompositeSurface::PushForwardTangentAtEvalPoint(
+   const Vector &dt, Vector &dx) const
+{
+   MFEM_VERIFY(eval_point && dt.Size() == map_dim * dof_to_surface.Size(),
+               "incompatible state and direction");
+
+   ApplyMapJacobian(dt, dx, map_dim);
 }
 
 void AnalyticCompositeSurface::PullBackHessianAction(
@@ -167,47 +256,55 @@ void AnalyticCompositeSurface::PullBackHessianAction(
 
    const int ndof = dof_to_surface.Size();
    const int dim = t.Size() / ndof;
-   rt.SetSize(t.Size());
-   rt = 0.0;
+   AssembleMapJacobian(t, dim);
+   AssembleMapHessian(t, dim);
 
-   for (int i = 0; i < ndof; i++)
+   ApplyMapHessianAction(rx, dt, hx_dx, rt, dim);
+}
+
+void AnalyticCompositeSurface::ApplyMapHessianAction(
+   const Vector &rx, const Vector &dt, const Vector &hx_dx, Vector &rt,
+   int dim) const
+{
+   const int ndof = dof_to_surface.Size();
+   rt.SetSize(rx.Size(), Device::GetMemoryType());
+   rt.UseDevice(true);
+   const real_t *J = map_jac.Read();
+   const real_t *H = map_hess.Read();
+   const real_t *RX = rx.Read();
+   const real_t *DT = dt.Read();
+   const real_t *HX_DX = hx_dx.Read();
+   real_t *RT = rt.Write();
+
+   mfem::forall(ndof, [=] MFEM_HOST_DEVICE (int i)
    {
-      const AnalyticSurface *surface = GetSurface(i);
-      if (!surface)
+      for (int a = 0; a < dim; a++)
       {
-         for (int d = 0; d < dim; d++)
-         {
-            rt(i + d * ndof) = hx_dx(i + d * ndof);
-         }
-         continue;
-      }
-
-      double param[3] = { 0.0, 0.0, 0.0 };
-      for (int d = 0; d < dim; d++) { param[d] = t(i + d * ndof); }
-
-      DenseMatrix deriv_1;
-      DenseTensor deriv_2;
-      surface->Deriv_1(param, deriv_1);
-      surface->Deriv_2(param, deriv_2);
-      const int nparam = surface->NumParams();
-      MFEM_VERIFY(deriv_1.Height() == dim && nparam <= dim,
-                  "invalid analytic surface derivative");
-
-      for (int a = 0; a < nparam; a++)
-      {
+         real_t value = 0.0;
          for (int c = 0; c < dim; c++)
          {
-            rt(i + a * ndof) +=
-               deriv_1(c, a) * hx_dx(i + c * ndof);
-            for (int b = 0; b < nparam; b++)
+            value += J[i + ndof * (c + dim * a)] * HX_DX[i + c * ndof];
+            for (int b = 0; b < dim; b++)
             {
-               rt(i + a * ndof) +=
-                  rx(i + c * ndof) * deriv_2(c, a, b) *
-                  dt(i + b * ndof);
+               value += RX[i + c * ndof] *
+                        H[i + ndof * (c + dim * (a + dim * b))] *
+                        DT[i + b * ndof];
             }
          }
+         RT[i + a * ndof] = value;
       }
-   }
+   });
+}
+
+void AnalyticCompositeSurface::PullBackHessianActionAtEvalPoint(
+   const Vector &rx, const Vector &dt, const Vector &hx_dx, Vector &rt) const
+{
+   const int ndof = dof_to_surface.Size();
+   MFEM_VERIFY(eval_point && rx.Size() == map_dim * ndof &&
+               dt.Size() == rx.Size() && hx_dx.Size() == rx.Size(),
+               "incompatible gradient action vectors");
+
+   ApplyMapHessianAction(rx, dt, hx_dx, rt, map_dim);
 }
 
 void Analytic2DCurve::ConvertPhysCoordToParam(const Vector &coord_x,
@@ -219,6 +316,7 @@ void Analytic2DCurve::ConvertPhysCoordToParam(const Vector &coord_x,
    double t;
    dists.SetSize(ndof);
    dists = 0.0;
+   dists.HostReadWrite();
    for (int i = 0; i < ndof; i++)
    {
       if (dof_to_surface[i] == surface_id)
@@ -236,6 +334,7 @@ void Analytic2DCurve::ConvertParamCoordToPhys(const Vector &coord_t,
                                               int surface_id) const
 {
    const int ndof = coord_x.Size() / 2;
+   dists.HostRead();
    double x, y;
    for (int i = 0; i < ndof; i++)
    {
@@ -271,6 +370,7 @@ void Analytic3DCurve::ConvertPhysCoordToParam(const Vector &coord_x,
    double t;
    dists.SetSize(2 * ndof);
    dists = 0.0;
+   dists.HostReadWrite();
    for (int i = 0; i < ndof; i++)
    {
       if (dof_to_surface[i] == surface_id)
@@ -290,6 +390,7 @@ void Analytic3DCurve::ConvertParamCoordToPhys(const Vector &coord_t,
                                               int surface_id) const
 {
    const int ndof = coord_x.Size() / 3;
+   dists.HostRead();
    double x, y, z;
    for (int i = 0; i < ndof; i++)
    {
@@ -329,6 +430,7 @@ void Analytic3DSurface::ConvertPhysCoordToParam(const Vector &coord_x,
    double u, v;
    dists.SetSize(ndof);
    dists = 0.0;
+   dists.HostReadWrite();
    for (int i = 0; i < ndof; i++)
    {
       if (dof_to_surface[i] == surface_id)
@@ -348,6 +450,7 @@ void Analytic3DSurface::ConvertParamCoordToPhys(const Vector &coord_t,
                                                 int surface_id) const
 {
    const int ndof = coord_x.Size() / 3;
+   dists.HostRead();
    double x, y, z;
    for (int i = 0; i < ndof; i++)
    {
