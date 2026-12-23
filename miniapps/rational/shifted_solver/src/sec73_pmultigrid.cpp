@@ -268,7 +268,7 @@ Sec73PMultigrid::Sec73PMultigrid(mfem::ParBilinearForm &fine_form, mfem::Operato
    {
       auto *space = form.ParFESpace();
       state.transfers.push_back(std::make_unique<mfem::TrueTransferOperator>(*previous, *space));
-      state.scalings.push_back(std::make_unique<detail::Sec73LevelScaling>(form));
+      state.scalings.push_back(std::make_unique<detail::Sec73LevelScaling>(form, options.uniform_cell_row_bound));
       state.solvers.push_back(detail::MakeSec73Smoother(options.smoother, options.polynomial_degree,
                                                        op, *state.scalings.back(), state.essential));
       state.cycle.AddFinerLevel(op, *state.solvers.back(), *state.transfers.back());

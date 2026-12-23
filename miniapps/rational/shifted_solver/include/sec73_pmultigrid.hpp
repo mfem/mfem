@@ -27,6 +27,8 @@ struct Sec73CycleOptions
    bool fused_pa = false;
    std::vector<int> levels;
    int amg_order = 1;
+   using UniformCellRowBound = void (*)(const mfem::ParBilinearForm &, mfem::Vector &);
+   UniformCellRowBound uniform_cell_row_bound = nullptr;
    const char *PAName() const { return fused_pa ? "fused" : "separate"; }
    std::vector<int> LevelOrders(int order) const;
    std::string HierarchyName(int order) const;

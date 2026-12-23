@@ -6,6 +6,7 @@
 #include "../../../performance/white_noise_cholesky_kernels.hpp"
 
 #include <cmath>
+#include <vector>
 
 namespace sec73
 {
@@ -72,22 +73,63 @@ class DenseRoot final : public LoadRoot
    const int rank, dofs;
    const mfem::Operator &restriction;
    mfem::Vector factors, normals, element_load;
+   std::vector<mfem::Vector> packed;
+   const int batch_size;
    mfem::ParLinearForm load;
 
 public:
-   DenseRoot(mfem::ParFiniteElementSpace &space, const mfem::IntegrationRule &rule, std::uint64_t seed_)
+   using Factorization = decltype(&mfem::internal::FactorCholeskyHost);
+   DenseRoot(mfem::ParFiniteElementSpace &space, const mfem::IntegrationRule &rule, std::uint64_t seed_,
+             Factorization factor = mfem::internal::FactorCholeskyHost, int batch = 0)
       : seed(seed_), rank(space.GetMyRank()), dofs(space.GetTypicalFE()->GetDof()),
         restriction(*space.GetElementRestriction(mfem::ElementDofOrdering::NATIVE)),
-        normals(restriction.Height()), element_load(restriction.Height()), load(&space)
+        normals(restriction.Height()), element_load(restriction.Height()), batch_size(batch), load(&space)
    {
-      mfem::internal::AssembleCholeskyMass(space, rule, factors);
-      mfem::internal::FactorCholeskyHost(factors, dofs, space.GetNE());
+      if (!batch_size)
+      {
+         mfem::internal::AssembleCholeskyMass(space, rule, factors);
+         factor(factors, dofs, space.GetNE());
+         return;
+      }
+      MFEM_VERIFY(batch_size > 0, "Expected a positive Cholesky batch size.");
+      mfem::Vector temporary;
+      packed.reserve((space.GetNE() + batch_size - 1) / batch_size);
+      for (int first = 0; first < space.GetNE(); first += batch_size)
+      {
+         const int count = std::min(batch_size, space.GetNE() - first);
+         mfem::internal::AssembleCholeskyMassBatch(space, rule, first, count, temporary);
+         factor(temporary, dofs, count);
+         packed.emplace_back();
+         mfem::internal::PackCholeskyLower(temporary, dofs, count, packed.back());
+      }
    }
 
    void Draw(std::uint64_t draw, mfem::Vector &rhs) override
    {
       mfem::internal::FillGaussianVector(seed, rank, draw, normals);
-      mfem::internal::ApplyCholesky(factors, normals, element_load, dofs, 1);
+      if (!batch_size) { mfem::internal::ApplyCholesky(factors, normals, element_load, dofs, 1); }
+      else
+      {
+         const int size = dofs, stride = size * (size + 1) / 2;
+         const auto *input = normals.Read();
+         auto *output = element_load.Write();
+         for (const auto &chunk : packed)
+         {
+            const auto *lower = chunk.Read();
+            const int count = chunk.Size() / stride;
+            mfem::forall(size, count, [=] MFEM_HOST_DEVICE(int row, int element)
+            {
+               mfem::real_t sum = 0;
+               for (int col = 0; col <= row; ++col)
+               {
+                  sum += lower[element*stride + col*size - col*(col+1)/2 + row] * input[element*size + col];
+               }
+               output[element*size + row] = sum;
+            });
+            input += count * size;
+            output += count * size;
+         }
+      }
       restriction.MultTranspose(element_load, load);
       load.ParallelAssemble(rhs);
    }

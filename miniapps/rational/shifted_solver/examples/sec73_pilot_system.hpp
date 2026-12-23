@@ -18,10 +18,11 @@ struct PilotSystem
    double pc_setup_s;
 
    PilotSystem(mfem::ParFiniteElementSpace &space, int order, RootKind kind, std::uint64_t seed,
-               const hybrid::Sec73CycleOptions &options, hybrid::Sec73CoarseComponents &components) : form(&space)
+               const hybrid::Sec73CycleOptions &options, hybrid::Sec73CoarseComponents &components,
+               DenseRoot::Factorization factor = mfem::internal::FactorCholeskyHost, int batch = 0) : form(&space)
    {
       const auto &rule = mfem::IntRules.Get(mfem::Geometry::CUBE, 2*order+1);
-      if (kind == RootKind::ElementCholesky) { root = std::make_unique<DenseRoot>(space, rule, seed); }
+      if (kind == RootKind::ElementCholesky) { root = std::make_unique<DenseRoot>(space, rule, seed, factor, batch); }
       else if (kind == RootKind::ArchivedReference) { root = std::make_unique<ArchivedReferenceRoot>(space, rule, seed); }
       else
       {
@@ -33,8 +34,11 @@ struct PilotSystem
       coefficients.AddTo(form, order, options.fused_pa);
       form.Assemble();
       form.FormSystemMatrix(essential, fine);
+      const bool synchronize = mfem::Device::Allows(mfem::Backend::CUDA_MASK | mfem::Backend::HIP_MASK);
+      if (synchronize) { MFEM_DEVICE_SYNC; }
       const double start = MPI_Wtime();
       cycle = std::make_unique<hybrid::Sec73PMultigrid>(form, *fine, options, components);
+      if (synchronize) { MFEM_DEVICE_SYNC; }
       pc_setup_s = MPI_Wtime()-start;
    }
 };

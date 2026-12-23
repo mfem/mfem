@@ -16,7 +16,8 @@ struct Sec73LevelScaling
    mfem::Vector diagonal, row_majorants;
    mfem::real_t upper_bound;
 
-   explicit Sec73LevelScaling(const mfem::ParBilinearForm &form)
+   explicit Sec73LevelScaling(const mfem::ParBilinearForm &form,
+                              Sec73CycleOptions::UniformCellRowBound uniform_bound = nullptr)
    {
       auto &space = *form.ParFESpace();
       MFEM_VERIFY(form.GetAssemblyLevel() == mfem::AssemblyLevel::PARTIAL &&
@@ -33,10 +34,17 @@ struct Sec73LevelScaling
       mfem::Vector sums;
       for (int element = 0; element < space.GetNE(); ++element)
       {
-         form.ComputeElementMatrix(element, element_matrix);
-         element_matrix.GetRowl1(sums);
-         const auto eps = std::numeric_limits<mfem::real_t>::epsilon();
-         sums *= 1.0 + 8.0 * (sums.Size() + 8) * eps;
+         if (uniform_bound && !element) { uniform_bound(form, sums); }
+         if (!uniform_bound)
+         {
+            form.ComputeElementMatrix(element, element_matrix);
+            element_matrix.GetRowl1(sums);
+         }
+         if (!uniform_bound || !element)
+         {
+            const auto eps = std::numeric_limits<mfem::real_t>::epsilon();
+            sums *= 1.0 + 8.0 * (sums.Size() + 8) * eps;
+         }
          space.GetElementDofs(element, dofs);
          local_sums.AddElementVector(dofs, sums);
       }

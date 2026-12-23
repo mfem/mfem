@@ -11,13 +11,15 @@
 namespace mfem::internal
 {
 
-inline void AssembleCholeskyMass(const FiniteElementSpace &space,
-                                 const IntegrationRule &rule, Vector &factors)
+inline void AssembleCholeskyMassBatch(const FiniteElementSpace &space,
+                                     const IntegrationRule &rule, int first,
+                                     int elements, Vector &factors)
 {
    Mesh &mesh = *space.GetMesh();
    mesh.EnsureNodes();
    const auto memory = Device::GetMemoryType();
-   const int elements = space.GetNE();
+   MFEM_VERIFY(first >= 0 && elements >= 0 && first <= space.GetNE() - elements,
+               "Invalid Cholesky element batch.");
    if (elements == 0) { factors.SetSize(0); return; }
 
    const GridFunction &nodes = *mesh.GetNodes();
@@ -37,7 +39,7 @@ inline void AssembleCholeskyMass(const FiniteElementSpace &space,
    factors.SetSize(dofs * dofs * elements, memory);
    MFEM_VERIFY(points > 0 && elements <= limit / points &&
                std::max(dofs, node_dofs) <= limit / dim / points &&
-               node_dofs <= limit / dim / elements,
+               node_dofs <= limit / dim / space.GetNE(),
                "Local Cholesky quadrature data exceeds MFEM array indexing.");
 
    const auto *restriction = node_space.GetElementRestriction(
@@ -45,7 +47,7 @@ inline void AssembleCholeskyMass(const FiniteElementSpace &space,
    Vector element_nodes(restriction->Height(), memory);
    restriction->Mult(nodes, element_nodes);
    const auto coordinates = Reshape(element_nodes.Read(), node_dofs, dim,
-                                    elements);
+                                    space.GetNE());
    const auto &node_map = geometry.GetDofToQuad(rule, DofToQuad::FULL);
    const auto gradients = Reshape(node_map.G.Read(), points, dim, node_dofs);
    const real_t *weights = rule.GetWeights().Read();
@@ -62,7 +64,7 @@ inline void AssembleCholeskyMass(const FiniteElementSpace &space,
             for (int coord = 0; coord < dim; ++coord)
             {
                jacobian[coord + dim * axis] +=
-                  coordinates(node, coord, element) * grad;
+                  coordinates(node, coord, first + element) * grad;
             }
          }
       }
@@ -90,6 +92,27 @@ inline void AssembleCholeskyMass(const FiniteElementSpace &space,
          sum += row_basis[offset] * measure(point, element) * col_basis[offset];
       }
       lower(row, col, element) = sum;
+   });
+}
+
+inline void AssembleCholeskyMass(const FiniteElementSpace &space,
+                                 const IntegrationRule &rule, Vector &factors)
+{
+   AssembleCholeskyMassBatch(space, rule, 0, space.GetNE(), factors);
+}
+
+inline void PackCholeskyLower(const Vector &factors, int size, int count, Vector &packed)
+{
+   const int stride = size * (size + 1) / 2;
+   packed.SetSize(stride * count, Device::GetMemoryType());
+   const auto full = Reshape(factors.Read(), size, size, count);
+   auto *lower = packed.Write();
+   mfem::forall(size, size, count, [=] MFEM_HOST_DEVICE(int row, int col, int element)
+   {
+      if (row >= col)
+      {
+         lower[element*stride + col*size - col*(col+1)/2 + row] = full(row, col, element);
+      }
    });
 }
 
