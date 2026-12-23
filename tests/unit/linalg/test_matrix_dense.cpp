@@ -1393,3 +1393,40 @@ TEST_CASE("DenseTensor slice copy and move assign equivalency",
       }
    }
 }
+
+TEST_CASE("LUFactors determinant pivot sign", "[DenseMatrix]")
+{
+   const int m3 = 3;
+   real_t A3[m3*m3] = { 2.0, 0.0, 0.0,
+                        0.0, 3.0, 0.0,
+                        0.0, 0.0, 4.0
+                      };
+   int ipiv3[m3] = { 0, 0, 0 };
+   LUFactors lu3(A3, ipiv3);
+   REQUIRE(lu3.Factor(m3));
+   REQUIRE(lu3.Det(m3) == MFEM_Approx(24.0));
+
+   const int m2 = 2;
+   real_t A2[m2*m2] = { 0.0, 1.0,
+                        1.0, 0.0
+                      };
+   int ipiv2[m2] = { 0, 0 };
+   LUFactors lu2(A2, ipiv2);
+   REQUIRE(lu2.Factor(m2));
+   REQUIRE(lu2.Det(m2) == MFEM_Approx(-1.0));
+
+   // Cycle permutation with two row swaps, determinant +1.
+   real_t Acyc[m3*m3] = { 0.0, 1.0, 0.0,
+                          0.0, 0.0, 1.0,
+                          1.0, 0.0, 0.0
+                        };
+   int ipiv_cyc[m3] = { 0, 0, 0 };
+   LUFactors lu_cyc(Acyc, ipiv_cyc);
+   REQUIRE(lu_cyc.Factor(m3));
+   REQUIRE(lu_cyc.Det(m3) == MFEM_Approx(1.0));
+
+   DenseMatrix D(5);
+   D = 0.0;
+   for (int i = 0; i < 5; i++) { D(i,i) = i + 2.0; }
+   REQUIRE(D.Det() == MFEM_Approx(720.0));
+}
