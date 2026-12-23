@@ -63,7 +63,8 @@ struct tuple_leaf
 
    /// Construct from value
    template <typename U, typename = disable_if_self_t<tuple_leaf, U>>
-   MFEM_HOST_DEVICE constexpr explicit tuple_leaf(U&& v) :
+   MFEM_HOST_DEVICE MFEM_FORCE_INLINE
+   constexpr explicit tuple_leaf(U&& v) :
       value(std::forward<U>(v)) {}
 };
 
@@ -95,7 +96,7 @@ struct tuple_impl<std::index_sequence<I...>, T...> : tuple_leaf<I, T>...
     * would add a copy plus a move).
     */
    template <typename... U, typename = disable_if_self_t<tuple_impl, U...>>
-   MFEM_HOST_DEVICE
+   MFEM_HOST_DEVICE MFEM_FORCE_INLINE
    constexpr explicit tuple_impl(U&&... args)
       : tuple_leaf<I, T>(std::forward<U>(args))... {}
    };
@@ -165,7 +166,7 @@ struct tuple : detail::tuple_impl<std::index_sequence_for<T...>, T...>
     */
    template <typename... U,
              typename = detail::enable_elementwise_t<tuple, U...>>
-   MFEM_HOST_DEVICE
+   MFEM_HOST_DEVICE MFEM_FORCE_INLINE
    constexpr tuple(U&&... args) : base_type(std::forward<U>(args)...) {}
 
    /// Copy constructor
