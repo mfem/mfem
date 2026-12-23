@@ -153,12 +153,8 @@ endif
 %-test-seq: %
 	@$(call mfem-test,$<,, Unit tests,$(MFEM_DATA_FLAG),SKIP-NO-VIS)
 
-$(SEQ_SEDOV_TESTS:%=%-test-seq) $(SEQ_TMOP_TESTS:%=%-test-seq): MFEM_DATA_FLAG =
+$(SEQ_SEDOV_TESTS:%=%-test-seq) $(SEQ_TMOP_TESTS:%=%-test-seq) $(DEBUG_DEVICE_TEST:%=%-test-seq): MFEM_DATA_FLAG =
 $(PAR_SEDOV_TESTS:%=%-test-par) $(PAR_TMOP_TESTS:%=%-test-par): MFEM_DATA_FLAG =
-
-# The hypre debug-device case initializes MPI and uses MPI_COMM_SELF.
-$(DEBUG_DEVICE_TEST)-test-seq: $(DEBUG_DEVICE_TEST)
-	@$(call mfem-test,$<,$(if $(filter YES,$(MFEM_USE_MPI)),$(RUN_MPI) 1),Debug device tests,,SKIP-NO-VIS)
 
 unit_tests-test-seq: unit_tests
 	@$(call mfem-test,$<,, Unit tests (cpu),--device cpu $(MFEM_DATA_FLAG),SKIP-NO-VIS)
