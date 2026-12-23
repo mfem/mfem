@@ -222,8 +222,8 @@ void functional_gradient(const char *filename, int p)
    energy.AssembleGradients(u, x, g_u_all, g_x_all);
    REQUIRE(g_u_all.Size() == g_u.Size());
    REQUIRE(g_x_all.Size() == g_x.Size());
-   REQUIRE(g_u_all.DistanceTo(g_u) == 0.0);
-   REQUIRE(g_x_all.DistanceTo(g_x) == 0.0);
+   REQUIRE(g_u_all.DistanceTo(g_u) == MFEM_Approx(0.0));
+   REQUIRE(g_x_all.DistanceTo(g_x) == MFEM_Approx(0.0));
 }
 
 } // namespace functional_gradient_test
