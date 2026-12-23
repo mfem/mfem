@@ -130,7 +130,7 @@ set(SRCS
   normal_deriv_restriction.cpp
   staticcond.cpp
   tmop.cpp
-  tmop/AnalyticSurface.cpp
+  tmop/analyticsurf.cpp
   tmop/pa.cpp
   tmop/assemble/diag2_limit.cpp
   tmop/assemble/diag2.cpp
@@ -310,7 +310,7 @@ set(HDRS
   tfespace.hpp
   tintrules.hpp
   tmop.hpp
-  tmop/AnalyticSurface.hpp
+  tmop/analyticsurf.hpp
   tmop/pa.hpp
   tmop/assemble/grad2.hpp
   tmop/assemble/grad3.hpp

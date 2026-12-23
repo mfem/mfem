@@ -35,7 +35,7 @@
 #include "datacollection.hpp"
 #include "estimators.hpp"
 #include "staticcond.hpp"
-#include "tmop/AnalyticSurface.hpp"
+#include "tmop/analyticsurf.hpp"
 #include "tmop.hpp"
 #include "tmop_tools.hpp"
 #include "tmop_amr.hpp"
