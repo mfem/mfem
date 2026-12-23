@@ -9,6 +9,11 @@
 namespace hybrid
 {
 
+namespace detail
+{
+class EuclideanResidualController;
+}
+
 enum class ShiftedPreconditioner
 {
    BoomerAMG,
@@ -100,11 +105,11 @@ private:
    mfem::HypreParMatrix *system_ = nullptr;
    std::unique_ptr<mfem::HypreSolver> preconditioner_;
    std::unique_ptr<P1AMGVcycle> p1_preconditioner_;
-   std::unique_ptr<mfem::IterativeSolverController> residual_controller_;
+   std::unique_ptr<detail::EuclideanResidualController> residual_controller_;
    std::unique_ptr<mfem::CGSolver> p1_solver_;
    std::unique_ptr<mfem::HyprePCG> solver_;
    mfem::Vector residual_;
-   mfem::Vector constrained_load_;
+   mfem::Vector normalized_load_;
 };
 
 }

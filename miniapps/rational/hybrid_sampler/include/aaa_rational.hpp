@@ -111,21 +111,18 @@ struct AAAOptions
 struct AAARationalApproximation
 {
    /**
-    * @brief Finite positive weights and distinct nonnegative shifts, in order.
+    * @brief Shifted fractions, sampled relative error, and bound availability.
     *
     * Generated rules start with a zero shift. The final count is at most
-    * AAAOptions::max_shifts; no constant contribution is silently omitted.
+    * AAAOptions::max_shifts; only the exact inverse has a certified bound.
     */
-   std::vector<AAARationalTerm> terms;
+   DTQuadrature quadrature;
 
-   /**
-    * @brief Maximum checked abs(approximation / value^(-beta) - 1).
-    *
-    * Measures the returned shifted fractions and is no greater than the
-    * requested tolerance on success. Zero for beta = 1; for a singleton,
-    * measures the rounded one-term rule at its sole input value.
-    */
-   double sampled_relative_error = 0.0;
+   AAARationalApproximation()
+   {
+      quadrature.relative_error_bound = std::numeric_limits<double>::quiet_NaN();
+      quadrature.sampled_relative_error = 0.0;
+   }
 
    /**
     * @brief Maximum checked relative error of the divided barycentric fit.
@@ -145,17 +142,11 @@ struct AAARationalApproximation
     */
    double sampled_representation_error = 0.0;
 
-   /** @brief True only for the generated exact beta = 1 inverse rule. */
-   bool relative_error_bound_available = false;
-
-   /** @brief Zero for the exact inverse; NaN whenever no bound is available. */
-   double relative_error_bound = std::numeric_limits<double>::quiet_NaN();
-
    /**
     * @brief Support-node count of the accepted positive-power barycentric fit.
     *
-    * Equals terms.size() for nontrivial fits. Zero for exact and singleton
-    * paths, which generate one term without constructing a barycentric fit.
+    * Equals quadrature.terms.size() for nontrivial fits. Exact and singleton
+    * paths generate one term without constructing a fit and report zero.
     */
    int support_points = 0;
 

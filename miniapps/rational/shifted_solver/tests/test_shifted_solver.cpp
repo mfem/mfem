@@ -129,6 +129,51 @@ void CheckSolve(hybrid::LegacyShiftedSolver &solver,
          "Neumann constant mode or mass-matrix shift is incorrect.");
 }
 
+void CheckScaledLoads(hybrid::ShiftedPreconditioner preconditioner)
+{
+   auto serial = mfem::Mesh::MakeCartesian2D(2, 2, mfem::Element::QUADRILATERAL);
+   mfem::ParMesh mesh(MPI_COMM_WORLD, serial);
+   mfem::H1_FECollection collection(1, 2);
+   mfem::ParFiniteElementSpace space(&mesh, &collection);
+   mfem::ConstantCoefficient diffusion(1.0);
+   hybrid::ShiftedSolverOptions options;
+   options.preconditioner = preconditioner;
+   options.absolute_tolerance = 1e-230;
+   hybrid::LegacyShiftedSolver solver(space, diffusion, 1.0, options);
+   solver.Assemble();
+   solver.SetShift(0.0);
+
+   mfem::Vector exact = ExactSolution(space);
+   mfem::Vector load(exact.Size()), scaled_load(exact.Size()), solution, residual(exact.Size());
+   solver.SystemMatrix().Mult(exact, load);
+   const mfem::real_t load_norm = GlobalNorm(load);
+   for (mfem::real_t scale : {1e-200, 1e200, 1.0})
+   {
+      scaled_load = load;
+      scaled_load *= scale;
+      const auto info = solver.Solve(scaled_load, solution);
+      solver.SystemMatrix().Mult(solution, residual);
+      residual -= scaled_load;
+      residual /= scale;
+      const mfem::real_t relative = GlobalNorm(residual) / load_norm;
+      Check(info.converged && info.iterations > 0 && relative <= options.relative_tolerance,
+            "PCG failed to solve the rescaled load to the requested tolerance.");
+      Check(std::abs(relative - info.relative_residual) <= 1e-15 &&
+            std::abs(relative - info.absolute_residual / scale / load_norm) <= 1e-15,
+            "Residual diagnostics are not in the original load's units.");
+      solution /= scale;
+      solution -= exact;
+      Check(GlobalNorm(solution) / GlobalNorm(exact) < 1e-9,
+            "Rescaling the load changed the solution.");
+   }
+   scaled_load = load;
+   scaled_load *= 1e-250;
+   const auto info = solver.Solve(scaled_load, solution);
+   Check(info.converged && info.iterations == 0 && info.relative_residual == 1.0 &&
+         std::abs(info.absolute_residual / 1e-250 / load_norm - 1.0) < 1e-14 &&
+         GlobalNorm(solution) == 0.0, "Absolute tolerance must be in the original units.");
+}
+
 mfem::real_t ScalarDiffusionValue(const mfem::Vector &position, mfem::real_t time)
 {
    mfem::real_t value = 0.7 + 0.3 * time;
@@ -384,6 +429,7 @@ int main(int argc, char *argv[])
                                        hybrid::ShiftedPreconditioner::P1AMGVcycle,
                                        hybrid::ShiftedPreconditioner::Diagonal})
       {
+         CheckScaledLoads(preconditioner);
          for (const int order : {1, 2, 3})
          {
             CheckCase(2, mfem::Element::QUADRILATERAL, order, preconditioner);

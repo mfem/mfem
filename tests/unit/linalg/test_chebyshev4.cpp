@@ -48,7 +48,7 @@ TEST_CASE("Fourth-kind smoother owns the effective diagonal", "[Chebyshev4Smooth
    Vector actual{4.0, 1.0, 1.0};
    SparseMatrix matrix(actual);
    const real_t nan = std::numeric_limits<real_t>::quiet_NaN();
-   Vector diagonal{4.0, 0.0, nan};
+   Vector diagonal{4.0_r, 0.0_r, nan};
    Array<int> essential({2, 1, 2});
    Smoother smoother(matrix, diagonal, essential, 1, 4.0_r/3, Smoother::FOURTH);
    diagonal = nan;
@@ -112,7 +112,7 @@ TEST_CASE("Fourth-kind smoother rejects invalid setup", "[Chebyshev4Smoother]")
 TEST_CASE("Fourth-kind absolute row bound", "[Chebyshev4Smoother]")
 {
    const real_t nan = std::numeric_limits<real_t>::quiet_NaN();
-   Vector diagonal{2.0, nan}, sums{5.0, nan};
+   Vector diagonal{2.0_r, nan}, sums{5.0_r, nan};
    Array<int> essential({1});
    const real_t bound = Smoother::MaxScaledAbsRowSum(sums, diagonal, essential);
    CHECK(bound >= 2.5);

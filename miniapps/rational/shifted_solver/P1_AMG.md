@@ -248,7 +248,8 @@ essential DOFs, `A` must already have the matching symmetric row/column
 elimination and unit essential diagonals. It borrows the fine
 space and matrix, which must remain unchanged/alive while in use. `Mult()`
 requires correctly sized nonaliasing vectors and overwrites the output from
-zero. `MultTranspose()` applies the same symmetric cycle. Recreate the object
+zero. It uses a two-level `mfem::Multigrid` V-cycle with one pre-smoothing
+and one transpose post-smoothing step. `MultTranspose()` applies the same symmetric cycle. Recreate the object
 after mesh/space topology changes; rebind with `SetOperator()` after replacing
 the matrix. It is not thread-safe.
 

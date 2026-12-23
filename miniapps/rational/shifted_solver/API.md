@@ -169,6 +169,10 @@ Galerkin coarse matrix; see [P1_AMG.md](P1_AMG.md).
 - `solve_seconds`: maximum elapsed time over ranks, including residual checking.
 
 A zero load produces a zero solution, zero iterations, and zero residuals.
+A nonzero load already within the absolute tolerance also returns the zero
+solution, with relative residual one. PCG solves a power-of-two scaled system
+to avoid overflow or underflow from squaring the load; the returned solution,
+absolute tolerance, and recomputed residual are in the original system's units.
 An exhausted iteration budget returns `converged = false`; callers must check
 it. Neither a small residual nor convergence certifies solution, rational,
 or covariance error.

@@ -93,6 +93,18 @@ inline void AssembleCholeskyMass(const FiniteElementSpace &space,
    });
 }
 
+inline void FactorCholeskyHost(Vector &factors, int dofs, int elements)
+{
+   if (!elements) { return; }
+   real_t *base = factors.HostReadWrite();
+   const int stride = factors.Size() / elements;
+   for (int element = 0; element < elements; ++element)
+   {
+      CholeskyFactors matrix(base + element * stride);
+      MFEM_VERIFY(matrix.Factor(dofs), "Cholesky failed for element " << element);
+   }
+}
+
 inline void FactorCholeskyMFEM(Vector &factors, int dofs, int elements)
 {
    if (elements == 0 || dofs == 0) { return; }

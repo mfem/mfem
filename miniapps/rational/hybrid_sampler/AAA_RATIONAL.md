@@ -155,7 +155,11 @@ hybrid::AAAOptions options;
 options.tolerance = 1.e-6;
 options.max_shifts = 64;
 const auto detailed = hybrid::ComputeAAARationalApproximation(0.75, 0.1, 100.0, options);
+const hybrid::DTQuadrature &quadrature = detailed.quadrature;
 ```
+
+The coefficients, sampled relative error, and analytic bound fields are in
+`detailed.quadrature`. Fit and conversion diagnostics remain on `detailed`.
 
 `beta` must be finite and in `(0, 1]`. Both interval endpoints must be finite,
 with `0 < lower_bound <= upper_bound`. All options are validated even for

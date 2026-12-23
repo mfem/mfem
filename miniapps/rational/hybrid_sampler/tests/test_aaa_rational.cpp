@@ -36,18 +36,18 @@ void Powers()
             hybrid::AAAOptions options;
             options.tolerance = tolerance;
             const auto rule = hybrid::ComputeAAARationalApproximation(beta, interval[0], interval[1], options);
-            Check(!rule.terms.empty() && rule.terms.size() <= static_cast<std::size_t>(options.max_shifts),
+            Check(!rule.quadrature.terms.empty() && rule.quadrature.terms.size() <= static_cast<std::size_t>(options.max_shifts),
                   "AAA shift limit violated");
-            Check(!rule.relative_error_bound_available && std::isnan(rule.relative_error_bound),
+            Check(!rule.quadrature.relative_error_bound_available && std::isnan(rule.quadrature.relative_error_bound),
                   "AAA incorrectly claims a certified error bound");
-            Check(std::isfinite(rule.sampled_relative_error) && rule.sampled_relative_error <= tolerance &&
+            Check(std::isfinite(rule.quadrature.sampled_relative_error) && rule.quadrature.sampled_relative_error <= tolerance &&
                   rule.sampled_barycentric_relative_error <= tolerance &&
                   rule.sampled_representation_error <= tolerance*0.5 && rule.validation_points > 7000,
                   "AAA validation diagnostics failed");
-            Check(rule.support_points == static_cast<int>(rule.terms.size()) && rule.terms[0].shift == 0.0,
+            Check(rule.support_points == static_cast<int>(rule.quadrature.terms.size()) && rule.quadrature.terms[0].shift == 0.0,
                   "AAA did not retain the zero-pole term from division by the argument");
             double previous = -1.0;
-            for (const auto &term : rule.terms)
+            for (const auto &term : rule.quadrature.terms)
             {
                Check(std::isfinite(term.shift) && term.shift >= 0 && term.shift > previous &&
                      std::isfinite(term.weight) && term.weight > 0, "AAA terms are not admissible");
@@ -59,7 +59,7 @@ void Powers()
                const double value = sample == 0 ? interval[0] : sample == 2000 ? interval[1] :
                   std::exp((1-fraction)*std::log(interval[0])+fraction*std::log(interval[1]));
                double inverse = 0.0, positive = 0.0;
-               for (const auto &term : rule.terms)
+               for (const auto &term : rule.quadrature.terms)
                {
                   inverse += term.weight/(value+term.shift);
                   positive += term.weight*(value/(value+term.shift));
@@ -79,31 +79,31 @@ void SpecialCases()
    hybrid::AAAOptions options;
    options.max_shifts = 1;
    const auto exact = hybrid::ComputeAAARationalApproximation(1.0, 0.1, 100.0, options);
-   Check(exact.terms.size() == 1 && exact.terms[0].shift == 0.0 && exact.terms[0].weight == 1.0 &&
-         exact.relative_error_bound_available && exact.relative_error_bound == 0.0, "Exact inverse failed");
+   Check(exact.quadrature.terms.size() == 1 && exact.quadrature.terms[0].shift == 0.0 && exact.quadrature.terms[0].weight == 1.0 &&
+         exact.quadrature.relative_error_bound_available && exact.quadrature.relative_error_bound == 0.0, "Exact inverse failed");
    for (double value : {1.e-200, 1.0, 3.0, 1.e200})
    {
       const auto singleton = hybrid::ComputeAAARationalApproximation(0.75, value, value, options);
-      Check(singleton.terms.size() == 1 && singleton.terms[0].shift == 0.0 &&
-            singleton.sampled_relative_error <= options.tolerance && singleton.validation_points == 1,
+      Check(singleton.quadrature.terms.size() == 1 && singleton.quadrature.terms[0].shift == 0.0 &&
+            singleton.quadrature.sampled_relative_error <= options.tolerance && singleton.validation_points == 1,
             "Singleton interval failed");
    }
    const auto narrow = hybrid::ComputeAAARationalApproximation(0.75, 1.0, std::nextafter(1.0, 2.0), options);
-   Check(narrow.terms.size() == 1, "Nearly singleton interval failed");
+   Check(narrow.quadrature.terms.size() == 1, "Nearly singleton interval failed");
    const auto near_one = hybrid::ComputeAAARationalApproximation(std::nextafter(1.0, 0.0), 0.1, 100.0, options);
-   Check(near_one.terms.size() == 1 && !near_one.relative_error_bound_available,
+   Check(near_one.quadrature.terms.size() == 1 && !near_one.quadrature.relative_error_bound_available,
          "Exponent near one was silently rounded to the exact inverse");
    Throws<std::runtime_error>([&] { hybrid::ComputeAAARationalApproximation(0.5, 0.1, 100.0, options); });
    options = {};
    const auto first = hybrid::ComputeAAARationalApproximation(0.5, 0.1, 100.0, options);
-   options.max_shifts = static_cast<int>(first.terms.size());
+   options.max_shifts = static_cast<int>(first.quadrature.terms.size());
    const auto repeated = hybrid::ComputeAAARationalApproximation(0.5, 0.1, 100.0, options);
-   Check(first.terms.size() == repeated.terms.size() &&
-         first.sampled_relative_error == repeated.sampled_relative_error, "Repeated AAA setup changed");
-   for (std::size_t index = 0; index < first.terms.size(); ++index)
+   Check(first.quadrature.terms.size() == repeated.quadrature.terms.size() &&
+         first.quadrature.sampled_relative_error == repeated.quadrature.sampled_relative_error, "Repeated AAA setup changed");
+   for (std::size_t index = 0; index < first.quadrature.terms.size(); ++index)
    {
-      Check(first.terms[index].shift == repeated.terms[index].shift &&
-            first.terms[index].weight == repeated.terms[index].weight, "AAA coefficients are not repeatable");
+      Check(first.quadrature.terms[index].shift == repeated.quadrature.terms[index].shift &&
+            first.quadrature.terms[index].weight == repeated.quadrature.terms[index].weight, "AAA coefficients are not repeatable");
    }
    --options.max_shifts;
    Throws<std::runtime_error>([&] { hybrid::ComputeAAARationalApproximation(0.5, 0.1, 100.0, options); });
@@ -120,7 +120,7 @@ void ScaledIntervals()
          {
             const long double value = scale*std::pow(1000.0L, sample/300.0L);
             long double approximation = 0.0L;
-            for (const auto &term : rule.terms)
+            for (const auto &term : rule.quadrature.terms)
             {
                Check(std::isfinite(term.shift) && term.shift >= 0 &&
                      std::isfinite(term.weight) && term.weight > 0, "Scaled AAA coefficients exceed range");
@@ -138,7 +138,7 @@ void ScaledIntervals()
       options.validation_samples = 37;
       const auto rule = hybrid::ComputeAAARationalApproximation(0.5, 1.0, 100.0, options);
       const int expected = options.sample_count+2+((1 << (refinements+1))-1)*options.validation_samples;
-      Check(rule.validation_points >= expected && rule.sampled_relative_error <= options.tolerance,
+      Check(rule.validation_points >= expected && rule.quadrature.sampled_relative_error <= options.tolerance,
             "Validation refinement settings were ignored");
    }
 }
@@ -153,7 +153,7 @@ long double DenseRelativeError(const hybrid::AAARationalApproximation &rule, dou
       const long double value = std::exp((1.0L-fraction)*std::log(static_cast<long double>(lower))+
                                         fraction*std::log(static_cast<long double>(upper)));
       long double approximation = 0.0L;
-      for (const auto &term : rule.terms) { approximation += term.weight/(value+term.shift); }
+      for (const auto &term : rule.quadrature.terms) { approximation += term.weight/(value+term.shift); }
       worst = std::max(worst, std::abs(approximation/std::pow(value, -static_cast<long double>(beta))-1.0L));
    }
    return worst;
@@ -176,35 +176,35 @@ void AdaptiveRefinement()
                options.adaptive_max_peaks*(options.adaptive_search_iterations+2), "Adaptive search budget violated");
          Check(rule.validation_points == options.sample_count+rule.added_training_points+2+
                options.validation_samples+rule.adaptive_validation_points, "Adaptive validation count is inconsistent");
-         Check(rule.sampled_relative_error <= options.tolerance &&
+         Check(rule.quadrature.sampled_relative_error <= options.tolerance &&
                rule.sampled_barycentric_relative_error <= options.tolerance &&
                rule.sampled_representation_error <= options.tolerance*0.5 &&
-               !rule.relative_error_bound_available && std::isnan(rule.relative_error_bound),
+               !rule.quadrature.relative_error_bound_available && std::isnan(rule.quadrature.relative_error_bound),
                "Adaptive diagnostics or error provenance is incorrect");
          double previous = -1.0;
-         for (const auto &term : rule.terms)
+         for (const auto &term : rule.quadrature.terms)
          {
             Check(std::isfinite(term.shift) && term.shift > previous &&
                   std::isfinite(term.weight) && term.weight > 0.0, "Adaptive coefficients are not admissible");
             previous = term.shift;
          }
-         Check(rule.terms.front().shift == 0.0 && rule.terms.size() <= static_cast<std::size_t>(options.max_shifts),
+         Check(rule.quadrature.terms.front().shift == 0.0 && rule.quadrature.terms.size() <= static_cast<std::size_t>(options.max_shifts),
                "Adaptive rule lost its zero pole or exceeded max_shifts");
          Check(DenseRelativeError(rule, beta, scale, 1.e4*scale) <= options.tolerance,
                "Adaptive rule failed independent dense validation");
       }
    }
    const auto adaptive = hybrid::ComputeAAARationalApproximation(0.5, 1.0, 1.e4, options);
-   Check(adaptive.terms.size() == fixed.terms.size() &&
-         adaptive.sampled_relative_error > fixed.sampled_relative_error,
+   Check(adaptive.quadrature.terms.size() == fixed.quadrature.terms.size() &&
+         adaptive.quadrature.sampled_relative_error > fixed.quadrature.sampled_relative_error,
          "Local searches did not improve the sparse-grid peak estimate");
-   for (std::size_t index = 0; index < fixed.terms.size(); ++index)
+   for (std::size_t index = 0; index < fixed.quadrature.terms.size(); ++index)
    {
-      Check(adaptive.terms[index].shift == fixed.terms[index].shift &&
-            adaptive.terms[index].weight == fixed.terms[index].weight,
+      Check(adaptive.quadrature.terms[index].shift == fixed.quadrature.terms[index].shift &&
+            adaptive.quadrature.terms[index].weight == fixed.quadrature.terms[index].weight,
             "Validation-only refinement changed an already acceptable fit");
    }
-   Check(adaptive.sampled_relative_error+1.e-12 >= DenseRelativeError(adaptive, 0.5, 1.0, 1.e4),
+   Check(adaptive.quadrature.sampled_relative_error+1.e-12 >= DenseRelativeError(adaptive, 0.5, 1.0, 1.e4),
          "Refined peak estimate missed the dense reference maximum");
    for (int refinements : {1, 2})
    {
@@ -232,18 +232,18 @@ void AdaptiveRefinement()
    options.validation_refinements = 0;
    options.tolerance = 1.e-5;
    const auto enriched = hybrid::ComputeAAARationalApproximation(0.1, 1.0, 1.e8, options);
-   Check(enriched.added_training_points >= 2 && enriched.terms.size() <= 16 &&
+   Check(enriched.added_training_points >= 2 && enriched.quadrature.terms.size() <= 16 &&
          DenseRelativeError(enriched, 0.1, 1.0, 1.e8) <= options.tolerance,
          "Adaptive refinement did not feed multiple failing peaks back into training");
    const auto repeated = hybrid::ComputeAAARationalApproximation(0.1, 1.0, 1.e8, options);
-   Check(enriched.sampled_relative_error == repeated.sampled_relative_error &&
+   Check(enriched.quadrature.sampled_relative_error == repeated.quadrature.sampled_relative_error &&
          enriched.validation_points == repeated.validation_points &&
          enriched.added_training_points == repeated.added_training_points &&
-         enriched.terms.size() == repeated.terms.size(), "Adaptive refinement is not repeatable");
-   for (std::size_t index = 0; index < enriched.terms.size(); ++index)
+         enriched.quadrature.terms.size() == repeated.quadrature.terms.size(), "Adaptive refinement is not repeatable");
+   for (std::size_t index = 0; index < enriched.quadrature.terms.size(); ++index)
    {
-      Check(enriched.terms[index].shift == repeated.terms[index].shift &&
-            enriched.terms[index].weight == repeated.terms[index].weight, "Adaptive coefficients are not repeatable");
+      Check(enriched.quadrature.terms[index].shift == repeated.quadrature.terms[index].shift &&
+            enriched.quadrature.terms[index].weight == repeated.quadrature.terms[index].weight, "Adaptive coefficients are not repeatable");
    }
    options.max_shifts = 15;
    options.validation_samples = 2;
@@ -253,7 +253,7 @@ void AdaptiveRefinement()
    options.adaptive_refinement = true;
    options.max_shifts = 1;
    const auto exact = hybrid::ComputeAAARationalApproximation(1.0, 0.1, 100.0, options);
-   Check(exact.relative_error_bound_available && exact.adaptive_validation_points == 0 &&
+   Check(exact.quadrature.relative_error_bound_available && exact.adaptive_validation_points == 0 &&
          exact.added_training_points == 0, "Adaptive mode changed the exact inverse path");
    const auto singleton = hybrid::ComputeAAARationalApproximation(0.75, 3.0, 3.0, options);
    Check(singleton.validation_points == 1 && singleton.adaptive_validation_points == 0 &&
@@ -262,7 +262,7 @@ void AdaptiveRefinement()
    {
       const auto narrow = hybrid::ComputeAAARationalApproximation(
          0.75, lower, std::nextafter(lower, std::numeric_limits<double>::infinity()), options);
-      Check(narrow.terms.size() == 1 && narrow.sampled_relative_error <= options.tolerance,
+      Check(narrow.quadrature.terms.size() == 1 && narrow.quadrature.sampled_relative_error <= options.tolerance,
             "Adaptive peak search failed on adjacent floating-point endpoints");
    }
 }
@@ -279,32 +279,32 @@ void TightToleranceResidues()
       {
          options.adaptive_refinement = adaptive;
          const auto rule = hybrid::ComputeAAARationalApproximation(0.1, 1.0, 1.e8, options);
-         Check(rule.residues_refitted && rule.terms.size() <= static_cast<std::size_t>(options.max_shifts),
+         Check(rule.residues_refitted && rule.quadrature.terms.size() <= static_cast<std::size_t>(options.max_shifts),
                "Tight wide-interval fit did not reconstruct residues within the shift cap");
-         Check(rule.sampled_relative_error <= options.tolerance &&
+         Check(rule.quadrature.sampled_relative_error <= options.tolerance &&
                rule.sampled_barycentric_relative_error <= options.tolerance &&
                rule.sampled_representation_error <= options.tolerance*0.5 &&
-               !rule.relative_error_bound_available && std::isnan(rule.relative_error_bound),
+               !rule.quadrature.relative_error_bound_available && std::isnan(rule.quadrature.relative_error_bound),
                "Residue reconstruction bypassed accuracy or provenance checks");
          Check(DenseRelativeError(rule, 0.1, 1.0, 1.e8) <= options.tolerance,
                "Reconstructed residues failed dense verification at 1e-10");
          double previous = -1.0;
-         for (const auto &term : rule.terms)
+         for (const auto &term : rule.quadrature.terms)
          {
             Check(std::isfinite(term.shift) && term.shift > previous &&
                   std::isfinite(term.weight) && term.weight > 0.0,
                   "Residue reconstruction returned inadmissible coefficients");
             previous = term.shift;
          }
-         Check(rule.terms.front().shift == 0.0, "Residue reconstruction lost the zero pole");
-         if (!adaptive) { fixed_terms = rule.terms; }
+         Check(rule.quadrature.terms.front().shift == 0.0, "Residue reconstruction lost the zero pole");
+         if (!adaptive) { fixed_terms = rule.quadrature.terms; }
          else
          {
-            Check(rule.terms.size() == fixed_terms.size(), "Validation mode changed the reconstructed term count");
+            Check(rule.quadrature.terms.size() == fixed_terms.size(), "Validation mode changed the reconstructed term count");
             for (std::size_t index = 0; index < fixed_terms.size(); ++index)
             {
-               Check(rule.terms[index].shift == fixed_terms[index].shift &&
-                     rule.terms[index].weight == fixed_terms[index].weight,
+               Check(rule.quadrature.terms[index].shift == fixed_terms[index].shift &&
+                     rule.quadrature.terms[index].weight == fixed_terms[index].weight,
                      "Validation-only refinement changed reconstructed residues");
             }
          }

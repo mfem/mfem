@@ -172,8 +172,9 @@ AAARationalApproximation PartialFractions(const Barycentric &fit, double beta, d
 {
    AAARationalApproximation result;
    result.support_points = static_cast<int>(fit.nodes.size());
+   auto &terms = result.quadrature.terms;
    const long double weight_scale = std::pow(static_cast<long double>(scale), 1.0L-beta);
-   result.terms.push_back({0.0, PositiveDouble(weight_scale*fit.Evaluate(0.0L), "zero-pole residue")});
+   terms.push_back({0.0, PositiveDouble(weight_scale*fit.Evaluate(0.0L), "zero-pole residue")});
    for (long double pole : Poles(fit))
    {
       long double numerator = 0.0L, derivative = 0.0L;
@@ -185,14 +186,14 @@ AAARationalApproximation PartialFractions(const Barycentric &fit, double beta, d
          derivative -= quotient/difference;
       }
       const long double residue = numerator/(pole*derivative);
-      result.terms.push_back({PositiveDouble(-static_cast<long double>(scale)*pole, "shift"),
-                             PositiveDouble(weight_scale*residue, "residue")});
+      terms.push_back({PositiveDouble(-static_cast<long double>(scale)*pole, "shift"),
+                       PositiveDouble(weight_scale*residue, "residue")});
    }
-   std::sort(result.terms.begin(), result.terms.end(),
+   std::sort(terms.begin(), terms.end(),
       [](const AAARationalTerm &left, const AAARationalTerm &right) { return left.shift < right.shift; });
-   for (std::size_t index = 1; index < result.terms.size(); ++index)
+   for (std::size_t index = 1; index < terms.size(); ++index)
    {
-      if (result.terms[index].shift <= result.terms[index-1].shift)
+      if (terms[index].shift <= terms[index-1].shift)
       {
          throw std::runtime_error("AAA: coincident partial-fraction poles.");
       }
@@ -204,7 +205,7 @@ AAARationalApproximation RefitResidues(const AAARationalApproximation &rule, con
                                       double beta, double scale, const std::vector<double> &points)
 {
    const int rows = static_cast<int>(points.size());
-   const int columns = static_cast<int>(rule.terms.size());
+   const int columns = static_cast<int>(rule.quadrature.terms.size());
    if (rows < columns) { throw std::runtime_error("AAA: insufficient samples for residue reconstruction."); }
    std::vector<double> matrix(static_cast<std::size_t>(rows)*columns), target(rows), singular(columns);
    std::vector<long double> powers(rows), column_scale(columns);
@@ -216,7 +217,7 @@ AAARationalApproximation RefitResidues(const AAARationalApproximation &rule, con
    }
    for (int column = 0; column < columns; ++column)
    {
-      const long double shift = static_cast<long double>(rule.terms[column].shift)/scale;
+      const long double shift = static_cast<long double>(rule.quadrature.terms[column].shift)/scale;
       for (int row = 0; row < rows; ++row)
       {
          column_scale[column] = std::max(column_scale[column], powers[row]/(points[row]+shift));
@@ -239,14 +240,14 @@ AAARationalApproximation RefitResidues(const AAARationalApproximation &rule, con
       throw std::runtime_error("AAA: residue reconstruction SVD failed or is rank deficient.");
    }
    AAARationalApproximation refined;
-   refined.terms = rule.terms;
+   refined.quadrature.terms = rule.quadrature.terms;
    refined.support_points = rule.support_points;
    refined.added_training_points = rule.added_training_points;
    refined.residues_refitted = true;
    const long double weight_scale = std::pow(static_cast<long double>(scale), 1.0L-beta);
    for (int column = 0; column < columns; ++column)
    {
-      refined.terms[column].weight = PositiveDouble(
+      refined.quadrature.terms[column].weight = PositiveDouble(
          weight_scale*target[column]/column_scale[column], "reconstructed residue");
    }
    return refined;
@@ -319,13 +320,14 @@ std::vector<double> Validate(AAARationalApproximation &rule, const Barycentric &
       const long double barycentric = std::pow(static_cast<long double>(scale), 1.0L-beta)*
                                      fit.Evaluate(normalized)/value;
       long double partial = 0.0L;
-      for (const auto &term : rule.terms) { partial += term.weight/(value+term.shift); }
+      for (const auto &term : rule.quadrature.terms) { partial += term.weight/(value+term.shift); }
       const long double partial_error = RelativeError(partial, reference);
       const long double barycentric_error = RelativeError(barycentric, reference);
       const long double difference = std::abs((partial-barycentric)/reference);
       const long double representation_error = std::isfinite(difference) ? difference :
          std::numeric_limits<long double>::infinity();
-      rule.sampled_relative_error = std::max(rule.sampled_relative_error, static_cast<double>(partial_error));
+      rule.quadrature.sampled_relative_error = std::max(
+         rule.quadrature.sampled_relative_error, static_cast<double>(partial_error));
       rule.sampled_barycentric_relative_error = std::max(
          rule.sampled_barycentric_relative_error, static_cast<double>(barycentric_error));
       rule.sampled_representation_error = std::max(rule.sampled_representation_error,
@@ -433,21 +435,21 @@ AAARationalApproximation ComputeAAARationalApproximation(
    if (beta == 1.0)
    {
       AAARationalApproximation result;
-      result.terms.push_back({});
-      result.relative_error_bound_available = true;
-      result.relative_error_bound = 0.0;
+      result.quadrature.terms.push_back({});
+      result.quadrature.relative_error_bound_available = true;
+      result.quadrature.relative_error_bound = 0.0;
       return result;
    }
    if (lower_bound == upper_bound)
    {
       AAARationalApproximation result;
-      result.terms.push_back({0.0, PositiveDouble(
+      result.quadrature.terms.push_back({0.0, PositiveDouble(
          std::pow(static_cast<long double>(lower_bound), 1.0L-beta), "singleton coefficient")});
-      result.sampled_relative_error = static_cast<double>(RelativeError(
-         static_cast<long double>(result.terms[0].weight)/lower_bound,
+      result.quadrature.sampled_relative_error = static_cast<double>(RelativeError(
+         static_cast<long double>(result.quadrature.terms[0].weight)/lower_bound,
          std::pow(static_cast<long double>(lower_bound), -static_cast<long double>(beta))));
       result.validation_points = 1;
-      if (result.sampled_relative_error > options.tolerance)
+      if (result.quadrature.sampled_relative_error > options.tolerance)
       {
          throw std::runtime_error("AAA: singleton coefficient cannot meet tolerance in double precision.");
       }
@@ -507,7 +509,7 @@ AAARationalApproximation ComputeAAARationalApproximation(
             refinement_points = Validate(refined, fit, beta, lower_bound, upper_bound, scale, options, points);
             result = std::move(refined);
          }
-         if (result.sampled_relative_error <= options.tolerance &&
+         if (result.quadrature.sampled_relative_error <= options.tolerance &&
              result.sampled_barycentric_relative_error <= options.tolerance &&
              result.sampled_representation_error <= options.tolerance*0.5)
          {
@@ -545,13 +547,7 @@ AAAQuadrature ComputeAAAQuadrature(double beta, double lower_bound, double upper
       throw std::runtime_error("AAA: automatic sampling budget exceeds the supported integer range.");
    }
    options.sample_count = static_cast<int>(sample_count);
-   auto approximation = ComputeAAARationalApproximation(beta, lower_bound, upper_bound, options);
-   AAAQuadrature quadrature;
-   quadrature.terms = std::move(approximation.terms);
-   quadrature.relative_error_bound = approximation.relative_error_bound;
-   quadrature.relative_error_bound_available = approximation.relative_error_bound_available;
-   quadrature.sampled_relative_error = approximation.sampled_relative_error;
-   return quadrature;
+   return ComputeAAARationalApproximation(beta, lower_bound, upper_bound, options).quadrature;
 }
 
 }

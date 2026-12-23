@@ -49,13 +49,8 @@ void internal::FillGaussianVector(std::uint64_t seed, std::uint32_t stream_id,
    });
 }
 
-QuadratureGaussianSampler::QuadratureGaussianSampler(
-   std::uint64_t seed_, std::uint32_t stream_id_)
-   : seed(seed_), stream_id(stream_id_)
-{ }
-
-void QuadratureGaussianSampler::Generate(
-   std::uint64_t sample_id, QuadratureFunction &normal_q) const
+void FillGaussian(QuadratureFunction &normal_q, std::uint64_t seed,
+                  std::uint32_t stream_id, std::uint64_t sample_id)
 {
    const QuadratureSpaceBase *space = normal_q.GetSpace();
    MFEM_VERIFY(space && normal_q.GetVDim() > 0,

@@ -96,6 +96,8 @@ if (MFEM_ENABLE_TESTING)
   set_tests_properties(white_noise_bench_quad_h1_v1_cpu_p2_legacy PROPERTIES
     PASS_REGULAR_EXPRESSION ",legacy,[-+0-9.,eE]*,512,,[-+0-9.eE]+,[-+0-9.eE]+,,")
   add_white_noise_smoke(tri h1 2 nodes 10 cpu chol-mfem)
+  add_white_noise_smoke(hex h1 1 nodes 4 cpu fused)
+  add_white_noise_smoke(hex l2 2 vdim 6 cpu fused)
   if (MFEM_USE_HIP)
     add_white_noise_smoke(hex h1 1 nodes 1 hip fused)
     add_white_noise_smoke(hex l2 2 vdim 6 hip fused)

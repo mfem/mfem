@@ -43,7 +43,7 @@ public:
 private:
    void VerifySpace() const;
    void VerifySetup() const;
-   void BuildSolvers();
+   void BuildSolvers(const mfem::HypreParMatrix &fine_matrix);
 
    mfem::ParFiniteElementSpace &fine_space_;
    int chebyshev_degree_;
@@ -53,9 +53,8 @@ private:
    mfem::ParFiniteElementSpace coarse_space_;
    std::unique_ptr<mfem::PRefinementTransferOperator> transfer_;
    std::unique_ptr<mfem::HypreParMatrix> constrained_prolongation_;
-   const mfem::HypreParMatrix *unconstrained_prolongation_ = nullptr;
-   const mfem::HypreParMatrix *prolongation_ = nullptr;
-   const mfem::HypreParMatrix *fine_matrix_ = nullptr;
+   mfem::HypreParMatrix *unconstrained_prolongation_ = nullptr;
+   mfem::HypreParMatrix *prolongation_ = nullptr;
    std::unique_ptr<mfem::HypreParMatrix> coarse_matrix_;
    std::unique_ptr<detail::AffineShiftedMatrix> coarse_family_;
    mfem::Vector diagonal_;
@@ -65,10 +64,7 @@ private:
    mfem::real_t eigenvalue_upper_bound_ = 0.0;
    std::unique_ptr<mfem::OperatorChebyshevSmoother> smoother_;
    std::unique_ptr<mfem::HypreBoomerAMG> coarse_solver_;
-   mutable mfem::Vector residual_;
-   mutable mfem::Vector correction_;
-   mutable mfem::Vector coarse_load_;
-   mutable mfem::Vector coarse_solution_;
+   std::unique_ptr<mfem::Multigrid> cycle_;
 };
 
 }

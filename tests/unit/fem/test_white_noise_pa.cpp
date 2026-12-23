@@ -185,8 +185,7 @@ TEST_CASE("Fused hex matches staged element loads", "[WhiteNoisePA][GPU]")
    FiniteElementSpace space(&mesh, &collection, components);
    QuadratureSpace quadrature(mesh, NoiseRule(Geometry::CUBE, 2 * order));
    QuadratureFunction normals(quadrature, components);
-   QuadratureGaussianSampler sampler(175);
-   sampler.Generate(17, normals);
+   FillGaussian(normals, 175, 0, 17);
    QuadratureWhiteNoiseLFIntegrator staged(space, normals);
    QuadratureWhiteNoiseLFIntegrator fused(space, normals,
          QuadratureWhiteNoiseLFIntegrator::TensorKernel::FusedHex);
@@ -236,30 +235,29 @@ TEST_CASE("Quadrature Gaussian replay and odd lengths", "[WhiteNoisePA][GPU]")
    REQUIRE(normal_q.Size() == 3);
    const std::uint64_t seed = (std::uint64_t(1) << 40) + 73;
    const std::uint64_t sample_id = (std::uint64_t(1) << 42) + 9;
-   QuadratureGaussianSampler sampler(seed, 7);
-   sampler.Generate(sample_id, normal_q);
+   FillGaussian(normal_q, seed, 7, sample_id);
    Vector saved(normal_q);
-   sampler.Generate(sample_id + 1, normal_q);
+   FillGaussian(normal_q, seed, 7, sample_id + 1);
    Vector difference(normal_q);
    difference -= saved;
    REQUIRE(difference.Normlinf() > 0.0);
-   sampler.Generate(sample_id, normal_q);
+   FillGaussian(normal_q, seed, 7, sample_id);
    difference = normal_q;
    difference -= saved;
    REQUIRE(difference.Normlinf() == 0.0);
-   sampler.Generate(std::uint32_t(sample_id), normal_q);
+   FillGaussian(normal_q, seed, 7, std::uint32_t(sample_id));
    difference = normal_q;
    difference -= saved;
    REQUIRE(difference.Normlinf() > 0.0);
-   QuadratureGaussianSampler(std::uint32_t(seed), 7).Generate(sample_id, normal_q);
+   FillGaussian(normal_q, std::uint32_t(seed), 7, sample_id);
    difference = normal_q;
    difference -= saved;
    REQUIRE(difference.Normlinf() > 0.0);
-   QuadratureGaussianSampler(seed, 8).Generate(sample_id, normal_q);
+   FillGaussian(normal_q, seed, 8, sample_id);
    difference = normal_q;
    difference -= saved;
    REQUIRE(difference.Normlinf() > 0.0);
-   QuadratureGaussianSampler(seed + 1, 7).Generate(sample_id, normal_q);
+   FillGaussian(normal_q, seed + 1, 7, sample_id);
    difference = normal_q;
    difference -= saved;
    REQUIRE(difference.Normlinf() > 0.0);
@@ -284,7 +282,6 @@ TEST_CASE("White-noise fast and ordinary assembly", "[WhiteNoisePA][GPU]")
    FiniteElementSpace space(&mesh, collection.get(), components, ordering);
    QuadratureSpace qspace(mesh, NoiseRule(geometry, 2 * order));
    QuadratureFunction normal_q(qspace, components);
-   QuadratureGaussianSampler sampler(731, 0);
    LinearForm fast(&space), ordinary(&space), reference(&space);
    fast.AddDomainIntegrator(
       new QuadratureWhiteNoiseLFIntegrator(space, normal_q));
@@ -296,7 +293,7 @@ TEST_CASE("White-noise fast and ordinary assembly", "[WhiteNoisePA][GPU]")
    ordinary.UseFastAssembly(false);
    for (std::uint64_t sample_id = 0; sample_id < 3; ++sample_id)
    {
-      sampler.Generate(sample_id, normal_q);
+      FillGaussian(normal_q, 731, 0, sample_id);
       ordinary_noise->UseBasisCache(sample_id != 1);
       fast.Assemble();
       ordinary.Assemble();
@@ -348,7 +345,7 @@ TEST_CASE("White-noise curved geometry and refreshed weights",
    const IntegrationRule &rule = NoiseRule(geometry, 6);
    QuadratureSpace qspace(mesh, rule);
    QuadratureFunction normal_q(qspace, 2);
-   QuadratureGaussianSampler(129).Generate(4, normal_q);
+   FillGaussian(normal_q, 129, 0, 4);
    LinearForm existing(&space);
    auto *noise = new QuadratureWhiteNoiseLFIntegrator(space, normal_q);
    noise->UseBasisCache(use_basis_cache);
@@ -414,7 +411,7 @@ TEST_CASE("White-noise simplex rules larger than a thread block",
    FiniteElementSpace space(&mesh, &collection);
    QuadratureSpace qspace(mesh, NoiseRule(geometry, 20));
    QuadratureFunction normals(qspace);
-   QuadratureGaussianSampler(731).Generate(0, normals);
+   FillGaussian(normals, 731, 0, 0);
    LinearForm reference(&space);
    reference.AddDomainIntegrator(new NoiseReferenceIntegrator(qspace, normals));
    reference.Assemble();
@@ -439,7 +436,7 @@ TEST_CASE("White-noise combines with deterministic tensor loads",
    const IntegrationRule &rule = NoiseRule(geometry, 4);
    QuadratureSpace qspace(mesh, rule);
    QuadratureFunction normal_q(qspace, 3);
-   QuadratureGaussianSampler(93).Generate(11, normal_q);
+   FillGaussian(normal_q, 93, 0, 11);
    Vector constant(3);
    constant = 2.0;
    VectorConstantCoefficient coefficient(constant);
@@ -561,7 +558,6 @@ TEST_CASE("White-noise projected Gaussian moments",
    FiniteElementSpace space(&mesh, &collection, 2, Ordering::byVDIM);
    QuadratureSpace qspace(mesh, NoiseRule(Geometry::SQUARE, 2));
    QuadratureFunction normal_q(qspace, 2);
-   QuadratureGaussianSampler sampler(923);
    LinearForm rhs(&space);
    rhs.AddDomainIntegrator(
       new QuadratureWhiteNoiseLFIntegrator(space, normal_q));
@@ -572,7 +568,7 @@ TEST_CASE("White-noise projected Gaussian moments",
    double cross = 0.0;
    for (int sample = 0; sample < samples; ++sample)
    {
-      sampler.Generate(sample, normal_q);
+      FillGaussian(normal_q, 923, 0, sample);
       rhs.Assemble();
       const real_t *values = rhs.HostRead();
       double projection[2] = {0.0, 0.0};
@@ -711,7 +707,7 @@ TEST_CASE("Parallel white-noise covariance action and replay",
    const IntegrationRule &rule = NoiseRule(geometry, 2);
    QuadratureSpace qspace(mesh, rule);
    QuadratureFunction normal_q(qspace, 2);
-   QuadratureGaussianSampler sampler(918, std::uint32_t(space.GetMyRank()));
+   const std::uint32_t stream = space.GetMyRank();
    ParLinearForm fast(&space), ordinary(&space);
    fast.AddDomainIntegrator(
       new QuadratureWhiteNoiseLFIntegrator(space, normal_q));
@@ -720,7 +716,7 @@ TEST_CASE("Parallel white-noise covariance action and replay",
    ordinary.AddDomainIntegrator(ordinary_noise);
    REQUIRE(NoiseAllRanks(fast.SupportsDevice()));
    fast.UseFastAssembly(true);
-   sampler.Generate(3, normal_q);
+   FillGaussian(normal_q, 918, stream, 3);
    fast.Assemble();
    Vector initial(space.GetTrueVSize()), sample(space.GetTrueVSize());
    fast.ParallelAssemble(initial);
@@ -728,8 +724,8 @@ TEST_CASE("Parallel white-noise covariance action and replay",
    ordinary.ParallelAssemble(sample);
    sample -= initial;
    REQUIRE(NoiseAllRanks(sample.Normlinf() <= noise_tolerance));
-   sampler.Generate(4, normal_q);
-   sampler.Generate(3, normal_q);
+   FillGaussian(normal_q, 918, stream, 4);
+   FillGaussian(normal_q, 918, stream, 3);
    fast.Assemble();
    fast.ParallelAssemble(sample);
    sample -= initial;
@@ -799,8 +795,8 @@ TEST_CASE("Parallel white-noise empty ranks", "[WhiteNoisePA][Parallel][GPU]")
    REQUIRE(NoiseAllRanks(rule.GetOrder() == expected_rule.GetOrder()));
    QuadratureSpace qspace(mesh, rule);
    QuadratureFunction normal_q(qspace, components);
-   QuadratureGaussianSampler sampler(71, std::uint32_t(space.GetMyRank()));
-   sampler.Generate(0, normal_q);
+   const std::uint32_t stream = space.GetMyRank();
+   FillGaussian(normal_q, 71, stream, 0);
    REQUIRE(NoiseAllRanks(mesh.GetNodes() == nullptr));
    ParLinearForm rhs(&space);
    auto *noise = new QuadratureWhiteNoiseLFIntegrator(space, normal_q);
@@ -830,8 +826,8 @@ TEST_CASE("Parallel white-noise empty ranks", "[WhiteNoisePA][Parallel][GPU]")
    true_rhs -= true_reference;
    REQUIRE(NoiseAllRanks(true_rhs.Normlinf() <= noise_tolerance));
 
-   sampler.Generate(1, normal_q);
-   sampler.Generate(0, normal_q);
+   FillGaussian(normal_q, 71, stream, 1);
+   FillGaussian(normal_q, 71, stream, 0);
    rhs.Assemble();
    rhs.ParallelAssemble(true_rhs);
    true_rhs -= true_reference;

@@ -258,8 +258,7 @@ int main(int argc, char *argv[])
    {
       noise_space.reset(new QuadratureSpace(pmesh, ex1::WhiteNoiseRule(fespace)));
       normal_q.reset(new QuadratureFunction(*noise_space));
-      QuadratureGaussianSampler sampler(noise_seed, myid);
-      sampler.Generate(0, *normal_q);
+      FillGaussian(*normal_q, noise_seed, myid, 0);
       b.AddDomainIntegrator(new QuadratureWhiteNoiseLFIntegrator(fespace,
                                                                *normal_q));
       b.UseFastAssembly(fast_rhs);

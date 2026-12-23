@@ -149,6 +149,7 @@ endif
 
 all: $(MINIAPPS)
 
+white_noise_bench: MFEM_INCFLAGS += -I$(MFEM_DIR)
 white_noise_bench: $(SRC)white_noise_cholesky_kernels.hpp \
    $(SRC)white_noise_cholesky_native.hpp $(SRC)../../fem/qfunction_random.hpp
 ifeq ($(MFEM_USE_CUDA),YES)

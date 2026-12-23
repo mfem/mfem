@@ -79,10 +79,14 @@ void DefaultsAndLimits()
       hybrid::AAAOptions options;
       options.max_shifts = max_shifts;
       options.sample_count = 2*max_shifts+1;
-      const auto advanced = hybrid::ComputeAAARationalApproximation(0.75, 0.1, 100.0, options);
+      const auto advanced = hybrid::ComputeAAARationalApproximation(
+                               0.75, 0.1, 100.0, options).quadrature;
       const auto quadrature = hybrid::ComputeAAAQuadrature(0.75, 0.1, 100.0, options.tolerance, max_shifts);
       Check(quadrature.terms.size() == advanced.terms.size() &&
             quadrature.sampled_relative_error == advanced.sampled_relative_error, "Sampling budget was not adapted");
+      Check(!quadrature.relative_error_bound_available && !advanced.relative_error_bound_available &&
+            std::isnan(quadrature.relative_error_bound) && std::isnan(advanced.relative_error_bound),
+            "Published quadrature and detailed fit disagree on the absence of a bound");
       for (std::size_t index = 0; index < advanced.terms.size(); ++index)
       {
          Check(quadrature.terms[index].shift == advanced.terms[index].shift &&

@@ -32,32 +32,46 @@ mfem::real_t GlobalNorm(MPI_Comm communicator, const mfem::Vector &vector)
    return std::sqrt(mfem::InnerProduct(communicator, vector, vector));
 }
 
+mfem::real_t Normalize(MPI_Comm comm, mfem::Vector &vector)
+{
+   const mfem::real_t maximum = mfem::ParNormlp(vector, mfem::infinity(), comm);
+   if (maximum == 0.0 || !std::isfinite(maximum)) { return 1.0; }
+   const mfem::real_t scale = std::max(std::numeric_limits<mfem::real_t>::min(),
+                                       std::scalbn(1.0, std::ilogb(maximum)));
+   if (scale != 1.0) { vector /= scale; }
+   return scale;
+}
+
+}
+
+namespace detail
+{
+
 class EuclideanResidualController : public mfem::IterativeSolverController
 {
 public:
-   EuclideanResidualController(MPI_Comm communicator,
-                                const ShiftedSolverOptions &options)
-      : communicator_(communicator), relative_tolerance_(options.relative_tolerance),
-        absolute_tolerance_(options.absolute_tolerance) { }
+   explicit EuclideanResidualController(MPI_Comm communicator)
+      : communicator_(communicator) { }
 
-   void MonitorResidual(int iteration, mfem::real_t,
+   void SetThreshold(mfem::real_t threshold) { threshold_ = threshold; }
+
+   void MonitorResidual(int, mfem::real_t,
                          const mfem::Vector &residual, bool final) override
    {
       if (final) { return; }
       const mfem::real_t norm = GlobalNorm(communicator_, residual);
-      if (iteration == 0)
-      {
-         threshold_ = std::max(absolute_tolerance_, relative_tolerance_ * norm);
-      }
       converged = std::isfinite(norm) && norm <= threshold_;
    }
 
 private:
    MPI_Comm communicator_;
-   mfem::real_t relative_tolerance_;
-   mfem::real_t absolute_tolerance_;
    mfem::real_t threshold_ = 0.0;
 };
+
+}
+
+namespace
+{
 
 void VerifyDevice()
 {
@@ -141,25 +155,6 @@ private:
    mfem::MatrixCoefficient &coefficient_;
 };
 
-class CheckedScalarDiffusionCoefficient : public mfem::Coefficient
-{
-public:
-   explicit CheckedScalarDiffusionCoefficient(mfem::Coefficient &coefficient)
-      : coefficient_(coefficient) { }
-
-   mfem::real_t Eval(mfem::ElementTransformation &transformation,
-                     const mfem::IntegrationPoint &point) override
-   {
-      const mfem::real_t value = coefficient_.Eval(transformation, point);
-      MFEM_VERIFY(std::isfinite(value) && value > 0.0,
-                  "Scalar diffusion coefficient must be finite and positive.");
-      return value;
-   }
-
-private:
-   mfem::Coefficient &coefficient_;
-};
-
 }
 
 LegacyShiftedSolver::~LegacyShiftedSolver() = default;
@@ -207,7 +202,7 @@ void LegacyShiftedSolver::Initialize()
               "Chebyshev degree must be between 1 and 5.");
    }
    residual_.UseDevice(true);
-   constrained_load_.UseDevice(true);
+   normalized_load_.UseDevice(true);
 }
 
 void LegacyShiftedSolver::SetEssentialTrueDofs(
@@ -291,7 +286,7 @@ void LegacyShiftedSolver::Assemble()
    const double start = MPI_Wtime();
 
    std::unique_ptr<CheckedDiffusionCoefficient> checked_matrix;
-   std::unique_ptr<CheckedScalarDiffusionCoefficient> checked_scalar;
+   std::unique_ptr<mfem::TransformedCoefficient> checked_scalar;
    mfem::ParBilinearForm stiffness_form(&space_);
    mfem::ParBilinearForm mass_form(&space_);
    stiffness_form.SetAssemblyLevel(mfem::AssemblyLevel::LEGACY);
@@ -305,8 +300,14 @@ void LegacyShiftedSolver::Assemble()
    }
    else
    {
-      checked_scalar =
-         std::make_unique<CheckedScalarDiffusionCoefficient>(*scalar_diffusion_);
+      checked_scalar = std::make_unique<mfem::TransformedCoefficient>(
+         scalar_diffusion_, [](mfem::real_t value)
+      {
+         MFEM_VERIFY(std::isfinite(value) && value > 0.0,
+                     "Scalar diffusion coefficient must be finite and positive.");
+         return value;
+      });
+      checked_scalar->SetTime(scalar_diffusion_->GetTime());
       stiffness_form.AddDomainIntegrator(
          new mfem::DiffusionIntegrator(*checked_scalar));
    }
@@ -354,8 +355,8 @@ void LegacyShiftedSolver::SetShift(mfem::real_t shift)
          *system_, reaction_ + shift, affine_system_->Diagonal(),
          affine_system_->ScaledRowSumBound());
       p1_solver_ = std::make_unique<mfem::CGSolver>(space_.GetComm());
-      residual_controller_ = std::make_unique<EuclideanResidualController>(
-         space_.GetComm(), options_);
+      residual_controller_ = std::make_unique<detail::EuclideanResidualController>(
+         space_.GetComm());
       p1_solver_->SetController(*residual_controller_);
       p1_solver_->SetRelTol(0.0);
       p1_solver_->SetAbsTol(0.0);
@@ -379,7 +380,6 @@ void LegacyShiftedSolver::SetShift(mfem::real_t shift)
       }
       solver_ = std::make_unique<mfem::HyprePCG>(*system_);
       solver_->SetTol(options_.relative_tolerance);
-      solver_->SetAbsTol(options_.absolute_tolerance);
       solver_->SetMaxIter(options_.maximum_iterations);
       solver_->SetPrintLevel(options_.print_level);
       solver_->SetLogging(1);
@@ -423,26 +423,35 @@ ShiftedSolveInfo LegacyShiftedSolver::Solve(
    true_solution.SetSize(space_.GetTrueVSize());
    true_solution.UseDevice(true);
    true_solution = 0.0;
+   normalized_load_ = true_load;
    if (has_essential_dofs_)
    {
-      constrained_load_.SetSize(true_load.Size());
-      constrained_load_ = true_load;
-      constrained_load_.SetSubVector(essential_true_dofs_, 0.0);
+      normalized_load_.SetSubVector(essential_true_dofs_, 0.0);
    }
-   const mfem::Vector &solve_load = has_essential_dofs_ ?
-                                   constrained_load_ : true_load;
-   const mfem::real_t load_norm = GlobalNorm(space_.GetComm(), solve_load);
+   const MPI_Comm comm = space_.GetComm();
+   const mfem::real_t load_scale = Normalize(comm, normalized_load_);
+   const mfem::real_t normalized_norm = GlobalNorm(comm, normalized_load_);
+   const mfem::real_t load_norm = load_scale * normalized_norm;
    MFEM_VERIFY(std::isfinite(load_norm), "Load norm must be finite.");
-   if (load_norm != 0.0)
+   if (load_norm <= options_.absolute_tolerance)
    {
+      info.absolute_residual = load_norm;
+      info.relative_residual = load_norm > 0.0 ? 1.0 : 0.0;
+   }
+   else
+   {
+      const mfem::real_t absolute_tolerance = options_.absolute_tolerance / load_scale;
       if (p1_solver_)
       {
-         p1_solver_->Mult(solve_load, true_solution);
+         residual_controller_->SetThreshold(std::max(absolute_tolerance,
+                                            options_.relative_tolerance * normalized_norm));
+         p1_solver_->Mult(normalized_load_, true_solution);
          info.iterations = p1_solver_->GetNumIterations();
       }
       else
       {
-         solver_->Mult(solve_load, true_solution);
+         solver_->SetAbsTol(absolute_tolerance);
+         solver_->Mult(normalized_load_, true_solution);
          solver_->GetNumIterations(info.iterations);
       }
       const HYPRE_Int hypre_error = HYPRE_GetError();
@@ -453,15 +462,17 @@ ShiftedSolveInfo LegacyShiftedSolver::Solve(
          HYPRE_ClearError(HYPRE_ERROR_CONV);
       }
       true_solution.SetSubVector(essential_true_dofs_, 0.0);
+      true_solution *= load_scale;
       system_->Mult(true_solution, residual_);
-      residual_ -= solve_load;
-      info.absolute_residual = GlobalNorm(space_.GetComm(), residual_);
+      residual_ -= true_load;
+      if (has_essential_dofs_) { residual_.SetSubVector(essential_true_dofs_, 0.0); }
+      const mfem::real_t residual_scale = Normalize(comm, residual_);
+      info.absolute_residual = residual_scale * GlobalNorm(comm, residual_);
       info.relative_residual = info.absolute_residual / load_norm;
    }
    info.converged = std::isfinite(info.absolute_residual) &&
-                    info.absolute_residual <=
-                    std::max(options_.absolute_tolerance,
-                             options_.relative_tolerance * load_norm);
+                    (info.absolute_residual <= options_.absolute_tolerance ||
+                     info.relative_residual <= options_.relative_tolerance);
    info.solve_seconds = MaximumSeconds(space_.GetComm(), start);
    return info;
 }

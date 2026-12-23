@@ -8,6 +8,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace
 {
@@ -46,16 +47,6 @@ long double DenseError(const std::vector<hybrid::DTQuadratureTerm> &terms,
    return maximum;
 }
 
-std::array<int, 4> WorkCounts(const hybrid::DTQuadrature &)
-{
-   return {0, 0, 0, 0};
-}
-
-std::array<int, 4> WorkCounts(const hybrid::AAARationalApproximation &rule)
-{
-   return {rule.validation_points, rule.adaptive_validation_points, rule.added_training_points, rule.residues_refitted};
-}
-
 void PrintPrefix(const ComparisonCase &test, const char *method, const char *status, bool certified)
 {
    std::cout << test.profile << ',' << test.beta << ',' << test.lower << ',' << test.upper << ','
@@ -69,9 +60,10 @@ void PrintPrefix(const ComparisonCase &test, const char *method, const char *sta
 template <typename Generate>
 bool CompareMethod(const ComparisonCase &test, const char *method, bool certified, const Generate &generate)
 {
-   decltype(generate()) rule;
+   hybrid::DTQuadrature rule;
+   std::array<int, 4> counts{};
    const auto started = Clock::now();
-   try { rule = generate(); }
+   try { rule = generate(counts); }
    catch (const std::runtime_error &error)
    {
       const double setup_ms = std::chrono::duration<double, std::milli>(Clock::now()-started).count();
@@ -102,14 +94,14 @@ bool CompareMethod(const ComparisonCase &test, const char *method, bool certifie
    std::cout << rule.terms.size() << ',' << rule.relative_error_bound_available << ','
              << rule.relative_error_bound << ',' << rule.sampled_relative_error << ','
              << measured << ',' << setup_ms;
-   for (int count : WorkCounts(rule)) { std::cout << ',' << count; }
+   for (int count : counts) { std::cout << ',' << count; }
    std::cout << '\n';
    return passed;
 }
 
 bool Compare(const ComparisonCase &test)
 {
-   bool passed = CompareMethod(test, "DT", true, [&]
+   bool passed = CompareMethod(test, "DT", true, [&](std::array<int, 4> &)
    {
       return hybrid::ComputeDTQuadrature(test.beta, test.lower, test.upper,
                                           test.options.tolerance, dt_max_shifts);
@@ -118,9 +110,12 @@ bool Compare(const ComparisonCase &test)
    {
       auto options = test.options;
       options.adaptive_refinement = adaptive;
-      passed = CompareMethod(test, adaptive ? "AAA_adaptive" : "AAA", false, [&]
+      passed = CompareMethod(test, adaptive ? "AAA_adaptive" : "AAA", false, [&](std::array<int, 4> &counts)
       {
-         return hybrid::ComputeAAARationalApproximation(test.beta, test.lower, test.upper, options);
+         auto result = hybrid::ComputeAAARationalApproximation(test.beta, test.lower, test.upper, options);
+         counts = {result.validation_points, result.adaptive_validation_points,
+                   result.added_training_points, result.residues_refitted};
+         return std::move(result.quadrature);
       }) && passed;
    }
    return passed;

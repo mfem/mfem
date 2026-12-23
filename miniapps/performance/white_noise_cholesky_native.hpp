@@ -3,6 +3,7 @@
 
 #include "mfem.hpp"
 #include "general/forall.hpp"
+#include "white_noise_cholesky_kernels.hpp"
 
 #ifdef MFEM_USE_CUDA
 #include <cusolverDn.h>
@@ -65,12 +66,7 @@ inline void FactorCholeskyNative(Vector &factors, int dofs, int elements)
 
    MFEM_VERIFY(!Device::Allows(Backend::DEVICE_MASK),
                "Native Cholesky requires CPU or CUDA");
-   real_t *base = factors.HostReadWrite();
-   for (int element = 0; element < elements; ++element)
-   {
-      CholeskyFactors matrix(base + element * stride);
-      MFEM_VERIFY(matrix.Factor(dofs), "Cholesky failed for element " << element);
-   }
+   FactorCholeskyHost(factors, dofs, elements);
 }
 
 }

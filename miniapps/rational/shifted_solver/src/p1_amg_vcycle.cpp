@@ -80,7 +80,7 @@ P1AMGVcycle::P1AMGVcycle(mfem::ParFiniteElementSpace &fine_space,
       fine_space_, essential_true_dofs, essential_dofs_);
    transfer_ = std::make_unique<mfem::PRefinementTransferOperator>(
       coarse_space_, fine_space_, true);
-   unconstrained_prolongation_ = dynamic_cast<const mfem::HypreParMatrix *>(
+   unconstrained_prolongation_ = dynamic_cast<mfem::HypreParMatrix *>(
       transfer_->GetTrueTransferOperator());
    MFEM_VERIFY(unconstrained_prolongation_,
                "An assembled parallel p-transfer is required.");
@@ -109,14 +109,6 @@ P1AMGVcycle::P1AMGVcycle(mfem::ParFiniteElementSpace &fine_space,
       prolongation_ = constrained_prolongation_.get();
    }
    diagonal_.UseDevice(true);
-   residual_.SetSize(height);
-   correction_.SetSize(height);
-   coarse_load_.SetSize(coarse_space_.GetTrueVSize());
-   coarse_solution_.SetSize(coarse_space_.GetTrueVSize());
-   residual_.UseDevice(true);
-   correction_.UseDevice(true);
-   coarse_load_.UseDevice(true);
-   coarse_solution_.UseDevice(true);
 }
 
 void P1AMGVcycle::VerifySpace() const
@@ -140,7 +132,7 @@ void P1AMGVcycle::VerifySpace() const
 void P1AMGVcycle::VerifySetup() const
 {
    VerifySpace();
-   if (!smoother_ || !coarse_solver_)
+   if (!cycle_)
    {
       throw std::logic_error("Call SetOperator() before applying the P1 V-cycle.");
    }
@@ -154,20 +146,20 @@ void P1AMGVcycle::SetOperator(const mfem::Operator &op)
    {
       throw std::invalid_argument("P1 AMG requires a matching true-DOF HypreParMatrix.");
    }
+   cycle_.reset();
    smoother_.reset();
    coarse_solver_.reset();
    coarse_family_.reset();
-   fine_matrix_ = matrix;
-   fine_matrix_->HypreRead();
-   fine_matrix_->GetDiag(diagonal_);
-   eigenvalue_upper_bound_ = ScaledRowSumBound(*fine_matrix_, diagonal_);
+   matrix->HypreRead();
+   matrix->GetDiag(diagonal_);
+   eigenvalue_upper_bound_ = ScaledRowSumBound(*matrix, diagonal_);
    unconstrained_prolongation_->HypreRead();
-   coarse_matrix_.reset(mfem::RAP(fine_matrix_, unconstrained_prolongation_));
+   coarse_matrix_.reset(mfem::RAP(matrix, unconstrained_prolongation_));
    if (has_essential_dofs_)
    {
       coarse_matrix_->EliminateBC(coarse_essential_dofs_, mfem::Operator::DIAG_ONE);
    }
-   BuildSolvers();
+   BuildSolvers(*matrix);
 }
 
 void P1AMGVcycle::SetOperatorPair(const mfem::HypreParMatrix &stiffness,
@@ -179,11 +171,11 @@ void P1AMGVcycle::SetOperatorPair(const mfem::HypreParMatrix &stiffness,
    {
       throw std::invalid_argument("P1 components must match the fine true-DOF space.");
    }
+   cycle_.reset();
    smoother_.reset();
    coarse_solver_.reset();
    coarse_matrix_.reset();
    coarse_family_.reset();
-   fine_matrix_ = nullptr;
    stiffness.HypreRead();
    mass.HypreRead();
    unconstrained_prolongation_->HypreRead();
@@ -211,21 +203,21 @@ void P1AMGVcycle::SetShiftedOperator(const mfem::HypreParMatrix &matrix,
    {
       throw std::invalid_argument("Invalid shifted P1 matrix, diagonal, or spectral bound.");
    }
+   cycle_.reset();
    smoother_.reset();
    coarse_solver_.reset();
    coarse_family_->Update(mass_scale);
-   fine_matrix_ = &matrix;
    diagonal_ = diagonal;
    eigenvalue_upper_bound_ = eigenvalue_upper_bound;
-   BuildSolvers();
+   BuildSolvers(matrix);
 }
 
-void P1AMGVcycle::BuildSolvers()
+void P1AMGVcycle::BuildSolvers(const mfem::HypreParMatrix &fine_matrix)
 {
    smoother_ = std::make_unique<mfem::OperatorChebyshevSmoother>(
-      *fine_matrix_, diagonal_, essential_dofs_, chebyshev_degree_,
+      fine_matrix, diagonal_, essential_dofs_, chebyshev_degree_,
       eigenvalue_upper_bound_);
-   const auto &coarse_matrix = coarse_family_ ? coarse_family_->Matrix() : *coarse_matrix_;
+   auto &coarse_matrix = coarse_family_ ? coarse_family_->Matrix() : *coarse_matrix_;
    coarse_solver_ = std::make_unique<mfem::HypreBoomerAMG>(coarse_matrix);
    coarse_solver_->SetPrintLevel(0);
    coarse_solver_->SetMaxIter(1);
@@ -235,9 +227,21 @@ void P1AMGVcycle::BuildSolvers()
    HYPRE_BoomerAMGSetNumSweeps(*coarse_solver_, 1);
    HYPRE_BoomerAMGSetCycleRelaxType(*coarse_solver_, 9, 3);
    coarse_solver_->iterative_mode = false;
-   coarse_load_ = 0.0;
-   coarse_solution_ = 0.0;
-   coarse_solver_->Setup(coarse_load_, coarse_solution_);
+   mfem::HypreParVector coarse_load(coarse_matrix, 1), coarse_solution(coarse_matrix);
+   coarse_load = 0.0;
+   coarse_solution = 0.0;
+   coarse_solver_->Setup(coarse_load, coarse_solution);
+
+   mfem::Array<mfem::Operator *> operators({&coarse_matrix,
+                                            const_cast<mfem::HypreParMatrix *>(&fine_matrix)});
+   mfem::Array<mfem::Solver *> smoothers(2);
+   smoothers[0] = coarse_solver_.get();
+   smoothers[1] = smoother_.get();
+   mfem::Array<mfem::Operator *> transfers({prolongation_});
+   mfem::Array<bool> own_levels({false, false}), own_transfer({false});
+   cycle_ = std::make_unique<mfem::Multigrid>(operators, smoothers, transfers,
+                                              own_levels, own_levels, own_transfer);
+   cycle_->SetCycleType(mfem::Multigrid::CycleType::VCYCLE, 1, 1);
 }
 
 void P1AMGVcycle::Mult(const mfem::Vector &load, mfem::Vector &solution) const
@@ -246,17 +250,7 @@ void P1AMGVcycle::Mult(const mfem::Vector &load, mfem::Vector &solution) const
    MFEM_VERIFY(load.Size() == height && solution.Size() == height,
                "P1 V-cycle vectors must match the fine true-DOF space.");
    MFEM_VERIFY(&load != &solution, "P1 V-cycle vectors must not alias.");
-   smoother_->Mult(load, solution);
-   fine_matrix_->Mult(solution, residual_);
-   subtract(load, residual_, residual_);
-   prolongation_->MultTranspose(residual_, coarse_load_);
-   coarse_solver_->Mult(coarse_load_, coarse_solution_);
-   prolongation_->Mult(coarse_solution_, correction_);
-   solution += correction_;
-   fine_matrix_->Mult(solution, residual_);
-   subtract(load, residual_, residual_);
-   smoother_->MultTranspose(residual_, correction_);
-   solution += correction_;
+   cycle_->Mult(load, solution);
 }
 
 void P1AMGVcycle::MultTranspose(const mfem::Vector &load,
