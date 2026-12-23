@@ -100,7 +100,7 @@ public:
 
    void ProjectIC(BlockVector &x, VectorCoefficient &p) const;
 
-   void ImplicitSolve(const double dt, const Vector &x, Vector &y) override;
+   void ImplicitSolve(const real_t dt, const Vector &x, Vector &y) override;
 };
 
 } // namespace plasma

@@ -294,7 +294,7 @@ void CoupledOperator::ProjectIC(BlockVector &x, VectorCoefficient &p) const
    }
 }
 
-void CoupledOperator::ImplicitSolve(const double dt, const Vector &x, Vector &y)
+void CoupledOperator::ImplicitSolve(const real_t dt, const Vector &x, Vector &y)
 {
    const bool time_track = false;
 
