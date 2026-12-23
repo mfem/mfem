@@ -283,7 +283,9 @@ inline void Det3D(const int NE,
       GM = d_buff->Write();
    }
 
-   mfem::forall_3D_grid(NE, Q1D, Q1D, Q1D, GRID, [=] MFEM_HOST_DEVICE (int e)
+   constexpr int block_threads = 256;
+   const int block_z = std::min(Q1D, std::max(1, block_threads/(Q1D*Q1D)));
+   mfem::forall_3D_grid(NE, Q1D, Q1D, block_z, GRID, [=] MFEM_HOST_DEVICE (int e)
    {
       static constexpr int MQ1 = T_Q1D ? T_Q1D :
                                  (SMEM ? DofQuadLimits::MAX_DET_1D : DofQuadLimits::MAX_Q1D);

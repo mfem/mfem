@@ -15,6 +15,7 @@
 #include "../config/config.hpp"
 #include "qspace.hpp"
 #include "gridfunc.hpp"
+#include <cstdint>
 
 namespace mfem
 {
@@ -241,6 +242,16 @@ public:
       if (own_qspace) { delete qspace; }
    }
 };
+
+/** @brief Fill @a normal_q with standard-normal entries for the given draw.
+
+    Reusing the same seed, stream ID, and sample ID replays the draw for an
+    unchanged mesh partition, quadrature layout, and vector dimension. For a
+    distributed draw, use a common seed and sample ID but a distinct stream ID
+    on each rank (e.g. its rank in the finite element space communicator).
+    This operation is local and accepts empty local quadrature storage. */
+void FillGaussian(QuadratureFunction &normal_q, std::uint64_t seed,
+                  std::uint32_t stream_id, std::uint64_t sample_id);
 
 // Inline methods
 

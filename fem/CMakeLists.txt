@@ -22,6 +22,7 @@ set(SRCS
   integ/bilininteg_dgtrace_pa.cpp
   integ/bilininteg_dgtrace_ea.cpp
   integ/bilininteg_diffusion_mf.cpp
+  integ/bilininteg_diffusion_mass_pa.cpp
   integ/bilininteg_diffusion_pa.cpp
   integ/bilininteg_diffusion_ea.cpp
   integ/bilininteg_diffusion_patch.cpp
@@ -56,6 +57,7 @@ set(SRCS
   integ/lininteg_domain.cpp
   integ/lininteg_domain_grad.cpp
   integ/lininteg_domain_vectorfe.cpp
+  integ/lininteg_white_noise.cpp
   integ/nonlininteg_vecconvection_pa.cpp
   integ/nonlininteg_vecconvection_pa_diag.cpp
   integ/nonlininteg_vecconvection_pa_grad.cpp
@@ -199,6 +201,7 @@ set(HDRS
   integ/bilininteg_convection_kernels.hpp
   integ/bilininteg_diffusion_pa_simplices.hpp
   integ/bilininteg_diffusion_kernels.hpp
+  integ/bilininteg_diffusion_mass_kernels.hpp
   integ/bilininteg_elasticity_kernels.hpp
   integ/bilininteg_hcurl_kernels.hpp
   integ/bilininteg_hdiv_kernels.hpp
@@ -289,6 +292,7 @@ set(HDRS
   nonlinearform_ext.hpp
   nonlininteg.hpp
   qfunction.hpp
+  qfunction_random.hpp
   qinterp/det.hpp
   qinterp/eval.hpp
   qinterp/eval_hdiv.hpp

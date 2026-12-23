@@ -134,40 +134,27 @@ struct DeviceDofQuadLimits
    int MAX_INTERP_1D; ///< Maximum number of points for use in QuadratureInterpolator.
    int MAX_DET_1D; ///< Maximum number of points for determinant computation in QuadratureInterpolator.
 
-   /// Return a const reference to the DeviceDofQuadLimits singleton.
-   static const DeviceDofQuadLimits &Get()
-   {
-      static const DeviceDofQuadLimits dof_quad_limits;
-      return dof_quad_limits;
-   }
+   /// Return the limits for the currently configured backend.
+   static const DeviceDofQuadLimits &Get();
 
 private:
-   /// Initialize the limits depending on the configuration of the Device.
-   DeviceDofQuadLimits()
-   {
-      if (Device::Allows(Backend::CUDA_MASK)) { Populate<internal::DofQuadLimits_CUDA>(); }
-      else if (Device::Allows(Backend::HIP_MASK)) { Populate<internal::DofQuadLimits_HIP>(); }
-      else { Populate<internal::DofQuadLimits_CPU>(); }
-   }
-
-   /// @brief Set the limits using the static members of the type @a T.
-   ///
-   /// @a T should be one of DofQuadLimits_CUDA, DofQuadLimits_HIP, or
-   /// DofQuadLimits_CPU.
-   template <typename T> void Populate()
-   {
-      MAX_D1D = T::MAX_D1D;
-      MAX_Q1D = T::MAX_Q1D;
-      MAX_D1D_SIMPLEX = T::MAX_D1D_SIMPLEX;
-      MAX_Q1D_SIMPLEX = T::MAX_Q1D_SIMPLEX;
-      HCURL_MAX_D1D = T::HCURL_MAX_D1D;
-      HCURL_MAX_Q1D = T::HCURL_MAX_Q1D;
-      HDIV_MAX_D1D = T::HDIV_MAX_D1D;
-      HDIV_MAX_Q1D = T::HDIV_MAX_Q1D;
-      MAX_INTERP_1D = T::MAX_INTERP_1D;
-      MAX_DET_1D = T::MAX_DET_1D;
-   }
+   template <typename T> constexpr explicit DeviceDofQuadLimits(T)
+      : MAX_D1D(T::MAX_D1D), MAX_Q1D(T::MAX_Q1D),
+        MAX_D1D_SIMPLEX(T::MAX_D1D_SIMPLEX), MAX_Q1D_SIMPLEX(T::MAX_Q1D_SIMPLEX),
+        HCURL_MAX_D1D(T::HCURL_MAX_D1D), HCURL_MAX_Q1D(T::HCURL_MAX_Q1D),
+        HDIV_MAX_D1D(T::HDIV_MAX_D1D), HDIV_MAX_Q1D(T::HDIV_MAX_Q1D),
+        MAX_INTERP_1D(T::MAX_INTERP_1D), MAX_DET_1D(T::MAX_DET_1D) { }
 };
+
+inline const DeviceDofQuadLimits &DeviceDofQuadLimits::Get()
+{
+   static constexpr DeviceDofQuadLimits cpu{internal::DofQuadLimits_CPU{}};
+   static constexpr DeviceDofQuadLimits cuda{internal::DofQuadLimits_CUDA{}};
+   static constexpr DeviceDofQuadLimits hip{internal::DofQuadLimits_HIP{}};
+   if (Device::Allows(Backend::CUDA_MASK)) { return cuda; }
+   if (Device::Allows(Backend::HIP_MASK)) { return hip; }
+   return cpu;
+}
 
 // MFEM pragma macros that can be used inside MFEM_FORALL macros.
 #define MFEM_PRAGMA(X) _Pragma(#X)

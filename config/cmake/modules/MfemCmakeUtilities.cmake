@@ -107,7 +107,7 @@ macro(add_mfem_examples EXE_SRCS)
 endmacro()
 
 # A slightly more versatile function for adding miniapps to MFEM
-macro(add_mfem_miniapp MFEM_EXE_NAME)
+function(add_mfem_miniapp MFEM_EXE_NAME)
   # Parse the input arguments looking for the things we need
   set(POSSIBLE_ARGS "MAIN" "EXTRA_SOURCES" "EXTRA_HEADERS" "EXTRA_OPTIONS" "EXTRA_DEFINES" "LIBRARIES")
   set(CURRENT_ARG)
@@ -150,7 +150,7 @@ macro(add_mfem_miniapp MFEM_EXE_NAME)
   if (EXTRA_DEFINES_LIST)
     target_compile_definitions(${MFEM_EXE_NAME} PRIVATE ${EXTRA_DEFINES_LIST})
   endif()
-endmacro()
+endfunction()
 
 # Macro for setting variables like '<culib>_LIBRARIES' where <culib> is a CUDA
 # library like cublas. This macro assumes that the CUDAToolkit module was loaded

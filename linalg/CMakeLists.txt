@@ -19,6 +19,7 @@ list(APPEND SRCS
   blockmatrix.cpp
   blockoperator.cpp
   blockvector.cpp
+  chebyshev4_smoother.cpp
   complex_densemat.cpp
   complex_operator.cpp
   constraints.cpp
@@ -49,6 +50,7 @@ list(APPEND HDRS
   blockmatrix.hpp
   blockoperator.hpp
   blockvector.hpp
+  chebyshev4_smoother.hpp
   complex_densemat.hpp
   complex_operator.hpp
   constraints.hpp
