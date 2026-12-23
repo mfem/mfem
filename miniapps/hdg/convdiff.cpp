@@ -367,6 +367,7 @@ int main(int argc, char *argv[])
    }
    else
    {
+      if (nx == 0) { args.PrintUsage(cout); return 0; }
       mesh = Mesh::MakeCartesian2D(nx, ny, Element::QUADRILATERAL, false,
                                    sx, sy);
    }
