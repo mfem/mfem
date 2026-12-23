@@ -162,9 +162,9 @@ struct Settings
              verification_samples >= 256 && seed > 0 && device_id >= 0 &&
              seed <= std::numeric_limits<int>::max() - (Ranks() - 1) &&
              (algorithm != "legacy" || components == 1) &&
-             (algorithm != "fused" || ((backend == "cpu" || backend == "omp" ||
-                                        backend == "hip") && shape == "hex" &&
-                                       order >= 1 && order <= 10)) &&
+             (algorithm != "fused" ||
+              ((backend == "cpu" || backend == "omp" || backend == "cuda" ||
+                backend == "hip") && shape == "hex" && order >= 1 && order <= 10)) &&
              (backend == "cpu" || algorithm == "all" || algorithm == "fast" ||
               algorithm == "fused" || IsCholesky(algorithm));
    }
@@ -790,7 +790,7 @@ int main(int argc, char *argv[])
    args.AddOption(&settings.method, "-m", "--method",
                   "all, cholesky (MFEM CPU factors or CUDA cuSOLVER), chol-mfem "
                   "(portable), legacy (CPU), uncached, ordinary, fast, or "
-                  "fused (opt-in CPU/OpenMP or HIP hex Q1-Q10).");
+                  "fused (opt-in CPU/OpenMP, CUDA or HIP hex Q1-Q10).");
    args.AddOption(&settings.samples, "-ns", "--samples",
                   "Samples per timed batch.");
    args.AddOption(&settings.batches, "-nb", "--batches",
@@ -814,7 +814,8 @@ int main(int argc, char *argv[])
       {
          std::cerr << "Invalid options. Legacy requires scalar spaces; timed "
                    << "legacy/uncached/ordinary require --device cpu. "
-                   << "Fused requires --device cpu, omp or hip, --geometry hex, order 1-10. "
+                   << "Fused requires --device cpu, omp, cuda or hip, "
+                   << "--geometry hex, order 1-10. "
                    << "Counts must be "
                    << "positive (warmup/cells may be zero); "
                    << "verify-samples >= 256. "

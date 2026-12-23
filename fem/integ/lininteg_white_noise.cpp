@@ -123,18 +123,18 @@ void WhiteNoiseFull(const DofToQuad &maps, int elements, int components,
    });
 }
 
-#if defined(MFEM_USE_HIP) && defined(__HIP__)
+#ifdef MFEM_USE_CUDA_OR_HIP_LANG
 template <int Width>
 void WhiteNoiseFusedHexKernel(int elements, int components, const int *active,
                               const real_t *basis, const real_t *scale,
                               const real_t *normals, real_t *result)
 {
-   HipWrap2D(elements * components, [=] MFEM_DEVICE (int group)
+   const auto contract = [=] MFEM_DEVICE (int group)
    {
       const int element = group / components;
       if (!active[element]) { return; }
       const int component = group % components;
-      const int column_x = hipThreadIdx_x, column_y = hipThreadIdx_y;
+      const int column_x = MFEM_THREAD_ID(x), column_y = MFEM_THREAD_ID(y);
       constexpr int plane = Width * Width, volume = plane * Width;
       const int column = column_x + Width * column_y;
       MFEM_SHARED real_t shape[Width][Width];
@@ -169,7 +169,12 @@ void WhiteNoiseFusedHexKernel(int elements, int components, const int *active,
       {
          result[column + plane * dof_z + volume * group] += sums[dof_z];
       }
-   }, Width, Width, 1);
+   };
+#ifdef MFEM_USE_CUDA
+   CuWrap2D(elements * components, contract, Width, Width, 1);
+#else
+   HipWrap2D(elements * components, contract, Width, Width, 1);
+#endif
 }
 #endif
 
@@ -204,11 +209,11 @@ void WhiteNoiseFusedHexApply(bool on_device, int elements, int components,
 {
    if (on_device)
    {
-#if defined(MFEM_USE_HIP) && defined(__HIP__)
+#ifdef MFEM_USE_CUDA_OR_HIP_LANG
       WhiteNoiseFusedHexKernel<Width>(elements, components, active, basis,
                                       scale, normals, result);
 #else
-      MFEM_ABORT("The fused device kernel requires a HIP build.");
+      MFEM_ABORT("The fused device kernel requires a CUDA or HIP build.");
 #endif
       return;
    }
@@ -263,7 +268,7 @@ void WhiteNoiseFusedHex(const DofToQuad &maps, int elements, int components,
       WhiteNoiseFusedHexApply<8>, WhiteNoiseFusedHexApply<9>,
       WhiteNoiseFusedHexApply<10>, WhiteNoiseFusedHexApply<11>
    };
-   const bool on_device = Device::Allows(Backend::HIP_MASK);
+   const bool on_device = Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK);
    kernels[maps.ndof - 2](on_device, elements, components, markers.Read(on_device),
                           maps.B.Read(on_device), weights.Read(on_device),
                           normals.Read(on_device), element_rhs.ReadWrite(on_device));
@@ -290,9 +295,10 @@ QuadratureWhiteNoiseLFIntegrator::QuadratureWhiteNoiseLFIntegrator(
    if (tensor_kernel == TensorKernel::FusedHex)
    {
       MFEM_VERIFY((!Device::Allows(Backend::DEVICE_MASK) ||
-                   Device::Allows(Backend::HIP_MASK)) && UsesTensorBasis(space) &&
+                   Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK)) &&
+                  UsesTensorBasis(space) &&
                   space.GetTypicalFE()->GetGeomType() == Geometry::CUBE,
-                  "The fused white-noise kernel requires tensor hexes on CPU or HIP.");
+                  "Fused assembly requires tensor hexes on CPU, CUDA or HIP.");
    }
    space.GetMesh()->EnsureNodes();
    square_root_weights.UseDevice(true);

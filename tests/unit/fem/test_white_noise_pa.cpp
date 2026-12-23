@@ -175,9 +175,11 @@ void CheckNoiseCovariance(FiniteElementSpace &space, const IntegrationRule *rule
 
 TEST_CASE("Fused hex matches staged element loads", "[WhiteNoisePA][GPU]")
 {
-   if (Device::Allows(Backend::DEVICE_MASK) && !Device::Allows(Backend::HIP_MASK)) { return; }
-   const int order = GENERATE(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+   if (Device::Allows(Backend::DEVICE_MASK) &&
+       !Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK)) { return; }
+   const int order = GENERATE(range(1, 11));
    const int first_active = GENERATE(0, 1);
+   CAPTURE(order, first_active);
    Mesh mesh = NoiseMesh(Geometry::CUBE);
    mesh.GetVertex(mesh.GetNV() - 1)[2] += 0.125;
    const int components = 2;
