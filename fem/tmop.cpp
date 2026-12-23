@@ -23,6 +23,8 @@ namespace mfem
 void tmop::PrecisionProfiler::Profile(const Vector &in,
                                       const Vector &out_d, const Vector &out_f)
 {
+   if (!enabled) { return; }
+
    // Element-level relative difference: the l2 norm of the difference of the
    // element output vectors, divided by the mean absolute value of the
    // element input vector.
@@ -54,6 +56,8 @@ void tmop::PrecisionProfiler::Profile(const Vector &in,
 
 void tmop::PrecisionProfiler::Report(const char *name) const
 {
+   if (!enabled) { return; }
+
    // Elements with the highest and lowest collected sensitivity.
    struct { double val; int rank; } loc_max{-1.0, 0}, loc_min{HUGE_VAL, 0};
    int e_max = -1, e_min = -1;

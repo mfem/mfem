@@ -1559,9 +1559,9 @@ int main(int argc, char *argv[])
          }
          minres->SetPreconditioner(*S_prec);
       }
-      S_dot = new DotProfiler(*x.FESpace(), pa ? tmop_integ : nullptr,
+      /*S_dot = new DotProfiler(*x.FESpace(), pa ? tmop_integ : nullptr,
                               dynamic_cast<ProfiledJacobi *>(S_prec));
-      minres->SetInnerProduct(S_dot);
+      minres->SetInnerProduct(S_dot);*/
       S = minres;
    }
 
@@ -1609,32 +1609,33 @@ int main(int argc, char *argv[])
       solver_norm.Report();
       if (!visualization) { return; }
 
-      MFEM_VERIFY(S_dot, "Dot profiling requires MINRES (-ls 2/3).");
-      const Vector *sens[8] =
+      //MFEM_VERIFY(S_dot, "Dot profiling requires MINRES (-ls 2/3).");
+      const Vector *sens[] =
       {
          &tmop_integ->GetPrecisionSensitivity_Mult(),
-         &tmop_integ->GetPrecisionSensitivity_GradMult(),
-         &tmop_integ->GetPrecisionSensitivity_GradAssemble(),
-         &S_dot->GetSensitivity(),
-         &S_dot->GetSensitivityAlpha(),
-         &S_dot->GetSensitivityBeta(),
+         //&tmop_integ->GetPrecisionSensitivity_GradMult(),
+         //&tmop_integ->GetPrecisionSensitivity_GradAssemble(),
+         //&S_dot->GetSensitivity(),
+         //&S_dot->GetSensitivityAlpha(),
+         //&S_dot->GetSensitivityBeta(),
          &solver_norm.GetSensitivity(),
-         &solver_norm.GetFloatElements()
+         &solver_norm.GetFloatElements(),
+         nullptr
       };
-      const char *titles[8] =
+      const char *titles[] =
       {
          "Mult Precision Sensitivity",
-         "GradMult Precision Sensitivity",
-         "GradAssemble Precision Sensitivity",
-         "Dot Nominal Sensitivity",
-         "Dot alpha Precision Sensitivity",
-         "Dot beta Precision Sensitivity",
+         //"GradMult Precision Sensitivity",
+         //"GradAssemble Precision Sensitivity",
+         //"Dot Nominal Sensitivity",
+         //"Dot alpha Precision Sensitivity",
+         //"Dot beta Precision Sensitivity",
          "Newton norm Precision Sensitivity",
          "Newton float elements"
       };
       const int Ww = 300, Wh = 300; // window size
       int Wx = 0, Wy = 2*Wh; // window position
-      for (int i = 0; i < 8; i++)
+      for (int i = 0; sens[i] != nullptr; i++)
       {
          // Piecewise-constant field of the element precision sensitivities.
          GridFunction gf(&L0FESpace, const_cast<real_t*>(sens[i]->HostRead()));

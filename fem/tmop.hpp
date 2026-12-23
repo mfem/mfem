@@ -2638,9 +2638,9 @@ public:
    void EnablePrecisionProfiling(bool enable)
    {
       PA.prof_mult.Enable(enable);
-      PA.prof_grad_mult.Enable(enable);
-      PA.prof_grad_assemble.Enable(enable);
-      PA.prof_grad_diag.Enable(enable);
+      //PA.prof_grad_mult.Enable(enable);
+      //PA.prof_grad_assemble.Enable(enable);
+      //PA.prof_grad_diag.Enable(enable);
    }
 
    // Element sensitivities collected since profiling was last enabled.
