@@ -1082,10 +1082,8 @@ int main(int argc, char *argv[])
 
       // Optimize the mesh
 
-      if (amr_it < amr_nrefs)
+      if (amr_it < amr_nrefs && hdg_tmop_scaling > 0.)
       {
-
-
          hdg_integ->SetInitialMeshPos(&nodes);
          if (nodes_dx.Size() != X_fes->GetTrueVSize())
          {
