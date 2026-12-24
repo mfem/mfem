@@ -3088,7 +3088,7 @@ bool NCMesh::TriFaceSplit(int v1, int v2, int v3, int mid[3]) const
 bool contains_node(const std::array<int, 4> &nodes, int n)
 {
    return std::find(nodes.begin(), nodes.end(), n) != nodes.end();
-};
+}
 
 int NCMesh::ParentFaceNodes(std::array<int, 4> &face_nodes) const
 {
@@ -5297,6 +5297,32 @@ const CoarseFineTransformations& NCMesh::GetDerefinementTransforms() const
    return transforms;
 }
 
+void CoarseFineTransformations::GetParentGeometries(
+   Array<Geometry::Type> &parent_geometries, bool want_ghosts) const
+{
+   bool present[Geometry::NumGeom] = { false };
+   for (int i = 0; i < embeddings.Size(); i++)
+   {
+      const Embedding &emb = embeddings[i];
+      if ((emb.parent >= 0) && (!emb.ghost || want_ghosts))
+      {
+         MFEM_ASSERT(emb.geom < Geometry::NumGeom,
+                     "invalid parent geometry");
+         present[emb.geom] = true;
+      }
+   }
+
+   parent_geometries.SetSize(0);
+   parent_geometries.Reserve(Geometry::NumGeom);
+   for (int geom = 0; geom < Geometry::NumGeom; geom++)
+   {
+      if (present[geom])
+      {
+         parent_geometries.Append(Geometry::Type(geom));
+      }
+   }
+}
+
 void CoarseFineTransformations::MakeCoarseToFineTable(Table &coarse_to_fine,
                                                       bool want_ghosts) const
 {
@@ -5658,10 +5684,26 @@ int NCMesh::GetFaceVerticesEdges(const MeshId &face_id,
                                  int vert_index[4], int edge_index[4],
                                  int edge_orientation[4]) const
 {
-   MFEM_ASSERT(Dim >= 3, "");
+   MFEM_ASSERT(Dim >= 2, "");
 
    const Element &el = elements[face_id.element];
    const GeomInfo& gi = GI[el.Geom()];
+
+   if (Dim == 2)
+   {
+      const int *ev = gi.edges[(int) face_id.local];
+      vert_index[0] = nodes[el.node[ev[0]]].vert_index;
+      vert_index[1] = nodes[el.node[ev[1]]].vert_index;
+      vert_index[2] = vert_index[3] = -1;
+
+      edge_index[0] = face_id.index;
+      edge_index[1] = edge_index[2] = edge_index[3] = -1;
+
+      edge_orientation[0] = (vert_index[0] < vert_index[1]) ? 1 : -1;
+      edge_orientation[1] = edge_orientation[2] = edge_orientation[3] = 0;
+
+      return 2;
+   }
 
    const int *fv = gi.faces[(int) face_id.local];
    const int nfv = gi.nfv[(int) face_id.local];
