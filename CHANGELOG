@@ -113,6 +113,11 @@ Linear and nonlinear solvers
   which all the process layers hold since SuperLU_DIST 9.0, are now freed on all
   of them.
 
+- Added a batch overload of SparseMatrix::EliminateRowCol(const Array<int>&,
+  DiagonalPolicy) that avoids repeated neighbor-row searches when eliminating
+  large sets of rows and columns, and used it in NonlinearForm::GetGradient to
+  eliminate the essential true DOFs.
+
 New and updated examples and miniapps
 -------------------------------------
 - Modified example 5(p) to demonstrate usage of (Par)MixedSystemForm.

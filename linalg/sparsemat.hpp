@@ -514,6 +514,26 @@ public:
    /// Eliminate row @a rc and column @a rc.
    void EliminateRowCol(int rc, DiagonalPolicy dpolicy = DIAG_ONE);
 
+   /** @brief Eliminate the rows and columns listed in @a rcs.
+
+       Equivalent to calling EliminateRowCol(int, DiagonalPolicy) for every
+       entry of @a rcs. On a finalized square matrix, sufficiently large sets
+       use a batched traversal with an auxiliary reciprocal-entry index; smaller
+       sets and non-square matrices use the per-row implementation.
+
+       As in EliminateRowCol(int, DiagonalPolicy), an off-diagonal entry of an
+       eliminated row is expected to have a matching entry in the neighbor
+       row; an error is reported if that entry is missing. For a non-square
+       matrix, an entry in a column with no corresponding row is zeroed in the
+       eliminated row without a reciprocal-entry lookup. Entries of @a rcs
+       must lie in [0, Height()).
+
+       @param rcs Array of row and column indices to eliminate.
+       @param dpolicy Policy for the diagonal entries of the eliminated rows,
+       see EliminateRowCol(int, DiagonalPolicy). */
+   void EliminateRowCol(const Array<int> &rcs,
+                        DiagonalPolicy dpolicy = DIAG_ONE);
+
    /** @brief Similar to EliminateRowCol(int, DiagonalPolicy) + save the
        eliminated entries into @a Ae so that (*this) + Ae is equal to the
        original matrix */
