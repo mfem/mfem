@@ -967,7 +967,7 @@ function(mfem_export_mk_files)
   if (BUILD_SHARED_LIBS)
     set(MFEM_PICFLAG "${CMAKE_SHARED_LIBRARY_CXX_FLAGS}")
   endif()
-  set(MFEM_FLAGS "\$(MFEM_CPPFLAGS) \$(MFEM_CXXFLAGS) \$(MFEM_INCFLAGS)")
+  set(MFEM_FLAGS "\$(MFEM_CXXFLAGS) \$(MFEM_CPPFLAGS) \$(MFEM_INCFLAGS)")
   # TPL link flags: set below
   set(MFEM_EXT_LIBS "")
   if (BUILD_SHARED_LIBS)
