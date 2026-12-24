@@ -136,6 +136,11 @@ New and updated examples and miniapps
 
 Miscellaneous
 -------------
+- Updated the documented minimum supported Conduit version to 0.9.6.
+
+- Improved support for creating ParMesh from Blueprint meshes with adjacency sets
+  via methods in ConduitDataCollection.
+
 - Implemented interior and trace face assembly in ParMixedBilinearForm.
 
 - Added continuous benchmarking of selected tests/benchmarks in GitHub CI
