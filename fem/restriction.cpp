@@ -34,7 +34,8 @@ ElementRestriction::ElementRestriction(const FiniteElementSpace &f,
      nedofs(ne*dof),
      offsets(ndofs+1),
      indices(ne*dof),
-     gather_map(ne*dof)
+     gather_map(ne*dof),
+     max_row(0)
 {
    // Assuming all finite elements are the same.
    MFEM_VERIFY(!f.IsVariableOrder(), "Variable-order spaces are not supported");
@@ -111,6 +112,15 @@ ElementRestriction::ElementRestriction(const FiniteElementSpace &f,
       offsets[i] = offsets[i - 1];
    }
    offsets[0] = 0;
+   bool empty_row = false;
+   for (int i = 0; i < ndofs; ++i)
+   {
+      const int row = offsets[i + 1] - offsets[i];
+      max_row = std::max(max_row, row);
+      empty_row = empty_row || (row == 0);
+   }
+   // The batched transpose kernel requires every row to be non-empty.
+   if (empty_row) { max_row = INT_MAX; }
 }
 
 void ElementRestriction::Mult(const Vector& x, Vector& y) const
@@ -167,6 +177,50 @@ void ElementRestriction::TAddMultTranspose(const Vector& x, Vector& y) const
    auto d_indices = indices.Read();
    auto d_x = Reshape(x.Read(), nd, vd, ne);
    auto d_y = Reshape(ADD ? y.ReadWrite() : y.Write(), t?vd:ndofs, t?ndofs:vd);
+   static constexpr int MAX_ROW = 8; // e.g. a vertex shared by 8 hexahedra
+   // The batched path below is a GPU optimization: on the CPU (including
+   // OpenMP) it does MAX_ROW index and value loads per dof regardless of the
+   // row length, which is more work than the general loop, so the CPU
+   // backends keep the general loop.
+   if (Device::Allows(Backend::DEVICE_MASK) && max_row <= MAX_ROW)
+   {
+      // Load all of a dof's indices, then all of its values, so the loads are
+      // independent rather than a serial index -> value chain.
+      const real_t *d_xp = x.Read();
+      mfem::forall(ndofs, [=] MFEM_HOST_DEVICE (int i)
+      {
+         const int offset = d_offsets[i];
+         const int n = d_offsets[i + 1] - offset;
+         int e_off[MAX_ROW];
+         bool plus[MAX_ROW];
+         MFEM_UNROLL(MAX_ROW)
+         for (int k = 0; k < MAX_ROW; ++k)
+         {
+            const int sidx = d_indices[offset + (k < n ? k : 0)];
+            plus[k] = sidx >= 0;
+            const int lid = plus[k] ? sidx : -1 - sidx;
+            e_off[k] = (vd == 1) ? lid : (lid % nd) + nd*vd*(lid / nd);
+         }
+         for (int c = 0; c < vd; ++c)
+         {
+            real_t vals[MAX_ROW];
+            MFEM_UNROLL(MAX_ROW)
+            for (int k = 0; k < MAX_ROW; ++k)
+            {
+               vals[k] = d_xp[e_off[k] + nd*c];
+            }
+            real_t dof_value = 0;
+            MFEM_UNROLL(MAX_ROW)
+            for (int k = 0; k < MAX_ROW; ++k)
+            {
+               if (k < n) { dof_value += plus[k] ? vals[k] : -vals[k]; }
+            }
+            if (ADD) { d_y(t?c:i,t?i:c) += dof_value; }
+            else { d_y(t?c:i,t?i:c) = dof_value; }
+         }
+      });
+      return;
+   }
    mfem::forall(ndofs, [=] MFEM_HOST_DEVICE (int i)
    {
       const int offset = d_offsets[i];
