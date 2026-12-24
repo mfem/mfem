@@ -2081,6 +2081,107 @@ TEST_CASE("ParTetFaceFlips", "[Parallel], [NCMesh]")
 
 }
 
+// Test case: An edge in the interior of a master face can belong to elements
+//            which do not contain any of the slave faces: with prisms, the
+//            elements around a vertical edge of a refined quadrilateral face
+//            include prisms which touch the face only along this edge. With
+//            these elements on another rank than the slave faces, and the
+//            refinement trees split between ranks (here round robin over the
+//            leaves), the owner of the edge must still constrain its DOFs by
+//            the master face: the parallel spaces must have the true DOFs of
+//            the serial ones, and represent the same polynomials.
+TEST_CASE("ParPrismEdgeInMasterFace", "[Parallel], [NCMesh]")
+{
+   const int order = GENERATE(1, 2, 3);
+   CAPTURE(order);
+   constexpr int dim = 3;
+
+   auto smesh = Mesh::MakeCartesian3D(6, 6, 2, Element::WEDGE, 1.0, 1.0, 0.1);
+   smesh.EnsureNCMesh(true);
+   for (int l = 0; l < 2; l++)
+   {
+      // Refine the elements touching a slab without limiting the level
+      // difference of neighbors.
+      Array<Refinement> refinements;
+      for (int e = 0; e < smesh.GetNE(); e++)
+      {
+         Array<int> v;
+         smesh.GetElementVertices(e, v);
+         for (int i : v)
+         {
+            const real_t *x = smesh.GetVertex(i);
+            if (x[0] >= 0.3 && x[0] <= 0.35 && x[2] <= 0.05)
+            {
+               refinements.Append(Refinement(e));
+               break;
+            }
+         }
+      }
+      smesh.GeneralRefinement(refinements, 1, 0);
+   }
+
+   Array<int> partition(smesh.GetNE());
+   for (int e = 0; e < smesh.GetNE(); e++)
+   {
+      partition[e] = e % Mpi::WorldSize();
+   }
+   ParMesh pmesh(MPI_COMM_WORLD, smesh, partition.GetData());
+
+   // Polynomials of the spaces, which their L-vectors represent exactly.
+   FunctionCoefficient u_coeff([](const Vector &x)
+   {
+      return 1.0 + x(0) - 2.0*x(1) + 3.0*x(2) + 5.0*x(0)*x(1) - 2.0*x(2)*x(2);
+   });
+   VectorFunctionCoefficient E_coeff(dim, [order](const Vector &x, Vector &E)
+   {
+      const real_t s = (order > 1) ? 1.0 : 0.0;
+      E(0) = 1.0 + s*x(1);
+      E(1) = -2.0 + s*x(2);
+      E(2) = 0.5 + s*x(0);
+   });
+
+   auto check = [&](const FiniteElementCollection &fec)
+   {
+      FiniteElementSpace fes(&smesh, &fec);
+      ParFiniteElementSpace pfes(&pmesh, &fec);
+      CHECK(pfes.GlobalTrueVSize() == fes.GetTrueVSize());
+      CHECK(CheckRPIdentity(pfes));
+
+      // The prolongation of the true DOFs of an exactly represented field
+      // gives its L-vector back.
+      ParGridFunction gf(&pfes);
+      if (pfes.GetVDim() == 1 && fec.GetRangeType(dim) == FiniteElement::SCALAR)
+      {
+         gf.ProjectCoefficient(u_coeff);
+      }
+      else
+      {
+         gf.ProjectCoefficient(E_coeff);
+      }
+      Vector t(pfes.GetTrueVSize()), l(pfes.GetVSize());
+      pfes.GetRestrictionOperator()->Mult(gf, t);
+      pfes.GetProlongationMatrix()->Mult(t, l);
+      l -= gf;
+      real_t err = l.Normlinf(), max = gf.Normlinf();
+      MPI_Allreduce(MPI_IN_PLACE, &err, 1, MPITypeMap<real_t>::mpi_type, MPI_MAX,
+                    MPI_COMM_WORLD);
+      MPI_Allreduce(MPI_IN_PLACE, &max, 1, MPITypeMap<real_t>::mpi_type, MPI_MAX,
+                    MPI_COMM_WORLD);
+      CHECK(err <= 1e-12 * max);
+   };
+
+   SECTION("H1")
+   {
+      H1_FECollection fec(order + 1, dim);
+      check(fec);
+   }
+   SECTION("ND")
+   {
+      ND_FECollection fec(order, dim);
+      check(fec);
+   }
+}
+
 TEST_CASE("Parallel RP=I", "[Parallel], [NCMesh]")
 {
    const int order = GENERATE(1, 2, 3);

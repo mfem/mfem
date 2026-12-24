@@ -193,7 +193,8 @@ void ParNCMesh::ElementSharesFace(int elem, int local, int face)
 
 void ParNCMesh::BuildFaceList()
 {
-   if (HaveTets()) { GetEdgeList(); } // needed by TraverseTetEdge()
+   // needed by TraverseTetEdge()
+   if (HaveTets() || HavePrisms()) { GetEdgeList(); }
 
    // This is an extension of NCMesh::BuildFaceList() which also determines
    // face ownership and prepares face processor groups.
