@@ -94,6 +94,29 @@
    MFEM_FOREACH_THREAD_DIRECT_3D(ix, iy, iz, k, SX, SY, SZ)
 #endif
 
+// Explicit GPU thread-loop stride; host execution still visits every item.
+#if ((defined(MFEM_USE_CUDA) && defined(__CUDA_ARCH__)) || \
+     (defined(MFEM_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)))
+#define MFEM_FOREACH_THREAD_STRIDE(i,k,N,S) \
+   for (int i = MFEM_THREAD_ID(k); i < (N); i += (S))
+#else
+#define MFEM_FOREACH_THREAD_STRIDE(i,k,N,S) MFEM_FOREACH_THREAD(i,k,N)
+#endif
+
+// Debug-only device check that a compile-time thread-loop stride S is 0 (use
+// the runtime block size) or the launched block size on every axis.
+#if defined(MFEM_DEVICE_COMPILE)
+#define MFEM_ASSERT_THREAD_BLOCK(S)                                            \
+   MFEM_ASSERT_KERNEL((S) == 0 || ((S) == MFEM_THREAD_SIZE(x) &&               \
+                                   (S) == MFEM_THREAD_SIZE(y) &&               \
+                                   (S) == MFEM_THREAD_SIZE(z)),                \
+                      "Thread-loop stride %d != block size (%d,%d,%d)\n",      \
+                      (int)(S), (int)MFEM_THREAD_SIZE(x),                      \
+                      (int)MFEM_THREAD_SIZE(y), (int)MFEM_THREAD_SIZE(z))
+#else
+#define MFEM_ASSERT_THREAD_BLOCK(S)
+#endif
+
 // 'double' and 'float' atomicAdd implementation for previous versions of CUDA
 #if defined(MFEM_USE_CUDA) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 600)
 MFEM_DEVICE inline mfem::real_t atomicAdd(mfem::real_t *add, mfem::real_t val)
