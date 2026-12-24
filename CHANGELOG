@@ -33,6 +33,10 @@ GPU computing
 
 Discretization improvements
 ---------------------------
+- Fixed partial assembly of MixedVectorGradientIntegrator,
+  MixedVectorCurlIntegrator, MixedVectorWeakCurlIntegrator and
+  VectorFEMassIntegrator when the trial and test spaces use different bases.
+
 - Added framework for mixed systems represented by classes (Par)MixedSystemForm,
   which make construction of such systems easier and offer single-line algebraic
   reduction of the system through MixedSystemReduction or total flux
