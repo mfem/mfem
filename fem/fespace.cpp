@@ -1757,6 +1757,8 @@ SparseMatrix *FiniteElementSpace::VariableOrderRefinementMatrix(
       const FiniteElement *coarse_fe = fec->GetFE(
                                           Geometry::Type(emb.geom),
                                           GetElementOrder(k));
+      MFEM_VERIFY(fine_fe &&
+                  coarse_fe, "Finite elements do not exist for this geometry!");
       isotr.SetIdentityTransformation(geom);
       lP.SetSize(fine_fe->GetDof(), coarse_fe->GetDof());
       const DenseMatrixStack &pmats = rtrans.point_matrices[emb.geom];
@@ -1815,6 +1817,7 @@ void FiniteElementSpace::GetLocalRefinementMatrices(
 {
    const FiniteElement *coarse_fe =
       fec->FiniteElementForGeometry(parent_geom);
+   if (!coarse_fe) { return; } // for trace spaces, the FiniteElement might not exist
 
    const CoarseFineTransformations &rtrans = mesh->GetRefinementTransforms();
    const DenseMatrixStack &pmats = rtrans.point_matrices[parent_geom];
@@ -1824,7 +1827,10 @@ void FiniteElementSpace::GetLocalRefinementMatrices(
    for (int i = 0; i < nmat; i++)
    {
       const Geometry::Type child_geom = PointMatrixGeometry(pmats, i);
-      fine_dofs[i] = fec->FiniteElementForGeometry(child_geom)->GetDof();
+      const FiniteElement *fine_fe =
+         fec->FiniteElementForGeometry(child_geom);
+      if (!fine_fe) { return; } // for trace spaces, the FiniteElement might not exist
+      fine_dofs[i] = fine_fe->GetDof();
       coarse_dofs[i] = coarse_fe->GetDof();
    }
    localP.SetSize(fine_dofs, coarse_dofs, nmat);
@@ -1835,6 +1841,7 @@ void FiniteElementSpace::GetLocalRefinementMatrices(
       const Geometry::Type child_geom = PointMatrixGeometry(pmats, i);
       const FiniteElement *fine_fe =
          fec->FiniteElementForGeometry(child_geom);
+      if (!fine_fe) { return; } // for trace spaces, the FiniteElement might not exist
       isotr.SetIdentityTransformation(child_geom);
       isotr.SetPointMat(pmats(i));
       if (child_geom == parent_geom)
@@ -2019,6 +2026,7 @@ void FiniteElementSpace::RefinementOperator::Mult(const Vector &x,
          const FiniteElement *coarse_fe = fespace->FEColl()->GetFE(
                                              Geometry::Type(emb.geom),
                                              fespace->GetElementOrder(k));
+         MFEM_VERIFY(fe && coarse_fe, "Finite elements do not exist for this geometry!");
          eP.SetSize(fe->GetDof(), coarse_fe->GetDof());
          const DenseMatrixStack &pmats = trans_ref.point_matrices[emb.geom];
          isotr.SetPointMat(pmats(emb.matrix));
@@ -2107,6 +2115,7 @@ void FiniteElementSpace::RefinementOperator::MultTranspose(const Vector &x,
          const FiniteElement *coarse_fe = fespace->FEColl()->GetFE(
                                              Geometry::Type(emb.geom),
                                              fespace->GetElementOrder(k));
+         MFEM_VERIFY(fe && coarse_fe, "Finite elements do not exist for this geometry!");
          eP.SetSize(fe->GetDof(), coarse_fe->GetDof());
          const DenseMatrixStack &pmats = trans_ref.point_matrices[emb.geom];
          isotr.SetPointMat(pmats(emb.matrix));
@@ -2301,13 +2310,15 @@ FiniteElementSpace::DerefinementOperator::DerefinementOperator(
       DenseMatrixStack &lP = localP[geom], &lM = localM[geom];
       const FiniteElement *coarse_fe =
          c_fes->fec->FiniteElementForGeometry(Geometry::Type(geom));
+      if (!coarse_fe) { continue; } // for trace spaces, the FiniteElement might not exist
 
       Array<int> fine_dofs(pmats.SizeK()), coarse_dofs(pmats.SizeK());
       for (int i = 0; i < pmats.SizeK(); i++)
       {
          const Geometry::Type child_geom = PointMatrixGeometry(pmats, i);
-         fine_dofs[i] =
-            f_fes->fec->FiniteElementForGeometry(child_geom)->GetDof();
+         const FiniteElement *fine_fe = f_fes->fec->FiniteElementForGeometry(child_geom);
+         if (!fine_fe) { continue; } // for trace spaces, the FiniteElement might not exist
+         fine_dofs[i] = fine_fe->GetDof();
          coarse_dofs[i] = coarse_fe->GetDof();
       }
       lP.SetSize(fine_dofs, coarse_dofs, pmats.SizeK());
@@ -2317,6 +2328,7 @@ FiniteElementSpace::DerefinementOperator::DerefinementOperator(
          const Geometry::Type child_geom = PointMatrixGeometry(pmats, i);
          const FiniteElement *fine_fe =
             f_fes->fec->FiniteElementForGeometry(child_geom);
+         if (!fine_fe) { continue; } // for trace spaces, the FiniteElement might not exist
          emb_tr.SetIdentityTransformation(child_geom);
          emb_tr.SetPointMat(pmats(i));
          // Get the local interpolation matrix for this refinement type
@@ -2350,8 +2362,10 @@ FiniteElementSpace::DerefinementOperator::DerefinementOperator(
    for (int g = 0; g < Geometry::NumGeom; g++)
    {
       if (num_ref_types[g] == 0) { continue; }
-      const int coarse_dofs =
-         c_fes->fec->FiniteElementForGeometry(Geometry::Type(g))->GetDof();
+      const FiniteElement *coarse_fe =
+         c_fes->fec->FiniteElementForGeometry(Geometry::Type(g));
+      if (!coarse_fe) { continue; } // for trace spaces, the FiniteElement might not exist
+      const int coarse_dofs = coarse_fe->GetDof();
       localPtMP[g].SetSize(coarse_dofs, coarse_dofs, num_ref_types[g]);
 
       Array<int> coarse_sizes(num_fine_elems[g]);
@@ -2441,6 +2455,7 @@ void FiniteElementSpace::GetLocalDerefinementMatrices(Geometry::Type geom,
                                                       DenseTensor &localR) const
 {
    const FiniteElement *fe = fec->FiniteElementForGeometry(geom);
+   if (!fe) { return; } // for trace spaces, the FiniteElement might not exist
 
    const CoarseFineTransformations &dtrans =
       mesh->ncmesh->GetDerefinementTransforms();
@@ -2566,6 +2581,7 @@ void FiniteElementSpace::GetLocalRefinementMatrices(
 {
    const FiniteElement *coarse_fe =
       coarse_fes.fec->FiniteElementForGeometry(parent_geom);
+   if (!coarse_fe) { return; } // for trace spaces, the FiniteElement might not exist
 
    const CoarseFineTransformations &rtrans = mesh->GetRefinementTransforms();
    const DenseMatrixStack &pmats = rtrans.point_matrices[parent_geom];
@@ -2575,7 +2591,9 @@ void FiniteElementSpace::GetLocalRefinementMatrices(
    for (int i = 0; i < nmat; i++)
    {
       const Geometry::Type child_geom = PointMatrixGeometry(pmats, i);
-      fine_dofs[i] = fec->FiniteElementForGeometry(child_geom)->GetDof();
+      const FiniteElement *fine_fe = fec->FiniteElementForGeometry(child_geom);
+      if (!fine_fe) { return; } // for trace spaces, the FiniteElement might not exist
+      fine_dofs[i] = fine_fe->GetDof();
       coarse_dofs[i] = coarse_fe->GetDof();
    }
    localP.SetSize(fine_dofs, coarse_dofs, nmat);
@@ -2585,6 +2603,7 @@ void FiniteElementSpace::GetLocalRefinementMatrices(
    {
       const Geometry::Type child_geom = PointMatrixGeometry(pmats, i);
       const FiniteElement *fine_fe = fec->FiniteElementForGeometry(child_geom);
+      if (!fine_fe) { return; } // for trace spaces, the FiniteElement might not exist
       isotr.SetIdentityTransformation(child_geom);
       isotr.SetPointMat(pmats(i));
       fine_fe->GetTransferMatrix(*coarse_fe, isotr, localP(i));
@@ -3942,7 +3961,7 @@ const FiniteElement *FiniteElementSpace::GetFE(int i) const
 #ifdef MFEM_DEBUG
       // consistency check: fec->GetOrder() and FE->GetOrder() should return
       // the same value (for standard, constant-order spaces)
-      if (!IsVariableOrder() && FE->GetDim() > 0)
+      if (!IsVariableOrder() && FE && FE->GetDim() > 0)
       {
          MFEM_ASSERT(FE->GetOrder() == fec->GetOrder(),
                      "internal error: " <<
