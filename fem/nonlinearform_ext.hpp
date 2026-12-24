@@ -92,7 +92,11 @@ protected:
    mutable Vector xe, ye;
    const FiniteElementSpace &fes;
    const Array<NonlinearFormIntegrator*> &dnfi;
+   const Array<Array<int>*> &dnfi_marker;
    const Operator *elemR; // not owned
+   /// Attributes of all mesh elements, gathered by Assemble().
+   const Array<int> *elem_attributes; // not owned
+   mutable Vector tmp_evec; // work array
    mutable Gradient Grad;
 
 public:
