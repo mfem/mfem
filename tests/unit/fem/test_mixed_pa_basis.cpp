@@ -30,7 +30,7 @@ real_t constantInput(const Vector &)
 void vectorInput(const Vector &x, Vector &v)
 {
    v = 0.0;
-   v(0) = x(1);
+   v(0) = x(0) * x(1);
 }
 
 void constantVectorInput(const Vector &, Vector &v)
@@ -328,30 +328,42 @@ real_t compareMixedVectorWeakCurlPerturbed(bool diagonal)
    return maxAbsDifference(y_fa, y_pa);
 }
 
-ActionErrors compareVectorFEMass(int dim, bool hdiv,
+ActionErrors compareVectorFEMass(int dim, bool trial_hdiv, bool test_hdiv,
                                  int trial_basis, int test_basis,
-                                 int trial_open, int test_open)
+                                 int trial_open, int test_open,
+                                 bool perturbed = false, bool diagonal = false)
 {
    Mesh mesh = (dim == 2) ?
                Mesh::MakeCartesian2D(1, 1, Element::QUADRILATERAL,
                                      true, 1.0, 1.0) :
                Mesh::MakeCartesian3D(1, 1, 1, Element::HEXAHEDRON,
                                      1.0, 1.0, 1.0);
+   if (perturbed)
+   {
+      perturbMesh(mesh);
+   }
    std::unique_ptr<FiniteElementCollection> trial_fec, test_fec;
-   if (hdiv)
+   if (trial_hdiv)
    {
       trial_fec.reset(new RT_FECollection(2, dim, trial_basis, trial_open));
-      test_fec.reset(new RT_FECollection(2, dim, test_basis, test_open));
    }
    else
    {
       trial_fec.reset(new ND_FECollection(3, dim, trial_basis, trial_open));
+   }
+   if (test_hdiv)
+   {
+      test_fec.reset(new RT_FECollection(2, dim, test_basis, test_open));
+   }
+   else
+   {
       test_fec.reset(new ND_FECollection(3, dim, test_basis, test_open));
    }
    FiniteElementSpace trial_fes(&mesh, trial_fec.get());
    FiniteElementSpace test_fes(&mesh, test_fec.get());
 
-   ConstantCoefficient coeff(1.0);
+   ConstantCoefficient scalar_coeff(1.0);
+   VectorFunctionCoefficient vector_coeff(dim, nonConstantVectorCoefficient);
    const Geometry::Type geom = (dim == 2) ? Geometry::SQUARE : Geometry::CUBE;
    const IntegrationRule &ir = IntRules.Get(geom, 8);
 
@@ -359,8 +371,10 @@ ActionErrors compareVectorFEMass(int dim, bool hdiv,
    MixedBilinearForm pa(&trial_fes, &test_fes);
    pa.SetAssemblyLevel(AssemblyLevel::PARTIAL);
 
-   auto *fa_integ = new VectorFEMassIntegrator(coeff);
-   auto *pa_integ = new VectorFEMassIntegrator(coeff);
+   auto *fa_integ = diagonal ? new VectorFEMassIntegrator(vector_coeff) :
+                    new VectorFEMassIntegrator(scalar_coeff);
+   auto *pa_integ = diagonal ? new VectorFEMassIntegrator(vector_coeff) :
+                    new VectorFEMassIntegrator(scalar_coeff);
    fa_integ->SetIntRule(&ir);
    pa_integ->SetIntRule(&ir);
    fa.AddDomainIntegrator(fa_integ);
@@ -517,7 +531,8 @@ TEST_CASE("VectorFEMass PA preserves mismatched bases",
           "[VectorFEMassIntegrator][PartialAssembly]")
 {
    const int dim = GENERATE(2, 3);
-   const bool hdiv = GENERATE(false, true);
+   const bool trial_hdiv = GENERATE(false, true);
+   const bool test_hdiv = GENERATE(false, true);
    const int trial_basis = GENERATE(BasisType::GaussLobatto,
                                     BasisType::ClosedUniform);
    const int test_basis = GENERATE(BasisType::GaussLobatto,
@@ -526,11 +541,34 @@ TEST_CASE("VectorFEMass PA preserves mismatched bases",
                                    BasisType::OpenUniform);
    const int test_open = GENERATE(BasisType::GaussLegendre,
                                   BasisType::OpenUniform);
-   CAPTURE(dim, hdiv, trial_basis, test_basis, trial_open, test_open);
+   CAPTURE(dim, trial_hdiv, test_hdiv, trial_basis, test_basis, trial_open,
+           test_open);
 
    const ActionErrors error =
-      compareVectorFEMass(dim, hdiv, trial_basis, test_basis, trial_open,
-                          test_open);
+      compareVectorFEMass(dim, trial_hdiv, test_hdiv, trial_basis, test_basis,
+                          trial_open, test_open);
+   CHECK(error.forward_error <= 1e-11);
+   CHECK(error.transpose_error <= 1e-11);
+}
+
+TEST_CASE("VectorFEMass PA transpose on perturbed mesh with mixed bases",
+          "[VectorFEMassIntegrator][PartialAssembly]")
+{
+   const int dim = GENERATE(2, 3);
+   const bool trial_hdiv = GENERATE(false, true);
+   const int trial_basis = GENERATE(BasisType::GaussLobatto,
+                                    BasisType::ClosedUniform);
+   const int test_basis = GENERATE(BasisType::GaussLobatto,
+                                   BasisType::ClosedUniform);
+   const int trial_open = GENERATE(BasisType::GaussLegendre,
+                                   BasisType::OpenUniform);
+   const int test_open = GENERATE(BasisType::GaussLegendre,
+                                  BasisType::OpenUniform);
+   CAPTURE(dim, trial_hdiv, trial_basis, test_basis, trial_open, test_open);
+
+   const ActionErrors error =
+      compareVectorFEMass(dim, trial_hdiv, !trial_hdiv, trial_basis,
+                          test_basis, trial_open, test_open, true, true);
    CHECK(error.forward_error <= 1e-11);
    CHECK(error.transpose_error <= 1e-11);
 }
