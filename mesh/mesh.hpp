@@ -314,7 +314,6 @@ public:
    /// Named sets of boundary element attributes
    AttributeSets bdr_attribute_sets;
 
-   NURBSExtension *NURBSext; ///< Optional NURBS mesh extension.
    NCMesh *ncmesh;           ///< Optional nonconforming mesh extension.
    Array<GeometricFactors*> geom_factors; ///< Optional geometric factors.
    Array<FaceGeometricFactors*> face_geom_factors; /**< Optional face geometric
@@ -753,7 +752,8 @@ public:
    /** Copy constructor. Performs a deep copy of (almost) all data, so that the
        source mesh can be modified (e.g. deleted, refined) without affecting the
        new mesh. If 'copy_nodes' is false, use a shallow (pointer) copy for the
-       nodes, if present. */
+       nodes, if present. For a NURBS mesh, the NURBSExtension is part of the
+       nodes, so it is also shared when 'copy_nodes' is false. */
    explicit Mesh(const Mesh &mesh, bool copy_nodes = true);
 
    /// Move constructor, useful for using a Mesh as a function return value.
@@ -1385,6 +1385,19 @@ public:
                            real_t &kappa_min, real_t &kappa_max,
                            Vector *Vh = NULL, Vector *Vk = NULL);
 
+   /// Return true if the mesh is a NURBS mesh.
+   /** A mesh is a NURBS mesh if its Nodes are defined on a NURBS
+       FiniteElementSpace. */
+   bool IsNURBS() const;
+
+   /** @brief Return the NURBSExtension of the mesh, i.e. the one of the
+       FiniteElementSpace of the Nodes, or NULL if this is not a NURBS mesh. */
+   /** The returned NURBSExtension is owned by the FiniteElementSpace of the
+       Nodes. */
+   NURBSExtension *NURBSExt();
+   /// Const version of NURBSExt().
+   const NURBSExtension *NURBSExt() const;
+
    /// @}
 
    /// @name Information concerning numbers of mesh entities
@@ -1526,7 +1539,7 @@ public:
    void SetPatchBdrAttribute(int i, int attr);
 
    /** Returns a deep copy of all patches. This method is not const
-       as it first sets the patches in NURBSext using control points
+       as it first sets the patches in NURBSExt() using control points
        defined by Nodes. Caller gets ownership of the returned object,
        and is responsible for deletion.*/
    void GetNURBSPatches(Array<NURBSPatch*> &patches);
@@ -2401,7 +2414,14 @@ public:
    /// Set the mesh nodes ownership flag.
    void SetNodesOwner(bool nodes_owner) { own_nodes = nodes_owner; }
    /// Replace the internal node GridFunction with the given GridFunction.
-   /** Invokes NodesUpdated(). */
+   /** Invokes NodesUpdated().
+
+       For a NURBS mesh, the NURBSExtension is owned by the FiniteElementSpace
+       of the Nodes. If the new @a nodes use the same FiniteElementSpace or the
+       same NURBSExtension, its ownership is transferred to them; this requires
+       that the mesh owns its current Nodes and that @a make_owner is true. If
+       the new @a nodes are not NURBS, the mesh becomes a standard (non-NURBS)
+       curved mesh. */
    void NewNodes(GridFunction &nodes, bool make_owner = false);
    /** @brief Swap the internal node GridFunction pointer and ownership flag
        members with the given ones. */
@@ -2429,7 +2449,8 @@ public:
    void EnsureNodes();
 
    /// Set the curvature of the mesh nodes using the given polynomial degree.
-   /** Creates a nodal GridFunction if one doesn't already exist.
+   /** Creates a nodal GridFunction if one doesn't already exist. A NURBS mesh
+       becomes a standard (non-NURBS) curved mesh.
 
        @param[in]  order       Polynomial degree of the nodal FE space. If this
                                value is <= 0 then the method will remove the

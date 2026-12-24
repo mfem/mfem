@@ -108,7 +108,7 @@ TEST_CASE("NURBS mesh reconstruction", "[NURBS]")
    // Reconstruct mesh using patches + topology
    Array<NURBSPatch*> patches;
    mesh1.GetNURBSPatches(patches);
-   const Mesh patchtopo = mesh1.NURBSext->GetPatchTopology();
+   const Mesh patchtopo = mesh1.NURBSExt()->GetPatchTopology();
 
    NURBSExtension ne(&patchtopo, patches);
    Mesh mesh2(ne);
@@ -123,12 +123,12 @@ TEST_CASE("NURBS mesh reconstruction", "[NURBS]")
    REQUIRE(error == MFEM_Approx(0.0));
 
    // Compare weights (these are stored separately from nodes)
-   REQUIRE(mesh1.NURBSext->GetWeights().Size() > 0);
-   REQUIRE(mesh1.NURBSext->GetWeights().Size() ==
-           mesh2.NURBSext->GetWeights().Size());
+   REQUIRE(mesh1.NURBSExt()->GetWeights().Size() > 0);
+   REQUIRE(mesh1.NURBSExt()->GetWeights().Size() ==
+           mesh2.NURBSExt()->GetWeights().Size());
 
-   Vector wdiff = mesh1.NURBSext->GetWeights();
-   wdiff -= mesh2.NURBSext->GetWeights();
+   Vector wdiff = mesh1.NURBSExt()->GetWeights();
+   wdiff -= mesh2.NURBSExt()->GetWeights();
    const real_t werror = wdiff.Norml2();
    REQUIRE(werror == MFEM_Approx(0.0));
 
@@ -158,26 +158,26 @@ TEST_CASE("Native NURBS HDF5 round trip", "[NURBS][HDF5]")
                                       "MFEM NURBS NC-patch mesh v1.0", true}));
 
    Mesh original(test.input, 1, 1);
-   REQUIRE(original.NURBSext != nullptr);
-   REQUIRE(original.NURBSext->NonconformingPatches() == test.nc_patch);
+   REQUIRE(original.IsNURBS());
+   REQUIRE(original.NURBSExt()->NonconformingPatches() == test.nc_patch);
 
    original.SaveNURBSHDF5(test.output);
    Mesh restored(test.output, 1, 1);
    Mesh restored2 = Mesh::LoadFromFile(test.output, 1, 1);
 
-   REQUIRE(restored.NURBSext != nullptr);
-   REQUIRE(restored2.NURBSext != nullptr);
-   REQUIRE(restored.NURBSext->NonconformingPatches() == test.nc_patch);
+   REQUIRE(restored.IsNURBS());
+   REQUIRE(restored2.IsNURBS());
+   REQUIRE(restored.NURBSExt()->NonconformingPatches() == test.nc_patch);
    REQUIRE(restored.Dimension() == original.Dimension());
    REQUIRE(restored.SpaceDimension() == original.SpaceDimension());
    REQUIRE(restored.GetNE() == original.GetNE());
    REQUIRE(restored.GetNBE() == original.GetNBE());
-   REQUIRE(restored.NURBSext->GetNP() == original.NURBSext->GetNP());
-   REQUIRE(restored.NURBSext->GetNKV() == original.NURBSext->GetNKV());
+   REQUIRE(restored.NURBSExt()->GetNP() == original.NURBSExt()->GetNP());
+   REQUIRE(restored.NURBSExt()->GetNKV() == original.NURBSExt()->GetNKV());
    REQUIRE(restored2.GetNE() == original.GetNE());
 
-   Vector weight_difference = restored.NURBSext->GetWeights();
-   weight_difference -= original.NURBSext->GetWeights();
+   Vector weight_difference = restored.NURBSExt()->GetWeights();
+   weight_difference -= original.NURBSExt()->GetWeights();
    REQUIRE(weight_difference.Normlinf() == MFEM_Approx(0.0));
 
    Vector node_difference = *restored.GetNodes();
@@ -447,7 +447,7 @@ TEST_CASE("NURBS knotvector orientation", "[NURBS]")
    // This will fail to load without CorrectPatchTopoOrientations
    auto mesh_fname = "../../miniapps/nurbs/meshes/3patch-nurbs-flipedge.mesh";
    Mesh mesh(mesh_fname, 1, 1);
-   REQUIRE(mesh.NURBSext->CheckPatches());
+   REQUIRE(mesh.NURBSExt()->CheckPatches());
 }
 
 TEST_CASE("NURBS NC-patch mesh loading", "[NURBS]")
@@ -519,20 +519,20 @@ TEST_CASE("NURBS 1D variable-order mesh load", "[NURBS]")
    REQUIRE(mesh.GetNV() == expected.nv);
 
    // NURBS extension must be present and 1D
-   REQUIRE(mesh.NURBSext != nullptr);
-   REQUIRE(mesh.NURBSext->Dimension() == 1);
+   REQUIRE(mesh.NURBSExt() != nullptr);
+   REQUIRE(mesh.NURBSExt()->Dimension() == 1);
 
    // Check that we have the expected number of knotvectors
-   const int n_kv = mesh.NURBSext->GetNKV();
+   const int n_kv = mesh.NURBSExt()->GetNKV();
    REQUIRE(n_kv == expected.nkv);
 
-   const Array<int> &orders = mesh.NURBSext->GetOrders();
+   const Array<int> &orders = mesh.NURBSExt()->GetOrders();
    REQUIRE(orders.Size() == n_kv);
 
    // Validate each KnotVector's order and number of control points.
    for (int i = 0; i < n_kv; i++)
    {
-      const KnotVector *kv = mesh.NURBSext->GetKnotVector(i);
+      const KnotVector *kv = mesh.NURBSExt()->GetKnotVector(i);
       REQUIRE(kv != nullptr);
 
       const int o   = kv->GetOrder();
@@ -555,12 +555,12 @@ TEST_CASE("NURBS 1D variable-order mesh load", "[NURBS]")
       const int max_order = orders.Max();
       mesh.DegreeElevate(max_order, max_order);
 
-      REQUIRE(mesh.NURBSext != nullptr);
+      REQUIRE(mesh.NURBSExt() != nullptr);
       REQUIRE(mesh.Dimension() == 1);
       REQUIRE(mesh.SpaceDimension() == expected.phys_dim);
-      REQUIRE(mesh.NURBSext->Dimension() == 1);
+      REQUIRE(mesh.NURBSExt()->Dimension() == 1);
 
-      const Array<int> &new_orders = mesh.NURBSext->GetOrders();
+      const Array<int> &new_orders = mesh.NURBSExt()->GetOrders();
       REQUIRE(new_orders.Size() == orders.Size());
       for (int i = 0; i < new_orders.Size(); ++i)
       {
@@ -587,18 +587,18 @@ TEST_CASE("NURBS 1D shared KnotVector in patches", "[NURBS]")
       const auto mesh_fname = "./data/nurbs-segments-same-orientation.mesh";
       Mesh mesh(mesh_fname, 1, 0);
 
-      REQUIRE(mesh.NURBSext != nullptr);
+      REQUIRE(mesh.NURBSExt() != nullptr);
       REQUIRE(mesh.Dimension() == 1);
       REQUIRE(mesh.SpaceDimension() == 2);
-      REQUIRE(mesh.NURBSext->GetNP() == 2);
-      REQUIRE(mesh.NURBSext->GetNKV() == 1);
+      REQUIRE(mesh.NURBSExt()->GetNP() == 2);
+      REQUIRE(mesh.NURBSExt()->GetNKV() == 1);
 
-      const KnotVector *unique_kv = mesh.NURBSext->GetKnotVector(0);
+      const KnotVector *unique_kv = mesh.NURBSExt()->GetKnotVector(0);
       REQUIRE(unique_kv != nullptr);
 
       Array<const KnotVector *> pkv0, pkv1;
-      mesh.NURBSext->GetPatchKnotVectors(0, pkv0);
-      mesh.NURBSext->GetPatchKnotVectors(1, pkv1);
+      mesh.NURBSExt()->GetPatchKnotVectors(0, pkv0);
+      mesh.NURBSExt()->GetPatchKnotVectors(1, pkv1);
       REQUIRE(pkv0.Size() == 1);
       REQUIRE(pkv1.Size() == 1);
 
@@ -612,18 +612,18 @@ TEST_CASE("NURBS 1D shared KnotVector in patches", "[NURBS]")
       const auto mesh_fname = "./data/nurbs-segments-opposite-orientation.mesh";
       Mesh mesh(mesh_fname, 1, 0);
 
-      REQUIRE(mesh.NURBSext != nullptr);
+      REQUIRE(mesh.NURBSExt() != nullptr);
       REQUIRE(mesh.Dimension() == 1);
       REQUIRE(mesh.SpaceDimension() == 2);
-      REQUIRE(mesh.NURBSext->GetNP() == 2);
-      REQUIRE(mesh.NURBSext->GetNKV() == 1);
+      REQUIRE(mesh.NURBSExt()->GetNP() == 2);
+      REQUIRE(mesh.NURBSExt()->GetNKV() == 1);
 
-      const KnotVector *unique_kv = mesh.NURBSext->GetKnotVector(0);
+      const KnotVector *unique_kv = mesh.NURBSExt()->GetKnotVector(0);
       REQUIRE(unique_kv != nullptr);
 
       Array<const KnotVector *> pkv0, pkv1;
-      mesh.NURBSext->GetPatchKnotVectors(0, pkv0);
-      mesh.NURBSext->GetPatchKnotVectors(1, pkv1);
+      mesh.NURBSExt()->GetPatchKnotVectors(0, pkv0);
+      mesh.NURBSExt()->GetPatchKnotVectors(1, pkv1);
       REQUIRE(pkv0.Size() == 1);
       REQUIRE(pkv1.Size() == 1);
 
@@ -649,4 +649,65 @@ TEST_CASE("NURBS NC-patch large meshes", "[MFEMData][NURBS]")
 
    mesh.NURBSUniformRefinement();
    REQUIRE(mesh.GetNE() == ne * std::pow(2, dim));
+}
+
+TEST_CASE("NURBS mesh and GridFunction save and load", "[NURBS]")
+{
+   // The variable-order mesh writes its Nodes in the FiniteElementSpace v1.0
+   // format.
+   auto mesh_fname = GENERATE("../../data/square-disc-nurbs.mesh",
+                              "../../data/nurbs-segments2d.mesh");
+   Mesh mesh(mesh_fname, 1, 1);
+   REQUIRE(mesh.IsNURBS());
+
+   std::stringstream mesh_stream;
+   mesh_stream << std::setprecision(std::numeric_limits<real_t>::max_digits10);
+   mesh.Print(mesh_stream);
+   Mesh mesh_copy(mesh_stream, 1, 1);
+   REQUIRE(mesh_copy.IsNURBS());
+   REQUIRE(mesh_copy.GetNE() == mesh.GetNE());
+   Vector nodes_diff(*mesh_copy.GetNodes());
+   nodes_diff -= *mesh.GetNodes();
+   REQUIRE(nodes_diff.Normlinf() == MFEM_Approx(0.0));
+
+   FiniteElementSpace fes(&mesh, mesh.GetNodes()->FESpace()->FEColl());
+   GridFunction x(&fes);
+   x.Randomize(1);
+   std::stringstream gf_stream;
+   gf_stream << std::setprecision(std::numeric_limits<real_t>::max_digits10);
+   x.Save(gf_stream);
+   {
+      // The loaded GridFunction must use, but not own, the mesh extension
+      GridFunction y(&mesh, gf_stream);
+      REQUIRE(y.FESpace()->GetNURBSext() == mesh.NURBSExt());
+      y -= x;
+      REQUIRE(y.Normlinf() == MFEM_Approx(0.0));
+   }
+   REQUIRE(mesh.NURBSExt()->GetNE() == mesh.GetNE());
+}
+
+TEST_CASE("NURBS mesh with non-owned standard Nodes", "[NURBS]")
+{
+   // Replacing the Nodes of a NURBS mesh by standard Nodes, which the mesh does
+   // not own, converts it to a standard curved mesh.
+   Mesh mesh("../../data/square-disc-nurbs.mesh", 1, 1);
+   REQUIRE(mesh.IsNURBS());
+   real_t area = 0.0;
+   for (int e = 0; e < mesh.GetNE(); e++) { area += mesh.GetElementVolume(e); }
+
+   const int dim = mesh.Dimension();
+   H1_FECollection fec(3, dim);
+   FiniteElementSpace fes(&mesh, &fec, dim);
+   GridFunction nodes(&fes);
+   mesh.SetNodalGridFunction(&nodes);
+   REQUIRE_FALSE(mesh.IsNURBS());
+   REQUIRE(mesh.GetNodes() == &nodes);
+   REQUIRE_FALSE(mesh.OwnsNodes());
+
+   real_t new_area = 0.0;
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      new_area += mesh.GetElementVolume(e);
+   }
+   REQUIRE(new_area == MFEM_Approx(area, 1e-2));
 }

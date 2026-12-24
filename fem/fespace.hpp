@@ -618,6 +618,13 @@ public:
    FiniteElementSpace(const FiniteElementSpace &orig, Mesh *mesh = NULL,
                       const FiniteElementCollection *fec = NULL);
 
+   /** @brief Copy constructor, as above, but using the given NURBSExtension,
+       @a ext, instead of a copy of the one of @a orig. */
+   /** The new FiniteElementSpace takes ownership of @a ext, if not NULL. */
+   FiniteElementSpace(const FiniteElementSpace &orig,
+                      Mesh *mesh, NURBSExtension *ext,
+                      const FiniteElementCollection *fec = NULL);
+
    FiniteElementSpace(Mesh *mesh,
                       const FiniteElementCollection *fec,
                       int vdim = 1, int ordering = Ordering::byNODES);
@@ -636,9 +643,15 @@ public:
    /// Returns the mesh
    inline Mesh *GetMesh() const { return mesh; }
 
+   /// Return true if the space is a NURBS space.
+   bool IsNURBS() const { return NURBSext != nullptr; }
+
    const NURBSExtension *GetNURBSext() const { return NURBSext; }
    NURBSExtension *GetNURBSext() { return NURBSext; }
    NURBSExtension *StealNURBSext();
+   /** @brief Take ownership of the NURBSExtension @a ext, which must be the
+       one used by this space. */
+   void OwnNURBSext(NURBSExtension *ext);
 
    bool Conforming() const
    {
@@ -1633,6 +1646,21 @@ public:
    /** @brief Read a FiniteElementSpace from a stream. The returned
        FiniteElementCollection is owned by the caller. */
    FiniteElementCollection *Load(Mesh *m, std::istream &input);
+   /** @brief Read a FiniteElementSpace from a stream, using the NURBSExtension
+       @a ext if the mesh @a m is not (yet) a NURBS mesh. */
+   /** This is used to read the Nodes of a NURBS mesh. If the mesh has a
+       NURBSExtension, @a ext must be NULL or the same as that extension. If
+       @a ext is used, the FiniteElementSpace takes ownership of it. The
+       returned FiniteElementCollection is owned by the caller.
+
+       When @a ext is used, the space must have the same NURBS space as
+       @a ext: the stream must not set another order, through the order of the
+       NURBS FiniteElementCollection or the v1.0 keywords "NURBS_order" or
+       "NURBS_orders". Such a stream is rejected, because the Nodes of a NURBS
+       mesh define its NURBSExtension. Streams written by Mesh::Print() always
+       satisfy this. */
+   FiniteElementCollection *Load(Mesh *m, NURBSExtension *ext,
+                                 std::istream &input);
 
    virtual ~FiniteElementSpace();
 };

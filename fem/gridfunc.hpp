@@ -142,8 +142,17 @@ public:
        Save(). The reconstructed FiniteElementSpace and FiniteElementCollection
        are owned by the GridFunction. */
    GridFunction(Mesh *m, std::istream &input);
+   /** @brief Same as above, using the NURBSExtension @a ext if @a m is not (yet)
+       a NURBS mesh, see FiniteElementSpace::Load(). */
+   /** This is used to read the Nodes of a NURBS mesh; the stream must then use
+       the order of @a ext. */
+   GridFunction(Mesh *m, NURBSExtension *ext, std::istream &input);
 
    GridFunction(Mesh *m, GridFunction *gf_array[], int num_pieces);
+   /** @brief Same as above, but the FiniteElementSpace of the merged
+       GridFunction uses, and takes ownership of, the NURBSExtension @a ext. */
+   GridFunction(Mesh *m, NURBSExtension *ext,
+                GridFunction *gf_array[], int num_pieces);
 
    /// Copy assignment. Only the data of the base class Vector is copied.
    /** It is assumed that this object and @a rhs use FiniteElementSpace%s that

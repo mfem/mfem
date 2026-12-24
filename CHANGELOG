@@ -167,6 +167,13 @@ Miscellaneous
 - Added DenseMatrixStack for storing stacks of dense matrices with
   layer-specific dimensions, including rectangular local operators.
 
+API changes
+-----------
+- Removed the public member Mesh::NURBSext. Use Mesh::NURBSExt() to access the
+  NURBSExtension of a NURBS mesh and Mesh::IsNURBS() to check for a NURBS mesh.
+  The NURBSExtension is now owned by the FiniteElementSpace of the mesh nodes,
+  so a Mesh copy with copy_nodes = false shares it with the original mesh.
+
 
 Version 4.10, released on Sep 1, 2026
 =====================================

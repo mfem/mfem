@@ -1312,7 +1312,7 @@ int main (int argc, char *argv[])
                else
                {
                   // NURBS meshes do not support PrintWithPartitioning
-                  if (mesh->NURBSext)
+                  if (mesh->IsNURBS())
                   {
                      mesh->Print(sol_sock);
                      for (int i = 0; i < mesh->GetNE(); i++)
@@ -1361,7 +1361,7 @@ int main (int argc, char *argv[])
                else
                {
                   // NURBS meshes do not support PrintWithPartitioning
-                  if (mesh->NURBSext)
+                  if (mesh->IsNURBS())
                   {
                      mesh->Print(sol_sock);
                      for (int i = 0; i < mesh->GetNE(); i++)
@@ -1446,7 +1446,7 @@ int main (int argc, char *argv[])
       {
 #ifdef MFEM_USE_HDF5
          char nurbs_format = 'a';
-         if (mesh->NURBSext)
+         if (mesh->IsNURBS())
          {
             cout << "Choose NURBS mesh format:\n"
                  << "a) MFEM ASCII\n"
@@ -1454,7 +1454,7 @@ int main (int argc, char *argv[])
                  << "--> " << flush;
             cin >> nurbs_format;
          }
-         if (mesh->NURBSext &&
+         if (mesh->IsNURBS() &&
              (nurbs_format == 'h' || nurbs_format == 'H'))
          {
             const char omesh_file[] = "mesh-explorer.h5";
