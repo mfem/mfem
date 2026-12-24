@@ -88,6 +88,12 @@ Meshing improvements
   or Mesh::SaveNURBSHDF5 for writing and the usual Mesh constructors or loaders
   for reading.
 
+- NURBS interpolation in KnotVector now uses the new BandMatrix class. The
+  interpolation points need to be increasing, which is now checked. Added
+  GetInterpolationMatrix and GetInverseInterpolationMatrix to reuse the
+  factorization, and deprecated the GetInterpolant methods with the argument
+  reuse_inverse.
+
 Linear and nonlinear solvers
 ----------------------------
 - Fixed the AmgX resource shared by the AmgXSolver instances, which used the
@@ -166,6 +172,12 @@ Miscellaneous
 
 - Added DenseMatrixStack for storing stacks of dense matrices with
   layer-specific dimensions, including rectangular local operators.
+
+- Added the classes BandMatrix and BandMatrixInverse for matrices with a small
+  bandwidth. The inverse uses the LAPACK band solvers, without LAPACK the matrix
+  is converted to a DenseMatrix. The functions BandedSolve and
+  BandedFactorizedSolve are deprecated, use BandMatrix and BandMatrixInverse
+  instead.
 
 
 Version 4.10, released on Sep 1, 2026
