@@ -136,8 +136,10 @@ public:
 
    /// Return a 2D array of pointers to the blocks, cast to type const T if
    /// T is a subclass of Operator.
-   template <typename T, typename = std::enable_if_t<std::is_base_of_v<Operator, T>>>
-   Array2D<const T*> As() const
+   template <typename T,
+             typename = std::enable_if_t<
+                std::is_base_of_v<Operator, T>>>
+                Array2D<const T*> As() const
    {
       Array2D<T*> arr(nRowBlocks, nColBlocks);
       arr = nullptr;
