@@ -425,7 +425,7 @@ TEST_CASE("SparseMatrix batch EliminateRowCol rectangular",
 TEST_CASE("SparseMatrix batch EliminateRowCol asymmetric", "[SparseMatrix]")
 {
    const int n = 16;
-   auto make_matrix = [](bool finalize)
+   auto make_matrix = [n](bool finalize)
    {
       SparseMatrix *a = new SparseMatrix(n, n);
       for (int i = 0; i < n; i++)
