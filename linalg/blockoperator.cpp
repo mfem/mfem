@@ -95,7 +95,7 @@ void BlockOperator::SetBlock(int iRow, int iCol, Operator *opt, real_t c)
    coef(iRow, iCol) = c;
 
    // Check consistency if offsets were set
-   if (row_offsets.Size() > 0 || col_offsets.Size() > 0)
+   if (row_offsets.Size() > 0 && col_offsets.Size() > 0)
    {
       MFEM_VERIFY(row_offsets[iRow+1] - row_offsets[iRow] == opt->NumRows() &&
                   col_offsets[iCol+1] - col_offsets[iCol] == opt->NumCols(),

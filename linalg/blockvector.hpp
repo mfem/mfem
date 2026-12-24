@@ -19,6 +19,9 @@
 namespace mfem
 {
 
+// Forward declaration
+class MultiVector;
+
 //! @class BlockVector
 /**
  * \brief A class to handle Vectors in a block fashion
@@ -43,6 +46,8 @@ protected:
    //! array of Vector objects used to extract blocks without allocating memory.
    /** This array is owned. */
    Vector *blocks;
+
+   MultiVector *multivector = nullptr;
 
    void SetBlocks();
 
@@ -98,6 +103,14 @@ public:
    void GetBlockView(int i, Vector & blockView);
 
    int BlockSize(int i) { return blockOffsets[i+1] - blockOffsets[i]; }
+
+   //! Return a reference to the underlying MultiVector
+   //! representation of this BlockVector.
+   MultiVector & AsMultiVector();
+
+   //! Return a const reference to the underlying MultiVector
+   //! representation of this BlockVector.
+   const MultiVector & AsMultiVector() const;
 
    //! Update method
    /**

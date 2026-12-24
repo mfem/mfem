@@ -12,6 +12,7 @@
 #include "../general/array.hpp"
 #include "vector.hpp"
 #include "blockvector.hpp"
+#include "multivector.hpp"
 
 namespace mfem
 {
@@ -21,6 +22,7 @@ void BlockVector::SetBlocks()
    for (int i = 0; i < numBlocks; ++i)
    {
       blocks[i].MakeRef(*this, blockOffsets[i], BlockSize(i));
+      multivector->MakeRef(i, blocks[i]);
    }
 }
 
@@ -28,7 +30,8 @@ BlockVector::BlockVector():
    Vector(),
    numBlocks(0),
    blockOffsets(NULL),
-   blocks(NULL)
+   blocks(NULL),
+   multivector(NULL)
 {
 
 }
@@ -40,6 +43,7 @@ BlockVector::BlockVector(const Array<int> & bOffsets):
    blockOffsets(bOffsets.GetData())
 {
    blocks = new Vector[numBlocks];
+   multivector = new MultiVector(numBlocks);
    SetBlocks();
 }
 
@@ -49,6 +53,7 @@ BlockVector::BlockVector(const Array<int> & bOffsets, MemoryType mt)
      blockOffsets(bOffsets.GetData())
 {
    blocks = new Vector[numBlocks];
+   multivector = new MultiVector(numBlocks);
    SetBlocks();
 }
 
@@ -59,6 +64,7 @@ BlockVector::BlockVector(const BlockVector & v):
    blockOffsets(v.blockOffsets)
 {
    blocks = new Vector[numBlocks];
+   multivector = new MultiVector(numBlocks);
    SetBlocks();
 }
 
@@ -69,6 +75,7 @@ BlockVector::BlockVector(real_t *data, const Array<int> & bOffsets):
    blockOffsets(bOffsets.GetData())
 {
    blocks = new Vector[numBlocks];
+   multivector = new MultiVector(numBlocks);
    SetBlocks();
 }
 
@@ -79,6 +86,7 @@ BlockVector::BlockVector(Vector &v, const Array<int> &bOffsets)
 {
    MakeRef(v, 0, blockOffsets[numBlocks]);
    blocks = new Vector[numBlocks];
+   multivector = new MultiVector(numBlocks);
    SetBlocks();
 }
 
@@ -89,6 +97,7 @@ BlockVector::BlockVector(Vector &v, int offset, const Array<int> &bOffsets)
 {
    MakeRef(v, offset, blockOffsets[numBlocks]);
    blocks = new Vector[numBlocks];
+   multivector = new MultiVector(numBlocks);
    SetBlocks();
 }
 
@@ -99,8 +108,10 @@ void BlockVector::Update(real_t *data, const Array<int> & bOffsets)
    if (numBlocks != bOffsets.Size()-1)
    {
       delete [] blocks;
+      delete multivector;
       numBlocks = bOffsets.Size()-1;
       blocks = new Vector[numBlocks];
+      multivector = new MultiVector(numBlocks);
    }
    SetBlocks();
 }
@@ -111,13 +122,16 @@ void BlockVector::Update(Vector & data, const Array<int> & bOffsets)
    if (numBlocks != bOffsets.Size()-1)
    {
       delete [] blocks;
+      delete multivector;
       numBlocks = bOffsets.Size()-1;
       blocks = new Vector[numBlocks];
+      multivector = new MultiVector(numBlocks);
    }
 
    for (int i = 0; i < numBlocks; ++i)
    {
       blocks[i].MakeRef(data, blockOffsets[i], BlockSize(i));
+      multivector->MakeRef(i, blocks[i]);
    }
    MakeRef(data, 0, blockOffsets[numBlocks]);
 }
@@ -156,8 +170,10 @@ void BlockVector::Update(const Array<int> &bOffsets, MemoryType mt)
    if (numBlocks != bOffsets.Size()-1)
    {
       delete [] blocks;
+      delete multivector;
       numBlocks = bOffsets.Size()-1;
       blocks = new Vector[numBlocks];
+      multivector = new MultiVector(numBlocks);
    }
    SetBlocks();
 }
@@ -192,11 +208,22 @@ BlockVector & BlockVector::operator=(real_t val)
 BlockVector::~BlockVector()
 {
    delete [] blocks;
+   delete multivector;
 }
 
 void BlockVector::GetBlockView(int i, Vector & blockView)
 {
    blockView.MakeRef(*this, blockOffsets[i], BlockSize(i));
+}
+
+MultiVector & BlockVector::AsMultiVector()
+{
+   return *multivector;
+}
+
+const MultiVector & BlockVector::AsMultiVector() const
+{
+   return *multivector;
 }
 
 void BlockVector::SyncToBlocks() const

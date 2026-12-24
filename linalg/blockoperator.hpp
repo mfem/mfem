@@ -115,20 +115,44 @@ public:
    const Array<int> & ColOffsets() const { return col_offsets; }
 
    /// Operator application
-   /// @note Consistent row and column offsets must be set (via SetOffsets) before calling this function.
+   /// @note Consistent row and column offsets must be set, either through the constructor
+   /// or via SetOffsets, before calling this function.
    void Mult (const Vector & x, Vector & y) const override;
 
    /// Action of the transpose operator
-   /// @note Consistent row and column offsets must be set (via SetOffsets) before calling this function.
+   /// @note Consistent row and column offsets must be set, either through the constructor
+   /// or via SetOffsets, before calling this function.
    void MultTranspose (const Vector & x, Vector & y) const override;
 
    /// Apply the block operator to a MultiVector.
-   /// @note This function does not check consistency of the block sizes with the MultiVector dimensions.
+   /// @note This function does NOT check consistency of the block sizes with
+   /// the MultiVector dimensions.
    void MultMV(const MultiVector & x, MultiVector & y) const override;
 
    /// Apply the transpose of the block operator to a MultiVector.
-   /// @note This function does not check consistency of the block sizes with the MultiVector dimensions.
+   /// @note This function does NOT check consistency of the block sizes with
+   /// the MultiVector dimensions.
    void MultTransposeMV(const MultiVector & x, MultiVector & y) const override;
+
+   /// Return a 2D array of pointers to the blocks, cast to type const T if
+   /// T is a subclass of Operator.
+   template <typename T, typename = std::enable_if_t<std::is_base_of_v<Operator, T>>>
+   Array2D<const T*> As() const
+   {
+      Array2D<T*> arr(nRowBlocks, nColBlocks);
+      arr = nullptr;
+      for (int i = 0; i < nRowBlocks; ++i)
+      {
+         for (int j = 0; j < nColBlocks; ++j)
+         {
+            if (op(i, j))
+            {
+               arr(i, j) = static_cast<const T*>(op(i, j));
+            }
+         }
+      }
+      return arr;
+   }
 
 #ifdef MFEM_USE_MPI
    /** @brief Returns a monolithic HypreParMatrix formed by merging the blocks of
