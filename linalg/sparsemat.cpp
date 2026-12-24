@@ -1036,7 +1036,7 @@ void SparseMatrix::PartMult(
    auto d_J = Read(J, nnz);
    auto d_A = Read(A, nnz);
    auto d_x = x.Read();
-   auto d_y = y.Write();
+   auto d_y = y.ReadWrite();
    mfem::forall(n, [=] MFEM_HOST_DEVICE (int i)
    {
       const int r = d_rows[i];
