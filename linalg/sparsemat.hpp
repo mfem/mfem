@@ -573,8 +573,9 @@ public:
    bool ColumnsAreSorted() const { return isSorted; }
 
    /** @brief Remove entries smaller in absolute value than a given tolerance
-       @a tol. If @a fix_empty_rows is true, a zero value is inserted in the
-       diagonal entry (for square matrices only) */
+       @a tol. If @a fix_empty_rows is true and the matrix is square, a zero
+       value is inserted in the diagonal entry of each empty row. For
+       rectangular matrices, @a fix_empty_rows is ignored. */
    void Threshold(real_t tol, bool fix_empty_rows = false);
 
    /** Split the matrix into M x N blocks of sparse matrices in CSR format.
