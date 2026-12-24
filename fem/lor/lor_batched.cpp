@@ -150,6 +150,10 @@ int BatchedLORAssembly::FillI(SparseMatrix &A) const
 
    const int ndof_per_el = fes_ho.GetTypicalFE()->GetDof();
    const int nel_ho = fes_ho.GetNE();
+   MFEM_VERIFY(nel_ho == 0 || sparse_mapping.Size() > 0,
+               "LOR assembly buffers are empty; this internal helper is only "
+               "valid after AssemblyKernel() and before Assemble() releases "
+               "the buffers");
    const int nnz_per_row = sparse_mapping.Size()/ndof_per_el;
 
    const ElementDofOrdering ordering = ElementDofOrdering::LEXICOGRAPHIC;
@@ -243,6 +247,11 @@ void BatchedLORAssembly::FillJAndData(SparseMatrix &A) const
    const int nvdof = fes_ho.GetVSize();
    const int ndof_per_el = fes_ho.GetTypicalFE()->GetDof();
    const int nel_ho = fes_ho.GetNE();
+   MFEM_VERIFY(nel_ho == 0 ||
+               (sparse_mapping.Size() > 0 && sparse_ij.Size() > 0),
+               "LOR assembly buffers are empty; this internal helper is only "
+               "valid after AssemblyKernel() and before Assemble() releases "
+               "the buffers");
    const int nnz_per_row = sparse_mapping.Size()/ndof_per_el;
 
    const ElementDofOrdering ordering = ElementDofOrdering::LEXICOGRAPHIC;
@@ -374,8 +383,12 @@ void BatchedLORAssembly::FillJAndData(SparseMatrix &A) const
 
 void BatchedLORAssembly::SparseIJToCSR_DG(OperatorHandle &A) const
 {
-   const int ndof_per_el = fes_ho.GetFE(0)->GetDof();
    const int nel_ho = fes_ho.GetNE();
+   MFEM_VERIFY(nel_ho > 0 && sparse_ij.Size() > 0,
+               "LOR assembly buffers are empty or the mesh has no elements; "
+               "this internal helper is only valid after AssemblyKernel() and "
+               "before Assemble() releases the buffers");
+   const int ndof_per_el = fes_ho.GetTypicalFE()->GetDof();
    const int nnz_per_row = sparse_ij.Size()/ndof_per_el/nel_ho;
    const int dim = fes_ho.GetMesh()->Dimension();
    const int nrows = nel_ho*ndof_per_el;
@@ -622,32 +635,39 @@ void BatchedLORAssembly::AssembleWithoutBC(BilinearForm &a, OperatorHandle &A)
          AssemblyKernel<BatchedLOR_DG>(a);
       }
       SparseIJToCSR_DG(A);
-      return;
+   }
+   else
+   {
+      if (dynamic_cast<const H1_FECollection*>(fec))
+      {
+         if (HasIntegrators<DiffusionIntegrator, MassIntegrator>(a))
+         {
+            AssemblyKernel<BatchedLOR_H1>(a);
+         }
+      }
+      else if (dynamic_cast<const ND_FECollection*>(fec))
+      {
+         if (HasIntegrators<CurlCurlIntegrator, VectorFEMassIntegrator>(a))
+         {
+            AssemblyKernel<BatchedLOR_ND>(a);
+         }
+      }
+      else if (dynamic_cast<const RT_FECollection*>(fec))
+      {
+         if (HasIntegrators<DivDivIntegrator, VectorFEMassIntegrator>(a))
+         {
+            AssemblyKernel<BatchedLOR_RT>(a);
+         }
+      }
+
+      SparseIJToCSR(A);
    }
 
-   if (dynamic_cast<const H1_FECollection*>(fec))
-   {
-      if (HasIntegrators<DiffusionIntegrator, MassIntegrator>(a))
-      {
-         AssemblyKernel<BatchedLOR_H1>(a);
-      }
-   }
-   else if (dynamic_cast<const ND_FECollection*>(fec))
-   {
-      if (HasIntegrators<CurlCurlIntegrator, VectorFEMassIntegrator>(a))
-      {
-         AssemblyKernel<BatchedLOR_ND>(a);
-      }
-   }
-   else if (dynamic_cast<const RT_FECollection*>(fec))
-   {
-      if (HasIntegrators<DivDivIntegrator, VectorFEMassIntegrator>(a))
-      {
-         AssemblyKernel<BatchedLOR_RT>(a);
-      }
-   }
-
-   SparseIJToCSR(A);
+   // The elementwise matrices are only needed to form the local CSR matrix.
+   // Release them before the (parallel) RAP to reduce peak memory usage. They
+   // are reallocated if this object is used to assemble again.
+   sparse_ij.Destroy();
+   sparse_mapping.DeleteAll();
 }
 
 #ifdef MFEM_USE_MPI
