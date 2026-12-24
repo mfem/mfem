@@ -10,6 +10,7 @@
 // CONTRIBUTING.md for details.
 
 #include "mfem.hpp"
+#include "mfem-performance.hpp"
 #include "unit_tests.hpp"
 
 using namespace mfem;
@@ -5994,3 +5995,123 @@ TEST_CASE("3D Bilinear Div Div Integrators",
 }
 
 } // namespace bilininteg_3d
+
+namespace
+{
+// Exercise partial batches in scalar builds too, using AutoSIMD's fallback.
+struct FourElementTraits : NoSIMDTraits<real_t, real_t>
+{
+   static constexpr int simd_size = 4;
+   static constexpr int align_bytes = simd_size*sizeof(real_t);
+   using vcomplex_t = AutoSIMD<real_t, simd_size, align_bytes>;
+   using vreal_t = vcomplex_t;
+   using vint_t = AutoSIMD<int, simd_size, simd_size*sizeof(int)>;
+};
+}
+
+TEST_CASE("Templated diffusion with a partial element batch",
+          "[PartialAssembly]")
+{
+   const int ne = GENERATE(1, 2, 3, 4, 5);
+   CAPTURE(ne);
+   Mesh mesh = Mesh::MakeCartesian3D(ne, 1, 1, Element::HEXAHEDRON);
+   mesh.SetCurvature(1, true, 3, Ordering::byVDIM);
+   for (int e = 0; e < ne; ++e) { mesh.GetElement(e)->SetAttribute(1 + e%2); }
+   mesh.SetAttributes();
+   H1_FECollection elements(2, 3);
+   FiniteElementSpace space(&mesh, &elements);
+
+   using MeshSpace = L2_FiniteElementSpace<L2_FiniteElement<Geometry::CUBE, 1>>;
+   using MeshType = TMesh<MeshSpace, VectorLayout<Ordering::byVDIM, 3>>;
+   using SolSpace = H1_FiniteElementSpace<H1_FiniteElement<Geometry::CUBE, 2>>;
+   using Rule = TIntegrationRule<Geometry::CUBE, 5>;
+   using Integrator =
+      TIntegrator<TPiecewiseConstCoefficient<>, TDiffusionKernel>;
+   Vector coefficients({1.0, 3.0});
+   TPiecewiseConstCoefficient<> templated_coefficient(coefficients);
+   TBilinearForm<MeshType, SolSpace, Rule, Integrator, ScalarLayout,
+                 real_t, real_t, FourElementTraits> test(
+                    Integrator(templated_coefficient), space);
+   PWConstCoefficient coefficient(coefficients);
+   BilinearForm reference(&space);
+   reference.AddDomainIntegrator(new DiffusionIntegrator(coefficient,
+                                                         &Rule::GetIntRule()));
+   reference.Assemble();
+   reference.Finalize();
+
+   Vector input(space.GetVSize()), expected(input.Size()), actual(input.Size());
+   input.Randomize(19);
+   reference.Mult(input, expected);
+   const real_t tolerance =
+      MFEM_PRECISION_SWITCH(1e-12, 1e-5)*expected.Normlinf();
+   test.Mult(input, actual);
+   actual -= expected;
+   REQUIRE(actual.Normlinf() <= tolerance);
+   test.Assemble();
+   test.Mult(input, actual);
+   actual -= expected;
+   REQUIRE(actual.Normlinf() <= tolerance);
+
+   SparseMatrix matrix(space.GetVSize());
+   test.AssembleMatrix(matrix);
+   matrix.Finalize();
+   matrix.Mult(input, actual);
+   actual -= expected;
+   REQUIRE(actual.Normlinf() <= tolerance);
+}
+
+TEST_CASE("Templated partial batch extraction", "[PartialAssembly]")
+{
+   Mesh mesh = Mesh::MakeCartesian2D(2, 1, Element::QUADRILATERAL);
+   H1_FECollection fec(1, 2);
+   FiniteElementSpace fes(&mesh, &fec, 2, Ordering::byNODES);
+
+   using FE = H1_FiniteElement<Geometry::SQUARE, 1>;
+   using Space = H1_FiniteElementSpace<FE>;
+   FE fe;
+   Space tfes(fe, fes);
+   using VL = VectorLayout<Ordering::byNODES, 2>;
+   VL vl(fes);
+
+   Vector global(fes.GetVSize());
+   for (int i = 0; i < global.Size(); i++) { global[i] = real_t(i + 1); }
+
+   using vreal_t = FourElementTraits::vreal_t;
+   using Tensor = TTensor3<FE::dofs, 2, 1, vreal_t>;
+   Tensor values;
+   tfes.SetElement(0);
+   tfes.VectorExtract(vl, global, values.layout, values);
+
+   using RefSIMD = AutoSIMD<real_t, 1, sizeof(real_t)>;
+   using RefTensor = TTensor3<FE::dofs, 2, 2, RefSIMD>;
+   RefTensor reference;
+   tfes.VectorExtract(vl, global, reference.layout, reference);
+
+   for (int k = 0; k < 2; k++)
+   {
+      for (int i = 0; i < FE::dofs; i++)
+      {
+         const vreal_t &v = values[values.layout.ind(i,k,0)];
+         const real_t first = reference[reference.layout.ind(i,k,0)][0];
+         const real_t second = reference[reference.layout.ind(i,k,1)][0];
+         REQUIRE(v[0] == first);
+         REQUIRE(v[1] == second);
+         REQUIRE(v[2] == second);
+         REQUIRE(v[3] == second);
+      }
+   }
+
+   using ComponentTensor = TTensor3<FE::dofs, 1, 1, vreal_t>;
+   ComponentTensor components;
+   tfes.ExtractComponents(1, vl, global, components.layout, components);
+   for (int i = 0; i < FE::dofs; i++)
+   {
+      const vreal_t &v = components[components.layout.ind(i,0,0)];
+      const real_t first = reference[reference.layout.ind(i,1,0)][0];
+      const real_t second = reference[reference.layout.ind(i,1,1)][0];
+      REQUIRE(v[0] == first);
+      REQUIRE(v[1] == second);
+      REQUIRE(v[2] == second);
+      REQUIRE(v[3] == second);
+   }
+}
