@@ -3936,78 +3936,78 @@ void Mult(const Array2D<const SparseMatrix *> &A,
           const Array2D<const SparseMatrix *> &B,
           Array2D<SparseMatrix *> &C)
 {
-    int nrow = A.NumRows();
-    int ncol = B.NumCols();
-    int k = A.NumCols();
+   int nrow = A.NumRows();
+   int ncol = B.NumCols();
+   int k = A.NumCols();
 
-    MFEM_ASSERT(A.NumCols() == B.NumRows(), "Incompatible block dimensions.");
-    C.SetSize(nrow, ncol);
-    C = nullptr;
-    for (int i = 0; i < nrow; i++)
-    {
-        for (int j = 0; j < ncol; j++)
-        {
-            SparseMatrix *sum = nullptr;
-            for (int l = 0; l < k; l++)
+   MFEM_ASSERT(A.NumCols() == B.NumRows(), "Incompatible block dimensions.");
+   C.SetSize(nrow, ncol);
+   C = nullptr;
+   for (int i = 0; i < nrow; i++)
+   {
+      for (int j = 0; j < ncol; j++)
+      {
+         SparseMatrix *sum = nullptr;
+         for (int l = 0; l < k; l++)
+         {
+            if (A(i, l) && B(l, j))
             {
-                if (A(i, l) && B(l, j))
-                {
-                    SparseMatrix *prod = Mult(*A(i, l), *B(l, j));
-                    if (sum)
-                    {
-                        SparseMatrix *tmp = Add(*sum, *prod);
-                        delete sum;
-                        delete prod;
-                        sum = tmp;
-                    }
-                    else
-                    {
-                        sum = prod;
-                    }
-                }
+               SparseMatrix *prod = Mult(*A(i, l), *B(l, j));
+               if (sum)
+               {
+                  SparseMatrix *tmp = Add(*sum, *prod);
+                  delete sum;
+                  delete prod;
+                  sum = tmp;
+               }
+               else
+               {
+                  sum = prod;
+               }
             }
-            C(i, j) = sum;
-        }
-    }
+         }
+         C(i, j) = sum;
+      }
+   }
 }
 
 void TransposeMult(const Array2D<const SparseMatrix *> &A,
                    const Array2D<const SparseMatrix *> &B,
                    Array2D<SparseMatrix *> &C)
 {
-    int nrow = A.NumCols();
-    int ncol = B.NumCols();
-    int k = A.NumRows();
+   int nrow = A.NumCols();
+   int ncol = B.NumCols();
+   int k = A.NumRows();
 
-    MFEM_ASSERT(A.NumRows() == B.NumRows(), "Incompatible block dimensions.");
-    C.SetSize(nrow, ncol);
-    C = nullptr;
-    for (int i = 0; i < nrow; i++)
-    {
-        for (int j = 0; j < ncol; j++)
-        {
-            SparseMatrix *sum = nullptr;
-            for (int l = 0; l < k; l++)
+   MFEM_ASSERT(A.NumRows() == B.NumRows(), "Incompatible block dimensions.");
+   C.SetSize(nrow, ncol);
+   C = nullptr;
+   for (int i = 0; i < nrow; i++)
+   {
+      for (int j = 0; j < ncol; j++)
+      {
+         SparseMatrix *sum = nullptr;
+         for (int l = 0; l < k; l++)
+         {
+            if (A(l, i) && B(l, j))
             {
-                if (A(l, i) && B(l, j))
-                {
-                    SparseMatrix *prod = TransposeMult(*A(l, i), *B(l, j));
-                    if (sum)
-                    {
-                        SparseMatrix *tmp = Add(*sum, *prod);
-                        delete sum;
-                        delete prod;
-                        sum = tmp;
-                    }
-                    else
-                    {
-                        sum = prod;
-                    }
-                }
+               SparseMatrix *prod = TransposeMult(*A(l, i), *B(l, j));
+               if (sum)
+               {
+                  SparseMatrix *tmp = Add(*sum, *prod);
+                  delete sum;
+                  delete prod;
+                  sum = tmp;
+               }
+               else
+               {
+                  sum = prod;
+               }
             }
-            C(i, j) = sum;
-        }
-    }
+         }
+         C(i, j) = sum;
+      }
+   }
 }
 
 SparseMatrix *MultAbstractSparseMatrix (const AbstractSparseMatrix &A,
