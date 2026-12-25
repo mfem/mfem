@@ -18,7 +18,9 @@ fi
 if grep -rn 'unsafe' mfem_kernels/src/; then
   exit 1
 fi
-if python3 "$RATTLE_DSP/docs/dsp/tools/dup_scan.py" --min 2 --extra "$ROOT" | grep -q "DUPLICATE"; then
+dup_out="$(python3 "$RATTLE_DSP/docs/dsp/tools/dup_scan.py" --min 2 --extra "$ROOT")"
+if printf '%s\n' "$dup_out" | grep -q "DUPLICATE"; then
+  printf '%s\n' "$dup_out" | grep "DUPLICATE" >&2
   exit 1
 fi
 
