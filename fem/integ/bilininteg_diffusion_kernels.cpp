@@ -78,8 +78,12 @@ DiffusionIntegrator::Kernels::Kernels()
    DiffusionIntegrator::AddSpecialization<3,6,7>();
    DiffusionIntegrator::AddSpecialization<3,7,8>();
    DiffusionIntegrator::AddSpecialization<3,8,9>();
-   // others
+   // others (including curved g=2 / ND-matched Q = P + 3, i.e., Q = D + 2)
+   DiffusionIntegrator::AddSpecialization<3,2,4>();
+   DiffusionIntegrator::AddSpecialization<3,3,5>();
    DiffusionIntegrator::AddSpecialization<3,4,6>();
+   DiffusionIntegrator::AddSpecialization<3,5,7>();
+   DiffusionIntegrator::AddSpecialization<3,6,8>();
    DiffusionIntegrator::AddSpecialization<3,5,8>();
 }
 
