@@ -140,18 +140,30 @@ TEST_CASE("GridFunction::GetBounds with positive bases",
       gf(dofs[native]) = c_q[l % nb] + s;
    }
 
-   // Check that gf represents q: its minimum along x matches the exact one.
+   // Check that gf represents q by computing its exact
+   // minimum along x from three point evaluations.
    IntegrationPoint ip;
    ip.Set3(0.0, 0.5, 0.5);
-   real_t sampled_min = infinity();
-   for (int k = 0; k <= 10000; k++)
+   const real_t q0 = gf.GetValue(0, ip);
+   ip.x = 0.5;
+   const real_t qh = gf.GetValue(0, ip);
+   ip.x = 1.0;
+   const real_t q1 = gf.GetValue(0, ip);
+   // Reconstruct q(x) = a*x*x + b*x + c.
+   const real_t a = 2.0 * (q0 + q1 - 2.0 * qh);
+   const real_t b = q1 - q0 - a;
+   real_t gf_min = std::min(q0, q1);
+   if (a > 0.0)
    {
-      ip.x = k / 10000.0;
-      sampled_min = std::min(sampled_min, gf.GetValue(0, ip));
+      const real_t xmin = -b / (2.0 * a);
+      if (xmin > 0.0 && xmin < 1.0)
+      {
+         gf_min = std::min(gf_min, (a * xmin + b) * xmin + q0);
+      }
    }
    const real_t qmin = QMin(s);
-   REQUIRE(sampled_min == MFEM_Approx(qmin, 1e-6));
-
+   REQUIRE(gf_min == MFEM_Approx(qmin, 1e-6));
+   
    Vector lower, upper;
    gf.GetBounds(lower, upper);
    CAPTURE(qmin, lower(0));
