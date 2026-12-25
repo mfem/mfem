@@ -777,6 +777,23 @@ SparseMatrix *TransposeMult(const SparseMatrix &A, const SparseMatrix &B);
 SparseMatrix *MultAbstractSparseMatrix (const AbstractSparseMatrix &A,
                                         const AbstractSparseMatrix &B);
 
+/// Block matrix-matrix multiplication (C = A B) for 2D array of SparseMatrix objects
+/// @note A and B matrices must be finalized before calling this function.
+/// NULL entries are allowed and treated as zero matrices. New SparseMatrix
+/// objects will be created to store the results.
+void Mult(const Array2D<const SparseMatrix *> &A,
+          const Array2D<const SparseMatrix *> &B,
+          Array2D<SparseMatrix *> &C);
+
+/// Block matrix-matrix multiplication (C = A^T B) for 2D array of SparseMatrix objects
+/// @note A and B matrices must be finalized before calling this function.
+/// NULL entries are allowed and treated as zero matrices. New SparseMatrix
+/// objects will be created to store the results.
+void TransposeMult(const Array2D<const SparseMatrix *> &A,
+                   const Array2D<const SparseMatrix *> &B,
+                   Array2D<SparseMatrix *> &C);
+
+
 /// Matrix product A.B
 DenseMatrix *Mult(const SparseMatrix &A, DenseMatrix &B);
 

@@ -3075,6 +3075,88 @@ HypreParMatrix * ParMult(const HypreParMatrix *A, const HypreParMatrix *B,
    return C;
 }
 
+void ParMult(const Array2D<const HypreParMatrix *> &A,
+             const Array2D<const HypreParMatrix *> &B,
+             Array2D<HypreParMatrix *> &C)
+{
+   int nrow = A.NumRows();
+   int ncol = B.NumCols();
+   int k = A.NumCols();
+   MFEM_ASSERT(A.NumCols() == B.NumRows(), "Incompatible block dimensions.");
+   C.SetSize(nrow, ncol);
+   C = nullptr;
+   for (int i = 0; i < nrow; i++)
+   {
+      for (int j = 0; j < ncol; j++)
+      {
+         HypreParMatrix *sum = nullptr;
+         for (int l = 0; l < k; l++)
+         {
+            if (A(i, l) && B(l, j))
+            {
+               HypreParMatrix *prod = ParMult(A(i, l), B(l, j), true);
+               if (sum)
+               {
+                  HypreParMatrix *tmp = ParAdd(sum, prod);
+                  tmp->CopyRowStarts();
+                  tmp->CopyColStarts();
+                  delete sum;
+                  delete prod;
+                  sum = tmp;
+               }
+               else
+               {
+                  sum = prod;
+               }
+            }
+         }
+         C(i, j) = sum;
+      }
+   }
+}
+
+void ParTransposeMult(const Array2D<const HypreParMatrix *> &A,
+                      const Array2D<const HypreParMatrix *> &B,
+                      Array2D<HypreParMatrix *> &C)
+{
+   int nrow = A.NumCols();
+   int ncol = B.NumCols();
+   int k = A.NumRows();
+   MFEM_ASSERT(A.NumRows() == B.NumRows(), "Incompatible block dimensions.");
+   C.SetSize(nrow, ncol);
+   C = nullptr;
+   for (int i = 0; i < nrow; i++)
+   {
+      for (int j = 0; j < ncol; j++)
+      {
+         HypreParMatrix *sum = nullptr;
+         for (int l = 0; l < k; l++)
+         {
+            if (A(l, i) && B(l, j))
+            {
+               HypreParMatrix *At = A(l, i)->Transpose();
+               HypreParMatrix *prod = ParMult(At, B(l, j), true);
+               delete At;
+               if (sum)
+               {
+                  HypreParMatrix *tmp = ParAdd(sum, prod);
+                  tmp->CopyRowStarts();
+                  tmp->CopyColStarts();
+                  delete sum;
+                  delete prod;
+                  sum = tmp;
+               }
+               else
+               {
+                  sum = prod;
+               }
+            }
+         }
+         C(i, j) = sum;
+      }
+   }
+}
+
 HypreParMatrix * RAP(const HypreParMatrix *A, const HypreParMatrix *P)
 {
    hypre_ParCSRMatrix * rap;

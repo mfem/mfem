@@ -1053,6 +1053,20 @@ HypreParMatrix * ParMult(const HypreParMatrix *A, const HypreParMatrix *B,
     the same col_map_offd arrays. */
 HypreParMatrix * ParAdd(const HypreParMatrix *A, const HypreParMatrix *B);
 
+/// Block matrix-matrix multiplication (C = A B) for 2D array of HypreParMatrix objects
+/// @note NULL entries are allowed and treated as zero matrices. New HypreParMatrix
+/// objects will be created to store the results.
+void ParMult(const Array2D<const HypreParMatrix *> &A,
+             const Array2D<const HypreParMatrix *> &B,
+             Array2D<HypreParMatrix *> &C);
+
+/// Block matrix-matrix multiplication (C = A^T B) for 2D array of HypreParMatrix objects
+/// @note NULL entries are allowed and treated as zero matrices. New HypreParMatrix
+/// objects will be created to store the results.
+void ParTransposeMult(const Array2D<const HypreParMatrix *> &A,
+                      const Array2D<const HypreParMatrix *> &B,
+                      Array2D<HypreParMatrix *> &C);
+
 /// Returns the matrix P^t * A * P
 HypreParMatrix * RAP(const HypreParMatrix *A, const HypreParMatrix *P);
 /// Returns the matrix Rt^t * A * P

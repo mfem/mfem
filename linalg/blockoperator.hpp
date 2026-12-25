@@ -134,12 +134,12 @@ public:
    /// the MultiVector dimensions.
    void MultTransposeMV(const MultiVector & x, MultiVector & y) const override;
 
-   /// Return a 2D array of pointers to the blocks, cast to type const T if
-   /// T is a subclass of Operator.
+   /// Return a 2D array of pointers to the blocks, cast to type T if
+   /// T is a base of Operator.
    template <typename T,
              typename = std::enable_if_t<
                 std::is_base_of_v<Operator, T>>>
-                Array2D<const T*> As() const
+                Array2D<T*> As() const
    {
       Array2D<T*> arr(nRowBlocks, nColBlocks);
       arr = nullptr;
@@ -149,7 +149,7 @@ public:
          {
             if (op(i, j))
             {
-               arr(i, j) = static_cast<const T*>(op(i, j));
+               arr(i, j) = static_cast<T*>(op(i, j));
             }
          }
       }
