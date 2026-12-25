@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-3-Clause
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "mfem_kernels",
+    proved = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/std",
+        "@rattle_dsp_proofs//dsp_core",
+    ],
+)
+
+rattle_test(
+    name = "mfem_kernels_test",
+    size = "small",
+    crate = ":mfem_kernels",
+    proved = True,
+)

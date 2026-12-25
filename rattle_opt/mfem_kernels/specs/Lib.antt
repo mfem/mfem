@@ -1,0 +1,4 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+-- Specifications for `mfem_kernels`.
+
+pub from Rattle.dsp_core.specs.Lanes use clane_f64, lane_f64

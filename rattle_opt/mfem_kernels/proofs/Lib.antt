@@ -1,0 +1,51 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.dsp_core.specs.Lanes use clane_f64, lane_f64
+from Rattle.dsp_core.specs.Lemmas.Canon use canon
+from Rattle.dsp_core.specs.Lemmas.SimdLanes use splat_lane_eq
+from Rattle.dsp_core.specs.Lemmas.SimdLanes64 use simd_add64_rc, simd_mul64
+use Rattle.mfem_kernels.crate.needs
+from RattleIeee.Float use canonicalize
+from native.List use elements
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (with_elements, auto, canon, elements)
+
+pub axpy_f64x4-returns {𝓁} : needs.axpy_f64x4-returns-goal {𝓁}
+axpy_f64x4-returns known l lt =
+    let hp = simd_mul64 known.args.va known.args.vx known.mul-prod.result l known.mul-prod.ensures.value omega omega in
+    let ha = simd_add64_rc known.args.vy known.mul-prod.result known.add.result l known.add.ensures.value omega omega in
+    grind_qf only (hp, ha)
+
+pub vec_axpy_f64_opt-axpy_opt_main-preserved {𝓁} : needs.vec_axpy_f64_opt-axpy_opt_main-preserved-goal {𝓁}
+vec_axpy_f64_opt-axpy_opt_main-preserved known =
+    let i = known.axpy_opt_main.i in
+    let prev_done = known.axpy_opt_main.invariant.2 in
+    let prev_rest = known.axpy_opt_main.invariant.3 in
+    ( omega
+    , omega
+    , λ k hlt.
+        let c : (k < i) ⊎ (i ≤ k) = omega in
+        elim c [
+          | inl lt_i ↦
+              ap canonicalize (known.store_f64x4.ensures.before k lt_i) ∙ prev_done k lt_i
+          | inr ge_i ↦
+              let l = k - i in
+              let hl : l < 4 = omega in
+              let hk : i + l ≡ k = omega only ge_i in
+              let hst = ap (λ idx. clane_f64 known.borrow-store_f64x4.new idx) (sym hk)
+                  ∙ ap canonicalize (known.store_f64x4.ensures.inside l hl) in
+              let hvr = known.axpy_f64x4-vr.ensures.value l hl in
+              let lvx = known.load_f64x4-vx.ensures.value l hl ∙ ap (lane_f64 known.args.x.now) hk in
+              let lvy = known.load_f64x4-vy.ensures.value l hl ∙ ap (lane_f64 known.axpy_opt_main.y) hk ∙ prev_rest k ge_i omega in
+              let lva = splat_lane_eq 4 known.args.alpha known.splat-va.result l known.splat-va.ensures.value hl in
+              grind_qf only (hst, hvr, lvx, lvy, lva)
+        ]
+    , λ k hge hlt.
+        known.store_f64x4.ensures.after k (omega hge) omega ∙ prev_rest k (omega hge) hlt
+    )
