@@ -3009,13 +3009,20 @@ HypreParMatrix *Add(real_t alpha, const HypreParMatrix &A,
    return C;
 }
 
-HypreParMatrix * ParAdd(const HypreParMatrix *A, const HypreParMatrix *B)
+HypreParMatrix * ParAdd(const HypreParMatrix *A, const HypreParMatrix *B,
+                        bool own_matrix)
 {
    hypre_ParCSRMatrix * C = internal::hypre_ParCSRMatrixAdd(*A,*B);
 
    if (!hypre_ParCSRMatrixCommPkg(C)) { hypre_MatvecCommPkgCreate(C); }
 
-   return new HypreParMatrix(C);
+   HypreParMatrix *C_hyp = new HypreParMatrix(C);
+   if (own_matrix)
+   {
+      C_hyp->CopyRowStarts();
+      C_hyp->CopyColStarts();
+   }
+   return C_hyp;
 }
 
 #else
@@ -3034,7 +3041,8 @@ HypreParMatrix *Add(real_t alpha, const HypreParMatrix &A,
    return new HypreParMatrix(C);
 }
 
-HypreParMatrix * ParAdd(const HypreParMatrix *A, const HypreParMatrix *B)
+HypreParMatrix * ParAdd(const HypreParMatrix *A, const HypreParMatrix *B,
+                        bool own_matrix)
 {
    hypre_ParCSRMatrix *C;
 #if MFEM_HYPRE_VERSION <= 22000
@@ -3043,8 +3051,14 @@ HypreParMatrix * ParAdd(const HypreParMatrix *A, const HypreParMatrix *B)
    hypre_ParCSRMatrixAdd(1.0, *A, 1.0, *B, &C);
 #endif
    if (!hypre_ParCSRMatrixCommPkg(C)) { hypre_MatvecCommPkgCreate(C); }
+   HypreParMatrix *C_hyp = new HypreParMatrix(C);
+   if (own_matrix)
+   {
+      C_hyp->CopyRowStarts();
+      C_hyp->CopyColStarts();
+   }
 
-   return new HypreParMatrix(C);
+   return C_hyp;
 }
 
 #endif
@@ -3097,9 +3111,7 @@ void ParMult(const Array2D<const HypreParMatrix *> &A,
                HypreParMatrix *prod = ParMult(A(i, l), B(l, j), true);
                if (sum)
                {
-                  HypreParMatrix *tmp = ParAdd(sum, prod);
-                  tmp->CopyRowStarts();
-                  tmp->CopyColStarts();
+                  HypreParMatrix *tmp = ParAdd(sum, prod, true);
                   delete sum;
                   delete prod;
                   sum = tmp;
@@ -3139,9 +3151,7 @@ void ParTransposeMult(const Array2D<const HypreParMatrix *> &A,
                delete At;
                if (sum)
                {
-                  HypreParMatrix *tmp = ParAdd(sum, prod);
-                  tmp->CopyRowStarts();
-                  tmp->CopyColStarts();
+                  HypreParMatrix *tmp = ParAdd(sum, prod, true);
                   delete sum;
                   delete prod;
                   sum = tmp;

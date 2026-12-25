@@ -1051,7 +1051,8 @@ HypreParMatrix * ParMult(const HypreParMatrix *A, const HypreParMatrix *B,
 /// Returns the matrix A + B
 /** It is assumed that both matrices use the same row and column partitions and
     the same col_map_offd arrays. */
-HypreParMatrix * ParAdd(const HypreParMatrix *A, const HypreParMatrix *B);
+HypreParMatrix * ParAdd(const HypreParMatrix *A, const HypreParMatrix *B,
+                        bool own_matrix = false);
 
 /// Block matrix-matrix multiplication (C = A B) for 2D array of HypreParMatrix objects
 /// @note NULL entries are allowed and treated as zero matrices. New HypreParMatrix
