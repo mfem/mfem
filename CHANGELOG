@@ -18,8 +18,35 @@ GPU computing
 
 - Fixed RAJA CUDA/HIP element coverage when using a smaller fixed launch grid.
 
+- Fixed a crash on the debug device with hypre built without GPU support:
+  HypreParVector wrapped the host data of hypre as debug host memory, so that
+  a device access could protect unrelated data on the same host page.
+
+- Fixed the Umpire device memory types, which allocated on the device 0 when
+  the configured device was another one.
+
+- Added new static member functions Device::DeviceSync and Device::StreamSync,
+  which synchronize the GPU device or stream only when MFEM's CUDA or HIP
+  backend is enabled. As was the case before, the macros MFEM_DEVICE_SYNC and
+  MFEM_STREAM_SYNC synchronize the device or stream, regardless of the active
+  backend.
+
 Discretization improvements
 ---------------------------
+- Added framework for mixed systems represented by classes (Par)MixedSystemForm,
+  which make construction of such systems easier and offer single-line algebraic
+  reduction of the system through MixedSystemReduction or total flux
+  hybridization through MixedSystemHybridization. This is supplemented by
+  integrators for convection-diffusion or linear elasticity supporting
+  Local/Hybridizable Discontinuous Galerkin (LDG/HDG) methods. Native
+  trace-based error estimator for AMR with HDG(-like) schemes is also offered by
+  HDGErrorEstimator.
+
+- Added broken Raviart-Thomas finite element collection (BrokenRT_FECollection).
+  The finite elements from this family have the same construction as classical
+  Raviart-Thomas elements, but do not share the facet DOFs with their neighbors,
+  i.e., they are discontinuous.
+
 - Fixed H1 transfer in L2ProjectionGridTransfer on non-conforming meshes in
   serial and parallel. The fully assembled operator now applies inverse lumped
   mass scaling after true-DOF assembly. Element assembly now handles hanging-node
@@ -38,15 +65,27 @@ Discretization improvements
 - Added class VectorQuadratureSpace that represents a vector (multi-component)
   version of the scalar (single-component) class QuadratureSpaceBase.
 
+- Fixed the assembly of vector delta coefficients in LinearForm with high order
+  Nedelec spaces.
+
 Meshing improvements
 --------------------
 - Fixed DG face-neighbor exchange at shared vertices on 1D parallel meshes
   that use the nonconforming refinement hierarchy.
+  
+- Improved uniform refinement of meshes containing pyramids by supporting
+  children with different geometries. Updated finite element space and grid
+  transfer operations to handle the resulting pyramid and tetrahedron elements.
 
 - Fixed the essential DOFs on interior boundaries of 2D non-conforming meshes
   refined on one side only: on parallel meshes, the edges on the unrefined side
   of essential boundaries were not essential, and on serial meshes, those of
   all interior boundaries were.
+- Fixed deadlocks and corrupted face neighbor data in
+  ParMesh::ExchangeFaceNbrData on 3D parallel non-conforming meshes where only
+  some ranks have face neighbors with triangular faces. The face neighbor
+  orientations are now exchanged on all 3D non-conforming meshes, so, as for
+  conforming meshes, ExchangeFaceNbrData must be called on all ranks.
 
 - NURBS mesh HDF5 file I/O is now supported, by using mesh-explorer (option 'S')
   or Mesh::SaveNURBSHDF5 for writing and the usual Mesh constructors or loaders
@@ -79,11 +118,29 @@ Linear and nonlinear solvers
 
 New and updated examples and miniapps
 -------------------------------------
+- Modified example 5(p) to demonstrate usage of (Par)MixedSystemForm.
+
+- Added directory 'examples/hdg' with modified versions examples 5, 6, 14, 17,
+  21 and 41 to demonstrate algebraically reduced or hybridized methods for
+  (convection-)diffusion, Darcy problem and linear elasticity.
+
+- Added directory 'miniapps/hdg' with miniapps demonstrating capabilities of the
+  framework for mixed/reduced/hybridized systems:
+  * (p)anisodiff - Demonstrates the asymptotic or steady-state heat diffusion
+                   with an anisotropic heat conductivity tensor solved with
+                   adaptive mesh refinement.
+  * (p)convdiff - Shows examples of steady/time-evolving convection-diffusion
+                  problems.
+  * mfem-logo - Randomized single-step convection-diffusion of MFEM text mask as
+                the initial condition.
+
 - Added a new example for solving the biharmonic equation (examples/ex42) based
   on the C0 interior penalty method of Brenner & Sung using H1 elements.
 
 Miscellaneous
 -------------
+- Implemented interior and trace face assembly in ParMixedBilinearForm.
+
 - Added continuous benchmarking of selected tests/benchmarks in GitHub CI
   using CodSpeed (https://codspeed.io), enabled by the new CMake option
   MFEM_USE_CODSPEED.
@@ -102,6 +159,16 @@ Miscellaneous
 
 - Removed the SidreDataCollection class from MFEM in favor of the
   MFEMSidreDataCollection class in the Axom library (https://github.com/llnl/axom).
+
+- Fixed the copy constructor of ComplexGridFunction and ParComplexGridFunction.
+  The implicitly generated one shared the real and imaginary part objects with
+  the original, so writing to either object changed both and the destructors
+  deleted the same two GridFunction objects. ParComplexGridFunction also gained
+  the copy assignment operator and the Vector assignment operator that
+  ComplexGridFunction already has.
+
+- Added DenseMatrixStack for storing stacks of dense matrices with
+  layer-specific dimensions, including rectangular local operators.
 
 
 Version 4.10, released on Sep 1, 2026

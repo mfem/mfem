@@ -11,9 +11,9 @@
 //
 //                          MFEM NURBS knot vector example
 //
-// Compile with: make nurbs_curveint
+// Compile with: make nurbs_printfunc
 //
-// Sample runs:  nurbs_curveint
+// Sample runs:  nurbs_printfunc
 //
 // Description:  This example code demonstrates the use of MFEM to define a
 //               simple KnotVector and print its corresponding shape functions.
