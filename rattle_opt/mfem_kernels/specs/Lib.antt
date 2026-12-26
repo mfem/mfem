@@ -1,0 +1,316 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+-- Formal specifications for `mfem_kernels`:
+--   1. 3D Q3 (D1D=4, Q1D=4) Partial Assembly Mass (`pa_mass_3d_q4_{base,opt}`)
+--   2. 3D Q3 (D1D=4, Q1D=4) Partial Assembly Diffusion (`pa_diffusion_3d_q4_{base,opt}`)
+--   3. Vector AXPY (`vec_axpy_f64_{base,opt}`) & Dot Product (`vec_dot_f64_{base,opt}`)
+--   4. Exact rational (ℚ) algebraic specs for symmetric 3x3 bilinear form & 4-way dot
+--
+-- Reuses `lane_f64` and `clane_f64` from `@rattle_dsp_proofs//dsp_core` with zero duplication.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+pub from Rattle.dsp_core.specs.Dot use dot_lane4_q, dot_seq_q
+pub from Rattle.dsp_core.specs.Lanes use clane_f64, lane_f64, zero64
+from RattleIeee.Arithmetic use add, mul, mul_add
+pub from RattleIeee.Float use Float, binary64, canonicalize
+from native.List use get_or
+from reals.Rational.Rat use ℚ, ◌*◌ as ◌*ℚ◌, ◌+◌ as ◌+ℚ◌
+from std.List use List, []
+
+-- IEEE-754 binary64 primitive 4-term FMA linear combination
+
+abbrev pub lin4_spec :
+    Float → Float → Float → Float → Float → Float → Float → Float → Float
+lin4_spec a0 b0 a1 b1 a2 b2 a3 b3 =
+    mul_add binary64 a3 b3
+        (mul_add binary64 a2 b2
+            (mul_add binary64 a1 b1
+                (mul binary64 a0 b0)))
+
+-- Column-major 4x4 basis/gradient matrix entry: B(q, d) = b[d * 4 + q]
+abbrev pub b_at : List Float → ℕ → ℕ → Float
+b_at b q d = lane_f64 b (d * 4 + q)
+
+-- Lane access into a slice/array of f64x4 vectors (`&[f64x4; 16]`)
+abbrev pub v4_lane : List (List Float) → ℕ → ℕ → Float
+v4_lane xs i l = lane_f64 (get_or xs i []) l
+
+abbrev pub v4_clane : List (List Float) → ℕ → ℕ → Float
+v4_clane xs i l = clane_f64 (get_or xs i []) l
+
+-- ============================================================================
+-- 1. 3D Q3 Partial Assembly Mass (6-stage sum factorization + y_old accum)
+-- ============================================================================
+
+abbrev pub mass_s1 : List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+mass_s1 b x elem_off dz dy qx =
+    let off = elem_off + dz * 16 + dy * 4 in
+    lin4_spec
+        (lane_f64 x off) (b_at b qx 0)
+        (lane_f64 x (off + 1)) (b_at b qx 1)
+        (lane_f64 x (off + 2)) (b_at b qx 2)
+        (lane_f64 x (off + 3)) (b_at b qx 3)
+
+abbrev pub mass_s2 : List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+mass_s2 b x elem_off dz qy qx =
+    lin4_spec
+        (b_at b qy 0) (mass_s1 b x elem_off dz 0 qx)
+        (b_at b qy 1) (mass_s1 b x elem_off dz 1 qx)
+        (b_at b qy 2) (mass_s1 b x elem_off dz 2 qx)
+        (b_at b qy 3) (mass_s1 b x elem_off dz 3 qx)
+
+abbrev pub mass_s3 : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+mass_s3 b d x elem_off qz qy qx =
+    mul binary64
+        (lin4_spec
+            (b_at b qz 0) (mass_s2 b x elem_off 0 qy qx)
+            (b_at b qz 1) (mass_s2 b x elem_off 1 qy qx)
+            (b_at b qz 2) (mass_s2 b x elem_off 2 qy qx)
+            (b_at b qz 3) (mass_s2 b x elem_off 3 qy qx))
+        (lane_f64 d (elem_off + qz * 16 + qy * 4 + qx))
+
+abbrev pub mass_s4 : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+mass_s4 b d x elem_off qz qy dx =
+    lin4_spec
+        (mass_s3 b d x elem_off qz qy 0) (b_at b 0 dx)
+        (mass_s3 b d x elem_off qz qy 1) (b_at b 1 dx)
+        (mass_s3 b d x elem_off qz qy 2) (b_at b 2 dx)
+        (mass_s3 b d x elem_off qz qy 3) (b_at b 3 dx)
+
+abbrev pub mass_s5 : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+mass_s5 b d x elem_off qz dy dx =
+    lin4_spec
+        (b_at b 0 dy) (mass_s4 b d x elem_off qz 0 dx)
+        (b_at b 1 dy) (mass_s4 b d x elem_off qz 1 dx)
+        (b_at b 2 dy) (mass_s4 b d x elem_off qz 2 dx)
+        (b_at b 3 dy) (mass_s4 b d x elem_off qz 3 dx)
+
+abbrev pub mass_s6 : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+mass_s6 b d x elem_off dz dy dx =
+    lin4_spec
+        (b_at b 0 dz) (mass_s5 b d x elem_off 0 dy dx)
+        (b_at b 1 dz) (mass_s5 b d x elem_off 1 dy dx)
+        (b_at b 2 dz) (mass_s5 b d x elem_off 2 dy dx)
+        (b_at b 3 dz) (mass_s5 b d x elem_off 3 dy dx)
+
+abbrev pub mass_q3_elem_spec :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+mass_q3_elem_spec b d x y_old elem_off dz dy dx =
+    add binary64
+        (lane_f64 y_old (elem_off + dz * 16 + dy * 4 + dx))
+        (mass_s6 b d x elem_off dz dy dx)
+
+-- ============================================================================
+-- 2. 3D Q3 Partial Assembly Diffusion (3-component gradient + symmetric 3x3)
+-- ============================================================================
+
+abbrev pub diff_dqq0 : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+diff_dqq0 b g x x_off dz qy qx =
+    lin4_spec
+        (b_at b qy 0) (mass_s1 g x x_off dz 0 qx)
+        (b_at b qy 1) (mass_s1 g x x_off dz 1 qx)
+        (b_at b qy 2) (mass_s1 g x x_off dz 2 qx)
+        (b_at b qy 3) (mass_s1 g x x_off dz 3 qx)
+
+abbrev pub diff_dqq1 : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+diff_dqq1 b g x x_off dz qy qx =
+    lin4_spec
+        (b_at g qy 0) (mass_s1 b x x_off dz 0 qx)
+        (b_at g qy 1) (mass_s1 b x x_off dz 1 qx)
+        (b_at g qy 2) (mass_s1 b x x_off dz 2 qx)
+        (b_at g qy 3) (mass_s1 b x x_off dz 3 qx)
+
+abbrev pub diff_dqq2 : List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+diff_dqq2 b x x_off dz qy qx =
+    mass_s2 b x x_off dz qy qx
+
+abbrev pub diff_gx : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+diff_gx b g x x_off qz qy qx =
+    lin4_spec
+        (b_at b qz 0) (diff_dqq0 b g x x_off 0 qy qx)
+        (b_at b qz 1) (diff_dqq0 b g x x_off 1 qy qx)
+        (b_at b qz 2) (diff_dqq0 b g x x_off 2 qy qx)
+        (b_at b qz 3) (diff_dqq0 b g x x_off 3 qy qx)
+
+abbrev pub diff_gy : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+diff_gy b g x x_off qz qy qx =
+    lin4_spec
+        (b_at b qz 0) (diff_dqq1 b g x x_off 0 qy qx)
+        (b_at b qz 1) (diff_dqq1 b g x x_off 1 qy qx)
+        (b_at b qz 2) (diff_dqq1 b g x x_off 2 qy qx)
+        (b_at b qz 3) (diff_dqq1 b g x x_off 3 qy qx)
+
+abbrev pub diff_gz : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+diff_gz b g x x_off qz qy qx =
+    lin4_spec
+        (b_at g qz 0) (diff_dqq2 b x x_off 0 qy qx)
+        (b_at g qz 1) (diff_dqq2 b x x_off 1 qy qx)
+        (b_at g qz 2) (diff_dqq2 b x x_off 2 qy qx)
+        (b_at g qz 3) (diff_dqq2 b x x_off 3 qy qx)
+
+abbrev pub symm_matvec_r0 : Float → Float → Float → Float → Float → Float → Float
+symm_matvec_r0 d00 d01 d02 gx gy gz =
+    mul_add binary64 d02 gz (mul_add binary64 d01 gy (mul binary64 d00 gx))
+
+abbrev pub symm_matvec_r1 : Float → Float → Float → Float → Float → Float → Float
+symm_matvec_r1 d01 d11 d12 gx gy gz =
+    mul_add binary64 d12 gz (mul_add binary64 d11 gy (mul binary64 d01 gx))
+
+abbrev pub symm_matvec_r2 : Float → Float → Float → Float → Float → Float → Float
+symm_matvec_r2 d02 d12 d22 gx gy gz =
+    mul_add binary64 d22 gz (mul_add binary64 d12 gy (mul binary64 d02 gx))
+
+abbrev pub diff_qqq0 :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_qqq0 b g d x x_off d_off qz qy qx =
+    let q = d_off + qz * 16 + qy * 4 + qx in
+    symm_matvec_r0
+        (lane_f64 d q) (lane_f64 d (q + 64)) (lane_f64 d (q + 128))
+        (diff_gx b g x x_off qz qy qx)
+        (diff_gy b g x x_off qz qy qx)
+        (diff_gz b g x x_off qz qy qx)
+
+abbrev pub diff_qqq1 :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_qqq1 b g d x x_off d_off qz qy qx =
+    let q = d_off + qz * 16 + qy * 4 + qx in
+    symm_matvec_r1
+        (lane_f64 d (q + 64)) (lane_f64 d (q + 192)) (lane_f64 d (q + 256))
+        (diff_gx b g x x_off qz qy qx)
+        (diff_gy b g x x_off qz qy qx)
+        (diff_gz b g x x_off qz qy qx)
+
+abbrev pub diff_qqq2 :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_qqq2 b g d x x_off d_off qz qy qx =
+    let q = d_off + qz * 16 + qy * 4 + qx in
+    symm_matvec_r2
+        (lane_f64 d (q + 128)) (lane_f64 d (q + 256)) (lane_f64 d (q + 320))
+        (diff_gx b g x x_off qz qy qx)
+        (diff_gy b g x x_off qz qy qx)
+        (diff_gz b g x x_off qz qy qx)
+
+abbrev pub diff_qqd0 :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_qqd0 b g d x x_off d_off qz qy dx =
+    lin4_spec
+        (diff_qqq0 b g d x x_off d_off qz qy 0) (b_at g 0 dx)
+        (diff_qqq0 b g d x x_off d_off qz qy 1) (b_at g 1 dx)
+        (diff_qqq0 b g d x x_off d_off qz qy 2) (b_at g 2 dx)
+        (diff_qqq0 b g d x x_off d_off qz qy 3) (b_at g 3 dx)
+
+abbrev pub diff_qqd1 :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_qqd1 b g d x x_off d_off qz qy dx =
+    lin4_spec
+        (diff_qqq1 b g d x x_off d_off qz qy 0) (b_at b 0 dx)
+        (diff_qqq1 b g d x x_off d_off qz qy 1) (b_at b 1 dx)
+        (diff_qqq1 b g d x x_off d_off qz qy 2) (b_at b 2 dx)
+        (diff_qqq1 b g d x x_off d_off qz qy 3) (b_at b 3 dx)
+
+abbrev pub diff_qqd2 :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_qqd2 b g d x x_off d_off qz qy dx =
+    lin4_spec
+        (diff_qqq2 b g d x x_off d_off qz qy 0) (b_at b 0 dx)
+        (diff_qqq2 b g d x x_off d_off qz qy 1) (b_at b 1 dx)
+        (diff_qqq2 b g d x x_off d_off qz qy 2) (b_at b 2 dx)
+        (diff_qqq2 b g d x x_off d_off qz qy 3) (b_at b 3 dx)
+
+abbrev pub diff_qdd01 :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_qdd01 b g d x x_off d_off qz dy dx =
+    add binary64
+        (lin4_spec
+            (b_at b 0 dy) (diff_qqd0 b g d x x_off d_off qz 0 dx)
+            (b_at b 1 dy) (diff_qqd0 b g d x x_off d_off qz 1 dx)
+            (b_at b 2 dy) (diff_qqd0 b g d x x_off d_off qz 2 dx)
+            (b_at b 3 dy) (diff_qqd0 b g d x x_off d_off qz 3 dx))
+        (lin4_spec
+            (b_at g 0 dy) (diff_qqd1 b g d x x_off d_off qz 0 dx)
+            (b_at g 1 dy) (diff_qqd1 b g d x x_off d_off qz 1 dx)
+            (b_at g 2 dy) (diff_qqd1 b g d x x_off d_off qz 2 dx)
+            (b_at g 3 dy) (diff_qqd1 b g d x x_off d_off qz 3 dx))
+
+abbrev pub diff_qdd2 :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_qdd2 b g d x x_off d_off qz dy dx =
+    lin4_spec
+        (b_at b 0 dy) (diff_qqd2 b g d x x_off d_off qz 0 dx)
+        (b_at b 1 dy) (diff_qqd2 b g d x x_off d_off qz 1 dx)
+        (b_at b 2 dy) (diff_qqd2 b g d x x_off d_off qz 2 dx)
+        (b_at b 3 dy) (diff_qqd2 b g d x x_off d_off qz 3 dx)
+
+abbrev pub diff_s6 :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_s6 b g d x x_off d_off dz dy dx =
+    add binary64
+        (lin4_spec
+            (b_at b 0 dz) (diff_qdd01 b g d x x_off d_off 0 dy dx)
+            (b_at b 1 dz) (diff_qdd01 b g d x x_off d_off 1 dy dx)
+            (b_at b 2 dz) (diff_qdd01 b g d x x_off d_off 2 dy dx)
+            (b_at b 3 dz) (diff_qdd01 b g d x x_off d_off 3 dy dx))
+        (lin4_spec
+            (b_at g 0 dz) (diff_qdd2 b g d x x_off d_off 0 dy dx)
+            (b_at g 1 dz) (diff_qdd2 b g d x x_off d_off 1 dy dx)
+            (b_at g 2 dz) (diff_qdd2 b g d x x_off d_off 2 dy dx)
+            (b_at g 3 dz) (diff_qdd2 b g d x x_off d_off 3 dy dx))
+
+abbrev pub diff_q3_elem_spec :
+    List Float → List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_q3_elem_spec b g d x y_old x_off d_off dz dy dx =
+    add binary64
+        (lane_f64 y_old (x_off + dz * 16 + dy * 4 + dx))
+        (diff_s6 b g d x x_off d_off dz dy dx)
+
+-- Exact rational (ℚ) symmetric 3x3 bilinear form: u^T D v
+abbrev pub symm3_quad_q : ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ
+symm3_quad_q d00 d01 d02 d11 d12 d22 u0 u1 u2 v0 v1 v2 =
+    (u0 *ℚ ((d00 *ℚ v0 +ℚ d01 *ℚ v1) +ℚ d02 *ℚ v2)
+    +ℚ u1 *ℚ ((d01 *ℚ v0 +ℚ d11 *ℚ v1) +ℚ d12 *ℚ v2))
+    +ℚ u2 *ℚ ((d02 *ℚ v0 +ℚ d12 *ℚ v1) +ℚ d22 *ℚ v2)
+
+-- ============================================================================
+-- 3. Vector Dot Product (exact IEEE-754 accumulators + ℚ 4-way equivalence)
+-- ============================================================================
+
+unfoldable pub dot_seq_f64 : List Float → List Float → ℕ → Float
+dot_seq_f64 _ _ zero = canonicalize zero64
+dot_seq_f64 x y (suc k) =
+    add binary64 (dot_seq_f64 x y k) (mul binary64 (lane_f64 x k) (lane_f64 y k))
+
+unfoldable pub dot_lane16_fma : List Float → List Float → ℕ → ℕ → ℕ → Float
+dot_lane16_fma _ _ _ _ zero = canonicalize zero64
+dot_lane16_fma x y off l (suc b) =
+    let idx = b * 16 + off + l in
+    mul_add binary64 (lane_f64 x idx) (lane_f64 y idx) (dot_lane16_fma x y off l b)
+
+abbrev pub dot_combine4_fma : List Float → List Float → ℕ → ℕ → Float
+dot_combine4_fma x y b16 l =
+    add binary64
+        (add binary64 (dot_lane16_fma x y 0 l b16) (dot_lane16_fma x y 4 l b16))
+        (add binary64 (dot_lane16_fma x y 8 l b16) (dot_lane16_fma x y 12 l b16))
+
+unfoldable pub dot_lane4_fma : List Float → List Float → Float → ℕ → ℕ → ℕ → Float
+dot_lane4_fma _ _ init _ _ zero = init
+dot_lane4_fma x y init start l (suc b) =
+    let idx = start + b * 4 + l in
+    mul_add binary64 (lane_f64 x idx) (lane_f64 y idx) (dot_lane4_fma x y init start l b)
+
+unfoldable pub dot_tail_nofma : List Float → List Float → Float → ℕ → ℕ → Float
+dot_tail_nofma _ _ acc _ zero = acc
+dot_tail_nofma x y acc start (suc k) =
+    let idx = start + k in
+    add binary64 (dot_tail_nofma x y acc start k) (mul binary64 (lane_f64 x idx) (lane_f64 y idx))
+
+abbrev pub dot_opt_f64 : List Float → List Float → ℕ → Float
+dot_opt_f64 x y n =
+    let b16 = n / 16 in
+    let lim16 = b16 * 16 in
+    let b4 = (n - lim16) / 4 in
+    let lim4 = lim16 + b4 * 4 in
+    let a0 = dot_lane4_fma x y (dot_combine4_fma x y b16 0) lim16 0 b4 in
+    let a1 = dot_lane4_fma x y (dot_combine4_fma x y b16 1) lim16 1 b4 in
+    let a2 = dot_lane4_fma x y (dot_combine4_fma x y b16 2) lim16 2 b4 in
+    let a3 = dot_lane4_fma x y (dot_combine4_fma x y b16 3) lim16 3 b4 in
+    let hsum = add binary64 (add binary64 a0 a1) (add binary64 a2 a3) in
+    dot_tail_nofma x y hsum lim4 (n - lim4)

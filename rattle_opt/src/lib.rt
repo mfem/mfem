@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge for 0-axiom proved MFEM Rattle kernels (`mfem_kernels`).
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mfem_rattle_pa_mass_3d_q4_base(
+    b: &[f64],
+    d: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+    ne: usize,
+)
+    requires {
+        (16 ≤ length b.now)
+        × (length d.now ≡ length x.now)
+        × (length y.old ≡ length x.now)
+        × (ne * 64 ≤ length x.now)
+    }
+    ensures { length y.new ≡ length y.old }
+{
+    mfem_kernels::pa_mass_3d_q4_base(b, d, x, y, ne);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mfem_rattle_pa_mass_3d_q4_opt(
+    b: &[f64],
+    d: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+    ne: usize,
+)
+    requires {
+        (16 ≤ length b.now)
+        × (length d.now ≡ length x.now)
+        × (length y.old ≡ length x.now)
+        × (ne * 64 ≤ length x.now)
+    }
+    ensures { length y.new ≡ length y.old }
+{
+    mfem_kernels::pa_mass_3d_q4_opt(b, d, x, y, ne);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mfem_rattle_pa_diffusion_3d_q4_base(
+    b: &[f64],
+    g: &[f64],
+    d: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+    ne: usize,
+)
+    requires {
+        (16 ≤ length b.now)
+        × (16 ≤ length g.now)
+        × (length y.old ≡ length x.now)
+        × (ne * 64 ≤ length x.now)
+        × (ne * 384 ≤ length d.now)
+    }
+    ensures { length y.new ≡ length y.old }
+{
+    mfem_kernels::pa_diffusion_3d_q4_base(b, g, d, x, y, ne);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mfem_rattle_pa_diffusion_3d_q4_opt(
+    b: &[f64],
+    g: &[f64],
+    d: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+    ne: usize,
+)
+    requires {
+        (16 ≤ length b.now)
+        × (16 ≤ length g.now)
+        × (length y.old ≡ length x.now)
+        × (ne * 64 ≤ length x.now)
+        × (ne * 384 ≤ length d.now)
+    }
+    ensures { length y.new ≡ length y.old }
+{
+    mfem_kernels::pa_diffusion_3d_q4_opt(b, g, d, x, y, ne);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mfem_rattle_vec_axpy_f64_base(alpha: f64, x: &[f64], y: &mut [f64])
+    requires { length y.old ≡ length x.now }
+    ensures { length y.new ≡ length y.old }
+{
+    mfem_kernels::vec_axpy_f64_base(alpha, x, y);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mfem_rattle_vec_axpy_f64_opt(alpha: f64, x: &[f64], y: &mut [f64])
+    requires { length y.old ≡ length x.now }
+    ensures { length y.new ≡ length y.old }
+{
+    mfem_kernels::vec_axpy_f64_opt(alpha, x, y);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mfem_rattle_vec_dot_f64_base(x: &[f64], y: &[f64]) -> f64
+    requires { length y.now ≡ length x.now }
+{
+    mfem_kernels::vec_dot_f64_base(x, y)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mfem_rattle_vec_dot_f64_opt(x: &[f64], y: &[f64]) -> f64
+    requires { length y.now ≡ length x.now }
+{
+    mfem_kernels::vec_dot_f64_opt(x, y)
+}

@@ -1,0 +1,1402 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#![targets("x86_64-linux")]
+#![total]
+
+//! Formally proved (`#![total]`, `proved = True`, 0 axioms, safe-only Rattle) MFEM kernels:
+//! - `pa_mass_3d_q4_{base,opt}`: 3D Q3 (`D1D=4, Q1D=4`) matrix-free PA Mass apply (`Y += B^T D B X`),
+//!   exact 6-stage IEEE-754 binary64 functional contract (`base` and `opt` prove identical spec!)
+//! - `pa_diffusion_3d_q4_{base,opt}`: 3D Q3 (`D1D=4, Q1D=4`) matrix-free PA Diffusion apply,
+//!   exact 6-stage IEEE-754 binary64 functional contract (`base` and `opt` prove identical spec!)
+//! - `vec_axpy_f64_{base,opt}`: Vector AXPY (`y[i] += alpha * x[i]`), lane-for-lane bit-exact proved
+//! - `vec_dot_f64_{base,opt}`: Vector dot product (`sum x[i] * y[i]`), exact IEEE-754 accumulator proved
+
+use core::simd::StdFloat;
+use core::simd::prelude::*;
+use dsp_core::{add64, load_f64x4, mul64, store_f64x4};
+
+ghost { from RattleIeee.Arithmetic use add, mul, mul_add };
+ghost { from RattleIeee.Float use binary64 };
+
+// ============================================================================
+// Common verified SIMD 4-way FMA contraction helpers
+// ============================================================================
+
+#[inline(always)]
+fn load_b_row_f64x4(b: &[f64], q: usize) -> f64x4
+    requires { (16 ≤ length b.now) × (q < 4) }
+    ensures { (d : ℕ) → d < 4 → specs.lane_f64 result d ≡ specs.b_at b.now q d }
+{
+    f64x4::from_array([b[q], b[4 + q], b[8 + q], b[12 + q]])
+}
+
+#[inline(always)]
+fn add_f64x4(a: f64x4, b: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+                ≡ add binary64 (specs.lane_f64 a l) (specs.lane_f64 b l)
+    }
+{
+    a + b
+}
+
+#[inline(always)]
+fn mul_f64x4(a: f64x4, b: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+                ≡ mul binary64 (specs.lane_f64 a l) (specs.lane_f64 b l)
+    }
+{
+    a * b
+}
+
+#[inline(always)]
+fn fma_acc_f64x4(a: f64x4, b: f64x4, c: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+                ≡ mul_add binary64
+                    (specs.lane_f64 a l) (specs.lane_f64 b l) (specs.lane_f64 c l)
+    }
+{
+    a.mul_add(b, c)
+}
+
+#[inline(always)]
+fn fma_lin4(
+    a0: f64, v0: f64x4,
+    a1: f64, v1: f64x4,
+    a2: f64, v2: f64x4,
+    a3: f64, v3: f64x4,
+) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+                ≡ specs.lin4_spec
+                    a0 (specs.lane_f64 v0 l)
+                    a1 (specs.lane_f64 v1 l)
+                    a2 (specs.lane_f64 v2 l)
+                    a3 (specs.lane_f64 v3 l)
+    }
+{
+    let t0 = f64x4::splat(a0) * v0;
+    let t1 = f64x4::splat(a1).mul_add(v1, t0);
+    let t2 = f64x4::splat(a2).mul_add(v2, t1);
+    f64x4::splat(a3).mul_add(v3, t2)
+}
+
+#[inline(always)]
+fn dot4_fma(
+    a0: f64, b0: f64,
+    a1: f64, b1: f64,
+    a2: f64, b2: f64,
+    a3: f64, b3: f64,
+) -> f64
+    ensures {
+        specs.canonicalize result ≡ specs.lin4_spec a0 b0 a1 b1 a2 b2 a3 b3
+    }
+{
+    let t0 = mul64(a0, b0);
+    let t1 = a1.mul_add(b1, t0);
+    let t2 = a2.mul_add(b2, t1);
+    a3.mul_add(b3, t2)
+}
+
+#[inline(always)]
+fn symm_r0_f64(d00: f64, d01: f64, d02: f64, gx: f64, gy: f64, gz: f64) -> f64
+    ensures { specs.canonicalize result ≡ specs.symm_matvec_r0 d00 d01 d02 gx gy gz }
+{
+    d02.mul_add(gz, d01.mul_add(gy, mul64(d00, gx)))
+}
+
+#[inline(always)]
+fn symm_r1_f64(d01: f64, d11: f64, d12: f64, gx: f64, gy: f64, gz: f64) -> f64
+    ensures { specs.canonicalize result ≡ specs.symm_matvec_r1 d01 d11 d12 gx gy gz }
+{
+    d12.mul_add(gz, d11.mul_add(gy, mul64(d01, gx)))
+}
+
+#[inline(always)]
+fn symm_r2_f64(d02: f64, d12: f64, d22: f64, gx: f64, gy: f64, gz: f64) -> f64
+    ensures { specs.canonicalize result ≡ specs.symm_matvec_r2 d02 d12 d22 gx gy gz }
+{
+    d22.mul_add(gz, d12.mul_add(gy, mul64(d02, gx)))
+}
+
+#[inline(always)]
+fn symm_r0_f64x4(d00: f64x4, d01: f64x4, d02: f64x4, gx: f64x4, gy: f64x4, gz: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+                ≡ specs.symm_matvec_r0
+                    (specs.lane_f64 d00 l) (specs.lane_f64 d01 l) (specs.lane_f64 d02 l)
+                    (specs.lane_f64 gx l) (specs.lane_f64 gy l) (specs.lane_f64 gz l)
+    }
+{
+    d02.mul_add(gz, d01.mul_add(gy, d00 * gx))
+}
+
+#[inline(always)]
+fn symm_r1_f64x4(d01: f64x4, d11: f64x4, d12: f64x4, gx: f64x4, gy: f64x4, gz: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+                ≡ specs.symm_matvec_r1
+                    (specs.lane_f64 d01 l) (specs.lane_f64 d11 l) (specs.lane_f64 d12 l)
+                    (specs.lane_f64 gx l) (specs.lane_f64 gy l) (specs.lane_f64 gz l)
+    }
+{
+    d12.mul_add(gz, d11.mul_add(gy, d01 * gx))
+}
+
+#[inline(always)]
+fn symm_r2_f64x4(d02: f64x4, d12: f64x4, d22: f64x4, gx: f64x4, gy: f64x4, gz: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+                ≡ specs.symm_matvec_r2
+                    (specs.lane_f64 d02 l) (specs.lane_f64 d12 l) (specs.lane_f64 d22 l)
+                    (specs.lane_f64 gx l) (specs.lane_f64 gy l) (specs.lane_f64 gz l)
+    }
+{
+    d22.mul_add(gz, d12.mul_add(gy, d02 * gx))
+}
+
+// ============================================================================
+// Track 1: 3D PA Mass Apply (D1D=4, Q1D=4, ACCUMULATE=true, column-major)
+// ============================================================================
+
+#[inline(always)]
+fn mass_base_fwd_xy(b: &[f64], x: &[f64], elem_off: usize, dqq: &mut [f64; 64])
+    requires { (16 ≤ length b.now) × (elem_off + 64 ≤ length x.now) }
+    ensures {
+        (dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < 4 → qx < 4 →
+            specs.clane_f64 dqq.new (dz * 16 + qy * 4 + qx)
+                ≡ specs.mass_s2 b.now x.now elem_off dz qy qx
+    }
+{
+    let mut ddq = [0.0_f64; 64];
+    let mut dy: usize = 0;
+    'mb_x_dy: while dy < 4 {
+        let mut qx: usize = 0;
+        'mb_x_qx: while qx < 4 {
+            let mut dz: usize = 0;
+            'mb_x_dz: while dz < 4 {
+                let row = elem_off + dz * 16 + dy * 4;
+                ddq[dz * 16 + dy * 4 + qx] = dot4_fma(
+                    x[row], b[qx],
+                    x[row + 1], b[qx + 4],
+                    x[row + 2], b[qx + 8],
+                    x[row + 3], b[qx + 12],
+                );
+                dz += 1;
+            }
+            qx += 1;
+        }
+        dy += 1;
+    }
+    let mut qy: usize = 0;
+    'mb_y_qy: while qy < 4 {
+        let mut qx: usize = 0;
+        'mb_y_qx: while qx < 4 {
+            let mut dz: usize = 0;
+            'mb_y_dz: while dz < 4 {
+                let z0 = dz * 16 + qx;
+                dqq[dz * 16 + qy * 4 + qx] = dot4_fma(
+                    b[qy], ddq[z0],
+                    b[qy + 4], ddq[z0 + 4],
+                    b[qy + 8], ddq[z0 + 8],
+                    b[qy + 12], ddq[z0 + 12],
+                );
+                dz += 1;
+            }
+            qx += 1;
+        }
+        qy += 1;
+    }
+}
+
+#[inline(always)]
+fn mass_base_z_and_bwd_x(
+    b: &[f64],
+    d: &[f64],
+    x: &[f64],
+    elem_off: usize,
+    dqq: &[f64; 64],
+    qqd: &mut [f64; 64],
+)
+    requires {
+        (16 ≤ length b.now)
+        × (elem_off + 64 ≤ length d.now)
+        × (elem_off + 64 ≤ length x.now)
+        × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < 4 → qx < 4 →
+            specs.clane_f64 dqq.now (dz * 16 + qy * 4 + qx)
+                ≡ specs.mass_s2 b.now x.now elem_off dz qy qx)
+    }
+    ensures {
+        (qz : ℕ) → (qy : ℕ) → (dx : ℕ) → qz < 4 → qy < 4 → dx < 4 →
+            specs.clane_f64 qqd.new (qz * 16 + qy * 4 + dx)
+                ≡ specs.mass_s4 b.now d.now x.now elem_off qz qy dx
+    }
+{
+    let mut qqq = [0.0_f64; 64];
+    let mut qy: usize = 0;
+    'mb_z_qy: while qy < 4 {
+        let mut qx: usize = 0;
+        'mb_z_qx: while qx < 4 {
+            let mut qz: usize = 0;
+            'mb_z_qz: while qz < 4 {
+                let xy = qy * 4 + qx;
+                let u = dot4_fma(
+                    b[qz], dqq[xy],
+                    b[qz + 4], dqq[16 + xy],
+                    b[qz + 8], dqq[32 + xy],
+                    b[qz + 12], dqq[48 + xy],
+                );
+                qqq[qz * 16 + xy] = mul64(u, d[elem_off + qz * 16 + xy]);
+                qz += 1;
+            }
+            qx += 1;
+        }
+        qy += 1;
+    }
+    let mut qy2: usize = 0;
+    'mb_bx_qy: while qy2 < 4 {
+        let mut dx: usize = 0;
+        'mb_bx_dx: while dx < 4 {
+            let mut qz: usize = 0;
+            'mb_bx_qz: while qz < 4 {
+                let row = qz * 16 + qy2 * 4;
+                let b_off = dx * 4;
+                qqd[row + dx] = dot4_fma(
+                    qqq[row], b[b_off],
+                    qqq[row + 1], b[b_off + 1],
+                    qqq[row + 2], b[b_off + 2],
+                    qqq[row + 3], b[b_off + 3],
+                );
+                qz += 1;
+            }
+            dx += 1;
+        }
+        qy2 += 1;
+    }
+}
+
+#[inline(always)]
+fn mass_base_bwd_yz(
+    b: &[f64],
+    d: &[f64],
+    x: &[f64],
+    qqd: &[f64; 64],
+    y: &mut [f64],
+    elem_off: usize,
+)
+    requires {
+        (16 ≤ length b.now)
+        × (elem_off + 64 ≤ length d.now)
+        × (elem_off + 64 ≤ length x.now)
+        × (elem_off + 64 ≤ length y.old)
+        × ((qz : ℕ) → (qy : ℕ) → (dx : ℕ) → qz < 4 → qy < 4 → dx < 4 →
+            specs.clane_f64 qqd.now (qz * 16 + qy * 4 + dx)
+                ≡ specs.mass_s4 b.now d.now x.now elem_off qz qy dx)
+    }
+    ensures len { length y.new ≡ length y.old }
+    ensures inside {
+        (dz : ℕ) → (dy : ℕ) → (dx : ℕ) → dz < 4 → dy < 4 → dx < 4 →
+            specs.clane_f64 y.new (elem_off + dz * 16 + dy * 4 + dx)
+                ≡ specs.mass_q3_elem_spec b.now d.now x.now y.old elem_off dz dy dx
+    }
+    ensures before {
+        (idx : ℕ) → idx < elem_off → specs.lane_f64 y.new idx ≡ specs.lane_f64 y.old idx
+    }
+    ensures after {
+        (idx : ℕ) → elem_off + 64 ≤ idx → idx < length y.old →
+            specs.lane_f64 y.new idx ≡ specs.lane_f64 y.old idx
+    }
+{
+    let mut qdd = [0.0_f64; 64];
+    let mut dy: usize = 0;
+    'mb_by_dy: while dy < 4 {
+        let mut dx: usize = 0;
+        'mb_by_dx: while dx < 4 {
+            let mut qz: usize = 0;
+            'mb_by_qz: while qz < 4 {
+                let z0 = qz * 16 + dx;
+                let b_off = dy * 4;
+                qdd[qz * 16 + dy * 4 + dx] = dot4_fma(
+                    b[b_off], qqd[z0],
+                    b[b_off + 1], qqd[z0 + 4],
+                    b[b_off + 2], qqd[z0 + 8],
+                    b[b_off + 3], qqd[z0 + 12],
+                );
+                qz += 1;
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+    let mut dy2: usize = 0;
+    'mb_bz_dy: while dy2 < 4 {
+        let mut dx: usize = 0;
+        'mb_bz_dx: while dx < 4 {
+            let mut dz: usize = 0;
+            'mb_bz_dz: while dz < 4 {
+                let xy = dy2 * 4 + dx;
+                let b_off = dz * 4;
+                let u = dot4_fma(
+                    b[b_off], qdd[xy],
+                    b[b_off + 1], qdd[16 + xy],
+                    b[b_off + 2], qdd[32 + xy],
+                    b[b_off + 3], qdd[48 + xy],
+                );
+                let y_idx = elem_off + dz * 16 + xy;
+                y[y_idx] = add64(y[y_idx], u);
+                dz += 1;
+            }
+            dx += 1;
+        }
+        dy2 += 1;
+    }
+}
+
+pub fn pa_mass_3d_q4_base(
+    b: &[f64],
+    d: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+    ne: usize,
+)
+    requires {
+        (16 ≤ length b.now)
+        × (length d.now ≡ length x.now)
+        × (length y.old ≡ length x.now)
+        × (ne * 64 ≤ length x.now)
+    }
+    ensures len { length y.new ≡ length y.old }
+    ensures elems {
+        (e : ℕ) → (dz : ℕ) → (dy : ℕ) → (dx : ℕ) → e < ne → dz < 4 → dy < 4 → dx < 4 →
+            specs.clane_f64 y.new (e * 64 + dz * 16 + dy * 4 + dx)
+                ≡ specs.mass_q3_elem_spec b.now d.now x.now y.old (e * 64) dz dy dx
+    }
+{
+    let mut e: usize = 0;
+    'mass_base_e: while e < ne {
+        let elem_off = e * 64;
+        let mut dqq = [0.0_f64; 64];
+        let mut qqd = [0.0_f64; 64];
+        mass_base_fwd_xy(b, x, elem_off, &mut dqq);
+        mass_base_z_and_bwd_x(b, d, x, elem_off, &dqq, &mut qqd);
+        mass_base_bwd_yz(b, d, x, &qqd, y, elem_off);
+        e += 1;
+    }
+}
+
+#[inline(always)]
+fn mass_opt_fwd(
+    b: &[f64],
+    b_col0: f64x4, b_col1: f64x4, b_col2: f64x4, b_col3: f64x4,
+    x: &[f64],
+    elem_off: usize,
+    dqq: &mut [f64x4; 16],
+)
+    requires {
+        (16 ≤ length b.now)
+        × (elem_off + 64 ≤ length x.now)
+        × ((q : ℕ) → q < 4 → specs.lane_f64 b_col0 q ≡ specs.b_at b.now q 0)
+        × ((q : ℕ) → q < 4 → specs.lane_f64 b_col1 q ≡ specs.b_at b.now q 1)
+        × ((q : ℕ) → q < 4 → specs.lane_f64 b_col2 q ≡ specs.b_at b.now q 2)
+        × ((q : ℕ) → q < 4 → specs.lane_f64 b_col3 q ≡ specs.b_at b.now q 3)
+    }
+    ensures {
+        (dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < 4 → qx < 4 →
+            specs.v4_clane dqq.new (dz * 4 + qy) qx
+                ≡ specs.mass_s2 b.now x.now elem_off dz qy qx
+    }
+{
+    let mut dz: usize = 0;
+    'mo_fwd_dz: while dz < 4 {
+        let z_off = elem_off + dz * 16;
+        let ddq0 = fma_lin4(x[z_off], b_col0, x[z_off + 1], b_col1, x[z_off + 2], b_col2, x[z_off + 3], b_col3);
+        let ddq1 = fma_lin4(x[z_off + 4], b_col0, x[z_off + 5], b_col1, x[z_off + 6], b_col2, x[z_off + 7], b_col3);
+        let ddq2 = fma_lin4(x[z_off + 8], b_col0, x[z_off + 9], b_col1, x[z_off + 10], b_col2, x[z_off + 11], b_col3);
+        let ddq3 = fma_lin4(x[z_off + 12], b_col0, x[z_off + 13], b_col1, x[z_off + 14], b_col2, x[z_off + 15], b_col3);
+        dqq[dz * 4] = fma_lin4(b[0], ddq0, b[4], ddq1, b[8], ddq2, b[12], ddq3);
+        dqq[dz * 4 + 1] = fma_lin4(b[1], ddq0, b[5], ddq1, b[9], ddq2, b[13], ddq3);
+        dqq[dz * 4 + 2] = fma_lin4(b[2], ddq0, b[6], ddq1, b[10], ddq2, b[14], ddq3);
+        dqq[dz * 4 + 3] = fma_lin4(b[3], ddq0, b[7], ddq1, b[11], ddq2, b[15], ddq3);
+        dz += 1;
+    }
+}
+
+#[inline(always)]
+fn mass_opt_mid(
+    b: &[f64],
+    bt_col0: f64x4, bt_col1: f64x4, bt_col2: f64x4, bt_col3: f64x4,
+    d: &[f64],
+    x: &[f64],
+    elem_off: usize,
+    dqq: &[f64x4; 16],
+    qdd: &mut [f64x4; 16],
+)
+    requires {
+        (16 ≤ length b.now)
+        × (elem_off + 64 ≤ length d.now)
+        × (elem_off + 64 ≤ length x.now)
+        × ((dx : ℕ) → dx < 4 → specs.lane_f64 bt_col0 dx ≡ specs.b_at b.now 0 dx)
+        × ((dx : ℕ) → dx < 4 → specs.lane_f64 bt_col1 dx ≡ specs.b_at b.now 1 dx)
+        × ((dx : ℕ) → dx < 4 → specs.lane_f64 bt_col2 dx ≡ specs.b_at b.now 2 dx)
+        × ((dx : ℕ) → dx < 4 → specs.lane_f64 bt_col3 dx ≡ specs.b_at b.now 3 dx)
+        × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < 4 → qx < 4 →
+            specs.v4_clane dqq.now (dz * 4 + qy) qx
+                ≡ specs.mass_s2 b.now x.now elem_off dz qy qx)
+    }
+    ensures {
+        (qz : ℕ) → (dy : ℕ) → (dx : ℕ) → qz < 4 → dy < 4 → dx < 4 →
+            specs.v4_clane qdd.new (qz * 4 + dy) dx
+                ≡ specs.mass_s5 b.now d.now x.now elem_off qz dy dx
+    }
+{
+    let mut qz: usize = 0;
+    'mo_mid_qz: while qz < 4 {
+        let b0 = b[qz];
+        let b1 = b[qz + 4];
+        let b2 = b[qz + 8];
+        let b3 = b[qz + 12];
+        let z_off = elem_off + qz * 16;
+
+        let a0 = mul_f64x4(fma_lin4(b0, dqq[0], b1, dqq[4], b2, dqq[8], b3, dqq[12]), load_f64x4(d, z_off)).to_array();
+        let qqd0 = fma_lin4(a0[0], bt_col0, a0[1], bt_col1, a0[2], bt_col2, a0[3], bt_col3);
+
+        let a1 = mul_f64x4(fma_lin4(b0, dqq[1], b1, dqq[5], b2, dqq[9], b3, dqq[13]), load_f64x4(d, z_off + 4)).to_array();
+        let qqd1 = fma_lin4(a1[0], bt_col0, a1[1], bt_col1, a1[2], bt_col2, a1[3], bt_col3);
+
+        let a2 = mul_f64x4(fma_lin4(b0, dqq[2], b1, dqq[6], b2, dqq[10], b3, dqq[14]), load_f64x4(d, z_off + 8)).to_array();
+        let qqd2 = fma_lin4(a2[0], bt_col0, a2[1], bt_col1, a2[2], bt_col2, a2[3], bt_col3);
+
+        let a3 = mul_f64x4(fma_lin4(b0, dqq[3], b1, dqq[7], b2, dqq[11], b3, dqq[15]), load_f64x4(d, z_off + 12)).to_array();
+        let qqd3 = fma_lin4(a3[0], bt_col0, a3[1], bt_col1, a3[2], bt_col2, a3[3], bt_col3);
+
+        qdd[qz * 4] = fma_lin4(b[0], qqd0, b[1], qqd1, b[2], qqd2, b[3], qqd3);
+        qdd[qz * 4 + 1] = fma_lin4(b[4], qqd0, b[5], qqd1, b[6], qqd2, b[7], qqd3);
+        qdd[qz * 4 + 2] = fma_lin4(b[8], qqd0, b[9], qqd1, b[10], qqd2, b[11], qqd3);
+        qdd[qz * 4 + 3] = fma_lin4(b[12], qqd0, b[13], qqd1, b[14], qqd2, b[15], qqd3);
+        qz += 1;
+    }
+}
+
+#[inline(always)]
+fn mass_opt_bwd(
+    b: &[f64],
+    d: &[f64],
+    x: &[f64],
+    qdd: &[f64x4; 16],
+    y: &mut [f64],
+    elem_off: usize,
+)
+    requires {
+        (16 ≤ length b.now)
+        × (elem_off + 64 ≤ length d.now)
+        × (elem_off + 64 ≤ length x.now)
+        × (elem_off + 64 ≤ length y.old)
+        × ((qz : ℕ) → (dy : ℕ) → (dx : ℕ) → qz < 4 → dy < 4 → dx < 4 →
+            specs.v4_clane qdd.now (qz * 4 + dy) dx
+                ≡ specs.mass_s5 b.now d.now x.now elem_off qz dy dx)
+    }
+    ensures len { length y.new ≡ length y.old }
+    ensures inside {
+        (dz : ℕ) → (dy : ℕ) → (dx : ℕ) → dz < 4 → dy < 4 → dx < 4 →
+            specs.clane_f64 y.new (elem_off + dz * 16 + dy * 4 + dx)
+                ≡ specs.mass_q3_elem_spec b.now d.now x.now y.old elem_off dz dy dx
+    }
+    ensures before {
+        (idx : ℕ) → idx < elem_off → specs.lane_f64 y.new idx ≡ specs.lane_f64 y.old idx
+    }
+    ensures after {
+        (idx : ℕ) → elem_off + 64 ≤ idx → idx < length y.old →
+            specs.lane_f64 y.new idx ≡ specs.lane_f64 y.old idx
+    }
+{
+    let mut dy: usize = 0;
+    'mo_bwd_dy: while dy < 4 {
+        let q0 = qdd[dy];
+        let q1 = qdd[4 + dy];
+        let q2 = qdd[8 + dy];
+        let q3 = qdd[12 + dy];
+
+        let o0 = elem_off + dy * 4;
+        let v0 = fma_lin4(b[0], q0, b[1], q1, b[2], q2, b[3], q3);
+        store_f64x4(y, o0, add_f64x4(load_f64x4(y, o0), v0));
+
+        let o1 = elem_off + 16 + dy * 4;
+        let v1 = fma_lin4(b[4], q0, b[5], q1, b[6], q2, b[7], q3);
+        store_f64x4(y, o1, add_f64x4(load_f64x4(y, o1), v1));
+
+        let o2 = elem_off + 32 + dy * 4;
+        let v2 = fma_lin4(b[8], q0, b[9], q1, b[10], q2, b[11], q3);
+        store_f64x4(y, o2, add_f64x4(load_f64x4(y, o2), v2));
+
+        let o3 = elem_off + 48 + dy * 4;
+        let v3 = fma_lin4(b[12], q0, b[13], q1, b[14], q2, b[15], q3);
+        store_f64x4(y, o3, add_f64x4(load_f64x4(y, o3), v3));
+        dy += 1;
+    }
+}
+
+#[inline(never)]
+pub fn pa_mass_3d_q4_opt(
+    b: &[f64],
+    d: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+    ne: usize,
+)
+    requires {
+        (16 ≤ length b.now)
+        × (length d.now ≡ length x.now)
+        × (length y.old ≡ length x.now)
+        × (ne * 64 ≤ length x.now)
+    }
+    ensures len { length y.new ≡ length y.old }
+    ensures elems {
+        (e : ℕ) → (dz : ℕ) → (dy : ℕ) → (dx : ℕ) → e < ne → dz < 4 → dy < 4 → dx < 4 →
+            specs.clane_f64 y.new (e * 64 + dz * 16 + dy * 4 + dx)
+                ≡ specs.mass_q3_elem_spec b.now d.now x.now y.old (e * 64) dz dy dx
+    }
+{
+    let b_col0 = load_f64x4(b, 0);
+    let b_col1 = load_f64x4(b, 4);
+    let b_col2 = load_f64x4(b, 8);
+    let b_col3 = load_f64x4(b, 12);
+    let bt_col0 = load_b_row_f64x4(b, 0);
+    let bt_col1 = load_b_row_f64x4(b, 1);
+    let bt_col2 = load_b_row_f64x4(b, 2);
+    let bt_col3 = load_b_row_f64x4(b, 3);
+
+    let mut dqq: [f64x4; 16] = [f64x4::splat(0.0_f64); 16];
+    let mut qdd: [f64x4; 16] = [f64x4::splat(0.0_f64); 16];
+
+    let mut e: usize = 0;
+    'mass_opt_e: while e < ne {
+        let elem_off = e * 64;
+        mass_opt_fwd(b, b_col0, b_col1, b_col2, b_col3, x, elem_off, &mut dqq);
+        mass_opt_mid(b, bt_col0, bt_col1, bt_col2, bt_col3, d, x, elem_off, &dqq, &mut qdd);
+        mass_opt_bwd(b, d, x, &qdd, y, elem_off);
+        e += 1;
+    }
+}
+
+// ============================================================================
+// Track 2: 3D PA Diffusion Apply (D1D=4, Q1D=4, symmetric=true, ACCUMULATE=true)
+// ============================================================================
+
+#[inline(always)]
+fn diff_base_fwd_xy(
+    b: &[f64],
+    g: &[f64],
+    x: &[f64],
+    x_off: usize,
+    dqq0: &mut [f64; 64],
+    dqq1: &mut [f64; 64],
+    dqq2: &mut [f64; 64],
+)
+    requires { (16 ≤ length b.now) × (16 ≤ length g.now) × (x_off + 64 ≤ length x.now) }
+    ensures c0 {
+        (dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < 4 → qx < 4 →
+            specs.clane_f64 dqq0.new (dz * 16 + qy * 4 + qx)
+                ≡ specs.diff_dqq0 b.now g.now x.now x_off dz qy qx
+    }
+    ensures c1 {
+        (dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < 4 → qx < 4 →
+            specs.clane_f64 dqq1.new (dz * 16 + qy * 4 + qx)
+                ≡ specs.diff_dqq1 b.now g.now x.now x_off dz qy qx
+    }
+    ensures c2 {
+        (dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < 4 → qx < 4 →
+            specs.clane_f64 dqq2.new (dz * 16 + qy * 4 + qx)
+                ≡ specs.diff_dqq2 b.now x.now x_off dz qy qx
+    }
+{
+    let mut ddq0 = [0.0_f64; 64];
+    let mut ddq1 = [0.0_f64; 64];
+    let mut dz: usize = 0;
+    'db_x_dz: while dz < 4 {
+        let mut dy: usize = 0;
+        'db_x_dy: while dy < 4 {
+            let row = x_off + dz * 16 + dy * 4;
+            let mut qx: usize = 0;
+            'db_x_qx: while qx < 4 {
+                let idx = dz * 16 + dy * 4 + qx;
+                ddq0[idx] = dot4_fma(
+                    x[row], b[qx],
+                    x[row + 1], b[qx + 4],
+                    x[row + 2], b[qx + 8],
+                    x[row + 3], b[qx + 12],
+                );
+                ddq1[idx] = dot4_fma(
+                    x[row], g[qx],
+                    x[row + 1], g[qx + 4],
+                    x[row + 2], g[qx + 8],
+                    x[row + 3], g[qx + 12],
+                );
+                qx += 1;
+            }
+            dy += 1;
+        }
+        dz += 1;
+    }
+    let mut dz2: usize = 0;
+    'db_y_dz: while dz2 < 4 {
+        let mut qy: usize = 0;
+        'db_y_qy: while qy < 4 {
+            let mut qx: usize = 0;
+            'db_y_qx: while qx < 4 {
+                let z0 = dz2 * 16 + qx;
+                let idx = dz2 * 16 + qy * 4 + qx;
+                dqq0[idx] = dot4_fma(
+                    b[qy], ddq1[z0],
+                    b[qy + 4], ddq1[z0 + 4],
+                    b[qy + 8], ddq1[z0 + 8],
+                    b[qy + 12], ddq1[z0 + 12],
+                );
+                dqq1[idx] = dot4_fma(
+                    g[qy], ddq0[z0],
+                    g[qy + 4], ddq0[z0 + 4],
+                    g[qy + 8], ddq0[z0 + 8],
+                    g[qy + 12], ddq0[z0 + 12],
+                );
+                dqq2[idx] = dot4_fma(
+                    b[qy], ddq0[z0],
+                    b[qy + 4], ddq0[z0 + 4],
+                    b[qy + 8], ddq0[z0 + 8],
+                    b[qy + 12], ddq0[z0 + 12],
+                );
+                qx += 1;
+            }
+            qy += 1;
+        }
+        dz2 += 1;
+    }
+}
+
+#[inline(always)]
+fn diff_base_z_metric_bwd_x(
+    b: &[f64],
+    g: &[f64],
+    d: &[f64],
+    x: &[f64],
+    x_off: usize,
+    d_off: usize,
+    dqq0: &[f64; 64],
+    dqq1: &[f64; 64],
+    dqq2: &[f64; 64],
+    qqd0: &mut [f64; 64],
+    qqd1: &mut [f64; 64],
+    qqd2: &mut [f64; 64],
+)
+    requires {
+        (16 ≤ length b.now)
+        × (16 ≤ length g.now)
+        × (x_off + 64 ≤ length x.now)
+        × (d_off + 384 ≤ length d.now)
+        × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < 4 → qx < 4 →
+            specs.clane_f64 dqq0.now (dz * 16 + qy * 4 + qx)
+                ≡ specs.diff_dqq0 b.now g.now x.now x_off dz qy qx)
+        × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < 4 → qx < 4 →
+            specs.clane_f64 dqq1.now (dz * 16 + qy * 4 + qx)
+                ≡ specs.diff_dqq1 b.now g.now x.now x_off dz qy qx)
+        × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < 4 → qx < 4 →
+            specs.clane_f64 dqq2.now (dz * 16 + qy * 4 + qx)
+                ≡ specs.diff_dqq2 b.now x.now x_off dz qy qx)
+    }
+    ensures c0 {
+        (qz : ℕ) → (qy : ℕ) → (dx : ℕ) → qz < 4 → qy < 4 → dx < 4 →
+            specs.clane_f64 qqd0.new (qz * 16 + qy * 4 + dx)
+                ≡ specs.diff_qqd0 b.now g.now d.now x.now x_off d_off qz qy dx
+    }
+    ensures c1 {
+        (qz : ℕ) → (qy : ℕ) → (dx : ℕ) → qz < 4 → qy < 4 → dx < 4 →
+            specs.clane_f64 qqd1.new (qz * 16 + qy * 4 + dx)
+                ≡ specs.diff_qqd1 b.now g.now d.now x.now x_off d_off qz qy dx
+    }
+    ensures c2 {
+        (qz : ℕ) → (qy : ℕ) → (dx : ℕ) → qz < 4 → qy < 4 → dx < 4 →
+            specs.clane_f64 qqd2.new (qz * 16 + qy * 4 + dx)
+                ≡ specs.diff_qqd2 b.now g.now d.now x.now x_off d_off qz qy dx
+    }
+{
+    let mut qqq0 = [0.0_f64; 64];
+    let mut qqq1 = [0.0_f64; 64];
+    let mut qqq2 = [0.0_f64; 64];
+    let mut qz: usize = 0;
+    'db_z_qz: while qz < 4 {
+        let mut qy: usize = 0;
+        'db_z_qy: while qy < 4 {
+            let mut qx: usize = 0;
+            'db_z_qx: while qx < 4 {
+                let xy = qy * 4 + qx;
+                let q = qz * 16 + xy;
+                let gx = dot4_fma(
+                    b[qz], dqq0[xy],
+                    b[qz + 4], dqq0[16 + xy],
+                    b[qz + 8], dqq0[32 + xy],
+                    b[qz + 12], dqq0[48 + xy],
+                );
+                let gy = dot4_fma(
+                    b[qz], dqq1[xy],
+                    b[qz + 4], dqq1[16 + xy],
+                    b[qz + 8], dqq1[32 + xy],
+                    b[qz + 12], dqq1[48 + xy],
+                );
+                let gz = dot4_fma(
+                    g[qz], dqq2[xy],
+                    g[qz + 4], dqq2[16 + xy],
+                    g[qz + 8], dqq2[32 + xy],
+                    g[qz + 12], dqq2[48 + xy],
+                );
+                let o11 = d[d_off + q];
+                let o12 = d[d_off + 64 + q];
+                let o13 = d[d_off + 128 + q];
+                let o22 = d[d_off + 192 + q];
+                let o23 = d[d_off + 256 + q];
+                let o33 = d[d_off + 320 + q];
+                qqq0[q] = symm_r0_f64(o11, o12, o13, gx, gy, gz);
+                qqq1[q] = symm_r1_f64(o12, o22, o23, gx, gy, gz);
+                qqq2[q] = symm_r2_f64(o13, o23, o33, gx, gy, gz);
+                qx += 1;
+            }
+            qy += 1;
+        }
+        qz += 1;
+    }
+    let mut qz2: usize = 0;
+    'db_bx_qz: while qz2 < 4 {
+        let mut qy: usize = 0;
+        'db_bx_qy: while qy < 4 {
+            let row = qz2 * 16 + qy * 4;
+            let mut dx: usize = 0;
+            'db_bx_dx: while dx < 4 {
+                let b_off = dx * 4;
+                qqd0[row + dx] = dot4_fma(
+                    qqq0[row], g[b_off],
+                    qqq0[row + 1], g[b_off + 1],
+                    qqq0[row + 2], g[b_off + 2],
+                    qqq0[row + 3], g[b_off + 3],
+                );
+                qqd1[row + dx] = dot4_fma(
+                    qqq1[row], b[b_off],
+                    qqq1[row + 1], b[b_off + 1],
+                    qqq1[row + 2], b[b_off + 2],
+                    qqq1[row + 3], b[b_off + 3],
+                );
+                qqd2[row + dx] = dot4_fma(
+                    qqq2[row], b[b_off],
+                    qqq2[row + 1], b[b_off + 1],
+                    qqq2[row + 2], b[b_off + 2],
+                    qqq2[row + 3], b[b_off + 3],
+                );
+                dx += 1;
+            }
+            qy += 1;
+        }
+        qz2 += 1;
+    }
+}
+
+#[inline(always)]
+fn diff_base_bwd_yz(
+    b: &[f64],
+    g: &[f64],
+    d: &[f64],
+    x: &[f64],
+    qqd0: &[f64; 64],
+    qqd1: &[f64; 64],
+    qqd2: &[f64; 64],
+    y: &mut [f64],
+    x_off: usize,
+    d_off: usize,
+)
+    requires {
+        (16 ≤ length b.now)
+        × (16 ≤ length g.now)
+        × (x_off + 64 ≤ length x.now)
+        × (d_off + 384 ≤ length d.now)
+        × (x_off + 64 ≤ length y.old)
+        × ((qz : ℕ) → (qy : ℕ) → (dx : ℕ) → qz < 4 → qy < 4 → dx < 4 →
+            specs.clane_f64 qqd0.now (qz * 16 + qy * 4 + dx)
+                ≡ specs.diff_qqd0 b.now g.now d.now x.now x_off d_off qz qy dx)
+        × ((qz : ℕ) → (qy : ℕ) → (dx : ℕ) → qz < 4 → qy < 4 → dx < 4 →
+            specs.clane_f64 qqd1.now (qz * 16 + qy * 4 + dx)
+                ≡ specs.diff_qqd1 b.now g.now d.now x.now x_off d_off qz qy dx)
+        × ((qz : ℕ) → (qy : ℕ) → (dx : ℕ) → qz < 4 → qy < 4 → dx < 4 →
+            specs.clane_f64 qqd2.now (qz * 16 + qy * 4 + dx)
+                ≡ specs.diff_qqd2 b.now g.now d.now x.now x_off d_off qz qy dx)
+    }
+    ensures len { length y.new ≡ length y.old }
+    ensures inside {
+        (dz : ℕ) → (dy : ℕ) → (dx : ℕ) → dz < 4 → dy < 4 → dx < 4 →
+            specs.clane_f64 y.new (x_off + dz * 16 + dy * 4 + dx)
+                ≡ specs.diff_q3_elem_spec b.now g.now d.now x.now y.old x_off d_off dz dy dx
+    }
+    ensures before {
+        (idx : ℕ) → idx < x_off → specs.lane_f64 y.new idx ≡ specs.lane_f64 y.old idx
+    }
+    ensures after {
+        (idx : ℕ) → x_off + 64 ≤ idx → idx < length y.old →
+            specs.lane_f64 y.new idx ≡ specs.lane_f64 y.old idx
+    }
+{
+    let mut qdd01 = [0.0_f64; 64];
+    let mut qdd2 = [0.0_f64; 64];
+    let mut qz: usize = 0;
+    'db_by_qz: while qz < 4 {
+        let mut dy: usize = 0;
+        'db_by_dy: while dy < 4 {
+            let b_off = dy * 4;
+            let mut dx: usize = 0;
+            'db_by_dx: while dx < 4 {
+                let z0 = qz * 16 + dx;
+                let idx = qz * 16 + dy * 4 + dx;
+                let t0 = dot4_fma(
+                    b[b_off], qqd0[z0],
+                    b[b_off + 1], qqd0[z0 + 4],
+                    b[b_off + 2], qqd0[z0 + 8],
+                    b[b_off + 3], qqd0[z0 + 12],
+                );
+                let t1 = dot4_fma(
+                    g[b_off], qqd1[z0],
+                    g[b_off + 1], qqd1[z0 + 4],
+                    g[b_off + 2], qqd1[z0 + 8],
+                    g[b_off + 3], qqd1[z0 + 12],
+                );
+                qdd01[idx] = add64(t0, t1);
+                qdd2[idx] = dot4_fma(
+                    b[b_off], qqd2[z0],
+                    b[b_off + 1], qqd2[z0 + 4],
+                    b[b_off + 2], qqd2[z0 + 8],
+                    b[b_off + 3], qqd2[z0 + 12],
+                );
+                dx += 1;
+            }
+            dy += 1;
+        }
+        qz += 1;
+    }
+    let mut dz: usize = 0;
+    'db_bz_dz: while dz < 4 {
+        let b_off = dz * 4;
+        let mut dy: usize = 0;
+        'db_bz_dy: while dy < 4 {
+            let mut dx: usize = 0;
+            'db_bz_dx: while dx < 4 {
+                let xy = dy * 4 + dx;
+                let v01 = dot4_fma(
+                    b[b_off], qdd01[xy],
+                    b[b_off + 1], qdd01[16 + xy],
+                    b[b_off + 2], qdd01[32 + xy],
+                    b[b_off + 3], qdd01[48 + xy],
+                );
+                let v2 = dot4_fma(
+                    g[b_off], qdd2[xy],
+                    g[b_off + 1], qdd2[16 + xy],
+                    g[b_off + 2], qdd2[32 + xy],
+                    g[b_off + 3], qdd2[48 + xy],
+                );
+                let y_idx = x_off + dz * 16 + xy;
+                y[y_idx] = add64(y[y_idx], add64(v01, v2));
+                dx += 1;
+            }
+            dy += 1;
+        }
+        dz += 1;
+    }
+}
+
+pub fn pa_diffusion_3d_q4_base(
+    b: &[f64],
+    g: &[f64],
+    d: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+    ne: usize,
+)
+    requires {
+        (16 ≤ length b.now)
+        × (16 ≤ length g.now)
+        × (length y.old ≡ length x.now)
+        × (ne * 64 ≤ length x.now)
+        × (ne * 384 ≤ length d.now)
+    }
+    ensures len { length y.new ≡ length y.old }
+    ensures elems {
+        (e : ℕ) → (dz : ℕ) → (dy : ℕ) → (dx : ℕ) → e < ne → dz < 4 → dy < 4 → dx < 4 →
+            specs.clane_f64 y.new (e * 64 + dz * 16 + dy * 4 + dx)
+                ≡ specs.diff_q3_elem_spec b.now g.now d.now x.now y.old (e * 64) (e * 384) dz dy dx
+    }
+{
+    let mut e: usize = 0;
+    'diff_base_e: while e < ne {
+        let x_off = e * 64;
+        let d_off = e * 384;
+        let mut dqq0 = [0.0_f64; 64];
+        let mut dqq1 = [0.0_f64; 64];
+        let mut dqq2 = [0.0_f64; 64];
+        let mut qqd0 = [0.0_f64; 64];
+        let mut qqd1 = [0.0_f64; 64];
+        let mut qqd2 = [0.0_f64; 64];
+        diff_base_fwd_xy(b, g, x, x_off, &mut dqq0, &mut dqq1, &mut dqq2);
+        diff_base_z_metric_bwd_x(b, g, d, x, x_off, d_off, &dqq0, &dqq1, &dqq2, &mut qqd0, &mut qqd1, &mut qqd2);
+        diff_base_bwd_yz(b, g, d, x, &qqd0, &qqd1, &qqd2, y, x_off, d_off);
+        e += 1;
+    }
+}
+
+#[inline(always)]
+fn diff_opt_fwd(
+    b: &[f64],
+    g: &[f64],
+    b_col0: f64x4, b_col1: f64x4, b_col2: f64x4, b_col3: f64x4,
+    g_col0: f64x4, g_col1: f64x4, g_col2: f64x4, g_col3: f64x4,
+    x: &[f64],
+    x_off: usize,
+    dqq0: &mut [f64x4; 16],
+    dqq1: &mut [f64x4; 16],
+    dqq2: &mut [f64x4; 16],
+)
+    requires {
+        (16 ≤ length b.now)
+        × (16 ≤ length g.now)
+        × (x_off + 64 ≤ length x.now)
+        × ((q : ℕ) → q < 4 → specs.lane_f64 b_col0 q ≡ specs.b_at b.now q 0)
+        × ((q : ℕ) → q < 4 → specs.lane_f64 b_col1 q ≡ specs.b_at b.now q 1)
+        × ((q : ℕ) → q < 4 → specs.lane_f64 b_col2 q ≡ specs.b_at b.now q 2)
+        × ((q : ℕ) → q < 4 → specs.lane_f64 b_col3 q ≡ specs.b_at b.now q 3)
+        × ((q : ℕ) → q < 4 → specs.lane_f64 g_col0 q ≡ specs.b_at g.now q 0)
+        × ((q : ℕ) → q < 4 → specs.lane_f64 g_col1 q ≡ specs.b_at g.now q 1)
+        × ((q : ℕ) → q < 4 → specs.lane_f64 g_col2 q ≡ specs.b_at g.now q 2)
+        × ((q : ℕ) → q < 4 → specs.lane_f64 g_col3 q ≡ specs.b_at g.now q 3)
+    }
+    ensures c0 {
+        (dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < 4 → qx < 4 →
+            specs.v4_clane dqq0.new (dz * 4 + qy) qx
+                ≡ specs.diff_dqq0 b.now g.now x.now x_off dz qy qx
+    }
+    ensures c1 {
+        (dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < 4 → qx < 4 →
+            specs.v4_clane dqq1.new (dz * 4 + qy) qx
+                ≡ specs.diff_dqq1 b.now g.now x.now x_off dz qy qx
+    }
+    ensures c2 {
+        (dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < 4 → qx < 4 →
+            specs.v4_clane dqq2.new (dz * 4 + qy) qx
+                ≡ specs.diff_dqq2 b.now x.now x_off dz qy qx
+    }
+{
+    let mut dz: usize = 0;
+    'do_fwd_dz: while dz < 4 {
+        let z_off = x_off + dz * 16;
+        let ddq0_0 = fma_lin4(x[z_off], b_col0, x[z_off + 1], b_col1, x[z_off + 2], b_col2, x[z_off + 3], b_col3);
+        let ddq0_1 = fma_lin4(x[z_off + 4], b_col0, x[z_off + 5], b_col1, x[z_off + 6], b_col2, x[z_off + 7], b_col3);
+        let ddq0_2 = fma_lin4(x[z_off + 8], b_col0, x[z_off + 9], b_col1, x[z_off + 10], b_col2, x[z_off + 11], b_col3);
+        let ddq0_3 = fma_lin4(x[z_off + 12], b_col0, x[z_off + 13], b_col1, x[z_off + 14], b_col2, x[z_off + 15], b_col3);
+
+        dqq1[dz * 4] = fma_lin4(g[0], ddq0_0, g[4], ddq0_1, g[8], ddq0_2, g[12], ddq0_3);
+        dqq1[dz * 4 + 1] = fma_lin4(g[1], ddq0_0, g[5], ddq0_1, g[9], ddq0_2, g[13], ddq0_3);
+        dqq1[dz * 4 + 2] = fma_lin4(g[2], ddq0_0, g[6], ddq0_1, g[10], ddq0_2, g[14], ddq0_3);
+        dqq1[dz * 4 + 3] = fma_lin4(g[3], ddq0_0, g[7], ddq0_1, g[11], ddq0_2, g[15], ddq0_3);
+
+        dqq2[dz * 4] = fma_lin4(b[0], ddq0_0, b[4], ddq0_1, b[8], ddq0_2, b[12], ddq0_3);
+        dqq2[dz * 4 + 1] = fma_lin4(b[1], ddq0_0, b[5], ddq0_1, b[9], ddq0_2, b[13], ddq0_3);
+        dqq2[dz * 4 + 2] = fma_lin4(b[2], ddq0_0, b[6], ddq0_1, b[10], ddq0_2, b[14], ddq0_3);
+        dqq2[dz * 4 + 3] = fma_lin4(b[3], ddq0_0, b[7], ddq0_1, b[11], ddq0_2, b[15], ddq0_3);
+
+        let ddq1_0 = fma_lin4(x[z_off], g_col0, x[z_off + 1], g_col1, x[z_off + 2], g_col2, x[z_off + 3], g_col3);
+        let ddq1_1 = fma_lin4(x[z_off + 4], g_col0, x[z_off + 5], g_col1, x[z_off + 6], g_col2, x[z_off + 7], g_col3);
+        let ddq1_2 = fma_lin4(x[z_off + 8], g_col0, x[z_off + 9], g_col1, x[z_off + 10], g_col2, x[z_off + 11], g_col3);
+        let ddq1_3 = fma_lin4(x[z_off + 12], g_col0, x[z_off + 13], g_col1, x[z_off + 14], g_col2, x[z_off + 15], g_col3);
+
+        dqq0[dz * 4] = fma_lin4(b[0], ddq1_0, b[4], ddq1_1, b[8], ddq1_2, b[12], ddq1_3);
+        dqq0[dz * 4 + 1] = fma_lin4(b[1], ddq1_0, b[5], ddq1_1, b[9], ddq1_2, b[13], ddq1_3);
+        dqq0[dz * 4 + 2] = fma_lin4(b[2], ddq1_0, b[6], ddq1_1, b[10], ddq1_2, b[14], ddq1_3);
+        dqq0[dz * 4 + 3] = fma_lin4(b[3], ddq1_0, b[7], ddq1_1, b[11], ddq1_2, b[15], ddq1_3);
+        dz += 1;
+    }
+}
+
+#[inline(always)]
+fn diff_opt_mid(
+    b: &[f64],
+    g: &[f64],
+    bt_col0: f64x4, bt_col1: f64x4, bt_col2: f64x4, bt_col3: f64x4,
+    gt_col0: f64x4, gt_col1: f64x4, gt_col2: f64x4, gt_col3: f64x4,
+    d: &[f64],
+    x: &[f64],
+    x_off: usize,
+    d_off: usize,
+    dqq0: &[f64x4; 16],
+    dqq1: &[f64x4; 16],
+    dqq2: &[f64x4; 16],
+    qdd01: &mut [f64x4; 16],
+    qdd2: &mut [f64x4; 16],
+)
+    requires {
+        (16 ≤ length b.now)
+        × (16 ≤ length g.now)
+        × (x_off + 64 ≤ length x.now)
+        × (d_off + 384 ≤ length d.now)
+        × ((dx : ℕ) → dx < 4 → specs.lane_f64 bt_col0 dx ≡ specs.b_at b.now 0 dx)
+        × ((dx : ℕ) → dx < 4 → specs.lane_f64 bt_col1 dx ≡ specs.b_at b.now 1 dx)
+        × ((dx : ℕ) → dx < 4 → specs.lane_f64 bt_col2 dx ≡ specs.b_at b.now 2 dx)
+        × ((dx : ℕ) → dx < 4 → specs.lane_f64 bt_col3 dx ≡ specs.b_at b.now 3 dx)
+        × ((dx : ℕ) → dx < 4 → specs.lane_f64 gt_col0 dx ≡ specs.b_at g.now 0 dx)
+        × ((dx : ℕ) → dx < 4 → specs.lane_f64 gt_col1 dx ≡ specs.b_at g.now 1 dx)
+        × ((dx : ℕ) → dx < 4 → specs.lane_f64 gt_col2 dx ≡ specs.b_at g.now 2 dx)
+        × ((dx : ℕ) → dx < 4 → specs.lane_f64 gt_col3 dx ≡ specs.b_at g.now 3 dx)
+        × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < 4 → qx < 4 →
+            specs.v4_clane dqq0.now (dz * 4 + qy) qx
+                ≡ specs.diff_dqq0 b.now g.now x.now x_off dz qy qx)
+        × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < 4 → qx < 4 →
+            specs.v4_clane dqq1.now (dz * 4 + qy) qx
+                ≡ specs.diff_dqq1 b.now g.now x.now x_off dz qy qx)
+        × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < 4 → qx < 4 →
+            specs.v4_clane dqq2.now (dz * 4 + qy) qx
+                ≡ specs.diff_dqq2 b.now x.now x_off dz qy qx)
+    }
+    ensures c01 {
+        (qz : ℕ) → (dy : ℕ) → (dx : ℕ) → qz < 4 → dy < 4 → dx < 4 →
+            specs.v4_clane qdd01.new (qz * 4 + dy) dx
+                ≡ specs.diff_qdd01 b.now g.now d.now x.now x_off d_off qz dy dx
+    }
+    ensures c2 {
+        (qz : ℕ) → (dy : ℕ) → (dx : ℕ) → qz < 4 → dy < 4 → dx < 4 →
+            specs.v4_clane qdd2.new (qz * 4 + dy) dx
+                ≡ specs.diff_qdd2 b.now g.now d.now x.now x_off d_off qz dy dx
+    }
+{
+    let zero_v = f64x4::splat(0.0_f64);
+    let mut qqd0: [f64x4; 4] = [zero_v; 4];
+    let mut qqd1: [f64x4; 4] = [zero_v; 4];
+    let mut qqd2: [f64x4; 4] = [zero_v; 4];
+    let mut qz: usize = 0;
+    'do_mid_qz: while qz < 4 {
+        let b0 = b[qz]; let b1 = b[qz + 4]; let b2 = b[qz + 8]; let b3 = b[qz + 12];
+        let g0 = g[qz]; let g1 = g[qz + 4]; let g2 = g[qz + 8]; let g3 = g[qz + 12];
+        let mut qy: usize = 0;
+        'do_mid_qy: while qy < 4 {
+            let gx = fma_lin4(b0, dqq0[qy], b1, dqq0[4 + qy], b2, dqq0[8 + qy], b3, dqq0[12 + qy]);
+            let gy = fma_lin4(b0, dqq1[qy], b1, dqq1[4 + qy], b2, dqq1[8 + qy], b3, dqq1[12 + qy]);
+            let gz = fma_lin4(g0, dqq2[qy], g1, dqq2[4 + qy], g2, dqq2[8 + qy], g3, dqq2[12 + qy]);
+
+            let q_off = d_off + qz * 16 + qy * 4;
+            let o11 = load_f64x4(d, q_off);
+            let o12 = load_f64x4(d, q_off + 64);
+            let o13 = load_f64x4(d, q_off + 128);
+            let o22 = load_f64x4(d, q_off + 192);
+            let o23 = load_f64x4(d, q_off + 256);
+            let o33 = load_f64x4(d, q_off + 320);
+
+            let q0 = symm_r0_f64x4(o11, o12, o13, gx, gy, gz).to_array();
+            let q1 = symm_r1_f64x4(o12, o22, o23, gx, gy, gz).to_array();
+            let q2 = symm_r2_f64x4(o13, o23, o33, gx, gy, gz).to_array();
+
+            qqd0[qy] = fma_lin4(q0[0], gt_col0, q0[1], gt_col1, q0[2], gt_col2, q0[3], gt_col3);
+            qqd1[qy] = fma_lin4(q1[0], bt_col0, q1[1], bt_col1, q1[2], bt_col2, q1[3], bt_col3);
+            qqd2[qy] = fma_lin4(q2[0], bt_col0, q2[1], bt_col1, q2[2], bt_col2, q2[3], bt_col3);
+            qy += 1;
+        }
+        let mut dy: usize = 0;
+        'do_mid_dy: while dy < 4 {
+            let bo = dy * 4;
+            let t0 = fma_lin4(b[bo], qqd0[0], b[bo + 1], qqd0[1], b[bo + 2], qqd0[2], b[bo + 3], qqd0[3]);
+            let t1 = fma_lin4(g[bo], qqd1[0], g[bo + 1], qqd1[1], g[bo + 2], qqd1[2], g[bo + 3], qqd1[3]);
+            qdd01[qz * 4 + dy] = add_f64x4(t0, t1);
+            qdd2[qz * 4 + dy] = fma_lin4(b[bo], qqd2[0], b[bo + 1], qqd2[1], b[bo + 2], qqd2[2], b[bo + 3], qqd2[3]);
+            dy += 1;
+        }
+        qz += 1;
+    }
+}
+
+#[inline(always)]
+fn diff_opt_bwd(
+    b: &[f64],
+    g: &[f64],
+    d: &[f64],
+    x: &[f64],
+    qdd01: &[f64x4; 16],
+    qdd2: &[f64x4; 16],
+    y: &mut [f64],
+    x_off: usize,
+    d_off: usize,
+)
+    requires {
+        (16 ≤ length b.now)
+        × (16 ≤ length g.now)
+        × (x_off + 64 ≤ length x.now)
+        × (d_off + 384 ≤ length d.now)
+        × (x_off + 64 ≤ length y.old)
+        × ((qz : ℕ) → (dy : ℕ) → (dx : ℕ) → qz < 4 → dy < 4 → dx < 4 →
+            specs.v4_clane qdd01.now (qz * 4 + dy) dx
+                ≡ specs.diff_qdd01 b.now g.now d.now x.now x_off d_off qz dy dx)
+        × ((qz : ℕ) → (dy : ℕ) → (dx : ℕ) → qz < 4 → dy < 4 → dx < 4 →
+            specs.v4_clane qdd2.now (qz * 4 + dy) dx
+                ≡ specs.diff_qdd2 b.now g.now d.now x.now x_off d_off qz dy dx)
+    }
+    ensures len { length y.new ≡ length y.old }
+    ensures inside {
+        (dz : ℕ) → (dy : ℕ) → (dx : ℕ) → dz < 4 → dy < 4 → dx < 4 →
+            specs.clane_f64 y.new (x_off + dz * 16 + dy * 4 + dx)
+                ≡ specs.diff_q3_elem_spec b.now g.now d.now x.now y.old x_off d_off dz dy dx
+    }
+    ensures before {
+        (idx : ℕ) → idx < x_off → specs.lane_f64 y.new idx ≡ specs.lane_f64 y.old idx
+    }
+    ensures after {
+        (idx : ℕ) → x_off + 64 ≤ idx → idx < length y.old →
+            specs.lane_f64 y.new idx ≡ specs.lane_f64 y.old idx
+    }
+{
+    let mut dy: usize = 0;
+    'do_bwd_dy: while dy < 4 {
+        let p0 = qdd01[dy]; let p1 = qdd01[4 + dy]; let p2 = qdd01[8 + dy]; let p3 = qdd01[12 + dy];
+        let r0 = qdd2[dy]; let r1 = qdd2[4 + dy]; let r2 = qdd2[8 + dy]; let r3 = qdd2[12 + dy];
+
+        let o0 = x_off + dy * 4;
+        let v0 = add_f64x4(
+            fma_lin4(b[0], p0, b[1], p1, b[2], p2, b[3], p3),
+            fma_lin4(g[0], r0, g[1], r1, g[2], r2, g[3], r3),
+        );
+        store_f64x4(y, o0, add_f64x4(load_f64x4(y, o0), v0));
+
+        let o1 = x_off + 16 + dy * 4;
+        let v1 = add_f64x4(
+            fma_lin4(b[4], p0, b[5], p1, b[6], p2, b[7], p3),
+            fma_lin4(g[4], r0, g[5], r1, g[6], r2, g[7], r3),
+        );
+        store_f64x4(y, o1, add_f64x4(load_f64x4(y, o1), v1));
+
+        let o2 = x_off + 32 + dy * 4;
+        let v2 = add_f64x4(
+            fma_lin4(b[8], p0, b[9], p1, b[10], p2, b[11], p3),
+            fma_lin4(g[8], r0, g[9], r1, g[10], r2, g[11], r3),
+        );
+        store_f64x4(y, o2, add_f64x4(load_f64x4(y, o2), v2));
+
+        let o3 = x_off + 48 + dy * 4;
+        let v3 = add_f64x4(
+            fma_lin4(b[12], p0, b[13], p1, b[14], p2, b[15], p3),
+            fma_lin4(g[12], r0, g[13], r1, g[14], r2, g[15], r3),
+        );
+        store_f64x4(y, o3, add_f64x4(load_f64x4(y, o3), v3));
+        dy += 1;
+    }
+}
+
+#[inline(never)]
+pub fn pa_diffusion_3d_q4_opt(
+    b: &[f64],
+    g: &[f64],
+    d: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+    ne: usize,
+)
+    requires {
+        (16 ≤ length b.now)
+        × (16 ≤ length g.now)
+        × (length y.old ≡ length x.now)
+        × (ne * 64 ≤ length x.now)
+        × (ne * 384 ≤ length d.now)
+    }
+    ensures len { length y.new ≡ length y.old }
+    ensures elems {
+        (e : ℕ) → (dz : ℕ) → (dy : ℕ) → (dx : ℕ) → e < ne → dz < 4 → dy < 4 → dx < 4 →
+            specs.clane_f64 y.new (e * 64 + dz * 16 + dy * 4 + dx)
+                ≡ specs.diff_q3_elem_spec b.now g.now d.now x.now y.old (e * 64) (e * 384) dz dy dx
+    }
+{
+    let b_col0 = load_f64x4(b, 0);
+    let b_col1 = load_f64x4(b, 4);
+    let b_col2 = load_f64x4(b, 8);
+    let b_col3 = load_f64x4(b, 12);
+    let g_col0 = load_f64x4(g, 0);
+    let g_col1 = load_f64x4(g, 4);
+    let g_col2 = load_f64x4(g, 8);
+    let g_col3 = load_f64x4(g, 12);
+    let bt_col0 = load_b_row_f64x4(b, 0);
+    let bt_col1 = load_b_row_f64x4(b, 1);
+    let bt_col2 = load_b_row_f64x4(b, 2);
+    let bt_col3 = load_b_row_f64x4(b, 3);
+    let gt_col0 = load_b_row_f64x4(g, 0);
+    let gt_col1 = load_b_row_f64x4(g, 1);
+    let gt_col2 = load_b_row_f64x4(g, 2);
+    let gt_col3 = load_b_row_f64x4(g, 3);
+
+    let zero_v = f64x4::splat(0.0_f64);
+    let mut dqq0: [f64x4; 16] = [zero_v; 16];
+    let mut dqq1: [f64x4; 16] = [zero_v; 16];
+    let mut dqq2: [f64x4; 16] = [zero_v; 16];
+    let mut qdd01: [f64x4; 16] = [zero_v; 16];
+    let mut qdd2: [f64x4; 16] = [zero_v; 16];
+
+    let mut e: usize = 0;
+    'diff_opt_e: while e < ne {
+        let x_off = e * 64;
+        let d_off = e * 384;
+        diff_opt_fwd(
+            b, g,
+            b_col0, b_col1, b_col2, b_col3,
+            g_col0, g_col1, g_col2, g_col3,
+            x, x_off,
+            &mut dqq0, &mut dqq1, &mut dqq2,
+        );
+        diff_opt_mid(
+            b, g,
+            bt_col0, bt_col1, bt_col2, bt_col3,
+            gt_col0, gt_col1, gt_col2, gt_col3,
+            d, x, x_off, d_off,
+            &dqq0, &dqq1, &dqq2,
+            &mut qdd01, &mut qdd2,
+        );
+        diff_opt_bwd(b, g, d, x, &qdd01, &qdd2, y, x_off, d_off);
+        e += 1;
+    }
+}
+
+// ============================================================================
+// Track 3: Vector AXPY (proved lane-for-lane bit-exact) and Dot Product
+// ============================================================================
+
+pub fn vec_axpy_f64_base(alpha: f64, x: &[f64], y: &mut [f64])
+    requires { length y.old ≡ length x.now }
+    ensures len { length y.new ≡ length y.old }
+    ensures elems {
+        (k : ℕ) → k < length x.now →
+            specs.clane_f64 y.new k
+            ≡ add binary64 (specs.lane_f64 y.old k) (mul binary64 alpha (specs.lane_f64 x.now k))
+    }
+{
+    let n = x.len();
+    let mut i: usize = 0;
+    'axpy_base: while i < n {
+        y[i] = add64(y[i], mul64(alpha, x[i]));
+        i += 1;
+    }
+}
+
+#[inline(always)]
+fn axpy_f64x4(vy: f64x4, va: f64x4, vx: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+            ≡ add binary64 (specs.lane_f64 vy l) (mul binary64 (specs.lane_f64 va l) (specs.lane_f64 vx l))
+    }
+{
+    let prod = va * vx;
+    vy + prod
+}
+
+#[inline(never)]
+pub fn vec_axpy_f64_opt(alpha: f64, x: &[f64], y: &mut [f64])
+    requires { length y.old ≡ length x.now }
+    ensures len { length y.new ≡ length y.old }
+    ensures elems {
+        (k : ℕ) → k < length x.now →
+            specs.clane_f64 y.new k
+            ≡ add binary64 (specs.lane_f64 y.old k) (mul binary64 alpha (specs.lane_f64 x.now k))
+    }
+{
+    let n = x.len();
+    let va = f64x4::splat(alpha);
+    let mut i: usize = 0;
+    'axpy_opt_main: while i + 4 <= n {
+        let vx = load_f64x4(x, i);
+        let vy = load_f64x4(y, i);
+        let vr = axpy_f64x4(vy, va, vx);
+        store_f64x4(y, i, vr);
+        i += 4;
+    }
+    'axpy_opt_tail: while i < n {
+        y[i] = add64(y[i], mul64(alpha, x[i]));
+        i += 1;
+    }
+}
+
+pub fn vec_dot_f64_base(x: &[f64], y: &[f64]) -> f64
+    requires { length y.now ≡ length x.now }
+    ensures {
+        specs.canonicalize result ≡ specs.dot_seq_f64 x.now y.now (length x.now)
+    }
+{
+    let n = x.len();
+    let mut acc: f64 = 0.0_f64;
+    let mut i: usize = 0;
+    'dot_base: while i < n {
+        acc = add64(acc, mul64(x[i], y[i]));
+        i += 1;
+    }
+    acc
+}
+
+#[inline(never)]
+pub fn vec_dot_f64_opt(x: &[f64], y: &[f64]) -> f64
+    requires { length y.now ≡ length x.now }
+    ensures {
+        specs.canonicalize result ≡ specs.dot_opt_f64 x.now y.now (length x.now)
+    }
+{
+    let n = x.len();
+    let zero_v = f64x4::splat(0.0_f64);
+    let mut acc0 = zero_v;
+    let mut acc1 = zero_v;
+    let mut acc2 = zero_v;
+    let mut acc3 = zero_v;
+    let mut i: usize = 0;
+    'dot_opt_unroll: while i + 16 <= n {
+        acc0 = fma_acc_f64x4(load_f64x4(x, i), load_f64x4(y, i), acc0);
+        acc1 = fma_acc_f64x4(load_f64x4(x, i + 4), load_f64x4(y, i + 4), acc1);
+        acc2 = fma_acc_f64x4(load_f64x4(x, i + 8), load_f64x4(y, i + 8), acc2);
+        acc3 = fma_acc_f64x4(load_f64x4(x, i + 12), load_f64x4(y, i + 12), acc3);
+        i += 16;
+    }
+    let mut acc = add_f64x4(add_f64x4(acc0, acc1), add_f64x4(acc2, acc3));
+    'dot_opt_main: while i + 4 <= n {
+        acc = fma_acc_f64x4(load_f64x4(x, i), load_f64x4(y, i), acc);
+        i += 4;
+    }
+    let a = acc.to_array();
+    let mut sum = add64(add64(a[0], a[1]), add64(a[2], a[3]));
+    'dot_opt_tail: while i < n {
+        sum = add64(sum, mul64(x[i], y[i]));
+        i += 1;
+    }
+    sum
+}
+
+#[test]
+fn test_mfem_smoke() {
+    let x = [1.0_f64, -2.0, 3.0, -4.0, 5.0, -6.0, 7.0, -8.0, 9.0];
+    let mut yb = [0.5_f64, 1.5, -0.5, 2.5, -1.5, 3.5, -2.5, 4.5, 0.25];
+    let mut yo = [0.5_f64, 1.5, -0.5, 2.5, -1.5, 3.5, -2.5, 4.5, 0.25];
+    vec_axpy_f64_base(1.5, &x, &mut yb);
+    vec_axpy_f64_opt(1.5, &x, &mut yo);
+    assert_eq!(yb[0], yo[0]);
+    assert_eq!(yb[8], yo[8]);
+    let _db = vec_dot_f64_base(&x, &yb);
+    let _do = vec_dot_f64_opt(&x, &yo);
+    let b = [1.0_f64; 16];
+    let g = [0.5_f64; 16];
+    let dm = [1.0_f64; 64];
+    let dd = [1.0_f64; 384];
+    let xm = [1.0_f64; 64];
+    let mut ym_b = [0.0_f64; 64];
+    let mut ym_o = [0.0_f64; 64];
+    pa_mass_3d_q4_base(&b, &dm, &xm, &mut ym_b, 1);
+    pa_mass_3d_q4_opt(&b, &dm, &xm, &mut ym_o, 1);
+    let mut yd_b = [0.0_f64; 64];
+    let mut yd_o = [0.0_f64; 64];
+    pa_diffusion_3d_q4_base(&b, &g, &dd, &xm, &mut yd_b, 1);
+    pa_diffusion_3d_q4_opt(&b, &g, &dd, &xm, &mut yd_o, 1);
+    assert_eq!(ym_b.len(), ym_o.len());
+    assert_eq!(yd_b.len(), yd_o.len());
+}
