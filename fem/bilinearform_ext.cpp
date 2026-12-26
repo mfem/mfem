@@ -18,6 +18,10 @@
 #include "pgridfunc.hpp"
 #include "fe/face_map_utils.hpp"
 #include "ceed/interface/util.hpp"
+#include "../mesh/submesh/submesh_utils.hpp"
+#ifdef MFEM_USE_MPI
+#include "../mesh/submesh/psubmesh.hpp"
+#endif
 
 namespace mfem
 {
@@ -1690,6 +1694,309 @@ const Operator *MixedBilinearFormExtension::GetOutputRestriction() const
    return a->GetOutputRestriction();
 }
 
+// Check if sub is a (Par)SubMesh created directly from parent. This excludes a
+// SubMesh of another SubMesh of parent, since the SubMesh id maps refer only to
+// the mesh it was directly created from.
+static bool IsDirectSubMesh(const Mesh *sub, const Mesh *parent)
+{
+   if (SubMesh::IsSubMesh(sub))
+   {
+      return static_cast<const SubMesh *>(sub)->GetParent() == parent;
+   }
+#ifdef MFEM_USE_MPI
+   if (ParSubMesh::IsParSubMesh(sub))
+   {
+      return static_cast<const ParSubMesh *>(sub)->GetParent() == parent;
+   }
+#endif
+   return false;
+}
+
+// Call func with the mesh cast to its type, which is SubMesh or ParSubMesh.
+template <typename Func>
+static decltype(auto) WithSubMesh(const Mesh &mesh, Func func)
+{
+#ifdef MFEM_USE_MPI
+   if (ParSubMesh::IsParSubMesh(&mesh))
+   {
+      return func(static_cast<const ParSubMesh &>(mesh));
+   }
+#endif
+   return func(static_cast<const SubMesh &>(mesh));
+}
+
+namespace
+{
+
+// The elements of a SubMesh, with the finite elements and the dofs of a space on
+// its parent mesh. The other methods of FiniteElementSpace that depend on the
+// distribution of the dofs, e.g. those for the faces, can't be used.
+class SubMeshElementSpace : public FiniteElementSpace
+{
+private:
+   const FiniteElementSpace &parent_fes;
+   const Array<int> &parent_element_ids;
+
+public:
+   SubMeshElementSpace(Mesh &submesh, const FiniteElementSpace &parent_fes_,
+                       const Array<int> &parent_element_ids_)
+      : parent_fes(parent_fes_), parent_element_ids(parent_element_ids_)
+   {
+      mesh = &submesh;
+      mesh_sequence = submesh.GetSequence();
+      fec = parent_fes.FEColl();
+      vdim = parent_fes.GetVDim();
+      ordering = parent_fes.GetOrdering();
+      ndofs = parent_fes.GetNDofs();
+   }
+
+   using FiniteElementSpace::GetElementDofs;
+
+   void GetElementDofs(int elem, Array<int> &dofs,
+                       DofTransformation &doftrans) const override
+   { parent_fes.GetElementDofs(parent_element_ids[elem], dofs, doftrans); }
+
+   const FiniteElement *GetFE(int i) const override
+   { return parent_fes.GetFE(parent_element_ids[i]); }
+};
+
+} // anonymous namespace
+
+internal::SubMeshRestrictedSpace::SubMeshRestrictedSpace(
+   const FiniteElementSpace &trial_fes, const FiniteElementSpace &test_fes)
+{
+   Mesh *trial_mesh = trial_fes.GetMesh();
+   Mesh *test_mesh = test_fes.GetMesh();
+
+   trial_on_submesh = IsDirectSubMesh(trial_mesh, test_mesh);
+   MFEM_VERIFY(trial_on_submesh || IsDirectSubMesh(test_mesh, trial_mesh),
+               "MixedBilinearForm requires trial and test spaces on the same "
+               "mesh, or one of them on a SubMesh created directly from the "
+               "mesh of the other one");
+
+   // The FE space already defined on the submesh can be used directly.  The
+   // other space is restricted by constructing an equivalent FE space on the
+   // shared submesh.
+   const FiniteElementSpace &parent_fes = trial_on_submesh ? test_fes :
+                                          trial_fes;
+   Mesh *submesh = trial_on_submesh ? trial_mesh : test_mesh;
+   const SubMesh::From from =
+   WithSubMesh(*submesh, [](const auto &sub) { return sub.GetFrom(); });
+   const Array<int> &parent_element_ids =
+      WithSubMesh(*submesh, [](const auto &sub) -> const Array<int> &
+   { return sub.GetParentElementIDMap(); });
+   from_domain = (from == SubMesh::From::Domain);
+   elements_only = parent_fes.IsVariableOrder();
+   if (elements_only)
+   {
+      MFEM_VERIFY(from_domain, "variable order spaces are not supported on the "
+                  "parent mesh of a SubMesh created from its boundary");
+      fes.reset(new SubMeshElementSpace(*submesh, parent_fes,
+                                        parent_element_ids));
+      vdof_map.SetSize(parent_fes.GetVSize());
+      for (int i = 0; i < vdof_map.Size(); i++) { vdof_map[i] = i; }
+      return;
+   }
+   fes.reset(new FiniteElementSpace(submesh, parent_fes.FEColl(),
+                                    parent_fes.GetVDim(),
+                                    parent_fes.GetOrdering()));
+   SubMeshUtils::BuildVdofToVdofMap(*fes, parent_fes, from, parent_element_ids,
+                                    vdof_map);
+}
+
+void internal::SubMeshRestrictedSpace::GetGeneratedBdrElements(
+   Array<bool> &generated) const
+{
+   const Mesh &submesh = *fes->GetMesh();
+   const Mesh &parent_mesh =
+      WithSubMesh(submesh, [](const auto &sub) -> const Mesh &
+   { return *sub.GetParent(); });
+   const Array<int> &parent_face_ids =
+      WithSubMesh(submesh, [](const auto &sub) -> const Array<int> &
+   {
+      return (sub.Dimension() == 3) ? sub.GetParentFaceIDMap() :
+      (sub.Dimension() == 2) ? sub.GetParentEdgeIDMap() :
+      sub.GetParentVertexIDMap();
+   });
+   const Array<int> parent_face_to_be = parent_mesh.GetFaceToBdrElMap();
+   const int parent_max_bdr_attr =
+      parent_mesh.bdr_attributes.Size() ? parent_mesh.bdr_attributes.Max() : 0;
+
+   // The generated boundary elements have a larger attribute than all of the
+   // parent ones. Not finding a parent boundary element on the same face is not
+   // sufficient: it can be on another MPI rank, or on the refined side of a
+   // nonconforming face. The SubMesh boundary element has its attribute in both
+   // of these cases.
+   generated.SetSize(submesh.GetNBE());
+   for (int i = 0; i < generated.Size(); i++)
+   {
+      const int face = submesh.GetBdrElementFaceIndex(i);
+      generated[i] = submesh.GetBdrAttribute(i) > parent_max_bdr_attr &&
+                     parent_face_to_be[parent_face_ids[face]] == -1;
+   }
+}
+
+std::unique_ptr<SparseMatrix>
+internal::SubMeshRestrictedSpace::GetRestrictionMatrix(int parent_vsize) const
+{
+   std::unique_ptr<SparseMatrix> R(
+      new SparseMatrix(vdof_map.Size(), parent_vsize));
+   for (int i = 0; i < vdof_map.Size(); i++)
+   {
+      // SparseMatrix::Set() uses the same encoding of the sign as vdof_map
+      R->Set(i, vdof_map[i], 1.0);
+   }
+   if (elements_only)
+   {
+      // The dofs and their DofTransformation are those of the parent elements
+      R->Finalize();
+      return R;
+   }
+
+   // Replace the rows of the dofs that need a DofTransformation, using the same
+   // conventions as TransferMap::CorrectFaceOrientations(). The orientations are
+   // those of the faces of a 3D SubMesh, or of the elements of a surface one.
+   const Mesh &submesh = *fes->GetMesh();
+   const Array<int> &parent_face_ori =
+      WithSubMesh(submesh, [](const auto &sub) -> const Array<int> &
+   { return sub.GetParentFaceOrientations(); });
+   const bool use_faces = (submesh.Dimension() == 3);
+   const int vdim = fes->GetVDim();
+   Array<int> vdofs, ori(1);
+   Vector col;
+   for (int i = 0; i < parent_face_ori.Size(); i++)
+   {
+      if (parent_face_ori[i] == 0) { continue; }
+      const StatelessDofTransformation *dof_trans =
+         fes->FEColl()->DofTransformationForGeometry(
+            use_faces ? submesh.GetFaceGeometry(i) :
+            submesh.GetElementGeometry(i));
+      if (!dof_trans) { continue; }
+
+      ori[0] = parent_face_ori[i];
+      if (use_faces) { fes->GetFaceVDofs(i, vdofs); }
+      else { fes->GetElementVDofs(i, vdofs); }
+      const int ndofs = vdofs.Size() / vdim;
+      col.SetSize(ndofs);
+      for (int k = 0; k < ndofs; k++)
+      {
+         col = 0.0;
+         col(k) = 1.0;
+         dof_trans->InvTransformPrimal(ori, col);
+         for (int j = 0; j < ndofs; j++)
+         {
+            if (j != k && col(j) == 0.0) { continue; }
+            for (int vd = 0; vd < vdim; vd++)
+            {
+               real_t sign_j, sign_k;
+               const int vdof_j =
+                  FiniteElementSpace::DecodeDof(vdofs[j + vd*ndofs], sign_j);
+               const int vdof_k =
+                  FiniteElementSpace::DecodeDof(vdofs[k + vd*ndofs], sign_k);
+               R->Set(vdof_j, vdof_map[vdof_k], sign_j*sign_k*col(j));
+            }
+         }
+      }
+   }
+   R->Finalize();
+   return R;
+}
+
+SubMeshElementRestriction::SubMeshElementRestriction(
+   const Operator &sub_restrict, const Array<int> &vdof_map, int parent_vsize)
+   : Operator(sub_restrict.Height(), parent_vsize),
+     sub_restrict(sub_restrict),
+     vdof_map(vdof_map)
+{
+   MFEM_VERIFY(sub_restrict.Width() == vdof_map.Size(),
+               "element restriction and vdof map sizes do not match");
+   sub_vec.UseDevice(true);
+   sub_vec.SetSize(vdof_map.Size(), Device::GetMemoryType());
+}
+
+void SubMeshElementRestriction::Gather(const Vector &x, Vector &y,
+                                       bool use_abs) const
+{
+   const bool abs = use_abs;
+   const auto d_map = vdof_map.Read();
+   const auto d_x = x.Read();
+   auto d_y = y.Write();
+   mfem::forall(vdof_map.Size(), [=] MFEM_HOST_DEVICE (int i)
+   {
+      const int j = d_map[i];
+      if (j >= 0) { d_y[i] = d_x[j]; }
+      else { d_y[i] = abs ? d_x[-1-j] : -d_x[-1-j]; }
+   });
+}
+
+void SubMeshElementRestriction::ScatterAdd(const Vector &x, Vector &y,
+                                           real_t a, bool use_abs) const
+{
+   // The vdof map is one-to-one, so there are no write conflicts.
+   const bool abs = use_abs;
+   const auto d_map = vdof_map.Read();
+   const auto d_x = x.Read();
+   auto d_y = y.ReadWrite();
+   mfem::forall(vdof_map.Size(), [=] MFEM_HOST_DEVICE (int i)
+   {
+      const int j = d_map[i];
+      if (j >= 0) { d_y[j] += a*d_x[i]; }
+      else { d_y[-1-j] += (abs ? a : -a)*d_x[i]; }
+   });
+}
+
+void SubMeshElementRestriction::Mult(const Vector &x, Vector &y) const
+{
+   Gather(x, sub_vec, false);
+   sub_restrict.Mult(sub_vec, y);
+}
+
+void SubMeshElementRestriction::MultTranspose(const Vector &x,
+                                              Vector &y) const
+{
+   y.UseDevice(true);
+   y = 0.0;
+   AddMultTranspose(x, y);
+}
+
+void SubMeshElementRestriction::AddMultTranspose(const Vector &x, Vector &y,
+                                                 const real_t a) const
+{
+   sub_restrict.MultTranspose(x, sub_vec);
+   ScatterAdd(sub_vec, y, a, false);
+}
+
+void SubMeshElementRestriction::AbsMult(const Vector &x, Vector &y) const
+{
+   Gather(x, sub_vec, true);
+   // As in PAMixedBilinearFormExtension::AssembleDiagonal_ADAt, only an
+   // ElementRestriction applies orientation signs.
+   if (dynamic_cast<const ElementRestriction*>(&sub_restrict))
+   {
+      sub_restrict.AbsMult(sub_vec, y);
+   }
+   else
+   {
+      sub_restrict.Mult(sub_vec, y);
+   }
+}
+
+void SubMeshElementRestriction::AbsMultTranspose(const Vector &x,
+                                                 Vector &y) const
+{
+   if (dynamic_cast<const ElementRestriction*>(&sub_restrict))
+   {
+      sub_restrict.AbsMultTranspose(x, sub_vec);
+   }
+   else
+   {
+      sub_restrict.MultTranspose(x, sub_vec);
+   }
+   y.UseDevice(true);
+   y = 0.0;
+   ScatterAdd(sub_vec, y, 1.0, true);
+}
+
 // Data and methods for partially-assembled bilinear forms
 
 PAMixedBilinearFormExtension::PAMixedBilinearFormExtension(
@@ -1725,10 +2032,44 @@ void PAMixedBilinearFormExtension::Update()
    test_fes  = a->TestFESpace();
    height = test_fes->GetVSize();
    width = trial_fes->GetVSize();
+
+   submesh_elem_restrict.reset();
+   submesh_space.reset();
+   if (trial_fes->GetMesh() != test_fes->GetMesh())
+   {
+      // One space is on a SubMesh of the other space's mesh.  The integrators
+      // are assembled on the SubMesh, with the parent-mesh space replaced by
+      // its copy on the SubMesh.
+      submesh_space.reset(
+         new internal::SubMeshRestrictedSpace(*trial_fes, *test_fes));
+      MFEM_VERIFY(!submesh_space->elements_only,
+                  "Partial assembly does not support variable order spaces.");
+      if (submesh_space->trial_on_submesh)
+      {
+         test_fes = submesh_space->fes.get();
+      }
+      else
+      {
+         trial_fes = submesh_space->fes.get();
+      }
+   }
+
    elem_restrict_trial = trial_fes->GetElementRestriction(
                             ElementDofOrdering::LEXICOGRAPHIC);
    elem_restrict_test  =  test_fes->GetElementRestriction(
                              ElementDofOrdering::LEXICOGRAPHIC);
+   if (submesh_space)
+   {
+      // Map from the parent-mesh space before restricting to the elements.
+      const bool trial_on_submesh = submesh_space->trial_on_submesh;
+      const Operator *&parent_restrict =
+         trial_on_submesh ? elem_restrict_test : elem_restrict_trial;
+      MFEM_VERIFY(parent_restrict, "an element restriction is required");
+      submesh_elem_restrict.reset(new SubMeshElementRestriction(
+                                     *parent_restrict, submesh_space->vdof_map,
+                                     trial_on_submesh ? height : width));
+      parent_restrict = submesh_elem_restrict.get();
+   }
    if (elem_restrict_trial)
    {
       localTrial.UseDevice(true);
@@ -1930,6 +2271,8 @@ const
 
 void PADiscreteLinearOperatorExtension::Assemble()
 {
+   MFEM_VERIFY(!submesh_space, "Partial assembly of DiscreteLinearOperator "
+               "does not support spaces on a SubMesh and its parent mesh yet.");
    Array<BilinearFormIntegrator*> &integrators = *a->GetDBFI();
    const int integratorCount = integrators.Size();
    for (int i = 0; i < integratorCount; ++i)
