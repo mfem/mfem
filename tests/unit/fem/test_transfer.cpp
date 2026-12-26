@@ -869,6 +869,222 @@ TEST_CASE("Trace PRefinement Serial TrueTransfer", "[Transfer]")
       assembleP);
 }
 
+void TestGenericTransfer(Mesh *mesh, int order, int lor)
+{
+   // Define NURBS gridfunction
+   NURBSFECollection nurbs_coll(order);
+   FiniteElementSpace nurbs_fes(mesh, new NURBSExtension(mesh->NURBSext, order),
+                                &nurbs_coll);
+   GridFunction nurbs_gf(&nurbs_fes);
+
+   // Define H1 gridfunctions on the same and on the refined mesh
+   Mesh lor_mesh = Mesh::MakeRefined(*mesh, lor, BasisType::GaussLobatto);
+   H1_FECollection h1_coll(order, mesh->Dimension());
+   FiniteElementSpace h1_fes(mesh, &h1_coll);
+   FiniteElementSpace lor_fes(&lor_mesh, &h1_coll);
+   GridFunction h1_gf(&h1_fes);
+   GridFunction lor_gf(&lor_fes);
+
+   // Project coefficient of NURBS gridfunction
+   CartesianXCoefficient xcf;
+   CartesianYCoefficient ycf;
+   ProductCoefficient  cf(xcf, ycf);
+   nurbs_gf.ProjectCoefficient(cf);
+
+   // Transfer NURBS gridfunction to H1 gridfunction on the same mesh
+   OperatorHandle nurbs_to_h1;
+   h1_fes.GetTransferOperator(nurbs_fes, nurbs_to_h1);
+
+   nurbs_to_h1.Ptr()->Mult(nurbs_gf, h1_gf);
+   REQUIRE(h1_gf.ComputeL2Error(cf) == MFEM_Approx(0.0));
+
+   // Transfer NURBS gridfunction to H1 gridfunction on the refined mesh
+   OperatorHandle nurbs_to_lor;
+   lor_fes.GetTransferOperator(nurbs_fes, nurbs_to_lor);
+
+   nurbs_to_lor.Ptr()->Mult(nurbs_gf, lor_gf);
+   REQUIRE(lor_gf.ComputeL2Error(cf) == MFEM_Approx(0.0));
+
+   // The true-dof transfer operator falls back to a matrix-free operator
+   OperatorHandle t_nurbs_to_lor;
+   lor_fes.GetTrueTransferOperator(nurbs_fes, t_nurbs_to_lor);
+   REQUIRE(t_nurbs_to_lor.Ptr()->Height() == lor_fes.GetTrueVSize());
+   REQUIRE(t_nurbs_to_lor.Ptr()->Width() == nurbs_fes.GetTrueVSize());
+
+   // Same transfer using GenericGridTransfer
+   GenericGridTransfer transfer(nurbs_fes, lor_fes);
+   const Operator &forward = transfer.ForwardOperator();
+   REQUIRE(forward.Height() == lor_fes.GetVSize());
+   REQUIRE(forward.Width() == nurbs_fes.GetVSize());
+
+   GridFunction lor_gf2(&lor_fes);
+   forward.Mult(nurbs_gf, lor_gf2);
+   lor_gf2 -= lor_gf;
+   REQUIRE(lor_gf2.Normlinf() == MFEM_Approx(0.0));
+
+   // The backward operator is only supported on the same mesh
+   REQUIRE_FALSE(transfer.SupportsBackwardsOperator());
+   GenericGridTransfer same_mesh_transfer(nurbs_fes, h1_fes);
+   REQUIRE(same_mesh_transfer.SupportsBackwardsOperator());
+   GridFunction nurbs_gf2(&nurbs_fes);
+   same_mesh_transfer.BackwardOperator().Mult(h1_gf, nurbs_gf2);
+   REQUIRE(nurbs_gf2.ComputeL2Error(cf) == MFEM_Approx(0.0, 1e-10, 1e-10));
+
+   // Transfer H1 gridfunction to NURBS gridfunction on the same mesh
+   OperatorHandle h1_to_nurbs;
+   nurbs_fes.GetTransferOperator(h1_fes, h1_to_nurbs);
+
+   h1_to_nurbs.Ptr()->Mult(h1_gf, nurbs_gf);
+   REQUIRE(nurbs_gf.ComputeL2Error(cf) == MFEM_Approx(0.0, 1e-10, 1e-10));
+}
+
+TEST_CASE("Generic Transfer Operator", "[Transfer]")
+{
+   Mesh mesh2d("../../data/square-nurbs.mesh", 1, 1);
+   mesh2d.UniformRefinement();
+
+   Mesh mesh3d("../../data/cube-nurbs.mesh", 1, 1);
+   mesh3d.UniformRefinement();
+
+   dimension = GENERATE(2, 3);
+   int order = GENERATE(2, 3, 4);
+   int lor = GENERATE(2, 3);
+
+   if (dimension == 2)
+   {
+      TestGenericTransfer(&mesh2d, order, lor);
+   }
+   else
+   {
+      TestGenericTransfer(&mesh3d, order, lor);
+   }
+}
+
+TEST_CASE("Generic Transfer Operator -- Vector", "[Transfer]")
+{
+   dimension = GENERATE(2, 3);
+   int order = GENERATE(2, 3, 4);
+   int lor = GENERATE(2, 3);
+   auto vectorspace = GENERATE(VecSpace::VectorH1vdim, VecSpace::VectorH1nodes,
+                               VecSpace::ND, VecSpace::RT);
+
+   INFO("dimension = " << dimension);
+   INFO("order = " << order);
+   INFO("lor = " << lor);
+   INFO("vectorspace = " << static_cast<int>(vectorspace));
+
+   // In 3D, the projection onto the NURBS H(curl) and H(div) spaces of order 4
+   // is only accurate to about 1e-8, so these cases are skipped.
+   const bool nurbs_hcurl_hdiv =
+      (vectorspace == VecSpace::ND || vectorspace == VecSpace::RT);
+   if (nurbs_hcurl_hdiv && dimension == 3 && order == 4) { return; }
+
+   Mesh mesh;
+   if (dimension == 2)
+   {
+      mesh = Mesh::LoadFromFile("../../data/square-nurbs.mesh");
+   }
+   else
+   {
+      mesh = Mesh::LoadFromFile("../../data/cube-nurbs.mesh");
+   }
+   mesh.UniformRefinement();
+
+   std::unique_ptr<FiniteElementCollection> nurbs_fec;
+   int vdim = 1;
+   Ordering::Type ordering = Ordering::byVDIM;
+   switch (vectorspace)
+   {
+      case VecSpace::VectorH1vdim:
+         nurbs_fec.reset(new NURBSFECollection(order));
+         vdim = dimension;
+         ordering = Ordering::byVDIM;
+         break;
+      case VecSpace::VectorH1nodes:
+         nurbs_fec.reset(new NURBSFECollection(order));
+         vdim = dimension;
+         ordering = Ordering::byNODES;
+         break;
+      case VecSpace::ND:
+         nurbs_fec.reset(new NURBS_HCurlFECollection(order, dimension));
+         break;
+      case VecSpace::RT:
+         nurbs_fec.reset(new NURBS_HDivFECollection(order, dimension));
+         break;
+      case VecSpace::H1:
+         mfem_error("Only for the vector case");
+   }
+
+   // Define NURBS gridfunction
+   FiniteElementSpace nurbs_fes(&mesh, new NURBSExtension(mesh.NURBSext, order),
+                                nurbs_fec.get(), vdim, ordering);
+   GridFunction nurbs_gf(&nurbs_fes);
+
+   // Define H1 gridfunction on refined mesh
+   Mesh h1_mesh = Mesh::MakeRefined(mesh, lor, BasisType::GaussLobatto);
+   H1_FECollection h1_coll(order, mesh.Dimension());
+   FiniteElementSpace h1_fes(&h1_mesh, &h1_coll, dimension);
+   GridFunction h1_gf(&h1_fes);
+
+   // Project coefficient of NURBS gridfunction
+   CartesianXCoefficient xcf;
+   CartesianYCoefficient ycf;
+   ProductCoefficient  pcf(xcf, ycf);
+   VectorArrayCoefficient cf(dimension);
+   cf.Set(0, &pcf, false);
+   cf.Set(1, &pcf, false);
+   if ( dimension == 3 ) { cf.Set(2, &pcf, false); }
+   nurbs_gf.ProjectCoefficient(cf);
+
+   // Transfer NURBS gridfunction to H1 gridfunction
+   OperatorHandle nurbs_to_h1;
+   h1_fes.GetTransferOperator(nurbs_fes, nurbs_to_h1);
+   nurbs_to_h1.Ptr()->Mult(nurbs_gf, h1_gf);
+
+   // Check
+   REQUIRE(h1_gf.ComputeL2Error(cf) == MFEM_Approx(0.0, 1e-10));
+}
+
+
+TEST_CASE("Generic Transfer Operator -- True dofs", "[Transfer]")
+{
+   // Coarse mesh with hanging nodes, so that both spaces have a conforming
+   // prolongation/restriction, and a refined mesh.
+   Mesh mesh = Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL);
+   mesh.EnsureNCMesh();
+   const Array<int> refs({0});
+   mesh.GeneralRefinement(refs);
+   Mesh fine_mesh(mesh);
+   fine_mesh.UniformRefinement();
+
+   // Different FE collections, which both contain the function x*y
+   H1_FECollection coarse_fec(2, 2), fine_fec(3, 2);
+   FiniteElementSpace coarse_fes(&mesh, &coarse_fec);
+   FiniteElementSpace fine_fes(&fine_mesh, &fine_fec);
+   REQUIRE(coarse_fes.GetConformingProlongation() != nullptr);
+   REQUIRE(fine_fes.GetConformingRestriction() != nullptr);
+
+   CartesianXCoefficient xcf;
+   CartesianYCoefficient ycf;
+   ProductCoefficient cf(xcf, ycf);
+   GridFunction coarse_gf(&coarse_fes);
+   coarse_gf.ProjectCoefficient(cf);
+   Vector coarse_tdofs;
+   coarse_gf.GetTrueDofs(coarse_tdofs);
+
+   const auto type = GENERATE(Operator::MFEM_SPARSEMAT, Operator::ANY_TYPE);
+   OperatorHandle T(type);
+   fine_fes.GetTrueTransferOperator(coarse_fes, T);
+   REQUIRE(T.Ptr()->Height() == fine_fes.GetTrueVSize());
+   REQUIRE(T.Ptr()->Width() == coarse_fes.GetTrueVSize());
+
+   Vector fine_tdofs(fine_fes.GetTrueVSize());
+   T.Ptr()->Mult(coarse_tdofs, fine_tdofs);
+   GridFunction fine_gf(&fine_fes);
+   fine_gf.SetFromTrueDofs(fine_tdofs);
+   REQUIRE(fine_gf.ComputeL2Error(cf) == MFEM_Approx(0.0));
+}
+
 
 TEST_CASE("Uniform pyramid refinement transfer", "[Transfer][Pyramid]")
 {
@@ -1713,5 +1929,38 @@ TEST_CASE("Trace PRefinement Parallel TrueTransfer", "[Transfer][Parallel]")
 }
 
 
+
+TEST_CASE("Generic Transfer Operator -- Parallel", "[Transfer][Parallel]")
+{
+   Mesh serial_mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   ParMesh mesh(MPI_COMM_WORLD, serial_mesh);
+   ParMesh fine_mesh = ParMesh::MakeRefined(mesh, 2, BasisType::GaussLobatto);
+
+   // Different FE collections, which both contain the function x*y
+   H1_FECollection coarse_fec(2, 2), fine_fec(3, 2);
+   ParFiniteElementSpace coarse_fes(&mesh, &coarse_fec);
+   ParFiniteElementSpace fine_fes(&fine_mesh, &fine_fec);
+
+   CartesianXCoefficient xcf;
+   CartesianYCoefficient ycf;
+   ProductCoefficient cf(xcf, ycf);
+   ParGridFunction coarse_gf(&coarse_fes);
+   coarse_gf.ProjectCoefficient(cf);
+   Vector coarse_tdofs;
+   coarse_gf.GetTrueDofs(coarse_tdofs);
+
+   // A HypreParMatrix can not be built, so a matrix-free operator is returned
+   const auto type = GENERATE(Operator::Hypre_ParCSR, Operator::ANY_TYPE);
+   OperatorHandle T(type);
+   fine_fes.GetTrueTransferOperator(coarse_fes, T);
+   REQUIRE(T.Ptr()->Height() == fine_fes.GetTrueVSize());
+   REQUIRE(T.Ptr()->Width() == coarse_fes.GetTrueVSize());
+
+   Vector fine_tdofs(fine_fes.GetTrueVSize());
+   T.Ptr()->Mult(coarse_tdofs, fine_tdofs);
+   ParGridFunction fine_gf(&fine_fes);
+   fine_gf.SetFromTrueDofs(fine_tdofs);
+   REQUIRE(fine_gf.ComputeL2Error(cf) == MFEM_Approx(0.0));
+}
 
 #endif

@@ -4161,8 +4161,11 @@ void FiniteElementSpace::GetTransferOperator(
    const FiniteElementSpace &coarse_fes, OperatorHandle &T) const
 {
    // Assumptions: see the declaration of the method.
-
-   if (T.Type() == Operator::MFEM_SPARSEMAT)
+   if (strcmp(coarse_fes.FEColl()->Name(), fec->Name()) != 0 )
+   {
+      T.Reset(new GenericTransferOperator(coarse_fes, *this));
+   }
+   else if (T.Type() == Operator::MFEM_SPARSEMAT)
    {
       if (!IsVariableOrder())
       {
@@ -4202,7 +4205,10 @@ void FiniteElementSpace::GetTrueTransferOperator(
    Operator::Type req_type = T.Type();
    GetTransferOperator(coarse_fes, T);
 
-   if (req_type == Operator::MFEM_SPARSEMAT)
+   // GetTransferOperator() may return a matrix-free operator even if a
+   // SparseMatrix was requested, e.g. for different FE collections.
+   if (req_type == Operator::MFEM_SPARSEMAT &&
+       T.Type() == Operator::MFEM_SPARSEMAT)
    {
       if (GetConformingRestriction())
       {
