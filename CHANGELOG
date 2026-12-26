@@ -70,6 +70,9 @@ Discretization improvements
 
 Meshing improvements
 --------------------
+- Fixed DG face-neighbor exchange at shared vertices on 1D parallel meshes
+  that use the nonconforming refinement hierarchy.
+  
 - Improved uniform refinement of meshes containing pyramids by supporting
   children with different geometries. Updated finite element space and grid
   transfer operations to handle the resulting pyramid and tetrahedron elements.
