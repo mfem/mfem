@@ -10,6 +10,9 @@
 This directory contains Doxygen configuration files for building HTML
 documentation of the MFEM sources (including the example codes and miniapps).
 
+For a usage example of the combined diffusion and mass domain integrator, see
+DiffusionMassIntegrator.md in this directory.
+
 If not already available, Doxygen can be downloaded from
 
    http://www.doxygen.org

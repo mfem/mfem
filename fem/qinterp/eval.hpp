@@ -20,6 +20,7 @@
 #include "../../linalg/dtensor.hpp"
 #include "../../linalg/kernels.hpp"
 #include "../kernels.hpp"
+#include <algorithm>
 
 namespace mfem
 {
@@ -284,12 +285,11 @@ void ImplEval2D(const int NE, const int vdim, const QVectorLayout q_layout,
    const int nq = maps.nqpt;
    const int ND = T_ND ? T_ND : nd;
    const int NQ = T_NQ ? T_NQ : nq;
-   const int NMAX = NQ > ND ? NQ : ND;
+   const int threads = std::min(std::max(NQ, ND), int(QI::MAX_NQ2D));
    const int VDIM = T_VDIM ? T_VDIM : vdim;
    MFEM_ASSERT(maps.mode == DofToQuad::FULL, "internal error");
    MFEM_ASSERT(!geom || geom->mesh->SpaceDimension() == 2, "");
    MFEM_VERIFY(ND <= QI::MAX_ND2D, "");
-   MFEM_VERIFY(NQ <= QI::MAX_NQ2D, "");
    if constexpr(Integral)
    {
       MFEM_VERIFY(!(eval_flags & (QI::DERIVATIVES | QI::PHYSICAL_DERIVATIVES |
@@ -307,7 +307,7 @@ void ImplEval2D(const int NE, const int vdim, const QVectorLayout q_layout,
               Reshape(q_der.Write(), NQ, VDIM, 2, NE):
               Reshape(q_der.Write(), VDIM, 2, NQ, NE);
    auto det = Reshape(q_det.Write(), NQ, NE);
-   mfem::forall_2D(NE, NMAX, 1, [=] MFEM_HOST_DEVICE(int e)
+   mfem::forall_2D(NE, threads, 1, [=] MFEM_HOST_DEVICE(int e)
    {
       const auto E = Reshape(E_, ND, VDIM, NE);
       const auto detJ = Reshape(detJ_, NQ, NE);
@@ -473,12 +473,11 @@ void ImplEval3D(const int NE, const int vdim, const QVectorLayout q_layout,
    const int nq = maps.nqpt;
    const int ND = T_ND ? T_ND : nd;
    const int NQ = T_NQ ? T_NQ : nq;
-   const int NMAX = NQ > ND ? NQ : ND;
+   const int threads = std::min(std::max(NQ, ND), int(QI::MAX_NQ3D));
    const int VDIM = T_VDIM ? T_VDIM : vdim;
    MFEM_ASSERT(maps.mode == DofToQuad::FULL, "internal error");
    MFEM_ASSERT(!geom || geom->mesh->SpaceDimension() == 3, "");
    MFEM_VERIFY(ND <= QI::MAX_ND3D, "");
-   MFEM_VERIFY(NQ <= QI::MAX_NQ3D, "");
    MFEM_VERIFY(VDIM == 3 || !(eval_flags & QI::DETERMINANTS), "");
    if constexpr(Integral)
    {
@@ -497,7 +496,7 @@ void ImplEval3D(const int NE, const int vdim, const QVectorLayout q_layout,
               Reshape(q_der.Write(), NQ, VDIM, 3, NE):
               Reshape(q_der.Write(), VDIM, 3, NQ, NE);
    auto det = Reshape(q_det.Write(), NQ, NE);
-   mfem::forall_2D(NE, NMAX, 1, [=] MFEM_HOST_DEVICE(int e)
+   mfem::forall_2D(NE, threads, 1, [=] MFEM_HOST_DEVICE(int e)
    {
       const auto E = Reshape(E_, ND, VDIM, NE);
       const auto detJ = Reshape(detJ_, NQ, NE);

@@ -56,6 +56,7 @@ set(UNIT_TESTS_SRCS
   linalg/test_amgxsolver.cpp
   linalg/test_cg_indefinite.cpp
   linalg/test_chebyshev.cpp
+  linalg/test_chebyshev4.cpp
   linalg/test_complex_dense_matrix.cpp
   linalg/test_complex_operator.cpp
   linalg/test_constrainedsolver.cpp
@@ -118,6 +119,7 @@ set(UNIT_TESTS_SRCS
   fem/test_datacollection.cpp
   fem/test_derefine.cpp
   fem/test_dgmassinv.cpp
+  fem/test_diffusion_mass_pa.cpp
   fem/test_doftrans.cpp
   fem/test_domain_int.cpp
   fem/test_eigs.cpp
@@ -180,6 +182,7 @@ set(UNIT_TESTS_SRCS
   fem/test_transfer.cpp
   fem/test_var_order.cpp
   fem/test_white_noise.cpp
+  fem/test_white_noise_pa.cpp
   fem/specializations/test_diffusion_integ.cpp
   fem/specializations/test_mass_integ.cpp
   fem/specializations/test_convection_integ.cpp
@@ -238,6 +241,19 @@ add_dependencies(unit_tests copy_miniapps_nurbs_data)
 #   ctest -R unit_tests [-V]
 if (MFEM_USE_DOUBLE) # otherwise returns MFEM_SKIP_RETURN_VALUE
     add_test(NAME unit_tests COMMAND unit_tests)
+    set(diffusion_mass_pa_devices debug)
+    if (MFEM_USE_CUDA)
+        list(APPEND diffusion_mass_pa_devices cuda)
+    endif()
+    if (MFEM_USE_HIP)
+        list(APPEND diffusion_mass_pa_devices hip)
+    endif()
+    foreach(device IN LISTS diffusion_mass_pa_devices)
+        add_test(NAME diffusion_mass_pa_${device} COMMAND unit_tests
+                 "[DiffusionMassIntegrator][NativePA]" -w NoTests)
+        set_tests_properties(diffusion_mass_pa_${device} PROPERTIES
+                             ENVIRONMENT "MFEM_DEVICE=${device}")
+    endforeach()
 endif()
 
 #-----------------------------------------------------------
@@ -276,6 +292,19 @@ if (MFEM_USE_HIP)
     add_dependencies(${MFEM_ALL_TESTS_TARGET_NAME} gpu_unit_tests)
     if (MFEM_USE_DOUBLE) # otherwise returns MFEM_SKIP_RETURN_VALUE
         add_test(NAME gpu_unit_tests COMMAND gpu_unit_tests)
+    endif()
+endif()
+
+if (MFEM_USE_CUDA OR MFEM_USE_HIP)
+    if (MFEM_USE_CUDA)
+        set_property(SOURCE test_late_gpu_limits.cpp PROPERTY LANGUAGE CUDA)
+    endif()
+    mfem_add_executable(late_gpu_limits_test unit_test_main.cpp test_late_gpu_limits.cpp)
+    target_link_libraries(late_gpu_limits_test mfem)
+    add_dependencies(${MFEM_ALL_TESTS_TARGET_NAME} late_gpu_limits_test)
+    if (MFEM_USE_DOUBLE)
+        add_test(NAME late_gpu_limits_test COMMAND ${CMAKE_COMMAND} -E env
+                 --unset=MFEM_DEVICE $<TARGET_FILE:late_gpu_limits_test>)
     endif()
 endif()
 
@@ -420,6 +449,12 @@ if (MFEM_USE_MPI)
                   ${MPIEXEC_POSTFLAGS})
         endif()
     endforeach()
+    if (MFEM_USE_DOUBLE AND NOT MFEM_MPI_NP EQUAL 2)
+        add_test(NAME chebyshev4_np=2
+                 COMMAND ${MPIEXEC} ${MPIEXEC_NUMPROC_FLAG} 2
+                 ${MPIEXEC_PREFLAGS} $<TARGET_FILE:punit_tests>
+                 ${MPIEXEC_POSTFLAGS} "[Chebyshev4Smoother]")
+    endif()
     if (MFEM_USE_CUDA)
         # pgpu_unit_tests
         set(PGPU_UNIT_TESTS_SRCS pgpu_unit_test_main.cpp)
