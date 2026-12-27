@@ -450,7 +450,7 @@ inline bool operator!=(const Array<T> &LHS, const Array<T> &RHS)
 
 
 /// Utility function similar to std::as_const in c++17.
-template <typename T> const T &AsConst(const T &a) { return a; }
+template <typename T> constexpr const T &AsConst(const T &a) { return a; }
 
 
 /// Dynamic 2D array using row-major layout
