@@ -303,18 +303,18 @@ inline void Det3D(const int NE,
       real_t (*DQQ)[MD1*MQ1*MQ1] = (real_t (*)[MD1*MQ1*MQ1]) (lm0);
       real_t (*QQQ)[MQ1*MQ1*MQ1] = (real_t (*)[MQ1*MQ1*MQ1]) (lm1);
 
-      kernels::internal::LoadX<MD1>(e,D1D,X,DDD);
-      kernels::internal::LoadBG<MD1,MQ1>(D1D,Q1D,B,G,BG);
+      kernels::internal::LoadX<MD1,T_Q1D>(e,D1D,X,DDD);
+      kernels::internal::LoadBG<MD1,MQ1,T_Q1D>(D1D,Q1D,B,G,BG);
 
-      kernels::internal::GradX<MD1,MQ1>(D1D,Q1D,BG,DDD,DDQ);
-      kernels::internal::GradY<MD1,MQ1>(D1D,Q1D,BG,DDQ,DQQ);
-      kernels::internal::GradZ<MD1,MQ1>(D1D,Q1D,BG,DQQ,QQQ);
+      kernels::internal::GradX<MD1,MQ1,T_Q1D>(D1D,Q1D,BG,DDD,DDQ);
+      kernels::internal::GradY<MD1,MQ1,T_Q1D>(D1D,Q1D,BG,DDQ,DQQ);
+      kernels::internal::GradZ<MD1,MQ1,T_Q1D>(D1D,Q1D,BG,DQQ,QQQ);
 
-      MFEM_FOREACH_THREAD(qz,z,Q1D)
+      MFEM_FOREACH_THREAD_STRIDE(qz, z, Q1D, Q1D)
       {
-         MFEM_FOREACH_THREAD(qy,y,Q1D)
+         MFEM_FOREACH_THREAD_STRIDE(qy, y, Q1D, Q1D)
          {
-            MFEM_FOREACH_THREAD(qx,x,Q1D)
+            MFEM_FOREACH_THREAD_STRIDE(qx, x, Q1D, Q1D)
             {
                real_t J[9];
                kernels::internal::PullGrad<MQ1>(Q1D, qx,qy,qz, QQQ, J);
