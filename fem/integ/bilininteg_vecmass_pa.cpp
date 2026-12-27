@@ -25,7 +25,7 @@ void VectorMassIntegrator::AssemblePA(const FiniteElementSpace &fes)
    MFEM_VERIFY(el.GetMapType() == FiniteElement::VALUE,
                "Only value map type supported");
    ElementTransformation &Trans = *mesh->GetTypicalElementTransformation();
-   const auto *ir = IntRule ? IntRule : &MassIntegrator::GetRule(el, el, Trans);
+   const auto *ir = IntRule ? IntRule : &GetRule(el, el, Trans);
 
    if (DeviceCanUseCeed())
    {
@@ -50,7 +50,9 @@ void VectorMassIntegrator::AssemblePA(const FiniteElementSpace &fes)
    dim = mesh->Dimension();
    const int nq = ir->GetNPoints();
    const int sdim = mesh->SpaceDimension();
-   geom = mesh->GetGeometricFactors(*ir, GeometricFactors::JACOBIANS, mt);
+   // Use the determinants, which also give the correct measure for surface
+   // meshes embedded in a higher dimensional space (dim < sdim).
+   geom = mesh->GetGeometricFactors(*ir, GeometricFactors::DETERMINANTS, mt);
    maps = &el.GetDofToQuad(*ir, DofToQuad::TENSOR);
    dofs1D = maps->ndof;
    quad1D = maps->nqpt;
@@ -92,7 +94,7 @@ void VectorMassIntegrator::AssemblePA(const FiniteElementSpace &fes)
    {
       const auto W = Reshape(w_r, q1d, q1d);
       const auto C = Reshape(coeff.Read(), coeff_vdim, q1d, q1d, ne);
-      const auto J = Reshape(geom->J.Read(), q1d, q1d, sdim, dim, ne);
+      const auto detJ = Reshape(geom->detJ.Read(), q1d, q1d, ne);
       auto D = Reshape(pa_data.Write(), q1d, q1d, coeff_vdim, ne);
 
       mfem::forall_2D(ne, q1d, q1d, [=] MFEM_HOST_DEVICE(int e)
@@ -101,10 +103,7 @@ void VectorMassIntegrator::AssemblePA(const FiniteElementSpace &fes)
          {
             MFEM_FOREACH_THREAD(qx, x, q1d)
             {
-               const real_t J11 = J(qx, qy, 0, 0, e), J12 = J(qx, qy, 1, 0, e);
-               const real_t J21 = J(qx, qy, 0, 1, e), J22 = J(qx, qy, 1, 1, e);
-               const real_t detJ = (J11 * J22) - (J21 * J12);
-               const real_t w_det = W(qx, qy) * detJ;
+               const real_t w_det = W(qx, qy) * detJ(qx, qy, e);
                D(qx, qy, 0, e) = C(0, qx, qy, e) * w_det;
                if (const_coeff) { continue; }
                D(qx, qy, 1, e) = C(1, qx, qy, e) * w_det;
@@ -120,7 +119,7 @@ void VectorMassIntegrator::AssemblePA(const FiniteElementSpace &fes)
    {
       const auto W = Reshape(w_r, q1d, q1d, q1d);
       const auto C = Reshape(coeff.Read(), coeff_vdim, q1d, q1d, q1d, ne);
-      const auto J = Reshape(geom->J.Read(), q1d, q1d, q1d, sdim, dim, ne);
+      const auto detJ = Reshape(geom->detJ.Read(), q1d, q1d, q1d, ne);
       auto D = Reshape(pa_data.Write(), q1d, q1d, q1d, coeff_vdim, ne);
 
       mfem::forall_3D(ne, q1d, q1d, q1d, [=] MFEM_HOST_DEVICE(int e)
@@ -131,19 +130,7 @@ void VectorMassIntegrator::AssemblePA(const FiniteElementSpace &fes)
             {
                MFEM_FOREACH_THREAD(qx, x, q1d)
                {
-                  const real_t J11 = J(qx, qy, qz, 0, 0, e),
-                               J12 = J(qx, qy, qz, 0, 1, e),
-                               J13 = J(qx, qy, qz, 0, 2, e);
-                  const real_t J21 = J(qx, qy, qz, 1, 0, e),
-                               J22 = J(qx, qy, qz, 1, 1, e),
-                               J23 = J(qx, qy, qz, 1, 2, e);
-                  const real_t J31 = J(qx, qy, qz, 2, 0, e),
-                               J32 = J(qx, qy, qz, 2, 1, e),
-                               J33 = J(qx, qy, qz, 2, 2, e);
-                  const real_t detJ = J11 * (J22 * J33 - J32 * J23) -
-                                      J21 * (J12 * J33 - J32 * J13) +
-                                      J31 * (J12 * J23 - J22 * J13);
-                  const real_t w_det = W(qx, qy, qz) * detJ;
+                  const real_t w_det = W(qx, qy, qz) * detJ(qx, qy, qz, e);
                   D(qx, qy, qz, 0, e) = C(0, qx, qy, qz, e) * w_det;
                   if (const_coeff) { continue; }
                   D(qx, qy, qz, 1, e) = C(1, qx, qy, qz, e) * w_det;
