@@ -16,6 +16,9 @@
 #include "../ceed/integrators/mass/mass.hpp"
 #include "bilininteg_mass_kernels.hpp"
 #include "bilininteg_mass_pa_simplices.hpp"
+#ifdef MFEM_USE_RATTLE
+#include "mfem_rattle.h"
+#endif
 
 namespace mfem
 {
@@ -202,6 +205,22 @@ void MassIntegrator::AddMultPA(const Vector &x, Vector &y) const
       }
       else
       {
+#if defined(MFEM_USE_RATTLE) && defined(MFEM_USE_DOUBLE)
+         if (!Device::Allows(Backend::DEVICE_MASK) &&
+             dim == 3 && D1D == 4 && Q1D == 4 && ne > 0 &&
+             B.Size() >= 16 && D.Size() == x.Size() && x.Size() == y.Size() &&
+             static_cast<size_t>(ne) * 64 <= static_cast<size_t>(x.Size()) &&
+             x.HostRead() != y.HostReadWrite())
+         {
+            mfem_rattle_pa_mass_3d_q4_opt(
+               B.HostRead(), static_cast<size_t>(B.Size()),
+               D.HostRead(), static_cast<size_t>(D.Size()),
+               x.HostRead(), static_cast<size_t>(x.Size()),
+               y.HostReadWrite(), static_cast<size_t>(y.Size()),
+               static_cast<size_t>(ne));
+            return;
+         }
+#endif
          ApplyPAKernels::Run(dim, D1D, Q1D, ne, B, Bt, D, x, y, D1D, Q1D);
       }
    }

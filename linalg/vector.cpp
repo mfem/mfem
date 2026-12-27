@@ -16,6 +16,9 @@
 #include "../general/hash.hpp"
 #include "../general/scan.hpp"
 #include "vector.hpp"
+#ifdef MFEM_USE_RATTLE
+#include "mfem_rattle.h"
+#endif
 
 #ifdef MFEM_USE_OPENMP
 #include <omp.h>
@@ -335,6 +338,19 @@ Vector &Vector::Add(const real_t a, const Vector &Va)
    {
       const int N = size;
       const bool use_dev = UseDevice() || Va.UseDevice();
+#if defined(MFEM_USE_RATTLE) && defined(MFEM_USE_DOUBLE)
+      if (!use_dev && !Device::Allows(Backend::DEVICE_MASK) && N > 0)
+      {
+         const double *x = Va.HostRead();
+         double *y = HostReadWrite();
+         if (x != y)
+         {
+            mfem_rattle_vec_axpy_f64_opt(a, x, static_cast<size_t>(N),
+                                         y, static_cast<size_t>(N));
+            return *this;
+         }
+      }
+#endif
       const auto x = Va.Read(use_dev);
       auto y = ReadWrite(use_dev);
       mfem::forall_switch(use_dev, N, [=] MFEM_HOST_DEVICE (int i) { y[i] += a * x[i]; });
@@ -1087,6 +1103,13 @@ real_t Vector::operator*(const Vector &v) const
    if (size == 0) { return 0.0; }
 
    const bool use_dev = UseDevice() || v.UseDevice();
+#if defined(MFEM_USE_RATTLE) && defined(MFEM_USE_DOUBLE)
+   if (!use_dev && !Device::Allows(Backend::DEVICE_MASK) && size > 0)
+   {
+      return mfem_rattle_vec_dot_f64_opt(HostRead(), static_cast<size_t>(size),
+                                         v.HostRead(), static_cast<size_t>(size));
+   }
+#endif
    const auto m_data = Read(use_dev), v_data = v.Read(use_dev);
 
    // If OCCA is enabled, it handles all selected backends

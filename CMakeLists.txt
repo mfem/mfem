@@ -469,6 +469,14 @@ if (MFEM_USE_CEED)
   find_package(libCEED REQUIRED)
 endif()
 
+if (MFEM_USE_RATTLE)
+  set(RATTLE_LIB_DIR "${MFEM_DIR}/rattle_opt/build" CACHE PATH
+      "Directory containing libmfem_rattle.so")
+  find_library(RATTLE_LIBRARIES NAMES mfem_rattle HINTS "${RATTLE_LIB_DIR}" REQUIRED)
+  set(RATTLE_INCLUDE_DIRS "")
+  set(RATTLE_FOUND TRUE)
+endif()
+
 if (MFEM_USE_AMGX)
   find_package(AMGX REQUIRED)
 endif()
@@ -655,7 +663,7 @@ set(MFEM_TPLS OPENMP HYPRE LAPACK BLAS SuperLUDist STRUMPACK METIS SuiteSparse
     NETCDF MPFR PUMI HIOP POSIXCLOCKS MFEMBacktrace ZLIB OCCA CEED RAJA UMPIRE
     ADIOS2 MKL_CPARDISO MKL_PARDISO AMGX MAGMA CUSPARSE CUBLAS CUDSS CALIPER CODIPACK
     BENCHMARK PARELAG TRIBOL MPI_CXX HIP HIPBLAS HIPSPARSE MOONOLITH BLITZ
-    ALGOIM ENZYME CUDA::cudart)
+    ALGOIM ENZYME RATTLE CUDA::cudart)
 
 # Add all created targets and *_FOUND libraries in the variables TPL_TARGETS and
 # TPL_LIBRARIES, respectively.
@@ -747,6 +755,9 @@ set(MFEM_INSTALL_DIR ${CMAKE_INSTALL_PREFIX})
 
 # Declaring the library
 mfem_add_library(mfem ${SOURCES} ${HEADERS} ${MASTER_HEADERS})
+if (MFEM_USE_RATTLE)
+  target_include_directories(mfem PRIVATE "${MFEM_DIR}/rattle_opt/include")
+endif()
 target_compile_features(mfem PUBLIC cxx_std_${CMAKE_CXX_STANDARD})
 # message(STATUS "TPL_LIBRARIES = ${TPL_LIBRARIES}")
 target_link_libraries(mfem PUBLIC ${TPL_LIBRARIES} ${TPL_TARGETS})

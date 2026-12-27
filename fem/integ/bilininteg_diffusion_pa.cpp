@@ -16,6 +16,9 @@
 #include "../ceed/integrators/diffusion/diffusion.hpp"
 #include "bilininteg_diffusion_kernels.hpp"
 #include "bilininteg_diffusion_pa_simplices.hpp"
+#ifdef MFEM_USE_RATTLE
+#include "mfem_rattle.h"
+#endif
 
 namespace mfem
 {
@@ -88,6 +91,25 @@ void DiffusionIntegrator::AddMultPA(const Vector &x, Vector &y) const
                                            rmaps->Ga3t,
                                            Dv, x, y, dofs1D, quad1D);
       }
+
+#if defined(MFEM_USE_RATTLE) && defined(MFEM_USE_DOUBLE)
+      if (!Device::Allows(Backend::DEVICE_MASK) &&
+          dim == 3 && symmetric && dofs1D == 4 && quad1D == 4 && ne > 0 &&
+          B.Size() >= 16 && G.Size() >= 16 && x.Size() == y.Size() &&
+          static_cast<size_t>(ne) * 64 <= static_cast<size_t>(x.Size()) &&
+          static_cast<size_t>(ne) * 384 <= static_cast<size_t>(Dv.Size()) &&
+          x.HostRead() != y.HostReadWrite())
+      {
+         mfem_rattle_pa_diffusion_3d_q4_opt(
+            B.HostRead(), static_cast<size_t>(B.Size()),
+            G.HostRead(), static_cast<size_t>(G.Size()),
+            Dv.HostRead(), static_cast<size_t>(Dv.Size()),
+            x.HostRead(), static_cast<size_t>(x.Size()),
+            y.HostReadWrite(), static_cast<size_t>(y.Size()),
+            static_cast<size_t>(ne));
+         return;
+      }
+#endif
 
       ApplyPAKernels::Run(dim, dofs1D, quad1D, ne, symmetric, B, G, Bt,
                           Gt, Dv, x, y, dofs1D, quad1D);
