@@ -62,6 +62,7 @@
 #include "plinearform.hpp"
 #include "pbilinearform.hpp"
 #include "pnonlinearform.hpp"
+#include "prestriction.hpp"
 #endif
 
 #ifdef MFEM_USE_CONDUIT
