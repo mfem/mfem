@@ -39,8 +39,8 @@
 //               conductivity, where its symmetric and antisymmetric parts can
 //               be adjusted. The scalar a is the heat capacity, which can be
 //               zero, changing the problem to steady-state, indefinite,
-//               saddle-point. The initial condition is f = 0 and g = -a *
-//               <initial temperature> for the definite problem and g =
+//               saddle-point. The initial condition is g = 0 and f = -a *
+//               <initial temperature> for the definite problem and f =
 //               - <initial temperature> for the indefinite one. These problems
 //               are offered:
 //               1) sine diffusion - Sine profile diffusion with the asymptotic
