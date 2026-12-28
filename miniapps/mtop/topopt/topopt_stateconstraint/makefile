@@ -27,7 +27,7 @@ COMMON_OBJ = MMA_MFEM.o mtop_solvers.o pde_filter.o diffusion_mass_solver.o\
  linear_elasticity_solver.o
 
 SEQ_MINIAPPS = 
-PAR_MINIAPPS = DiffuMaxTemp DiffuMaxTemp_pnorm DiffuMaxTemp_ks ElastMaxDisp
+PAR_MINIAPPS = DiffuMaxTemp DiffuMaxTemp_pnorm DiffuMaxTemp_ks DiffuMaxFlux DiffuMaxFlux_2mat DiffuMinComp ElastMaxDisp ElastMinComp
 ifeq ($(MFEM_USE_MPI),NO)
 #   MINIAPPS = $(SEQ_MINIAPPS)
 else

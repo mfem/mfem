@@ -3,9 +3,13 @@
 //
 //    min_{ρ, α}   V(ρ~) = ∫ ρ~ dx / |Ω|
 //    s.t.         (r_f^2 K + M) ρ~ = M_fc ρ                       (PDE filter)
+//            ρ~ = 1 on Γ_s,   ρ~ = 0 on ∂Ω \ Γ_D
 //                 -div(E(ρ~) C0 : ε(u)) = f,   u = 0 on Γ_D       (cantilever)
 //                 G = 1/(2 u_max^4 |Ω|) ||w − α||^2 ≤ ε
 //                 0 ≤ ρ ≤ 1,   0 ≤ α ≤ u_max^2
+//
+// Γ_s is the outline of the fixed solid elements under the load.  With ρ = 1
+// inside, ρ~ = 1 on Γ_s makes ρ~ exactly 1 in the whole fixed solid.
 //
 // w_j = ρ~_j^p |u(x_j)|² is the density-weighted squared displacement at node
 // x_j, weighted with the SIMP interpolation ρ~^p (p the SIMP exponent): the
@@ -118,21 +122,37 @@ int main(int argc, char *argv[])
     {
         mesh.UniformRefinement();
     }
-    ParMesh pmesh(MPI_COMM_WORLD, mesh);
-    mesh.Clear();
 
     // Element attributes: design_attr (1) everywhere except the elements
     // under the load, which get solid_attr (2) and are fixed solid (rho = 1).
+    // Γ_s: the faces between the two get interior boundary elements with
+    // attribute solid_bdr_attr, used as an essential boundary by the filter.
     const int design_attr = 1, solid_attr = 2;
+    const int solid_bdr_attr = mesh.bdr_attributes.Max() + 1;
+    int n_solid_bdr = 0;
     {
         Vector xc(dim);
-        for (int e = 0; e < pmesh.GetNE(); e++)
+        for (int e = 0; e < mesh.GetNE(); e++)
         {
-            pmesh.GetElementCenter(e, xc);
-            pmesh.SetAttribute(e, InSolidRegion(xc) ? solid_attr : design_attr);
+            mesh.GetElementCenter(e, xc);
+            mesh.SetAttribute(e, InSolidRegion(xc) ? solid_attr : design_attr);
         }
-        pmesh.SetAttributes();
+        for (int f = 0; f < mesh.GetNumFaces(); f++)
+        {
+            int e1, e2;
+            mesh.GetFaceElements(f, &e1, &e2);
+            if (e2 < 0 || mesh.GetAttribute(e1) == mesh.GetAttribute(e2)) { continue; }
+            Array<int> v;
+            mesh.GetFaceVertices(f, v);
+            mesh.AddBdrSegment(v[0], v[1], solid_bdr_attr);
+            n_solid_bdr++;
+        }
+        mesh.FinalizeTopology();
+        mesh.Finalize();
+        mesh.SetAttributes();
     }
+    ParMesh pmesh(MPI_COMM_WORLD, mesh);
+    mesh.Clear();
 
     // 4. Define finite element collections and spaces
     //    u, z: vector space;  α, w: scalar space on the same collection
@@ -220,15 +240,45 @@ int main(int argc, char *argv[])
     const IntegrationRule &sens_ir =
         IntRules.Get(T0->GetGeometryType(), 2 * T0->OrderGrad(disp_fes.GetTypicalFE()));
 
-    // 6b. Min length scale filter solver (rho~ = 0 on the non-clamped boundary)
+    // 6b. Min length scale filter solver:  rho~ = 0 on the non-clamped boundary
+    //     and rho~ = 1 on Γ_s, applied as
+    //         rho~ = F0 rho + rho~_g,
+    //     F0: filter with zero data on both boundaries, rho~_g: solution for
+    //     rho = 0 with the data above.  drho~/drho = F0, so MultTranspose is the
+    //     exact transpose.  The nonzero data must not go through filter.Mult:
+    //     DiffusionMassSolver::Mult sets the boundary values but does not move
+    //     them to the interior right-hand side; DiffusionMassSolver::Solve does.
     PDEFilter filter(control_fes, filter_fes);
     filter.SetFilterRadius(r_f);
     DiffusionMassSolver &filter_solver = filter.GetSolver();
-    for (int a = 1; a <= pmesh.bdr_attributes.Max(); a++)
+    auto add_zero_bdr = [&]()
     {
-        if (a != clamp_attr) { filter_solver.AddBoundaryID(a); }
+        for (int a = 1; a <= pmesh.bdr_attributes.Max(); a++)
+        {
+            if (a != clamp_attr && a != solid_bdr_attr) { filter_solver.AddBoundaryID(a); }
+        }
+    };
+    Vector rho_filter_g(filter_fes.GetTrueVSize());
+    rho_filter_g = 0.0;
+    if (n_solid_bdr > 0)
+    {
+        ParGridFunction g(&filter_fes);
+        add_zero_bdr();
+        filter_solver.Boundary().Add(solid_bdr_attr, 1.0);
+        filter_solver.Solve(g);
+        g.GetTrueDofs(rho_filter_g);
+
+        filter_solver.ClearBoundaryConditions();
+        filter_solver.AddBoundaryID(solid_bdr_attr);
     }
+    add_zero_bdr();
     filter.Assemble();
+
+    auto apply_filter = [&](const Vector &x, Vector &y)
+    {
+        filter.Mult(x, y);
+        y += rho_filter_g;
+    };
 
     // 6c. Fixed-solid control dofs (as in ../topopt_maxlen/ElastTopOpt_3d.cpp):
     //     every control dof of a solid_attr element is pinned to rho = 1.  MMA
@@ -291,7 +341,7 @@ int main(int argc, char *argv[])
     pin_solid(rho_tv);
     rho.SetFromTrueDofs(rho_tv);
     {
-        filter.Mult(rho_tv, rho_filter_tv);
+        apply_filter(rho_tv, rho_filter_tv);
         rho_filter.SetFromTrueDofs(rho_filter_tv);
         elast.SetNeedsAssembly();
         elast.Solve(u);
@@ -414,11 +464,11 @@ int main(int argc, char *argv[])
     {
         double iter_start_time = MPI_Wtime() - opt_start_time;
 
-        // (1) forward filter:  (r_f^2 K + M) ρ~ = M_fc ρ
+        // (1) forward filter:  (r_f^2 K + M) ρ~ = M_fc ρ,  ρ~ = 1 on Γ_s
         rho.GetTrueDofs(rho_tv);
         pin_solid(rho_tv);
         alpha.GetTrueDofs(alpha_tv);
-        filter.Mult(rho_tv, rho_filter_tv);
+        apply_filter(rho_tv, rho_filter_tv);
         rho_filter.SetFromTrueDofs(rho_filter_tv);
 
         // (2) objective and gradient:  volume, backward filter
@@ -595,7 +645,7 @@ int main(int argc, char *argv[])
     // in the final output all belong to the same design.
     {
         rho.GetTrueDofs(rho_tv);
-        filter.Mult(rho_tv, rho_filter_tv);
+        apply_filter(rho_tv, rho_filter_tv);
         rho_filter.SetFromTrueDofs(rho_filter_tv);
 
         elast.SetNeedsAssembly();

@@ -45,6 +45,41 @@ public:
    }
 };
 
+// SIMP conductivity with a solid conductivity that depends on the element
+// attribute (several solid materials):
+//    k(rho~) = k_min + rho~^p (k_max[attr] - k_min),   k_max[a-1] for attribute a
+class PWSIMPCoefficient : public Coefficient
+{
+protected:
+   GridFunction *rho_filter;
+   real_t k_min, exponent;
+   Vector k_max;                 // solid conductivity per element attribute
+
+public:
+   PWSIMPCoefficient(GridFunction *rho_filter_, real_t k_min_, const Vector &k_max_,
+                     real_t exponent_ = 3.0)
+      : rho_filter(rho_filter_), k_min(k_min_), exponent(exponent_), k_max(k_max_) { }
+
+   real_t Eval(ElementTransformation &T, const IntegrationPoint &ip) override
+   {
+      real_t val = std::max(real_t(0), std::min(real_t(1), rho_filter->GetValue(T, ip)));
+      return k_min + std::pow(val, exponent) * (k_max(T.Attribute - 1) - k_min);
+   }
+};
+
+// d k / d rho~ for PWSIMPCoefficient (ignores the clamp of rho~ to [0,1])
+class PWSIMPGradCoefficient : public PWSIMPCoefficient
+{
+public:
+   using PWSIMPCoefficient::PWSIMPCoefficient;
+
+   real_t Eval(ElementTransformation &T, const IntegrationPoint &ip) override
+   {
+      real_t val = std::max(real_t(0), std::min(real_t(1), rho_filter->GetValue(T, ip)));
+      return exponent * std::pow(val, exponent - 1.0) * (k_max(T.Attribute - 1) - k_min);
+   }
+};
+
 // grad T . grad lambda coefficient.  Multiply by k'(rho~) in the caller to get
 // the adjoint sensitivity integrand  k'(rho~) grad T . grad lambda.
 class GradTGradLambdaCoefficient : public Coefficient
@@ -65,8 +100,27 @@ public:
    }
 };
 
-// Heat diffusion solver: -div(k(rho~) grad T) = q,  T = ess_value on the
-// essential boundary.  K(rho~) is symmetric, so the adjoint uses the same
+// Heat-flux magnitude |q| = k(rho~) |grad T|  (q = -k(rho~) grad T), for output.
+class FluxNormCoefficient : public Coefficient
+{
+protected:
+   GridFunction *T;
+   Coefficient *kappa;        // k(rho~), e.g. SIMPCoefficient  (not owned)
+   Vector gradT;
+
+public:
+   FluxNormCoefficient(GridFunction *T_, Coefficient &kappa_)
+      : T(T_), kappa(&kappa_) { }
+
+   real_t Eval(ElementTransformation &Trans, const IntegrationPoint &ip) override
+   {
+      T->GetGradient(Trans, gradT);
+      return kappa->Eval(Trans, ip) * gradT.Norml2();
+   }
+};
+
+// Heat diffusion solver: -div(k(rho~) grad T) = q,  T = T_a on each essential
+// boundary attribute a (SetEssentialBC(a, T_a); constant per attribute).  K(rho~) is symmetric, so the adjoint uses the same
 // matrix, AMG and PCG with homogeneous essential BC.
 //
 // Usage per design iteration:   Assemble();  FSolve();  [ASolve(rhs);]
@@ -79,9 +133,11 @@ protected:
    bool own_fes = true;
    Coefficient *kappa;        // SIMP conductivity k(rho~)   (not owned)
    Coefficient *q = nullptr;  // heat source                 (not owned)
+   Coefficient *g = nullptr;  // prescribed boundary influx   (not owned)
+   Array<int> flux_bdr;       // boundary marker of the influx
    Array<int> ess_bdr;        // essential boundary marker
    Array<int> ess_tdof_list;
-   real_t ess_value = 0.0;
+   Vector ess_values;         // Dirichlet value per boundary attribute
    ParGridFunction T;         // forward solution
    ParGridFunction lambda;    // adjoint solution
 
@@ -110,6 +166,8 @@ public:
       lambda.SetSpace(fes);  lambda = 0.0;
       ess_bdr.SetSize(pmesh->bdr_attributes.Max());
       ess_bdr = 0;
+      ess_values.SetSize(ess_bdr.Size());
+      ess_values = 0.0;
    }
 
    // Use an externally owned (scalar H1) state space.
@@ -120,6 +178,8 @@ public:
       lambda.SetSpace(fes);  lambda = 0.0;
       ess_bdr.SetSize(fes->GetParMesh()->bdr_attributes.Max());
       ess_bdr = 0;
+      ess_values.SetSize(ess_bdr.Size());
+      ess_values = 0.0;
    }
 
    ~DiffusionSolver()
@@ -131,10 +191,20 @@ public:
    void SetEssentialBC(int attr, real_t value)
    {
       ess_bdr[attr-1] = 1;
-      ess_value = value;
+      ess_values(attr-1) = value;
    }
 
    void SetHeatSource(Coefficient &q_) { q = &q_; }
+
+   // Prescribed heat influx  -k ∇T·n = g  on boundary attribute attr (natural
+   // BC, adds ∫ g v to the right-hand side; g > 0 is heat entering Ω).
+   void SetBoundaryFlux(int attr, Coefficient &g_)
+   {
+      g = &g_;
+      flux_bdr.SetSize(fes->GetParMesh()->bdr_attributes.Max());
+      flux_bdr = 0;
+      flux_bdr[attr-1] = 1;
+   }
 
    // Assemble K(rho~) and q for the current design and set up AMG/PCG.
    void Assemble()
@@ -149,9 +219,12 @@ public:
 
       b.reset(new ParLinearForm(fes));
       b->AddDomainIntegrator(new DomainLFIntegrator(*q));
+      if (g) { b->AddBoundaryIntegrator(new BoundaryLFIntegrator(*g), flux_bdr); }
       b->Assemble();
 
-      T = ess_value;
+      T = 0.0;
+      PWConstCoefficient ess_cf(ess_values);
+      T.ProjectBdrCoefficient(ess_cf, ess_bdr);
       a->FormLinearSystem(ess_tdof_list, T, *b, A, X, B);
 
       HypreParMatrix &Ah = *A.As<HypreParMatrix>();
@@ -165,7 +238,7 @@ public:
       pcg->SetPreconditioner(*amg);
    }
 
-   // Forward solve:  K T = q,  T = ess_value on the essential boundary.
+   // Forward solve:  K T = q,  T = T_a on the essential boundary attributes.
    void FSolve()
    {
       MFEM_VERIFY(pcg, "call Assemble() before FSolve()");

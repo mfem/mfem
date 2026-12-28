@@ -169,6 +169,179 @@ public:
     }
 };
 
+// Max-flux slack residual, with the flux measured by the temperature gradient
+// (scalar slack on its squared magnitude)
+//     G = 1/(2s) Σ_q m_q W_q (w_q − α_q)²,     s = q_max⁴ |Ω_c|,
+//     w_q = |∇T(x_q)|²
+// at the points x_q of a QuadratureSpace qs, with α a slack QuadratureFunction
+// on the same points, bounded 0 ≤ α ≤ q_max².  W_q = w_ip det J is the
+// quadrature weight and m_q ∈ {0,1} restricts G to the constrained region Ω_c,
+// |Ω_c| = Σ_q m_q W_q.  G → 0 gives |∇T(x_q)| ≤ q_max at every point of Ω_c.
+//
+// The slack lives on quadrature points because |∇T|² is discontinuous across
+// elements: a slack in an H1 (or polynomial L2) space could not match it, so G
+// could not be driven to zero.
+//
+// G is a sum over the points of qs, so with r_q = w_q − α_q the exact
+// derivatives are
+//     dG/dα_q  = −m_q W_q r_q / s
+//     dG/dT_j  = Σ_q m_q W_q r_q 2 ∇T·∇φ_j / s          (adjoint load)
+// G does not depend on ρ~ directly: dG/dρ~ is the adjoint term only.
+class MaxFluxResidual : public QuantityOfInterest
+{
+protected:
+    MPI_Comm comm;
+    ParGridFunction *T;                // borrowed, live
+    QuadratureSpace *qs;
+    const QuadratureFunction *alpha;   // slack, borrowed, live
+    const QuadratureFunction *mask;    // m_q ∈ {0,1}
+    int dim;
+    real_t omega_c = 0.0;              // |Ω_c|
+    real_t scale;                      // s = q_max⁴ |Ω_c|
+
+    // Cached at the quadrature points by Update().
+    Vector W, w, r;                    // weight, |∇T|², w − α
+    Vector gradT;                      // ∇T, dim values per point
+
+    void ComputeWeights()
+    {
+        W.SetSize(qs->GetSize());
+        for (int e = 0; e < qs->GetNE(); e++)
+        {
+            ElementTransformation *Tr = qs->GetTransformation(e);
+            const IntegrationRule &ir = qs->GetIntRule(e);
+            const int off = qs->Offset(e);
+            for (int i = 0; i < ir.GetNPoints(); i++)
+            {
+                const IntegrationPoint &ip = ir.IntPoint(i);
+                Tr->SetIntPoint(&ip);
+                W(off + i) = ip.weight * Tr->Weight();
+            }
+        }
+    }
+
+    void Update()
+    {
+        const int N = qs->GetSize();
+        w.SetSize(N);  r.SetSize(N);
+        gradT.SetSize(dim * N);
+        Vector g(dim);
+        for (int e = 0; e < qs->GetNE(); e++)
+        {
+            ElementTransformation *Tr = qs->GetTransformation(e);
+            const IntegrationRule &ir = qs->GetIntRule(e);
+            const int off = qs->Offset(e);
+            for (int i = 0; i < ir.GetNPoints(); i++)
+            {
+                const IntegrationPoint &ip = ir.IntPoint(i);
+                Tr->SetIntPoint(&ip);
+                const int q = off + i;
+
+                T->GetGradient(*Tr, g);
+                w(q) = g * g;                                   // |∇T|²
+                r(q) = w(q) - (*alpha)(q);
+                for (int d = 0; d < dim; d++) { gradT(q*dim + d) = g(d); }
+            }
+        }
+    }
+
+public:
+    MaxFluxResidual(ParGridFunction &T_, QuadratureFunction &alpha_,
+                    const QuadratureFunction &mask_, real_t q_max)
+    : comm(T_.ParFESpace()->GetComm()), T(&T_),
+      qs(dynamic_cast<QuadratureSpace*>(alpha_.GetSpace())), alpha(&alpha_),
+      mask(&mask_), dim(T_.ParFESpace()->GetParMesh()->Dimension())
+    {
+        MFEM_VERIFY(qs, "alpha must live on a QuadratureSpace");
+        MFEM_VERIFY(mask_.GetSpace() == alpha_.GetSpace(),
+                    "alpha and mask must share a QuadratureSpace");
+        MFEM_VERIFY(alpha_.GetVDim() == 1 && mask_.GetVDim() == 1,
+                    "alpha and mask must be scalar QuadratureFunctions");
+
+        ComputeWeights();
+        real_t loc = 0.0;
+        for (int q = 0; q < qs->GetSize(); q++) { loc += (*mask)(q) * W(q); }
+        MPI_Allreduce(&loc, &omega_c, 1, MPITypeMap<real_t>::mpi_type, MPI_SUM, comm);
+        MFEM_VERIFY(omega_c > 0.0, "constrained region Ω_c is empty");
+
+        scale = q_max * q_max * q_max * q_max * omega_c;
+    }
+
+    // G = 1/(2s) Σ_q m_q W_q (w_q − α_q)²
+    real_t Eval() override
+    {
+        Update();
+        real_t loc = 0.0, val;
+        for (int q = 0; q < qs->GetSize(); q++) { loc += (*mask)(q) * W(q) * r(q) * r(q); }
+        MPI_Allreduce(&loc, &val, 1, MPITypeMap<real_t>::mpi_type, MPI_SUM, comm);
+        return 0.5 * val / scale;
+    }
+
+    // dGdT:     true-dof vector on T's space (adjoint load, adjoint rhs = −dGdT)
+    // dGdalpha: one value per quadrature point of qs
+    void GetGrad(Vector &dGdT, Vector &dGdalpha) override
+    {
+        Update();
+        ParFiniteElementSpace *fes = T->ParFESpace();
+        Vector bL(fes->GetVSize());
+        bL = 0.0;
+
+        Array<int> vdofs;
+        DenseMatrix dshape;
+        Vector elvec, g(dim);
+        for (int e = 0; e < qs->GetNE(); e++)
+        {
+            const FiniteElement *fe = fes->GetFE(e);
+            const int nd = fe->GetDof();
+            fes->GetElementVDofs(e, vdofs);
+            dshape.SetSize(nd, dim);
+            elvec.SetSize(nd);
+            elvec = 0.0;
+
+            ElementTransformation *Tr = qs->GetTransformation(e);
+            const IntegrationRule &ir = qs->GetIntRule(e);
+            const int off = qs->Offset(e);
+            for (int i = 0; i < ir.GetNPoints(); i++)
+            {
+                const int q = off + i;
+                if ((*mask)(q) == 0.0) { continue; }
+                Tr->SetIntPoint(&ir.IntPoint(i));
+                fe->CalcPhysDShape(*Tr, dshape);
+                for (int d = 0; d < dim; d++) { g(d) = gradT(q*dim + d); }
+                const real_t c = (*mask)(q) * W(q) * r(q) * 2.0 / scale;
+                dshape.AddMult_a(c, g, elvec);
+            }
+            bL.AddElementVector(vdofs, elvec);
+        }
+        dGdT.SetSize(fes->GetTrueVSize());
+        fes->GetProlongationMatrix()->MultTranspose(bL, dGdT);
+
+        dGdalpha.SetSize(qs->GetSize());
+        for (int q = 0; q < qs->GetSize(); q++)
+        {
+            dGdalpha(q) = -(*mask)(q) * W(q) * r(q) / scale;
+        }
+    }
+
+    // w = |∇T|² at the quadrature points (valid after Eval() / GetGrad()).
+    const Vector &FluxNorm2() const { return w; }
+
+    // max_q |∇T(x_q)| over the points of Ω_c (global; valid after Eval() /
+    // GetGrad()).
+    real_t MaxFluxNorm()
+    {
+        real_t loc = 0.0, val;
+        for (int q = 0; q < qs->GetSize(); q++)
+        {
+            if ((*mask)(q) != 0.0) { loc = std::max(loc, w(q)); }
+        }
+        MPI_Allreduce(&loc, &val, 1, MPITypeMap<real_t>::mpi_type, MPI_MAX, comm);
+        return std::sqrt(val);
+    }
+
+    real_t ConstrainedVolume() const { return omega_c; }
+};
+
 // p-norm of the temperature (volume-averaged):
 //
 //    P(T) = ( 1/|Ω| ∫ |T|^p dx )^{1/p}            P ≤ max|T|,   P → max|T| as p → ∞

@@ -5,4 +5,8 @@ DiffuMaxTemp_ks
 convergence*.csv
 checkpoints*
 ParaView*
+DiffuMaxFlux
 ElastMaxDisp
+DiffuMinComp
+DiffuMaxFlux_2mat
+ElastMinComp
