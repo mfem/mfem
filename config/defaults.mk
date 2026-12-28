@@ -529,8 +529,11 @@ FMS_LIB = -Wl,-rpath,$(FMS_DIR)/lib -L$(FMS_DIR)/lib -lfms
 CONDUIT_DIR = @MFEM_DIR@/../conduit
 CONDUIT_OPT = -I$(CONDUIT_DIR)/include/conduit
 CONDUIT_LIB = \
-   $(XLINKER)-rpath,$(CONDUIT_DIR)/lib -L$(CONDUIT_DIR)/lib \
-   -lconduit -lconduit_relay -lconduit_blueprint  -ldl
+   $(XLINKER)-rpath,$(CONDUIT_DIR)/lib -L$(CONDUIT_DIR)/lib
+ifeq ($(MFEM_USE_MPI),YES)
+   CONDUIT_LIB += -lconduit_blueprint_mpi -lconduit_relay_mpi
+endif
+CONDUIT_LIB += -lconduit_relay -lconduit_blueprint -lconduit -ldl
 
 # Check if Conduit was built with hdf5 support, by looking
 # for the relay hdf5 header
