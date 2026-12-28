@@ -11,6 +11,7 @@
 
 #include "mfem.hpp"
 #include "unit_tests.hpp"
+#include <utility>
 
 namespace mfem
 {
@@ -145,6 +146,10 @@ TEST_CASE("Named Attribute Sets in ParMesh",
    // Save/Load the mesh and confirm the sets copied correctly
    std::ostringstream oss;
    pmesh.ParPrint(oss);
+   REQUIRE(oss.str().find("MFEM mesh v1.3") == 0);
+   REQUIRE(oss.str().find("\nattribute_sets\n") != std::string::npos);
+   REQUIRE(oss.str().find("\nbdr_attribute_sets\n") !=
+           std::string::npos);
 
    std::istringstream iss(oss.str());
    ParMesh pmesh_load(MPI_COMM_WORLD, iss);
@@ -176,6 +181,10 @@ TEST_CASE("Named Attribute Sets in NCMesh",
    // Save/Load the ncmesh and confirm the sets copied correctly
    std::ostringstream oss;
    ncmesh.Print(oss);
+   REQUIRE(oss.str().find("MFEM NC mesh v1.2") == 0);
+   REQUIRE(oss.str().find("\nattribute_sets\n") != std::string::npos);
+   REQUIRE(oss.str().find("\nbdr_attribute_sets\n") !=
+           std::string::npos);
 
    std::istringstream iss(oss.str());
    Mesh ncmesh_load(iss);
@@ -183,6 +192,71 @@ TEST_CASE("Named Attribute Sets in NCMesh",
    REQUIRE(attr_sets.attr_sets == ncmesh_load.attribute_sets.attr_sets);
    REQUIRE(bdr_attr_sets.attr_sets ==
            ncmesh_load.bdr_attribute_sets.attr_sets);
+
+   // Printing the loaded NC mesh must retain the named sets.
+   std::ostringstream oss_reloaded;
+   ncmesh_load.Print(oss_reloaded);
+   REQUIRE(oss_reloaded.str().find("MFEM NC mesh v1.2") == 0);
+   REQUIRE(oss_reloaded.str().find("\nattribute_sets\n") !=
+           std::string::npos);
+   REQUIRE(oss_reloaded.str().find("\nbdr_attribute_sets\n") !=
+           std::string::npos);
+   std::istringstream iss_reloaded(oss_reloaded.str());
+   Mesh ncmesh_reloaded(iss_reloaded);
+   REQUIRE(attr_sets.attr_sets == ncmesh_reloaded.attribute_sets.attr_sets);
+   REQUIRE(bdr_attr_sets.attr_sets ==
+           ncmesh_reloaded.bdr_attribute_sets.attr_sets);
+}
+
+TEST_CASE("NC named attribute sets survive copy and move", "[NCMesh]")
+{
+   Mesh source = CreateNCMesh();
+   CreateNamedSets(source);
+   Mesh copy(source);
+   copy.attribute_sets.CreateAttributeSet("CopyOnly");
+   copy.attribute_sets.AddToAttributeSet("CopyOnly", 2);
+   source.Clear();
+
+   // A copy must print its own sets, even after the source is cleared.
+   std::ostringstream oss_copy;
+   copy.Print(oss_copy);
+   REQUIRE(oss_copy.str().find("CopyOnly") != std::string::npos);
+   std::istringstream iss_copy(oss_copy.str());
+   Mesh copy_reloaded(iss_copy);
+   REQUIRE(copy_reloaded.attribute_sets.attr_sets ==
+           copy.attribute_sets.attr_sets);
+   REQUIRE(copy_reloaded.bdr_attribute_sets.attr_sets ==
+           copy.bdr_attribute_sets.attr_sets);
+
+   Mesh moved(std::move(copy));
+   std::ostringstream oss_moved;
+   moved.Print(oss_moved);
+   REQUIRE(oss_moved.str().find("CopyOnly") != std::string::npos);
+
+   Mesh assigned;
+   assigned = std::move(moved);
+   std::ostringstream oss_assigned;
+   assigned.Print(oss_assigned);
+   REQUIRE(oss_assigned.str().find("CopyOnly") != std::string::npos);
+}
+
+TEST_CASE("NC named attribute sets survive file round trip", "[NCMesh]")
+{
+   Mesh loaded("../../data/compass_nc.mesh");
+   REQUIRE(loaded.attribute_sets.GetAttributeSetNames().size() == 9);
+   REQUIRE(loaded.bdr_attribute_sets.GetAttributeSetNames().size() == 8);
+
+   std::ostringstream oss;
+   loaded.Print(oss);
+   REQUIRE(oss.str().find("MFEM NC mesh v1.2") == 0);
+   REQUIRE(oss.str().find("\nattribute_sets\n") != std::string::npos);
+   REQUIRE(oss.str().find("\nbdr_attribute_sets\n") != std::string::npos);
+
+   std::istringstream iss(oss.str());
+   Mesh reloaded(iss);
+   REQUIRE(loaded.attribute_sets.attr_sets == reloaded.attribute_sets.attr_sets);
+   REQUIRE(loaded.bdr_attribute_sets.attr_sets ==
+           reloaded.bdr_attribute_sets.attr_sets);
 }
 
 #ifdef MFEM_USE_MPI
@@ -224,6 +298,10 @@ TEST_CASE("Named Attribute Sets in ParNCMesh",
    // Save/Load the ncmesh and confirm the sets copied correctly
    std::ostringstream oss;
    pncmesh.ParPrint(oss);
+   REQUIRE(oss.str().find("MFEM NC mesh v1.2") == 0);
+   REQUIRE(oss.str().find("\nattribute_sets\n") != std::string::npos);
+   REQUIRE(oss.str().find("\nbdr_attribute_sets\n") !=
+           std::string::npos);
 
    std::istringstream iss(oss.str());
    ParMesh pncmesh_load(MPI_COMM_WORLD, iss);
@@ -231,6 +309,17 @@ TEST_CASE("Named Attribute Sets in ParNCMesh",
    REQUIRE(attr_sets.attr_sets == pncmesh_load.attribute_sets.attr_sets);
    REQUIRE(bdr_attr_sets.attr_sets ==
            pncmesh_load.bdr_attribute_sets.attr_sets);
+
+   // Loading and printing again must keep the NC format and named sets.
+   std::ostringstream oss_reloaded;
+   pncmesh_load.ParPrint(oss_reloaded);
+   REQUIRE(oss_reloaded.str().find("MFEM NC mesh v1.2") == 0);
+   std::istringstream iss_reloaded(oss_reloaded.str());
+   ParMesh pncmesh_reloaded(MPI_COMM_WORLD, iss_reloaded);
+   REQUIRE(attr_sets.attr_sets ==
+           pncmesh_reloaded.attribute_sets.attr_sets);
+   REQUIRE(bdr_attr_sets.attr_sets ==
+           pncmesh_reloaded.bdr_attribute_sets.attr_sets);
 }
 
 #endif // MFEM_USE_MPI

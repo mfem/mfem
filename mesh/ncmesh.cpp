@@ -6451,7 +6451,7 @@ void NCMesh::Print(std::ostream &os, const std::string &comments,
       PrintBoundary(&os);
    }
 
-   if (set_names && bdr_attribute_sets)
+   if (set_names)
    {
       os << "\nbdr_attribute_sets\n";
       if (bdr_attribute_sets)
@@ -6570,7 +6570,7 @@ NCMesh::NCMesh(std::istream &input, int version, int &curved, int &is_nc)
       return;
    }
 
-   MFEM_ASSERT(version >= 10 || version <= 13, "");
+   MFEM_ASSERT(version >= 10 && version <= 13, "");
    std::string ident;
    int count;
 

@@ -4718,6 +4718,11 @@ Mesh::Mesh(const Mesh &mesh, bool copy_nodes)
 #endif
    {
       ncmesh = mesh.ncmesh ? new NCMesh(*mesh.ncmesh) : NULL;
+      if (ncmesh)
+      {
+         ncmesh->attribute_sets = &attribute_sets;
+         ncmesh->bdr_attribute_sets = &bdr_attribute_sets;
+      }
    }
 
    // Duplicate the Nodes, including the FiniteElementCollection and the
@@ -5169,6 +5174,9 @@ void Mesh::Loader(std::istream &input, int generate_edges,
          ncmesh = new NCMesh(input, mfem_nc_version, curved, is_nc);
       }
       InitFromNCMesh(*ncmesh);
+      // The sets loaded by NCMesh now belong to this Mesh.
+      ncmesh->attribute_sets = &attribute_sets;
+      ncmesh->bdr_attribute_sets = &bdr_attribute_sets;
 
       if (!is_nc)
       {
@@ -11596,6 +11604,16 @@ void Mesh::Swap(Mesh& other, bool non_geometry)
    {
       mfem::Swap(NURBSext, other.NURBSext);
       mfem::Swap(ncmesh, other.ncmesh);
+      if (ncmesh)
+      {
+         ncmesh->attribute_sets = &attribute_sets;
+         ncmesh->bdr_attribute_sets = &bdr_attribute_sets;
+      }
+      if (other.ncmesh)
+      {
+         other.ncmesh->attribute_sets = &other.attribute_sets;
+         other.ncmesh->bdr_attribute_sets = &other.bdr_attribute_sets;
+      }
 
       mfem::Swap(Nodes, other.Nodes);
       if (Nodes) { Nodes->FESpace()->UpdateMeshPointer(this); }

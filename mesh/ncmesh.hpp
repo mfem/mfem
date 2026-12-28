@@ -593,8 +593,9 @@ protected: // implementation
    int Geoms; ///< bit mask of element geometries present, see InitGeomFlags()
    bool Legacy; ///< true if the mesh was loaded from the legacy v1.1 format
 
-   // Pointers to data stored in a Mesh object. Used only when writing the
-   // NCMesh object to file.
+   // Non-owning pointers to data stored in the associated Mesh object.
+   // Used only when writing the NCMesh object to file. Rebind when the
+   // owning Mesh is copied, loaded, or swapped.
    const AttributeSets *attribute_sets;
    const AttributeSets *bdr_attribute_sets;
 
