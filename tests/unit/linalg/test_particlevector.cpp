@@ -198,7 +198,34 @@ void TestSetVDim(Ordering::Type ordering)
       }
    }
    REQUIRE(wrong_vec_count == 0);
+}
 
+void TestSetVDimEmpty(Ordering::Type ordering)
+{
+   ParticleVector mv(3, ordering);
+
+   REQUIRE(mv.Size() == 0);
+   REQUIRE(mv.GetNumParticles() == 0);
+
+   mv.SetVDim(5);
+
+   REQUIRE(mv.GetVDim() == 5);
+   REQUIRE(mv.GetNumParticles() == 0);
+   REQUIRE(mv.Size() == 0);
+   REQUIRE(mv.GetOrdering() == ordering);
+
+   mv.SetVDim(2);
+
+   REQUIRE(mv.GetVDim() == 2);
+   REQUIRE(mv.GetNumParticles() == 0);
+   REQUIRE(mv.Size() == 0);
+   REQUIRE(mv.GetOrdering() == ordering);
+
+   mv.SetNumParticles(4);
+
+   REQUIRE(mv.GetNumParticles() == 4);
+   REQUIRE(mv.GetVDim() == 2);
+   REQUIRE(mv.Size() == 8);
 }
 
 TEST_CASE("ParticleVector set/get values", "[ParticleVector]")
@@ -223,4 +250,10 @@ TEST_CASE("ParticleVector set vdim","[ParticleVector]")
 {
    TestSetVDim(Ordering::byNODES);
    TestSetVDim(Ordering::byVDIM);
+}
+
+TEST_CASE("ParticleVector set vdim empty", "[ParticleVector]")
+{
+   TestSetVDimEmpty(Ordering::byNODES);
+   TestSetVDimEmpty(Ordering::byVDIM);
 }
