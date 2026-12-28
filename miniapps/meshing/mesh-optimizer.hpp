@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2024, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -29,6 +29,44 @@ real_t size_indicator(const Vector &x)
 
    val = std::max((real_t) 0.,val);
    val = std::min((real_t) 1.,val);
+   return val;
+}
+
+real_t size_indicator_periodic(const Vector &x)
+{
+   // top right
+   real_t xc = x(0) - 0.75, yc = x(1) - 0.75,
+          zc = (x.Size() == 3) ? x(2) - 0.0 : 0.0;
+   real_t r = sqrt(xc*xc + yc*yc + zc*zc);
+   real_t r1 = 0.45; real_t r2 = 0.55; real_t sf=30.0;
+   real_t val = 0.5*(1+std::tanh(sf*(r-r1))) - 0.5*(1+std::tanh(sf*(r-r2)));
+   val = std::max((real_t) 0.,val);
+   val = std::min((real_t) 1.,val);
+
+   // bottom right
+   xc = x(0) - 0.75; yc = x(1) + 1.25;
+   zc = (x.Size() == 3) ? x(2) - 0.0 : 0.0;
+   r = sqrt(xc*xc + yc*yc + zc*zc);
+   r1 = 0.45; r2 = 0.55; sf=30.0;
+   real_t val1 = 0.5*(1+std::tanh(sf*(r-r1))) - 0.5*(1+std::tanh(sf*(r-r2)));
+   val = std::max(val, val1);
+
+   // top left
+   xc = x(0) + 1.25; yc = x(1) - 0.75;
+   zc = (x.Size() == 3) ? x(2) - 0.0 : 0.0;
+   r = sqrt(xc*xc + yc*yc + zc*zc);
+   r1 = 0.45; r2 = 0.55; sf=30.0;
+   real_t val2 = 0.5*(1+std::tanh(sf*(r-r1))) - 0.5*(1+std::tanh(sf*(r-r2)));
+   val = std::max(val, val2);
+
+   // bottom left
+   xc = x(0) + 1.25; yc = x(1) + 1.25;
+   zc = (x.Size() == 3) ? x(2) - 0.0 : 0.0;
+   r = sqrt(xc*xc + yc*yc + zc*zc);
+   r1 = 0.45; r2 = 0.55; sf=30.0;
+   real_t val3 = 0.5*(1+std::tanh(sf*(r-r1))) - 0.5*(1+std::tanh(sf*(r-r2)));
+   val = std::max(val, val3);
+
    return val;
 }
 
@@ -68,9 +106,19 @@ void calc_mass_volume(const GridFunction &g, real_t &mass, real_t &vol)
 
 void ConstructSizeGF(GridFunction &size)
 {
+   const bool per = size.FESpace()->GetMesh()->GetNodalFESpace()->IsDGSpace();
+
    // Indicator for small (value -> 1) or big (value -> 0) elements.
-   FunctionCoefficient size_ind_coeff(size_indicator);
-   size.ProjectCoefficient(size_ind_coeff);
+   if (per)
+   {
+      FunctionCoefficient size_ind_coeff(size_indicator_periodic);
+      size.ProjectCoefficient(size_ind_coeff);
+   }
+   else
+   {
+      FunctionCoefficient size_ind_coeff(size_indicator);
+      size.ProjectCoefficient(size_ind_coeff);
+   }
 
    // Determine small/big target sizes based on the total number of
    // elements and the volume occupied by small elements.
@@ -140,8 +188,8 @@ public:
    HessianCoefficient(int dim, int metric_id)
       : TMOPMatrixCoefficient(dim), metric(metric_id) { }
 
-   virtual void Eval(DenseMatrix &K, ElementTransformation &T,
-                     const IntegrationPoint &ip)
+   void Eval(DenseMatrix &K, ElementTransformation &T,
+             const IntegrationPoint &ip) override
    {
       Vector pos(3);
       T.Transform(ip, pos);
@@ -207,13 +255,13 @@ public:
       }
    }
 
-   virtual void EvalGrad(DenseMatrix &K, ElementTransformation &T,
-                         const IntegrationPoint &ip, int comp)
+   void EvalGrad(DenseMatrix &K, ElementTransformation &T,
+                 const IntegrationPoint &ip, int comp) override
    {
       Vector pos(3);
       T.Transform(ip, pos);
       K = 0.;
-      if (metric != 14 && metric != 85)
+      if (metric != 14 && metric != 36 && metric != 85)
       {
          const real_t xc = pos(0) - 0.5, yc = pos(1) - 0.5;
          const real_t r = sqrt(xc*xc + yc*yc);
@@ -228,11 +276,67 @@ public:
             tan2d = (1.-tan2*tan2)*(sf)/r;
          }
 
-         K(0, 1) = 0.0;
-         K(1, 0) = 0.0;
-         K(1, 1) = 1.0;
+         // Only K(0,0) depends on the position.
          if (comp == 0) { K(0, 0) = tan1d*xc - tan2d*xc; }
          else if (comp == 1) { K(0, 0) = tan1d*yc - tan2d*yc; }
+      }
+      else if (metric == 14 || metric == 36) // Size + Alignment
+      {
+         const real_t xc = pos(0), yc = pos(1);
+         const real_t theta = M_PI * yc * (1.0 - yc) * cos(2 * M_PI * xc);
+         // Derivative of theta with respect to the given component.
+         const real_t dtheta = (comp == 0) ?
+                               -2*M_PI*M_PI*yc*(1.0 - yc)*sin(2*M_PI*xc) :
+                               M_PI*(1.0 - 2.0*yc)*cos(2*M_PI*xc);
+         real_t alpha_bar = 0.1;
+
+         K(0, 0) = -sin(theta);
+         K(1, 0) =  cos(theta);
+         K(0, 1) = -cos(theta);
+         K(1, 1) = -sin(theta);
+
+         K *= alpha_bar * dtheta;
+      }
+      else if (metric == 85) // Shape + Alignment
+      {
+         real_t xc = pos(0)-0.5, yc = pos(1)-0.5;
+         real_t th = 22.5*M_PI/180.;
+         real_t xn =  cos(th)*xc + sin(th)*yc;
+         real_t yn = -sin(th)*xc + cos(th)*yc;
+         // Derivatives of xn and yn with respect to the given component.
+         const real_t dxn = (comp == 0) ?  cos(th) : sin(th);
+         const real_t dyn = (comp == 0) ? -sin(th) : cos(th);
+
+         real_t tfac = 20;
+         real_t s1 = 3;
+         real_t s2 = 2;
+         const real_t arg = tfac*yn + s2*std::sin(s1*M_PI*xn);
+         const real_t darg = tfac*dyn + s2*s1*M_PI*std::cos(s1*M_PI*xn)*dxn;
+         const real_t tanp = std::tanh(arg + 1), tanm = std::tanh(arg - 1);
+         real_t wgt = tanp - tanm;
+         real_t dwgt = (tanm*tanm - tanp*tanp)*darg;
+         if (wgt > 1) { wgt = 1; dwgt = 0; }
+         if (wgt < 0) { wgt = 0; dwgt = 0; }
+
+         xc = pos(0), yc = pos(1);
+         const real_t theta = M_PI * (yc) * (1.0 - yc) * cos(2 * M_PI * xc);
+         // Derivative of theta with respect to the given component.
+         const real_t dtheta = (comp == 0) ?
+                               -2*M_PI*M_PI*yc*(1.0 - yc)*sin(2*M_PI*xc) :
+                               M_PI*(1.0 - 2.0*yc)*cos(2*M_PI*xc);
+
+         const real_t asp_ratio_tar = 0.1 + 1*(1-wgt)*(1-wgt);
+         const real_t dasp_ratio_tar = -2*(1-wgt)*dwgt;
+         // a1 = asp_ratio_tar^(-1/2), a2 = asp_ratio_tar^(1/2).
+         const real_t a1 = 1/pow(asp_ratio_tar,0.5),
+                      a2 = pow(asp_ratio_tar,0.5);
+         const real_t da1 = -0.5*a1/asp_ratio_tar*dasp_ratio_tar,
+                      da2 =  0.5*a1*dasp_ratio_tar;
+
+         K(0, 0) = -sin(theta)*dtheta*a1 + cos(theta)*da1;
+         K(1, 0) =  cos(theta)*dtheta*a1 + sin(theta)*da1;
+         K(0, 1) = -cos(theta)*dtheta*a2 - sin(theta)*da2;
+         K(1, 1) = -sin(theta)*dtheta*a2 + cos(theta)*da2;
       }
    }
 };
@@ -251,8 +355,8 @@ public:
       : TMOPMatrixCoefficient(dim_), dim(dim_),
         hr_target_type(hr_target_type_) { }
 
-   virtual void Eval(DenseMatrix &K, ElementTransformation &T,
-                     const IntegrationPoint &ip)
+   void Eval(DenseMatrix &K, ElementTransformation &T,
+             const IntegrationPoint &ip) override
    {
       Vector pos(3);
       T.Transform(ip, pos);
@@ -364,8 +468,8 @@ public:
       else { MFEM_ABORT("Unsupported option / wrong input."); }
    }
 
-   virtual void EvalGrad(DenseMatrix &K, ElementTransformation &T,
-                         const IntegrationPoint &ip, int comp)
+   void EvalGrad(DenseMatrix &K, ElementTransformation &T,
+                 const IntegrationPoint &ip, int comp) override
    {
       K = 0.;
    }
@@ -388,11 +492,42 @@ real_t weight_fun(const Vector &x)
 // Used for the adaptive limiting examples.
 real_t adapt_lim_fun(const Vector &x)
 {
-   const real_t xc = x(0) - 0.1, yc = x(1) - 0.2;
-   const real_t r = sqrt(xc*xc + yc*yc);
-   real_t r1 = 0.45; real_t r2 = 0.55; real_t sf=30.0;
-   real_t val = 0.5*(1+std::tanh(sf*(r-r1))) - 0.5*(1+std::tanh(sf*(r-r2)));
+   // Bump between these rad values, with sf sharpness.
+   real_t r1 = 0.25, r2 = 0.35, sf = 30.0, r;
+   if (x.Size() == 2)
+   {
+      const real_t xc = x(0) - 0.1, yc = x(1) - 0.2;
+      r = sqrt(xc*xc + yc*yc);
+   }
+   else
+   {
+      const real_t xc = x(0) - 0.9, yc = x(1) - 0.2, zc = x(2) - 0.0;
+      r = sqrt(xc*xc + yc*yc + zc*zc);
+   }
 
+   real_t val = 0.5*(1+std::tanh(sf*(r-r1))) - 0.5*(1+std::tanh(sf*(r-r2)));
+   val = std::max((real_t) 0.,val);
+   val = std::min((real_t) 1.,val);
+   return val;
+}
+
+// Second field for adaptive limiting examples: uses different xc, yc, zc.
+real_t adapt_lim_fun2(const Vector &x)
+{
+   // Bump between these rad values, with sf sharpness.
+   real_t r1 = 0.25, r2 = 0.35, sf = 30.0, r;
+   if (x.Size() == 2)
+   {
+      const real_t xc = x(0) - 0.9, yc = x(1) - 0.2;
+      r = sqrt(xc*xc + yc*yc);
+   }
+   else
+   {
+      const real_t xc = x(0) - 0.1, yc = x(1) - 0.2, zc = x(2) - 0.0;
+      r = sqrt(xc*xc + yc*yc + zc*zc);
+   }
+
+   real_t val = 0.5*(1+std::tanh(sf*(r-r1))) - 0.5*(1+std::tanh(sf*(r-r2)));
    val = std::max((real_t) 0.,val);
    val = std::min((real_t) 1.,val);
    return val;

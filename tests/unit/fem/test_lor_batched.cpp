@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2024, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -11,6 +11,7 @@
 
 #include "mfem.hpp"
 #include "unit_tests.hpp"
+#include "../linalg/test_same_matrices.hpp"
 #include "../../fem/lor/lor_ads.hpp"
 #include "../../fem/lor/lor_ams.hpp"
 #include <memory>
@@ -24,47 +25,6 @@ using namespace mfem;
 
 namespace lor_batched
 {
-
-void TestSameMatrices(SparseMatrix &A1, const SparseMatrix &A2,
-                      HYPRE_BigInt *cmap1=nullptr,
-                      std::unordered_map<HYPRE_BigInt,int> *cmap2inv=nullptr)
-{
-   REQUIRE(A1.Height() == A2.Height());
-   int n = A1.Height();
-
-   const int *I1 = A1.HostReadI();
-   const int *J1 = A1.HostReadJ();
-   const real_t *V1 = A1.HostReadData();
-
-   A2.HostReadI();
-   A2.HostReadJ();
-   A2.HostReadData();
-
-   real_t error = 0.0;
-
-   for (int i=0; i<n; ++i)
-   {
-      for (int jj=I1[i]; jj<I1[i+1]; ++jj)
-      {
-         int j = J1[jj];
-         if (cmap1)
-         {
-            if (cmap2inv->count(cmap1[j]) > 0)
-            {
-               j = (*cmap2inv)[cmap1[j]];
-            }
-            else
-            {
-               error = std::max(error, std::fabs(V1[jj]));
-               continue;
-            }
-         }
-         error = std::max(error, std::fabs(V1[jj] - A2(i,j)));
-      }
-   }
-
-   REQUIRE(error == MFEM_Approx(0.0, 1e-10));
-}
 
 template <typename FE_COLL>
 FE_COLL *NewLOR_FE_Collection(int order, int dim)
@@ -86,8 +46,94 @@ RT_FECollection *NewLOR_FE_Collection<RT_FECollection>(int order, int dim)
    return new RT_FECollection(order-1, dim, b1, b2);
 }
 
-template <typename FE_COLL, typename INTEG_1, typename INTEG_2>
-void TestBatchedLOR()
+std::function<real_t(const Vector &)> coeff_fn(int dim)
+{
+   if (dim == 2)
+   {
+      return [](const Vector &x)
+      {
+         return sin(8.0 * M_PI * x[0]) * cos(6.0 * M_PI * x[1]) + 2.0;
+      };
+   }
+   else if (dim == 3)
+   {
+      return [](const Vector &x)
+      {
+         return sin(8.0 * M_PI * x[0]) * cos(6.0 * M_PI * x[1]) *
+                sin(4.0 * M_PI * x[2]) + 2.0;
+      };
+   }
+   MFEM_ABORT("Unsupported dimension.");
+}
+
+std::function<void(const Vector &, Vector &)> vector_fn(int dim)
+{
+   if (dim == 2)
+   {
+      return [](const Vector &x, Vector &f)
+      {
+         f[0] = sin(M_PI * x[1]);
+         f[1] = sin(2.5 * M_PI * x[0]);
+      };
+   }
+   else if (dim == 3)
+   {
+      return [](const Vector &x, Vector &f)
+      {
+         f[0] = sin(M_PI * x[1]);
+         f[1] = sin(2.5 * M_PI * x[0]);
+         f[2] = sin(6.1 * M_PI * x[2]);
+      };
+   }
+   MFEM_ABORT("Unsupported dimension.");
+}
+
+std::function<void(const Vector &, DenseMatrix &)> matrix_fn(int dim)
+{
+   if (dim == 2)
+   {
+      return [](const Vector &x, DenseMatrix &f)
+      {
+         f = 0.0;
+         f(0,0) = 1.1 + sin(M_PI * x[1]);  //
+         f(0,1) = f(1,0) = cos(2.5 * M_PI * x[0]);
+         f(1,1) = 1.1 + sin(4.9 * M_PI * x[0]);
+      };
+   }
+   else if (dim == 3)
+   {
+      return [](const Vector &x, DenseMatrix &f)
+      {
+         f = 0.0;
+         f(0,0) = sin(M_PI * x[1]);
+         f(0,1) = f(1,0) = cos(2.5 * M_PI * x[0]);
+         f(0,2) = f(2,0) = sin(4.9 * M_PI * x[2]);
+         f(1,1) = sin(6.1 * M_PI * x[1]);
+         f(1,2) = f(2,1) = cos(6.1 * M_PI * x[2]);
+         f(2,2) = sin(6.1 * M_PI * x[2]);
+      };
+   }
+   MFEM_ABORT("Unsupported dimension.");
+}
+
+std::unique_ptr<Coefficient> make_scalar_coeff(int dim)
+{
+   return std::make_unique<FunctionCoefficient>(coeff_fn(dim));
+}
+
+std::unique_ptr<VectorCoefficient> make_vector_coeff(int dim)
+{
+   return std::make_unique<VectorFunctionCoefficient>(dim, vector_fn(dim));
+}
+
+std::unique_ptr<MatrixCoefficient> make_matrix_coeff(int dim)
+{
+   return std::make_unique<MatrixFunctionCoefficient>(dim, matrix_fn(dim));
+}
+
+template <typename FE_COLL, typename INTEG_1, typename INTEG_2,
+          typename MK_COEFF_1, typename MK_COEFF_2>
+void TestBatchedLOR(MK_COEFF_1 mk_coeff_1, MK_COEFF_2 mk_coeff_2)
 {
    const int order = 5;
    const auto mesh_fname = GENERATE(
@@ -95,6 +141,7 @@ void TestBatchedLOR()
                               "../../data/star-q3.mesh",
                               "../../data/fichera-q3.mesh"
                            );
+   CAPTURE(mesh_fname);
 
    Mesh mesh = Mesh::LoadFromFile(mesh_fname);
 
@@ -105,25 +152,26 @@ void TestBatchedLOR()
    Array<int> ess_dofs;
    fespace.GetBoundaryTrueDofs(ess_dofs);
 
-   // Test variable coefficients using grid functions defined on a H1 space
-   H1_FECollection h1fec(2, mesh.Dimension());
-   FiniteElementSpace h1fes(&mesh, &h1fec);
-   GridFunction gf1(&h1fes), gf2(&h1fes);
-   gf1.Randomize(1);
-   gf2.Randomize(2);
+   auto coeff_1 = mk_coeff_1(mesh.SpaceDimension());
+   auto coeff_2 = mk_coeff_2(mesh.SpaceDimension());
 
-   GridFunctionCoefficient mass_coeff(&gf1);
-   GridFunctionCoefficient diff_coeff(&gf2);
+   // curl-curl can accept matrix coefficients in 3D only
+   if (std::is_same_v<INTEG_2,CurlCurlIntegrator> &&
+       mesh.Dimension() == 2 &&
+       !std::is_base_of_v<Coefficient, typename std::pointer_traits<decltype(coeff_2)>::element_type>)
+   {
+      return; // skip
+   }
 
    BilinearForm a(&fespace);
-   a.AddDomainIntegrator(new INTEG_1(mass_coeff));
-   a.AddDomainIntegrator(new INTEG_2(diff_coeff));
+   a.AddDomainIntegrator(new INTEG_1(*coeff_1));
+   a.AddDomainIntegrator(new INTEG_2(*coeff_2));
 
    LORDiscretization lor(fespace);
 
    // Sanity check that the LOR mesh is valid
    IntegrationRules irs(0, Quadrature1D::GaussLobatto);
-   const IntegrationRule &ir = irs.Get(mesh.GetElementGeometry(0), 1);
+   const IntegrationRule &ir = irs.Get(mesh.GetTypicalElementGeometry(), 1);
    const GeometricFactors::FactorFlags dets = GeometricFactors::DETERMINANTS;
    if (mesh.Dimension() == mesh.SpaceDimension())
    {
@@ -140,46 +188,51 @@ void TestBatchedLOR()
    TestSameMatrices(A2, A1);
 }
 
-TEST_CASE("LOR Batched H1", "[LOR][BatchedLOR][CUDA]")
+TEST_CASE("LOR Batched H1", "[LOR][BatchedLOR][GPU]")
 {
-   TestBatchedLOR<H1_FECollection,MassIntegrator,DiffusionIntegrator>();
+   TestBatchedLOR<H1_FECollection,MassIntegrator,DiffusionIntegrator>(
+      make_scalar_coeff, make_scalar_coeff);
+   TestBatchedLOR<H1_FECollection,MassIntegrator,DiffusionIntegrator>(
+      make_scalar_coeff, make_vector_coeff);
+   TestBatchedLOR<H1_FECollection,MassIntegrator,DiffusionIntegrator>(
+      make_scalar_coeff, make_matrix_coeff);
 }
 
-TEST_CASE("LOR Batched ND", "[LOR][BatchedLOR][CUDA]")
+TEST_CASE("LOR Batched ND", "[LOR][BatchedLOR][GPU]")
 {
-   TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>();
+   TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
+      make_scalar_coeff, make_scalar_coeff);
+   TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
+      make_vector_coeff, make_scalar_coeff);
+   TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
+      make_matrix_coeff, make_scalar_coeff);
+
+   TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
+      make_scalar_coeff, make_vector_coeff);
+   TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
+      make_vector_coeff, make_vector_coeff);
+   TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
+      make_matrix_coeff, make_vector_coeff);
+
+   TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
+      make_scalar_coeff, make_matrix_coeff);
+   TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
+      make_vector_coeff, make_matrix_coeff);
+   TestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>(
+      make_matrix_coeff, make_matrix_coeff);
 }
 
-TEST_CASE("LOR Batched RT", "[LOR][BatchedLOR][CUDA]")
+TEST_CASE("LOR Batched RT", "[LOR][BatchedLOR][GPU]")
 {
-   TestBatchedLOR<RT_FECollection,VectorFEMassIntegrator,DivDivIntegrator>();
+   TestBatchedLOR<RT_FECollection,VectorFEMassIntegrator,DivDivIntegrator>(
+      make_scalar_coeff, make_scalar_coeff);
+   TestBatchedLOR<RT_FECollection,VectorFEMassIntegrator,DivDivIntegrator>(
+      make_vector_coeff, make_scalar_coeff);
+   TestBatchedLOR<RT_FECollection,VectorFEMassIntegrator,DivDivIntegrator>(
+      make_matrix_coeff, make_scalar_coeff);
 }
 
 #ifdef MFEM_USE_MPI
-
-void TestSameMatrices(HypreParMatrix &A1, const HypreParMatrix &A2)
-{
-   HYPRE_BigInt *cmap1, *cmap2;
-   SparseMatrix diag1, offd1, diag2, offd2;
-
-   A1.GetDiag(diag1);
-   A2.GetDiag(diag2);
-   A1.GetOffd(offd1, cmap1);
-   A2.GetOffd(offd2, cmap2);
-
-   TestSameMatrices(diag1, diag2);
-
-   if (cmap1)
-   {
-      std::unordered_map<HYPRE_BigInt,int> cmap2inv;
-      for (int i=0; i<offd2.Width(); ++i) { cmap2inv[cmap2[i]] = i; }
-      TestSameMatrices(offd1, offd2, cmap1, &cmap2inv);
-   }
-   else
-   {
-      TestSameMatrices(offd1, offd2);
-   }
-}
 
 template <typename FE_COLL, typename INTEG_1, typename INTEG_2>
 void ParTestBatchedLOR()
@@ -191,6 +244,8 @@ void ParTestBatchedLOR()
                               "../../data/star-q3.mesh",
                               "../../data/fichera-q3.mesh"
                            );
+
+   CAPTURE(order, mesh_fname);
 
    Mesh serial_mesh = Mesh::LoadFromFile(mesh_fname);
 
@@ -226,22 +281,22 @@ void ParTestBatchedLOR()
    TestSameMatrices(A2, A1);
 }
 
-TEST_CASE("Parallel LOR Batched H1", "[LOR][BatchedLOR][Parallel][CUDA]")
+TEST_CASE("Parallel LOR Batched H1", "[LOR][BatchedLOR][Parallel][GPU]")
 {
    ParTestBatchedLOR<H1_FECollection,MassIntegrator,DiffusionIntegrator>();
 }
 
-TEST_CASE("Parallel LOR Batched ND", "[LOR][BatchedLOR][Parallel][CUDA]")
+TEST_CASE("Parallel LOR Batched ND", "[LOR][BatchedLOR][Parallel][GPU]")
 {
    ParTestBatchedLOR<ND_FECollection,VectorFEMassIntegrator,CurlCurlIntegrator>();
 }
 
-TEST_CASE("Parallel LOR Batched RT", "[LOR][BatchedLOR][Parallel][CUDA]")
+TEST_CASE("Parallel LOR Batched RT", "[LOR][BatchedLOR][Parallel][GPU]")
 {
    ParTestBatchedLOR<RT_FECollection,VectorFEMassIntegrator,DivDivIntegrator>();
 }
 
-TEST_CASE("LOR AMS", "[LOR][BatchedLOR][AMS][Parallel][CUDA]")
+TEST_CASE("LOR AMS", "[LOR][BatchedLOR][AMS][Parallel][GPU]")
 {
    enum SpaceType { ND, RT };
    auto space_type = GENERATE(ND, RT);
@@ -276,7 +331,14 @@ TEST_CASE("LOR AMS", "[LOR][BatchedLOR][AMS][Parallel][CUDA]")
    ParFiniteElementSpace vert_fespace(edge_fespace.GetParMesh(), &vert_fec);
 
    ParDiscreteLinearOperator grad(&vert_fespace, &edge_fespace);
-   grad.AddDomainInterpolator(new GradientInterpolator);
+   if (space_type == RT)
+   {
+      grad.AddDomainInterpolator(new CurlInterpolator);
+   }
+   else
+   {
+      grad.AddDomainInterpolator(new GradientInterpolator);
+   }
    grad.Assemble();
    grad.Finalize();
    std::unique_ptr<HypreParMatrix> G(grad.ParallelAssemble());
@@ -313,7 +375,7 @@ TEST_CASE("LOR AMS", "[LOR][BatchedLOR][AMS][Parallel][CUDA]")
    }
 }
 
-TEST_CASE("LOR ADS", "[LOR][BatchedLOR][ADS][Parallel][CUDA]")
+TEST_CASE("LOR ADS", "[LOR][BatchedLOR][ADS][Parallel][GPU]")
 {
    // Only need to test ADS in 3D
    auto mesh_fname = GENERATE("../../data/fichera-q3.mesh");

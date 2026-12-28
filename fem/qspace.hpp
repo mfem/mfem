@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2024, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -19,9 +19,19 @@
 namespace mfem
 {
 
+enum class QSpaceOffsetStorage
+{
+   FULL,
+   COMPRESSED
+};
+
 /// Abstract base class for QuadratureSpace and FaceQuadratureSpace.
 /** This class represents the storage layout for QuadratureFunction%s, that may
-    be defined either on mesh elements or mesh faces. */
+    be defined either on mesh elements or mesh faces.
+
+    This class represents the layout for a single scalar value at each
+    quadrature point. Use class VectorQuadratureSpace to represent a space with
+    multiple (vector) values at each quadrature point. */
 class QuadratureSpaceBase
 {
 protected:
@@ -30,14 +40,28 @@ protected:
    Mesh &mesh; ///< The underlying mesh.
    int order; ///< The order of integration rule.
    int size; ///< Total number of quadrature points.
+   int ne; ///< Number of entities
    mutable Vector weights; ///< Integration weights.
    mutable long nodes_sequence = 0; ///< Nodes counter for cache invalidation.
 
-   /// @brief Entity quadrature point offset array, of size num_entities + 1.
+   /// @brief Entity quadrature point offset array.
    ///
-   /// The quadrature point values for entity i are stored in the indices between
-   /// offsets[i] and offsets[i+1].
+   /// Supports a constant compression scheme for meshes which have a single
+   /// geometry type. When compressed, will have a single value. The true offset
+   /// can be computed as i * offsets[0], where i is the entity index. Otherwise
+   /// has size num_entities + 1.
+   ///
+   /// In the non-compressed case, the quadrature point values for entity i are
+   /// stored in the indices between offsets[i] and offsets[i+1].
    Array<int> offsets;
+
+   /// @brief Cached version of the "full" offsets, returned by Offsets() when
+   /// QSpaceOffsetStorage::FULL is provided.
+   ///
+   /// The quadrature point values for entity i are stored in the indices
+   /// between offsets[i] and offsets[i+1].
+   mutable Array<int> full_offset_cache;
+
    /// The quadrature rules used for each geometry type.
    const IntegrationRule *int_rule[Geometry::NumGeom];
 
@@ -52,13 +76,37 @@ protected:
    /// Fill the @ref int_rule array for each geometry type using @ref order.
    void ConstructIntRules(int dim);
 
-   /// Compute the det(J) (volume or faces, depending on the type).
-   virtual const Vector &GetGeometricFactorWeights() const = 0;
+   /// Compute det(J) (volume or faces, depending on type) in @a geom_weights.
+   virtual void GetGeometricFactorWeights(Vector &geom_weights) const = 0;
 
    /// Compute the integration weights.
    void ConstructWeights() const;
 
 public:
+   /// @brief Gets the offset for a given entity @a idx.
+   ///
+   /// The quadrature point values for entity i are stored in the indices
+   /// between Offset(i) and Offset(i+1)
+   int Offset(int idx) const
+   {
+      return (offsets.Size() == 1) ? (idx * offsets[0]) : offsets[idx];
+   }
+
+   /// @brief Entity quadrature point offset array.
+   ///
+   /// If @a storage is QSpaceOffsetStorage::COMPRESSED, then the returned array
+   /// supports a constant compression scheme for meshes which have a single
+   /// geometry type. When compressed, will have a single value. The true offset
+   /// can be computed as i * offsets[0], where i is the entity index. Otherwise
+   /// has size num_entities + 1.
+   ///
+   /// If @a storage is QSpaceOffsetStorage::FULL, then the array will never be
+   /// compressed.
+   ///
+   /// In the non-compressed case, the quadrature point values for entity i are
+   /// stored in the indices between offsets[i] and offsets[i+1].
+   const Array<int> &Offsets(QSpaceOffsetStorage storage) const;
+
    /// Return the total number of quadrature points.
    int GetSize() const { return size; }
 
@@ -66,7 +114,7 @@ public:
    int GetOrder() const { return order; }
 
    /// Return the number of entities.
-   int GetNE() const { return offsets.Size() - 1; }
+   int GetNE() const { return ne; }
 
    /// Returns the mesh.
    inline Mesh *GetMesh() const { return &mesh; }
@@ -114,12 +162,66 @@ public:
    virtual ~QuadratureSpaceBase() { }
 };
 
+/// Vector version of the scalar class QuadratureSpaceBase.
+class VectorQuadratureSpace
+{
+protected:
+   /// Points to an external object provided during construction. Not owned.
+   QuadratureSpaceBase *qspace;
+   /// Vector dimension.
+   int vdim;
+
+public:
+   /** @brief Construct a VectorQuadratureSpace on the given
+       QuadratureSpaceBase, @a qspace_, with the given vector dimension,
+       @a vdim_.
+
+       The VectorQuadratureSpace does not assume ownership of the
+       QuadratureSpaceBase, @a qspace_. */
+   VectorQuadratureSpace(QuadratureSpaceBase &qspace_, int vdim_)
+      : qspace(&qspace_),
+        vdim(vdim_)
+   { }
+
+   /// Copy constructor: default.
+   VectorQuadratureSpace(const VectorQuadratureSpace &) = default;
+
+   /// Copy assignment: default.
+   VectorQuadratureSpace &operator=(const VectorQuadratureSpace &) = default;
+
+   /// Move construction is not allowed.
+   VectorQuadratureSpace(VectorQuadratureSpace &&) = delete;
+
+   /// Move assignment is not allowed.
+   VectorQuadratureSpace &operator=(VectorQuadratureSpace &&) = delete;
+
+   /// Destructor: default.
+   ~VectorQuadratureSpace() = default;
+
+   /// Get the associated scalar QuadratureSpaceBase object.
+   QuadratureSpaceBase *GetSpace() { return qspace; }
+
+   /// Get the associated scalar QuadratureSpaceBase object (const version).
+   const QuadratureSpaceBase *GetSpace() const { return qspace; }
+
+   /// Get the vector dimension.
+   int GetVDim() const { return vdim; }
+
+   /** @brief Get the total size (on this MPI-rank in parallel) of the
+       VectorQuadratureSpace. */
+   int GetVSize() const { return qspace->GetSize() * vdim; }
+};
+
 /// Class representing the storage layout of a QuadratureFunction.
-/** Multiple QuadratureFunction%s can share the same QuadratureSpace. */
+/** Multiple QuadratureFunction%s can share the same QuadratureSpace.
+
+    This class represents the layout for a single scalar value at each
+    quadrature point. Use class VectorQuadratureSpace to represent a space with
+    multiple (vector) values at each quadrature point. */
 class QuadratureSpace : public QuadratureSpaceBase
 {
 protected:
-   const Vector &GetGeometricFactorWeights() const override;
+   void GetGeometricFactorWeights(Vector &geom_weights) const override;
    void ConstructOffsets();
    void Construct();
 public:
@@ -165,19 +267,22 @@ public:
 
 /// Class representing the storage layout of a FaceQuadratureFunction.
 /** FaceQuadratureSpace is defined on either the interior or boundary faces
-    of a mesh, depending on the provided FaceType. */
+    of a mesh, depending on the provided FaceType.
+
+    This class represents the layout for a single scalar value at each
+    quadrature point. Use class VectorQuadratureSpace to represent a space with
+    multiple (vector) values at each quadrature point. */
 class FaceQuadratureSpace : public QuadratureSpaceBase
 {
    FaceType face_type; ///< Is the space defined on interior or boundary faces?
-   const int num_faces; ///< Number of faces.
 
    /// Map from boundary or interior face indices to mesh face indices.
-   Array<int> face_indices;
+   const Array<int> &face_indices;
 
    /// Inverse of the map @a face_indices.
-   std::unordered_map<int,int> face_indices_inv;
+   const std::unordered_map<int,int> &face_indices_inv;
 
-   const Vector &GetGeometricFactorWeights() const override;
+   void GetGeometricFactorWeights(Vector &geom_weights) const override;
    void ConstructOffsets();
    void Construct();
 
@@ -191,14 +296,13 @@ public:
                        FaceType face_type_);
 
    /// Returns number of faces in the mesh.
-   inline int GetNumFaces() const { return num_faces; }
+   inline int GetNumFaces() const { return face_indices.Size(); }
 
    /// Returns the face type (boundary or interior).
    FaceType GetFaceType() const { return face_type; }
 
    /// Returns the face transformation of face @a idx.
-   ElementTransformation *GetTransformation(int idx) override
-   { return mesh.GetFaceTransformation(face_indices[idx]); }
+   ElementTransformation *GetTransformation(int idx) override;
 
    /// Returns the geometry type of face @a idx.
    Geometry::Type GetGeometry(int idx) const override
@@ -214,6 +318,10 @@ public:
    /// For tensor-product faces, returns the lexicographic index of the
    /// quadrature point, oriented relative to "element 1".
    int GetPermutedIndex(int idx, int iq) const override;
+
+   /// @brief Get the face index (in the standard Mesh numbering) associated
+   /// with face @a idx in the FaceQuadratureSpace.
+   int GetMeshFaceIndex(int idx) const { return face_indices[idx]; }
 
    /// @brief Returns the index associated with the face described by @a T.
    ///

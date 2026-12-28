@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2024, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -28,6 +28,7 @@ namespace mfem
 #ifdef MFEM_USE_PUMI
 class ParPumiMesh;
 #endif
+class ParGridFunction;
 
 /// Class for parallel meshes
 class ParMesh : public Mesh
@@ -96,9 +97,11 @@ protected:
    mutable long glob_offset_sequence;
    void ComputeGlobalElementOffset() const;
 
-   // Enable Print() to add the parallel interface as boundary (typically used
-   // for visualization purposes)
+   // See SetPrintShared()
    bool print_shared = true;
+
+   // See SetPrintInterfaces()
+   bool print_interfaces = false;
 
    /// Create from a nonconforming mesh.
    ParMesh(const ParNCMesh &pncmesh);
@@ -112,8 +115,8 @@ protected:
    // Determine sedge_ledge and sface_lface.
    void FinalizeParTopo();
 
-   // Mark all tets to ensure consistency across MPI tasks; also mark the
-   // shared and boundary triangle faces using the consistently marked tets.
+   // Mark all tets to ensure consistency across MPI tasks; also mark the shared
+   // and boundary triangle faces using the consistently marked tets.
    void MarkTetMeshForRefinement(const DSTable &v_to_v) override;
 
    /// Return a number(0-1) identifying how the given edge has been split
@@ -128,8 +131,9 @@ protected:
    // Given a completed FacesTable and SharedFacesTable, construct a table that
    // maps from face neighbor element number, to the set of faces of that
    // element. Store the resulting data in the member variable
-   // face_nbr_el_to_face. If the mesh is nonconforming, this also builds the
-   // the face_nbr_el_ori variable from the faces_info.
+   // face_nbr_el_to_face. The orientations, face_nbr_el_ori, are exchanged
+   // separately: by ExchangeFaceNbrData(Table*, int*) for conforming meshes
+   // and by ParNCMesh::GetFaceNeighbors for nonconforming ones.
    void BuildFaceNbrElementToFaceTable();
 
    /**
@@ -153,15 +157,7 @@ protected:
                     int elem, int start, int end, const int fverts[][N]);
 
    void GetGhostFaceTransformation(
-      FaceElementTransformations &FElTr, Element::Type face_type,
-      Geometry::Type face_geom) const;
-   void GetGhostFaceTransformation(
-      FaceElementTransformations *FElTr, Element::Type face_type,
-      Geometry::Type face_geom) const
-   {
-      MFEM_ASSERT(FElTr, "Missing FaceElementTransformations object!");
-      GetGhostFaceTransformation(*FElTr, face_type, face_geom);
-   }
+      int FaceNo, FaceElementTransformations &FElTr) const;
 
    /// Update the groups after triangle refinement
    void RefineGroups(const DSTable &v_to_v, int *middle);
@@ -193,6 +189,8 @@ protected:
        @param[in] tol NURBS geometry deviation tolerance. */
    void NURBSUniformRefinement(int rf = 2, real_t tol=1.0e-12) override;
    void NURBSUniformRefinement(const Array<int> &rf, real_t tol=1.e-12) override;
+
+   void RefineNURBSWithKVFactors(int rf, const std::string &kvf) override;
 
    /// This function is not public anymore. Use GeneralRefinement instead.
    void LocalRefinement(const Array<int> &marked_el, int type = 3) override;
@@ -244,7 +242,7 @@ protected:
    void BuildVertexGroup(int ngroups, const Table& vert_element);
 
    void BuildSharedFaceElems(int ntri_faces, int nquad_faces,
-                             const Mesh &mesh, int *partitioning,
+                             const Mesh &mesh, const int *partitioning,
                              const STable3D *faces_tbl,
                              const Array<int> &face_group,
                              const Array<int> &vert_global_local);
@@ -312,6 +310,9 @@ protected:
    void GetSharedTriCommunicator(int ordering,
                                  GroupCommunicator& stria_comm) const;
 
+   // Optionally called by Print() and PrintAsOne() (so this needs to be const)
+   void FindInterface(Array<int> &interface) const;
+
    // Similar to Mesh::GetFacesTable()
    STable3D *GetSharedFacesTable();
 
@@ -321,7 +322,7 @@ protected:
    void LoadSharedEntities(std::istream &input);
 
    /// If the mesh is curved, make sure 'Nodes' is ParGridFunction.
-   /** Note that this method is not related to the public 'Mesh::EnsureNodes`.*/
+   /** Note that this method is not related to the public `Mesh::EnsureNodes`. */
    void EnsureParNodes();
 
    /// Internal function used in ParMesh::MakeRefined (and related constructor)
@@ -340,13 +341,13 @@ public:
       have_face_nbr_data(false), pncmesh(NULL) { }
 
    /// Create a parallel mesh by partitioning a serial Mesh.
-   /** The mesh is partitioned automatically or using external partitioning
-       data (the optional parameter 'partitioning_[i]' contains the desired MPI
-       rank for element 'i'). Automatic partitioning uses METIS for conforming
-       meshes and quick space-filling curve equipartitioning for nonconforming
-       meshes (elements of nonconforming meshes should ideally be ordered as a
-       sequence of face-neighbors). */
-   ParMesh(MPI_Comm comm, Mesh &mesh, int *partitioning_ = NULL,
+   /** The mesh is partitioned automatically or using external partitioning data
+       (the optional parameter 'partitioning_[i]' contains the desired MPI rank
+       for element 'i'). Automatic partitioning uses METIS for conforming meshes
+       and quick space-filling curve equipartitioning for nonconforming meshes
+       (elements of nonconforming meshes should ideally be ordered as a sequence
+       of face-neighbors). */
+   ParMesh(MPI_Comm comm, Mesh &mesh, const int *partitioning_ = nullptr,
            int part_method = 1);
 
    /** Copy constructor. Performs a deep copy of (almost) all data, so that the
@@ -397,7 +398,8 @@ public:
 
    void Finalize(bool refine = false, bool fix_orientation = false) override;
 
-   void SetAttributes() override;
+   void SetAttributes(bool elem_attrs_changed = true,
+                      bool bdr_attrs_changed = true) override;
 
    /// Checks if any rank in the mesh has boundary elements
    bool HasBoundaryElements() const override;
@@ -426,6 +428,36 @@ public:
    /// AMR meshes are supported.
    void GetGlobalElementIndices(Array<HYPRE_BigInt> &gi) const;
 
+   /// @brief Populate a marker array identifying exterior faces
+   ///
+   /// @param[in,out] face_marker Resized if necessary to the number of
+   ///                            local faces. The array entries will be
+   ///                            zero for interior faces and 1 for exterior
+   ///                            faces.
+   void GetExteriorFaceMarker(Array<int> & face_marker) const override;
+
+   /// @brief Unmark boundary attributes of internal boundaries
+   ///
+   /// @param[in,out] bdr_marker Array of length bdr_attributes.Max().
+   ///                           Entries associated with internal boundaries
+   ///                           will be set to zero. Other entries will remain
+   ///                           unchanged.
+   /// @param[in]     excl       Only unmark entries which exclusively contain
+   ///                           internal faces [default: true].
+   void UnmarkInternalBoundaries(Array<int> &bdr_marker,
+                                 bool excl = true) const override;
+
+   /// @brief Mark boundary attributes of external boundaries
+   ///
+   /// @param[in,out] bdr_marker Array of length bdr_attributes.Max().
+   ///                           Entries associated with external boundaries
+   ///                           will be set to one. Other entries will remain
+   ///                           unchanged.
+   /// @param[in]     excl       Only mark entries which exclusively contain
+   ///                           external faces [default: true].
+   void MarkExternalBoundaries(Array<int> &bdr_marker,
+                               bool excl = true) const override;
+
    GroupTopology gtopo;
 
    // Face-neighbor elements and vertices
@@ -441,8 +473,6 @@ public:
 
    ParNCMesh* pncmesh;
 
-   int *partitioning_cache = nullptr;
-
    int GetNGroups() const { return gtopo.NGroups(); }
 
    ///@{ @name These methods require group > 0
@@ -451,11 +481,42 @@ public:
    int GroupNTriangles(int group) const { return group_stria.RowSize(group-1); }
    int GroupNQuadrilaterals(int group) const { return group_squad.RowSize(group-1); }
 
+   /**
+    * @brief Accessors for entities within a shared group structure.
+    * @details For all vertex/edge/face the two argument version returns the
+    * local index, for those entities with an orientation. The two out parameter
+    * version additionally returns an orientation to use in manipulating the
+    * entity.
+    *
+    * @param group The communicator group's indices
+    * @param i the index within the group
+    * @return int The local index of the entity
+    */
    int GroupVertex(int group, int i) const
    { return svert_lvert[group_svert.GetRow(group-1)[i]]; }
    void GroupEdge(int group, int i, int &edge, int &o) const;
    void GroupTriangle(int group, int i, int &face, int &o) const;
    void GroupQuadrilateral(int group, int i, int &face, int &o) const;
+   int GroupEdge(int group, int i) const
+   {
+      int e, o;
+      GroupEdge(group, i, e, o);
+      return e;
+   }
+   int GroupTriangle(int group, int i) const
+   {
+      int f, o;
+      GroupTriangle(group, i, f, o);
+      return f;
+   }
+   int GroupQuadrilateral(int group, int i) const
+   {
+      int f, o;
+      GroupQuadrilateral(group, i, f, o);
+      return f;
+   }
+
+
    ///@}
 
    /**
@@ -501,18 +562,40 @@ public:
    void GenerateOffsets(int N, HYPRE_BigInt loc_sizes[],
                         Array<HYPRE_BigInt> *offsets[]) const;
 
-   /** Return true if the face is interior or shared. In parallel, this
-       method only works if the face neighbor data is exchanged. */
-   inline bool FaceIsTrueInterior(int FaceNo) const { return Mesh::FaceIsTrueInterior(FaceNo); }
+   using Mesh::FaceIsTrueInterior;
 
+   /** @brief Build the face neighbor data: the elements of other ranks that
+       share a face with this rank, with their vertices, their face
+       orientations in 3D and, for curved meshes, their nodes.
+
+       This communicates with the face neighbor ranks, each of which must call
+       it too, so in practice it must be called on all ranks of the mesh
+       communicator. It does nothing if the data is already built; the data is
+       deleted when the mesh changes, e.g. on refinement, rebalancing or
+       SetCurvature(). The methods that call it when the data has not been
+       built must be called on all ranks in the same way, e.g. GetNFbyType(),
+       GetExteriorFaceMarker(), FindInterface(),
+       ParFiniteElementSpace::ExchangeFaceNbrData(),
+       ParGridFunction::ExchangeFaceNbrData(), and the setup of parallel forms
+       and face restrictions. */
    void ExchangeFaceNbrData();
+   /** @brief Exchange the vertex coordinates or, for curved meshes, the nodes
+       of the face neighbor elements, e.g. after the mesh has moved.
+
+       Builds the face neighbor data first if needed, see
+       ExchangeFaceNbrData(). Unlike ExchangeFaceNbrData(), it communicates
+       on every call, and must be called on all ranks in the same way. */
    void ExchangeFaceNbrNodes();
 
    void SetCurvature(int order, bool discont = false, int space_dim = -1,
-                     int ordering = 1) override;
+                     int ordering = 1, int pyrtype = 1) override;
 
-   /** Replace the internal node GridFunction with a new GridFunction defined
-       on the given FiniteElementSpace. The new node coordinates are projected
+   /// @brief Create a ParGridFunction representing the Jacobian determinant.
+   /// Parallel counterpart of Mesh::GetJacobianDeterminantGF().
+   std::unique_ptr<ParGridFunction> GetJacobianDeterminantGF() const;
+
+   /** Replace the internal node GridFunction with a new GridFunction defined on
+       the given FiniteElementSpace. The new node coordinates are projected
        (derived) from the current nodes/vertices. */
    void SetNodalFESpace(FiniteElementSpace *nfes) override;
    void SetNodalFESpace(ParFiniteElementSpace *npfes);
@@ -576,15 +659,15 @@ public:
                                       IsoparametricTransformation &ElTr2,
                                       int mask = 31) const override;
 
-   /// @brief Get the FaceElementTransformations for the given shared face
-   /// (edge 2D) using the shared face index @a sf. @a fill2 specify if the
-   /// information for elem2 of the face should be computed or not.
-   /// In the returned object, 1 and 2 refer to the local and the neighbor
-   /// elements, respectively.
+   /// @brief Get the FaceElementTransformations for the given shared face (edge
+   /// 2D) using the shared face index @a sf. @a fill2 specifies whether
+   /// information for elem2 of the face should be computed. In the returned
+   /// object, 1 and 2 refer to the local and the neighbor elements,
+   /// respectively.
    ///
    /// @note The returned object is owned by the class and is shared, i.e.,
-   /// calling this function resets pointers obtained from previous calls.
-   /// Also, the returned object should NOT be deleted by the caller.
+   /// calling this function resets pointers obtained from previous calls. Also,
+   /// the returned object should NOT be deleted by the caller.
    FaceElementTransformations *
    GetSharedFaceTransformations(int sf, bool fill2 = true);
 
@@ -596,15 +679,15 @@ public:
                                      IsoparametricTransformation &ElTr2,
                                      bool fill2 = true) const;
 
-   /// @brief Get the FaceElementTransformations for the given shared face
-   /// (edge 2D) using the face index @a FaceNo. @a fill2 specify if the
-   /// information for elem2 of the face should be computed or not.
-   /// In the returned object, 1 and 2 refer to the local and the neighbor
-   /// elements, respectively.
+   /// @brief Get the FaceElementTransformations for the given shared face (edge
+   /// 2D) using the face index @a FaceNo. @a fill2 specifies whether
+   /// information for elem2 of the face should be computed. In the returned
+   /// object, 1 and 2 refer to the local and the neighbor elements,
+   /// respectively.
    ///
    /// @note The returned object is owned by the class and is shared, i.e.,
-   /// calling this function resets pointers obtained from previous calls.
-   /// Also, the returned object should NOT be deleted by the caller.
+   /// calling this function resets pointers obtained from previous calls. Also,
+   /// the returned object should NOT be deleted by the caller.
    FaceElementTransformations *
    GetSharedFaceTransformationsByLocalIndex(int FaceNo, bool fill2 = true);
 
@@ -620,8 +703,8 @@ public:
    /// neighbor.
    ///
    /// @note The returned object is owned by the class and is shared, i.e.,
-   /// calling this function resets pointers obtained from previous calls.
-   /// Also, the returned object should NOT be deleted by the caller.
+   /// calling this function resets pointers obtained from previous calls. Also,
+   /// the returned object should NOT be deleted by the caller.
    ElementTransformation *GetFaceNbrElementTransformation(int FaceNo);
 
    /// @brief Variant of GetFaceNbrElementTransformation using a user allocated
@@ -642,12 +725,14 @@ public:
    /** @brief Returns the number of local faces according to the requested type,
        does not count master non-conforming faces.
 
-       If type==Boundary returns only the number of true boundary faces
-       contrary to GetNBE() that returns all "boundary" elements which may
-       include actual interior faces.
-       Similarly, if type==Interior, only the true interior faces (including
-       shared faces) are counted excluding all master non-conforming faces. */
+       If type==Boundary returns only the number of true boundary faces contrary
+       to GetNBE() that returns all "boundary" elements which may include actual
+       interior faces. Similarly, if type==Interior, only the true interior
+       faces (including shared faces) are counted excluding all master
+       non-conforming faces. */
    int GetNFbyType(FaceType type) const override;
+
+   void GenerateBoundaryElements() override;
 
    /// See the remarks for the serial version in mesh.hpp
    MFEM_DEPRECATED void ReorientTetMesh() override;
@@ -659,9 +744,9 @@ public:
        sequence of elements. Works for nonconforming meshes only. */
    void Rebalance();
 
-   /** Load balance a nonconforming mesh using a user-defined partition.
-       Each local element 'i' is migrated to processor rank 'partition[i]',
-       for 0 <= i < GetNE(). */
+   /** Load balance a nonconforming mesh using a user-defined partition. Each
+       local element 'i' is migrated to processor rank 'partition[i]', for 0 <=
+       i < GetNE(). */
    void Rebalance(const Array<int> &partition);
 
    /** Save the mesh in a parallel mesh format. If @a comments is non-empty, it
@@ -669,13 +754,35 @@ public:
        begin with '#'. */
    void ParPrint(std::ostream &out, const std::string &comments = "") const;
 
-   // Enable Print() to add the parallel interface as boundary (typically used
-   // for visualization purposes)
+   /** @brief Enable Print() and PrintAsOne() to add the parallel interface as
+       boundary (typically used for visualization purposes).
+
+       In PrintAsOne(), this setting also controls what element and boundary
+       attributes are printed:
+       - if @a print == false, use the real element and boundary attributes,
+       - otherwise, processor rank + 1 is used for both, the element and
+         boundary attributes.
+
+      The ParMesh object itself is not modified, this only affects file output
+      for visualization.
+
+      The default value of this flag is true. */
    void SetPrintShared(bool print) { print_shared = print; }
 
+   /** @brief Enable Print() and PrintAsOne() to add material interfaces, i.e.
+       interfaces between different mesh element attributes, as boundary
+       (typically used for visualization purposes).
+
+       The ParMesh object itself is not modified, this only affects file output
+       for visualization.
+
+       The default value of this flag is false. */
+   void SetPrintInterfaces(bool print) { print_interfaces = print; }
+
    /** Print the part of the mesh in the calling processor using the mfem v1.0
-       format. Depending on SetPrintShared(), the parallel interface can be
-       added as boundary for visualization (true by default). If @a comments is
+       format. Depending on SetPrintShared() and SetPrintInterfaces(), the
+       parallel interface and/or material interfaces can be added as boundary
+       for visualization (true/false respectively by default). If @a comments is
        non-empty, it will be printed after the first line of the file, and each
        line should begin with '#'. */
    void Print(std::ostream &out = mfem::out,
@@ -697,12 +804,18 @@ public:
        as boundary (for visualization purposes) using Netgen/Truegrid format .*/
    void PrintXG(std::ostream &out = mfem::out) const override;
 
-   /** Write the mesh to the stream 'out' on Process 0 in a form suitable for
-       visualization: the mesh is written as a disjoint mesh and the shared
-       boundary is added to the actual boundary; both the element and boundary
-       attributes are set to the processor number. If @a comments is non-empty,
-       it will be printed after the first line of the file, and each line should
-       begin with '#'. */
+   /** @brief Write the mesh to the stream 'out' on Process 0 in a form suitable
+       for visualization.
+
+       The mesh is written as a disjoint mesh. If SetPrintShared() is enabled,
+       the shared boundary is added to the actual boundary and both the element
+       and boundary attributes are set to the processor number + 1.
+
+       If SetPrintInterfaces() is enabled, material interfaces, i.e. interfaces
+       between different mesh element attributes, are added as boundary as well.
+
+       If @a comments is non-empty, it will be printed after the first line of
+       the file, and each line should begin with '#'. */
    void PrintAsOne(std::ostream &out = mfem::out,
                    const std::string &comments = "") const;
 
@@ -731,7 +844,7 @@ public:
                  VTKFormat format=VTKFormat::ASCII,
                  bool high_order_output=false,
                  int compression_level=0,
-                 bool bdr=false) override;
+                 bool bdr_elements=false) override;
 
    /// Parallel version of Mesh::Load().
    void Load(std::istream &input, int generate_edges = 0,
@@ -757,6 +870,22 @@ public:
 
    /// Debugging method
    void PrintSharedEntities(const std::string &fname_prefix) const;
+
+   /** @brief Return true if the input array of refinements to be performed would
+       result in conflicting anisotropic directions on a face. Indices of
+       @a refinements entries are contained in @a conflicts, for marked elements
+       neighboring a face with a conflict.
+
+       The return value is globally MPI-reduced (true if any MPI process has a
+       conflict), whereas @a conflicts contains local indices of conflicting
+       entries of @a refinements. Conflicts are defined as anisotropic
+       refinements in different directions on a face shared by two elements.
+       Conflicts are checked for the mesh that would result from the input
+       refinements. If there are no conflicts, then the refinements can be
+       performed without forced refinements. This function is supported only for
+       3D meshes with all hexahedral elements. */
+   bool AnisotropicConflict(const Array<Refinement> &refinements,
+                            std::set<int> &conflicts) const;
 
    virtual ~ParMesh();
 };

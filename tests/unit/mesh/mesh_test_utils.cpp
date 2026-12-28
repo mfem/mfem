@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2024, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -11,8 +11,28 @@
 
 #include "mesh_test_utils.hpp"
 
+#include <numeric>
+
 namespace mfem
 {
+
+
+FiniteElementCollection *create_fec(FECType fectype, int p, int dim)
+{
+   switch (fectype)
+   {
+      case FECType::H1:
+         return new H1_FECollection(p, dim);
+      case FECType::ND:
+         return new ND_FECollection(p, dim);
+      case FECType::RT:
+         return new RT_FECollection(p - 1, dim);
+      case FECType::L2:
+         return new L2_FECollection(p, dim, BasisType::GaussLobatto);
+   }
+
+   return nullptr;
+}
 
 int CheckPoisson(Mesh &mesh, int order, int disabled_boundary_attribute)
 {
@@ -68,6 +88,8 @@ int CheckPoisson(Mesh &mesh, int order, int disabled_boundary_attribute)
    bool satisfy_bc = true;
    Vector tvec;
    sol.GetTrueDofs(tvec);
+   ess_tdof_list.HostRead();
+   tvec.HostRead();
    for (auto dof : ess_tdof_list)
    {
       if (tvec[dof] != 0.0)
@@ -78,7 +100,7 @@ int CheckPoisson(Mesh &mesh, int order, int disabled_boundary_attribute)
    }
    CHECK(satisfy_bc);
    return ess_tdof_list.Size();
-};
+}
 
 template <typename FECollection, bool TDOF>
 int CountEssentialDof(Mesh &mesh, int order, int attribute)
@@ -105,7 +127,7 @@ int CountEssentialDof(Mesh &mesh, int order, int attribute)
       fes.MarkerToList(ess_vdof_marker, vdof_list);
       return vdof_list.Size();
    }
-};
+}
 
 template int CountEssentialDof<H1_FECollection, false>(Mesh &, int, int);
 template int CountEssentialDof<ND_FECollection, false>(Mesh &, int, int);
@@ -164,9 +186,10 @@ Mesh TetStarMesh()
    return mesh;
 }
 
-Mesh DividingPlaneMesh(bool tet_mesh, bool split)
+Mesh DividingPlaneMesh(bool tet_mesh, bool split, bool three_dim)
 {
-   auto mesh = Mesh("../../data/ref-cube.mesh");
+   auto mesh = three_dim ? Mesh("../../data/ref-cube.mesh") :
+               Mesh("../../data/ref-square.mesh");
    {
       Array<Refinement> refs;
       refs.Append(Refinement(0, Refinement::X));
@@ -405,6 +428,90 @@ Mesh CylinderMesh(Geometry::Type el_type, bool quadratic, int variant)
    return mesh;
 }
 
+Mesh CheckerboardMesh(int dim, int n)
+{
+   MFEM_VERIFY(dim == 2 || dim == 3, "Checkerboard meshes must be 2D or 3D.");
+   MFEM_VERIFY(n > 0, "Checkerboard meshes require a positive side length.");
+
+   Mesh mesh = (dim == 2) ?
+               Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL,
+                                     false, 1.0, 1.0, false) :
+               Mesh::MakeCartesian3D(n, n, n, Element::HEXAHEDRON,
+                                     1.0, 1.0, 1.0, false);
+   for (int el = 0; el < mesh.GetNE(); el++)
+   {
+      const int x = el % n;
+      const int y = (el / n) % n;
+      const int z = el / (n * n);
+      mesh.GetElement(el)->SetAttribute(1 + (x % 2) + (y % 2) + (z % 2));
+   }
+   mesh.SetAttributes();
+   return mesh;
+}
+
+void RefineSingleAttachedElement(Mesh &mesh, int vattr, int battr,
+                                 bool backwards)
+{
+   Array<Refinement> refs(1);
+   std::vector<int> ind(mesh.GetNBE());
+   if (backwards)
+   {
+      std::iota(ind.rbegin(), ind.rend(), 0);
+   }
+   else
+   {
+      std::iota(ind.begin(), ind.end(), 0);
+   }
+   for (int e : ind)
+   {
+      if (mesh.GetBdrAttribute(e) == battr)
+      {
+         int f, o, el1, el2;
+         mesh.GetBdrElementFace(e, &f, &o);
+         mesh.GetFaceElements(f, &el1, &el2);
+         if (mesh.GetAttribute(el1) == vattr)
+         { mesh.GeneralRefinement(Array<int> {el1}); return; }
+         if (mesh.GetAttribute(el2) == vattr)
+         { mesh.GeneralRefinement(Array<int> {el2}); return; }
+      }
+   }
+}
+
+void RefineSingleUnattachedElement(Mesh &mesh, int vattr, int battr,
+                                   bool backwards)
+{
+   std::set<int> attached_elements;
+   for (int e = 0; e < mesh.GetNBE(); e++)
+   {
+      if (mesh.GetBdrAttribute(e) == battr)
+      {
+         int f, o, el1, el2;
+         mesh.GetBdrElementFace(e, &f, &o);
+         mesh.GetFaceElements(f, &el1, &el2);
+         if (mesh.GetAttribute(el1) == vattr) { attached_elements.insert(el1); }
+         if (el2 >= 0 && mesh.GetAttribute(el2) == vattr) { attached_elements.insert(el2); }
+      }
+   }
+   if (backwards)
+   {
+      for (int i = mesh.GetNE() - 1; i >= 0; i--)
+         if (mesh.GetAttribute(i) == vattr && attached_elements.count(i) == 0)
+         {
+            mesh.GeneralRefinement(Array<int> {i});
+            return;
+         }
+   }
+   else
+   {
+      for (int i = 0; i < mesh.GetNE(); i++)
+         if (mesh.GetAttribute(i) == vattr && attached_elements.count(i) == 0)
+         {
+            mesh.GeneralRefinement(Array<int> {i});
+            return;
+         }
+   }
+}
+
 #ifdef MFEM_USE_MPI
 
 void TestVectorValueInVolume(Mesh &smesh, int nc_level, int skip, bool use_ND)
@@ -431,7 +538,7 @@ void TestVectorValueInVolume(Mesh &smesh, int nc_level, int skip, bool use_ND)
       if ((Mpi::WorldRank() + 1) % 2 == 0)
       {
          // Refine a subset of all shared faces. Using a subset helps to mix in
-         // conformal faces with nonconformal faces.
+         // conformal faces with nonconforming faces.
          for (int n = 0; n < pmesh.GetNSharedFaces(); ++n)
          {
             if (n % skip != 0) { continue; }
@@ -593,7 +700,7 @@ void CheckPoisson(ParMesh &pmesh, int order,
       }
    }
    CHECK(satisfy_bc);
-};
+}
 
 std::unique_ptr<ParMesh> CheckParMeshNBE(Mesh &smesh,
                                          const std::unique_ptr<int[]> &partition)
@@ -606,7 +713,7 @@ std::unique_ptr<ParMesh> CheckParMeshNBE(Mesh &smesh,
 
    CHECK(nbe == smesh.GetNBE());
    return pmesh;
-};
+}
 
 bool CheckFaceInternal(ParMesh& pmesh, int f,
                        const std::map<int, int> &local_to_shared)
@@ -635,7 +742,7 @@ bool CheckFaceInternal(ParMesh& pmesh, int f,
       return true;
    }
    return false;
-};
+}
 
 std::array<real_t, 2> CheckL2Projection(ParMesh& pmesh, Mesh& smesh, int order,
                                         std::function<real_t(Vector const&)> exact_soln)
@@ -759,7 +866,7 @@ int CountEssentialDof(ParMesh &mesh, int order, int attribute)
       pfes.MarkerToList(ess_vdof_marker, vdof_list);
       return vdof_list.Size();
    }
-};
+}
 
 template int CountEssentialDof<H1_FECollection, false>(ParMesh &, int, int);
 template int CountEssentialDof<ND_FECollection, false>(ParMesh &, int, int);
@@ -776,7 +883,7 @@ int ParCountEssentialDof(ParMesh &mesh, int order, int attribute)
    MPI_Allreduce(MPI_IN_PLACE, &num_essential_dof, 1, MPI_INT, MPI_SUM,
                  MPI_COMM_WORLD);
    return num_essential_dof;
-};
+}
 
 template int ParCountEssentialDof<H1_FECollection, false>(ParMesh &, int, int);
 template int ParCountEssentialDof<ND_FECollection, false>(ParMesh &, int, int);

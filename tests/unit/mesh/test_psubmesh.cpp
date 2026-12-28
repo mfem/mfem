@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2024, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -11,6 +11,9 @@
 
 #include "mfem.hpp"
 #include "unit_tests.hpp"
+#include "mesh_test_utils.hpp"
+
+#include <map>
 
 using namespace mfem;
 
@@ -18,57 +21,75 @@ using namespace mfem;
 
 namespace ParSubMeshTests
 {
-enum FECType
-{
-   H1,
-   ND,
-   RT,
-   L2
-};
 
-FiniteElementCollection *create_fec(FECType fectype, int p, int dim)
+void CHECK_GLOBAL_NORM(Vector &v, bool small = true)
 {
-   switch (fectype)
+   real_t norm_local = v.Norml2(), norm_global = 0.0;
+   MPI_Allreduce(&norm_local, &norm_global, 1, MPITypeMap<real_t>::mpi_type,
+                 MPI_SUM, MPI_COMM_WORLD);
+#ifdef MFEM_USE_SINGLE
+   constexpr real_t tol = 1e-4;
+#else
+   constexpr real_t tol = 1e-8;
+#endif
+   if (small)
    {
-      case H1:
-         return new H1_FECollection(p, dim);
-         break;
-      case ND:
-         return new ND_FECollection(p, dim);
-         break;
-      case RT:
-         return new RT_FECollection(p - 1, dim);
-         break;
-      case L2:
-         return new L2_FECollection(p, dim, BasisType::GaussLobatto);
-         break;
+      REQUIRE(norm_global < tol);
    }
+   else
+   {
+      REQUIRE(norm_global > tol);
+   }
+}
 
-   return nullptr;
+real_t TransferTestCoefficient(const Vector &coords)
+{
+   const real_t x = coords(0);
+   const real_t y = coords(1);
+   const real_t z = coords.Size() == 3 ? coords(2) : 0.0;
+   return 0.02 * sin(y * 5.0 * M_PI)
+          + 0.03 * sin(x * 5.0 * M_PI)
+          + 0.05 * sin(z * 5.0 * M_PI);
+}
+
+void TransferTestVectorCoefficient(const Vector &coords, Vector &v)
+{
+   const int dim = coords.Size();
+   const real_t x = coords(0);
+   const real_t y = coords(1);
+   const real_t z = dim == 3 ? coords(2) : 0.0;
+   v.SetSize(dim);
+   v(0) = 0.02 * sin(y * 3.0 * M_PI)
+          + 0.03 * sin(x * 2.0 * M_PI)
+          + 0.05 * sin(z * 4.0 * M_PI);
+   v(1) = 0.02 * sin(z * 3.0 * M_PI)
+          + 0.03 * sin(y * 2.0 * M_PI)
+          + 0.05 * sin(x * 4.0 * M_PI);
+   if (dim == 3)
+   {
+      v(2) = 0.02 * sin(x * 3.0 * M_PI)
+             + 0.03 * sin(y * 2.0 * M_PI)
+             + 0.05 * sin(z * 4.0 * M_PI);
+   }
 }
 
 FiniteElementCollection *create_surf_fec(FECType fectype, int p, int dim)
 {
    switch (fectype)
    {
-      case H1:
+      case FECType::H1:
          return new H1_FECollection(p, dim);
-         break;
-      case ND:
+      case FECType::ND:
          return new ND_FECollection(p, dim);
-         break;
-      case RT:
+      case FECType::RT:
          return new L2_FECollection(p - 1, dim, BasisType::GaussLegendre,
                                     FiniteElement::INTEGRAL);
-         break;
-      case L2:
+      case FECType::L2:
          return new L2_FECollection(p, dim, BasisType::GaussLobatto);
-         break;
    }
 
    return nullptr;
 }
-
 class SurfaceNormalCoef : public VectorCoefficient
 {
 public:
@@ -77,7 +98,7 @@ public:
    using VectorCoefficient::Eval;
 
    void Eval(Vector &V, ElementTransformation &T,
-             const IntegrationPoint &ip)
+             const IntegrationPoint &ip) override
    {
       V.SetSize(vdim);
       CalcOrtho(T.Jacobian(), V);
@@ -207,14 +228,14 @@ void multidomain_test_2d(FECType fec_type)
    SurfaceNormalCoef normalcoeff(dim);
    InnerProductCoefficient nvcoeff(normalcoeff, vcoeff);
 
-   if (fec_type == H1 || fec_type == L2)
+   if (fec_type == FECType::H1 || fec_type == FECType::L2)
    {
       parent_gf.ProjectCoefficient(coeff);
       parent_gf_ex.ProjectCoefficient(coeff);
       domain1_gf_ex.ProjectCoefficient(coeff);
       boundary1_gf_ex.ProjectCoefficient(coeff);
    }
-   else if (fec_type == ND)
+   else if (fec_type == FECType::ND)
    {
       parent_gf.ProjectCoefficient(vcoeff);
       parent_gf_ex.ProjectCoefficient(vcoeff);
@@ -231,13 +252,6 @@ void multidomain_test_2d(FECType fec_type)
 
    Vector tmp;
 
-   auto CHECK_GLOBAL_NORM = [](Vector &v)
-   {
-      real_t norm_local = v.Norml2(), norm_global = 0.0;
-      MPI_Allreduce(&norm_local, &norm_global, 1, MPITypeMap<real_t>::mpi_type,
-                    MPI_SUM, MPI_COMM_WORLD);
-      REQUIRE(norm_global < 1e-8);
-   };
 
    SECTION("ParentToSubMesh")
    {
@@ -260,7 +274,7 @@ void multidomain_test_2d(FECType fec_type)
    {
       SECTION("Volume to matching volume")
       {
-         if (fec_type == H1 || fec_type == L2)
+         if (fec_type == FECType::H1 || fec_type == FECType::L2)
          {
             parent_gf.ProjectCoefficient(coeff);
             domain1_gf.ProjectCoefficient(coeff);
@@ -277,11 +291,11 @@ void multidomain_test_2d(FECType fec_type)
       }
       SECTION("Surface to matching surface in volume")
       {
-         if (fec_type == H1 || fec_type == L2)
+         if (fec_type == FECType::H1 || fec_type == FECType::L2)
          {
             boundary1_gf.ProjectCoefficient(coeff);
          }
-         else if (fec_type == ND)
+         else if (fec_type == FECType::ND)
          {
             boundary1_gf.ProjectCoefficient(vcoeff);
          }
@@ -341,7 +355,8 @@ void multidomain_test_3d(FECType fec_type)
    MPI_Allreduce(&num_local_be, &num_global_be, 1, MPI_INT, MPI_SUM,
                  MPI_COMM_WORLD);
    REQUIRE(num_global_be == 16);
-   REQUIRE(cylinder_surface_submesh.bdr_attributes[0] == 900);
+   REQUIRE(cylinder_surface_submesh.bdr_attributes[0] ==
+           parent_mesh.bdr_attributes.Max() + 1);
 
    FiniteElementCollection *fec = create_fec(fec_type, p,
                                              parent_mesh.Dimension());
@@ -396,7 +411,7 @@ void multidomain_test_3d(FECType fec_type)
    SurfaceNormalCoef normalcoeff(dim);
    InnerProductCoefficient nvcoeff(normalcoeff, vcoeff);
 
-   if (fec_type == H1 || fec_type == L2)
+   if (fec_type == FECType::H1 || fec_type == FECType::L2)
    {
       parent_gf.ProjectCoefficient(coeff);
       parent_gf_ex.ProjectCoefficient(coeff);
@@ -404,7 +419,7 @@ void multidomain_test_3d(FECType fec_type)
       cylinder_surface_gf_ex.ProjectCoefficient(coeff);
       outer_gf_ex.ProjectCoefficient(coeff);
    }
-   else if (fec_type == ND)
+   else if (fec_type == FECType::ND)
    {
       parent_gf.ProjectCoefficient(vcoeff);
       parent_gf_ex.ProjectCoefficient(vcoeff);
@@ -422,14 +437,6 @@ void multidomain_test_3d(FECType fec_type)
    }
 
    Vector tmp;
-
-   auto CHECK_GLOBAL_NORM = [](Vector &v)
-   {
-      real_t norm_local = v.Norml2(), norm_global = 0.0;
-      MPI_Allreduce(&norm_local, &norm_global, 1, MPITypeMap<real_t>::mpi_type,
-                    MPI_SUM, MPI_COMM_WORLD);
-      REQUIRE(norm_global < 1e-8);
-   };
 
    SECTION("ParentToSubMesh")
    {
@@ -452,7 +459,7 @@ void multidomain_test_3d(FECType fec_type)
    {
       SECTION("Volume to matching volume")
       {
-         if (fec_type == H1 || fec_type == L2)
+         if (fec_type == FECType::H1 || fec_type == FECType::L2)
          {
             parent_gf.ProjectCoefficient(coeff);
             cylinder_gf.ProjectCoefficient(coeff);
@@ -469,7 +476,7 @@ void multidomain_test_3d(FECType fec_type)
       }
       SECTION("Volume to matching volume")
       {
-         if (fec_type == H1 || fec_type == L2)
+         if (fec_type == FECType::H1 || fec_type == FECType::L2)
          {
             outer_gf.ProjectCoefficient(coeff);
          }
@@ -484,11 +491,11 @@ void multidomain_test_3d(FECType fec_type)
       }
       SECTION("Surface to matching surface in volume")
       {
-         if (fec_type == H1 || fec_type == L2)
+         if (fec_type == FECType::H1 || fec_type == FECType::L2)
          {
             cylinder_surface_gf.ProjectCoefficient(coeff);
          }
-         else if (fec_type == ND)
+         else if (fec_type == FECType::ND)
          {
             cylinder_surface_gf.ProjectCoefficient(vcoeff);
          }
@@ -506,7 +513,7 @@ void multidomain_test_3d(FECType fec_type)
    {
       SECTION("Volume to matching volume")
       {
-         if (fec_type == H1 || fec_type == L2)
+         if (fec_type == FECType::H1 || fec_type == FECType::L2)
          {
             cylinder_gf.ProjectCoefficient(coeff);
             outer_gf.ProjectCoefficient(coeff);
@@ -516,8 +523,14 @@ void multidomain_test_3d(FECType fec_type)
          {
             cylinder_gf.ProjectCoefficient(vcoeff);
             outer_gf.ProjectCoefficient(vcoeff);
-            outer_gf.ProjectBdrCoefficient(vzerocoeff,
-                                           outer_cyl_surf_marker);
+            if (fec_type == FECType::RT)
+            {
+               outer_gf.ProjectBdrCoefficientNormal(vzerocoeff, outer_cyl_surf_marker);
+            }
+            else
+            {
+               outer_gf.ProjectBdrCoefficientTangent(vzerocoeff, outer_cyl_surf_marker);
+            }
             outer_gf_ex.ProjectCoefficient(vcoeff);
          }
          ParSubMesh::Transfer(cylinder_gf, outer_gf);
@@ -527,7 +540,7 @@ void multidomain_test_3d(FECType fec_type)
       }
       SECTION("Volume to matching volume (reversed)")
       {
-         if (fec_type == H1 || fec_type == L2)
+         if (fec_type == FECType::H1 || fec_type == FECType::L2)
          {
             cylinder_gf.ProjectCoefficient(coeff);
             outer_gf.ProjectCoefficient(coeff);
@@ -537,8 +550,14 @@ void multidomain_test_3d(FECType fec_type)
          {
             outer_gf.ProjectCoefficient(vcoeff);
             cylinder_gf.ProjectCoefficient(vcoeff);
-            cylinder_gf.ProjectBdrCoefficient(vzerocoeff,
-                                              cylinder_cyl_surf_marker);
+            if (fec_type == FECType::RT)
+            {
+               cylinder_gf.ProjectBdrCoefficientNormal(vzerocoeff, cylinder_cyl_surf_marker);
+            }
+            else
+            {
+               cylinder_gf.ProjectBdrCoefficientTangent(vzerocoeff, cylinder_cyl_surf_marker);
+            }
             cylinder_gf_ex.ProjectCoefficient(vcoeff);
          }
          ParSubMesh::Transfer(outer_gf, cylinder_gf);
@@ -548,7 +567,7 @@ void multidomain_test_3d(FECType fec_type)
       }
       SECTION("Volume to matching surface on volume")
       {
-         if (fec_type == H1 || fec_type == L2)
+         if (fec_type == FECType::H1 || fec_type == FECType::L2)
          {
             cylinder_gf.ProjectCoefficient(coeff);
             outer_gf.ProjectCoefficient(coeff);
@@ -568,12 +587,12 @@ void multidomain_test_3d(FECType fec_type)
 
       SECTION("Volume to matching surface")
       {
-         if (fec_type == H1 || fec_type == L2)
+         if (fec_type == FECType::H1 || fec_type == FECType::L2)
          {
             cylinder_gf.ProjectCoefficient(coeff);
             cylinder_surface_gf_ex.ProjectCoefficient(coeff);
          }
-         else if (fec_type == ND)
+         else if (fec_type == FECType::ND)
          {
             cylinder_gf.ProjectCoefficient(vcoeff);
             cylinder_surface_gf_ex.ProjectCoefficient(vcoeff);
@@ -593,7 +612,7 @@ void multidomain_test_3d(FECType fec_type)
    delete fec;
 }
 
-TEST_CASE("ParSubMesh", "[Parallel],[ParSubMesh]")
+TEST_CASE("ParSubMesh", "[Parallel],[SubMesh]")
 {
    auto fec_type = GENERATE(FECType::H1, FECType::ND, FECType::RT, FECType::L2);
    multidomain_test_2d(fec_type);
@@ -621,10 +640,11 @@ Array<int> count_be(ParMesh &mesh)
    return glb_counts;
 }
 
-TEST_CASE("ParSubMesh Interior Boundaries", "[Parallel],[ParSubMesh]")
+TEST_CASE("ParSubMesh Interior Boundaries", "[Parallel],[SubMesh]")
 {
+   // whether to NC refine the attribute 1 elements
+   auto make_nc = GENERATE(false, true);
    int num_procs = Mpi::WorldSize();
-
    Mesh serial_mesh = Mesh::MakeCartesian3D(num_procs, num_procs, 1,
                                             Element::HEXAHEDRON,
                                             1.0, 1.0, 0.1, false);
@@ -636,7 +656,6 @@ TEST_CASE("ParSubMesh Interior Boundaries", "[Parallel],[ParSubMesh]")
       int attr = (i + (1 + num_procs % 2) * (i / num_procs)) % 2 + 1;
       serial_mesh.SetAttribute(i, attr);
    }
-
    int bdr_max = serial_mesh.bdr_attributes.Max();
 
    // Label all interior faces as boundary elements
@@ -656,54 +675,677 @@ TEST_CASE("ParSubMesh Interior Boundaries", "[Parallel],[ParSubMesh]")
    Array<int> partitioning(num_procs * num_procs);
    for (int i = 0; i < num_procs * num_procs; i++)
    {
-      // The following creates a shifting pattern where neighboring elements
-      // are never owned by the same processor
+      // The following creates a shifting pattern where neighboring elements are
+      // never owned by the same processor
       partitioning[i] = (2 * num_procs - 1 - (i % num_procs) -
                          i / num_procs) % num_procs;
    }
-
+   if (make_nc)
+   {
+      serial_mesh.EnsureNCMesh(true);
+   }
    ParMesh parent_mesh(MPI_COMM_WORLD, serial_mesh, partitioning);
+
+   if (make_nc)
+   {
+      // Refine after partitioning so that the checkerboard pattern persists.
+      Array<int> el_to_refine;
+      for (int i = 0; i < parent_mesh.GetNE(); i++)
+      {
+         if (parent_mesh.GetAttribute(i) == 1)
+         {
+            el_to_refine.Append(i);
+         }
+      }
+      parent_mesh.GeneralRefinement(el_to_refine);
+   }
 
    // Create a pair of domain-based sub meshes
    Array<int> domain1(1);
    domain1[0] = 1;
-
    Array<int> domain2(1);
    domain2[0] = 2;
 
    auto domain1_submesh = ParSubMesh::CreateFromDomain(parent_mesh,
                                                        domain1);
-
    auto domain2_submesh = ParSubMesh::CreateFromDomain(parent_mesh,
                                                        domain2);
 
    // Create histograms of boundary attributes in each sub-domain
    auto be1 = count_be(domain1_submesh);
    auto be2 = count_be(domain2_submesh);
+   REQUIRE(((be1.Size() >= 7) && (be2.Size() >= 7)));
 
    // Only the root process has valid histograms
    if (Mpi::Root())
    {
-      // Verify that all exterior boundary elements were accounted for
-      REQUIRE(be1[1] + be2[1] == num_procs * num_procs);
-      REQUIRE(be1[2] + be2[2] == num_procs);
-      REQUIRE(be1[3] + be2[3] == num_procs);
-      REQUIRE(be1[4] + be2[4] == num_procs);
-      REQUIRE(be1[5] + be2[5] == num_procs);
-      REQUIRE(be1[6] + be2[6] == num_procs * num_procs);
+      // Verify that all exterior boundary elements were accounted for. If an NC
+      // refine has occurred, there will be extra faces on half the checkerboard
+      const int num_top_refined = make_nc ? (num_procs/2)*(num_procs/2)
+                                  + ((num_procs+1)/2)*((num_procs+1)/2) : 0;
+      const int num_side_refined = make_nc ? (num_procs+1)/2 : 0;
+      CHECK(be1[1] + be2[1] == num_procs * num_procs + 3 * num_top_refined);
+      CHECK(be1[2] + be2[2] == num_procs + 3 * num_side_refined);
+      CHECK(be1[3] + be2[3] == num_procs + 3 * num_side_refined);
+      CHECK(be1[4] + be2[4] == num_procs + 3 * num_side_refined);
+      CHECK(be1[5] + be2[5] == num_procs + 3 * num_side_refined);
+      CHECK(be1[6] + be2[6] == num_procs * num_procs + 3 * num_top_refined);
 
-      // Verify that all interior boundary elements appear once in each submesh
+      // Verify that all interior boundary elements of serial mesh appear
+      // correct number of times in each submesh
       for (int i=0; i < serial_mesh.GetNumFaces(); i++)
       {
          if (serial_mesh.FaceIsInterior(i))
          {
             const int attr = bdr_max + i + 1;
-            REQUIRE(be1[attr] == 1);
-            REQUIRE(be2[attr] == 1);
+            REQUIRE(attr < be1.Size());
+            REQUIRE(attr < be2.Size());
+            CAPTURE(make_nc, i, attr, bdr_max, be1[attr], be2[attr]);
+            CHECK(be1[attr] == (make_nc ? 4 : 1));
+            CHECK(be2[attr] == 1);
          }
       }
    }
 }
+
+TEST_CASE("Non-Contiguous ParSubMesh Transfers", "[Parallel],[SubMesh]")
+{
+   constexpr int order = 3; // Produce multiple DoFs per edge and face.
+   const int dim = GENERATE(2, 3);
+   const auto fec_type = GENERATE(FECType::H1, FECType::ND,
+                                  FECType::RT, FECType::L2);
+
+   // Construct and distribute the checkerboard parent mesh. Use the smallest
+   // side length of at least three that is divisible by the rank count. This
+   // prevents round-robin element ownership from aliasing with checkerboard
+   // parity in the usual complementary submesh split (in particular, with
+   // two ranks).
+   const int num_ranks = Mpi::WorldSize();
+   const int side_length = num_ranks * ((3 + num_ranks - 1) / num_ranks);
+   Mesh serial_mesh = CheckerboardMesh(dim, side_length);
+   Array<int> partitioning(serial_mesh.GetNE());
+   for (int el = 0; el < partitioning.Size(); el++)
+   {
+      partitioning[el] = el % Mpi::WorldSize();
+   }
+   ParMesh mesh(MPI_COMM_WORLD, serial_mesh, partitioning);
+
+   CAPTURE(dim);
+   CAPTURE(fec_type);
+
+   // Checkerboard pattern including corners
+   Array<int> attr13{1, 3};
+   ParSubMesh submesh13 = ParSubMesh::CreateFromDomain(mesh, attr13);
+
+   // Complementary checkerboard pattern excluding corners
+   Array<int> attr24(dim - 1);
+   attr24[0] = 2;
+   if (dim == 3) { attr24[1] = 4; }
+   ParSubMesh submesh24 = ParSubMesh::CreateFromDomain(mesh, attr24);
+   // Verify that every rank owns elements in both portions of the usual
+   // checkerboard split. This avoids a rank-local transfer test that never
+   // has to communicate data from one of its submeshes.
+   REQUIRE(submesh13.GetNE() > 0);
+   REQUIRE(submesh24.GetNE() > 0);
+
+   // Project a field onto the full domain
+   FiniteElementCollection *fec = create_fec(fec_type, order, dim);
+   ParFiniteElementSpace fes(&mesh, fec);
+   ParGridFunction gf0(&fes);
+   FunctionCoefficient coeff(TransferTestCoefficient);
+   VectorFunctionCoefficient vcoeff(dim, TransferTestVectorCoefficient);
+   if (fec_type == FECType::H1 || fec_type == FECType::L2)
+   {
+      gf0.ProjectCoefficient(coeff);
+   }
+   else
+   {
+      gf0.ProjectCoefficient(vcoeff);
+   }
+   const real_t nrm = GlobalLpNorm(2.0, gf0.Norml2(), mesh.GetComm());
+   REQUIRE(nrm != 0.0);
+
+   // Transfer portion of the parent field to its submesh
+   ParFiniteElementSpace fes13(&submesh13, fec);
+   ParGridFunction gf13(&fes13);
+   ParSubMesh::Transfer(gf0, gf13);
+
+   // Transfer complimentary portion of the parent field to its submesh
+   ParFiniteElementSpace fes24(&submesh24, fec);
+   ParGridFunction gf24(&fes24);
+   ParSubMesh::Transfer(gf0, gf24);
+
+   // Create a target field on the full domain
+   ParGridFunction gf1(&fes);
+   gf1 = 0.0;
+
+   // Transfer both portions and compare to original field
+   ParSubMesh::Transfer(gf13, gf1);
+   ParSubMesh::Transfer(gf24, gf1);
+   gf1 -= gf0;
+   REQUIRE(GlobalLpNorm(2.0, gf1.Norml2(), mesh.GetComm()) < 1e-10 * nrm);
+
+   // Transfer both portions in the opposite order and compare to original field
+   gf1 = 0.0;
+   ParSubMesh::Transfer(gf24, gf1);
+   ParSubMesh::Transfer(gf13, gf1);
+   gf1 -= gf0;
+   REQUIRE(GlobalLpNorm(2.0, gf1.Norml2(), mesh.GetComm()) < 1e-10 * nrm);
+
+   delete fec;
+}
+
+/**
+ * @brief Helper class for testing a ParNCMesh
+ *
+ */
+struct ParNCMeshExposed : public ParNCMesh
+{
+   ParNCMeshExposed(const ParNCMesh &ncmesh) : ParNCMesh(ncmesh) {}
+   using ParNCMesh::elements;
+   using ParNCMesh::leaf_elements;
+   int CountUniqueLeafElements() const
+   {
+      int local = 0;
+      for (auto i : leaf_elements)
+      {
+         if (elements[i].rank == MyRank)
+         {
+            local++;
+         }
+      }
+      int global = 0;
+      MPI_Allreduce(&local, &global, 1, MPI_INT, MPI_SUM, GetGlobalMPI_Comm());
+      return global;
+   }
+};
+
+void CheckProjectMatch(ParMesh &mesh, ParSubMesh &submesh, FECType fec_type,
+                       bool check_pr = true)
+{
+   int p = 3;
+   CAPTURE(fec_type);
+   auto fec = std::unique_ptr<FiniteElementCollection>(create_fec(fec_type, p,
+                                                                  mesh.Dimension()));
+   auto sub_fec = std::unique_ptr<FiniteElementCollection>(create_fec(fec_type, p,
+                                                                      submesh.Dimension()));
+
+   ParFiniteElementSpace fes(&mesh, fec.get());
+   ParFiniteElementSpace sub_fes(&submesh, sub_fec.get());
+   ParGridFunction gf(&fes), gf_ext(&fes);
+   ParGridFunction sub_gf(&sub_fes), sub_gf_ext(&sub_fes);
+   FunctionCoefficient coeff(TransferTestCoefficient);
+   VectorFunctionCoefficient vcoeff(mesh.SpaceDimension(),
+                                    TransferTestVectorCoefficient);
+
+   if (fec_type == FECType::H1 || fec_type == FECType::L2)
+   {
+      gf.ProjectCoefficient(coeff);
+      sub_gf.ProjectCoefficient(coeff);
+   }
+   else
+   {
+      gf.ProjectCoefficient(vcoeff);
+      sub_gf.ProjectCoefficient(vcoeff);
+   }
+   gf_ext = gf;
+   sub_gf_ext = sub_gf;
+
+   SECTION("ParentToSubMesh")
+   {
+      // Direct transfer should be identical
+      ParSubMesh::Transfer(gf, sub_gf);
+      auto tmp = sub_gf_ext;
+      tmp -= sub_gf;
+      CHECK_GLOBAL_NORM(tmp);
+   }
+   SECTION("PRConstraint")
+   {
+      // Application of PR should be identical in mesh and submesh for an
+      // external boundary.
+      if (mesh.Nonconforming())
+      {
+         Vector tmp;
+         if (const auto *P = fes.GetProlongationMatrix())
+         {
+            const auto *R = fes.GetRestrictionMatrix();
+            tmp.SetSize(R->Height());
+            R->Mult(gf, tmp);
+            P->Mult(tmp, gf);
+         }
+         if (const auto *P = sub_fes.GetProlongationMatrix())
+         {
+            const auto *R = sub_fes.GetRestrictionMatrix();
+            tmp.SetSize(R->Height());
+            R->Mult(sub_gf_ext, tmp);
+            P->Mult(tmp, sub_gf_ext);
+         }
+         ParSubMesh::Transfer(gf, sub_gf);
+         tmp = sub_gf_ext;
+         tmp -= sub_gf;
+         CHECK_GLOBAL_NORM(tmp, check_pr);
+      }
+   }
+}
+
+TEST_CASE("VolumeParNCSubMesh", "[Parallel],[SubMesh]")
+{
+   bool use_tet = GENERATE(false,true);
+
+   auto mesh = use_tet ? OrientedTriFaceMesh(1, true) : DividingPlaneMesh(false,
+                                                                          true);
+   mesh.EnsureNCMesh(true);
+   SECTION("UniformRefinement2")
+   {
+      mesh.UniformRefinement();
+      mesh.UniformRefinement();
+      ParMesh pmesh(MPI_COMM_WORLD, mesh);
+      SECTION("SingleAttribute")
+      {
+         Array<int> subdomain_attributes(1);
+         subdomain_attributes[0] = GENERATE(range(1,2));
+         auto submesh = ParSubMesh::CreateFromDomain(pmesh, subdomain_attributes);
+
+         // Cast to an exposed variant to explore the internals.
+         auto pncmesh_exposed = ParNCMeshExposed(*submesh.pncmesh);
+         CHECK(pncmesh_exposed.GetNumRootElements() == 1);
+         CHECK(pncmesh_exposed.CountUniqueLeafElements() == 8*8);
+         for (auto fec_type : {FECType::H1, FECType::L2, FECType::ND, FECType::RT})
+         {
+            CheckProjectMatch(pmesh, submesh, fec_type);
+         }
+      }
+
+      SECTION("UniformRefineTwoAttribute")
+      {
+         Array<int> subdomain_attributes(2);
+         subdomain_attributes[0] = 1;
+         subdomain_attributes[1] = 2;
+         auto submesh = ParSubMesh::CreateFromDomain(pmesh, subdomain_attributes);
+
+         // Cast to an exposed variant to explore the internals.
+         auto pncmesh_exposed = ParNCMeshExposed(*submesh.pncmesh);
+         CHECK(pncmesh_exposed.GetNumRootElements() ==
+               pmesh.ncmesh->GetNumRootElements());
+         CHECK(pncmesh_exposed.CountUniqueLeafElements() == 2*8*8);
+         for (auto fec_type : {FECType::H1, FECType::L2, FECType::ND, FECType::RT})
+         {
+            CheckProjectMatch(pmesh, submesh, fec_type);
+         }
+      }
+   }
+
+   SECTION("Nonconformal")
+   {
+      mesh.UniformRefinement();
+      Array<int> subdomain_attributes{GENERATE(1,2)};
+      auto backwards = GENERATE(false, true);
+      SECTION("ConsistentWithParent")
+      {
+         RefineSingleUnattachedElement(mesh, subdomain_attributes[0],
+                                       mesh.bdr_attributes.Max(), backwards);
+         {
+            ParMesh pmesh(MPI_COMM_WORLD, mesh);
+            auto submesh = ParSubMesh::CreateFromDomain(pmesh, subdomain_attributes);
+
+            // Cast to an exposed variant to explore the internals.
+            auto pncmesh_exposed = ParNCMeshExposed(*submesh.pncmesh);
+            CHECK(pncmesh_exposed.GetNumRootElements() == 1);
+            CHECK(pncmesh_exposed.CountUniqueLeafElements() == 8 - 1 + 8);
+            for (auto fec_type : {FECType::H1, FECType::L2, FECType::ND, FECType::RT})
+            {
+               CheckProjectMatch(pmesh, submesh, fec_type, true);
+            }
+         }
+         RefineSingleUnattachedElement(mesh, subdomain_attributes[0],
+                                       mesh.bdr_attributes.Max(), backwards);
+         {
+            ParMesh pmesh(MPI_COMM_WORLD, mesh);
+            auto submesh = ParSubMesh::CreateFromDomain(pmesh, subdomain_attributes);
+
+            // Cast to an exposed variant to explore the internals.
+            auto pncmesh_exposed = ParNCMeshExposed(*submesh.pncmesh);
+            CHECK(pncmesh_exposed.GetNumRootElements() == 1);
+            CHECK(pncmesh_exposed.CountUniqueLeafElements() == 8 - 1 + 8 - 1 + 8);
+            for (auto fec_type : {FECType::H1, FECType::L2, FECType::ND, FECType::RT})
+            {
+               CheckProjectMatch(pmesh, submesh, fec_type, true);
+            }
+         }
+      }
+
+      SECTION("InconsistentWithParent")
+      {
+         RefineSingleAttachedElement(mesh, subdomain_attributes[0],
+                                     mesh.bdr_attributes.Max(), backwards);
+         {
+            ParMesh pmesh(MPI_COMM_WORLD, mesh);
+            auto submesh = ParSubMesh::CreateFromDomain(pmesh, subdomain_attributes);
+
+            // Cast to an exposed variant to explore the internals.
+            auto pncmesh_exposed = ParNCMeshExposed(*submesh.pncmesh);
+            CHECK(pncmesh_exposed.GetNumRootElements() == 1);
+            CHECK(pncmesh_exposed.CountUniqueLeafElements() == 8 - 1 + 8);
+            for (auto fec_type : {FECType::H1, FECType::L2, FECType::ND, FECType::RT})
+            {
+               CheckProjectMatch(pmesh, submesh, fec_type, false);
+            }
+         }
+         RefineSingleAttachedElement(mesh, subdomain_attributes[0],
+                                     mesh.bdr_attributes.Max(), backwards);
+         {
+            ParMesh pmesh(MPI_COMM_WORLD, mesh);
+            auto submesh = ParSubMesh::CreateFromDomain(pmesh, subdomain_attributes);
+
+            // Cast to an exposed variant to explore the internals.
+            auto pncmesh_exposed = ParNCMeshExposed(*submesh.pncmesh);
+            CHECK(pncmesh_exposed.GetNumRootElements() == 1);
+            CHECK(pncmesh_exposed.CountUniqueLeafElements() == 8 - 1 + 8 - 1 + 8);
+            for (auto fec_type : {FECType::H1, FECType::L2, FECType::ND, FECType::RT})
+            {
+               CheckProjectMatch(pmesh, submesh, fec_type, false);
+            }
+         }
+      }
+   }
+}
+
+TEST_CASE("Boundary SubMesh of 2D ParNCMesh", "[Parallel],[SubMesh]")
+{
+   const auto element_type = GENERATE(Element::QUADRILATERAL,
+                                      Element::TRIANGLE);
+   const int n = std::max(2, Mpi::WorldSize());
+   Mesh serial_parent = Mesh::MakeCartesian2D(n, n, element_type);
+   serial_parent.EnsureNCMesh(true);
+   serial_parent.GeneralRefinement(Array<int> {0});
+   ParMesh parent(MPI_COMM_WORLD, serial_parent);
+
+   Array<int> boundary_attributes {1};
+   ParSubMesh submesh = ParSubMesh::CreateFromBoundary(parent,
+                                                       boundary_attributes);
+
+   REQUIRE(parent.Nonconforming());
+   CHECK(submesh.Dimension() == 1);
+   CHECK_FALSE(submesh.Nonconforming());
+   int global_ne = 0;
+   int local_ne = submesh.GetNE();
+   MPI_Allreduce(&local_ne, &global_ne, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+   REQUIRE(global_ne > 0);
+
+   constexpr int order = 2;
+   H1_FECollection parent_fec(order, parent.Dimension());
+   H1_FECollection submesh_fec(order, submesh.Dimension());
+   ParFiniteElementSpace parent_fes(&parent, &parent_fec);
+   ParFiniteElementSpace submesh_fes(&submesh, &submesh_fec);
+   ParGridFunction parent_gf(&parent_fes), submesh_gf(&submesh_fes),
+                   expected_submesh_gf(&submesh_fes);
+   FunctionCoefficient coeff([](const Vector &x) { return x(0) + 2.0*x(1); });
+   parent_gf.ProjectCoefficient(coeff);
+   expected_submesh_gf.ProjectCoefficient(coeff);
+
+   ParSubMesh::Transfer(parent_gf, submesh_gf);
+   Vector error = submesh_gf;
+   error -= expected_submesh_gf;
+   CHECK_GLOBAL_NORM(error);
+}
+
+TEST_CASE("ExteriorSurfaceParNCSubMesh", "[Parallel],[SubMesh]")
+{
+   SECTION("Hex")
+   {
+      auto mesh = Mesh("../../data/ref-cube.mesh", 1, 1);
+      mesh.EnsureNCMesh(true);
+      SECTION("UniformRefinement2")
+      {
+         mesh.UniformRefinement();
+         mesh.UniformRefinement();
+         ParMesh pmesh(MPI_COMM_WORLD, mesh);
+         SECTION("SingleAttribute")
+         {
+            Array<int> subdomain_attributes(1);
+            subdomain_attributes[0] = GENERATE(range(1,6));
+            auto submesh = ParSubMesh::CreateFromBoundary(pmesh, subdomain_attributes);
+
+            // Cast to an exposed variant to explore the internals.
+            auto pncmesh_exposed = ParNCMeshExposed(*submesh.pncmesh);
+            CHECK(pncmesh_exposed.GetNumRootElements() == 1);
+            CHECK(pncmesh_exposed.CountUniqueLeafElements() == 4*4);
+            CHECK(submesh.bdr_attributes.Size() == 1);
+            CHECK(submesh.bdr_attributes[0] == mesh.bdr_attributes.Max() + 1);
+            for (auto fec_type : {FECType::H1, FECType::L2, FECType::ND, FECType::RT})
+            {
+               CheckProjectMatch(pmesh, submesh, fec_type);
+            }
+         }
+
+         SECTION("UniformRefineTwoAttribute")
+         {
+            Array<int> subdomain_attributes(2);
+            subdomain_attributes[0] = GENERATE(range(1,6));
+            subdomain_attributes[1] = 1 + (subdomain_attributes[0] % 6);
+            auto submesh = ParSubMesh::CreateFromBoundary(pmesh, subdomain_attributes);
+
+            // Cast to an exposed variant to explore the internals.
+            auto pncmesh_exposed = ParNCMeshExposed(*submesh.pncmesh);
+            CHECK(pncmesh_exposed.GetNumRootElements() == 2);
+            CHECK(pncmesh_exposed.CountUniqueLeafElements() == 2*4*4);
+            CHECK(submesh.bdr_attributes.Size() == 1);
+            CHECK(submesh.bdr_attributes[0] == mesh.bdr_attributes.Max() + 1);
+            for (auto fec_type : {FECType::H1, FECType::L2, FECType::ND, FECType::RT})
+            {
+               CheckProjectMatch(pmesh, submesh, fec_type);
+            }
+         }
+      }
+
+      SECTION("NonconformalRefine")
+      {
+         Array<int> subdomain_attributes(1);
+         subdomain_attributes[0] = GENERATE(range(1,6));
+         mesh.UniformRefinement();
+         RefineSingleAttachedElement(mesh, 1, subdomain_attributes[0], true);
+         SECTION("Single")
+         {
+            ParMesh pmesh(MPI_COMM_WORLD, mesh);
+            auto submesh = ParSubMesh::CreateFromBoundary(pmesh, subdomain_attributes);
+
+            // Cast to an exposed variant to explore the internals.
+            auto pncmesh_exposed = ParNCMeshExposed(*submesh.pncmesh);
+            CHECK(pncmesh_exposed.GetNumRootElements() == 1);
+            CHECK(pncmesh_exposed.CountUniqueLeafElements() == 4 - 1 + 4);
+            CHECK(submesh.bdr_attributes.Size() == 1);
+            CHECK(submesh.bdr_attributes[0] == mesh.bdr_attributes.Max() + 1);
+            for (auto fec_type : {FECType::H1, FECType::L2, FECType::ND, FECType::RT})
+            {
+               CheckProjectMatch(pmesh, submesh, fec_type);
+            }
+
+         }
+         SECTION("Double")
+         {
+            RefineSingleAttachedElement(mesh, 1, subdomain_attributes[0], false);
+            ParMesh pmesh(MPI_COMM_WORLD, mesh);
+            auto submesh = ParSubMesh::CreateFromBoundary(pmesh, subdomain_attributes);
+
+            // Cast to an exposed variant to explore the internals.
+            auto pncmesh_exposed = ParNCMeshExposed(*submesh.pncmesh);
+            CHECK(pncmesh_exposed.GetNumRootElements() == 1);
+            CHECK(pncmesh_exposed.CountUniqueLeafElements() == 4 - 1 + 4 - 1 + 4);
+            CHECK(submesh.bdr_attributes.Size() == 1);
+            CHECK(submesh.bdr_attributes[0] == mesh.bdr_attributes.Max() + 1);
+            for (auto fec_type : {FECType::H1, FECType::L2, FECType::ND, FECType::RT})
+            {
+               CheckProjectMatch(pmesh, submesh, fec_type);
+            }
+         }
+      }
+   }
+
+   SECTION("Tet")
+   {
+      auto mesh = Mesh("../../data/ref-tetrahedron.mesh");
+      mesh.EnsureNCMesh(true);
+      SECTION("UniformRefinement2")
+      {
+         mesh.UniformRefinement();
+         mesh.UniformRefinement();
+         ParMesh pmesh(MPI_COMM_WORLD, mesh);
+         SECTION("SingleAttribute")
+         {
+            Array<int> subdomain_attributes(1);
+            subdomain_attributes[0] = GENERATE(range(1,4));
+            auto submesh = ParSubMesh::CreateFromBoundary(pmesh, subdomain_attributes);
+
+            // Cast to an exposed variant to explore the internals.
+            auto pncmesh_exposed = ParNCMeshExposed(*submesh.pncmesh);
+            CHECK(pncmesh_exposed.GetNumRootElements() == 1);
+            CHECK(pncmesh_exposed.CountUniqueLeafElements() == 4*4);
+            CHECK(submesh.bdr_attributes.Size() == 1);
+            CHECK(submesh.bdr_attributes[0] == mesh.bdr_attributes.Max() + 1);
+            for (auto fec_type : {FECType::H1, FECType::L2, FECType::ND, FECType::RT})
+            {
+               CheckProjectMatch(pmesh, submesh, fec_type);
+            }
+         }
+
+         SECTION("UniformRefineTwoAttribute")
+         {
+            Array<int> subdomain_attributes(2);
+            subdomain_attributes[0] = GENERATE(range(1,4));
+            subdomain_attributes[1] = 1 + (subdomain_attributes[0] % 4);
+            auto submesh = ParSubMesh::CreateFromBoundary(pmesh, subdomain_attributes);
+
+            // Cast to an exposed variant to explore the internals.
+            auto pncmesh_exposed = ParNCMeshExposed(*submesh.pncmesh);
+            CHECK(pncmesh_exposed.GetNumRootElements() == 2);
+            CHECK(pncmesh_exposed.CountUniqueLeafElements() == 2*4*4);
+            CHECK(submesh.bdr_attributes.Size() == 1);
+            CHECK(submesh.bdr_attributes[0] == mesh.bdr_attributes.Max() + 1);
+            for (auto fec_type : {FECType::H1, FECType::L2, FECType::ND, FECType::RT})
+            {
+               CheckProjectMatch(pmesh, submesh, fec_type);
+            }
+         }
+      }
+
+      SECTION("NonconformalRefine")
+      {
+         Array<int> subdomain_attributes(1);
+         subdomain_attributes[0] = GENERATE(range(1,4));
+         mesh.UniformRefinement();
+         RefineSingleAttachedElement(mesh, 1, subdomain_attributes[0], true);
+         SECTION("Single")
+         {
+            ParMesh pmesh(MPI_COMM_WORLD, mesh);
+            auto submesh = ParSubMesh::CreateFromBoundary(pmesh, subdomain_attributes);
+
+            // Cast to an exposed variant to explore the internals.
+            auto pncmesh_exposed = ParNCMeshExposed(*submesh.pncmesh);
+            CHECK(pncmesh_exposed.GetNumRootElements() == 1);
+            CHECK(pncmesh_exposed.CountUniqueLeafElements() == 4 - 1 + 4);
+            CHECK(submesh.bdr_attributes.Size() == 1);
+            CHECK(submesh.bdr_attributes[0] == mesh.bdr_attributes.Max() + 1);
+            for (auto fec_type : {FECType::H1, FECType::L2, FECType::ND, FECType::RT})
+            {
+               CheckProjectMatch(pmesh, submesh, fec_type);
+            }
+         }
+         SECTION("Double")
+         {
+            RefineSingleAttachedElement(mesh, 1, subdomain_attributes[0], false);
+            ParMesh pmesh(MPI_COMM_WORLD, mesh);
+            auto submesh = ParSubMesh::CreateFromBoundary(pmesh, subdomain_attributes);
+
+            // Cast to an exposed variant to explore the internals.
+            auto pncmesh_exposed = ParNCMeshExposed(*submesh.pncmesh);
+            CHECK(pncmesh_exposed.GetNumRootElements() == 1);
+            CHECK(pncmesh_exposed.CountUniqueLeafElements() == 4 - 1 + 4 - 1 + 4);
+            CHECK(submesh.bdr_attributes.Size() == 1);
+            CHECK(submesh.bdr_attributes[0] == mesh.bdr_attributes.Max() + 1);
+            for (auto fec_type : {FECType::H1, FECType::L2, FECType::ND, FECType::RT})
+            {
+               CheckProjectMatch(pmesh, submesh, fec_type);
+            }
+         }
+      }
+   }
+
+
+}
+
+TEST_CASE("ParSubMesh Rotated Shared Face Orientation", "[Parallel],[SubMesh]")
+{
+   if (Mpi::WorldSize() < 2)
+   {
+      SUCCEED("Shared-face orientation requires at least two MPI ranks.");
+      return;
+   }
+
+   Mesh serial_mesh = Mesh::MakeCartesian3D(4, 4, 4,
+                                            Element::TETRAHEDRON);
+   for (int e = 0; e < serial_mesh.GetNE(); e++)
+   {
+      Vector center;
+      serial_mesh.GetElementCenter(e, center);
+      serial_mesh.SetAttribute(e, center[0] < 0.5 ? 2 : 1);
+   }
+   serial_mesh.SetAttributes();
+
+   ParMesh parent_mesh(MPI_COMM_WORLD, serial_mesh);
+   Array<int> domain_attributes(1);
+   domain_attributes[0] = 2;
+   ParSubMesh submesh = ParSubMesh::CreateFromDomain(parent_mesh,
+                                                     domain_attributes);
+
+   // The submesh retains the same local vertex ordering as its parent faces,
+   // so both meshes must report the same orientation for each shared face.
+   std::map<int, int> parent_orientations;
+   for (int group = 1; group < parent_mesh.GetNGroups(); group++)
+   {
+      for (int i = 0; i < parent_mesh.GroupNTriangles(group); i++)
+      {
+         int face, orientation;
+         parent_mesh.GroupTriangle(group, i, face, orientation);
+         parent_orientations[face] = orientation;
+      }
+   }
+
+   int local_missing_or_wrong = 0;
+   int local_rotated = 0;
+   for (int group = 1; group < submesh.GetNGroups(); group++)
+   {
+      for (int i = 0; i < submesh.GroupNTriangles(group); i++)
+      {
+         int face, orientation;
+         submesh.GroupTriangle(group, i, face, orientation);
+         const int parent_face = submesh.GetParentFaceIDMap()[face];
+         const auto parent_orientation = parent_orientations.find(parent_face);
+         if (parent_orientation == parent_orientations.end())
+         {
+            local_missing_or_wrong++;
+         }
+         else
+         {
+            local_missing_or_wrong += orientation != parent_orientation->second;
+            local_rotated += parent_orientation->second == 2 ||
+                             parent_orientation->second == 4;
+         }
+      }
+   }
+
+   int global_missing_or_wrong = 0;
+   int global_rotated = 0;
+   MPI_Allreduce(&local_missing_or_wrong, &global_missing_or_wrong, 1, MPI_INT,
+                 MPI_SUM, MPI_COMM_WORLD);
+   MPI_Allreduce(&local_rotated, &global_rotated, 1, MPI_INT, MPI_SUM,
+                 MPI_COMM_WORLD);
+   CHECK(global_missing_or_wrong == 0);
+   // This lower bound is specific to the Cartesian tetrahedral split used by
+   // this test. Another mesh generator may produce no rotated shared faces,
+   // so this is not a general invariant of ParSubMesh.
+   CHECK(global_rotated > 0);
+}
+
 
 } // namespace ParSubMeshTests
 

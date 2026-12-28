@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2024, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -18,6 +18,7 @@
 #include "../general/binaryio.hpp"
 #include "../general/communication.hpp"
 
+#include <algorithm>
 #include <numeric> // std::accumulate
 #include <map>
 #include <climits> // INT_MIN, INT_MAX
@@ -28,7 +29,50 @@ namespace mfem
 
 using namespace bin_io;
 
-ParNCMesh::ParNCMesh(MPI_Comm comm, const NCMesh &ncmesh, int *part)
+static int GetHexEdgeSplit(const int* nodes, int v1, int v2);
+
+static bool SameSplitScale(real_t a, real_t b)
+{
+#ifdef MFEM_USE_DOUBLE
+   constexpr real_t rel_tol = 1.0e-8;
+#else
+   constexpr real_t rel_tol = 1.0e-5;
+#endif
+   return std::abs(a - b) <= rel_tol *
+          std::max(real_t(1.0), std::max(std::abs(a), std::abs(b)));
+}
+
+static real_t DirectedHexEdgeScale(const int* nodes, const Refinement &ref,
+                                   int v0, int v1)
+{
+   const int dir = GetHexEdgeSplit(nodes, v0, v1);
+   static const int split_edges[3][4][2] =
+   {
+      {{0, 1}, {3, 2}, {4, 5}, {7, 6}},
+      {{1, 2}, {0, 3}, {5, 6}, {4, 7}},
+      {{0, 4}, {1, 5}, {2, 6}, {3, 7}}
+   };
+
+   for (int i = 0; i < 4; i++)
+   {
+      const int a = nodes[split_edges[dir][i][0]];
+      const int b = nodes[split_edges[dir][i][1]];
+      if (a == v0 && b == v1)
+      {
+         return ref.s[dir];
+      }
+      if (a == v1 && b == v0)
+      {
+         return 1.0 - ref.s[dir];
+      }
+   }
+
+   MFEM_ABORT("Shared face edge does not match the refinement direction.");
+   return 0.0;
+}
+
+ParNCMesh::ParNCMesh(MPI_Comm comm, const NCMesh &ncmesh,
+                     const int *partitioning)
    : NCMesh(ncmesh)
 {
    MyComm = comm;
@@ -39,7 +83,8 @@ ParNCMesh::ParNCMesh(MPI_Comm comm, const NCMesh &ncmesh, int *part)
    // sequence of leaf elements into 'NRanks' parts
    for (int i = 0; i < leaf_elements.Size(); i++)
    {
-      elements[leaf_elements[i]].rank = part ? part[i] : InitialPartition(i);
+      elements[leaf_elements[i]].rank =
+         partitioning ? partitioning[i] : InitialPartition(i);
    }
 
    Update();
@@ -53,6 +98,9 @@ ParNCMesh::ParNCMesh(MPI_Comm comm, std::istream &input, int version,
                      int &curved, int &is_nc)
    : NCMesh(input, version, curved, is_nc)
 {
+   MFEM_VERIFY(version != 11, "Nonconforming mesh format \"MFEM NC mesh v1.1\""
+               " is supported only in serial.");
+
    MyComm = comm;
    MPI_Comm_size(MyComm, &NRanks);
 
@@ -71,7 +119,7 @@ ParNCMesh::ParNCMesh(MPI_Comm comm, std::istream &input, int version,
                "size is not supported.");
 
    bool iso = Iso;
-   MPI_Allreduce(&iso, &Iso, 1, MPI_C_BOOL, MPI_LAND, MyComm);
+   MPI_Allreduce(&iso, &Iso, 1, MFEM_MPI_CXX_BOOL, MPI_LAND, MyComm);
 
    Update();
 }
@@ -100,7 +148,7 @@ void ParNCMesh::Update()
    CommGroup self;
    self.push_back(MyRank);
    groups.push_back(self);
-   group_id[self] = 0;
+   group_id[self] = SelfGroupId;
 
    for (int i = 0; i < 3; i++)
    {
@@ -152,9 +200,14 @@ void ParNCMesh::BuildFaceList()
 
    face_list.Clear();
    shared_faces.Clear();
+
+   // In 2D, the boundary faces are collected by BuildEdgeList, as in the serial
+   // NCMesh::BuildFaceList.
+   if (Dim < 3) { return; }
+
    boundary_faces.SetSize(0);
 
-   if (Dim < 3 || !leaf_elements.Size()) { return; }
+   if (!leaf_elements.Size()) { return; }
 
    int nfaces = NFaces + NGhostFaces;
 
@@ -248,6 +301,66 @@ void ParNCMesh::BuildEdgeList()
    // NOTE: entity_index_rank[1] is not deleted until CalculatePMatrixGroups
 }
 
+void ParNCMesh::FindEdgesOfGhostFace(int face, Array<int> & edges)
+{
+   const NCList &faceList = GetFaceList();
+   NCList::MeshIdAndType midt = faceList.GetMeshIdAndType(face);
+   if (!midt.id)
+   {
+      edges.SetSize(0);
+      return;
+   }
+
+   int V[4], E[4], Eo[4];
+   const int nfv = GetFaceVerticesEdges(*midt.id, V, E, Eo);
+   MFEM_ASSERT(nfv == 4, "");
+
+   edges.SetSize(nfv);
+   for (int i=0; i<nfv; ++i)
+   {
+      edges[i] = E[i];
+   }
+}
+
+void ParNCMesh::FindEdgesOfGhostElement(int elem, Array<int> & edges)
+{
+   NCMesh::Element &el = elements[elem]; // ghost element
+   MFEM_ASSERT(el.rank != MyRank, "");
+
+   MFEM_ASSERT(!el.ref_type, "not a leaf element.");
+
+   GeomInfo& gi = GI[el.Geom()];
+   edges.SetSize(gi.ne);
+
+   for (int j = 0; j < gi.ne; j++)
+   {
+      // get node for this edge
+      const int* ev = gi.edges[j];
+      int node[2] = { el.node[ev[0]], el.node[ev[1]] };
+
+      int enode = nodes.FindId(node[0], node[1]);
+      MFEM_ASSERT(enode >= 0, "edge node not found!");
+
+      Node &nd = nodes[enode];
+      MFEM_ASSERT(nd.HasEdge(), "edge not found!");
+
+      edges[j] = nd.edge_index;
+   }
+}
+
+void ParNCMesh::FindFacesOfGhostElement(int elem, Array<int> & faces)
+{
+   NCMesh::Element &el = elements[elem]; // ghost element
+   MFEM_ASSERT(el.rank != MyRank, "");
+   MFEM_ASSERT(!el.ref_type, "not a leaf element.");
+
+   faces.SetSize(GI[el.Geom()].nf);
+   for (int j = 0; j < faces.Size(); j++)
+   {
+      faces[j] = GetFace(el, j)->index;
+   }
+}
+
 void ParNCMesh::ElementSharesVertex(int elem, int local, int vnode)
 {
    // Analogous to ElementSharesEdge.
@@ -276,6 +389,9 @@ void ParNCMesh::BuildVertexList()
    // This is an extension of NCMesh::BuildVertexList() which also determines
    // vertex ownership and creates vertex processor groups.
 
+   GetEdgeList();
+   if (Dim >= 3) { GetFaceList(); }
+
    int nvertices = NVertices + NGhostVertices;
 
    tmp_owner.SetSize(nvertices);
@@ -291,6 +407,78 @@ void ParNCMesh::BuildVertexList()
    entity_elem_local[0] = -1;
 
    NCMesh::BuildVertexList();
+
+   // The owner needs a local slave to build the vertex constraint.
+   // Vertex-neighbor ghosts give all sharing ranks the same candidates.
+   Array<int> hanging_owner(nvertices);
+   hanging_owner = INT_MAX;
+
+   auto owner_rank = [&](int entity, int index, int nlocal)
+   {
+      // For a ghost, SelfGroupId means unknown owner, not self.
+      if (index < 0 || index >= entity_owner[entity].Size() ||
+          (index >= nlocal && entity_owner[entity][index] == SelfGroupId))
+      {
+         return INT_MAX;
+      }
+      return groups[entity_owner[entity][index]][0];
+   };
+   auto update_owner = [&](int vertex, int owner, const int *master, int nmaster)
+   {
+      if (vertex >= 0 && vertex < nvertices && owner != INT_MAX &&
+          std::find(master, master + nmaster, vertex) == master + nmaster)
+      {
+         hanging_owner[vertex] = std::min(hanging_owner[vertex], owner);
+      }
+   };
+
+   int mv[4], me[4], mo[4], sv[4];
+   for (const auto &master : edge_list.masters)
+   {
+      GetEdgeVertices(master, mv);
+      for (int i = master.slaves_begin; i < master.slaves_end; i++)
+      {
+         const Slave &slave = edge_list.slaves[i];
+         const int owner = owner_rank(1, slave.index, NEdges);
+         if (owner == INT_MAX) { continue; }
+         MFEM_ASSERT(slave.element >= 0, "observed slave edge has no element");
+         GetEdgeVertices(slave, sv);
+         update_owner(sv[0], owner, mv, 2);
+         update_owner(sv[1], owner, mv, 2);
+      }
+   }
+   for (const auto &master : face_list.masters)
+   {
+      const int nmv = GetFaceVerticesEdges(master, mv, me, mo);
+      for (int i = master.slaves_begin; i < master.slaves_end; i++)
+      {
+         const Slave &slave = face_list.slaves[i];
+         if (slave.index >= 0)
+         {
+            if (slave.element < 0 || elements[slave.element].rank < 0) { continue; }
+            const int owner = owner_rank(2, slave.index, NFaces);
+            const int nsv = GetFaceVerticesEdges(slave, sv, me, mo);
+            for (int j = 0; j < nsv; j++)
+            {
+               update_owner(sv[j], owner, mv, nmv);
+            }
+         }
+         else
+         {
+            const int edge = FlipIndexSign(slave.index);
+            const int owner = owner_rank(1, edge, NEdges);
+            if (owner == INT_MAX) { continue; }
+            MFEM_ASSERT(slave.element >= 0, "observed edge-face slave has no element");
+            GetEdgeVertices(slave, sv);
+            update_owner(sv[0], owner, mv, nmv);
+            update_owner(sv[1], owner, mv, nmv);
+         }
+      }
+   }
+   for (int i = 0; i < nvertices; i++)
+   {
+      if (hanging_owner[i] != INT_MAX) { tmp_owner[i] = hanging_owner[i]; }
+   }
 
    InitOwners(nvertices, entity_owner[0]);
    MakeSharedList(vertex_list, shared_vertices);
@@ -308,8 +496,8 @@ void ParNCMesh::InitOwners(int num, Array<GroupId> &entity_owner_)
    entity_owner_.SetSize(num);
    for (int i = 0; i < num; i++)
    {
-      entity_owner_[i] =
-         (tmp_owner[i] != INT_MAX) ? GetSingletonGroup(tmp_owner[i]) : 0;
+      entity_owner_[i] = (tmp_owner[i] != INT_MAX) ?
+                         GetSingletonGroup(tmp_owner[i]) : SelfGroupId;
    }
 }
 
@@ -333,9 +521,9 @@ void ParNCMesh::MakeSharedList(const NCList &list, NCList &shared)
             master_flag |= slave_flag;
             slave_flag |= master_old_flag;
          }
-         else // special case: prism edge-face constraint
+         else // special case: edge-face constraint
          {
-            if (entity_owner[1][-1-si] != MyRank)
+            if (entity_owner[1][FlipIndexSign(si)] != SelfGroupId)
             {
                master_flag |= 0x2;
             }
@@ -397,7 +585,7 @@ ParNCMesh::GroupId ParNCMesh::GetGroupId(const CommGroup &group)
 {
    if (group.size() == 1 && group[0] == MyRank)
    {
-      return 0;
+      return SelfGroupId;
    }
    MFEM_ASSERT(group_sorted(group), "invalid group");
    GroupId &id = group_id[group];
@@ -506,9 +694,10 @@ void ParNCMesh::CalculatePMatrixGroups()
       ranks.SetSize(0);
       for (int j = master_face.slaves_begin; j < master_face.slaves_end; j++)
       {
-         int si = face_list.slaves[j].index;
-         int owner = (si >= 0) ? entity_owner[2][si] // standard face dependency
-                     /*     */ : entity_owner[1][-1 - si]; // prism edge-face dep
+         const int si = face_list.slaves[j].index;
+         const int owner =
+            (si >= 0) ? entity_owner[2][si] : // standard face dependency
+            entity_owner[1][FlipIndexSign(si)]; // prism edge-face dep
          ranks.Append(groups[owner][0]);
       }
       ranks.Sort();
@@ -595,16 +784,16 @@ void ParNCMesh::CalcFaceOrientations()
    }
 }
 
-void ParNCMesh::GetBoundaryClosure(const Array<int> &bdr_attr_is_ess,
+void ParNCMesh::GetBoundaryClosure(const Array<int> &bdr_attr_marked,
                                    Array<int> &bdr_vertices,
                                    Array<int> &bdr_edges, Array<int> &bdr_faces)
 {
-   NCMesh::GetBoundaryClosure(bdr_attr_is_ess, bdr_vertices, bdr_edges, bdr_faces);
+   NCMesh::GetBoundaryClosure(bdr_attr_marked, bdr_vertices, bdr_edges, bdr_faces);
 
    if (Dim == 3)
    {
-      // Mark masters of shared slave boundary faces as essential boundary
-      // faces. Some master faces may only have slave children.
+      // Add the masters of shared slave boundary faces with marked attributes.
+      // Some master faces may only have slave children.
       for (const auto &mf : shared_faces.masters)
       {
          if (elements[mf.element].rank != MyRank) { continue; }
@@ -617,7 +806,7 @@ void ParNCMesh::GetBoundaryClosure(const Array<int> &bdr_attr_is_ess,
                continue;
             }
             const Face &face = *GetFace(elements[sf.element], sf.local);
-            if (face.Boundary() && bdr_attr_is_ess[face.attribute - 1])
+            if (face.Boundary() && bdr_attr_marked[face.attribute - 1])
             {
                bdr_faces.Append(mf.index);
             }
@@ -626,8 +815,8 @@ void ParNCMesh::GetBoundaryClosure(const Array<int> &bdr_attr_is_ess,
    }
    else if (Dim == 2)
    {
-      // Mark masters of shared slave boundary edges as essential boundary
-      // edges. Some master edges may only have slave children.
+      // Add the masters of shared slave boundary edges with marked attributes.
+      // Some master edges may only have slave children.
       for (const auto &me : shared_edges.masters)
       {
          if (elements[me.element].rank != MyRank) { continue; }
@@ -635,22 +824,13 @@ void ParNCMesh::GetBoundaryClosure(const Array<int> &bdr_attr_is_ess,
          {
             const auto &se = GetEdgeList().slaves[j];
             Face *face = GetFace(elements[se.element], se.local);
-            if (face && face->Boundary() && bdr_attr_is_ess[face->attribute - 1])
+            if (face && face->Boundary() && bdr_attr_marked[face->attribute - 1])
             {
                bdr_edges.Append(me.index);
             }
          }
       }
    }
-
-   // Filter, sort and unique an array, so it contains only local unique values.
-   auto FilterSortUnique = [](Array<int> &v, int N)
-   {
-      // Perform the O(N) filter before the O(NlogN) sort.
-      auto local = std::remove_if(v.begin(), v.end(), [N](int i) { return i >= N; });
-      std::sort(v.begin(), local);
-      v.SetSize(std::distance(v.begin(), std::unique(v.begin(), local)));
-   };
 
    FilterSortUnique(bdr_vertices, NVertices);
    FilterSortUnique(bdr_edges, NEdges);
@@ -739,7 +919,7 @@ void ParNCMesh::ElementNeighborProcessors(int elem, Array<int> &ranks)
 template<class T>
 static void set_to_array(const std::set<T> &set, Array<T> &array)
 {
-   array.Reserve(set.size());
+   array.Reserve(static_cast<int>(set.size()));
    array.SetSize(0);
    for (auto x : set)
    {
@@ -840,7 +1020,7 @@ void ParNCMesh::GetConformingSharedStructures(ParMesh &pmesh)
    }
 
    // create ParMesh groups, and the map (ncmesh_group -> pmesh_group)
-   Array<int> group_map(groups.size());
+   Array<int> group_map(static_cast<int>(groups.size()));
    {
       group_map = 0;
       IntegerSet iset;
@@ -849,7 +1029,7 @@ void ParNCMesh::GetConformingSharedStructures(ParMesh &pmesh)
       {
          if (groups[i].size() > 1 || !i) // skip singleton groups
          {
-            iset.Recreate(groups[i].size(), groups[i].data());
+            iset.Recreate(static_cast<int>(groups[i].size()), groups[i].data());
             group_map[i] = int_groups.Insert(iset);
          }
       }
@@ -940,22 +1120,19 @@ void ParNCMesh::GetFaceNeighbors(ParMesh &pmesh)
    std::map<int, std::vector<int>> recv_elems;
 
    // Counts the number of slave faces of a master. This may be larger than the
-   // number of shared slaves if there exist degenerate slave-faces from face-edge constraints.
+   // number of shared slaves if there exist degenerate slave-faces from
+   // face-edge constraints.
    auto count_slaves = [&](int i, const Master& x)
    {
       return i + (x.slaves_end - x.slaves_begin);
    };
 
    const int bound = shared.conforming.Size() + std::accumulate(
-                        shared.masters.begin(), shared.masters.end(), 0, count_slaves);
+                        shared.masters.begin(), shared.masters.end(),
+                        0, count_slaves);
 
    fnbr.Reserve(bound);
    send_elems.Reserve(bound);
-
-   // If there are face neighbor elements with triangular faces, the
-   // `face_nbr_el_ori` structure will need to be built. This requires
-   // communication so we attempt to avoid it by checking first.
-   bool face_nbr_w_tri_faces = false;
 
    // go over all shared faces and collect face neighbor elements
    for (int i = 0; i < shared.conforming.Size(); i++)
@@ -969,9 +1146,6 @@ void ParNCMesh::GetFaceNeighbors(ParMesh &pmesh)
 
       if (e[0]->rank == MyRank) { std::swap(e[0], e[1]); }
       MFEM_ASSERT(e[0]->rank != MyRank && e[1]->rank == MyRank, "");
-
-      face_nbr_w_tri_faces |= !Geometry::IsTensorProduct(Geometry::Type(e[0]->geom));
-      face_nbr_w_tri_faces |= !Geometry::IsTensorProduct(Geometry::Type(e[1]->geom));
 
       fnbr.Append(e[0]);
       send_elems.Append(Connection(e[0]->rank, e[1]->index));
@@ -997,9 +1171,6 @@ void ParNCMesh::GetFaceNeighbors(ParMesh &pmesh)
             continue;
          }
          if (loc0) { std::swap(e[0], e[1]); }
-
-         face_nbr_w_tri_faces |= !Geometry::IsTensorProduct(Geometry::Type(e[0]->geom));
-         face_nbr_w_tri_faces |= !Geometry::IsTensorProduct(Geometry::Type(e[1]->geom));
 
          fnbr.Append(e[0]);
          send_elems.Append(Connection(e[0]->rank, e[1]->index));
@@ -1045,7 +1216,10 @@ void ParNCMesh::GetFaceNeighbors(ParMesh &pmesh)
    for (int i = 0; i < fnbr.Size(); i++)
    {
       NCMesh::Element* elem = fnbr[i];
-      mfem::Element* fne = NewMeshElement(elem->geom);
+      // Allocate through the mesh so tetrahedra come from its MemAlloc pool:
+      // these elements are freed by Mesh::FreeElement (DeleteFaceNbrData),
+      // which returns tetrahedra to the pool and would leak plain new'd ones.
+      mfem::Element* fne = pmesh.NewElement(elem->geom);
       fne->SetAttribute(elem->attribute);
       pmesh.face_nbr_elements.Append(fne);
 
@@ -1053,7 +1227,7 @@ void ParNCMesh::GetFaceNeighbors(ParMesh &pmesh)
       for (int k = 0; k < gi.nv; k++)
       {
          int &v = vert_map[elem->node[k]];
-         if (!v) { v = vert_map.size(); }
+         if (!v) { v = static_cast<int>(vert_map.size()); }
          fne->GetVertices()[k] = v-1;
       }
 
@@ -1069,7 +1243,7 @@ void ParNCMesh::GetFaceNeighbors(ParMesh &pmesh)
 
    // create vertices in 'face_nbr_vertices'
    {
-      pmesh.face_nbr_vertices.SetSize(vert_map.size());
+      pmesh.face_nbr_vertices.SetSize(static_cast<int>(vert_map.size()));
       if (coordinates.Size())
       {
          tmp_vertex = new TmpVertex[nodes.NumIds()]; // TODO: something cheaper?
@@ -1117,7 +1291,7 @@ void ParNCMesh::GetFaceNeighbors(ParMesh &pmesh)
       if (e[0]->rank == MyRank) { std::swap(e[0], e[1]); }
 
       Mesh::FaceInfo &fi = pmesh.faces_info[cf.index];
-      fi.Elem2No = -1 - fnbr_index[e[0]->index - NElements];
+      fi.Elem2No = FlipIndexSign(fnbr_index[e[0]->index - NElements]);
 
       if (Dim == 3)
       {
@@ -1131,14 +1305,22 @@ void ParNCMesh::GetFaceNeighbors(ParMesh &pmesh)
       }
    }
 
-   // If there are shared slaves, they will also need to be updated.
+   // If there are shared slaves, they will also need to be updated. First,
+   // check whether the update has already been done.
+   bool sharedUpdated = false;
    if (shared.slaves.Size())
+   {
+      int nfaces = NFaces, nghosts = NGhostFaces;
+      if (Dim <= 2) { nfaces = NEdges, nghosts = NGhostEdges; }
+      sharedUpdated = (pmesh.faces_info.Size() == nfaces + nghosts);
+   }
+
+   if (shared.slaves.Size() && !sharedUpdated)
    {
       int nfaces = NFaces, nghosts = NGhostFaces;
       if (Dim <= 2) { nfaces = NEdges, nghosts = NGhostEdges; }
 
       // enlarge Mesh::faces_info for ghost slaves
-      MFEM_ASSERT(pmesh.faces_info.Size() == nfaces, "");
       MFEM_ASSERT(pmesh.GetNumFaces() == nfaces, "");
       pmesh.faces_info.SetSize(nfaces + nghosts);
       for (int i = nfaces; i < pmesh.faces_info.Size(); i++)
@@ -1198,7 +1380,7 @@ void ParNCMesh::GetFaceNeighbors(ParMesh &pmesh)
                // In other words, side 1 IS the side that generated the face.
             }
             MFEM_ASSERT(fi.Elem2No >= NElements, "");
-            fi.Elem2No = -1 - fnbr_index[fi.Elem2No - NElements];
+            fi.Elem2No = FlipIndexSign(fnbr_index[fi.Elem2No - NElements]);
 
             const DenseMatrix* pm = full_list.point_matrices[sf.geom][sf.matrix];
             if (!sloc && Dim == 3)
@@ -1239,13 +1421,11 @@ void ParNCMesh::GetFaceNeighbors(ParMesh &pmesh)
                // Mesh::ApplyLocalSlaveTransformation.
             }
 
-            MFEM_ASSERT(fi.NCFace < 0, "fi.NCFace = " << fi.NCFace);
             fi.NCFace = pmesh.nc_faces_info.Size();
             pmesh.nc_faces_info.Append(Mesh::NCFaceInfo(true, sf.master, pm));
          }
       }
    }
-
 
    // In 3D some extra orientation data structures can be needed.
    if (Dim == 3)
@@ -1253,107 +1433,108 @@ void ParNCMesh::GetFaceNeighbors(ParMesh &pmesh)
       // Populates face_nbr_el_to_face, always needed.
       pmesh.BuildFaceNbrElementToFaceTable();
 
-      if (face_nbr_w_tri_faces)
+      // Exchange the orientations of the faces of the face neighbor elements
+      // to build face_nbr_el_ori, as the conforming ExchangeFaceNbrData does.
+      // This is done with every face neighbor whatever the element types:
+      // skipping it based on data local to a rank, e.g. when no face neighbor
+      // has triangular faces, leaves that rank out of an exchange its
+      // neighbors take part in.
+      using RankToOrientation = std::map<int, std::vector<std::array<int, 6>>>;
+      constexpr std::array<int, 6> unset_ori{{-1,-1,-1,-1,-1,-1}};
+      // Each pair of face neighbors exchanges one message in each direction,
+      // so a constant tag suffices. It differs from the tag 0 of the face
+      // neighbor exchanges of ParMesh, ParFiniteElementSpace and
+      // ParGridFunction that follow.
+      constexpr int tag = MessageTag::NC_FACE_NBR_ORIENTATIONS;
+
+      // Loop over send elems, compute the orientation and place in the
+      // buffer to send to each processor. Note elements are
+      // lexicographically sorted with rank and element number, and this
+      // ordering holds across processors.
+      RankToOrientation send_rank_to_face_neighbor_orientations;
+      Array<int> orientations, faces;
+
+      // send_elems goes from rank of the receiving processor, to the index
+      // of the face neighbor element on this processor.
+      for (const auto &se : send_elems)
       {
-         // There are face neighbor elements with triangular faces, need to
-         // perform communication to ensure the orientation is valid.
-         using RankToOrientation = std::map<int, std::vector<std::array<int, 6>>>;
-         constexpr std::array<int, 6> unset_ori{{-1,-1,-1,-1,-1,-1}};
-         const int rank = pmesh.GetMyRank();
+         const auto &true_rank = pmesh.face_nbr_group[se.from];
+         pmesh.GetElementFaces(se.to, faces, orientations);
 
-         // Loop over send elems, compute the orientation and place in the
-         // buffer to send to each processor. Note elements are
-         // lexicographically sorted with rank and element number, and this
-         // ordering holds across processors.
-         RankToOrientation send_rank_to_face_neighbor_orientations;
-         Array<int> orientations, faces;
+         // Place a new entry of unset orientations
+         auto &rank_ori = send_rank_to_face_neighbor_orientations[true_rank];
+         rank_ori.emplace_back(unset_ori);
 
-         // send_elems goes from rank of the receiving processor, to the index
-         // of the face neighbor element on this processor.
-         for (const auto &se : send_elems)
-         {
-            const auto &true_rank = pmesh.face_nbr_group[se.from];
-            pmesh.GetElementFaces(se.to, faces, orientations);
-
-            // Place a new entry of unset orientations
-            send_rank_to_face_neighbor_orientations[true_rank].emplace_back(unset_ori);
-
-            // Copy the entries, any unset faces will remain -1.
-            std::copy(orientations.begin(), orientations.end(),
-                      send_rank_to_face_neighbor_orientations[true_rank].back().begin());
-         }
-
-         // Initialize the receive buffers and resize to match the expected
-         // number of elements coming in. The copy ensures the appropriate rank
-         // pairings are in place, and for a purely conformal interface, the
-         // resize is a no-op.
-         auto recv_rank_to_face_neighbor_orientations =
-            send_rank_to_face_neighbor_orientations;
-         for (auto &kv : recv_rank_to_face_neighbor_orientations)
-         {
-            kv.second.resize(recv_elems[kv.first].size());
-         }
-
-         // For asynchronous send/recv, will use arrays of requests to monitor the
-         // status of the connections.
-         std::vector<MPI_Request> send_requests, recv_requests;
-         std::vector<MPI_Status> status(nranks);
-
-         // NOTE: This is CRITICAL, to ensure the addresses of these requests
-         // do not change between the send/recv and the wait.
-         send_requests.reserve(nranks);
-         recv_requests.reserve(nranks);
-
-         // Shared face communication is bidirectional -> any rank to whom
-         // orientations must be sent, will need to send orientations back. The
-         // orientation data is contiguous because std::array<int,6> is an
-         // aggregate. Loop over each communication pairing, and dispatch the
-         // buffer loaded with  all the orientation data.
-         for (const auto &kv : send_rank_to_face_neighbor_orientations)
-         {
-            send_requests.emplace_back(); // instantiate a request for tracking.
-
-            // low rank sends on low, high rank sends on high.
-            const int send_tag = (rank < kv.first)
-                                 ? std::min(rank, kv.first)
-                                 : std::max(rank, kv.first);
-            MPI_Isend(&kv.second[0][0], int(kv.second.size() * 6),
-                      MPI_INT, kv.first, send_tag, pmesh.MyComm, &send_requests.back());
-         }
-
-         // Loop over the communication pairing again, and receive the
-         // symmetric buffer from the other processor.
-         for (auto &kv : recv_rank_to_face_neighbor_orientations)
-         {
-            recv_requests.emplace_back(); // instantiate a request for tracking
-
-            // low rank receives on high, high rank receives on low.
-            const int recv_tag = (rank < kv.first)
-                                 ? std::max(rank, kv.first)
-                                 : std::min(rank, kv.first);
-            MPI_Irecv(&kv.second[0][0], int(kv.second.size() * 6),
-                      MPI_INT, kv.first, recv_tag, pmesh.MyComm, &recv_requests.back());
-         }
-
-         // Wait until all receive buffers are full before beginning to process.
-         MPI_Waitall(int(recv_requests.size()), recv_requests.data(), status.data());
-
-         pmesh.face_nbr_el_ori.reset(new Table(pmesh.face_nbr_elements.Size(), 6));
-         int elem = 0;
-         for (const auto &kv : recv_rank_to_face_neighbor_orientations)
-         {
-            // All elements associated to this face-neighbor rank
-            for (const auto &eo : kv.second)
-            {
-               std::copy(eo.begin(), eo.end(), pmesh.face_nbr_el_ori->GetRow(elem));
-               ++elem;
-            }
-         }
-         pmesh.face_nbr_el_ori->Finalize();
-
-         // Must wait for all send buffers to be released before the scope closes.
-         MPI_Waitall(int(send_requests.size()), send_requests.data(), status.data());
+         // Copy the entries, any unset faces will remain -1.
+         std::copy(orientations.begin(), orientations.end(),
+                   rank_ori.back().begin());
       }
+
+      // Initialize the receive buffers, one per face neighbor rank, with the
+      // number of elements received from it, which can differ from the number
+      // sent to it.
+      auto recv_rank_to_face_neighbor_orientations =
+         send_rank_to_face_neighbor_orientations;
+      for (auto &kv : recv_rank_to_face_neighbor_orientations)
+      {
+         kv.second.resize(recv_elems[kv.first].size());
+      }
+
+      // For asynchronous send/recv, will use arrays of requests to monitor the
+      // status of the connections.
+      std::vector<MPI_Request> send_requests, recv_requests;
+      std::vector<MPI_Status> status(nranks);
+
+      // NOTE: This is CRITICAL, to ensure the addresses of these requests
+      // do not change between the send/recv and the wait.
+      send_requests.reserve(nranks);
+      recv_requests.reserve(nranks);
+
+      // Shared face communication is bidirectional -> any rank to whom
+      // orientations must be sent, will need to send orientations back. The
+      // orientation data is contiguous because std::array<int,6> is an
+      // aggregate. Loop over each communication pairing, and dispatch the
+      // buffer loaded with all the orientation data.
+      for (const auto &kv : send_rank_to_face_neighbor_orientations)
+      {
+         send_requests.emplace_back(); // instantiate a request for tracking.
+
+         MPI_Isend(const_cast<int*>(&kv.second[0][0]),
+                   int(kv.second.size() * 6), MPI_INT, kv.first, tag,
+                   pmesh.MyComm, &send_requests.back());
+      }
+
+      // Loop over the communication pairing again, and receive the
+      // symmetric buffer from the other processor.
+      for (auto &kv : recv_rank_to_face_neighbor_orientations)
+      {
+         recv_requests.emplace_back(); // instantiate a request for tracking
+
+         MPI_Irecv(&kv.second[0][0], int(kv.second.size() * 6),
+                   MPI_INT, kv.first, tag, pmesh.MyComm, &recv_requests.back());
+      }
+
+      // Wait until all receive buffers are full before beginning to process.
+      MPI_Waitall(int(recv_requests.size()), recv_requests.data(),
+                  status.data());
+
+      pmesh.face_nbr_el_ori.reset(new Table(pmesh.face_nbr_elements.Size(), 6));
+      int elem = 0;
+      for (const auto &kv : recv_rank_to_face_neighbor_orientations)
+      {
+         // All elements associated to this face-neighbor rank
+         for (const auto &eo : kv.second)
+         {
+            std::copy(eo.begin(), eo.end(),
+                      pmesh.face_nbr_el_ori->GetRow(elem));
+            ++elem;
+         }
+      }
+      pmesh.face_nbr_el_ori->Finalize();
+
+      // Must wait for all send buffers to be released before the scope closes.
+      MPI_Waitall(int(send_requests.size()), send_requests.data(),
+                  status.data());
    }
    // NOTE: this function skips ParMesh::send_face_nbr_vertices and
    // ParMesh::face_nbr_vertices_offset, these are not used outside of ParMesh
@@ -1440,6 +1621,530 @@ void ParNCMesh::Prune()
    Update();
 }
 
+bool ParNCMesh::AnisotropicConflict(const Array<Refinement> &refinements,
+                                    std::set<int> &conflicts)
+{
+   if (Dim < 3 || NRanks == 1) { return false; }
+
+   for (int i = 0; i < refinements.Size() && Iso; i++)
+   {
+      const Refinement &ref = refinements[i];
+      if (ref.GetType() != Refinement::XYZ)
+      {
+         Iso = false;
+      }
+   }
+
+   // Reduce the Iso flag over all MPI ranks.
+   bool globalIso = false;
+   MPI_Allreduce(&Iso, &globalIso, 1, MFEM_MPI_CXX_BOOL, MPI_LAND, MyComm);
+
+   if (globalIso) { return false; }
+
+   // In the 3D parallel anisotropic case, check for conflicts on faces.
+   NeighborRefinementMessage::Map send_ref;
+
+   // Create refinement messages to all neighbors (NOTE: some may be empty).
+   Array<int> neighbors;
+   NeighborProcessors(neighbors);
+   for (int i = 0; i < neighbors.Size(); i++)
+   {
+      send_ref[neighbors[i]].SetNCMesh(this);
+   }
+
+   // Populate messages: all refinements that occur next to the processor
+   // boundary need to be sent to the adjoining neighbors so they can keep
+   // their ghost layer up to date.
+   Array<int> ranks;
+   ranks.Reserve(64);
+   for (int i = 0; i < refinements.Size(); i++)
+   {
+      const Refinement &ref = refinements[i];
+      MFEM_ASSERT(ref.index < NElements, "");
+      const int elem = leaf_elements[ref.index];
+      ElementNeighborProcessors(elem, ranks);
+      for (int j = 0; j < ranks.Size(); j++)
+      {
+         send_ref[ranks[j]].AddRefinement(elem, ref);
+      }
+   }
+
+   // Send the messages (overlap with local refinements)
+   NeighborRefinementMessage::IsendAll(send_ref, MyComm);
+
+   // Note that ghost refinements are not looked up using elemToRef. Local
+   // refinements are recorded first in elemToRef, and ghosts only need to be
+   // compared to local refinements. There is no need for ghost-to-ghost
+   // comparisons.
+   std::map<int, int> elemToRef; // Only for local refinements, not ghosts.
+   for (int i = 0; i < refinements.Size(); i++)
+   {
+      elemToRef[leaf_elements[refinements[i].index]] = i;
+   }
+
+   // Check local refinements
+   for (int i = 0; i < refinements.Size(); i++)
+   {
+      const Refinement &ref = refinements[i];
+      CheckRefinement(leaf_elements[ref.index], ref, refinements, elemToRef,
+                      conflicts);
+   }
+
+   // Receive (ghost layer) refinements from all neighbors
+   for (int j = 0; j < neighbors.Size(); j++)
+   {
+      int rank, size;
+      NeighborRefinementMessage::Probe(rank, size, MyComm);
+
+      NeighborRefinementMessage msg;
+      msg.SetNCMesh(this);
+      msg.Recv(rank, size, MyComm);
+
+      // check the ghost refinements
+      for (int i = 0; i < msg.Size(); i++)
+      {
+         Refinement ghost_ref(msg.elements[i], msg.values[i].ref_type);
+         ghost_ref.SetScaleForType(msg.values[i].scale);
+         CheckRefinement(msg.elements[i], ghost_ref, refinements, elemToRef,
+                         conflicts);
+      }
+   }
+
+   // Make sure we can delete the send buffers
+   NeighborRefinementMessage::WaitAllSent(send_ref);
+
+   CheckRefinementMaster(refinements, elemToRef, conflicts);
+
+   const bool conflict = conflicts.size() > 0;
+   bool globalConflict = false;
+   MPI_Allreduce(&conflict, &globalConflict, 1, MFEM_MPI_CXX_BOOL, MPI_LOR,
+                 MyComm);
+   return globalConflict;
+}
+
+int GetHexFaceDir(int face)
+{
+   // Hexahedron face vertices
+   // From Geometry::Constants<Geometry::CUBE>::FaceVert[6][4] in fem/geom.cpp
+   // {3, 2, 1, 0}, {0, 1, 5, 4}, {1, 2, 6, 5},
+   // {2, 3, 7, 6}, {3, 0, 4, 7}, {4, 5, 6, 7}
+   constexpr std::array<int, 6> hexFaceDir = {2, 1, 0, 1, 0, 2};
+   return hexFaceDir[face];
+}
+
+char GetHexFaceRefType(const bool (&refDir)[3], int face)
+{
+   const int faceDir = GetHexFaceDir(face);
+   std::array<int, 2> faceRefDir;
+   int cnt = 0;
+   for (int d=0; d<3; ++d)
+   {
+      if (d != faceDir)
+      {
+         faceRefDir[cnt] = refDir[d] ? 1 : 0;
+         cnt++;
+      }
+   }
+
+   const char ref_type = (char)(faceRefDir[0] + (2 * faceRefDir[1]));
+   return ref_type;
+}
+
+// Assuming a vertical split of the master face with ordered vertices
+// (vn1, vn2, vn3, vn4), check whether there is a horizontal split among the
+// slave faces of this face. This recursive function is similar to
+// NCMesh::CheckAnisoFace.
+bool ParNCMesh::CheckRefAnisoFaceSplits(int vn1, int vn2, int vn3, int vn4,
+                                        int level)
+{
+   const int mid23 = FindMidEdgeNode(vn2, vn3);
+   const int mid41 = FindMidEdgeNode(vn4, vn1);
+
+   if (mid23 >= 0 && mid41 >= 0) // If horizontally split
+   {
+      const int midf = nodes.FindId(mid23, mid41);
+      if (midf >= 0)
+      {
+         if (CheckRefAnisoFaceSplits(vn1, vn2, mid23, mid41, level + 1))
+         {
+            return true;
+         }
+         if (CheckRefAnisoFaceSplits(mid41, mid23, vn3, vn4, level + 1))
+         {
+            return true;
+         }
+      }
+   }
+
+   if (level > 0) { return true; }
+
+   return false;
+}
+
+void ParNCMesh::CheckRefinementMaster(const Array<Refinement> &refinements,
+                                      const std::map<int, int> &elemToRef,
+                                      std::set<int> &conflicts)
+{
+   MFEM_VERIFY(Dim == 3, "");
+   const NCList &faceList = GetFaceList();
+
+   for (const auto &mf : faceList.masters)
+   {
+      // Check for conflicts only if the master element is marked for refinement
+      if (elemToRef.count(mf.element) == 0) { continue; }
+
+      const int refIndex = elemToRef.at(mf.element);
+      const Refinement& ref = refinements[refIndex];
+
+      bool refDir[3];
+      for (int i=0; i<3; ++i)
+         refDir[i] = ref.s[i] > real_t{0};
+
+      const char faceRefType = GetHexFaceRefType(refDir, mf.local);
+      if (faceRefType == 0) { continue; } // No refinement on this face
+
+      std::array<int, 4> fv;
+      for (int i=0; i<4; ++i)
+      {
+         fv[i] = elements[mf.element].node[
+                    Geometry::Constants<Geometry::CUBE>::FaceVert[mf.local][i]];
+      }
+
+      if (faceRefType != 2) // X or XY split w.r.t. the face.
+      {
+         // Check X face split
+         if (CheckRefAnisoFaceSplits(fv[0], fv[1], fv[2], fv[3]))
+         {
+            conflicts.insert(refIndex);
+         }
+      }
+
+      if (faceRefType != 1) // Y or XY split w.r.t. the face.
+      {
+         // Check Y face split
+         if (CheckRefAnisoFaceSplits(fv[1], fv[2], fv[3], fv[0]))
+         {
+            conflicts.insert(refIndex);
+         }
+      }
+   }
+}
+
+int FindHexFace(const int* no, int vn1, int vn2, int vn3, int vn4)
+{
+   std::set<int> v;
+   v.insert({vn1, vn2, vn3, vn4});
+
+   int face = -1;
+   for (int f=0; f<6; ++f)
+   {
+      bool allFound = true;
+      for (int i=0; i<4; ++i)
+      {
+         const int vi = no[Geometry::Constants<Geometry::CUBE>::FaceVert[f][i]];
+         if (v.count(vi) == 0)
+         {
+            allFound = false;
+         }
+      }
+
+      if (allFound)
+      {
+         MFEM_ASSERT(face == -1, "");
+         face = f;
+      }
+   }
+
+   MFEM_ASSERT(face >= 0, "");
+   return face;
+}
+
+// Assumption: v1 and v2 are indices of hex vertices connected by an edge.
+// The return value is {0,1,2} denoting split {X,Y,Z}.
+static int GetHexEdgeSplit(const int* nodes, int v1, int v2)
+{
+   Array<int> v(2);
+   v[0] = v1;
+   v[1] = v2;
+   v.Sort();
+
+   // Find the edge in the hexahedron
+   int edge = -1;
+   Array<int> ev(2);
+   for (int i=0; i<12; ++i)
+   {
+      for (int j=0; j<2; ++j)
+      {
+         ev[j] = nodes[Geometry::Constants<Geometry::CUBE>::Edges[i][j]];
+      }
+      ev.Sort();
+
+      if (ev == v)
+      {
+         MFEM_ASSERT(edge == -1, "");
+         edge = i;
+      }
+   }
+
+   MFEM_ASSERT(edge >= 0, "");
+
+   constexpr int edgeDir[12] = {0, 1, 0, 1, 0, 1, 0, 1, 2, 2, 2, 2};
+   return edgeDir[edge];
+}
+
+void ParNCMesh::CheckRefAnisoFace(const Refinement &ref, int elem,
+                                  int vn1, int vn2, int vn3, int vn4,
+                                  const Array<Refinement> &refinements,
+                                  const std::map<int, int> &elemToRef,
+                                  std::set<int> &conflicts)
+{
+   Face* face = faces.Find(vn1, vn2, vn3, vn4);
+   if (!face) { return; }
+
+   // Find the neighbor of this face.
+   const int nghbIndex = face->elem[0] == elem ? face->elem[1] : face->elem[0];
+   if (nghbIndex < 0) { return; }
+
+   Element &nghb = elements[nghbIndex];
+   MFEM_ASSERT(nghb.ref_type == 0, "");
+
+   if (elemToRef.count(nghbIndex) > 0)
+   {
+      const int refIndex = elemToRef.at(nghbIndex);
+      const Refinement& nghb_ref = refinements[refIndex];
+
+      bool refDir[3];
+      for (int i=0; i<3; ++i)
+         refDir[i] = nghb_ref.s[i] > real_t{0};
+
+      const int localFace = FindHexFace(nghb.node, vn1, vn2, vn3, vn4);
+      const int faceDir = GetHexFaceDir(localFace);
+      const char face_ref_type = GetHexFaceRefType(refDir, localFace);
+      const bool faceAniso = face_ref_type == 1 ||
+                             face_ref_type == 2; // X or Y w.r.t. the face.
+
+      if (faceAniso)
+      {
+         // Determine whether the face is anisotropically split in the vertical
+         // direction, with respect to the vertex ordering (vn1, vn2, vn3, vn4).
+         int hexSplitOnFace = -1;
+
+         const int firstFaceDir = face_ref_type == 1 ? 0 : 1;
+
+         int cnt = 0;
+         for (int i=0; i<3; ++i)
+         {
+            if (i == faceDir) { continue; }
+
+            if (firstFaceDir == cnt)
+            {
+               MFEM_ASSERT(hexSplitOnFace == -1, "");
+               hexSplitOnFace = i;
+            }
+
+            cnt++;
+         }
+         MFEM_ASSERT(cnt == 2 && hexSplitOnFace >= 0, "");
+
+         const int edgeSplit = GetHexEdgeSplit(nghb.node, vn1, vn2);
+         if (edgeSplit != hexSplitOnFace)
+         {
+            conflicts.insert(refIndex);
+         }
+         else
+         {
+            const real_t elem_scale =
+               DirectedHexEdgeScale(elements[elem].node, ref, vn1, vn2);
+            const real_t nghb_scale =
+               DirectedHexEdgeScale(nghb.node, nghb_ref, vn1, vn2);
+            if (!SameSplitScale(elem_scale, nghb_scale))
+            {
+               conflicts.insert(refIndex);
+            }
+         }
+      }
+   }
+   // The else case is that the neighbor is not refined, so there is no need to
+   // check for conflicts.
+}
+
+void ParNCMesh::CheckRefIsoFace(const Refinement &ref, int elem,
+                                int vn1, int vn2, int vn3, int vn4,
+                                int en1, int en2, int en3, int en4,
+                                const Array<Refinement> &refinements,
+                                const std::map<int, int> &elemToRef,
+                                std::set<int> &conflicts)
+{
+   CheckRefAnisoFace(ref, elem, vn1, vn2, en2, en4, refinements, elemToRef,
+                     conflicts);
+   CheckRefAnisoFace(ref, elem, en4, en2, vn3, vn4, refinements, elemToRef,
+                     conflicts);
+   CheckRefAnisoFace(ref, elem, vn4, vn1, en1, en3, refinements, elemToRef,
+                     conflicts);
+   CheckRefAnisoFace(ref, elem, en3, en1, vn2, vn3, refinements, elemToRef,
+                     conflicts);
+}
+
+void ParNCMesh::CheckRefinement(int elem, const Refinement &ref,
+                                const Array<Refinement> &refinements,
+                                const std::map<int, int> &elemToRef,
+                                std::set<int> &conflicts)
+{
+   const char ref_type = ref.GetType();
+   const Element &el = elements[elem];
+   MFEM_ASSERT(el.geom == Geometry::CUBE && el.ref_type == 0,
+               "Element must be an unrefined hexahedron");
+
+   const int* no = el.node;
+
+   // Check the faces of this element being refined (depends on ref_type).
+   // This follows the logic of NCMesh::RefineElement().
+   if (ref_type == Refinement::X) // split along X axis
+   {
+      CheckRefAnisoFace(ref, elem, no[0], no[1], no[5], no[4], refinements,
+                        elemToRef, conflicts);
+      CheckRefAnisoFace(ref, elem, no[2], no[3], no[7], no[6], refinements,
+                        elemToRef, conflicts);
+      CheckRefAnisoFace(ref, elem, no[4], no[5], no[6], no[7], refinements,
+                        elemToRef, conflicts);
+      CheckRefAnisoFace(ref, elem, no[3], no[2], no[1], no[0], refinements,
+                        elemToRef, conflicts);
+   }
+   else if (ref_type == Refinement::Y) // split along Y axis
+   {
+      CheckRefAnisoFace(ref, elem, no[1], no[2], no[6], no[5], refinements,
+                        elemToRef, conflicts);
+      CheckRefAnisoFace(ref, elem, no[3], no[0], no[4], no[7], refinements,
+                        elemToRef, conflicts);
+      CheckRefAnisoFace(ref, elem, no[5], no[6], no[7], no[4], refinements,
+                        elemToRef, conflicts);
+      CheckRefAnisoFace(ref, elem, no[0], no[3], no[2], no[1], refinements,
+                        elemToRef, conflicts);
+   }
+   else if (ref_type == Refinement::Z) // split along Z axis
+   {
+      CheckRefAnisoFace(ref, elem, no[4], no[0], no[1], no[5], refinements,
+                        elemToRef, conflicts);
+      CheckRefAnisoFace(ref, elem, no[5], no[1], no[2], no[6], refinements,
+                        elemToRef, conflicts);
+      CheckRefAnisoFace(ref, elem, no[6], no[2], no[3], no[7], refinements,
+                        elemToRef, conflicts);
+      CheckRefAnisoFace(ref, elem, no[7], no[3], no[0], no[4], refinements,
+                        elemToRef, conflicts);
+   }
+   else if (ref_type == Refinement::XY) // XY split
+   {
+      CheckRefAnisoFace(ref, elem, no[0], no[1], no[5], no[4], refinements,
+                        elemToRef, conflicts);
+      CheckRefAnisoFace(ref, elem, no[1], no[2], no[6], no[5], refinements,
+                        elemToRef, conflicts);
+      CheckRefAnisoFace(ref, elem, no[2], no[3], no[7], no[6], refinements,
+                        elemToRef, conflicts);
+      CheckRefAnisoFace(ref, elem, no[3], no[0], no[4], no[7], refinements,
+                        elemToRef, conflicts);
+
+      const int mid01 = GetMidEdgeNode(no[0], no[1]);
+      const int mid12 = GetMidEdgeNode(no[1], no[2]);
+      const int mid23 = GetMidEdgeNode(no[2], no[3]);
+      const int mid30 = GetMidEdgeNode(no[3], no[0]);
+
+      const int mid45 = GetMidEdgeNode(no[4], no[5]);
+      const int mid56 = GetMidEdgeNode(no[5], no[6]);
+      const int mid67 = GetMidEdgeNode(no[6], no[7]);
+      const int mid74 = GetMidEdgeNode(no[7], no[4]);
+
+      CheckRefIsoFace(ref, elem, no[3], no[2], no[1], no[0], mid23, mid12, mid01,
+                      mid30, refinements, elemToRef, conflicts);
+      CheckRefIsoFace(ref, elem, no[4], no[5], no[6], no[7], mid45, mid56, mid67,
+                      mid74, refinements, elemToRef, conflicts);
+   }
+   else if (ref_type == Refinement::XZ) // XZ split
+   {
+      CheckRefAnisoFace(ref, elem, no[3], no[2], no[1], no[0], refinements,
+                        elemToRef, conflicts);
+      CheckRefAnisoFace(ref, elem, no[2], no[6], no[5], no[1], refinements,
+                        elemToRef, conflicts);
+      CheckRefAnisoFace(ref, elem, no[6], no[7], no[4], no[5], refinements,
+                        elemToRef, conflicts);
+      CheckRefAnisoFace(ref, elem, no[7], no[3], no[0], no[4], refinements,
+                        elemToRef, conflicts);
+
+      const int mid01 = GetMidEdgeNode(no[0], no[1]);
+      const int mid23 = GetMidEdgeNode(no[2], no[3]);
+      const int mid45 = GetMidEdgeNode(no[4], no[5]);
+      const int mid67 = GetMidEdgeNode(no[6], no[7]);
+
+      const int mid04 = GetMidEdgeNode(no[0], no[4]);
+      const int mid15 = GetMidEdgeNode(no[1], no[5]);
+      const int mid26 = GetMidEdgeNode(no[2], no[6]);
+      const int mid37 = GetMidEdgeNode(no[3], no[7]);
+
+      CheckRefIsoFace(ref, elem, no[0], no[1], no[5], no[4], mid01, mid15, mid45,
+                      mid04, refinements, elemToRef, conflicts);
+      CheckRefIsoFace(ref, elem, no[2], no[3], no[7], no[6], mid23, mid37, mid67,
+                      mid26, refinements, elemToRef, conflicts);
+   }
+   else if (ref_type == Refinement::YZ) // YZ split
+   {
+      const int mid12 = GetMidEdgeNode(no[1], no[2]);
+      const int mid30 = GetMidEdgeNode(no[3], no[0]);
+      const int mid56 = GetMidEdgeNode(no[5], no[6]);
+      const int mid74 = GetMidEdgeNode(no[7], no[4]);
+
+      const int mid04 = GetMidEdgeNode(no[0], no[4]);
+      const int mid15 = GetMidEdgeNode(no[1], no[5]);
+      const int mid26 = GetMidEdgeNode(no[2], no[6]);
+      const int mid37 = GetMidEdgeNode(no[3], no[7]);
+
+      CheckRefAnisoFace(ref, elem, no[4], no[0], no[1], no[5], refinements,
+                        elemToRef, conflicts);
+      CheckRefAnisoFace(ref, elem, no[0], no[3], no[2], no[1], refinements,
+                        elemToRef, conflicts);
+      CheckRefAnisoFace(ref, elem, no[3], no[7], no[6], no[2], refinements,
+                        elemToRef, conflicts);
+      CheckRefAnisoFace(ref, elem, no[7], no[4], no[5], no[6], refinements,
+                        elemToRef, conflicts);
+
+      CheckRefIsoFace(ref, elem, no[1], no[2], no[6], no[5], mid12, mid26, mid56,
+                      mid15, refinements, elemToRef, conflicts);
+      CheckRefIsoFace(ref, elem, no[3], no[0], no[4], no[7], mid30, mid04, mid74,
+                      mid37, refinements, elemToRef, conflicts);
+   }
+   else if (ref_type == Refinement::XYZ) // XYZ split
+   {
+      const int mid01 = GetMidEdgeNode(no[0], no[1]);
+      const int mid12 = GetMidEdgeNode(no[1], no[2]);
+      const int mid23 = GetMidEdgeNode(no[2], no[3]);
+      const int mid30 = GetMidEdgeNode(no[3], no[0]);
+
+      const int mid45 = GetMidEdgeNode(no[4], no[5]);
+      const int mid56 = GetMidEdgeNode(no[5], no[6]);
+      const int mid67 = GetMidEdgeNode(no[6], no[7]);
+      const int mid74 = GetMidEdgeNode(no[7], no[4]);
+
+      const int mid04 = GetMidEdgeNode(no[0], no[4]);
+      const int mid15 = GetMidEdgeNode(no[1], no[5]);
+      const int mid26 = GetMidEdgeNode(no[2], no[6]);
+      const int mid37 = GetMidEdgeNode(no[3], no[7]);
+
+      CheckRefIsoFace(ref, elem, no[3], no[2], no[1], no[0], mid23, mid12, mid01,
+                      mid30, refinements, elemToRef, conflicts);
+      CheckRefIsoFace(ref, elem, no[0], no[1], no[5], no[4], mid01, mid15, mid45,
+                      mid04, refinements, elemToRef, conflicts);
+      CheckRefIsoFace(ref, elem, no[1], no[2], no[6], no[5], mid12, mid26, mid56,
+                      mid15, refinements, elemToRef, conflicts);
+      CheckRefIsoFace(ref, elem, no[2], no[3], no[7], no[6], mid23, mid37, mid67,
+                      mid26, refinements, elemToRef, conflicts);
+      CheckRefIsoFace(ref, elem, no[3], no[0], no[4], no[7], mid30, mid04, mid74,
+                      mid37, refinements, elemToRef, conflicts);
+      CheckRefIsoFace(ref, elem, no[4], no[5], no[6], no[7], mid45, mid56, mid67,
+                      mid74, refinements, elemToRef, conflicts);
+   }
+   else
+   {
+      MFEM_ABORT("Invalid refinement type.");
+   }
+}
 
 void ParNCMesh::Refine(const Array<Refinement> &refinements)
 {
@@ -1449,14 +2154,14 @@ void ParNCMesh::Refine(const Array<Refinement> &refinements)
       return;
    }
 
-   for (int i = 0; i < refinements.Size(); i++)
+   for (int i = 0; i < refinements.Size() && Iso; i++)
    {
       const Refinement &ref = refinements[i];
-      MFEM_VERIFY(ref.ref_type == 7 || Dim < 3,
-                  "anisotropic parallel refinement not supported yet in 3D.");
+      if (ref.GetType() != Refinement::XYZ)
+      {
+         Iso = false;
+      }
    }
-   MFEM_VERIFY(Iso || Dim < 3,
-               "parallel refinement of 3D aniso meshes not supported yet.");
 
    NeighborRefinementMessage::Map send_ref;
 
@@ -1477,11 +2182,11 @@ void ParNCMesh::Refine(const Array<Refinement> &refinements)
    {
       const Refinement &ref = refinements[i];
       MFEM_ASSERT(ref.index < NElements, "");
-      int elem = leaf_elements[ref.index];
+      const int elem = leaf_elements[ref.index];
       ElementNeighborProcessors(elem, ranks);
       for (int j = 0; j < ranks.Size(); j++)
       {
-         send_ref[ranks[j]].AddRefinement(elem, ref.ref_type);
+         send_ref[ranks[j]].AddRefinement(elem, ref);
       }
    }
 
@@ -1491,8 +2196,9 @@ void ParNCMesh::Refine(const Array<Refinement> &refinements)
    // do local refinements
    for (int i = 0; i < refinements.Size(); i++)
    {
-      const Refinement &ref = refinements[i];
-      NCMesh::RefineElement(leaf_elements[ref.index], ref.ref_type);
+      Refinement ref_i = refinements[i];
+      ref_i.index = leaf_elements[refinements[i].index];
+      NCMesh::RefineElement(ref_i);
    }
 
    // receive (ghost layer) refinements from all neighbors
@@ -1508,7 +2214,9 @@ void ParNCMesh::Refine(const Array<Refinement> &refinements)
       // do the ghost refinements
       for (int i = 0; i < msg.Size(); i++)
       {
-         NCMesh::RefineElement(msg.elements[i], msg.values[i]);
+         Refinement ghost_ref(msg.elements[i], msg.values[i].ref_type);
+         ghost_ref.SetScaleForType(msg.values[i].scale);
+         NCMesh::RefineElement(ghost_ref);
       }
    }
 
@@ -1715,7 +2423,7 @@ void ParNCMesh::Derefine(const Array<int> &derefs)
       if (element_type[index] == 0)
       {
          // this coarse element will get pruned, encode who owns it now
-         index = -1 - elements[coarse[i]].rank;
+         index = FlipIndexSign(elements[coarse[i]].rank);
       }
       transforms.embeddings[i].parent = index;
    }
@@ -1984,7 +2692,8 @@ void ParNCMesh::RedistributeElements(Array<int> &new_ranks, int target_elements,
          for (int i = 0; i < rank_neighbors.Size(); i++)
          {
             int elem = rank_neighbors[i];
-            msg.AddElementRank(elem, new_ranks[elements[elem].index]);
+            const Element &el = elements[elem];
+            msg.AddElement(elem, new_ranks[el.index], el.attribute);
          }
 
          msg.Isend(rank, MyComm);
@@ -2007,7 +2716,9 @@ void ParNCMesh::RedistributeElements(Array<int> &new_ranks, int target_elements,
       {
          int ghost_index = elements[msg.elements[i]].index;
          MFEM_ASSERT(element_type[ghost_index] == 2, "");
-         new_ranks[ghost_index] = msg.values[i];
+         const ElementRankAndAttribute &value = msg.values[i];
+         new_ranks[ghost_index] = value.rank;
+         elements[msg.elements[i]].attribute = value.attribute;
       }
    }
 
@@ -2078,7 +2789,7 @@ void ParNCMesh::RedistributeElements(Array<int> &new_ranks, int target_elements,
 
                if ((element_type[el.index] & 1) || el.rank != rank)
                {
-                  msg.AddElementRank(elem, el.rank);
+                  msg.AddElement(elem, el.rank, el.attribute);
                }
                // NOTE: we skip 'ghosts' that are of the receiver's rank because
                // they are not really ghosts and would get sent multiple times,
@@ -2130,10 +2841,12 @@ void ParNCMesh::RedistributeElements(Array<int> &new_ranks, int target_elements,
 
          for (int i = 0; i < msg.Size(); i++)
          {
-            int elem_rank = msg.values[i];
-            elements[msg.elements[i]].rank = elem_rank;
+            const ElementRankAndAttribute &value = msg.values[i];
+            Element &el = elements[msg.elements[i]];
+            el.rank = value.rank;
+            el.attribute = value.attribute;
 
-            if (elem_rank == MyRank) { received_elements++; }
+            if (value.rank == MyRank) { received_elements++; }
          }
 
          // save the ranks we received from, for later use in RecvRebalanceDofs
@@ -2169,7 +2882,10 @@ void ParNCMesh::RedistributeElements(Array<int> &new_ranks, int target_elements,
 
             for (int i = 0; i < msg.Size(); i++)
             {
-               elements[msg.elements[i]].rank = msg.values[i];
+               const ElementRankAndAttribute &value = msg.values[i];
+               Element &el = elements[msg.elements[i]];
+               el.rank = value.rank;
+               el.attribute = value.attribute;
             }
 
             // save the ranks we received from, for later use in RecvRebalanceDofs
@@ -2232,7 +2948,7 @@ void ParNCMesh::SendRebalanceDofs(int old_ndofs,
    {
       RebalanceDofMessage &msg = it->second;
       msg.dofs.clear();
-      int ne = msg.elem_ids.size();
+      int ne = static_cast<int>(msg.elem_ids.size());
       if (ne)
       {
          msg.dofs.reserve(old_element_dofs.RowSize(msg.elem_ids[0]) * ne * vdim);
@@ -2262,8 +2978,8 @@ void ParNCMesh::RecvRebalanceDofs(Array<int> &elements, Array<long> &dofs)
    for (it = recv_rebalance_dofs.begin(); it != recv_rebalance_dofs.end(); ++it)
    {
       RebalanceDofMessage &msg = it->second;
-      ne += msg.elem_ids.size();
-      nd += msg.dofs.size();
+      ne += static_cast<int>(msg.elem_ids.size());
+      nd += static_cast<int>(msg.dofs.size());
    }
 
    elements.SetSize(ne);
@@ -2481,7 +3197,7 @@ void ParNCMesh::AdjustMeshIds(Array<MeshId> ids[], int rank)
    if (!shared_edges.masters.Size() &&
        !shared_faces.masters.Size()) { return; }
 
-   Array<bool> contains_rank(groups.size());
+   Array<bool> contains_rank(static_cast<int>(groups.size()));
    for (unsigned i = 0; i < groups.size(); i++)
    {
       contains_rank[i] = GroupContains(i, rank);
@@ -2796,7 +3512,7 @@ void ParNCMesh::ElementValueMessage<ValueType, RefTypes, Tag>::Encode(int)
    std::ostringstream ostream;
 
    Array<int> tmp_elements;
-   tmp_elements.MakeRef(elements.data(), elements.size());
+   tmp_elements.MakeRef(elements.data(), static_cast<int>(elements.size()));
 
    ElementSet eset(pncmesh, RefTypes);
    eset.Encode(tmp_elements);
@@ -2813,7 +3529,7 @@ void ParNCMesh::ElementValueMessage<ValueType, RefTypes, Tag>::Encode(int)
       element_index[decoded[i]] = i;
    }
 
-   write<int>(ostream, values.size());
+   write<int>(ostream, static_cast<int>(values.size()));
    MFEM_ASSERT(elements.size() == values.size(), "");
 
    for (unsigned i = 0; i < values.size(); i++)
@@ -2871,7 +3587,7 @@ void ParNCMesh::RebalanceDofMessage::SetElements(const Array<int> &elems,
 
 static void write_dofs(std::ostream &os, const std::vector<int> &dofs)
 {
-   write<int>(os, dofs.size());
+   write<int>(os, static_cast<int>(dofs.size()));
    // TODO: we should compress the ints, mostly they are contiguous ranges
    os.write((const char*) dofs.data(), dofs.size() * sizeof(int));
 }
@@ -3050,6 +3766,79 @@ int ParNCMesh::PrintMemoryDetail(bool with_base) const
              << sizeof(ParNCMesh) - sizeof(NCMesh) << " ParNCMesh" << std::endl;
 
    return leaf_elements.Size();
+}
+
+void ParNCMesh::GetGhostElements(Array<int> & gelem)
+{
+   gelem.SetSize(NGhostElements);
+
+   for (int g=0; g<NGhostElements; ++g)
+   {
+      // This is an index in NCMesh::elements, an array of all elements, cf.
+      // NCMesh::OnMeshUpdated.
+      gelem[g] = leaf_elements[NElements + g];
+   }
+}
+
+// Note that this function is modeled after ParNCMesh::Refine().
+void ParNCMesh::CommunicateGhostData(
+   const Array<VarOrderElemInfo> & sendData, Array<VarOrderElemInfo> & recvData)
+{
+   recvData.SetSize(0);
+
+   if (NRanks == 1) { return; }
+
+   NeighborPRefinementMessage::Map send_ref;
+
+   // create refinement messages to all neighbors (NOTE: some may be empty)
+   Array<int> neighbors;
+   NeighborProcessors(neighbors);
+   for (int i = 0; i < neighbors.Size(); i++)
+   {
+      send_ref[neighbors[i]].SetNCMesh(this);
+   }
+
+   // populate messages: all refinements that occur next to the processor
+   // boundary need to be sent to the adjoining neighbors so they can keep
+   // their ghost layer up to date
+   Array<int> ranks;
+   ranks.Reserve(64);
+   for (int i = 0; i < sendData.Size(); i++)
+   {
+      MFEM_ASSERT(sendData[i].element < (unsigned int) NElements, "");
+      const int elem = leaf_elements[sendData[i].element];
+      ElementNeighborProcessors(elem, ranks);
+      for (int j = 0; j < ranks.Size(); j++)
+      {
+         send_ref[ranks[j]].AddRefinement(elem, sendData[i].order);
+      }
+   }
+
+   // send the messages (overlap with local refinements)
+   NeighborPRefinementMessage::IsendAll(send_ref, MyComm);
+
+   // receive (ghost layer) refinements from all neighbors
+   for (int j = 0; j < neighbors.Size(); j++)
+   {
+      int rank, size;
+      NeighborPRefinementMessage::Probe(rank, size, MyComm);
+
+      NeighborPRefinementMessage msg;
+      msg.SetNCMesh(this);
+      msg.Recv(rank, size, MyComm);
+
+      // Get the ghost refinement data
+      const int os = recvData.Size();
+      recvData.SetSize(os + msg.Size());
+      for (int i = 0; i < msg.Size(); i++)
+      {
+         recvData[os + i].element = msg.elements[i];
+         recvData[os + i].order = msg.values[i];
+      }
+   }
+
+   // make sure we can delete the send buffers
+   NeighborPRefinementMessage::WaitAllSent(send_ref);
 }
 
 } // namespace mfem

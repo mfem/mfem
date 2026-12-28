@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2024, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -26,7 +26,7 @@ class DenseMatrix : public Matrix
    friend class DenseMatrixInverse;
 
 private:
-   Memory<real_t> data;
+   Array<real_t> data;
 
    void Eigensystem(Vector &ev, DenseMatrix *evect = NULL);
 
@@ -39,9 +39,6 @@ public:
    /** Default constructor for DenseMatrix.
        Sets data = NULL and height = width = 0. */
    DenseMatrix();
-
-   /// Copy constructor
-   DenseMatrix(const DenseMatrix &);
 
    /// Creates square matrix of size s.
    explicit DenseMatrix(int s);
@@ -58,6 +55,18 @@ public:
    DenseMatrix(real_t *d, int h, int w)
       : Matrix(h, w) { UseExternalData(d, h, w); }
 
+   /// Copy constructor (deep copy).
+   DenseMatrix(const DenseMatrix &) = default;
+
+   /// Move constructor.
+   DenseMatrix(DenseMatrix &&) = default;
+
+   /// Copy assignment (deep copy).
+   DenseMatrix &operator=(const DenseMatrix &) = default;
+
+   /// Move assignment.
+   DenseMatrix &operator=(DenseMatrix &&) = default;
+
    /// Create a dense matrix using a braced initializer list
    /// The inner lists correspond to rows of the matrix
    template <int M, int N, typename T = real_t>
@@ -73,13 +82,21 @@ public:
       }
    }
 
+   /// Make the DenseMatrix to reference the given sub-Memory of @a base.
+   /** The DenseMatrix does not assume ownership of the data array, i.e. it will
+       not delete the @a base Memory. */
+   void MakeRef(Memory<real_t> &base, int offset, int h, int w)
+   {
+      data.MakeRef(base, offset, h*w);
+      height = h; width = w;
+   }
+
    /// Change the data array and the size of the DenseMatrix.
    /** The DenseMatrix does not assume ownership of the data array, i.e. it will
-       not delete the data array @a d. This method should not be used with
-       DenseMatrix that owns its current data array. */
+       not delete the data array @a d. */
    void UseExternalData(real_t *d, int h, int w)
    {
-      data.Wrap(d, h*w, false);
+      data.MakeRef(d, h*w);
       height = h; width = w;
    }
 
@@ -88,18 +105,21 @@ public:
        not delete the new array @a d. This method will delete the current data
        array, if owned. */
    void Reset(real_t *d, int h, int w)
-   { if (OwnsData()) { data.Delete(); } UseExternalData(d, h, w); }
+   { UseExternalData(d, h, w); }
 
    /** Clear the data array and the dimensions of the DenseMatrix. This method
        should not be used with DenseMatrix that owns its current data array. */
-   void ClearExternalData() { data.Reset(); height = width = 0; }
+   void ClearExternalData() { data.LoseData(); height = width = 0; }
 
    /// Delete the matrix data array (if owned) and reset the matrix state.
    void Clear()
-   { if (OwnsData()) { data.Delete(); } ClearExternalData(); }
+   { data.DeleteAll(); height = width = 0; }
 
    /// For backward compatibility define Size to be synonym of Width()
    int Size() const { return Width(); }
+
+   /// Total size = width*height
+   int TotalSize() const { return width*height; }
 
    /// Change the size of the DenseMatrix to s x s.
    void SetSize(int s) { SetSize(s, s); }
@@ -107,18 +127,19 @@ public:
    /// Change the size of the DenseMatrix to h x w.
    void SetSize(int h, int w);
 
-   /// Returns the matrix data array.
+   /// Returns the matrix data array. Warning: this method casts away constness.
    inline real_t *Data() const
    { return const_cast<real_t*>((const real_t*)data);}
 
-   /// Returns the matrix data array.
+   /// Returns the matrix data array. Warning: this method casts away constness.
    inline real_t *GetData() const { return Data(); }
 
-   Memory<real_t> &GetMemory() { return data; }
-   const Memory<real_t> &GetMemory() const { return data; }
+   Memory<real_t> &GetMemory() { return data.GetMemory(); }
+
+   const Memory<real_t> &GetMemory() const { return data.GetMemory(); }
 
    /// Return the DenseMatrix data (host pointer) ownership flag.
-   inline bool OwnsData() const { return data.OwnsHostPtr(); }
+   inline bool OwnsData() const { return data.OwnsData(); }
 
    /// Returns reference to a_{ij}.
    inline real_t &operator()(int i, int j);
@@ -133,10 +154,10 @@ public:
    real_t Trace() const;
 
    /// Returns reference to a_{ij}.
-   virtual real_t &Elem(int i, int j);
+   real_t &Elem(int i, int j) override;
 
    /// Returns constant reference to a_{ij}.
-   virtual const real_t &Elem(int i, int j) const;
+   const real_t &Elem(int i, int j) const override;
 
    /// Matrix vector multiplication.
    void Mult(const real_t *x, real_t *y) const;
@@ -148,7 +169,10 @@ public:
    void Mult(const Vector &x, real_t *y) const;
 
    /// Matrix vector multiplication.
-   virtual void Mult(const Vector &x, Vector &y) const;
+   void Mult(const Vector &x, Vector &y) const override;
+
+   /// Absolute-value matrix vector multiplication.
+   void AbsMult(const Vector &x, Vector &y) const override;
 
    /// Multiply a vector with the transpose matrix.
    void MultTranspose(const real_t *x, real_t *y) const;
@@ -160,17 +184,20 @@ public:
    void MultTranspose(const Vector &x, real_t *y) const;
 
    /// Multiply a vector with the transpose matrix.
-   virtual void MultTranspose(const Vector &x, Vector &y) const;
+   void MultTranspose(const Vector &x, Vector &y) const override;
+
+   /// Multiply a vector with the absolute-value transpose matrix.
+   void AbsMultTranspose(const Vector &x, Vector &y) const override;
 
    using Operator::Mult;
    using Operator::MultTranspose;
 
    /// y += a * A.x
-   virtual void AddMult(const Vector &x, Vector &y, const real_t a = 1.0) const;
+   void AddMult(const Vector &x, Vector &y, const real_t a = 1.0) const override;
 
    /// y += a * A^t x
-   virtual void AddMultTranspose(const Vector &x, Vector &y,
-                                 const real_t a = 1.0) const;
+   void AddMultTranspose(const Vector &x, Vector &y,
+                         const real_t a = 1.0) const override;
 
    /// y += a * A.x
    void AddMult_a(real_t a, const Vector &x, Vector &y) const;
@@ -199,13 +226,17 @@ public:
    { return InnerProduct(x.GetData(), y.GetData()); }
 
    /// Returns a pointer to the inverse matrix.
-   virtual MatrixInverse *Inverse() const;
+   MatrixInverse *Inverse() const override;
 
    /// Replaces the current matrix with its inverse
    void Invert();
 
    /// Replaces the current matrix with its square root inverse
    void SquareRootInverse();
+
+   /// Replaces the current matrix with its exponential
+   /// (currently only supports 2x2 matrices)
+   void Exponential();
 
    /// Calculates the determinant of the matrix
    /// (optimized for 2x2, 3x3, and 4x4 matrices)
@@ -235,9 +266,6 @@ public:
 
    /// Copy the matrix entries from the given array
    DenseMatrix &operator=(const real_t *d);
-
-   /// Sets the matrix size and elements equal to those of m
-   DenseMatrix &operator=(const DenseMatrix &m);
 
    DenseMatrix &operator+=(const real_t *m);
    DenseMatrix &operator+=(const DenseMatrix &m);
@@ -327,8 +355,13 @@ public:
    /// Returns the diagonal of the matrix
    void GetDiag(Vector &d) const;
    /// Returns the l1 norm of the rows of the matrix v_i = sum_j |a_ij|
-   void Getl1Diag(Vector &l) const;
-   /// Compute the row sums of the DenseMatrix
+   /// @deprecated Use GetRowl1() instead.
+   MFEM_DEPRECATED void Getl1Diag(Vector &l) const;
+   /// Returns the l1 norm of the rows of the matrix v_i = sum_j |a_ij|
+   void GetRowl1(Vector &l) const;
+   /// Returns the l2norm of the rows of the DenseMatrix
+   void GetRowl2(Vector &l) const;
+   /// Returns the row sums of the DenseMatrix
    void GetRowSums(Vector &l) const;
 
    /// Creates n x n diagonal matrix with diagonal elements c
@@ -442,7 +475,13 @@ public:
    void GetFromVector(int offset, const Vector &v);
    /** If (dofs[i] < 0 and dofs[j] >= 0) or (dofs[i] >= 0 and dofs[j] < 0)
        then (*this)(i,j) = -(*this)(i,j).  */
-   void AdjustDofDirection(Array<int> &dofs);
+   void AdjustDofDirection(const Array<int> &dofs);
+
+   /** If (row_dofs[i] < 0) xor (col_dofs[j] < 0) then
+    (*this)(i,j) = -(*this)(i,j). This method also converts
+    row_dofs/col_dofs to unsigned indices (d -> -d-1). */
+   void AdjustDofDirection(Array<int> &row_dofs,
+                           Array<int> &col_dofs);
 
    /// Replace small entries, abs(a_ij) <= eps, with zero.
    void Threshold(real_t eps);
@@ -452,8 +491,9 @@ public:
    int CheckFinite() const { return mfem::CheckFinite(HostRead(), height*width); }
 
    /// Prints matrix to stream out.
-   virtual void Print(std::ostream &out = mfem::out, int width_ = 4) const;
-   virtual void PrintMatlab(std::ostream &out = mfem::out) const;
+   void Print(std::ostream &out = mfem::out, int width_ = 4) const override;
+   void PrintMatlab(std::ostream &out = mfem::out) const override;
+   virtual void PrintMathematica(std::ostream &out = mfem::out) const;
    /// Prints the transpose matrix to stream out.
    virtual void PrintT(std::ostream &out = mfem::out, int width_ = 4) const;
 
@@ -463,33 +503,24 @@ public:
    std::size_t MemoryUsage() const { return data.Capacity() * sizeof(real_t); }
 
    /// Shortcut for mfem::Read( GetMemory(), TotalSize(), on_dev).
-   const real_t *Read(bool on_dev = true) const
-   { return mfem::Read(data, Height()*Width(), on_dev); }
+   const real_t *Read(bool on_dev = true) const { return data.Read(on_dev); }
 
    /// Shortcut for mfem::Read(GetMemory(), TotalSize(), false).
-   const real_t *HostRead() const
-   { return mfem::Read(data, Height()*Width(), false); }
+   const real_t *HostRead() const { return data.HostRead(); }
 
    /// Shortcut for mfem::Write(GetMemory(), TotalSize(), on_dev).
-   real_t *Write(bool on_dev = true)
-   { return mfem::Write(data, Height()*Width(), on_dev); }
+   real_t *Write(bool on_dev = true) { return data.Write(on_dev); }
 
    /// Shortcut for mfem::Write(GetMemory(), TotalSize(), false).
-   real_t *HostWrite()
-   { return mfem::Write(data, Height()*Width(), false); }
+   real_t *HostWrite() { return data.HostWrite(); }
 
    /// Shortcut for mfem::ReadWrite(GetMemory(), TotalSize(), on_dev).
-   real_t *ReadWrite(bool on_dev = true)
-   { return mfem::ReadWrite(data, Height()*Width(), on_dev); }
+   real_t *ReadWrite(bool on_dev = true) { return data.ReadWrite(on_dev); }
 
    /// Shortcut for mfem::ReadWrite(GetMemory(), TotalSize(), false).
-   real_t *HostReadWrite()
-   { return mfem::ReadWrite(data, Height()*Width(), false); }
+   real_t *HostReadWrite() { return data.HostReadWrite(); }
 
    void Swap(DenseMatrix &other);
-
-   /// Destroys dense matrix.
-   virtual ~DenseMatrix();
 };
 
 /// C = A + alpha*B
@@ -580,6 +611,13 @@ void AddMult_a_ABt(real_t a, const DenseMatrix &A, const DenseMatrix &B,
 /// Multiply the transpose of a matrix A with a matrix B:   At*B
 void MultAtB(const DenseMatrix &A, const DenseMatrix &B, DenseMatrix &AtB);
 
+/// AtB += A^t * B
+void AddMultAtB(const DenseMatrix &A, const DenseMatrix &B, DenseMatrix &AtB);
+
+/// AtB += a * A^t * B
+void AddMult_a_AtB(real_t a, const DenseMatrix &A, const DenseMatrix &B,
+                   DenseMatrix &AtB);
+
 /// AAt += a * A * A^t
 void AddMult_a_AAt(real_t a, const DenseMatrix &A, DenseMatrix &AAt);
 
@@ -657,11 +695,7 @@ class LUFactors : public Factors
 {
 public:
    int *ipiv;
-#ifdef MFEM_USE_LAPACK
-   static const int ipiv_base = 1;
-#else
-   static const int ipiv_base = 0;
-#endif
+   static constexpr int ipiv_base = 1;
 
    /** With this constructor, the (public) data and ipiv members should be set
        explicitly before calling class methods. */
@@ -681,11 +715,11 @@ public:
     *
     * @return status set to true if successful, otherwise, false.
     */
-   virtual bool Factor(int m, real_t TOL = 0.0);
+   bool Factor(int m, real_t TOL = 0.0) override;
 
    /** Assuming L.U = P.A factored data of size (m x m), compute |A|
        from the diagonal values of U and the permutation information. */
-   virtual real_t Det(int m) const;
+   real_t Det(int m) const override;
 
    /** Assuming L.U = P.A factored data of size (m x m), compute X <- A X,
        for a matrix X of size (m x n). */
@@ -701,14 +735,14 @@ public:
 
    /** Assuming L.U = P.A factored data of size (m x m), compute X <- A^{-1} X,
        for a matrix X of size (m x n). */
-   virtual void Solve(int m, int n, real_t *X) const;
+   void Solve(int m, int n, real_t *X) const override;
 
    /** Assuming L.U = P.A factored data of size (m x m), compute X <- X A^{-1},
        for a matrix X of size (n x m). */
    void RightSolve(int m, int n, real_t *X) const;
 
    /// Assuming L.U = P.A factored data of size (m x m), compute X <- A^{-1}.
-   virtual void GetInverseMatrix(int m, real_t *X) const;
+   void GetInverseMatrix(int m, real_t *X) const override;
 
    /** Given an (n x m) matrix A21, compute X2 <- X2 - A21 X1, for matrices X1,
        and X2 of size (m x r) and (n x r), respectively. */
@@ -780,11 +814,11 @@ public:
     *
     * @return status set to true if successful, otherwise, false.
     */
-   virtual bool Factor(int m, real_t TOL = 0.0);
+   bool Factor(int m, real_t TOL = 0.0) override;
 
    /** Assuming LL^t = A factored data of size (m x m), compute |A|
        from the diagonal values of L */
-   virtual real_t Det(int m) const;
+   real_t Det(int m) const override;
 
    /** Assuming L.L^t = A factored data of size (m x m), compute X <- L X,
        for a matrix X of size (m x n). */
@@ -804,14 +838,14 @@ public:
 
    /** Assuming L.L^t = A factored data of size (m x m), compute X <- A^{-1} X,
        for a matrix X of size (m x n). */
-   virtual void Solve(int m, int n, real_t *X) const;
+   void Solve(int m, int n, real_t *X) const override;
 
    /** Assuming L.L^t = A factored data of size (m x m), compute X <- X A^{-1},
        for a matrix X of size (n x m). */
    void RightSolve(int m, int n, real_t *X) const;
 
    /// Assuming L.L^t = A factored data of size (m x m), compute X <- A^{-1}.
-   virtual void GetInverseMatrix(int m, real_t *X) const;
+   void GetInverseMatrix(int m, real_t *X) const override;
 
 };
 
@@ -848,13 +882,13 @@ public:
    /// Factor a new DenseMatrix of the same size
    void Factor(const DenseMatrix &mat);
 
-   virtual void SetOperator(const Operator &op);
+   void SetOperator(const Operator &op) override;
 
    /// Matrix vector multiplication with the inverse of dense matrix.
    void Mult(const real_t *x, real_t *y) const;
 
    /// Matrix vector multiplication with the inverse of dense matrix.
-   virtual void Mult(const Vector &x, Vector &y) const;
+   void Mult(const Vector &x, Vector &y) const override;
 
    /// Multiply the inverse matrix by another matrix: X = A^{-1} B.
    void Mult(const DenseMatrix &B, DenseMatrix &X) const;
@@ -965,7 +999,7 @@ public:
     @brief Constructor for the DenseMatrixSVD
 
     Constructor for the DenseMatrixSVD with LAPACK. The parameters for the left
-    and right singular vectors can be choosen according to the parameters for
+    and right singular vectors can be chosen according to the parameters for
     the LAPACK DGESVD.
 
     @param [in] M matrix to set the size to n=M.Height(), m=M.Width()
@@ -983,7 +1017,7 @@ public:
 
     Constructor for the DenseMatrixSVD with LAPACK. The parameters for the left
     and right singular
-    vectors can be choosen according to the parameters for the LAPACK DGESVD.
+    vectors can be chosen according to the parameters for the LAPACK DGESVD.
 
     @param [in] h height of the matrix
     @param [in] w width of the matrix
@@ -1000,7 +1034,7 @@ public:
     @brief Constructor for the DenseMatrixSVD
 
     Constructor for the DenseMatrixSVD with LAPACK. The parameters for the left
-    and right singular vectors can be choosen according to the parameters for
+    and right singular vectors can be chosen according to the parameters for
     the LAPACK DGESVD.
 
     @param [in] M matrix to set the size to n=M.Height(), m=M.Width()
@@ -1025,7 +1059,7 @@ public:
     @brief Constructor for the DenseMatrixSVD
 
     Constructor for the DenseMatrixSVD with LAPACK. The parameters for the left
-    and right singular vectors can be choosen according to the
+    and right singular vectors can be chosen according to the
     parameters for the LAPACK DGESVD.
 
     @param [in] h height of the matrix
@@ -1097,89 +1131,125 @@ class DenseTensor
 {
 private:
    mutable DenseMatrix Mk;
-   Memory<real_t> tdata;
-   int nk;
+   Array<real_t> tdata;
+   int ni, nj, nk;
 
 public:
-   DenseTensor()
+   DenseTensor() : ni(0), nj(0), nk(0) { }
+
+   DenseTensor(const DenseTensor &other)
+      : tdata(other.tdata), ni(other.ni), nj(other.nj), nk(other.nk) { }
+
+   DenseTensor(DenseTensor &&other)
+      : tdata(std::move(other.tdata)), ni(other.ni), nj(other.nj), nk(other.nk)
    {
-      nk = 0;
+      // Reset other; other.tdata is reset in Array<T> move constructror.
+      other.Mk.ClearExternalData();
+      other.ni = other.nj = other.nk = 0;
    }
 
-   DenseTensor(int i, int j, int k)
-      : Mk(NULL, i, j)
-   {
-      nk = k;
-      tdata.New(i*j*k);
-   }
+   DenseTensor(int i, int j, int k) : tdata(i*j*k), ni(i), nj(j), nk(k) { }
 
    DenseTensor(real_t *d, int i, int j, int k)
-      : Mk(NULL, i, j)
-   {
-      nk = k;
-      tdata.Wrap(d, i*j*k, false);
-   }
+      : tdata(d, i*j*k), ni(i), nj(j), nk(k) { }
 
    DenseTensor(int i, int j, int k, MemoryType mt)
-      : Mk(NULL, i, j)
+      : tdata(i*j*k, mt), ni(i), nj(j), nk(k) { }
+
+   DenseTensor &operator=(const DenseTensor &other)
    {
-      nk = k;
-      tdata.New(i*j*k, mt);
+      if (this == &other) { return *this; }
+      Mk.ClearExternalData();
+      tdata = other.tdata;
+      ni = other.ni;
+      nj = other.nj;
+      nk = other.nk;
+      return *this;
    }
 
-   /// Copy constructor: deep copy
-   DenseTensor(const DenseTensor &other)
-      : Mk(NULL, other.Mk.height, other.Mk.width), nk(other.nk)
+   DenseTensor &operator=(DenseTensor &&other)
    {
-      const int size = Mk.Height()*Mk.Width()*nk;
-      if (size > 0)
-      {
-         tdata.New(size, other.tdata.GetMemoryType());
-         tdata.CopyFrom(other.tdata, size);
-      }
+      if (this == &other) { return *this; }
+      Mk.ClearExternalData();
+      tdata = std::move(other.tdata);
+      ni = other.ni;
+      nj = other.nj;
+      nk = other.nk;
+
+      // Reset other; other.tdata is reset in Array<T> move assignment.
+      other.Mk.ClearExternalData();
+      other.ni = other.nj = other.nk = 0;
+
+      return *this;
    }
 
-   int SizeI() const { return Mk.Height(); }
-   int SizeJ() const { return Mk.Width(); }
+   int SizeI() const { return ni; }
+   int SizeJ() const { return nj; }
    int SizeK() const { return nk; }
 
    int TotalSize() const { return SizeI()*SizeJ()*SizeK(); }
 
    void SetSize(int i, int j, int k, MemoryType mt_ = MemoryType::PRESERVE)
    {
-      const MemoryType mt = mt_ == MemoryType::PRESERVE ? tdata.GetMemoryType() : mt_;
-      tdata.Delete();
-      Mk.UseExternalData(NULL, i, j);
+      const MemoryType mt = mt_ == MemoryType::PRESERVE ?
+                            tdata.GetMemory().GetMemoryType() : mt_;
+      ni = i;
+      nj = j;
       nk = k;
-      tdata.New(i*j*k, mt);
+      Mk.ClearExternalData();
+      tdata.SetSize(i*j*k, mt);
    }
 
    void UseExternalData(real_t *ext_data, int i, int j, int k)
    {
-      tdata.Delete();
-      Mk.UseExternalData(NULL, i, j);
+      ni = i;
+      nj = j;
       nk = k;
-      tdata.Wrap(ext_data, i*j*k, false);
+      Mk.ClearExternalData();
+      tdata.MakeRef(ext_data, i*j*k);
+   }
+
+   /// @brief Reset the DenseTensor to use the given external Memory @a mem and
+   /// dimensions @a i, @a j, and @a k.
+   ///
+   /// If @a own_mem is false, the DenseTensor will not own any of the pointers
+   /// of @a mem.
+   ///
+   /// Note that when @a own_mem is true, the @a mem object can be destroyed
+   /// immediately by the caller but `mem.Delete()` should NOT be called since
+   /// the DenseTensor object takes ownership of all pointers owned by @a mem.
+   void NewMemoryAndSize(const Memory<real_t> &mem, int i, int j, int k,
+                         bool own_mem)
+   {
+      ni = i;
+      nj = j;
+      nk = k;
+      Mk.ClearExternalData();
+      tdata.NewMemoryAndSize(mem, i*j*k, own_mem);
    }
 
    /// Sets the tensor elements equal to constant c
    DenseTensor &operator=(real_t c);
 
-   /// Copy assignment operator (performs a deep copy)
-   DenseTensor &operator=(const DenseTensor &other);
-
    DenseMatrix &operator()(int k)
    {
-      MFEM_ASSERT_INDEX_IN_RANGE(k, 0, SizeK());
-      Mk.data = Memory<real_t>(GetData(k), SizeI()*SizeJ(), false);
-      return Mk;
+      return operator()(k, Mk);
    }
    const DenseMatrix &operator()(int k) const
    {
+      return operator()(k, Mk);
+   }
+   DenseMatrix &operator()(int k, DenseMatrix& buff)
+   {
       MFEM_ASSERT_INDEX_IN_RANGE(k, 0, SizeK());
-      Mk.data = Memory<real_t>(const_cast<real_t*>(GetData(k)), SizeI()*SizeJ(),
-                               false);
-      return Mk;
+      buff.UseExternalData(GetData(k), SizeI(), SizeJ());
+      return buff;
+   }
+   const DenseMatrix &operator()(int k, DenseMatrix& buff) const
+   {
+      MFEM_ASSERT_INDEX_IN_RANGE(k, 0, SizeK());
+      buff.UseExternalData(const_cast<real_t*>(GetData(k)), SizeI(), SizeJ());
+      return buff;
    }
 
    real_t &operator()(int i, int j, int k)
@@ -1201,21 +1271,21 @@ public:
    real_t *GetData(int k)
    {
       MFEM_ASSERT_INDEX_IN_RANGE(k, 0, SizeK());
-      return tdata+k*Mk.Height()*Mk.Width();
+      return tdata.GetMemory()+k*ni*nj;
    }
 
    const real_t *GetData(int k) const
    {
       MFEM_ASSERT_INDEX_IN_RANGE(k, 0, SizeK());
-      return tdata+k*Mk.Height()*Mk.Width();
+      return tdata.GetMemory()+k*ni*nj;
    }
 
-   real_t *Data() { return tdata; }
+   real_t *Data() { return tdata.GetData(); }
 
-   const real_t *Data() const { return tdata; }
+   const real_t *Data() const { return tdata.GetData(); }
 
-   Memory<real_t> &GetMemory() { return tdata; }
-   const Memory<real_t> &GetMemory() const { return tdata; }
+   Memory<real_t> &GetMemory() { return tdata.GetMemory(); }
+   const Memory<real_t> &GetMemory() const { return tdata.GetMemory(); }
 
    /** Matrix-vector product from unassembled element matrices, assuming both
        'x' and 'y' use the same elem_dof table. */
@@ -1224,43 +1294,497 @@ public:
    void Clear()
    { UseExternalData(NULL, 0, 0, 0); }
 
-   std::size_t MemoryUsage() const { return nk*Mk.MemoryUsage(); }
+   std::size_t MemoryUsage() const { return tdata.MemoryUsage(); }
 
    /// Shortcut for mfem::Read( GetMemory(), TotalSize(), on_dev).
-   const real_t *Read(bool on_dev = true) const
-   { return mfem::Read(tdata, Mk.Height()*Mk.Width()*nk, on_dev); }
+   const real_t *Read(bool on_dev = true) const { return tdata.Read(on_dev); }
 
    /// Shortcut for mfem::Read(GetMemory(), TotalSize(), false).
-   const real_t *HostRead() const
-   { return mfem::Read(tdata, Mk.Height()*Mk.Width()*nk, false); }
+   const real_t *HostRead() const { return tdata.HostRead(); }
 
    /// Shortcut for mfem::Write(GetMemory(), TotalSize(), on_dev).
-   real_t *Write(bool on_dev = true)
-   { return mfem::Write(tdata, Mk.Height()*Mk.Width()*nk, on_dev); }
+   real_t *Write(bool on_dev = true) { return tdata.Write(on_dev); }
 
    /// Shortcut for mfem::Write(GetMemory(), TotalSize(), false).
-   real_t *HostWrite()
-   { return mfem::Write(tdata, Mk.Height()*Mk.Width()*nk, false); }
+   real_t *HostWrite() { return tdata.HostWrite(); }
 
    /// Shortcut for mfem::ReadWrite(GetMemory(), TotalSize(), on_dev).
-   real_t *ReadWrite(bool on_dev = true)
-   { return mfem::ReadWrite(tdata, Mk.Height()*Mk.Width()*nk, on_dev); }
+   real_t *ReadWrite(bool on_dev = true) { return tdata.ReadWrite(on_dev); }
 
    /// Shortcut for mfem::ReadWrite(GetMemory(), TotalSize(), false).
-   real_t *HostReadWrite()
-   { return mfem::ReadWrite(tdata, Mk.Height()*Mk.Width()*nk, false); }
+   real_t *HostReadWrite() { return tdata.HostReadWrite(); }
 
    void Swap(DenseTensor &t)
    {
-      mfem::Swap(tdata, t.tdata);
-      mfem::Swap(nk, t.nk);
-      Mk.Swap(t.Mk);
+      mfem::Swap(*this, t);
    }
-
-   ~DenseTensor() { tdata.Delete(); }
 };
 
-/** @brief Compute the LU factorization of a batch of matrices
+/** @brief A contiguous stack of dense matrices with layer-specific dimensions.
+
+    Layer @a k has SizeI(k) rows and SizeJ(k) columns. Its entries are stored
+    in column-major order, and all layers occupy one contiguous data buffer.
+    The dimension arrays supplied to constructors and sizing methods are copied.
+    For an API accepting @a ik, @a jk, and @a k, both dimension arrays must
+    have exactly @a k entries.
+
+    Matrix views and raw data pointers obtained from this object do not own the
+    stack data. Reacquire views after resizing or assignment: dimensions can
+    change even when the backing buffer is reused. A raw pointer remains valid
+    only while the stack still uses the same allocation. */
+class DenseMatrixStack
+{
+private:
+   mutable DenseMatrix Mk;
+   Array<real_t> tdata;
+   int tsize;
+   Array<int> off, ni, nj;
+   int nk;
+
+   void InitOffset();
+
+public:
+   /// Construct an empty stack with no owned or referenced data.
+   DenseMatrixStack() : tsize(0), nk(0) { }
+
+   /** @brief Construct an owning stack with @a k layers.
+
+       Layer @a l has @a ik[l] rows and @a jk[l] columns. The dimensions are
+       copied and storage for all entries is allocated by the stack. */
+   DenseMatrixStack(const Array<int>& ik, const Array<int>& jk, int k)
+      : ni(ik), nj(jk), nk(k)
+   {
+      MFEM_ASSERT(ik.Size() == k, "incompatible Array size");
+      MFEM_ASSERT(jk.Size() == k, "incompatible Array size");
+
+      InitOffset();
+      tsize = (k > 0) ? off[nk - 1] + ni[nk - 1] * nj[nk - 1] : 0;
+      tdata.SetSize(tsize);
+   }
+
+   /** @brief Construct a non-owning stack that views external host data.
+
+       The caller retains ownership of @a d and must keep a buffer containing
+       TotalSize() entries alive while the stack references it, including after
+       a resize that retains the buffer. The data are interpreted as
+       contiguous column-major layers with dimensions @a ik[l] by @a jk[l]. */
+   DenseMatrixStack(real_t *d, const Array<int>& ik, const Array<int>& jk,
+                    int k)
+      : ni(ik), nj(jk), nk(k)
+   {
+      MFEM_ASSERT(ik.Size() == k, "incompatible Array size");
+      MFEM_ASSERT(jk.Size() == k, "incompatible Array size");
+
+      InitOffset();
+      tsize = (k > 0) ? off[nk - 1] + ni[nk - 1] * nj[nk - 1] : 0;
+      tdata.MakeRef(d, tsize, false);
+   }
+
+   /** @brief Construct an owning stack with storage of memory type @a mt.
+
+       Layer @a l has @a ik[l] rows and @a jk[l] columns. */
+   DenseMatrixStack(const Array<int>& ik, const Array<int>& jk, int k,
+                    MemoryType mt)
+      : ni(ik), nj(jk), nk(k)
+   {
+      MFEM_ASSERT(ik.Size() == k, "incompatible Array size");
+      MFEM_ASSERT(jk.Size() == k, "incompatible Array size");
+
+      InitOffset();
+      tsize = (k > 0) ? off[nk - 1] + ni[nk - 1] * nj[nk - 1] : 0;
+      tdata.SetSize(tsize, mt);
+   }
+
+   /** @brief Construct an independent deep copy of @a other.
+
+       The new stack owns its data, including when @a other is a non-owning
+       view of external data. */
+   DenseMatrixStack(const DenseMatrixStack &other)
+      : tdata(other.tdata), tsize(other.tsize), off(other.off),
+        ni(other.ni), nj(other.nj), nk(other.nk) { }
+
+   DenseMatrixStack(DenseMatrixStack &&other)
+      : tdata(std::move(other.tdata)), tsize(other.tsize),
+        off(std::move(other.off)),
+        ni(std::move(other.ni)), nj(std::move(other.nj)), nk(other.nk)
+   {
+      // Reset other; other.tdata, other.off, other.ni and other.nj are reset
+      // in Array<T> move constructror.
+      other.Mk.ClearExternalData();
+      other.tsize = other.nk = 0;
+   }
+
+   /// Return the number of rows in layer @a k.
+   int SizeI(int k) const { return ni[k]; }
+   /// Return the number of columns in layer @a k.
+   int SizeJ(int k) const { return nj[k]; }
+   /// Return the number of matrix layers.
+   int SizeK() const { return nk; }
+
+   /// Return the total number of entries in all layers.
+   int TotalSize() const { return tsize; }
+
+   /** @brief Resize to @a k matrices of size @a i by @a j.
+
+       Backing storage is reused when its capacity and memory type suffice.
+       An external buffer then remains caller-owned and must stay alive while
+       the stack references it. Otherwise, the stack allocates owned storage.
+       Reacquire matrix views after resizing; raw pointers may be invalidated
+       if the buffer changes. When @a mt_ is MemoryType::PRESERVE, the current
+       memory type is retained. */
+   void SetSize(int i, int j, int k, MemoryType mt_ = MemoryType::PRESERVE)
+   {
+      const MemoryType mt = mt_ == MemoryType::PRESERVE ?
+                            tdata.GetMemory().GetMemoryType() : mt_;
+      ni.SetSize(k);
+      nj.SetSize(k);
+      if (k > 0) { ni = i; }
+      if (k > 0) { nj = j; }
+      nk = k;
+      InitOffset();
+      tsize = (k > 0) ? off[nk - 1] + ni[nk - 1] * nj[nk - 1] : 0;
+      Mk.ClearExternalData();
+      tdata.SetSize(tsize, mt);
+   }
+
+   /** @brief Resize to @a k matrices with @a i rows each.
+
+       Layer @a l has @a jk[l] columns. See the uniform-size overload for
+       buffer reuse, ownership, and view lifetime. */
+   void SetSize(int i, const Array<int>& jk, int k,
+                MemoryType mt_ = MemoryType::PRESERVE)
+   {
+      MFEM_ASSERT(jk.Size() == k, "incompatible Array size");
+      const MemoryType mt = mt_ == MemoryType::PRESERVE ?
+                            tdata.GetMemory().GetMemoryType() : mt_;
+      ni.SetSize(k);
+      if (k > 0) { ni = i; }
+      nj = jk;
+      nk = k;
+      InitOffset();
+      tsize = (k > 0) ? off[nk - 1] + ni[nk - 1] * nj[nk - 1] : 0;
+      Mk.ClearExternalData();
+      tdata.SetSize(tsize, mt);
+   }
+
+   /** @brief Resize to @a k matrices with @a j columns each.
+
+       Layer @a l has @a ik[l] rows. See the uniform-size overload for buffer
+       reuse, ownership, and view lifetime. */
+   void SetSize(const Array<int>& ik, int j, int k,
+                MemoryType mt_ = MemoryType::PRESERVE)
+   {
+      MFEM_ASSERT(ik.Size() == k, "incompatible Array size");
+      const MemoryType mt = mt_ == MemoryType::PRESERVE ?
+                            tdata.GetMemory().GetMemoryType() : mt_;
+      ni = ik;
+      nj.SetSize(k);
+      if (k > 0) { nj = j; }
+      nk = k;
+      InitOffset();
+      tsize = (k > 0) ? off[nk - 1] + ni[nk - 1] * nj[nk - 1] : 0;
+      Mk.ClearExternalData();
+      tdata.SetSize(tsize, mt);
+   }
+
+   /** @brief Resize to @a k matrices with per-layer dimensions.
+
+       Layer @a l has @a ik[l] rows and @a jk[l] columns. See the uniform-size
+       overload for buffer reuse, ownership, and view lifetime. */
+   void SetSize(const Array<int>& ik, const Array<int>& jk, int k,
+                MemoryType mt_ = MemoryType::PRESERVE)
+   {
+      MFEM_ASSERT(ik.Size() == k, "incompatible Array size");
+      MFEM_ASSERT(jk.Size() == k, "incompatible Array size");
+      const MemoryType mt = mt_ == MemoryType::PRESERVE ?
+                            tdata.GetMemory().GetMemoryType() : mt_;
+      ni = ik;
+      nj = jk;
+      nk = k;
+      InitOffset();
+      tsize = (k > 0) ? off[nk - 1] + ni[nk - 1] * nj[nk - 1] : 0;
+      Mk.ClearExternalData();
+      tdata.SetSize(tsize, mt);
+   }
+
+   /** @brief Reset to a non-owning view of @a k external matrices.
+
+       Each matrix has @a i rows and @a j columns. The caller retains ownership
+       of @a ext_data and must keep its buffer of at least `i*j*k` entries alive
+       while this stack references it, including after a resize that retains
+       the buffer. Existing owned storage is released and existing data views
+       must be reacquired. */
+   void UseExternalData(real_t *ext_data, int i, int j, int k)
+   {
+      ni.SetSize(k);
+      nj.SetSize(k);
+      ni = i;
+      nj = j;
+      nk = k;
+      InitOffset();
+      tsize = (k > 0) ? off[nk - 1] + ni[nk - 1] * nj[nk - 1] : 0;
+      Mk.ClearExternalData();
+      tdata.MakeRef(ext_data, tsize);
+   }
+
+   /** @brief Reset to a non-owning view of external, variably sized matrices.
+
+       Layer @a l has @a ik[l] rows and @a jk[l] columns. The caller retains
+       ownership of @a ext_data and must keep its TotalSize()-entry buffer alive
+       while this stack references it, including after a resize that retains
+       the buffer. Existing owned storage is released and existing data views
+       must be reacquired. */
+   void UseExternalData(real_t *ext_data,
+                        const Array<int>& ik, const Array<int>& jk, int k)
+   {
+      MFEM_ASSERT(ik.Size() == k, "incompatible Array size");
+      MFEM_ASSERT(jk.Size() == k, "incompatible Array size");
+      ni = ik;
+      nj = jk;
+      nk = k;
+      InitOffset();
+      tsize = (k > 0) ? off[nk - 1] + ni[nk - 1] * nj[nk - 1] : 0;
+      Mk.ClearExternalData();
+      tdata.MakeRef(ext_data, tsize);
+   }
+
+   /** @brief Reset the stack to use the given Memory and layer dimensions.
+
+       Layer @a l has @a ik[l] rows and @a jk[l] columns; @a mem must contain
+       at least TotalSize() entries. Existing data views and pointers are
+       invalidated.
+
+       If @a own_mem is false, the stack is an alias and does not own any
+       pointer in @a mem. The caller must keep the backing allocation valid
+       while the stack references it, including after a resize that retains it.
+
+       If @a own_mem is true, ownership of every pointer owned by @a mem is
+       transferred to this stack. The caller must not call `mem.Delete()` after
+       the transfer. The @a mem object itself may be destroyed because
+       Memory does not delete its allocation in its destructor. */
+   void NewMemoryAndSize(const Memory<real_t> &mem,
+                         const Array<int>& ik, const Array<int>& jk, int k,
+                         bool own_mem)
+   {
+      MFEM_ASSERT(ik.Size() == k, "incompatible Array size");
+      MFEM_ASSERT(jk.Size() == k, "incompatible Array size");
+
+      ni = ik;
+      nj = jk;
+      nk = k;
+      InitOffset();
+      tsize = (k > 0) ? off[nk - 1] + ni[nk - 1] * nj[nk - 1] : 0;
+      Mk.ClearExternalData();
+      tdata.NewMemoryAndSize(mem, tsize, own_mem);
+   }
+
+   /// Set every entry in every layer to @a c.
+   DenseMatrixStack &operator=(real_t c);
+
+   /** @brief Replace this stack with a deep copy of @a other.
+
+       Existing matrix views and raw pointers are invalidated. When this stack
+       views an external buffer with sufficient capacity, the copied entries
+       are stored in that buffer and the stack remains non-owning. */
+   DenseMatrixStack &operator=(const DenseMatrixStack &other)
+   {
+      if (this == &other) { return *this; }
+      Mk.ClearExternalData();
+      tdata = other.tdata;
+      tsize = other.tsize;
+      off = other.off;
+      ni = other.ni;
+      nj = other.nj;
+      nk = other.nk;
+      return *this;
+   }
+
+   DenseMatrixStack &operator=(DenseMatrixStack &&other)
+   {
+      if (this == &other) { return *this; }
+      Mk.ClearExternalData();
+      tdata = std::move(other.tdata);
+      tsize = other.tsize;
+      off = std::move(other.off);
+      ni = std::move(other.ni);
+      nj = std::move(other.nj);
+      nk = other.nk;
+
+      // Reset other; its Array<T> members are reset by move assignment.
+      other.Mk.ClearExternalData();
+      other.tsize = other.nk = 0;
+
+      return *this;
+   }
+
+   /** @brief Return a non-owning view of layer @a k.
+
+       The returned view is reused by the next call to this overload. It is
+       also invalidated if this stack is resized, assigned, reset, cleared, or
+       destroyed. Use the overload accepting @a buff to retain a separate view. */
+   DenseMatrix &operator()(int k)
+   {
+      return operator()(k, Mk);
+   }
+   const DenseMatrix &operator()(int k) const
+   {
+      return operator()(k, Mk);
+   }
+   /** @brief Set @a buff to a non-owning view of layer @a k and return it.
+
+       Any data previously owned by @a buff are released. The view remains
+       valid only while this stack retains its current backing storage. */
+   DenseMatrix &operator()(int k, DenseMatrix& buff)
+   {
+      MFEM_ASSERT_INDEX_IN_RANGE(k, 0, SizeK());
+      buff.UseExternalData(GetData(k), SizeI(k), SizeJ(k));
+      return buff;
+   }
+   /// Const overload of operator()(int, DenseMatrix&).
+   const DenseMatrix &operator()(int k, DenseMatrix& buff) const
+   {
+      MFEM_ASSERT_INDEX_IN_RANGE(k, 0, SizeK());
+      buff.UseExternalData(const_cast<real_t*>(GetData(k)), SizeI(k), SizeJ(k));
+      return buff;
+   }
+
+   /// Return entry (@a i, @a j) of layer @a k.
+   real_t &operator()(int i, int j, int k)
+   {
+      MFEM_ASSERT_INDEX_IN_RANGE(k, 0, SizeK());
+      MFEM_ASSERT_INDEX_IN_RANGE(j, 0, SizeJ(k));
+      MFEM_ASSERT_INDEX_IN_RANGE(i, 0, SizeI(k));
+      return tdata[off[k] + i + SizeI(k) * j];
+   }
+
+   /// Const overload of operator()(int, int, int).
+   const real_t &operator()(int i, int j, int k) const
+   {
+      MFEM_ASSERT_INDEX_IN_RANGE(k, 0, SizeK());
+      MFEM_ASSERT_INDEX_IN_RANGE(j, 0, SizeJ(k));
+      MFEM_ASSERT_INDEX_IN_RANGE(i, 0, SizeI(k));
+      return tdata[off[k] + i + SizeI(k) * j];
+   }
+
+   /** @brief Return a pointer to the first entry of layer @a k.
+
+       The pointer does not transfer ownership and remains valid only while
+       this stack retains its current backing storage. */
+   real_t *GetData(int k)
+   {
+      MFEM_ASSERT_INDEX_IN_RANGE(k, 0, SizeK());
+      return tdata.GetMemory() + off[k];
+   }
+
+   /// Const overload of GetData(int).
+   const real_t *GetData(int k) const
+   {
+      MFEM_ASSERT_INDEX_IN_RANGE(k, 0, SizeK());
+      return tdata.GetMemory() + off[k];
+   }
+
+   /** @brief Return a pointer to the contiguous data of all layers.
+
+       The pointer does not transfer ownership and remains valid only while
+       this stack retains its current backing storage. */
+   real_t *Data() { return tdata.GetData(); }
+
+   /// Const overload of Data().
+   const real_t *Data() const { return tdata.GetData(); }
+
+   /** @brief Return the backing Memory object.
+
+       Modifying its ownership or size can invalidate this stack; use the
+       stack sizing and reset methods when changing its storage. */
+   Memory<real_t> &GetMemory() { return tdata.GetMemory(); }
+   /// Const overload of GetMemory().
+   const Memory<real_t> &GetMemory() const { return tdata.GetMemory(); }
+
+   /** @brief Accumulate the action of square element matrices in a global
+       vector.
+
+       For each layer @a k, this method adds `A_k x_k` to `y_k`, where @a A_k
+       is the matrix stored in layer @a k and @a x_k and @a y_k are gathered
+       from @a x and @a y using row @a k of @a elem_dof. Every matrix must be
+       square and its dimensions must equal `elem_dof.RowSize(k)`.
+
+       This is intended for locally assembled element operators, such as mass
+       or stiffness matrices in scalar finite element spaces. It assumes that
+       the table entries are direct vector indices; callers that require DOF
+       transformations must apply them separately.
+
+       See the rectangular overload for transfer operators with distinct
+       source and destination DOF tables. */
+   void AddMult(const Table &elem_dof, const Vector &x, Vector &y) const;
+
+   /** @brief Accumulate the action of rectangular local matrices in a global
+       vector.
+
+       For each layer @a k, this method adds `A_k x_k` to `y_k`. The entries
+       of @a x_k are gathered from row @a k of @a domain_dof, while the result
+       is scattered into row @a k of @a range_dof. The dimensions of @a A_k
+       must be `range_dof.RowSize(k)` by `domain_dof.RowSize(k)`.
+
+       Contributions to repeated range indices are added. Applying local
+       coarse-to-fine interpolation matrices therefore does not by itself
+       produce a conforming global prolongation operator. The two tables must
+       have one row for every stack layer; for a child matrix, the corresponding
+       row of @a domain_dof identifies its parent DOFs.
+       As above, table entries are assumed to be direct vector indices. */
+   void AddMult(const Table &domain_dof, const Vector &x,
+                const Table &range_dof, Vector &y) const;
+
+   /** @brief Release owned storage and reset the stack to an empty state.
+
+       External data are not deleted. All matrix views and raw pointers
+       obtained from this stack are invalidated. */
+   void Clear()
+   {
+      UseExternalData(NULL, 0, 0, 0);
+      off.DeleteAll();
+      ni.DeleteAll();
+      nj.DeleteAll();
+   }
+
+   /// Return the capacity of the data and dimension arrays, in bytes.
+   std::size_t MemoryUsage() const
+   {
+      return tdata.MemoryUsage()
+             + off.MemoryUsage() + ni.MemoryUsage() + nj.MemoryUsage();
+   }
+
+   /// Shortcut for mfem::Read( GetMemory(), TotalSize(), on_dev).
+   const real_t *Read(bool on_dev = true) const { return tdata.Read(on_dev); }
+
+   /// Shortcut for mfem::Read(GetMemory(), TotalSize(), false).
+   const real_t *HostRead() const { return tdata.HostRead(); }
+
+   /// Shortcut for mfem::Write(GetMemory(), TotalSize(), on_dev).
+   real_t *Write(bool on_dev = true) { return tdata.Write(on_dev); }
+
+   /// Shortcut for mfem::Write(GetMemory(), TotalSize(), false).
+   real_t *HostWrite() { return tdata.HostWrite(); }
+
+   /// Shortcut for mfem::ReadWrite(GetMemory(), TotalSize(), on_dev).
+   real_t *ReadWrite(bool on_dev = true) { return tdata.ReadWrite(on_dev); }
+
+   /// Shortcut for mfem::ReadWrite(GetMemory(), TotalSize(), false).
+   real_t *HostReadWrite() { return tdata.HostReadWrite(); }
+
+   /** @brief Exchange the data and dimensions with @a t.
+
+       Cached views returned by operator()(int) are cleared. Data pointers and
+       views stored in caller-provided DenseMatrix objects continue to refer to
+       the same allocation, which is then owned or referenced by the other
+       stack. */
+   void Swap(DenseMatrixStack &t)
+   {
+      mfem::Swap(*this, t);
+   }
+};
+
+/** @brief Compute the LU factorization of a batch of matrices. Calls
+    BatchedLinAlg::LUFactor.
 
     Factorize n matrices of size (m x m) stored in a dense tensor overwriting it
     with the LU factors. The factorization is such that L.U = Piv.A, where A is
@@ -1271,7 +1795,7 @@ public:
     @param [in] TOL optional fuzzy comparison tolerance. Defaults to 0.0. */
 void BatchLUFactor(DenseTensor &Mlu, Array<int> &P, const real_t TOL = 0.0);
 
-/** @brief Solve batch linear systems
+/** @brief Solve batch linear systems. Calls BatchedLinAlg::LUSolve.
 
     Assuming L.U = P.A for n factored matrices (m x m), compute x <- A x, for n
     companion vectors.
@@ -1282,6 +1806,12 @@ void BatchLUFactor(DenseTensor &Mlu, Array<int> &P, const real_t TOL = 0.0);
     dimension m x n. */
 void BatchLUSolve(const DenseTensor &Mlu, const Array<int> &P, Vector &X);
 
+#ifdef MFEM_USE_LAPACK
+void BandedSolve(int KL, int KU, DenseMatrix &AB, DenseMatrix &B,
+                 Array<int> &ipiv);
+void BandedFactorizedSolve(int KL, int KU, DenseMatrix &AB, DenseMatrix &B,
+                           bool transpose, Array<int> &ipiv);
+#endif
 
 // Inline methods
 

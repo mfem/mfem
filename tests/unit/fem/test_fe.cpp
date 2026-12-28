@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2024, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -11,6 +11,8 @@
 
 #include "mfem.hpp"
 #include "unit_tests.hpp"
+
+#include <memory>
 
 using namespace mfem;
 
@@ -206,6 +208,85 @@ TEST_CASE("H1 Wedge Finite Element",
    }
 }
 
+TEST_CASE("H1 Pyramid Finite Element",
+          "[H1_PyramidElement]"
+          "[NodalFiniteElement]"
+          "[ScalarFiniteElement]"
+          "[FiniteElement]")
+{
+   for (int p = 1; p<=4; p++)
+   {
+      H1_FuentesPyramidElement fe(p);
+
+      if (p == 1)
+      {
+         SECTION("Attributes")
+         {
+            REQUIRE( fe.GetDim()            == 3                           );
+            REQUIRE( fe.GetGeomType()       == Geometry::PYRAMID           );
+            REQUIRE( fe.Space()             == (int) FunctionSpace::Uk     );
+            REQUIRE( fe.GetRangeType()      == (int) FiniteElement::SCALAR );
+            REQUIRE( fe.GetMapType()        == (int) FiniteElement::VALUE  );
+            REQUIRE( fe.GetDerivType()      == (int) FiniteElement::GRAD   );
+            REQUIRE( fe.GetDerivRangeType() == (int) FiniteElement::VECTOR );
+            REQUIRE( fe.GetDerivMapType()   == (int) FiniteElement::H_CURL );
+         }
+      }
+      SECTION("Sizes for p = " + std::to_string(p))
+      {
+         REQUIRE( fe.GetDof()   == p*(p*p+3)+1 ); // Fuentes et al
+         REQUIRE( fe.GetOrder() == p                   );
+      }
+   }
+   for (int p = 1; p<=4; p++)
+   {
+      H1_BergotPyramidElement fe(p);
+
+      if (p == 1)
+      {
+         SECTION("Attributes")
+         {
+            REQUIRE( fe.GetDim()            == 3                           );
+            REQUIRE( fe.GetGeomType()       == Geometry::PYRAMID           );
+            REQUIRE( fe.Space()             == (int) FunctionSpace::Uk     );
+            REQUIRE( fe.GetRangeType()      == (int) FiniteElement::SCALAR );
+            REQUIRE( fe.GetMapType()        == (int) FiniteElement::VALUE  );
+            REQUIRE( fe.GetDerivType()      == (int) FiniteElement::GRAD   );
+            REQUIRE( fe.GetDerivRangeType() == (int) FiniteElement::VECTOR );
+            REQUIRE( fe.GetDerivMapType()   == (int) FiniteElement::H_CURL );
+         }
+      }
+      SECTION("Sizes for p = " + std::to_string(p))
+      {
+         REQUIRE( fe.GetDof()   == (p+1)*(p+2)*(2*p+3)/6 ); // JSC
+         REQUIRE( fe.GetOrder() == p                   );
+      }
+   }
+}
+
+TEST_CASE("H1 collection name preserves pyramid type",
+          "[FiniteElementCollection][Pyramid]")
+{
+   const int pyr_type = GENERATE(0, 1);
+   CAPTURE(pyr_type);
+
+   H1_FECollection fec(2, 3, BasisType::ClosedUniform, pyr_type);
+   std::unique_ptr<FiniteElementCollection> clone(
+      FiniteElementCollection::New(fec.Name()));
+   const std::string expected_name = pyr_type == 0 ?
+                                     "H1@U_3D_P2_Pyr0" : "H1@U_3D_P2";
+   const int expected_dofs = pyr_type == 0 ? 14 : 15;
+
+   REQUIRE(clone != nullptr);
+   REQUIRE(std::string(fec.Name()) == expected_name);
+   REQUIRE(std::string(clone->Name()) == fec.Name());
+   REQUIRE(fec.FiniteElementForGeometry(Geometry::PYRAMID)->GetDof() ==
+           expected_dofs);
+   REQUIRE(clone->FiniteElementForGeometry(Geometry::PYRAMID)->GetDof() ==
+           expected_dofs);
+}
+
+
 TEST_CASE("Nedelec Segment Finite Element",
           "[ND_SegmentElement]"
           "[VectorFiniteElement]"
@@ -225,8 +306,10 @@ TEST_CASE("Nedelec Segment Finite Element",
             REQUIRE( fe.GetRangeType()      == (int) FiniteElement::VECTOR  );
             REQUIRE( fe.GetMapType()        == (int) FiniteElement::H_CURL  );
             REQUIRE( fe.GetDerivType()      == (int) FiniteElement::NONE    );
-            REQUIRE( fe.GetDerivRangeType() == (int) FiniteElement::SCALAR  );
-            REQUIRE( fe.GetDerivMapType()   == (int) FiniteElement::INTEGRAL);
+            REQUIRE( fe.GetDerivRangeType() ==
+                     (int) FiniteElement::UNKNOWN_RANGE_TYPE);
+            REQUIRE( fe.GetDerivMapType()   ==
+                     (int) FiniteElement::UNKNOWN_MAP_TYPE);
          }
       }
       SECTION("Sizes for p = " + std::to_string(p))

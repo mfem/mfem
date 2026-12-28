@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2024, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -11,6 +11,7 @@
 
 #include "../config/config.hpp"
 #include "hiop.hpp"
+#include "../general/communication.hpp"
 
 #ifdef MFEM_USE_HIOP
 #include <iostream>
@@ -297,13 +298,7 @@ HiopNlpOptimizer::HiopNlpOptimizer() : OptimizationSolver(), hiop_problem(NULL)
 #ifdef MFEM_USE_MPI
    // Set in case a serial driver uses a parallel MFEM build.
    comm = MPI_COMM_WORLD;
-   int initialized, nret = MPI_Initialized(&initialized);
-   MFEM_ASSERT(MPI_SUCCESS == nret, "Failure in calling MPI_Initialized!");
-   if (!initialized)
-   {
-      nret = MPI_Init(NULL, NULL);
-      MFEM_ASSERT(MPI_SUCCESS == nret, "Failure in calling MPI_Init!");
-   }
+   if (!Mpi::IsInitialized()) { Mpi::Init(); }
 #endif
 }
 

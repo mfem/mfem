@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2024, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -15,17 +15,25 @@
 
 #include "pfespace.hpp"
 #include "prestriction.hpp"
+#include "transfer.hpp"
+
 #include "../general/forall.hpp"
 #include "../general/sort_pairs.hpp"
 #include "../mesh/mesh_headers.hpp"
 #include "../general/binaryio.hpp"
 
+#include "pderefmat_op.hpp"
+
+#include <algorithm>
+#include <array>
 #include <limits>
+#include <map>
 #include <list>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace mfem
 {
-
 ParFiniteElementSpace::ParFiniteElementSpace(
    const ParFiniteElementSpace &orig, ParMesh *pmesh,
    const FiniteElementCollection *fec)
@@ -126,16 +134,55 @@ void ParFiniteElementSpace::ParInit(ParMesh *pm)
    {
       ApplyLDofSigns(*elem_dof);
    }
+}
 
-   // Check for shared triangular faces with interior Nedelec DoFs
-   CheckNDSTriaDofs();
+void ParFiniteElementSpace::CommunicateGhostOrder()
+{
+   // Variable-order space needs a nontrivial P matrix + also ghost elements
+   // in parallel, we thus require the mesh to be NC.
+   MFEM_VERIFY(variableOrder && Nonconforming(),
+               "Variable-order space requires a nonconforming mesh.");
+
+   // Check whether h-refinement was done.
+   const bool href = mesh->GetLastOperation() == Mesh::REFINE &&
+                     mesh->GetSequence() != mesh_sequence;
+   if (href && mesh->GetSequence() != mesh_sequence + 1)
+   {
+      MFEM_ABORT("Error in update sequence. Space needs to be updated after "
+                 "each mesh modification.");
+   }
+
+   if (href)
+   {
+      // Update elems_pref and elem_orders
+      FiniteElementSpace::UpdateElementOrders();
+   }
+
+   int local_orders_changed = orders_changed;
+   int global_orders_changed = 0;
+
+   MPI_Allreduce(&local_orders_changed, &global_orders_changed, 1, MPI_INT,
+                 MPI_MAX, MyComm);
+
+   if ((global_orders_changed == 0 && !href) || NRanks == 1)
+   {
+      return;
+   }
+
+   MFEM_ASSERT(mesh->GetNE() == pncmesh->GetNElements(), "");
+
+   Array<ParNCMesh::VarOrderElemInfo> localOrders(mesh->GetNE());
+   for (int i=0; i<mesh->GetNE(); ++i)
+   {
+      ParNCMesh::VarOrderElemInfo order_i{(unsigned int) i, elem_order[i]};
+      localOrders[i] = order_i;
+   }
+
+   pncmesh->CommunicateGhostData(localOrders, ghost_orders);
 }
 
 void ParFiniteElementSpace::Construct()
 {
-   MFEM_VERIFY(!IsVariableOrder(), "variable orders are not implemented"
-               " for ParFiniteElementSpace yet.");
-
    if (NURBSext)
    {
       ConstructTrueNURBSDofs();
@@ -154,8 +201,9 @@ void ParFiniteElementSpace::Construct()
       // In the process, the array 'ldof_ltdof' is also initialized (for the cut
       // space) and used; however, it will be overwritten below with the real
       // true dofs. Also, 'ldof_sign' and 'ldof_group' are constructed for the
-      // cut space.
-      ConstructTrueDofs();
+      // cut space. Variable-order H1 DOFs are renumbered by
+      // BuildParallelConformingInterpolation, so 'gcomm' is built after it.
+      if (!IsVariableOrderH1()) { ConstructTrueDofs(); }
 
       ngedofs = ngfdofs = 0;
 
@@ -165,29 +213,84 @@ void ParFiniteElementSpace::Construct()
 
       if (pmesh->Dimension() > 1)
       {
-         ngedofs = pncmesh->GetNGhostEdges()
-                   * fec->DofForGeometry(Geometry::Type::SEGMENT);
+         if (IsVariableOrder())
+         {
+            // Note that this requires fespace to have edge order and DOF info
+            // for ghost edges, so var_edge_dofs must include ghost edges.
+            // These are set by ApplyGhostElementOrdersToEdgesAndFaces, which is
+            // called by CalcEdgeFaceVarOrders.
+            for (int i = 0; i < pncmesh->GetNGhostEdges(); ++i)
+            {
+               const int ghostEdge = pncmesh->GetNEdges() + i;
+               const int nvar = GetNVariants(1, ghostEdge);
+               for (int var=0; var<nvar; ++var)
+               {
+                  const int eo = GetEdgeOrder(ghostEdge, var);
+                  const int dofs = fec->GetNumDof(Geometry::SEGMENT, eo);
+                  ngedofs += dofs;
+               }
+            }
+         }
+         else
+         {
+            ngedofs = pncmesh->GetNGhostEdges()
+                      * fec->DofForGeometry(Geometry::Type::SEGMENT);
+         }
       }
 
       if (pmesh->Dimension() > 2)
       {
-         ngfdofs = pncmesh->GetNGhostFaces()
-                   * fec->DofForGeometry(Geometry::Type::SQUARE);
+         if (IsVariableOrder())
+         {
+            // Note that this requires fespace to have face order and DOF info
+            // for ghost faces, so var_face_dofs must include ghost faces.
+            // These are set by ApplyGhostElementOrdersToEdgesAndFaces, which is
+            // called by CalcEdgeFaceVarOrders.
+            for (int i = 0; i < pncmesh->GetNGhostFaces(); ++i)
+            {
+               const int ghostFace = pncmesh->GetNFaces() + i;
+               const int nvar = GetNVariants(2, ghostFace);
+               for (int var=0; var<nvar; ++var)
+               {
+                  const int fo = GetFaceOrder(ghostFace, var);
+                  const int dofs = fec->GetNumDof(Geometry::SQUARE, fo);
+                  ngfdofs += dofs;
+               }
+            }
+         }
+         else
+         {
+            ngfdofs = pncmesh->GetNGhostFaces()
+                      * fec->DofForGeometry(Geometry::Type::SQUARE);
+         }
       }
 
-      // total number of ghost DOFs. Ghost DOFs start at index 'ndofs', i.e.,
-      // after all regular DOFs
+      // Total number of ghost DOFs. Ghost DOFs start at index 'ndofs', i.e.,
+      // after all regular DOFs. Ghost element internal ("bubble") DOFs are not
+      // included.
       ngdofs = ngvdofs + ngedofs + ngfdofs;
+
+      if (IsVariableOrder())
+      {
+         SetVarDofMap(var_edge_dofs, var_edge_dofmap);
+         SetVarDofMap(var_face_dofs, var_face_dofmap);
+      }
 
       // get P and R matrices, initialize DOF offsets, etc. NOTE: in the NC
       // case this needs to be done here to get the number of true DOFs
       ltdof_size = BuildParallelConformingInterpolation(
                       &P, &R, dof_offsets, tdof_offsets, &ldof_ltdof, false);
 
+      if (IsVariableOrderH1()) { ConstructVarOrderGroupComm(); }
+
       // TODO future: split BuildParallelConformingInterpolation into two parts
       // to overlap its communication with processing between this constructor
       // and the point where the P matrix is actually needed.
    }
+
+   // Check for shared triangular faces with interior Nedelec DoFs:
+   // initializes 'nd_strias'.
+   CheckNDSTriaDofs();
 }
 
 void ParFiniteElementSpace::PrintPartitionStats()
@@ -232,6 +335,14 @@ void ParFiniteElementSpace::PrintPartitionStats()
 void ParFiniteElementSpace::GetGroupComm(
    GroupCommunicator &gc, int ldof_type, Array<int> *g_ldof_sign)
 {
+   if (IsVariableOrderH1())
+   {
+      GetVarOrderGroupComm(gc, ldof_type);
+      // H1 DOFs have no sign flips.
+      if (g_ldof_sign) { g_ldof_sign->DeleteAll(); }
+      return;
+   }
+
    int gr;
    int ng = pmesh->GetNGroups();
    int nvd, ned, ntd = 0, nqd = 0;
@@ -255,6 +366,7 @@ void ParFiniteElementSpace::GetGroupComm(
       }
    }
 
+   bool have_sign_flips = false;
    if (g_ldof_sign)
    {
       g_ldof_sign->SetSize(GetNDofs());
@@ -330,10 +442,11 @@ void ParFiniteElementSpace::GetGroupComm(
             {
                if (ind[l] < 0)
                {
-                  dofs[l] = m + (-1-ind[l]);
+                  dofs[l] = m + FlipIndexSign(ind[l]);
                   if (g_ldof_sign)
                   {
                      (*g_ldof_sign)[dofs[l]] = -1;
+                     have_sign_flips = true;
                   }
                }
                else
@@ -368,10 +481,11 @@ void ParFiniteElementSpace::GetGroupComm(
             {
                if (ind[l] < 0)
                {
-                  dofs[l] = m + (-1-ind[l]);
+                  dofs[l] = m + FlipIndexSign(ind[l]);
                   if (g_ldof_sign)
                   {
                      (*g_ldof_sign)[dofs[l]] = -1;
+                     have_sign_flips = true;
                   }
                }
                else
@@ -406,10 +520,11 @@ void ParFiniteElementSpace::GetGroupComm(
             {
                if (ind[l] < 0)
                {
-                  dofs[l] = m + (-1-ind[l]);
+                  dofs[l] = m + FlipIndexSign(ind[l]);
                   if (g_ldof_sign)
                   {
                      (*g_ldof_sign)[dofs[l]] = -1;
+                     have_sign_flips = true;
                   }
                }
                else
@@ -433,27 +548,292 @@ void ParFiniteElementSpace::GetGroupComm(
       group_ldof.GetI()[gr+1] = group_ldof_counter;
    }
 
+   if (g_ldof_sign && have_sign_flips == false)
+   {
+      g_ldof_sign->DeleteAll();
+   }
+
    gc.Finalize();
+}
+
+// Calls f(entity, index, ori, geom, pos) for the edges (entity = 1) and faces
+// (entity = 2) of group 'gr'; 'pos' is the same on all ranks of the group.
+template <typename F>
+static void ForEachGroupEdgeFace(const ParMesh &pmesh, int gr, F &&f)
+{
+   int k, o, pos = 0;
+   for (int j = 0; j < pmesh.GroupNEdges(gr); j++, pos++)
+   {
+      pmesh.GroupEdge(gr, j, k, o);
+      f(1, k, o, Geometry::SEGMENT, pos);
+   }
+   if (pmesh.Dimension() < 3) { return; }
+   for (int j = 0; j < pmesh.GroupNTriangles(gr); j++, pos++)
+   {
+      pmesh.GroupTriangle(gr, j, k, o);
+      f(2, k, o, Geometry::TRIANGLE, pos);
+   }
+   for (int j = 0; j < pmesh.GroupNQuadrilaterals(gr); j++, pos++)
+   {
+      pmesh.GroupQuadrilateral(gr, j, k, o);
+      f(2, k, o, Geometry::SQUARE, pos);
+   }
+}
+
+void ParFiniteElementSpace::GetVarOrderGroupComm(GroupCommunicator &gc,
+                                                 int ldof_type) const
+{
+   MFEM_VERIFY(var_gtopo, "variable-order groups are not set");
+
+   const GroupTopology &mesh_gt = pmesh->gtopo;
+   const int nvd = fec->DofForGeometry(Geometry::POINT);
+
+   // Entries {group, mesh group master rank, mesh group in the master, entity
+   // position, order, DOF index, DOF}, sorted to the same order on all ranks.
+   std::vector<std::array<int, 7>> entries;
+   for (int gr = 1; gr < mesh_gt.NGroups(); gr++)
+   {
+      const int mrank = mesh_gt.GetGroupMasterRank(gr);
+      const int mgroup = mesh_gt.GetGroupMasterGroup(gr);
+      for (int j = 0; j < pmesh->GroupNVertices(gr); j++)
+      {
+         const int k = pmesh->GroupVertex(gr, j);
+         for (int l = 0; l < nvd; l++)
+         {
+            entries.push_back({gr, mrank, mgroup, -1 - j, 0, l, nvd*k + l});
+         }
+      }
+      ForEachGroupEdgeFace(*pmesh, gr, [&](int entity, int index, int ori,
+                                           Geometry::Type geom, int pos)
+      {
+         const Table &ent_dofs = (entity == 1) ? var_edge_dofs : var_face_dofs;
+         const Array<int> &var_group = (entity == 1) ? edge_var_group :
+                                       face_var_group;
+         const int first = (entity == 1) ? nvdofs : nvdofs + nedofs;
+         for (int var = 0; var < GetNVariants(entity, index); var++)
+         {
+            const int g = var_group[ent_dofs.GetI()[index] + var];
+            const int p = (entity == 1) ? GetEdgeOrder(index, var) :
+                          GetFaceOrder(index, var);
+            const int nd = fec->GetNumDof(geom, p);
+            if (g == 0 || nd == 0) { continue; }
+
+            const int *ind = fec->GetDofOrdering(geom, p, ori);
+            const int base = first + ent_dofs.GetRow(index)[var];
+            for (int l = 0; l < nd; l++)
+            {
+               MFEM_ASSERT(ind[l] >= 0, "unexpected H1 DOF sign flip");
+               entries.push_back({g, mrank, mgroup, pos, p, l, base + ind[l]});
+            }
+         }
+      });
+   }
+   std::sort(entries.begin(), entries.end());
+
+   Table &group_ldof = gc.GroupLDofTable();
+   group_ldof.MakeI(var_gtopo->NGroups());
+   for (const auto &e : entries)
+   {
+      group_ldof.AddColumnsInRow(e[0], ldof_type ? vdim : 1);
+   }
+   group_ldof.MakeJ();
+   Array<int> dofs;
+   for (std::size_t b = 0, e; b < entries.size(); b = e)
+   {
+      dofs.SetSize(0);
+      for (e = b; e < entries.size() && entries[e][0] == entries[b][0]; e++)
+      {
+         dofs.Append(entries[e][6]);
+      }
+      if (ldof_type) { DofsToVDofs(dofs); }
+      group_ldof.AddConnections(entries[b][0], dofs.GetData(), dofs.Size());
+   }
+   group_ldof.ShiftUpI();
+
+   gc.Finalize();
+}
+
+void ParFiniteElementSpace::SetVarOrderGroups()
+{
+   // Each edge/face variant is communicated among the ranks having it. To find
+   // them, the local order masks (as 32-bit halves) are exchanged in the group.
+   const GroupTopology &mesh_gt = pmesh->gtopo;
+   const int ng = mesh_gt.NGroups();
+   const int nedges = mesh->GetNEdges();
+   const int nfaces = (mesh->Dimension() >= 3) ? mesh->GetNFaces() : 0;
+
+   std::vector<Array<int>> ranks(ng);
+   for (int gr = 0; gr < ng; gr++)
+   {
+      ranks[gr].SetSize(mesh_gt.GetGroupSize(gr));
+      for (int i = 0; i < ranks[gr].Size(); i++)
+      {
+         ranks[gr][i] = mesh_gt.GetNeighborRank(mesh_gt.GetGroup(gr)[i]);
+      }
+      ranks[gr].Sort();
+   }
+
+   auto local_orders = [&](int entity, int index)
+   {
+      VarOrderBits orders = 0;
+      for (int var = 0; var < GetNVariants(entity, index); var++)
+      {
+         const int p = (entity == 1) ? GetEdgeOrder(index, var) :
+                       GetFaceOrder(index, var);
+         orders |= VarOrderBits(1) << p;
+      }
+      return orders;
+   };
+
+   // Two mask slots per rank of the group, for each shared edge/face.
+   GroupCommunicator ent_comm(mesh_gt);
+   Table &group_slots = ent_comm.GroupLDofTable();
+   group_slots.MakeI(ng);
+   Array<int> slot(nedges + nfaces);
+   int nslots = 0;
+   for (int gr = 1; gr < ng; gr++)
+   {
+      ForEachGroupEdgeFace(*pmesh, gr, [&](int entity, int index, int,
+                                           Geometry::Type, int)
+      {
+         slot[entity == 1 ? index : nedges + index] = nslots;
+         nslots += 2*ranks[gr].Size();
+         group_slots.AddColumnsInRow(gr, 2*ranks[gr].Size());
+      });
+   }
+   group_slots.MakeJ();
+
+   Array<int> masks(nslots);
+   masks = 0;
+   for (int gr = 1; gr < ng; gr++)
+   {
+      const int me = ranks[gr].Find(MyRank);
+      ForEachGroupEdgeFace(*pmesh, gr, [&](int entity, int index, int,
+                                           Geometry::Type, int)
+      {
+         const int s = slot[entity == 1 ? index : nedges + index];
+         const VarOrderBits orders = local_orders(entity, index);
+         masks[s + 2*me] = static_cast<int>(static_cast<std::uint32_t>(orders));
+         masks[s + 2*me + 1] =
+            static_cast<int>(static_cast<std::uint32_t>(orders >> 32));
+         for (int i = 0; i < 2*ranks[gr].Size(); i++)
+         {
+            group_slots.AddConnection(gr, s + i);
+         }
+      });
+   }
+   group_slots.ShiftUpI();
+   ent_comm.Finalize();
+
+   ent_comm.Reduce<int>(masks, GroupCommunicator::BitOR);
+   ent_comm.Bcast(masks);
+
+   // The mesh groups keep their indices, followed by the rank subsets.
+   ListOfIntegerSets groups;
+   IntegerSet iset;
+   for (int gr = 0; gr < ng; gr++)
+   {
+      iset.Recreate(ranks[gr].Size(), ranks[gr].GetData());
+      groups.Insert(iset);
+   }
+
+   edge_var_group.SetSize(var_edge_orders.Size());
+   face_var_group.SetSize(var_face_orders.Size());
+   edge_var_group = 0;
+   face_var_group = 0;
+   std::map<std::vector<int>, int> subset_group;
+   std::vector<int> var_ranks;
+   for (int gr = 1; gr < ng; gr++)
+   {
+      ForEachGroupEdgeFace(*pmesh, gr, [&](int entity, int index, int,
+                                           Geometry::Type, int)
+      {
+         const Table &ent_dofs = (entity == 1) ? var_edge_dofs : var_face_dofs;
+         Array<int> &var_group = (entity == 1) ? edge_var_group :
+                                 face_var_group;
+         const int s = slot[entity == 1 ? index : nedges + index];
+         for (int var = 0; var < GetNVariants(entity, index); var++)
+         {
+            const int p = (entity == 1) ? GetEdgeOrder(index, var) :
+                          GetFaceOrder(index, var);
+            var_ranks.clear();
+            for (int i = 0; i < ranks[gr].Size(); i++)
+            {
+               const auto half = static_cast<std::uint32_t>(masks[s+2*i+p/32]);
+               if ((half >> (p % 32)) & 1)
+               {
+                  var_ranks.push_back(ranks[gr][i]);
+               }
+            }
+            int &g = var_group[ent_dofs.GetI()[index] + var];
+            const int nr = static_cast<int>(var_ranks.size());
+            if (nr == ranks[gr].Size()) { g = gr; }
+            else if (nr > 1)
+            {
+               auto it = subset_group.find(var_ranks);
+               if (it == subset_group.end())
+               {
+                  iset.Recreate(nr, var_ranks.data());
+                  const int new_g = groups.Insert(iset);
+                  it = subset_group.emplace(var_ranks, new_g).first;
+               }
+               g = it->second;
+            }
+         }
+      });
+   }
+
+   var_gtopo.reset(new GroupTopology(MyComm));
+   var_gtopo->Create(groups, 823);
+}
+
+void ParFiniteElementSpace::ConstructVarOrderGroupComm()
+{
+   SetVarOrderGroups();
+
+   gcomm = new GroupCommunicator(*var_gtopo);
+   GetGroupComm(*gcomm, 1, &ldof_sign);
+
+   const Table &group_ldof = gcomm->GroupLDofTable();
+   ldof_group.SetSize(GetVSize());
+   ldof_group = 0;
+   for (int gr = 1; gr < group_ldof.Size(); gr++)
+   {
+      const int *ldofs = group_ldof.GetRow(gr);
+      for (int i = 0; i < group_ldof.RowSize(gr); i++)
+      {
+         ldof_group[ldofs[i]] = gr;
+      }
+   }
+
+   // Local true DOFs of the cut space, as for fixed-order spaces.
+   Array<int> cut_ltdof(GetVSize());
+   for (int i = 0, n = 0; i < cut_ltdof.Size(); i++)
+   {
+      cut_ltdof[i] = var_gtopo->IAmMaster(ldof_group[i]) ? n++ : -1;
+   }
+   gcomm->SetLTDofTable(cut_ltdof);
 }
 
 void ParFiniteElementSpace::ApplyLDofSigns(Array<int> &dofs) const
 {
    MFEM_ASSERT(Conforming(), "wrong code path");
+   if (!HaveDofSigns()) { return; }
 
    for (int i = 0; i < dofs.Size(); i++)
    {
       if (dofs[i] < 0)
       {
-         if (ldof_sign[-1-dofs[i]] < 0)
+         if (ldof_sign[FlipIndexSign(dofs[i])] < 0)
          {
-            dofs[i] = -1-dofs[i];
+            dofs[i] = FlipIndexSign(dofs[i]);
          }
       }
       else
       {
          if (ldof_sign[dofs[i]] < 0)
          {
-            dofs[i] = -1-dofs[i];
+            dofs[i] = FlipIndexSign(dofs[i]);
          }
       }
    }
@@ -465,9 +845,29 @@ void ParFiniteElementSpace::ApplyLDofSigns(Table &el_dof) const
    ApplyLDofSigns(all_dofs);
 }
 
+void ParFiniteElementSpace::ApplyDofSigns(real_t *h_data) const
+{
+   if (!HaveDofSigns()) { return; }
+
+   const bool byvdim = (ordering == Ordering::byVDIM);
+   for (int i = 0; i < ndofs; i++)
+   {
+      if (ldof_sign[i] < 0)
+      {
+         for (int d = 0; d < vdim; d++)
+         {
+            const int idx = byvdim ? d+vdim*i : i+ndofs*d;
+            h_data[idx] = -h_data[idx];
+         }
+      }
+   }
+}
+
 void ParFiniteElementSpace::GetElementDofs(int i, Array<int> &dofs,
                                            DofTransformation &doftrans) const
 {
+   doftrans.SetDofTransformation(nullptr);
+
    if (elem_dof)
    {
       elem_dof->GetRow(i, dofs);
@@ -493,6 +893,8 @@ void ParFiniteElementSpace::GetElementDofs(int i, Array<int> &dofs,
 void ParFiniteElementSpace::GetBdrElementDofs(int i, Array<int> &dofs,
                                               DofTransformation &doftrans) const
 {
+   doftrans.SetDofTransformation(nullptr);
+
    if (bdr_elem_dof)
    {
       bdr_elem_dof->GetRow(i, dofs);
@@ -548,35 +950,38 @@ const FaceRestriction *ParFiniteElementSpace::GetFaceRestriction(
    auto itr = L2F.find(key);
    if (itr != L2F.end())
    {
-      return itr->second;
+      return itr->second.get();
    }
    else
    {
-      FaceRestriction *res;
+      std::unique_ptr<FaceRestriction> res;
       if (is_dg_space)
       {
          if (Conforming())
          {
-            res = new ParL2FaceRestriction(*this, f_ordering, type, m);
+            res.reset(new ParL2FaceRestriction(*this, f_ordering, type, m));
          }
          else
          {
-            res = new ParNCL2FaceRestriction(*this, f_ordering, type, m);
+            res.reset(new ParNCL2FaceRestriction(*this, f_ordering, type, m));
          }
+      }
+      else if (dynamic_cast<const DG_Interface_FECollection*>(fec))
+      {
+         res.reset(new L2InterfaceFaceRestriction(*this, f_ordering, type));
       }
       else
       {
          if (Conforming())
          {
-            res = new ConformingFaceRestriction(*this, f_ordering, type);
+            res.reset(new ConformingFaceRestriction(*this, f_ordering, type));
          }
          else
          {
-            res = new ParNCH1FaceRestriction(*this, f_ordering, type);
+            res.reset(new ParNCH1FaceRestriction(*this, f_ordering, type));
          }
       }
-      L2F[key] = res;
-      return res;
+      return L2F.emplace(key, std::move(res)).first->second.get();
    }
 }
 
@@ -598,7 +1003,8 @@ void ParFiniteElementSpace::GetSharedEdgeDofs(
       for (int i = 0; i < dofs.Size(); i++)
       {
          const int di = dofs[i];
-         dofs[i] = (di >= 0) ? rdofs[di] : -1-rdofs[-1-di];
+         dofs[i] = di >= 0 ? rdofs[di] :
+                   FlipIndexSign(rdofs[FlipIndexSign(di)]);
       }
    }
 }
@@ -622,7 +1028,8 @@ void ParFiniteElementSpace::GetSharedTriangleDofs(
       for (int i = 0; i < dofs.Size(); i++)
       {
          const int di = dofs[i];
-         dofs[i] = (di >= 0) ? rdofs[di] : -1-rdofs[-1-di];
+         dofs[i] = di >= 0 ? rdofs[di] :
+                   FlipIndexSign(rdofs[FlipIndexSign(di)]);
       }
    }
 }
@@ -646,7 +1053,8 @@ void ParFiniteElementSpace::GetSharedQuadrilateralDofs(
       for (int i = 0; i < dofs.Size(); i++)
       {
          const int di = dofs[i];
-         dofs[i] = (di >= 0) ? rdofs[di] : -1-rdofs[-1-di];
+         dofs[i] = (di >= 0) ? rdofs[di] :
+                   FlipIndexSign(rdofs[FlipIndexSign(di)]);
       }
    }
 }
@@ -706,8 +1114,8 @@ void ParFiniteElementSpace::CheckNDSTriaDofs()
 
    // Check for interior face dofs on triangles (the use of TETRAHEDRON
    // is not an error)
-   bool nd_fdof  = fec->HasFaceDofs(Geometry::TETRAHEDRON,
-                                    GetMaxElementOrder());
+   bool nd_fdof = fec->HasFaceDofs(Geometry::TETRAHEDRON,
+                                   GetMaxElementOrder());
    if (!nd_fdof)
    {
       nd_strias = false;
@@ -715,7 +1123,7 @@ void ParFiniteElementSpace::CheckNDSTriaDofs()
    }
 
    // Check for shared triangle faces
-   bool strias   = false;
+   bool strias = false;
    {
       int ngrps = pmesh->GetNGroups();
       for (int g = 1; g < ngrps; g++)
@@ -727,8 +1135,7 @@ void ParFiniteElementSpace::CheckNDSTriaDofs()
    // Combine results
    int loc_nd_strias = strias ? 1 : 0;
    int glb_nd_strias = 0;
-   MPI_Allreduce(&loc_nd_strias, &glb_nd_strias, 1,
-                 MPI_INTEGER, MPI_SUM, MyComm);
+   MPI_Allreduce(&loc_nd_strias, &glb_nd_strias, 1, MPI_INT, MPI_SUM, MyComm);
    nd_strias = glb_nd_strias > 0;
 }
 
@@ -861,17 +1268,17 @@ void ParFiniteElementSpace::Build_Dof_TrueDof_Matrix() const // matrix P
          }
       }
 
-      HYPRE_Int *i_diag = new HYPRE_Int[ldof+1];
-      HYPRE_Int *j_diag = new HYPRE_Int[ltdof];
-      real_t    *d_diag = new real_t[ltdof];
+      HYPRE_Int *i_diag = Memory<HYPRE_Int>(ldof+1);
+      HYPRE_Int *j_diag = Memory<HYPRE_Int>(ltdof);
+      real_t    *d_diag = Memory<real_t>(ltdof);
       int diag_counter;
 
-      HYPRE_Int *i_offd = new HYPRE_Int[ldof+1];
-      HYPRE_Int *j_offd = new HYPRE_Int[nnz_offd];
-      real_t    *d_offd = new real_t[nnz_offd];
+      HYPRE_Int *i_offd = Memory<HYPRE_Int>(ldof+1);
+      HYPRE_Int *j_offd = Memory<HYPRE_Int>(nnz_offd);
+      real_t    *d_offd = Memory<real_t>(nnz_offd);
       int offd_counter;
 
-      HYPRE_BigInt *cmap   = new HYPRE_BigInt[ldof-ltdof];
+      HYPRE_BigInt *cmap   = Memory<HYPRE_BigInt>(ldof-ltdof);
 
       HYPRE_BigInt *col_starts = GetTrueDofOffsets();
       HYPRE_BigInt *row_starts = GetDofOffsets();
@@ -1036,7 +1443,16 @@ void ParFiniteElementSpace::GetEssentialTrueDofs(const Array<int>
    Array<int> ess_dofs, true_ess_dofs;
 
    GetEssentialVDofs(bdr_attr_is_ess, ess_dofs, component);
-   GetRestrictionMatrix()->BooleanMult(ess_dofs, true_ess_dofs);
+
+   if (IsVariableOrderH1())
+   {
+      GetEssentialTrueDofsVar(bdr_attr_is_ess, ess_dofs, true_ess_dofs,
+                              component);
+   }
+   else
+   {
+      GetRestrictionMatrix()->BooleanMult(ess_dofs, true_ess_dofs);
+   }
 
 #ifdef MFEM_DEBUG
    // Verify that in boolean arithmetic: P^T ess_dofs = R ess_dofs.
@@ -1059,13 +1475,464 @@ void ParFiniteElementSpace::GetEssentialTrueDofs(const Array<int>
       }
    }
    MFEM_ASSERT(R->Height() == P->Width(), "!");
+
+   if (!IsVariableOrder())
+   {
+      MFEM_ASSERT(R->Width() == P->Height(), "!");
+      MFEM_ASSERT(R->Width() == ess_dofs.Size(), "!");
+      MFEM_VERIFY(counter == 0, "internal MFEM error: counter = " << counter
+                  << ", rank = " << MyRank << ", " << error_msg);
+   }
+#endif
+
+   MarkerToList(true_ess_dofs, ess_tdof_list);
+}
+
+void ParFiniteElementSpace::GetEssentialTrueDofsVar(const Array<int>
+                                                    &bdr_attr_is_ess,
+                                                    const Array<int> &ess_dofs,
+                                                    Array<int> &true_ess_dofs,
+                                                    int component) const
+{
+   MFEM_VERIFY(IsVariableOrder() && R,
+               "GetEssentialTrueDofsVar is only for variable-order spaces");
+
+   true_ess_dofs.SetSize(R->Height());
+   true_ess_dofs.HostWrite();
+   true_ess_dofs = 0;
+
+   const int ntdofs = tdof2ldof.Size();
+   MFEM_VERIFY(vdim * ntdofs == R->NumRows() &&
+               vdim * ntdofs == true_ess_dofs.Size(), "");
+   MFEM_VERIFY(ldof_ltdof.Size() == ndofs && ess_dofs.Size() == vdim * ndofs, "");
+
+   const bool bynodes = (ordering == Ordering::byNODES);
+   const int vdim_factor = bynodes ? 1 : vdim;
+   const int num_true_dofs = R->NumRows() / vdim;
+   const int tdof_stride = bynodes ? num_true_dofs : 1;
+
+   // Use ldof_ltdof for vertex and element T-dofs
+   for (int l=0; l<ndofs; ++l)
+   {
+      const int tdof = ldof_ltdof[l];
+      if (tdof >= 0 && ess_dofs[l])
+      {
+         for (int vd = 0; vd < vdim; vd++)
+         {
+            if (component >= 0 && vd != component) { continue; }
+            const int vtdof = tdof*vdim_factor + vd*tdof_stride;
+            true_ess_dofs[vtdof] = 1;
+         }
+      }
+   }
+
+   // Find all essential boundary edges and faces.
+   std::set<int> edges, faces;
+   GetEssentialBdrEdgesFaces(bdr_attr_is_ess, edges, faces);
+
+   // Use tdof2ldof for edge and face T-dofs
+   for (int tdof=0; tdof<ntdofs; ++tdof)
+   {
+      // Not set for vertex and element T-dofs
+      if (!tdof2ldof[tdof].set) { continue; }
+
+      const bool edge = tdof2ldof[tdof].isEdge;
+      const int index = tdof2ldof[tdof].idx;
+
+      const bool bdry = edge ? edges.count(index) > 0 : faces.count(index) > 0;
+      if (!bdry) { continue; }
+
+      for (int vd = 0; vd < vdim; vd++)
+      {
+         if (component >= 0 && vd != component) { continue; }
+         const int vtdof = tdof*vdim_factor + vd*tdof_stride;
+         true_ess_dofs[vtdof] = 1;
+      }
+   }
+}
+
+void ParFiniteElementSpace::GetExteriorVDofs(Array<int> &ext_dofs,
+                                             int component) const
+{
+   FiniteElementSpace::GetExteriorVDofs(ext_dofs, component);
+
+   // Make sure that processors without boundary elements mark
+   // their boundary dofs (if they have any).
+   Synchronize(ext_dofs);
+}
+
+void ParFiniteElementSpace::GetBoundaryLoopEdgeDofs(
+   const Array<int> &boundary_element_indices,
+   Array<int> &ess_tdof_list,
+   Array<int> &boundary_edge_dofs_out,
+   Array<int> *ldof_marker,
+   Array<int> *dof_edges,
+   Array<int> *dof_boundary_elements,
+   Array<int> *ess_edge_list)
+{
+   MFEM_VERIFY(!pmesh->Nonconforming(),
+               "GetBoundaryLoopEdgeDofs does not support nonconforming meshes");
+   MFEM_VERIFY(pmesh->Dimension() >= 2,
+               "GetBoundaryLoopEdgeDofs requires 2D or 3D meshes to find 1D edge objects");
+
+   // Call the serial version, then rebuild scratch maps/set from the returned
+   // arrays for the O(1) lookups the parallel reconciliation below needs.
+   Array<int> loc_dofs, loc_edges, loc_belems;
+   FiniteElementSpace::GetBoundaryLoopEdgeDofs(boundary_element_indices, loc_dofs,
+                                               &loc_edges, &loc_belems);
+
+   std::unordered_set<int> boundary_edge_dofs;
+   std::unordered_map<int, int> dof_to_edge_map;
+   std::unordered_map<int, int> dof_to_boundary_element;
+   boundary_edge_dofs.reserve(loc_dofs.Size());
+   dof_to_edge_map.reserve(loc_dofs.Size());
+   dof_to_boundary_element.reserve(loc_dofs.Size());
+   for (int i = 0; i < loc_dofs.Size(); i++)
+   {
+      const int dof = loc_dofs[i];
+      boundary_edge_dofs.insert(dof);
+      dof_to_edge_map[dof] = loc_edges[i];
+      dof_to_boundary_element[dof] = loc_belems[i];
+   }
+
+   // Parallel processing: Build edge sharing lookup table
+   std::unordered_map<int, int> edge_to_group_size;
+   int num_groups = pmesh->GetNGroups();
+
+   int total_shared_edges = 0;
+   for (int group = 1; group < num_groups; group++)
+   {
+      total_shared_edges += pmesh->GroupNEdges(group);
+   }
+   edge_to_group_size.reserve(total_shared_edges);
+
+   for (int group = 1; group < num_groups; group++)
+   {
+      int group_size = pmesh->gtopo.GetGroupSize(group);
+      int num_edges_in_group = pmesh->GroupNEdges(group);
+
+      for (int i = 0; i < num_edges_in_group; i++)
+      {
+         edge_to_group_size.emplace(pmesh->GroupEdge(group, i), group_size);
+      }
+   }
+
+   // Get global indices
+   Array<HYPRE_BigInt> global_edge_indices;
+   pmesh->GetGlobalEdgeIndices(global_edge_indices);
+
+   // Handle dimension-specific boundary element relationships
+   Array<HYPRE_BigInt> global_face_indices;
+   std::unordered_map<int, int> boundary_element_to_companion;
+   std::unordered_set<int> dofs_to_remove;
+
+   const int dim = pmesh->Dimension();
+   if (dim == 3)
+   {
+      // In 3D: boundary elements are faces, we track which face each boundary element is
+      pmesh->GetGlobalFaceIndices(global_face_indices);
+      for (int boundary_element_idx : boundary_element_indices)
+      {
+         int face_index, face_orientation;
+         pmesh->GetBdrElementFace(boundary_element_idx, &face_index, &face_orientation);
+         boundary_element_to_companion[boundary_element_idx] = face_index;
+      }
+
+      std::vector<HYPRE_BigInt> local_data;
+      local_data.reserve(boundary_edge_dofs.size() * 2);
+
+      std::unordered_set<int> processed_edges;
+      processed_edges.reserve(boundary_edge_dofs.size());
+
+      for (const auto& [dof, local_edge] : dof_to_edge_map)
+      {
+         // Skip if already processed this edge
+         if (!processed_edges.insert(local_edge).second) { continue; }
+
+         // Check if edge is shared (fast lookup)
+         auto it = edge_to_group_size.find(local_edge);
+         if (it != edge_to_group_size.end() && it->second > 1)
+         {
+            // Get boundary element and companion index directly from pre-computed map
+            int boundary_element_idx = dof_to_boundary_element[dof];
+            int companion_index = boundary_element_to_companion[boundary_element_idx];
+
+            // Store edge-face pair for 3D artificial boundary detection
+            local_data.push_back(global_edge_indices[local_edge]);
+            local_data.push_back(global_face_indices[companion_index]);
+         }
+      }
+
+      // MPI communication for 3D artificial boundary detection
+      int num_procs = pmesh->GetNRanks();
+      int local_size = local_data.size();
+
+      std::vector<int> mpi_arrays(num_procs * 4);
+      int* all_sizes = mpi_arrays.data();
+      int* displs = all_sizes + num_procs;
+      int* byte_sizes = displs + num_procs;
+      int* byte_displs = byte_sizes + num_procs;
+
+      MPI_Allgather(&local_size, 1, MPI_INT, all_sizes, 1, MPI_INT, pmesh->GetComm());
+
+      int total_size = 0;
+      constexpr int hypre_size = sizeof(HYPRE_BigInt);
+      for (int i = 0; i < num_procs; i++)
+      {
+         displs[i] = total_size;
+         byte_displs[i] = total_size * hypre_size;
+         total_size += all_sizes[i];
+         byte_sizes[i] = all_sizes[i] * hypre_size;
+      }
+
+      if (total_size > 0)
+      {
+         std::vector<HYPRE_BigInt> all_data(total_size);
+         MPI_Allgatherv(local_data.data(), local_size * hypre_size, MPI_BYTE,
+                        all_data.data(), byte_sizes, byte_displs, MPI_BYTE, pmesh->GetComm());
+
+         // Build global-to-local edge mapping
+         std::unordered_map<HYPRE_BigInt, int> global_to_local_edge;
+         global_to_local_edge.reserve(global_edge_indices.Size());
+         for (int i = 0; i < global_edge_indices.Size(); ++i)
+         {
+            global_to_local_edge[global_edge_indices[i]] = i;
+         }
+
+         // Process collected data to find edges in multiple faces (artificial boundaries)
+         std::unordered_map<HYPRE_BigInt, std::unordered_set<HYPRE_BigInt>>edge_to_faces;
+         edge_to_faces.reserve(total_size / 2);
+
+         for (size_t i = 0; i < all_data.size(); i += 2)
+         {
+            edge_to_faces[all_data[i]].insert(all_data[i + 1]);
+         }
+
+         // Mark DOFs from artificial edges for removal
+         dofs_to_remove.reserve(local_data.size() / 4);
+
+         for (size_t i = 0; i < local_data.size(); i += 2)
+         {
+            HYPRE_BigInt global_edge_id = local_data[i];
+
+            // If this edge appears in 2+ distinct faces, it's artificial
+            if (edge_to_faces[global_edge_id].size() >= 2)
+            {
+               int local_edge = global_to_local_edge[global_edge_id];
+               Array<int> local_edge_dofs;
+               GetEdgeDofs(local_edge, local_edge_dofs);
+
+               // Mark boundary DOFs of this edge for removal
+               for (int k = 0; k < local_edge_dofs.Size(); ++k)
+               {
+                  int dof = local_edge_dofs[k];
+                  if (boundary_edge_dofs.count(dof))
+                  {
+                     dofs_to_remove.insert(dof);
+                  }
+               }
+            }
+         }
+      }
+   }
+   else if (dim == 2)
+   {
+      // In 2D the boundary elements are themselves the edges, so there are no
+      // artificial boundary edges to detect. However, for collections with
+      // vertex DOFs (e.g. ND_R2D), a vertex shared by two boundary segments is
+      // interior to the boundary curve and must be dropped. The serial code
+      // does this by erasing a DOF on its second occurrence, which only sees
+      // the occurrences local to this rank. When the two segments meeting at a
+      // vertex live on different ranks, each rank sees a single occurrence and
+      // wrongly keeps the DOF. Reconcile the occurrence parity across each
+      // sharing group: membership in boundary_edge_dofs is the local parity,
+      // and the parities sum (mod 2) to the global occurrence parity.
+      Array<int> boundary_dof_count(GetVSize());
+      boundary_dof_count = 0;
+      for (const int dof : boundary_edge_dofs)
+      {
+         boundary_dof_count[dof] = 1;
+      }
+
+      // implement allreduce(+) as reduce(+) + broadcast
+      gcomm->Reduce<int>(boundary_dof_count, GroupCommunicator::Sum);
+      gcomm->Bcast(boundary_dof_count);
+
+      for (const int dof : boundary_edge_dofs)
+      {
+         if (boundary_dof_count[dof] % 2 == 0)
+         {
+            dofs_to_remove.insert(dof);
+         }
+      }
+   }
+
+   // Remove artificial DOFs
+   for (int dof : dofs_to_remove)
+   {
+      boundary_edge_dofs.erase(dof);
+      dof_to_edge_map.erase(dof);
+      dof_to_boundary_element.erase(dof);
+   }
+
+   // Convert to true DOFs and output
+   ess_tdof_list.SetSize(0);
+   ess_tdof_list.Reserve(boundary_edge_dofs.size());
+   if (ess_edge_list)
+   {
+      // Reset as well, so that it stays in correspondence with ess_tdof_list
+      // when the same output array is reused across calls.
+      ess_edge_list->SetSize(0);
+      ess_edge_list->Reserve(boundary_edge_dofs.size());
+   }
+   // Marker of the boundary edge DOFs. Always computed locally because the
+   // parallel reconciliation below needs it; only copied to the caller's output
+   // if requested (see the ldof_marker parameter).
+   Array<int> local_ldof_marker(GetVSize());
+   local_ldof_marker = 0;
+
+   for (int dof : boundary_edge_dofs)
+   {
+      local_ldof_marker[dof] = 1; // Mark all boundary edge dofs
+   }
+
+   // Make sure that a selected shared DOF is marked on every rank of its
+   // sharing group, including ranks holding none of the selected boundary
+   // elements. Only the group master owns the corresponding true DOF, so
+   // without this the true DOF would be emitted by no rank at all: the
+   // non-master ranks get -1 from GetLocalTDofNumber(), while the master may
+   // not have selected the DOF locally.
+   Synchronize(local_ldof_marker);
+
+   // A DOF marked only through the synchronization above has no local
+   // dof_to_edge_map entry, but the shared edge carrying it is still present in
+   // the local mesh. Build the missing DOF -> edge entries from the shared
+   // edges of the groups, so that ess_edge_list stays in correspondence with
+   // ess_tdof_list. Note that a vertex DOF is not associated with a unique
+   // edge, so it is only resolved when it is an interior DOF of an edge.
+   std::unordered_map<int, int> shared_dof_to_edge;
+   Array<int> shared_edge_dofs;
+   for (int group = 1; group < num_groups; group++)
+   {
+      const int num_edges_in_group = pmesh->GroupNEdges(group);
+      for (int i = 0; i < num_edges_in_group; i++)
+      {
+         const int edge = pmesh->GroupEdge(group, i);
+         GetEdgeInteriorDofs(edge, shared_edge_dofs);
+         for (int k = 0; k < shared_edge_dofs.Size(); k++)
+         {
+            shared_dof_to_edge.emplace(shared_edge_dofs[k], edge);
+         }
+      }
+   }
+
+   // Build parallel arrays for DOFs and corresponding edges
+   std::vector<std::pair<int, int>> tdof_edge_pairs;
+   tdof_edge_pairs.reserve(boundary_edge_dofs.size());
+
+   for (int dof = 0; dof < local_ldof_marker.Size(); dof++)
+   {
+      if (!local_ldof_marker[dof]) { continue; }
+
+      const int tdof = GetLocalTDofNumber(dof);
+      if (tdof < 0) { continue; } // tdof == -1 means not owned by this rank
+
+      int edge = -1;
+      auto it = dof_to_edge_map.find(dof);
+      if (it != dof_to_edge_map.end())
+      {
+         edge = it->second;
+      }
+      else
+      {
+         auto shared_it = shared_dof_to_edge.find(dof);
+         if (shared_it != shared_dof_to_edge.end())
+         {
+            edge = shared_it->second;
+         }
+      }
+      tdof_edge_pairs.push_back({tdof, edge});
+   }
+
+   // Sort by true DOF index to maintain consistent ordering
+   std::sort(tdof_edge_pairs.begin(), tdof_edge_pairs.end());
+
+   // Extract sorted true DOFs and edges
+   for (const auto& pair : tdof_edge_pairs)
+   {
+      ess_tdof_list.Append(pair.first);
+      if (ess_edge_list)
+      {
+         ess_edge_list->Append(pair.second);
+      }
+   }
+
+   // Emit the local boundary-loop DOFs in a deterministic (increasing DOF
+   // index) order shared by all output arrays.
+   std::vector<int> kept(boundary_edge_dofs.begin(), boundary_edge_dofs.end());
+   std::sort(kept.begin(), kept.end());
+
+   boundary_edge_dofs_out.SetSize(0);
+   boundary_edge_dofs_out.Reserve(static_cast<int>(kept.size()));
+   if (dof_edges)
+   {
+      dof_edges->SetSize(0);
+      dof_edges->Reserve(static_cast<int>(kept.size()));
+   }
+   if (dof_boundary_elements)
+   {
+      dof_boundary_elements->SetSize(0);
+      dof_boundary_elements->Reserve(static_cast<int>(kept.size()));
+   }
+   for (int dof : kept)
+   {
+      boundary_edge_dofs_out.Append(dof);
+      if (dof_edges) { dof_edges->Append(dof_to_edge_map[dof]); }
+      if (dof_boundary_elements)
+      {
+         dof_boundary_elements->Append(dof_to_boundary_element[dof]);
+      }
+   }
+
+   if (ldof_marker) { ldof_marker->Swap(local_ldof_marker); }
+}
+
+void ParFiniteElementSpace::GetExteriorTrueDofs(Array<int> &ext_tdof_list,
+                                                int component) const
+{
+   Array<int> ext_dofs, true_ext_dofs;
+
+   GetExteriorVDofs(ext_dofs, component);
+   GetRestrictionMatrix()->BooleanMult(ext_dofs, true_ext_dofs);
+
+#ifdef MFEM_DEBUG
+   // Verify that in boolean arithmetic: P^T ext_dofs = R ext_dofs.
+   Array<int> true_ext_dofs2(true_ext_dofs.Size());
+   auto Pt = std::unique_ptr<HypreParMatrix>(Dof_TrueDof_Matrix()->Transpose());
+
+   const int *ext_dofs_data = ext_dofs.HostRead();
+   Pt->BooleanMult(1, ext_dofs_data, 0, true_ext_dofs2);
+   int counter = 0;
+   const int *ted = true_ext_dofs.HostRead();
+   std::string error_msg = "failed dof: ";
+   for (int i = 0; i < true_ext_dofs.Size(); i++)
+   {
+      if (bool(ted[i]) != bool(true_ext_dofs2[i]))
+      {
+         error_msg += std::to_string(i) += "(R ";
+         error_msg += std::to_string(bool(ted[i])) += " P^T ";
+         error_msg += std::to_string(bool(true_ext_dofs2[i])) += ") ";
+         ++counter;
+      }
+   }
+   MFEM_ASSERT(R->Height() == P->Width(), "!");
    MFEM_ASSERT(R->Width() == P->Height(), "!");
-   MFEM_ASSERT(R->Width() == ess_dofs.Size(), "!");
+   MFEM_ASSERT(R->Width() == ext_dofs.Size(), "!");
    MFEM_VERIFY(counter == 0, "internal MFEM error: counter = " << counter
                << ", rank = " << MyRank << ", " << error_msg);
 #endif
 
-   MarkerToList(true_ess_dofs, ess_tdof_list);
+   MarkerToList(true_ext_dofs, ext_tdof_list);
 }
 
 int ParFiniteElementSpace::GetLocalTDofNumber(int ldof) const
@@ -1263,7 +2130,7 @@ void ParFiniteElementSpace::ExchangeFaceNbrData()
          GetElementVDofs(my_elems[i], ldofs);
          for (int j = 0; j < ldofs.Size(); j++)
          {
-            int ldof = (ldofs[j] >= 0 ? ldofs[j] : -1-ldofs[j]);
+            int ldof = UnsignIndex(ldofs[j]);
 
             if (ldof_marker[ldof] != fn)
             {
@@ -1324,7 +2191,7 @@ void ParFiniteElementSpace::ExchangeFaceNbrData()
          GetElementVDofs(my_elems[i], ldofs);
          for (int j = 0; j < ldofs.Size(); j++)
          {
-            int ldof = (ldofs[j] >= 0 ? ldofs[j] : -1-ldofs[j]);
+            int ldof = UnsignIndex(ldofs[j]);
 
             if (ldof_marker[ldof] != fn)
             {
@@ -1349,14 +2216,15 @@ void ParFiniteElementSpace::ExchangeFaceNbrData()
 
       for (int i = 0; i < num_ldofs; i++)
       {
-         int ldof = (ldofs_fn[i] >= 0 ? ldofs_fn[i] : -1-ldofs_fn[i]);
+         int ldof = UnsignIndex(ldofs_fn[i]);
          ldof_marker[ldof] = i;
       }
 
       for ( ; j < j_end; j++)
       {
-         int ldof = (send_J[j] >= 0 ? send_J[j] : -1-send_J[j]);
-         send_J[j] = (send_J[j] >= 0 ? ldof_marker[ldof] : -1-ldof_marker[ldof]);
+         const int ldof = UnsignIndex(send_J[j]);
+         send_J[j] = (send_J[j] >= 0 ? ldof_marker[ldof] :
+                      FlipIndexSign(ldof_marker[ldof]));
       }
    }
 
@@ -1448,12 +2316,7 @@ void ParFiniteElementSpace::ExchangeFaceNbrData()
    {
       for (int j_end = face_nbr_ldof.GetI()[fn+1]; j < j_end; j++)
       {
-         int ldof = face_nbr_ldof.GetJ()[j];
-         if (ldof < 0)
-         {
-            ldof = -1-ldof;
-         }
-
+         const int ldof = UnsignIndex(face_nbr_ldof.GetJ()[j]);
          face_nbr_glob_dof_map[j] = dof_face_nbr_offsets[fn] + ldof;
       }
    }
@@ -1467,6 +2330,8 @@ void ParFiniteElementSpace::ExchangeFaceNbrData()
 void ParFiniteElementSpace::GetFaceNbrElementVDofs(
    int i, Array<int> &vdofs, DofTransformation &doftrans) const
 {
+   doftrans.SetDofTransformation(nullptr);
+
    face_nbr_element_dof.GetRow(i, vdofs);
 
    if (DoFTransArray[GetFaceNbrFE(i)->GetGeomType()])
@@ -1483,7 +2348,6 @@ void ParFiniteElementSpace::GetFaceNbrElementVDofs(
 DofTransformation *ParFiniteElementSpace::GetFaceNbrElementVDofs(
    int i, Array<int> &vdofs) const
 {
-   DoFTrans.SetDofTransformation(NULL);
    GetFaceNbrElementVDofs(i, vdofs, DoFTrans);
    return DoFTrans.GetDofTransformation() ? &DoFTrans : NULL;
 }
@@ -1496,7 +2360,7 @@ void ParFiniteElementSpace::GetFaceNbrFaceVDofs(int i, Array<int> &vdofs) const
    MFEM_ASSERT(Nonconforming() && i >= pmesh->GetNumFaces(), "");
    int el1, el2, inf1, inf2;
    pmesh->GetFaceElements(i, &el1, &el2);
-   el2 = -1 - el2;
+   el2 = FlipIndexSign(el2);
    pmesh->GetFaceInfos(i, &inf1, &inf2);
    MFEM_ASSERT(0 <= el2 && el2 < face_nbr_element_dof.Size(), "");
    const int nd = face_nbr_element_dof.RowSize(el2);
@@ -1512,22 +2376,41 @@ void ParFiniteElementSpace::GetFaceNbrFaceVDofs(int i, Array<int> &vdofs) const
    for (int j = 0; j < vdofs.Size(); j++)
    {
       const int ldof = vdofs[j];
-      vdofs[j] = (ldof >= 0) ? vol_vdofs[ldof] : -1-vol_vdofs[-1-ldof];
+      vdofs[j] = (ldof >= 0) ? vol_vdofs[ldof] :
+                 FlipIndexSign(vol_vdofs[FlipIndexSign(ldof)]);
    }
 }
 
-const FiniteElement *ParFiniteElementSpace::GetFaceNbrFE(int i) const
+const FiniteElement *ParFiniteElementSpace::GetFaceNbrFE(int i, int ndofs) const
 {
-   const FiniteElement *FE =
-      fec->FiniteElementForGeometry(
-         pmesh->face_nbr_elements[i]->GetGeometryType());
-
    if (NURBSext)
    {
       mfem_error("ParFiniteElementSpace::GetFaceNbrFE"
                  " does not support NURBS!");
    }
-   return FE;
+
+   if (ndofs > 0)
+   {
+      for (int order = fec->GetOrder(); ; ++order)
+      {
+         const FiniteElement *FE =
+            fec->GetFE(pmesh->face_nbr_elements[i]->GetGeometryType(), order);
+         const int ndofs_order = FE->GetDof();
+         if (ndofs_order == ndofs)
+         {
+            return FE;
+         }
+         else if (ndofs_order > ndofs)
+         {
+            MFEM_ABORT("Finite element order not found in GetFaceNbrFE");
+         }
+      }
+   }
+   else
+   {
+      return fec->FiniteElementForGeometry(
+                pmesh->face_nbr_elements[i]->GetGeometryType());
+   }
 }
 
 const FiniteElement *ParFiniteElementSpace::GetFaceNbrFaceFE(int i) const
@@ -1665,11 +2548,37 @@ void ParFiniteElementSpace::GetGhostVertexDofs(const MeshId &id,
    }
 }
 
+static const char* msg_orders_changed =
+   "Element orders changed, you need to Update() the space first.";
+
 void ParFiniteElementSpace::GetGhostEdgeDofs(const MeshId &edge_id,
-                                             Array<int> &dofs) const
+                                             Array<int> &dofs, int variant) const
 {
-   int nv = fec->DofForGeometry(Geometry::POINT);
-   int ne = fec->DofForGeometry(Geometry::SEGMENT);
+   MFEM_VERIFY(!orders_changed, msg_orders_changed);
+
+   int order, ne, base;
+   if (IsVariableOrder())
+   {
+      const int edge = edge_id.index;
+      const int* beg = var_edge_dofs.GetRow(edge);
+
+      base = beg[variant];
+      ne = beg[variant+1] - base;
+
+      base -= nedofs;
+
+      order = var_edge_orders[var_edge_dofs.GetI()[edge] + variant];
+      MFEM_ASSERT(fec->GetNumDof(Geometry::SEGMENT, order) == ne, "");
+   }
+   else
+   {
+      order = fec->GetOrder();
+      ne = fec->GetNumDof(Geometry::SEGMENT, order);
+      base = (edge_id.index - pncmesh->GetNEdges())*ne;
+   }
+
+   int nv = fec->GetNumDof(Geometry::POINT, order);
+
    dofs.SetSize(2*nv + ne);
 
    int V[2], ghost = pncmesh->GetNVertices();
@@ -1684,7 +2593,7 @@ void ParFiniteElementSpace::GetGhostEdgeDofs(const MeshId &edge_id,
       }
    }
 
-   int k = ndofs + ngvdofs + (edge_id.index - pncmesh->GetNEdges())*ne;
+   int k = ndofs + ngvdofs + base;
    for (int j = 0; j < ne; j++)
    {
       dofs[2*nv + j] = k++;
@@ -1694,6 +2603,8 @@ void ParFiniteElementSpace::GetGhostEdgeDofs(const MeshId &edge_id,
 void ParFiniteElementSpace::GetGhostFaceDofs(const MeshId &face_id,
                                              Array<int> &dofs) const
 {
+   MFEM_VERIFY(!orders_changed, msg_orders_changed);
+
    int nfv, V[4], E[4], Eo[4];
    nfv = pmesh->pncmesh->GetFaceVerticesEdges(face_id, V, E, Eo);
 
@@ -1703,13 +2614,64 @@ void ParFiniteElementSpace::GetGhostFaceDofs(const MeshId &face_id,
    int nf_quad = fec->DofForGeometry(Geometry::SQUARE);
    int nf = (nfv == 3) ? nf_tri : nf_quad;
 
-   dofs.SetSize(nfv*(nv + ne) + nf);
+   const int ghost_face_index = face_id.index - pncmesh->GetNFaces();
+
+   Array<int> evar(nfv);
+
+   int base;
+   if (IsVariableOrder())
+   {
+      const int face = face_id.index;
+      const int* beg = var_face_dofs.GetRow(face);
+      constexpr int variant = 0;  // Face variant
+
+      base = beg[variant];
+      nf = beg[variant+1] - base;
+
+      base -= nfdofs;
+
+      int allne = 0;
+
+      const int fo = GetFaceOrder(face, variant);
+      for (int i = 0; i < nfv; i++)
+      {
+         // Find the edge variant matching the face order
+         evar[i] = 0;
+         int eo = 0;
+         while (eo != -1)
+         {
+            eo = GetEdgeOrder(E[i], evar[i]);
+            if (eo == fo)
+            {
+               break;
+            }
+
+            evar[i]++;
+         }
+
+         MFEM_VERIFY(eo == fo, "Edge must have same order as face");
+
+         const int* ebeg = var_edge_dofs.GetRow(E[i]);
+         const int ne_i = ebeg[evar[i] + 1] - ebeg[evar[i]];
+         allne += ne_i;
+      }
+
+      dofs.SetSize((nfv * nv) + allne + nf);
+   }
+   else
+   {
+      base = nf_quad * ghost_face_index;
+      // TODO: why nf_quad and never nf_tri? Is it because only quad faces are
+      // supported for NCMesh? If so, why even have nf_tri?
+
+      dofs.SetSize(nfv*(nv + ne) + nf);
+   }
 
    int offset = 0;
    for (int i = 0; i < nfv; i++)
    {
-      int ghost = pncmesh->GetNVertices();
-      int first = (V[i] < ghost) ? V[i]*nv : (ndofs + (V[i] - ghost)*nv);
+      const int ghost = pncmesh->GetNVertices();
+      const int first = (V[i] < ghost) ? V[i]*nv : (ndofs + (V[i] - ghost)*nv);
       for (int j = 0; j < nv; j++)
       {
          dofs[offset++] = first + j;
@@ -1718,20 +2680,45 @@ void ParFiniteElementSpace::GetGhostFaceDofs(const MeshId &face_id,
 
    for (int i = 0; i < nfv; i++)
    {
-      int ghost = pncmesh->GetNEdges();
-      int first = (E[i] < ghost) ? nvdofs + E[i]*ne
-                  /*          */ : ndofs + ngvdofs + (E[i] - ghost)*ne;
-      const int *ind = fec->DofOrderForOrientation(Geometry::SEGMENT, Eo[i]);
-      for (int j = 0; j < ne; j++)
+      const int ghost = pncmesh->GetNEdges();
+      if (IsVariableOrder())
       {
-         dofs[offset++] = (ind[j] >= 0) ? (first + ind[j])
-                          /*         */ : (-1 - (first + (-1 - ind[j])));
+         const int variant = evar[i];  // Edge variant
+
+         const int* beg = var_edge_dofs.GetRow(E[i]);
+         int ebase = beg[variant];
+         ne = beg[variant+1] - ebase;
+
+         MFEM_ASSERT(ebase == FindEdgeDof(E[i], ne), "sanity check?");
+
+         const int first = (E[i] < ghost) ? nvdofs + ebase
+                           /*          */ : ndofs + ngvdofs + ebase - nedofs;
+
+         const int edge_order = var_edge_orders[var_edge_dofs.GetI()[E[i]] + variant];
+         const int *ind = fec->GetDofOrdering(Geometry::SEGMENT, edge_order, Eo[i]);
+
+         MFEM_ASSERT(fec->GetNumDof(Geometry::SEGMENT, edge_order) == ne, "");
+
+         for (int j = 0; j < ne; j++)
+         {
+            dofs[offset++] = (ind[j] >= 0) ? (first + ind[j]) :
+                             FlipIndexSign(first + FlipIndexSign(ind[j]));
+         }
+      }
+      else
+      {
+         const int first = (E[i] < ghost) ? nvdofs + E[i]*ne
+                           /*          */ : ndofs + ngvdofs + (E[i] - ghost)*ne;
+         const int *ind = fec->DofOrderForOrientation(Geometry::SEGMENT, Eo[i]);
+         for (int j = 0; j < ne; j++)
+         {
+            dofs[offset++] = (ind[j] >= 0) ? (first + ind[j]) :
+                             FlipIndexSign(first + FlipIndexSign(ind[j]));
+         }
       }
    }
 
-   const int ghost_face_index = face_id.index - pncmesh->GetNFaces();
-   int first = ndofs + ngvdofs + ngedofs + nf_quad*ghost_face_index;
-
+   const int first = ndofs + ngvdofs + ngedofs + base;
    for (int j = 0; j < nf; j++)
    {
       dofs[offset++] = first + j;
@@ -1739,20 +2726,74 @@ void ParFiniteElementSpace::GetGhostFaceDofs(const MeshId &face_id,
 }
 
 void ParFiniteElementSpace::GetGhostDofs(int entity, const MeshId &id,
-                                         Array<int> &dofs) const
+                                         Array<int> &dofs, int var) const
 {
    // helper to get ghost vertex, ghost edge or ghost face DOFs
    switch (entity)
    {
       case 0: GetGhostVertexDofs(id, dofs); break;
-      case 1: GetGhostEdgeDofs(id, dofs); break;
+      case 1: GetGhostEdgeDofs(id, dofs, var); break;
       case 2: GetGhostFaceDofs(id, dofs); break;
+   }
+}
+
+void ParFiniteElementSpace::GetBareDofsVar(int entity, int index,
+                                           Array<int> &dofs) const
+{
+   int ned, ghost, first;
+   switch (entity)
+   {
+      case 0:
+         ned = fec->DofForGeometry(Geometry::POINT);
+         ghost = pncmesh->GetNVertices();
+         first = (index < ghost)
+                 ? index*ned // regular vertex
+                 : ndofs + (index - ghost)*ned; // ghost vertex
+         break;
+      case 1:
+         ghost = pncmesh->GetNEdges();
+         {
+            const int* row = var_edge_dofs.GetRow(index);
+            const int* rowNext = var_edge_dofs.GetRow(index + 1);
+            ned = rowNext[0] - row[0];
+            first = (index < ghost)
+                    ? nvdofs + row[0] // regular edge
+                    : ndofs + ngvdofs + row[0] - nedofs; // ghost edge
+         }
+         break;
+      default:
+         ghost = pncmesh->GetNFaces();
+         {
+            const int row0 = FirstFaceDof(index);
+            ned = FirstFaceDof(index + 1) - row0;
+            if (index < ghost) // regular face
+            {
+               first = nvdofs + nedofs + row0;
+            }
+            else // ghost face
+            {
+               first = ndofs + ngvdofs + ngedofs + row0 - nfdofs;
+            }
+         }
+         break;
+   }
+
+   dofs.SetSize(ned);
+   for (int i = 0; i < ned; i++)
+   {
+      dofs[i] = first + i;
    }
 }
 
 void ParFiniteElementSpace::GetBareDofs(int entity, int index,
                                         Array<int> &dofs) const
 {
+   if (IsVariableOrder())
+   {
+      GetBareDofsVar(entity, index, dofs);
+      return;
+   }
+
    int ned, ghost, first;
    switch (entity)
    {
@@ -1800,8 +2841,177 @@ void ParFiniteElementSpace::GetBareDofs(int entity, int index,
    }
 }
 
-int ParFiniteElementSpace::PackDof(int entity, int index, int edof) const
+int ParFiniteElementSpace::PackDofVar(int entity, int index, int edof,
+                                      int var) const
 {
+   int ghost, ned;
+   switch (entity)
+   {
+      case 0:
+         // Vertices have 0 or 1 DOFs, regardless of order.
+         ghost = pncmesh->GetNVertices();
+         ned = fec->DofForGeometry(Geometry::POINT);
+
+         return (index < ghost)
+                ? index*ned + edof // regular vertex
+                : ndofs + (index - ghost)*ned + edof; // ghost vertex
+
+      case 1:
+         ghost = pncmesh->GetNEdges();
+         {
+            const int* row = var_edge_dofs.GetRow(index);
+            MFEM_ASSERT(0 <= var && var < var_edge_dofs.RowSize(index), "");
+            const int d = row[var] + edof;
+            if (index < ghost) // regular edge
+            {
+               return nvdofs + d;
+            }
+            else // ghost edge
+            {
+               return ndofs + ngvdofs + d - nedofs;
+            }
+         }
+      default:
+         ghost = pncmesh->GetNFaces();
+         if (index < ghost) // regular face
+         {
+            MFEM_ASSERT(0 <= var && var < var_face_dofs.RowSize(index), "");
+            return nvdofs + nedofs + FirstFaceDof(index, var) + edof;
+         }
+         else // ghost face
+         {
+            return ndofs + ngvdofs + ngedofs + FirstFaceDof(index, var) - nfdofs + edof;
+         }
+   }
+}
+
+static int bisect(const int* array, int size, int value)
+{
+   const int* end = array + size;
+   const int* pos = std::upper_bound(array, end, value);
+   MFEM_VERIFY(pos != array, "value not found");
+   if (pos == end)
+   {
+      MFEM_VERIFY(*(array+size - 1) == value, "Last entry must be exact")
+   }
+   return pos - array - 1;
+}
+
+void ParFiniteElementSpace::UnpackDofVar(int dof, int &entity, int &index,
+                                         int &edof, int &order) const
+{
+   order = -1;
+   MFEM_ASSERT(dof >= 0, "");
+   if (dof < ndofs)
+   {
+      if (dof < nvdofs) // regular vertex
+      {
+         int nv = fec->DofForGeometry(Geometry::POINT);
+         entity = 0, index = dof / nv, edof = dof % nv;
+         return;
+      }
+      dof -= nvdofs;
+      if (dof < nedofs) // regular edge
+      {
+         entity = 1;
+         index = var_edge_dofmap[dof].index;
+         edof = var_edge_dofmap[dof].edof;
+
+         // Convert from local to global offset.
+         int os = 0;
+         order = -1;
+         const int edge = index;
+         const int nvar = this->GetNVariants(1, edge);
+         for (int v=0; v<nvar; ++v)
+         {
+            const int eo = this->GetEdgeOrder(edge, v);
+            const int dofs = fec->GetNumDof(Geometry::SEGMENT, eo);
+            if (edof < os + dofs)
+            {
+               order = eo;
+               break;
+            }
+
+            os += dofs;
+         }
+
+         MFEM_ASSERT(order >= 0, "");
+
+         edof -= os;  // Local offset
+         return;
+      }
+      dof -= nedofs;
+      if (dof < nfdofs) // regular face
+      {
+         entity = 2;
+         index = var_face_dofmap[dof].index;
+         edof = var_face_dofmap[dof].edof;
+
+         // Convert from local to global offset.
+         int os = 0;
+         order = -1;
+         const int face = index;
+         const Geometry::Type geom = pncmesh->GetFaceGeometry(face);
+         const int nvar = this->GetNVariants(2, face);
+         for (int v=0; v<nvar; ++v)
+         {
+            const int fo = this->GetFaceOrder(face, v);
+            const int dofs = fec->GetNumDof(geom, fo);
+            if (edof < os + dofs)
+            {
+               order = fo;
+               break;
+            }
+
+            os += dofs;
+         }
+
+         MFEM_ASSERT(order >= 0, "");
+
+         edof -= os;  // Local offset
+         return;
+      }
+      MFEM_ABORT("Cannot unpack internal DOF");
+   }
+   else
+   {
+      dof -= ndofs;
+      if (dof < ngvdofs) // ghost vertex
+      {
+         int nv = fec->DofForGeometry(Geometry::POINT);
+         entity = 0, index = pncmesh->GetNVertices() + dof / nv, edof = dof % nv;
+         return;
+      }
+
+      dof -= ngvdofs;
+      if (dof < ngedofs) // ghost edge
+      {
+         entity = 1;
+         index = var_edge_dofmap[dof + nedofs].index;
+         edof = var_edge_dofmap[dof + nedofs].edof;
+         return;
+      }
+
+      dof -= ngedofs;
+      if (dof < ngfdofs) // ghost face
+      {
+         entity = 2;
+         index = var_face_dofmap[dof + nfdofs].index;
+         edof = var_face_dofmap[dof + nfdofs].edof;
+         return;
+      }
+      MFEM_ABORT("Out of range DOF.");
+   }
+}
+
+int ParFiniteElementSpace::PackDof(int entity, int index, int edof,
+                                   int var) const
+{
+   if (IsVariableOrder())
+   {
+      return PackDofVar(entity, index, edof, var);
+   }
+
    // DOFs are ordered as follows:
    // vertices | edges | faces | internal | ghost vert. | g. edges | g. faces
 
@@ -1841,25 +3051,22 @@ int ParFiniteElementSpace::PackDof(int entity, int index, int edof) const
    }
 }
 
-static int bisect(const int* array, int size, int value)
-{
-   const int* end = array + size;
-   const int* pos = std::upper_bound(array, end, value);
-   MFEM_VERIFY(pos != array, "value not found");
-   if (pos == end)
-   {
-      MFEM_VERIFY(*(array+size - 1) == value, "Last entry must be exact")
-   }
-   return pos - array - 1;
-}
-
 /** Dissect a DOF number to obtain the entity type (0=vertex, 1=edge, 2=face),
  *  entity index and the DOF number within the entity.
  */
 void ParFiniteElementSpace::UnpackDof(int dof,
-                                      int &entity, int &index, int &edof) const
+                                      int &entity, int &index,
+                                      int &edof, int &order) const
 {
-   MFEM_VERIFY(dof >= 0, "");
+   order = -1;
+
+   if (IsVariableOrder())
+   {
+      UnpackDofVar(dof, entity, index, edof, order);
+      return;
+   }
+
+   MFEM_ASSERT(dof >= 0, "");
    if (dof < ndofs)
    {
       if (dof < nvdofs) // regular vertex
@@ -1880,7 +3087,7 @@ void ParFiniteElementSpace::UnpackDof(int dof,
       {
          if (uni_fdof >= 0) // uniform faces
          {
-            int nf = fec->DofForGeometry(pncmesh->GetFaceGeometry(0));
+            int nf = fec->DofForGeometry(pmesh->GetTypicalFaceGeometry());
             index = dof / nf, edof = dof % nf;
          }
          else // mixed faces or var-order space
@@ -1933,9 +3140,9 @@ struct PMatrixElement
 {
    HYPRE_BigInt column;
    int stride;
-   real_t value;
+   double value;
 
-   PMatrixElement(HYPRE_BigInt col = 0, int str = 0, real_t val = 0)
+   PMatrixElement(HYPRE_BigInt col = 0, int str = 0, double val = 0)
       : column(col), stride(str), value(val) {}
 
    bool operator<(const PMatrixElement &other) const
@@ -1944,8 +3151,8 @@ struct PMatrixElement
    typedef std::vector<PMatrixElement> List;
 };
 
-/** Represents one row of the P matrix, for the construction code below.
- *  The row is complete: diagonal and offdiagonal elements are not distinguished.
+/** Represents one row of the P matrix, for the construction code below. The row
+ *  is complete: diagonal and off-diagonal elements are not distinguished.
  */
 struct PMatrixRow
 {
@@ -1984,7 +3191,7 @@ struct PMatrixRow
 
    void write(std::ostream &os, real_t sign) const
    {
-      bin_io::write<int>(os, elems.size());
+      bin_io::write<int>(os, static_cast<int>(elems.size()));
       for (unsigned i = 0; i < elems.size(); i++)
       {
          const PMatrixElement &e = elems[i];
@@ -2007,39 +3214,209 @@ struct PMatrixRow
    }
 };
 
+class NeighborOrderMessage : public VarMessage<VarMessageTag::NEIGHBOR_ORDER_VM>
+{
+public:
+   typedef NCMesh::MeshId MeshId;
+   typedef ParNCMesh::GroupId GroupId;
+
+   struct OrderInfo
+   {
+      int entity, index, order;
+      GroupId group;
+
+      OrderInfo(int ent, int idx, int p, GroupId grp)
+         : entity(ent), index(idx), order(p), group(grp) {}
+   };
+
+   NeighborOrderMessage() : pncmesh(NULL) {}
+
+   void AddOrder(int ent, int idx, int p, GroupId grp)
+   {
+      msgs.emplace_back(ent, idx, p, grp);
+   }
+
+   void SetNCMesh(ParNCMesh* pnc) { pncmesh = pnc; }
+
+   const std::vector<OrderInfo>& GetMsgs() const { return msgs; }
+
+   typedef std::map<int, NeighborOrderMessage> Map;
+
+protected:
+   std::vector<OrderInfo> msgs;
+
+   ParNCMesh *pncmesh;
+
+   /// Encode a NeighborOrderMessage for sending via MPI.
+   void Encode(int rank) override;
+   /// Decode a NeighborOrderMessage received via MPI.
+   void Decode(int rank) override;
+};
+
+void NeighborOrderMessage::Encode(int rank)
+{
+   std::ostringstream stream;
+
+   Array<MeshId> ent_ids[3];
+   Array<GroupId> group_ids[3];
+   Array<int> row_idx[3];
+
+   // Encode MeshIds and groups
+   for (unsigned i = 0; i < msgs.size(); i++)
+   {
+      const OrderInfo &ri = msgs[i];
+      const MeshId &id = *pncmesh->GetNCList(ri.entity).GetMeshIdAndType(ri.index).id;
+      ent_ids[ri.entity].Append(id);
+      row_idx[ri.entity].Append(i);
+      group_ids[ri.entity].Append(ri.group);
+   }
+
+   Array<GroupId> all_group_ids;
+   all_group_ids.Reserve(msgs.size());
+   for (int i = 0; i < 3; i++)
+   {
+      all_group_ids.Append(group_ids[i]);
+   }
+
+   pncmesh->AdjustMeshIds(ent_ids, rank);
+   pncmesh->EncodeMeshIds(stream, ent_ids);
+   pncmesh->EncodeGroups(stream, all_group_ids);
+
+   // Write all rows to the stream
+   for (int ent = 0; ent < 3; ent++)
+   {
+      for (int i = 0; i < ent_ids[ent].Size(); i++)
+      {
+         const OrderInfo &ri = msgs[row_idx[ent][i]];
+         MFEM_ASSERT(ent == ri.entity, "");
+
+         bin_io::write<int>(stream, ri.order);
+      }
+   }
+
+   msgs.clear();
+   stream.str().swap(data);
+}
+
+void NeighborOrderMessage::Decode(int rank)
+{
+   std::istringstream stream(data);
+
+   Array<MeshId> ent_ids[3];
+   Array<GroupId> group_ids;
+
+   // decode vertex/edge/face IDs and groups
+   pncmesh->DecodeMeshIds(stream, ent_ids);
+   pncmesh->DecodeGroups(stream, group_ids);
+
+   int nrows = ent_ids[0].Size() + ent_ids[1].Size() + ent_ids[2].Size();
+   MFEM_ASSERT(nrows == group_ids.Size(), "");
+
+   msgs.clear();
+   msgs.reserve(nrows);
+
+   // Read messages. ent = {0,1,2} means vertex, edge and face entity
+   for (int ent = 1, gi = 0; ent < 3; ent++)
+   {
+      // extract the vertex list, edge list or face list.
+      const Array<MeshId> &ids = ent_ids[ent];
+      for (int i = 0; i < ids.Size(); i++)
+      {
+         const MeshId &id = ids[i];
+         // read the particular value off the stream.
+         int order_i = bin_io::read<int>(stream);
+
+         // Create an entry for this entity, recording the index of the mesh
+         // element
+         msgs.emplace_back(ent, id.index, order_i, group_ids[gi++]);
+      }
+   }
+}
+
 /** Represents a message to another processor containing P matrix rows.
- *  Used by ParFiniteElementSpace::ParallelConformingInterpolation.
+ *  Used by ParFiniteElementSpace::BuildParallelConformingInterpolation.
  */
-class NeighborRowMessage : public VarMessage<314>
+class NeighborRowMessage : public VarMessage<VarMessageTag::NEIGHBOR_ROW_VM>
 {
 public:
    typedef NCMesh::MeshId MeshId;
    typedef ParNCMesh::GroupId GroupId;
    struct RowInfo
    {
-      int entity, index, edof;
+      int entity, index, edof, var;
       GroupId group;
       PMatrixRow row;
 
-      RowInfo(int ent, int idx, int edof, GroupId grp, const PMatrixRow &row)
-         : entity(ent), index(idx), edof(edof), group(grp), row(row) {}
+      RowInfo(int ent, int idx, int edof, GroupId grp, const PMatrixRow &row,
+              int v = 0)
+         : entity(ent), index(idx), edof(edof), var(v), group(grp), row(row) {}
 
-      RowInfo(int ent, int idx, int edof, GroupId grp)
-         : entity(ent), index(idx), edof(edof), group(grp) {}
+      RowInfo(int ent, int idx, int edof, GroupId grp, int v = 0)
+         : entity(ent), index(idx), edof(edof), var(v), group(grp) {}
    };
 
    NeighborRowMessage() : pncmesh(NULL) {}
 
    void AddRow(int entity, int index, int edof, GroupId group,
-               const PMatrixRow &row)
+               const PMatrixRow &row, int order)
    {
-      rows.emplace_back(entity, index, edof, group, row);
+      int var = 0;
+      if (varOrder && entity == 1)
+      {
+         bool found = false;
+         while (!found)
+         {
+            const int order_v = fes->GetEdgeOrder(index, var);
+            MFEM_ASSERT(order_v >= 0, "");
+            if (order == order_v)
+            {
+               found = true;
+            }
+            else
+            {
+               var++;
+            }
+         }
+         if (!found)
+         {
+            var = -1;
+         }
+      }
+      else if (varOrder && entity == 2)
+      {
+         bool found = false;
+         while (!found)
+         {
+            const int order_v = fes->GetFaceOrder(index, var);
+            MFEM_ASSERT(order_v >= 0, "");
+            if (order == order_v)
+            {
+               found = true;
+            }
+            else
+            {
+               var++;
+            }
+         }
+
+         if (!found)
+         {
+            var = -1;
+         }
+      }
+
+      rows.emplace_back(entity, index, edof, group, row, var);
    }
 
    const std::vector<RowInfo>& GetRows() const { return rows; }
 
    void SetNCMesh(ParNCMesh* pnc) { pncmesh = pnc; }
    void SetFEC(const FiniteElementCollection* fec_) { this->fec = fec_; }
+   void SetSpace(const ParFiniteElementSpace* fes_)
+   {
+      this->fes = fes_;
+      varOrder = fes->IsVariableOrder();
+   }
 
    typedef std::map<int, NeighborRowMessage> Map;
 
@@ -2048,6 +3425,12 @@ protected:
 
    ParNCMesh *pncmesh;
    const FiniteElementCollection* fec;
+   const ParFiniteElementSpace* fes;
+
+   bool varOrder = false;
+
+   int GetEdgeVarOffset(int edge, int var);
+   int GetFaceVarOffset(int face, int var);
 
    /// Encode a NeighborRowMessage for sending via MPI.
    void Encode(int rank) override;
@@ -2063,7 +3446,7 @@ void NeighborRowMessage::Encode(int rank)
    Array<GroupId> group_ids[3];
    Array<int> row_idx[3];
 
-   // encode MeshIds and groups
+   // Encode MeshIds and groups
    for (unsigned i = 0; i < rows.size(); i++)
    {
       const RowInfo &ri = rows[i];
@@ -2074,7 +3457,7 @@ void NeighborRowMessage::Encode(int rank)
    }
 
    Array<GroupId> all_group_ids;
-   all_group_ids.Reserve(rows.size());
+   all_group_ids.Reserve(static_cast<int>(rows.size()));
    for (int i = 0; i < 3; i++)
    {
       all_group_ids.Append(group_ids[i]);
@@ -2084,7 +3467,7 @@ void NeighborRowMessage::Encode(int rank)
    pncmesh->EncodeMeshIds(stream, ent_ids);
    pncmesh->EncodeGroups(stream, all_group_ids);
 
-   // write all rows to the stream
+   // Write all rows to the stream
    for (int ent = 0; ent < 3; ent++)
    {
       const Array<MeshId> &ids = ent_ids[ent];
@@ -2101,27 +3484,76 @@ void NeighborRowMessage::Encode(int rank)
                    << int(id.local) << ")" << std::endl;
 #endif
 
-         // handle orientation and sign change
+         // Handle orientation and sign change
          int edof = ri.edof;
+         int order_i = fec->GetOrder();
          real_t s = 1.0;
          if (ent == 1)
          {
-            int eo = pncmesh->GetEdgeNCOrientation(id);
-            const int* ind = fec->DofOrderForOrientation(Geometry::SEGMENT, eo);
-            if ((edof = ind[edof]) < 0)
+            const int eo = pncmesh->GetEdgeNCOrientation(id);
+
+            const int *ind = nullptr;
+            int osvar = 0;  // Offset for DOFs in the variable-order case
+            if (varOrder)
             {
-               edof = -1 - edof;
+               order_i = fes->GetEdgeOrder(ri.index, ri.var);
+               ind = fec->GetDofOrdering(Geometry::SEGMENT, order_i, eo);
+            }
+            else
+            {
+               ind = fec->DofOrderForOrientation(Geometry::SEGMENT, eo);
+            }
+
+            if (ind && (edof = ind[edof]) < 0)
+            {
+               edof = FlipIndexSign(edof);
                s = -1;
             }
+
+            edof += osvar;
+         }
+
+         if (ent == 2 && varOrder)
+         {
+            int var = ri.var;
+            order_i = fes->GetFaceOrder(ri.index, var);
          }
 
          bin_io::write<int>(stream, edof);
+         bin_io::write<int>(stream, order_i);
          ri.row.write(stream, s);
       }
    }
 
    rows.clear();
    stream.str().swap(data);
+}
+
+int NeighborRowMessage::GetEdgeVarOffset(int edge, int var)
+{
+   int os = 0;
+   for (int v=0; v<var; ++v)
+   {
+      const int eo = fes->GetEdgeOrder(edge, v);
+      const int dofs = fec->GetNumDof(Geometry::SEGMENT, eo);
+      os += dofs;
+   }
+
+   return os;
+}
+
+int NeighborRowMessage::GetFaceVarOffset(int face, int var)
+{
+   Geometry::Type geom = pncmesh->GetFaceGeometry(face);
+   int os = 0;
+   for (int v=0; v<var; ++v)
+   {
+      const int fo = fes->GetFaceOrder(face, v);
+      const int dofs = fec->GetNumDof(geom, fo);
+      os += dofs;
+   }
+
+   return os;
 }
 
 void NeighborRowMessage::Decode(int rank)
@@ -2151,6 +3583,8 @@ void NeighborRowMessage::Decode(int rank)
          const MeshId &id = ids[i];
          // read the particular element dof value off the stream.
          int edof = bin_io::read<int>(stream);
+         int order_i = bin_io::read<int>(stream);
+         MFEM_ASSERT(order_i >= 0, "");
 
          // Handle orientation and sign change. This flips the sign on dofs
          // where necessary, and for edges and faces also reorders if flipped,
@@ -2159,17 +3593,104 @@ void NeighborRowMessage::Decode(int rank)
          // reflections.
          const int *ind = nullptr;
          Geometry::Type geom = Geometry::Type::INVALID;
+         int osvar = 0;
+         int var = 0;
          if (ent == 1)
          {
             // edge NC orientation is element defined.
             int eo = pncmesh->GetEdgeNCOrientation(id);
-            ind = fec->DofOrderForOrientation(Geometry::SEGMENT, eo);
+
+            if (varOrder)
+            {
+               int order = -1;
+               bool found = false;
+               while (!found)
+               {
+                  order = fes->GetEdgeOrder(id.index, var);
+                  if (order == -1)
+                  {
+                     // Not found
+                     var = -1;
+                     break;
+                  }
+                  if (order == order_i)
+                  {
+                     found = true;
+                  }
+                  else
+                  {
+                     var++;
+                  }
+               }
+
+               if (order < 0)
+               {
+                  // Read the stream for this row and ignore it. This is an
+                  // invalid row for an intermediate order or ghost edge not
+                  // used on this rank.
+                  RowInfo tmprow(1, 0, 0, 0);  // Fake, unused row, just to read stream.
+                  tmprow.row.read(stream, 1.0);
+                  gi++;
+                  continue;
+               }
+               ind = fec->GetDofOrdering(Geometry::SEGMENT, order, eo);
+            }
+            else
+            {
+               ind = fec->DofOrderForOrientation(Geometry::SEGMENT, eo);
+            }
          }
          else if (ent == 2)
          {
             geom = pncmesh->GetFaceGeometry(id.index);
-            int fo = pncmesh->GetFaceOrientation(id.index);
-            ind = fec->DofOrderForOrientation(geom, fo);
+            const int fo = pncmesh->GetFaceOrientation(id.index);
+            if (varOrder)
+            {
+               MFEM_ASSERT(geom == Geometry::SQUARE,
+                           "Only quadrilateral faces are supported in "
+                           "variable-order spaces");
+
+               int order = -1;
+               bool found = false;
+               while (!found)
+               {
+                  order = fes->GetFaceOrder(id.index, var);
+                  if (order == -1)
+                  {
+                     // Not found
+                     var = -1;
+                     break;
+                  }
+                  if (order == order_i)
+                  {
+                     found = true;
+                  }
+                  else
+                  {
+                     var++;
+                  }
+               }
+
+               if (order < 0)
+               {
+                  // Read the stream for this row and ignore it. This is an
+                  // invalid row for an intermediate order or ghost face not
+                  // used on this rank.
+                  RowInfo tmprow(1, 0, 0, 0);  // Fake, unused row, just to read stream.
+                  tmprow.row.read(stream, 1.0);
+                  gi++;
+                  continue;
+               }
+
+               if (order >= 0)
+               {
+                  ind = fec->GetDofOrdering(geom, order, fo);
+               }
+            }
+            else
+            {
+               ind = fec->DofOrderForOrientation(geom, fo);
+            }
          }
          // Tri faces with second order basis have dofs that must be processed
          // in pairs, as the doftransformation is not diagonal.
@@ -2186,16 +3707,18 @@ void NeighborRowMessage::Decode(int rank)
 
          // If edof arrived with a negative index, flip it, and the scaling.
          real_t s = (edof < 0) ? -1.0 : 1.0;
-         edof = (edof < 0) ? -1 - edof : edof;
+         edof = UnsignIndex(edof);
          if (ind && (edof = ind[edof]) < 0)
          {
-            edof = -1 - edof;
+            edof = FlipIndexSign(edof);
             s *= -1.0;
          }
 
+         edof += osvar;
+
          // Create a row for this entity, recording the index of the mesh
          // element
-         rows.emplace_back(ent, id.index, edof, group_ids[gi++]);
+         rows.emplace_back(ent, id.index, edof, group_ids[gi++], var);
          rows.back().row.read(stream, s);
 
 #ifdef MFEM_DEBUG_PMATRIX
@@ -2234,13 +3757,14 @@ void NeighborRowMessage::Decode(int rank)
             const int fo = pncmesh->GetFaceOrientation(next_id.index);
             ind = fec->DofOrderForOrientation(geom, fo);
             edof = bin_io::read<int>(stream);
+            order_i = bin_io::read<int>(stream);
 
             // If edof arrived with a negative index, flip it, and the scaling.
             s = (edof < 0) ? -1.0 : 1.0;
-            edof = (edof < 0) ? -1 - edof : edof;
+            edof = UnsignIndex(edof);
             if (ind && (edof = ind[edof]) < 0)
             {
-               edof = -1 - edof;
+               edof = FlipIndexSign(edof);
                s *= -1.0;
             }
 
@@ -2288,15 +3812,16 @@ ParFiniteElementSpace::ScheduleSendRow(const PMatrixRow &row, int dof,
                                        GroupId group_id,
                                        NeighborRowMessage::Map &send_msg) const
 {
-   int ent, idx, edof;
-   UnpackDof(dof, ent, idx, edof);
+   int ent, idx, edof, order;
+   UnpackDof(dof, ent, idx, edof, order);
 
    for (const auto &rank : pncmesh->GetGroup(group_id))
    {
       if (rank != MyRank)
       {
          NeighborRowMessage &msg = send_msg[rank];
-         msg.AddRow(ent, idx, edof, group_id, row);
+         msg.SetSpace(this);
+         msg.AddRow(ent, idx, edof, group_id, row, order);
          msg.SetNCMesh(pncmesh);
          msg.SetFEC(fec);
 #ifdef MFEM_PMATRIX_STATS
@@ -2310,8 +3835,8 @@ void ParFiniteElementSpace::ForwardRow(const PMatrixRow &row, int dof,
                                        GroupId group_sent_id, GroupId group_id,
                                        NeighborRowMessage::Map &send_msg) const
 {
-   int ent, idx, edof;
-   UnpackDof(dof, ent, idx, edof);
+   int ent, idx, edof, order;
+   UnpackDof(dof, ent, idx, edof, order);
 
    const ParNCMesh::CommGroup &group = pncmesh->GetGroup(group_id);
    for (unsigned i = 0; i < group.size(); i++)
@@ -2321,7 +3846,8 @@ void ParFiniteElementSpace::ForwardRow(const PMatrixRow &row, int dof,
       {
          NeighborRowMessage &msg = send_msg[rank];
          GroupId invalid = -1; // to prevent forwarding again
-         msg.AddRow(ent, idx, edof, invalid, row);
+         msg.SetSpace(this);
+         msg.AddRow(ent, idx, edof, invalid, row, order);
          msg.SetNCMesh(pncmesh);
          msg.SetFEC(fec);
 #ifdef MFEM_PMATRIX_STATS
@@ -2399,14 +3925,366 @@ void ParFiniteElementSpace
 }
 #endif
 
+void ParFiniteElementSpace::ScheduleSendOrder(
+   int ent, int idx, int order, GroupId group_id,
+   NeighborOrderMessage::Map &send_msg) const
+{
+   for (const auto &rank : pncmesh->GetGroup(group_id))
+   {
+      if (rank != MyRank)
+      {
+         NeighborOrderMessage &msg = send_msg[rank];
+         msg.AddOrder(ent, idx, order, group_id);
+         msg.SetNCMesh(pncmesh);
+      }
+   }
+}
+
+bool ParFiniteElementSpace::OrderPropagation(
+   const std::set<int> &edges, const std::set<int> &faces,
+   Array<VarOrderBits> &edge_orders, Array<VarOrderBits> &face_orders) const
+{
+   // Initialize `changed` flag, based on serial changes to edges and faces.
+   bool changed = edges.size() > 0 || faces.size() > 0;
+
+   // If no rank has changes, exit.
+   int orders_changed = (int) changed;
+   MPI_Allreduce(MPI_IN_PLACE, &orders_changed, 1, MPI_INT, MPI_MAX, MyComm);
+   if (orders_changed == 0)
+   {
+      return true;
+   }
+
+   NeighborOrderMessage::Map send_msg;
+
+   // Schedule messages
+   for (int entity = 1; entity <= 2; ++entity)
+   {
+      const std::set<int> &indices = entity == 1 ? edges : faces;
+      const Array<VarOrderBits> &orders = entity == 1 ? edge_orders : face_orders;
+      for (auto idx : indices)
+      {
+         GroupId group = pncmesh->GetEntityGroupId(entity, idx);
+
+         if (group != 0)
+         {
+            ScheduleSendOrder(entity, idx, MinOrder(orders[idx]),
+                              group, send_msg);
+         }
+      }
+   }
+
+   // Send messages
+   NeighborOrderMessage::IsendAll(send_msg, MyComm);
+
+   MPI_Barrier(MyComm); // This barrier is necessary for hp-refinement
+
+   NeighborOrderMessage recv_msg;
+   recv_msg.SetNCMesh(pncmesh);
+
+   // Check for and receive incoming messages
+   int rank, size;
+   while (NeighborOrderMessage::IProbe(rank, size, MyComm))
+   {
+      // Note that Recv calls Decode(rank), setting msgs in recv_msg.
+      recv_msg.Recv(rank, size, MyComm);
+
+      for (const auto &ri : recv_msg.GetMsgs())
+      {
+         const VarOrderBits mask = (VarOrderBits(1) << ri.order);
+         if (ri.entity == 1)
+         {
+            const VarOrderBits initOrders = edge_orders[ri.index];
+            edge_orders[ri.index] |= mask;
+            if (edge_orders[ri.index] != initOrders)
+            {
+               changed = true;
+            }
+         }
+         else if (ri.entity == 2)
+         {
+            const VarOrderBits initOrders = face_orders[ri.index];
+            face_orders[ri.index] |= mask;
+            if (face_orders[ri.index] != initOrders)
+            {
+               changed = true;
+            }
+         }
+         else
+         {
+            MFEM_ABORT("Invalid entity type");
+         }
+      }
+   }
+
+   // Clean up possible remaining messages in the queue to avoid receiving them
+   // erroneously in the next run
+   while (NeighborOrderMessage::IProbe(rank, size, MyComm))
+   {
+      recv_msg.RecvDrop(rank, size, MyComm);
+   }
+
+   // Make sure we can discard all send buffers
+   NeighborOrderMessage::WaitAllSent(send_msg);
+
+   orders_changed = (int) changed;
+   MPI_Allreduce(MPI_IN_PLACE, &orders_changed, 1, MPI_INT, MPI_MAX, MyComm);
+   return (orders_changed == 0);
+}
+
+void ParFiniteElementSpace::MarkIntermediateEntityDofs(
+   int entity, Array<bool> & intermediate) const
+{
+   if (!IsVariableOrder()) { return; }
+
+   MFEM_VERIFY(intermediate.Size() == ndofs, "");
+
+   const int os = entity == 1 ? nvdofs : nvdofs + nedofs;
+
+   const int n = entity == 1 ? pmesh->GetNEdges() : pmesh->GetNFaces();
+   for (int e=0; e<n; ++e)
+   {
+      const int nvar = GetNVariants(entity, e);
+      for (int var = 1; var < nvar - 1; ++var)  // Intermediate variants
+      {
+         Array<int> dofs;
+         GetEntityDofs(entity, e, dofs, Geometry::INVALID, // dummy geom
+                       var);
+         for (auto dof : dofs)
+         {
+            if (dof >= os) // Skip dofs for vertices (and edges in face case)
+            {
+               intermediate[dof] = true;
+            }
+         }
+      }
+   }
+}
+
+void ParFiniteElementSpace::SetVarDofMap(const Table & dofs,
+                                         Array<VarOrderDofInfo> & dmap)
+{
+   if (dofs.Size() < 1)
+   {
+      dmap.SetSize(0);
+      return;
+   }
+
+   MFEM_ASSERT(dofs.RowSize(dofs.Size() - 1) == 1, "");
+   const int* rowLast = dofs.GetRow(dofs.Size() - 1);
+   const int ndofs = rowLast[0];
+
+   dmap.SetSize(ndofs);
+
+   for (int r = 0; r < dofs.Size() - 1; ++r)
+   {
+      const int* row = dofs.GetRow(r);
+      const int* row1 = dofs.GetRow(r+1);
+
+      for (int d=row[0]; d<row1[0]; ++d)  // d = dof
+      {
+         dmap[d].index = r;  // row index
+         dmap[d].edof = d - row[0];  // entity index
+      }
+   }
+}
+
+void ParFiniteElementSpace::SetTDOF2LDOFinfo(int ntdofs, int vdim_factor,
+                                             int dof_stride, int allnedofs)
+{
+   if (!IsVariableOrder()) { return; }
+
+   tdof2ldof.SetSize(ntdofs);
+   for (int i=0; i<ntdofs; ++i)
+   {
+      tdof2ldof[i].set = false;
+   }
+
+   // All T-dofs are on conforming and master edges and faces, and we only need
+   // data for such entities shared with other MPI ranks.
+
+   for (int entity = 1; entity < pmesh->Dimension(); entity++)
+   {
+      const Table &ent_dofs = (entity == 1) ? var_edge_dofs : var_face_dofs;
+      const int num_ent = (entity == 1) ? pmesh->GetNEdges() :
+                          pmesh->GetNFaces();
+      MFEM_ASSERT(ent_dofs.Size() >= num_ent+1, "");
+
+      for (int idx = 0; idx < num_ent; idx++)
+      {
+         if (ent_dofs.RowSize(idx) == 0) { continue; }
+
+         Geometry::Type geom =
+            (entity == 1) ? Geometry::SEGMENT : pmesh->GetFaceGeometry(idx);
+
+         // Loop over all DOFs to find T-dofs, since some T-dofs may not be
+         // contained in the L-dofs.
+
+         // Get the lowest order variant DOFs and FE
+         Array<int> dofs;
+         const int order0 = GetEntityDofs(entity, idx, dofs, geom, 0);
+
+         int numVert = 2;  // Edge case
+         if (entity == 2)  // Face case
+         {
+            Array<int> verts;
+            pmesh->GetFaceVertices(idx, verts);
+            numVert = verts.Size();
+            MFEM_VERIFY(numVert == 4, "Only quadrilateral faces are supported");
+         }
+
+         // Interior DOFs start at index idof0
+         const int idof0 = GetNumBorderDofs(geom, order0);
+         const int minOrder = entity == 1 ? edge_min_nghb_order[idx] :
+                              face_min_nghb_order[idx];
+
+         constexpr int vd = 0;  // First vector dimension only
+         for (int i=idof0; i<dofs.Size(); ++i)
+         {
+            const int dof_i = dofs[i];
+            const int vdof_i = dof_i*vdim_factor + vd*dof_stride;
+            const int tdof = ldof_ltdof[vdof_i];
+            if (tdof < 0) { continue; }
+
+            MFEM_ASSERT(!tdof2ldof[tdof].set, "");
+
+            tdof2ldof[tdof].set = true;
+            tdof2ldof[tdof].minOrder = minOrder;
+            tdof2ldof[tdof].isEdge = (entity == 1);
+            tdof2ldof[tdof].idx = idx;
+         }
+      }
+   }
+}
+
+void ParFiniteElementSpace
+::SetRestrictionMatrixEdgesFaces(int vdim_factor, int dof_stride,
+                                 int tdof_stride, const Array<int> &dof_tdof,
+                                 const Array<HYPRE_BigInt> &dof_offs)
+{
+   MFEM_VERIFY(IsVariableOrder(), "");
+
+   const int ntdofs = tdof2ldof.Size();
+   MFEM_VERIFY(vdim * ntdofs == R->NumRows(), "");
+
+   int prevEntity = -1;
+   int prevIndex = -1;
+   int tdi = -1;
+   int idof0 = -1;
+   Array<int> ldofs, tdofs;
+   DenseMatrix I;
+
+   for (int tdof=0; tdof<ntdofs; ++tdof)
+   {
+      if (!tdof2ldof[tdof].set) { continue; } // Skip vertex and element T-dofs
+
+      const int minOrder = tdof2ldof[tdof].minOrder;
+      const bool edge = tdof2ldof[tdof].isEdge;
+      const int index = tdof2ldof[tdof].idx;
+      const int entity = edge ? 1 : 2;
+      MFEM_ASSERT(!pncmesh->IsGhost(entity, index),
+                  "True DOFs are not defined on ghost entities");
+
+      if (entity != prevEntity || index != prevIndex)
+      {
+         tdi = 0;
+      }
+      else
+      {
+         tdi++;
+      }
+
+      prevEntity = entity;
+      prevIndex = index;
+
+      if (tdi == 0)  // Update I for a new entity
+      {
+         // Only square faces are supported currently
+         const Geometry::Type geom = edge ? Geometry::SEGMENT : Geometry::SQUARE;
+
+         const FiniteElement *feT = fec->FiniteElementForGeometry(geom);
+         const FiniteElement *feL = fec->FiniteElementForGeometry(geom);
+
+         int tdofOrder = -1;
+         if (entity == 1)
+         {
+            tdofOrder = GetEdgeOrder(index, 0);
+            GetEdgeDofs(index, tdofs, 0);
+            for (int var=0; ; ++var)
+            {
+               const int order_var = GetEdgeOrder(index, var);
+               if (order_var == minOrder)
+               {
+                  GetEdgeDofs(index, ldofs, var);
+                  break;
+               }
+            }
+         }
+         else // entity == 2
+         {
+            tdofOrder = GetFaceOrder(index, 0);
+            GetFaceDofs(index, tdofs, 0);
+            for (int var=0; ; ++var)
+            {
+               const int order_var = GetFaceOrder(index, var);
+               if (order_var == minOrder)
+               {
+                  GetFaceDofs(index, ldofs, var);
+                  break;
+               }
+            }
+         }
+
+         MFEM_VERIFY(tdofs.Size() > 0 && ldofs.Size() > 0, "");
+
+         // Interior DOFs start at index idof0
+         idof0 = GetNumBorderDofs(geom, tdofOrder);
+
+         feT = fec->GetFE(geom, tdofOrder);
+         feL = fec->GetFE(geom, minOrder);
+
+         MFEM_VERIFY(feT && feL, "");
+
+         IsoparametricTransformation T;
+
+         switch (geom)
+         {
+            case Geometry::SQUARE:   T.SetFE(&QuadrilateralFE); break;
+            case Geometry::SEGMENT:  T.SetFE(&SegmentFE); break;
+            default: MFEM_ABORT("unsupported geometry");
+         }
+
+         // Interpolate T-dofs of order tdofOrder from L-dofs of order minOrder
+         T.SetIdentityTransformation(geom);
+         feT->GetTransferMatrix(*feL, T, I);
+      }
+
+      for (int ldi=0; ldi<ldofs.Size(); ++ldi)
+      {
+         const real_t value = I(tdi + idof0, ldi);
+         if (std::abs(value) > 1e-12)
+         {
+            const int ldof = all2local[ldofs[ldi]];
+            for (int vd = 0; vd < vdim; vd++)
+            {
+               const int vdof = ldof*vdim_factor + vd*dof_stride;
+               const int vtdof = tdof*vdim_factor + vd*tdof_stride;
+               R->Add(vtdof, vdof, value);
+            }
+         }
+      }
+   }
+}
+
 int ParFiniteElementSpace
 ::BuildParallelConformingInterpolation(HypreParMatrix **P_, SparseMatrix **R_,
                                        Array<HYPRE_BigInt> &dof_offs,
                                        Array<HYPRE_BigInt> &tdof_offs,
                                        Array<int> *dof_tdof,
-                                       bool partial) const
+                                       bool partial)
 {
    const bool dg = (nvdofs == 0 && nedofs == 0 && nfdofs == 0);
+   const bool H1var = IsVariableOrderH1();
 
 #ifdef MFEM_PMATRIX_STATS
    n_msgs_sent = n_msgs_recv = 0;
@@ -2420,6 +4298,8 @@ int ParFiniteElementSpace
 
    if (!dg && !partial)
    {
+      VariableOrderMinimumRule(deps);
+
       Array<int> master_dofs, slave_dofs;
 
       // loop through *all* master edges/faces, constrain their slaves
@@ -2435,18 +4315,43 @@ int ParFiniteElementSpace
          for (const auto &mf : list.masters)
          {
             // get master DOFs
+            if (entity == 1 && skip_edge.Size() > 0)
+            {
+               if (skip_edge[mf.index])
+               {
+                  continue;
+               }
+            }
+            else if (entity == 2 && skip_face.Size() > 0)
+            {
+               if (skip_face[mf.index])
+               {
+                  continue;
+               }
+            }
+
             if (pncmesh->IsGhost(entity, mf.index))
             {
-               GetGhostDofs(entity, mf, master_dofs);
+               GetGhostDofs(entity, mf, master_dofs, 0);
             }
             else
             {
-               GetEntityDofs(entity, mf.index, master_dofs, mf.Geom());
+               GetEntityDofs(entity, mf.index, master_dofs, mf.Geom(), 0);
             }
 
             if (master_dofs.Size() == 0) { continue; }
 
-            const FiniteElement * const fe = fec->FiniteElementForGeometry(mf.Geom());
+            const FiniteElement *fe = fec->FiniteElementForGeometry(mf.Geom());
+
+            if (IsVariableOrder())
+            {
+               int mfOrder = -1;
+               if (entity == 1) { mfOrder = GetEdgeOrder(mf.index, 0); }
+               else if (entity == 2) { mfOrder = GetFaceOrder(mf.index, 0); }
+
+               if (entity != 0) { fe = fec->GetFE(mf.Geom(), mfOrder); }
+            }
+
             if (fe == nullptr) { continue; }
 
             switch (mf.Geom())
@@ -2463,18 +4368,22 @@ int ParFiniteElementSpace
                const NCMesh::Slave &sf = list.slaves[si];
                if (pncmesh->IsGhost(entity, sf.index)) { continue; }
 
-               constexpr int variant = 0; // TODO parallel var-order
-               GetEntityDofs(entity, sf.index, slave_dofs, mf.Geom(), variant);
-               if (!slave_dofs.Size()) { continue; }
+               constexpr int variant = 0;
+               const int q = GetEntityDofs(entity, sf.index, slave_dofs, mf.Geom(), variant);
+               if (q < 0) { break; }
+               if (slave_dofs.Size() == 0) { continue; }
 
                list.OrientedPointMatrix(sf, T.GetPointMat());
-               fe->GetLocalInterpolation(T, I);
+
+               const auto *slave_fe = fec->GetFE(mf.Geom(), q);
+               slave_fe->GetTransferMatrix(*fe, T, I);
 
                // make each slave DOF dependent on all master DOFs
                AddDependencies(deps, master_dofs, slave_dofs, I);
             }
          }
       }
+
       deps.Finalize();
    }
 
@@ -2576,14 +4485,16 @@ int ParFiniteElementSpace
 #endif
 
    // calculate global offsets
-   HYPRE_BigInt loc_sizes[2] = { ndofs*vdim, num_true_dofs*vdim };
-   Array<HYPRE_BigInt>* offsets[2] = { &dof_offs, &tdof_offs };
-   pmesh->GenerateOffsets(2, loc_sizes, offsets); // calls MPI_Scan, MPI_Bcast
+   {
+      HYPRE_BigInt loc_sizes[2] = { ndofs*vdim, num_true_dofs*vdim };
+      Array<HYPRE_BigInt>* offsets[2] = { &dof_offs, &tdof_offs };
+      pmesh->GenerateOffsets(2, loc_sizes, offsets); // calls MPI_Scan, MPI_Bcast
+   }
 
    HYPRE_BigInt my_tdof_offset =
       tdof_offs[HYPRE_AssumedPartitionCheck() ? 0 : MyRank];
 
-   if (R_)
+   if (R_ && !H1var)
    {
       // initialize the restriction matrix (also parallel but block-diagonal)
       *R_ = new SparseMatrix(num_true_dofs*vdim, ndofs*vdim);
@@ -2605,7 +4516,7 @@ int ParFiniteElementSpace
    std::list<NeighborRowMessage::Map> send_msg;
    send_msg.emplace_back();
 
-   // put identity in P and R for true DOFs, set ldof_ltdof
+   // put identity in P and R for true DOFs, set ldof_ltdof (dof_tdof)
    for (int dof = 0, tdof = 0; dof < ndofs; dof++)
    {
       if (finalized[dof])
@@ -2616,6 +4527,7 @@ int ParFiniteElementSpace
          // prepare messages to neighbors with identity rows
          if (dof_group[dof] != 0)
          {
+            MFEM_VERIFY(!send_msg.empty(), "");
             ScheduleSendRow(pmatrix[dof], dof, dof_group[dof], send_msg.back());
          }
 
@@ -2624,7 +4536,7 @@ int ParFiniteElementSpace
             const int vdof = dof*vdim_factor + vd*dof_stride;
             const int vtdof = tdof*vdim_factor + vd*tdof_stride;
 
-            if (R_) { (*R_)->Add(vtdof, vdof, 1.0); }
+            if (R_ && !H1var) { (*R_)->Add(vtdof, vdof, 1.0); }
             if (dof_tdof) { (*dof_tdof)[vdof] = vtdof; }
          }
          ++tdof;
@@ -2632,27 +4544,40 @@ int ParFiniteElementSpace
    }
 
    // send identity rows
+   MFEM_VERIFY(!send_msg.empty(), "");
    NeighborRowMessage::IsendAll(send_msg.back(), MyComm);
 #ifdef MFEM_PMATRIX_STATS
    n_msgs_sent += send_msg.back().size();
 #endif
 
-   if (R_) { (*R_)->Finalize(); }
+   if (R_ && !H1var) { (*R_)->Finalize(); }
 
    // *** STEP 4: main loop ***
 
    // a single instance (recv_msg) is reused for all incoming messages
    NeighborRowMessage recv_msg;
    recv_msg.SetNCMesh(pncmesh);
+   recv_msg.SetSpace(this);
    recv_msg.SetFEC(fec);
 
    int num_finalized = num_true_dofs;
    PMatrixRow buffer;
    buffer.elems.reserve(1024);
 
+   // The lowest order may be finalized by receiving messages, but the
+   // intermediate orders not owned may have ghost DOFs which may be dependencies
+   // for other DOFs. Thus we must allow finalizing intermediate DOFs, when they
+   // are ghosts.
+   Array<bool> intermediate(ndofs);
+   intermediate = false;
+
+   MarkIntermediateEntityDofs(1, intermediate);
+   MarkIntermediateEntityDofs(2, intermediate);
+
    while (num_finalized < ndofs)
    {
       // prepare a new round of send buffers
+      MFEM_VERIFY(!send_msg.empty(), "");
       if (send_msg.back().size())
       {
          send_msg.emplace_back();
@@ -2662,7 +4587,9 @@ int ParFiniteElementSpace
       int rank, size;
       while (NeighborRowMessage::IProbe(rank, size, MyComm))
       {
+         // Note that Recv calls Decode(rank), setting rows in recv_msg.
          recv_msg.Recv(rank, size, MyComm);
+
 #ifdef MFEM_PMATRIX_STATS
          n_msgs_recv++;
          n_rows_recv += recv_msg.GetRows().size();
@@ -2670,7 +4597,7 @@ int ParFiniteElementSpace
 
          for (const auto &ri : recv_msg.GetRows())
          {
-            const int dof = PackDof(ri.entity, ri.index, ri.edof);
+            const int dof = PackDof(ri.entity, ri.index, ri.edof, ri.var);
             pmatrix[dof] = ri.row;
 
             if (dof < ndofs && !finalized[dof]) { ++num_finalized; }
@@ -2679,6 +4606,7 @@ int ParFiniteElementSpace
             if (ri.group >= 0 && dof_group[dof] != ri.group)
             {
                // the sender didn't see the complete group, forward the message
+               MFEM_VERIFY(!send_msg.empty(), "");
                ForwardRow(ri.row, dof, ri.group, dof_group[dof], send_msg.back());
             }
          }
@@ -2693,19 +4621,15 @@ int ParFiniteElementSpace
          {
             const bool owned = (dof_owner[dof] == 0);
             if (!finalized[dof]
-                && owned
+                && (owned || intermediate[dof])
                 && DofFinalizable(dof, finalized, deps))
             {
-               int ent, idx, edof;
-               UnpackDof(dof, ent, idx, edof);
-
                const int* dep_col = deps.GetRowColumns(dof);
                const real_t* dep_coef = deps.GetRowEntries(dof);
-               int num_dep = deps.RowSize(dof);
 
                // form linear combination of rows
                buffer.elems.clear();
-               for (int j = 0; j < num_dep; j++)
+               for (int j = 0; j < deps.RowSize(dof); j++)
                {
                   buffer.AddRow(pmatrix[dep_col[j]], dep_coef[j]);
                }
@@ -2720,6 +4644,7 @@ int ParFiniteElementSpace
                const bool shared = (dof_group[dof] != 0);
                if (shared)
                {
+                  MFEM_VERIFY(!send_msg.empty(), "");
                   ScheduleSendRow(pmatrix[dof], dof, dof_group[dof],
                                   send_msg.back());
                }
@@ -2740,13 +4665,174 @@ int ParFiniteElementSpace
 #endif
 
       // send current batch of messages
+      MFEM_VERIFY(!send_msg.empty(), "");
       NeighborRowMessage::IsendAll(send_msg.back(), MyComm);
 #ifdef MFEM_PMATRIX_STATS
       n_msgs_sent += send_msg.back().size();
 #endif
    }
 
-   if (P_)
+   if (H1var)
+   {
+      const int allnedofs = nedofs;
+      // TODO: isn't this necessary even in the serial FiniteElementSpace?
+      // See FiniteElementSpace::BuildConformingInterpolation()
+      SetVarOrderLocalDofs();
+
+      const int ldof_stride = bynodes ? ndofs : 1;
+
+      {
+         // recalculate global offsets
+         HYPRE_BigInt loc_sizes[1] = { ndofs*vdim };
+         Array<HYPRE_BigInt>* offsets[1] = { &dof_offs };
+         pmesh->GenerateOffsets(1, loc_sizes, offsets);
+      }
+
+      // Extract only the rows of pmatrix corresponding to local DOFs, as given
+      // by all2local.
+      std::vector<PMatrixRow> pmatrix_new(ndofs);
+      {
+         int dofnew = -1;
+         bool validMap = true;
+         for (int i=0; i<all2local.Size(); ++i)
+         {
+            if (all2local[i] >= 0)
+            {
+               if (all2local[i] - dofnew != 1)
+               {
+                  validMap = false;
+               }
+
+               dofnew = all2local[i];
+
+               pmatrix_new[all2local[i]] = pmatrix[i];
+            }
+         }
+         MFEM_VERIFY(validMap && dofnew == ndofs - 1, "");
+      }
+
+      if (P_)
+      {
+         *P_ = MakeVDimHypreMatrix(pmatrix_new, ndofs, num_true_dofs,
+                                   dof_offs, tdof_offs);
+      }
+
+      // Note that tdof2ldof is set only for edges and faces containing interior
+      // true DOFs.
+      MFEM_VERIFY(R_ && nedofs == lnedofs, "");
+
+      *R_ = new SparseMatrix(num_true_dofs*vdim, ndofs*vdim);
+
+      // Set vertex rows
+      // For vertices, the T-dofs are always contained in the local L-dofs.
+      for (int dof = 0; dof < nvdofs; dof++)
+      {
+         for (int vd = 0; vd < vdim; vd++)
+         {
+            const int valldof = dof*vdim_factor + vd*dof_stride;
+            const int vdof = dof*vdim_factor + vd*ldof_stride;
+            const int vtdof = (*dof_tdof)[valldof];
+            if (vtdof >= 0) { (*R_)->Add(vtdof, vdof, 1.0); }
+         }
+      }
+
+      // Set edge and face rows
+      nedofs = allnedofs;
+      SetTDOF2LDOFinfo(num_true_dofs, vdim_factor, dof_stride, allnedofs);
+
+      Array<HYPRE_BigInt> all_dof_offs(NRanks);
+      MPI_Allgather(&dof_offs[0], 1, HYPRE_MPI_BIG_INT, all_dof_offs.GetData(),
+                    1, HYPRE_MPI_BIG_INT, MyComm);
+
+      SetRestrictionMatrixEdgesFaces(vdim_factor, ldof_stride, tdof_stride,
+                                     *dof_tdof, all_dof_offs);
+      nedofs = lnedofs;
+
+      // Set element rows
+      // For element interiors, all DOFs are T-dofs and local L-dofs.
+
+      const int nalldofs = dof_tdof->Size() / vdim;
+      MFEM_VERIFY(nalldofs * vdim == dof_tdof->Size(), "");
+      for (int edof=0; edof<nbdofs; ++edof)
+      {
+         const int dof = ndofs - nbdofs + edof;
+         const int alldof = nalldofs - nbdofs + edof;
+         for (int vd = 0; vd < vdim; vd++)
+         {
+            const int valldof = alldof*vdim_factor + vd*dof_stride;
+            const int vdof = dof*vdim_factor + vd*ldof_stride;
+            const int vtdof = (*dof_tdof)[valldof];
+            (*R_)->Add(vtdof, vdof, 1.0);
+         }
+      }
+
+      // Verify that all rows of R are set
+      for (int tdof=0; tdof<num_true_dofs; ++tdof)
+      {
+         if ((*R_)->RowSize(tdof) == 0)
+         {
+            MFEM_ABORT("Empty row of R");
+         }
+      }
+
+      (*R_)->Finalize();
+
+      // Update dof_tdof
+      Array<int> dof_tdof_new(ndofs * vdim);
+      for (int i=0; i<all2local.Size(); ++i)
+      {
+         if (all2local[i] >= 0)
+         {
+            for (int vd = 0; vd < vdim; vd++)
+            {
+               const int vdof = i*vdim_factor + vd*dof_stride;
+               const int ldof = all2local[i]*vdim_factor + vd*ldof_stride;
+               dof_tdof_new[ldof] = (*dof_tdof)[vdof];
+            }
+         }
+      }
+
+      Swap(dof_tdof_new, *dof_tdof);
+
+      // Save variant 0 order from ghost edges and faces, before destroying
+      // var_edge_orders and var_face_orders.
+
+      MFEM_VERIFY(var_edge_dofs.Size() - 1 == pncmesh->GetNEdges() +
+                  pncmesh->GetNGhostEdges(), "");
+      MFEM_VERIFY(var_face_dofs.Size() == -1 ||
+                  var_face_dofs.Size() - 1 == pncmesh->GetNFaces() + pncmesh->GetNGhostFaces(),
+                  "");
+
+      ghost_edge_orders.SetSize(pncmesh->GetNGhostEdges());
+      ghost_face_orders.SetSize(pncmesh->GetNGhostFaces());
+
+      for (int i=0; i<pncmesh->GetNGhostEdges(); ++i)
+      {
+         ghost_edge_orders[i] = GetEdgeOrder(pncmesh->GetNEdges() + i);
+      }
+
+      if (pmesh->Dimension() > 2)
+      {
+         for (int i=0; i<pncmesh->GetNGhostFaces(); ++i)
+         {
+            ghost_face_orders[i] = GetFaceOrder(pncmesh->GetNFaces() + i);
+         }
+      }
+
+      // Update var_edge_dofs and var_face_dofs
+      var_edge_dofs.Swap(loc_var_edge_dofs);
+      loc_var_edge_dofs.Clear();
+
+      var_face_dofs.Swap(loc_var_face_dofs);
+      loc_var_face_dofs.Clear();
+
+      Swap(var_edge_orders, loc_var_edge_orders);
+      Swap(var_face_orders, loc_var_face_orders);
+
+      loc_var_edge_orders.SetSize(0);
+      loc_var_face_orders.SetSize(0);
+   }
+   else if (P_)
    {
       *P_ = MakeVDimHypreMatrix(pmatrix, ndofs, num_true_dofs,
                                 dof_offs, tdof_offs);
@@ -2794,7 +4880,6 @@ int ParFiniteElementSpace
    return num_true_dofs*vdim;
 }
 
-
 HypreParMatrix* ParFiniteElementSpace
 ::MakeVDimHypreMatrix(const std::vector<PMatrixRow> &rows,
                       int local_rows, int local_cols,
@@ -2807,7 +4892,7 @@ HypreParMatrix* ParFiniteElementSpace
    HYPRE_BigInt first_col = col_starts[assumed ? 0 : MyRank];
    HYPRE_BigInt next_col = col_starts[assumed ? 1 : MyRank+1];
 
-   // count nonzeros in diagonal/offdiagonal parts
+   // count nonzeros in diagonal/off-diagonal parts
    HYPRE_Int nnz_diag = 0, nnz_offd = 0;
    std::map<HYPRE_BigInt, int> col_map;
    for (int i = 0; i < local_rows; i++)
@@ -2833,7 +4918,7 @@ HypreParMatrix* ParFiniteElementSpace
    }
 
    // create offd column mapping
-   HYPRE_BigInt *cmap = Memory<HYPRE_BigInt>(col_map.size());
+   HYPRE_BigInt *cmap = Memory<HYPRE_BigInt>(static_cast<int>(col_map.size()));
    int offd_col = 0;
    for (auto it = col_map.begin(); it != col_map.end(); ++it)
    {
@@ -2893,7 +4978,7 @@ HypreParMatrix* ParFiniteElementSpace
                              row_starts.GetData(), col_starts.GetData(),
                              I_diag, J_diag, A_diag,
                              I_offd, J_offd, A_offd,
-                             col_map.size(), cmap);
+                             static_cast<HYPRE_Int>(col_map.size()), cmap);
 }
 
 template <typename int_type>
@@ -2961,12 +5046,9 @@ ParFiniteElementSpace::RebalanceMatrix(int old_ndofs,
          {
             for (int j = 0; j < dofs.Size(); j++)
             {
-               int row = DofToVDof(dofs[j], vd);
-               if (row < 0) { row = -1 - row; }
-
-               int col = DofToVDof(old_dofs[j], vd, old_ndofs);
-               if (col < 0) { col = -1 - col; }
-
+               const int row = UnsignIndex(DofToVDof(dofs[j], vd));
+               const int col = UnsignIndex(DofToVDof(old_dofs[j], vd,
+                                                     old_ndofs));
                i_diag[row] = col;
             }
          }
@@ -2979,7 +5061,7 @@ ParFiniteElementSpace::RebalanceMatrix(int old_ndofs,
    Array<long> old_remote_dofs;
    old_pncmesh->RecvRebalanceDofs(new_elements, old_remote_dofs);
 
-   // create the offdiagonal part of the matrix
+   // create the off-diagonal part of the matrix
    HYPRE_BigInt* i_offd = make_i_array<HYPRE_BigInt>(vsize);
    for (int i = 0, pos = 0; i < new_elements.Size(); i++)
    {
@@ -2991,9 +5073,7 @@ ParFiniteElementSpace::RebalanceMatrix(int old_ndofs,
       {
          for (int j = 0; j < dofs.Size(); j++)
          {
-            int row = DofToVDof(dofs[j], vd);
-            if (row < 0) { row = -1 - row; }
-
+            const int row = UnsignIndex(DofToVDof(dofs[j], vd));
             if (i_diag[row] == i_diag[row+1]) // diag row empty?
             {
                i_offd[row] = old_dofs[j + vd * dofs.Size()];
@@ -3043,13 +5123,6 @@ ParFiniteElementSpace::RebalanceMatrix(int old_ndofs,
    return M;
 }
 
-
-struct DerefDofMessage
-{
-   std::vector<HYPRE_BigInt> dofs;
-   MPI_Request request;
-};
-
 HypreParMatrix*
 ParFiniteElementSpace::ParallelDerefinementMatrix(int old_ndofs,
                                                   const Table* old_elem_dof,
@@ -3092,7 +5165,13 @@ ParFiniteElementSpace::ParallelDerefinementMatrix(int old_ndofs,
       old_pncmesh->GetDerefinementTransforms();
    const Array<int> &old_ranks = old_pncmesh->GetDerefineOldRanks();
 
-   std::map<int, DerefDofMessage> messages;
+   // key: other rank
+   // value: send or receive buffer
+   std::map<int, std::vector<HYPRE_BigInt>> to_send;
+   std::map<int, std::vector<HYPRE_BigInt>> to_recv;
+   // key: index into dtrans.embeddings
+   // value: [start, stop]
+   std::unordered_map<int, std::array<size_t, 2>> recv_messages;
 
    HYPRE_BigInt old_offset = HYPRE_AssumedPartitionCheck()
                              ? old_dof_offsets[0] : old_dof_offsets[MyRank];
@@ -3103,39 +5182,55 @@ ParFiniteElementSpace::ParallelDerefinementMatrix(int old_ndofs,
    {
       const Embedding &emb = dtrans.embeddings[k];
 
-      int fine_rank = old_ranks[k];
-      int coarse_rank = (emb.parent < 0) ? (-1 - emb.parent)
-                        : old_pncmesh->ElementRank(emb.parent);
+      const int fine_rank = old_ranks[k];
+      const int coarse_rank = (emb.parent < 0) ? FlipIndexSign(emb.parent)
+                              : old_pncmesh->ElementRank(emb.parent);
 
       if (coarse_rank != MyRank && fine_rank == MyRank)
       {
          old_elem_dof->GetRow(k, dofs);
          DofsToVDofs(dofs, old_ndofs);
 
-         DerefDofMessage &msg = messages[k];
-         msg.dofs.resize(dofs.Size());
+         std::vector<HYPRE_BigInt>& send_buf = to_send[coarse_rank];
+         auto pos = send_buf.size();
+         send_buf.resize(pos + dofs.Size());
          for (int i = 0; i < dofs.Size(); i++)
          {
-            msg.dofs[i] = old_offset + dofs[i];
+            send_buf[pos + i] = old_offset + dofs[i];
          }
-
-         MPI_Isend(&msg.dofs[0], msg.dofs.size(), HYPRE_MPI_BIG_INT,
-                   coarse_rank, 291, MyComm, &msg.request);
       }
       else if (coarse_rank == MyRank && fine_rank != MyRank)
       {
          MFEM_ASSERT(emb.parent >= 0, "");
          Geometry::Type geom = mesh->GetElementBaseGeometry(emb.parent);
 
-         DerefDofMessage &msg = messages[k];
-         msg.dofs.resize(ldof[geom]*vdim);
-
-         MPI_Irecv(&msg.dofs[0], ldof[geom]*vdim, HYPRE_MPI_BIG_INT,
-                   fine_rank, 291, MyComm, &msg.request);
+         std::vector<HYPRE_BigInt>& recv_buf = to_recv[fine_rank];
+         auto& msg = recv_messages[k];
+         msg[0] = recv_buf.size();
+         recv_buf.resize(recv_buf.size() + ldof[geom] * vdim);
+         msg[1] = recv_buf.size();
       }
-      // TODO: coalesce Isends/Irecvs to the same rank. Typically, on uniform
-      // derefinement, there should be just one send to MyRank-1 and one recv
-      // from MyRank+1
+   }
+
+   // assume embedding orders are consistent (i.e. what we expect to receive
+   // first from a given rank is sent first, etc.)
+   std::vector<MPI_Request> requests;
+   requests.reserve(to_send.size() + to_recv.size());
+   // enqueue recvs
+   for (auto &v : to_recv)
+   {
+      requests.emplace_back();
+      MPI_Irecv(v.second.data(), v.second.size(), HYPRE_MPI_BIG_INT, v.first,
+                MessageTag::DEREFINEMENT_MATRIX_CONSTRUCTION_DATA, MyComm,
+                &requests.back());
+   }
+   // enqueue sends
+   for (auto &v : to_send)
+   {
+      requests.emplace_back();
+      MPI_Isend(v.second.data(), v.second.size(), HYPRE_MPI_BIG_INT, v.first,
+                MessageTag::DEREFINEMENT_MATRIX_CONSTRUCTION_DATA, MyComm,
+                &requests.back());
    }
 
    DenseTensor localR[Geometry::NumGeom];
@@ -3177,8 +5272,8 @@ ParFiniteElementSpace::ParallelDerefinementMatrix(int old_ndofs,
             {
                if (!std::isfinite(lR(i, 0))) { continue; }
 
-               int r = DofToVDof(dofs[i], vd);
-               int m = (r >= 0) ? r : (-1 - r);
+               const int r = DofToVDof(dofs[i], vd);
+               const int m = UnsignIndex(r);
 
                if (is_dg || !mark[m])
                {
@@ -3193,12 +5288,9 @@ ParFiniteElementSpace::ParallelDerefinementMatrix(int old_ndofs,
    diag->Finalize();
 
    // wait for all sends/receives to complete
-   for (auto it = messages.begin(); it != messages.end(); ++it)
-   {
-      MPI_Wait(&it->second.request, MPI_STATUS_IGNORE);
-   }
+   MPI_Waitall(requests.size(), requests.data(), MPI_STATUSES_IGNORE);
 
-   // create the offdiagonal part of the derefinement matrix
+   // create the off-diagonal part of the derefinement matrix
    SparseMatrix *offd = new SparseMatrix(ndofs*vdim, 1);
 
    std::map<HYPRE_BigInt, int> col_map;
@@ -3217,20 +5309,20 @@ ParFiniteElementSpace::ParallelDerefinementMatrix(int old_ndofs,
 
          elem_dof->GetRow(emb.parent, dofs);
 
-         DerefDofMessage &msg = messages[k];
-         MFEM_ASSERT(msg.dofs.size(), "");
+         auto& odofs = to_recv.at(fine_rank);
+         auto &msg = recv_messages[k];
+         MFEM_ASSERT(msg[1] > msg[0], "");
 
          for (int vd = 0; vd < vdim; vd++)
          {
             MFEM_ASSERT(ldof[geom], "");
-            HYPRE_BigInt* remote_dofs = &msg.dofs[vd*ldof[geom]];
+            HYPRE_BigInt *remote_dofs = odofs.data() + msg[0] + vd * ldof[geom];
 
             for (int i = 0; i < lR.Height(); i++)
             {
                if (!std::isfinite(lR(i, 0))) { continue; }
 
-               int r = DofToVDof(dofs[i], vd);
-               int m = (r >= 0) ? r : (-1 - r);
+               const int m = UnsignIndex(DofToVDof(dofs[i], vd));
 
                if (is_dg || !mark[m])
                {
@@ -3240,7 +5332,7 @@ ParFiniteElementSpace::ParallelDerefinementMatrix(int old_ndofs,
                   {
                      if (row[j] == 0.0) { continue; } // NOTE: lR thresholded
                      int &lcol = col_map[remote_dofs[j]];
-                     if (!lcol) { lcol = col_map.size(); }
+                     if (!lcol) { lcol = static_cast<int>(col_map.size()); }
                      offd->_Set_(m, lcol-1, row[j]);
                   }
                   mark[m] = 1;
@@ -3250,9 +5342,8 @@ ParFiniteElementSpace::ParallelDerefinementMatrix(int old_ndofs,
       }
    }
 
-   messages.clear();
    offd->Finalize(0);
-   offd->SetWidth(col_map.size());
+   offd->SetWidth(static_cast<int>(col_map.size()));
 
    // create offd column mapping for use by hypre
    HYPRE_BigInt *cmap = Memory<HYPRE_BigInt>(offd->Width());
@@ -3308,6 +5399,8 @@ void ParFiniteElementSpace::Destroy()
    tdof_nb_offsets.DeleteAll();
    // preserve old_dof_offsets
    ldof_sign.DeleteAll();
+   edge_var_group.DeleteAll();
+   face_var_group.DeleteAll();
 
    delete P; P = NULL;
    delete Pconf; Pconf = NULL;
@@ -3315,6 +5408,7 @@ void ParFiniteElementSpace::Destroy()
    delete R; R = NULL;
 
    delete gcomm; gcomm = NULL;
+   var_gtopo.reset();
 
    num_face_nbr_dofs = -1;
    face_nbr_element_dof.Clear();
@@ -3413,14 +5507,31 @@ void ParFiniteElementSpace::GetTrueTransferOperator(
 
 void ParFiniteElementSpace::Update(bool want_transform)
 {
-   MFEM_VERIFY(!IsVariableOrder(),
-               "Parallel variable order space not supported yet.");
+   lastUpdatePRef = false;
 
-   if (mesh->GetSequence() == mesh_sequence)
+   {
+      int int_orders_changed = (int) orders_changed;
+      MPI_Allreduce(MPI_IN_PLACE, &int_orders_changed, 1, MPI_INT,
+                    MPI_MAX, MyComm);
+      orders_changed = (bool) int_orders_changed;
+
+      int var = (elem_order.Size() > 0);
+      MPI_Allreduce(MPI_IN_PLACE, &var, 1, MPI_INT, MPI_MAX, MyComm);
+      variableOrder = (bool) var;
+   }
+
+   if (variableOrder && elem_order.Size() == 0)
+   {
+      elem_order.SetSize(GetNE());
+      elem_order = fec->GetOrder();
+   }
+
+   if (mesh->GetSequence() == mesh_sequence && !orders_changed)
    {
       return; // no need to update, no-op
    }
-   if (want_transform && mesh->GetSequence() != mesh_sequence + 1)
+   if (want_transform && mesh->GetSequence() != mesh_sequence + 1 &&
+       !variableOrder)
    {
       MFEM_ABORT("Error in update sequence. Space needs to be updated after "
                  "each mesh modification.");
@@ -3434,7 +5545,7 @@ void ParFiniteElementSpace::Update(bool want_transform)
 
    Table* old_elem_dof = NULL;
    Table* old_elem_fos = NULL;
-   int old_ndofs;
+   int old_ndofs = 0;
 
    // save old DOF table
    if (want_transform)
@@ -3447,8 +5558,12 @@ void ParFiniteElementSpace::Update(bool want_transform)
       Swap(dof_offsets, old_dof_offsets);
    }
 
-   Destroy();
+   Destroy();  // Does not clear elem_order
    FiniteElementSpace::Destroy(); // calls Th.Clear()
+
+   // In the variable-order case, we call CommunicateGhostOrder whether h-
+   // or p-refinement is done.
+   if (variableOrder) { CommunicateGhostOrder(); }
 
    FiniteElementSpace::Construct();
    Construct();
@@ -3481,8 +5596,13 @@ void ParFiniteElementSpace::Update(bool want_transform)
 
          case Mesh::DEREFINE:
          {
+#if 0
             Th.Reset(ParallelDerefinementMatrix(old_ndofs, old_elem_dof,
                                                 old_elem_fos));
+#else
+            Th.Reset(new ParDerefineMatrixOp(*this, old_ndofs, old_elem_dof,
+                                             old_elem_fos));
+#endif
             if (Nonconforming())
             {
                Th.SetOperatorOwner(false);
@@ -3507,6 +5627,37 @@ void ParFiniteElementSpace::Update(bool want_transform)
    }
 }
 
+void ParFiniteElementSpace::PRefineAndUpdate(const Array<pRefinement> & refs,
+                                             bool want_transfer)
+{
+   MFEM_VERIFY(PRefinementSupported(),
+               "p-refinement is not supported in this space");
+
+   if (want_transfer)
+   {
+      pfes_prev.reset(new ParFiniteElementSpace(pmesh, fec, vdim, ordering));
+      for (int i = 0; i<pmesh->GetNE(); i++)
+      {
+         pfes_prev->SetElementOrder(i, GetElementOrder(i));
+      }
+      pfes_prev->Update(false);
+   }
+
+   for (auto ref : refs)
+   {
+      SetElementOrder(ref.index, GetElementOrder(ref.index) + ref.delta);
+   }
+
+   Update(false);
+
+   if (want_transfer)
+   {
+      PTh.reset(new PRefinementTransferOperator(*pfes_prev, *this));
+   }
+
+   lastUpdatePRef = true;
+}
+
 void ParFiniteElementSpace::UpdateMeshPointer(Mesh *new_mesh)
 {
    ParMesh *new_pmesh = dynamic_cast<ParMesh*>(new_mesh);
@@ -3514,6 +5665,93 @@ void ParFiniteElementSpace::UpdateMeshPointer(Mesh *new_mesh)
                "ParFiniteElementSpace::UpdateMeshPointer(...) must be a ParMesh");
    mesh = new_mesh;
    pmesh = new_pmesh;
+}
+
+int ParFiniteElementSpace::GetMaxElementOrder() const
+{
+   if (IsVariableOrder())
+   {
+      int order = elem_order.Size() > 0 ? elem_order.Max() : fec->GetOrder();
+      MPI_Allreduce(MPI_IN_PLACE, &order, 1, MPI_INT, MPI_MAX, MyComm);
+      return order;
+   }
+   else
+   {
+      return fec->GetOrder();
+   }
+}
+
+// This function is an extension of FiniteElementSpace::CalcEdgeFaceVarOrders in
+// the parallel case, to use ghost_orders, which contains ghost element indices
+// and their orders. The order on each ghost element is applied to the element's
+// edges and faces, in @a edge_orders and @a face_orders.
+void ParFiniteElementSpace::ApplyGhostElementOrdersToEdgesAndFaces(
+   Array<VarOrderBits> &edge_orders,
+   Array<VarOrderBits> &face_orders) const
+{
+   edge_orders.SetSize(pncmesh->GetNEdges() + pncmesh->GetNGhostEdges());
+   face_orders.SetSize(pncmesh->GetNFaces() + pncmesh->GetNGhostFaces());
+
+   edge_orders = 0;
+   face_orders = 0;
+
+   const int npref = ghost_orders.Size();
+   for (int i=0; i<npref; ++i)
+   {
+      const int elem = ghost_orders[i].element; // Index in NCMesh::elements
+      const int order = ghost_orders[i].order;
+      const VarOrderBits mask = (VarOrderBits(1) << order);
+
+      Array<int> edges;
+      pncmesh->FindEdgesOfGhostElement(elem, edges);
+
+      for (auto edge : edges) { edge_orders[edge] |= mask; }
+
+      if (mesh->Dimension() > 2)
+      {
+         Array<int> faces;
+         pncmesh->FindFacesOfGhostElement(elem, faces);
+
+         for (auto face : faces) { face_orders[face] |= mask; }
+      }
+   }
+}
+
+void ParFiniteElementSpace::GhostFaceOrderToEdges(
+   const Array<VarOrderBits> &face_orders,
+   Array<VarOrderBits> &edge_orders) const
+{
+   // Apply the lowest order (first variant) on each ghost face to its edges
+   for (int i=0; i<pncmesh->GetNGhostFaces(); ++i)
+   {
+      const int face = pncmesh->GetNFaces() + i;
+      VarOrderBits orders = face_orders[face];
+
+      if (orders == 0) { continue; }
+
+      // Find the lowest order and use that.
+      int orderV0 = -1;
+      for (int order = 0; orders != 0; order++, orders >>= 1)
+      {
+         if (orders & 1)
+         {
+            orderV0 = order;
+            break;
+         }
+      }
+
+      MFEM_VERIFY(orderV0 > 0, "");
+
+      const VarOrderBits mask = (VarOrderBits(1) << orderV0);
+
+      Array<int> edges;
+      pncmesh->FindEdgesOfGhostFace(face, edges);
+
+      for (auto edge : edges)
+      {
+         edge_orders[edge] |= mask;
+      }
+   }
 }
 
 ConformingProlongationOperator::ConformingProlongationOperator(
@@ -3608,7 +5846,7 @@ void ConformingProlongationOperator::Mult(const Vector &x, Vector &y) const
    const int in_layout = 2; // 2 - input is ltdofs array
    if (local)
    {
-      y = 0.0;
+      y.SetSubVector(external_ldofs, 0.0);
    }
    else
    {
@@ -3619,10 +5857,10 @@ void ConformingProlongationOperator::Mult(const Vector &x, Vector &y) const
    for (int i = 0; i < m; i++)
    {
       const int end = external_ldofs[i];
-      std::copy(xdata+j-i, xdata+end-i, ydata+j);
+      if (end > j) { std::copy(xdata+j-i, xdata+end-i, ydata+j); }
       j = end+1;
    }
-   std::copy(xdata+j-m, xdata+Width(), ydata+j);
+   if (Width() > (j-m)) { std::copy(xdata+j-m, xdata+Width(), ydata+j); }
 
    const int out_layout = 0; // 0 - output is ldofs array
    if (!local)
@@ -3650,10 +5888,10 @@ void ConformingProlongationOperator::MultTranspose(
    for (int i = 0; i < m; i++)
    {
       const int end = external_ldofs[i];
-      std::copy(xdata+j, xdata+end, ydata+j-i);
+      if (end > j) { std::copy(xdata+j, xdata+end, ydata+j-i); }
       j = end+1;
    }
-   std::copy(xdata+j, xdata+Height(), ydata+j-m);
+   if (Height() > j) { std::copy(xdata+j, xdata+Height(), ydata+j-m); }
 
    const int out_layout = 2; // 2 - output is an array on all ltdofs
    if (!local)
@@ -3663,272 +5901,49 @@ void ConformingProlongationOperator::MultTranspose(
 }
 
 DeviceConformingProlongationOperator::DeviceConformingProlongationOperator(
-   const GroupCommunicator &gc_, const SparseMatrix *R, bool local_)
-   : ConformingProlongationOperator(R->Width(), gc_, local_),
-     mpi_gpu_aware(Device::GetGPUAwareMPI())
-{
-   MFEM_ASSERT(R->Finalized(), "");
-   const int tdofs = R->Height();
-   MFEM_ASSERT(tdofs == R->HostReadI()[tdofs], "");
-   ltdof_ldof = Array<int>(const_cast<int*>(R->HostReadJ()), tdofs);
-   {
-      Table nbr_ltdof;
-      gc.GetNeighborLTDofTable(nbr_ltdof);
-      const int nb_connections = nbr_ltdof.Size_of_connections();
-      shr_ltdof.SetSize(nb_connections);
-      shr_ltdof.CopyFrom(nbr_ltdof.GetJ());
-      shr_buf.SetSize(nb_connections);
-      shr_buf.UseDevice(true);
-      shr_buf_offsets = nbr_ltdof.GetIMemory();
-      {
-         Array<int> shared_ltdof(nbr_ltdof.GetJ(), nb_connections);
-         Array<int> unique_ltdof(shared_ltdof);
-         unique_ltdof.Sort();
-         unique_ltdof.Unique();
-         // Note: the next loop modifies the J array of nbr_ltdof
-         for (int i = 0; i < shared_ltdof.Size(); i++)
-         {
-            shared_ltdof[i] = unique_ltdof.FindSorted(shared_ltdof[i]);
-            MFEM_ASSERT(shared_ltdof[i] != -1, "internal error");
-         }
-         Table unique_shr;
-         Transpose(shared_ltdof, unique_shr, unique_ltdof.Size());
-         unq_ltdof = Array<int>(unique_ltdof, unique_ltdof.Size());
-         unq_shr_i = Array<int>(unique_shr.GetI(), unique_shr.Size()+1);
-         unq_shr_j = Array<int>(unique_shr.GetJ(), unique_shr.Size_of_connections());
-      }
-      nbr_ltdof.GetJMemory().Delete();
-      nbr_ltdof.LoseData();
-   }
-   {
-      Table nbr_ldof;
-      gc.GetNeighborLDofTable(nbr_ldof);
-      const int nb_connections = nbr_ldof.Size_of_connections();
-      ext_ldof.SetSize(nb_connections);
-      ext_ldof.CopyFrom(nbr_ldof.GetJ());
-      ext_ldof.GetMemory().UseDevice(true);
-      ext_buf.SetSize(nb_connections);
-      ext_buf.UseDevice(true);
-      ext_buf_offsets = nbr_ldof.GetIMemory();
-      nbr_ldof.GetJMemory().Delete();
-      nbr_ldof.LoseData();
-   }
-   const GroupTopology &gtopo = gc.GetGroupTopology();
-   int req_counter = 0;
-   for (int nbr = 1; nbr < gtopo.GetNumNeighbors(); nbr++)
-   {
-      const int send_offset = shr_buf_offsets[nbr];
-      const int send_size = shr_buf_offsets[nbr+1] - send_offset;
-      if (send_size > 0) { req_counter++; }
+   int lsize, const GroupCommunicator &gc_, bool local_)
+   : ConformingProlongationOperator(lsize, gc_, local_)
+{ }
 
-      const int recv_offset = ext_buf_offsets[nbr];
-      const int recv_size = ext_buf_offsets[nbr+1] - recv_offset;
-      if (recv_size > 0) { req_counter++; }
-   }
-   requests = new MPI_Request[req_counter];
-}
+DeviceConformingProlongationOperator::DeviceConformingProlongationOperator(
+   const GroupCommunicator &gc_, const SparseMatrix *R, bool local_)
+   : ConformingProlongationOperator(R->Width(), gc_, local_)
+{ }
 
 DeviceConformingProlongationOperator::DeviceConformingProlongationOperator(
    const ParFiniteElementSpace &pfes, bool local_)
-   : DeviceConformingProlongationOperator(pfes.GroupComm(),
-                                          pfes.GetRestrictionMatrix(),
+   : DeviceConformingProlongationOperator(pfes.GetVSize(),
+                                          pfes.GroupComm(),
                                           local_)
 {
    MFEM_ASSERT(pfes.Conforming(), "internal error");
-   MFEM_ASSERT(pfes.GetRestrictionMatrix()->Height() == pfes.GetTrueVSize(), "");
-}
-
-static void ExtractSubVector(const Array<int> &indices,
-                             const Vector &vin, Vector &vout)
-{
-   MFEM_ASSERT(indices.Size() == vout.Size(), "incompatible sizes!");
-   auto y = vout.Write();
-   const auto x = vin.Read();
-   const auto I = indices.Read();
-   mfem::forall(indices.Size(), [=] MFEM_HOST_DEVICE (int i)
-   {
-      y[i] = x[I[i]];
-   }); // indices can be repeated
-}
-
-void DeviceConformingProlongationOperator::BcastBeginCopy(
-   const Vector &x) const
-{
-   // shr_buf[i] = src[shr_ltdof[i]]
-   if (shr_ltdof.Size() == 0) { return; }
-   ExtractSubVector(shr_ltdof, x, shr_buf);
-   // If the above kernel is executed asynchronously, we should wait for it to
-   // complete
-   if (mpi_gpu_aware) { MFEM_STREAM_SYNC; }
-}
-
-static void SetSubVector(const Array<int> &indices,
-                         const Vector &vin, Vector &vout)
-{
-   MFEM_ASSERT(indices.Size() == vin.Size(), "incompatible sizes!");
-   // Use ReadWrite() since we modify only a subset of the indices:
-   auto y = vout.ReadWrite();
-   const auto x = vin.Read();
-   const auto I = indices.Read();
-   mfem::forall(indices.Size(), [=] MFEM_HOST_DEVICE (int i)
-   {
-      y[I[i]] = x[i];
-   });
-}
-
-void DeviceConformingProlongationOperator::BcastLocalCopy(
-   const Vector &x, Vector &y) const
-{
-   // dst[ltdof_ldof[i]] = src[i]
-   if (ltdof_ldof.Size() == 0) { return; }
-   SetSubVector(ltdof_ldof, x, y);
-}
-
-void DeviceConformingProlongationOperator::BcastEndCopy(
-   Vector &y) const
-{
-   // dst[ext_ldof[i]] = ext_buf[i]
-   if (ext_ldof.Size() == 0) { return; }
-   SetSubVector(ext_ldof, ext_buf, y);
 }
 
 void DeviceConformingProlongationOperator::Mult(const Vector &x,
                                                 Vector &y) const
 {
-   const GroupTopology &gtopo = gc.GetGroupTopology();
-   int req_counter = 0;
-   // Make sure 'y' is marked as valid on device and for use on device.
-   // This ensures that there is no unnecessary host to device copy when the
-   // input 'y' is valid on host (in 'y.SetSubVector(ext_ldof, 0.0)' when local
-   // is true) or BcastLocalCopy (when local is false).
-   y.Write();
-   if (local)
+   if (!local)
    {
-      // done on device since we've marked ext_ldof for use on device:
-      y.SetSubVector(ext_ldof, 0.0);
+      gc.GetDeviceComm().Prolongate(*x.GetArrayView(), *y.GetArrayView());
    }
    else
    {
-      BcastBeginCopy(x); // copy to 'shr_buf'
-      for (int nbr = 1; nbr < gtopo.GetNumNeighbors(); nbr++)
-      {
-         const int send_offset = shr_buf_offsets[nbr];
-         const int send_size = shr_buf_offsets[nbr+1] - send_offset;
-         if (send_size > 0)
-         {
-            auto send_buf = mpi_gpu_aware ? shr_buf.Read() : shr_buf.HostRead();
-            MPI_Isend(send_buf + send_offset, send_size, MPITypeMap<real_t>::mpi_type,
-                      gtopo.GetNeighborRank(nbr), 41822,
-                      gtopo.GetComm(), &requests[req_counter++]);
-         }
-         const int recv_offset = ext_buf_offsets[nbr];
-         const int recv_size = ext_buf_offsets[nbr+1] - recv_offset;
-         if (recv_size > 0)
-         {
-            auto recv_buf = mpi_gpu_aware ? ext_buf.Write() : ext_buf.HostWrite();
-            MPI_Irecv(recv_buf + recv_offset, recv_size, MPITypeMap<real_t>::mpi_type,
-                      gtopo.GetNeighborRank(nbr), 41822,
-                      gtopo.GetComm(), &requests[req_counter++]);
-         }
-      }
+      gc.GetDeviceComm().RestrictTranspose(*x.GetArrayView(),
+                                           *y.GetArrayView());
    }
-   BcastLocalCopy(x, y);
-   if (!local)
-   {
-      MPI_Waitall(req_counter, requests, MPI_STATUSES_IGNORE);
-      BcastEndCopy(y); // copy from 'ext_buf'
-   }
-}
-
-DeviceConformingProlongationOperator::~DeviceConformingProlongationOperator()
-{
-   delete [] requests;
-   ext_buf_offsets.Delete();
-   shr_buf_offsets.Delete();
-}
-
-void DeviceConformingProlongationOperator::ReduceBeginCopy(
-   const Vector &x) const
-{
-   // ext_buf[i] = src[ext_ldof[i]]
-   if (ext_ldof.Size() == 0) { return; }
-   ExtractSubVector(ext_ldof, x, ext_buf);
-   // If the above kernel is executed asynchronously, we should wait for it to
-   // complete
-   if (mpi_gpu_aware) { MFEM_STREAM_SYNC; }
-}
-
-void DeviceConformingProlongationOperator::ReduceLocalCopy(
-   const Vector &x, Vector &y) const
-{
-   // dst[i] = src[ltdof_ldof[i]]
-   if (ltdof_ldof.Size() == 0) { return; }
-   ExtractSubVector(ltdof_ldof, x, y);
-}
-
-static void AddSubVector(const Array<int> &unique_dst_indices,
-                         const Array<int> &unique_to_src_offsets,
-                         const Array<int> &unique_to_src_indices,
-                         const Vector &src,
-                         Vector &dst)
-{
-   auto y = dst.ReadWrite();
-   const auto x = src.Read();
-   const auto DST_I = unique_dst_indices.Read();
-   const auto SRC_O = unique_to_src_offsets.Read();
-   const auto SRC_I = unique_to_src_indices.Read();
-   mfem::forall(unique_dst_indices.Size(), [=] MFEM_HOST_DEVICE (int i)
-   {
-      const int dst_idx = DST_I[i];
-      real_t sum = y[dst_idx];
-      const int end = SRC_O[i+1];
-      for (int j = SRC_O[i]; j != end; ++j) { sum += x[SRC_I[j]]; }
-      y[dst_idx] = sum;
-   });
-}
-
-void DeviceConformingProlongationOperator::ReduceEndAssemble(Vector &y) const
-{
-   // dst[shr_ltdof[i]] += shr_buf[i]
-   if (unq_ltdof.Size() == 0) { return; }
-   AddSubVector(unq_ltdof, unq_shr_i, unq_shr_j, shr_buf, y);
 }
 
 void DeviceConformingProlongationOperator::MultTranspose(const Vector &x,
                                                          Vector &y) const
 {
-   const GroupTopology &gtopo = gc.GetGroupTopology();
-   int req_counter = 0;
    if (!local)
    {
-      ReduceBeginCopy(x); // copy to 'ext_buf'
-      for (int nbr = 1; nbr < gtopo.GetNumNeighbors(); nbr++)
-      {
-         const int send_offset = ext_buf_offsets[nbr];
-         const int send_size = ext_buf_offsets[nbr+1] - send_offset;
-         if (send_size > 0)
-         {
-            auto send_buf = mpi_gpu_aware ? ext_buf.Read() : ext_buf.HostRead();
-            MPI_Isend(send_buf + send_offset, send_size, MPITypeMap<real_t>::mpi_type,
-                      gtopo.GetNeighborRank(nbr), 41823,
-                      gtopo.GetComm(), &requests[req_counter++]);
-         }
-         const int recv_offset = shr_buf_offsets[nbr];
-         const int recv_size = shr_buf_offsets[nbr+1] - recv_offset;
-         if (recv_size > 0)
-         {
-            auto recv_buf = mpi_gpu_aware ? shr_buf.Write() : shr_buf.HostWrite();
-            MPI_Irecv(recv_buf + recv_offset, recv_size, MPITypeMap<real_t>::mpi_type,
-                      gtopo.GetNeighborRank(nbr), 41823,
-                      gtopo.GetComm(), &requests[req_counter++]);
-         }
-      }
+      gc.GetDeviceComm().ProlongateTranspose(*x.GetArrayView(),
+                                             *y.GetArrayView());
    }
-   ReduceLocalCopy(x, y);
-   if (!local)
+   else
    {
-      MPI_Waitall(req_counter, requests, MPI_STATUSES_IGNORE);
-      ReduceEndAssemble(y); // assemble from 'shr_buf'
+      gc.GetDeviceComm().Restrict(*x.GetArrayView(), *y.GetArrayView());
    }
 }
 

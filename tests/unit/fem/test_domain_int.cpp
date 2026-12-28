@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2024, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -64,7 +64,8 @@ enum MeshType
    TETRAHEDRA = 13,
    WEDGE4 = 14,
    MIXED3D6 = 15,
-   MIXED3D8 = 16
+   MIXED3D8 = 16,
+   PYRAMID = 17
 };
 
 Mesh * GetMesh(MeshType type);
@@ -78,7 +79,7 @@ TEST_CASE("Domain Integration (Scalar Field)",
    int order = 2;
 
    for (int mt = (int)MeshType::SEGMENT;
-        mt <= (int)MeshType::MIXED3D8; mt++)
+        mt <= (int)MeshType::PYRAMID; mt++)
    {
       Mesh *mesh = GetMesh((MeshType)mt);
       int  dim = mesh->Dimension();
@@ -235,6 +236,57 @@ TEST_CASE("Domain Integration (Vector Field)",
       }
 
       delete mesh;
+   }
+}
+
+static void DeltaTestField(const Vector &x, Vector &v)
+{
+   v.SetSize(3);
+   v(0) = std::sin(3.0 * x(1)) + x(2);
+   v(1) = std::cos(2.0 * x(0)) * x(2);
+   v(2) = 1.0 + std::sin(4.0 * x(0) + 2.0 * x(1));
+}
+
+TEST_CASE("Domain Integration (Vector Delta)",
+          "[ND_FECollection]"
+          "[LinearForm]"
+          "[DeltaCoefficient]")
+{
+   // The load vector b of a vector delta d delta(x - x0) satisfies
+   // b . u = u_h(x0) . d for any u_h in the space. On tetrahedra, the face
+   // dofs of Nedelec elements of order >= 2 need the DofTransformation of the
+   // element, as in the assembly of the other domain integrators.
+   const int order = GENERATE(1, 2, 3);
+   CAPTURE(order);
+
+   Mesh mesh = Mesh::MakeCartesian3D(2, 2, 2, Element::TETRAHEDRON);
+   ND_FECollection fec(order, 3);
+   FiniteElementSpace fes(&mesh, &fec);
+
+   VectorFunctionCoefficient ucoef(3, DeltaTestField);
+   GridFunction u(&fes);
+   u.ProjectCoefficient(ucoef);
+
+   const Vector dir({0.3, -0.5, 0.8});
+   const real_t centers[4][3] = {{0.31, 0.47, 0.23}, {0.71, 0.13, 0.62},
+      {0.27, 0.83, 0.91}, {0.55, 0.61, 0.38}
+   };
+   for (const auto &c : centers)
+   {
+      VectorDeltaCoefficient delta(dir, c[0], c[1], c[2], 1.0);
+      LinearForm b(&fes);
+      b.AddDomainIntegrator(new VectorFEDomainLFIntegrator(delta));
+      b.Assemble();
+
+      DenseMatrix point(3, 1);
+      for (int d = 0; d < 3; d++) { point(d, 0) = c[d]; }
+      Array<int> elem_ids;
+      Array<IntegrationPoint> ips;
+      REQUIRE(mesh.FindPoints(point, elem_ids, ips, false) == 1);
+      Vector u_x0;
+      u.GetVectorValue(elem_ids[0], ips[0], u_x0);
+
+      REQUIRE(b * u == MFEM_Approx(u_x0 * dir));
    }
 }
 
@@ -653,6 +705,25 @@ Mesh * GetMesh(MeshType type)
          mesh->AddTet(0, 9, 6, 4);
          mesh->AddTet(1, 7, 2, 5);
          mesh->AddTet(8, 2, 7, 5);
+         break;
+      case PYRAMID:
+         mesh = new Mesh(3, 9, 6);
+         mesh->AddVertex(0.0, 0.0, 0.0);
+         mesh->AddVertex(a_, 0.0, 0.0);
+         mesh->AddVertex(a_, b_, 0.0);
+         mesh->AddVertex(0.0, b_, 0.0);
+         mesh->AddVertex(0.5 * a_, 0.5 * b_, 0.5 * c_);
+         mesh->AddVertex(0.0, 0.0, c_);
+         mesh->AddVertex(a_, 0.0, c_);
+         mesh->AddVertex(a_, b_, c_);
+         mesh->AddVertex(0.0, b_, c_);
+
+         mesh->AddPyramid(0, 1, 2, 3, 4);
+         mesh->AddPyramid(0, 5, 6, 1, 4);
+         mesh->AddPyramid(1, 6, 7, 2, 4);
+         mesh->AddPyramid(2, 7, 8, 3, 4);
+         mesh->AddPyramid(3, 8, 5, 0, 4);
+         mesh->AddPyramid(8, 7, 6, 5, 4);
          break;
    }
    mesh->FinalizeTopology();

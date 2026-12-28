@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2024, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -13,11 +13,87 @@
 #include "mesh_test_utils.hpp"
 #include "unit_tests.hpp"
 
+#include <algorithm>
 #include <array>
+#include <sstream>
 namespace mfem
 {
 
 constexpr real_t EPS = 1e-10;
+
+namespace
+{
+
+// The 2D mesh of DividingPlaneMesh with its interior boundary at x = 0.5,
+// refined twice, after which the elements on one side of the interior boundary
+// are refined once more. The interior boundary edges on the coarse side are
+// then the master edges of the slave edges of the boundary elements on the
+// refined side.
+Mesh OneSidedRefinedDividingLineMesh(bool tri_mesh)
+{
+   auto mesh = DividingPlaneMesh(tri_mesh, true, false);
+   mesh.EnsureNCMesh(true);
+   mesh.UniformRefinement();
+   mesh.UniformRefinement();
+   Array<int> refs;
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      if (mesh.GetAttribute(e) == 2) { refs.Append(e); }
+   }
+   mesh.GeneralRefinement(refs);
+   return mesh;
+}
+
+// Check that the DOFs on the interior boundary of a mesh from
+// OneSidedRefinedDividingLineMesh, except those on the exterior boundary, are
+// essential if and only if the interior boundary is. The array ess_marker marks
+// the essential DOFs, true or local, and the function dof_of returns the DOF of
+// a local DOF in ess_marker, or -1 for a DOF not to check (e.g. a constrained
+// or non-owned DOF). Returns the number of checked DOFs.
+template <typename DofOf>
+int CheckInteriorBoundaryEssentialDofs(const Mesh &mesh,
+                                       const FiniteElementSpace &fes,
+                                       const Array<int> &ess_marker,
+                                       bool ess_interior, DofOf &&dof_of)
+{
+   auto on_interior = [&](int v)
+   {
+      const real_t *x = mesh.GetVertex(v);
+      return std::abs(x[0] - 0.5) < EPS && x[1] > EPS && x[1] < 1.0 - EPS;
+   };
+   int checked = 0;
+   auto check_essential_dofs = [&](const Array<int> &dofs)
+   {
+      for (int d : dofs)
+      {
+         const int t = dof_of(UnsignIndex(d));
+         if (t < 0) { continue; }
+         CHECK((ess_marker[t] != 0) == ess_interior);
+         checked++;
+      }
+   };
+   Array<int> vert, dofs;
+   for (int e = 0; e < mesh.GetNEdges(); e++)
+   {
+      mesh.GetEdgeVertices(e, vert);
+      const real_t *x0 = mesh.GetVertex(vert[0]), *x1 = mesh.GetVertex(vert[1]);
+      if (std::abs(x0[0] - 0.5) > EPS || std::abs(x1[0] - 0.5) > EPS)
+      {
+         continue;
+      }
+      fes.GetEdgeInteriorDofs(e, dofs);
+      check_essential_dofs(dofs);
+   }
+   for (int v = 0; v < mesh.GetNV(); v++)
+   {
+      if (!on_interior(v)) { continue; }
+      fes.GetVertexDofs(v, dofs);
+      check_essential_dofs(dofs);
+   }
+   return checked;
+}
+
+} // namespace
 
 // Test case: Verify that a conforming mesh yields the same norm for the
 //            assembled diagonal with PA when using the standard (conforming)
@@ -131,11 +207,18 @@ TEST_CASE("NCMesh 3D Refined Volume", "[NCMesh]")
                             Refinement::YZ,
                             Refinement::XYZ);
 
+   const real_t scale = GENERATE(0.5, 0.25);  // Only affects hex mesh so far
+
+   if (scale != 0.5 && std::strcmp(mesh_fname, "../../data/ref-cube.mesh") != 0)
+   {
+      return;
+   }
+
    Mesh mesh(mesh_fname, 1, 1);
    mesh.EnsureNCMesh(true);
    real_t original_volume = mesh.GetElementVolume(0);
    Array<Refinement> ref(1);
-   ref[0].ref_type = ref_type; ref[0].index = 0;
+   ref[0].Set(0, ref_type, scale);
 
    mesh.GeneralRefinement(ref, 1);
    real_t summed_volume = 0.0;
@@ -160,7 +243,7 @@ TEST_CASE("NCMesh 3D Derefined Volume", "[NCMesh]")
    mesh.EnsureNCMesh(true);
    real_t original_volume = mesh.GetElementVolume(0);
    Array<Refinement> ref(1);
-   ref[0].ref_type = ref_type; ref[0].index = 0;
+   ref[0].Set(0, ref_type);
 
    mesh.GeneralRefinement(ref, 1);
 
@@ -290,15 +373,74 @@ TEST_CASE("pNCMesh PA diagonal",  "[Parallel], [NCMesh]")
          MPI_Allreduce(&nc_diag_lsum, &nc_diag_gsum, 1,
                        MPITypeMap<real_t>::mpi_type, MPI_SUM, MPI_COMM_WORLD);
 
-         real_t error = fabs(diag_gsum - nc_diag_gsum);
-         CAPTURE(order, error);
-         REQUIRE(error == MFEM_Approx(0.0, EPS));
+         CAPTURE(order, diag_gsum, nc_diag_gsum);
+         REQUIRE(nc_diag_gsum == MFEM_Approx(diag_gsum));
          MPI_Barrier(MPI_COMM_WORLD);
       }
    }
 } // test case
 
-TEST_CASE("EdgeFaceConstraint",  "[Parallel], [NCMesh]")
+TEST_CASE("ParNCMesh Rebalance preserves element attributes",
+          "[Parallel], [NCMesh]")
+{
+   const int rank = Mpi::WorldRank();
+   const int nranks = Mpi::WorldSize();
+   if (nranks < 2) { return; }
+
+   auto mesh_fname = GENERATE("../../data/star.mesh",
+                              "../../data/fichera.mesh");
+   CAPTURE(mesh_fname);
+
+   auto CheckRebalance = [rank, nranks, mesh_fname](bool refine,
+                                                    bool custom_partition)
+   {
+      Mesh mesh(mesh_fname);
+      mesh.EnsureNCMesh();
+      ParMesh pmesh(MPI_COMM_WORLD, mesh);
+
+      const int attribute = 1234 + (custom_partition ? rank : 0);
+      for (int i = 0; i < pmesh.GetNE(); i++)
+      {
+         pmesh.SetAttribute(i, attribute);
+      }
+      pmesh.SetAttributes();
+
+      if (refine)
+      {
+         Array<int> refinements;
+         if (pmesh.GetNE() && (custom_partition || rank == 0))
+         {
+            refinements.Append(0);
+         }
+         pmesh.GeneralRefinement(refinements);
+      }
+
+      int expected_attribute = attribute;
+      if (custom_partition)
+      {
+         // Move every element to the next rank, as in GitHub issue #4009.
+         Array<int> partition(pmesh.GetNE());
+         partition = (rank + 1) % nranks;
+         pmesh.Rebalance(partition);
+         expected_attribute = 1234 + (rank + nranks - 1) % nranks;
+      }
+      else
+      {
+         pmesh.Rebalance();
+      }
+
+      for (int i = 0; i < pmesh.GetNE(); i++)
+      {
+         CHECK(pmesh.GetAttribute(i) == expected_attribute);
+      }
+   };
+
+   SECTION("Custom partition, unrefined") { CheckRebalance(false, true); }
+   SECTION("Custom partition, refined") { CheckRebalance(true, true); }
+   SECTION("Default partition, refined") { CheckRebalance(true, false); }
+}
+
+TEST_CASE("EdgeFaceConstraint", "[Parallel], [NCMesh]")
 {
    auto exact_soln = [](const Vector& x)
    {
@@ -318,12 +460,9 @@ TEST_CASE("EdgeFaceConstraint",  "[Parallel], [NCMesh]")
       {
          // Start the test with two tetrahedra attached by triangle.
          auto single_edge_refine = Array<Refinement>(1);
-         single_edge_refine[0].index = 0;
-         single_edge_refine[0].ref_type = Refinement::X;
-
+         single_edge_refine[0].Set(0, Refinement::X);
          smesh.GeneralRefinement(single_edge_refine, 0); // conformal
       }
-
 
       REQUIRE(smesh.GetNE() == 2);
       smesh.EnsureNCMesh(true);
@@ -354,6 +493,14 @@ TEST_CASE("EdgeFaceConstraint",  "[Parallel], [NCMesh]")
 
       REQUIRE(pmesh.GetGlobalNE() == 8 + 1);
       REQUIRE(smesh.GetNE() == 8 + 1);
+
+      // RT0 has no edge DOFs; skip its empty edge-face constraints.
+      {
+         RT0_3DFECollection fec;
+         FiniteElementSpace fes(&smesh, &fec);
+         ParFiniteElementSpace pfes(&pmesh, &fec);
+         CHECK(pfes.GlobalTrueVSize() == fes.GetTrueVSize());
+      }
 
       // Each pair of indices here represents sequential element indices to
       // refine. First the i element is refined, then in the resulting mesh the
@@ -475,8 +622,7 @@ TEST_CASE("EdgeFaceConstraint",  "[Parallel], [NCMesh]")
    {
       Mesh smesh("../../data/ref-tetrahedron.mesh");
       Array<Refinement> aniso_ref(1);
-      aniso_ref[0].index = 0;
-      aniso_ref[0].ref_type = Refinement::X;
+      aniso_ref[0].Set(0, Refinement::X);
       smesh.GeneralRefinement(aniso_ref);
       smesh.UniformRefinement();
       smesh.EnsureNCMesh(true);
@@ -547,6 +693,303 @@ TEST_CASE("EdgeFaceConstraint",  "[Parallel], [NCMesh]")
    }
 
 } // test case
+
+TEST_CASE("TetEdgeFaceCommunication", "[Parallel], [NCMesh]")
+{
+   if (Mpi::WorldSize() < 3) { return; }
+
+   Mesh smesh("../../data/ref-tetrahedron.mesh");
+   smesh.UniformRefinement();
+   smesh.EnsureNCMesh(true);
+   Array<int> ref(1);
+   ref[0] = 0;
+   smesh.GeneralRefinement(ref);
+   REQUIRE(smesh.GetNE() == 15);
+
+   // On rank 1, SelfGroupId still means self. No faces should be shared.
+   {
+      Array<int> local_partition(smesh.GetNE());
+      local_partition = 1;
+      ParMesh local(MPI_COMM_WORLD, smesh, local_partition.GetData());
+      int shared = local.GetNE() ? local.pncmesh->GetSharedFaces().masters.Size() : 0;
+      MPI_Allreduce(MPI_IN_PLACE, &shared, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+      CHECK(shared == 0);
+   }
+
+   // Rank 0 owns an interior edge of rank 2's slave face, but no local
+   // slave face constrains that edge.
+   constexpr std::array<int, 15> partition =
+   {0, 1, 2, 1, 0, 1, 1, 0, 2, 2, 0, 2, 1, 0, 0};
+   ParMesh pmesh(MPI_COMM_WORLD, smesh, partition.data());
+   auto &nc = *pmesh.pncmesh;
+   const auto &faces = nc.GetFaceList();
+   const auto &edges = nc.GetEdgeList();
+
+   int checked = 0, remote = 0, missing = 0;
+   for (const auto &master : faces.masters)
+   {
+      if (nc.IsGhost(2, master.index)) { continue; }
+      int mv[4], me[4], mo[4];
+      const int nmv = nc.GetFaceVerticesEdges(master, mv, me, mo);
+      for (int i = master.slaves_begin; i < master.slaves_end; i++)
+      {
+         const auto &slave = faces.slaves[i];
+         if (slave.index < 0 || nc.IsGhost(2, slave.index)) { continue; }
+         int sv[4], se[4], so[4];
+         const int nsv = nc.GetFaceVerticesEdges(slave, sv, se, so);
+         for (int j = 0; j < nsv; j++)
+         {
+            const int edge = se[j];
+            if (std::find(me, me + nmv, edge) != me + nmv) { continue; }
+            const auto type = edges.GetMeshIdAndType(edge).type;
+            if (type != NCMesh::NCList::MeshIdType::MASTER &&
+                type != NCMesh::NCList::MeshIdType::CONFORMING) { continue; }
+
+            // Use the slave face's edges, not the edge-face records.
+            const int owner = nc.GetGroup(nc.GetEntityOwnerId(1, edge))[0];
+            checked++;
+            remote += (owner != Mpi::WorldRank());
+            const auto group = nc.GetEntityGroupId(2, master.index);
+            missing += !nc.GroupContains(group, owner);
+         }
+      }
+   }
+   MPI_Allreduce(MPI_IN_PLACE, &checked, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+   MPI_Allreduce(MPI_IN_PLACE, &remote, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+   MPI_Allreduce(MPI_IN_PLACE, &missing, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+   REQUIRE(checked > 0);
+   // The partition must exercise an edge owned by another rank, which is the
+   // case that previously left that rank out of the master face's group.
+   REQUIRE(remote > 0);
+   // Fail on all ranks before a missing row can hang space construction.
+   REQUIRE(missing == 0);
+
+   ND_FECollection fec(2, 3);
+   FiniteElementSpace fes(&smesh, &fec);
+   ParFiniteElementSpace pfes(&pmesh, &fec);
+   CHECK(pfes.GlobalTrueVSize() == fes.GetTrueVSize());
+}
+
+// Checks that the faces and face orientations of all the face neighbor
+// elements of a 3D parallel mesh are set.
+static void CheckFaceNbrElementFaces(ParMesh &pmesh)
+{
+   Array<int> nbr_faces, nbr_ori;
+   for (int i = 0; i < pmesh.GetNFaceNeighborElements(); i++)
+   {
+      pmesh.GetFaceNbrElementFaces(pmesh.GetNE() + i, nbr_faces, nbr_ori);
+      const int nf = pmesh.face_nbr_elements[i]->GetNFaces();
+      REQUIRE(nbr_faces.Size() == nf);
+      REQUIRE(nbr_ori.Size() == nf);
+      for (int j = 0; j < nf; j++)
+      {
+         CHECK(nbr_faces[j] >= 0);
+         CHECK(nbr_ori[j] >= 0);
+      }
+   }
+}
+
+TEST_CASE("FaceNbrOrientationsMixedTriFaces", "[Parallel], [NCMesh]")
+{
+   // A row of two hexahedra and a cube split into two prisms, one cell per
+   // rank: only rank 1 has a face neighbor with triangular faces, and rank 0
+   // has no triangular faces at all. The orientations are exchanged with every
+   // face neighbor, so all ranks must take part, or the face neighbor exchanges
+   // that follow receive the wrong messages.
+   if (Mpi::WorldSize() < 3) { return; }
+
+   Mesh smesh(3, 16, 4);
+   for (int k = 0; k < 2; k++)
+   {
+      for (int j = 0; j < 2; j++)
+      {
+         for (int i = 0; i < 4; i++)
+         {
+            smesh.AddVertex(i, j, k);
+         }
+      }
+   }
+   auto v = [](int i, int j, int k) { return i + 4 * (j + 2 * k); };
+   for (int i = 0; i < 2; i++)
+   {
+      smesh.AddHex(v(i, 0, 0), v(i + 1, 0, 0), v(i + 1, 1, 0), v(i, 1, 0),
+                   v(i, 0, 1), v(i + 1, 0, 1), v(i + 1, 1, 1), v(i, 1, 1));
+   }
+   // Prisms extruded along y, the first one sharing the face x = 2 with the
+   // second hexahedron.
+   smesh.AddWedge(v(2, 0, 0), v(2, 0, 1), v(3, 0, 1),
+                  v(2, 1, 0), v(2, 1, 1), v(3, 1, 1));
+   smesh.AddWedge(v(2, 0, 0), v(3, 0, 1), v(3, 0, 0),
+                  v(2, 1, 0), v(3, 1, 1), v(3, 1, 0));
+   smesh.FinalizeTopology();
+   smesh.Finalize(true, true);
+   for (int e = 0; e < smesh.GetNE(); e++)
+   {
+      REQUIRE(smesh.GetElementVolume(e) > 0.0);
+   }
+   smesh.EnsureNCMesh(true);
+
+   int partition[4] = {0, 1, 2, 2};
+   ParMesh pmesh(MPI_COMM_WORLD, smesh, partition);
+   pmesh.ExchangeFaceNbrData();
+
+   // The face orientations of the face neighbor elements are available on all
+   // ranks, including rank 0, whose face neighbors are all hexahedra.
+   CheckFaceNbrElementFaces(pmesh);
+
+   // The face neighbor data of a grid function are its values on the face
+   // neighbor elements.
+   FunctionCoefficient coeff([](const Vector &x)
+   { return x(0) * x(0) + 2.0 * x(1) - x(0) * x(2); });
+   H1_FECollection fec(2, 3);
+   ParFiniteElementSpace pfes(&pmesh, &fec);
+   ParGridFunction gf(&pfes);
+   gf.ProjectCoefficient(coeff);
+   gf.ExchangeFaceNbrData();
+
+   Array<int> vdofs;
+   Vector expected, actual;
+   for (int i = 0; i < pmesh.GetNFaceNeighborElements(); i++)
+   {
+      pfes.GetFaceNbrElementVDofs(i, vdofs);
+      expected.SetSize(vdofs.Size());
+      pfes.GetFaceNbrFE(i)->Project(
+         coeff, *pmesh.GetFaceNbrElementTransformation(i), expected);
+      gf.FaceNbrData().GetSubVector(vdofs, actual);
+      expected -= actual;
+      CHECK(expected.Normlinf() < 1e-12);
+   }
+   int num_nbr_elems = pmesh.GetNFaceNeighborElements();
+   MPI_Allreduce(MPI_IN_PLACE, &num_nbr_elems, 1, MPI_INT, MPI_SUM,
+                 MPI_COMM_WORLD);
+   CHECK(num_nbr_elems > 0);
+}
+
+TEST_CASE("FaceNbrOrientationsHex", "[Parallel], [NCMesh]")
+{
+   // The face orientations of the face neighbor elements are also available
+   // when no element has triangular faces, as for conforming meshes, also
+   // after a refinement.
+   Mesh smesh = Mesh::MakeCartesian3D(Mpi::WorldSize(), 2, 1,
+                                      Element::HEXAHEDRON);
+   smesh.EnsureNCMesh(true);
+   ParMesh pmesh(MPI_COMM_WORLD, smesh);
+   pmesh.ExchangeFaceNbrData();
+   CheckFaceNbrElementFaces(pmesh);
+
+   Array<Refinement> refs;
+   if (pmesh.GetNE() > 0) { refs.Append(Refinement(0)); }
+   pmesh.GeneralRefinement(refs);
+   pmesh.ExchangeFaceNbrData();
+   CheckFaceNbrElementFaces(pmesh);
+}
+
+TEST_CASE("HangingVertexOwnership", "[Parallel], [NCMesh]")
+{
+   if (Mpi::WorldSize() < 3) { return; }
+
+   auto check_ownership = [](Mesh &smesh, const Array<int> &base)
+   {
+      std::array<int, 3> labels = {0, 1, 2};
+      do
+      {
+         Array<int> partition(base.Size());
+         for (int i = 0; i < partition.Size(); i++)
+         {
+            partition[i] = labels[base[i]];
+         }
+
+         CAPTURE(labels[0], labels[1], labels[2]);
+         ParMesh pmesh(MPI_COMM_WORLD, smesh, partition.GetData());
+         for (int order : {1, 2, 3})
+         {
+            CAPTURE(order);
+            H1_FECollection fec(order, smesh.Dimension());
+            FiniteElementSpace fes(&smesh, &fec);
+            ParFiniteElementSpace pfes(&pmesh, &fec);
+            CHECK(pfes.GlobalTrueVSize() == fes.GetTrueVSize());
+            if (order != 1) { continue; }
+
+            // Compare serial and parallel P R for every P1 nodal basis vector.
+            // Affine fields can hide extra true DOFs.
+            GridFunction serial_values(&fes);
+            Vector true_values;
+            int finite = 1;
+            real_t error = 0.0;
+            for (int i = 0; i < fes.GetVSize(); i++)
+            {
+               serial_values = 0.0;
+               serial_values[i] = 1.0;
+               ParGridFunction actual(&pmesh, &serial_values, partition.GetData());
+               actual.GetTrueDofs(true_values);
+               actual.SetFromTrueDofs(true_values);
+               serial_values.GetTrueDofs(true_values);
+               serial_values.SetFromTrueDofs(true_values);
+               ParGridFunction expected(&pmesh, &serial_values, partition.GetData());
+               actual -= expected;
+               if (actual.CheckFinite()) { finite = 0; }
+               else { error = std::max(error, actual.Normlinf()); }
+            }
+            MPI_Allreduce(MPI_IN_PLACE, &finite, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            MPI_Allreduce(MPI_IN_PLACE, &error, 1, MPITypeMap<real_t>::mpi_type,
+                          MPI_MAX, MPI_COMM_WORLD);
+            CHECK(finite);
+            CHECK(error == MFEM_Approx(0.0));
+         }
+      }
+      while (std::next_permutation(labels.begin(), labels.end()));
+   };
+
+   SECTION("VertexFan")
+   {
+      Mesh smesh("../../data/ref-tetrahedron.mesh");
+      smesh.UniformRefinement();
+      smesh.EnsureNCMesh(true);
+      smesh.GeneralRefinement(Array<int>({0}));
+      REQUIRE(smesh.GetNE() == 15);
+      const Array<int> partition({2, 2, 1, 2, 0, 1, 2, 2, 0, 2, 1, 1, 2, 1, 0});
+      check_ownership(smesh, partition);
+   }
+
+   SECTION("Edge")
+   {
+      // Child 3 on rank 0 touches the midpoint, but neither half-edge.
+      // Rank 1 holds both constraining half-edges.
+      Mesh smesh = Mesh::MakeCartesian2D(1, 1, Element::TRIANGLE);
+      smesh.EnsureNCMesh(true);
+      smesh.GeneralRefinement(Array<int>({0}));
+      REQUIRE(smesh.GetNE() == 5);
+      const Array<int> partition({1, 1, 2, 0, 2});
+      check_ownership(smesh, partition);
+   }
+
+   SECTION("Face")
+   {
+      // Refine both children sharing edge [(0,1/2,0),(1/2,1/2,0)].
+      // Its midpoint then depends on the coarse face, not a master edge.
+      Mesh smesh(3, 5, 2, 0);
+      smesh.AddVertex(0, 0, 0);
+      smesh.AddVertex(1, 0, 0);
+      smesh.AddVertex(0, 1, 0);
+      smesh.AddVertex(0, 0, 1);
+      smesh.AddVertex(0, 0, -1);
+      smesh.AddTet(0, 1, 2, 3);
+      smesh.AddTet(0, 2, 1, 4);
+      smesh.FinalizeTetMesh(1, 0, true);
+      smesh.EnsureNCMesh(true);
+      smesh.GeneralRefinement(Array<int>({0}));
+      smesh.GeneralRefinement(Array<int>({2, 7}));
+      REQUIRE(smesh.GetNE() == 23);
+
+      // Element 20 touches the coarse face only at (1/4,1/2,0).
+      // Rank 1 holds all constraining faces; element 22 is the lower tet.
+      Array<int> partition(smesh.GetNE());
+      partition = 1;
+      partition[20] = 0;
+      partition[22] = 2;
+      check_ownership(smesh, partition);
+   }
+}
 
 TEST_CASE("P2Q1PureTetHexPri",  "[Parallel], [NCMesh]")
 {
@@ -1055,7 +1498,7 @@ TEST_CASE("InteriorBoundaryReferenceCubes", "[Parallel], [NCMesh]")
       }
       if (Mpi::WorldSize() > 0)
       {
-         // Make sure on rank 1 there is a parent face with only ghost child
+         // Make sure on rank 1 there is a parent face with only ghost child
          // faces. This can cause issues with higher order dofs being
          // uncontrolled.
          partition[refined_elem == 0 ? modified_smesh.GetNE() - 1 : 0] = 0;
@@ -1408,7 +1851,6 @@ TEST_CASE("ParTetFaceFlips", "[Parallel], [NCMesh]")
       IntegrationRule left_eir(ir.GetNPoints()),
                       right_eir(ir.GetNPoints()); // element integration rules
 
-      bool y_valid = true, z_valid = true;
       for (int n = 0; n < mesh.GetNBE(); n++)
       {
          auto f = mesh.GetBdrElementFaceIndex(n);
@@ -1421,7 +1863,7 @@ TEST_CASE("ParTetFaceFlips", "[Parallel], [NCMesh]")
          face_element_transform.Loc1.Transform(ir, left_eir);
          face_element_transform.Loc2.Transform(ir, right_eir);
 
-         constexpr real_t tol = 1e-14;
+         constexpr real_t tol = 1e3*std::numeric_limits<real_t>::epsilon();
          REQUIRE(left_eir.GetNPoints() == ir.GetNPoints());
          REQUIRE(right_eir.GetNPoints() == ir.GetNPoints());
          Vector left_val, right_val;
@@ -1429,10 +1871,10 @@ TEST_CASE("ParTetFaceFlips", "[Parallel], [NCMesh]")
          {
             face_element_transform.Elem1->SetIntPoint(&left_eir[i]);
             coords->GetVectorValue(*face_element_transform.Elem1, left_eir[i], left_val);
-            coords->GetVectorValue(*face_element_transform.Elem1, left_eir[i], right_val);
-            REQUIRE(std::abs(left_val(0) - right_val(0)) < tol);
-            REQUIRE(std::abs(left_val(1) - right_val(1)) < tol);
-            REQUIRE(std::abs(left_val(2) - right_val(2)) < tol);
+            coords->GetVectorValue(*face_element_transform.Elem2, right_eir[i], right_val);
+            REQUIRE(left_val(0) - right_val(0) == MFEM_Approx(0.0, tol));
+            REQUIRE(left_val(1) - right_val(1) == MFEM_Approx(0.0, tol));
+            REQUIRE(left_val(2) - right_val(2) == MFEM_Approx(0.0, tol));
             E.GetVectorValue(*face_element_transform.Elem1, left_eir[i], left_val);
 
             face_element_transform.Elem2->SetIntPoint(&right_eir[i]);
@@ -1440,12 +1882,10 @@ TEST_CASE("ParTetFaceFlips", "[Parallel], [NCMesh]")
 
             // Check that the second and third rows agree. The y and z should
             // agree as the normal is in the x direction.
-            y_valid &= (std::abs(left_val(1) - right_val(1)) < tol);
-            z_valid &= (std::abs(left_val(2) - right_val(2)) < tol);
+            REQUIRE(left_val(1) - right_val(1) == MFEM_Approx(0.0, tol));
+            REQUIRE(left_val(2) - right_val(2) == MFEM_Approx(0.0, tol));
          }
       }
-      CHECK(y_valid);
-      CHECK(z_valid);
 
       return fe_space.GlobalTrueVSize();
    };
@@ -1691,6 +2131,63 @@ TEST_CASE("Parallel RP=I", "[Parallel], [NCMesh]")
    }
 }
 
+// Test case: Essential true DOFs of an interior boundary of a 2D parallel
+//            non-conforming mesh refined on one side of it. The master edges
+//            on the coarse side have no boundary elements, and must be marked
+//            from the slave boundary elements on the refined side only if the
+//            interior boundary is essential. The same is checked on the part
+//            of the mesh of each rank loaded as a serial mesh, in which the
+//            slave edges of a master edge may all be in ghost elements.
+TEST_CASE("ParInteriorBoundaryEssentialDofs2D", "[Parallel], [NCMesh]")
+{
+   const bool tri_mesh = GENERATE(false, true);
+   const int order = GENERATE(1, 2, 3);
+   const bool ess_interior = GENERATE(true, false);
+   CAPTURE(tri_mesh, order, ess_interior);
+
+   auto smesh = OneSidedRefinedDividingLineMesh(tri_mesh);
+   ParMesh mesh(MPI_COMM_WORLD, smesh);
+   std::stringstream part_stream;
+   mesh.ParPrint(part_stream);
+   Mesh part(part_stream, 1, 1);
+   const int interior_attr = mesh.bdr_attributes.Max();
+   Array<int> ess_bdr(interior_attr);
+   ess_bdr = ess_interior ? 0 : 1;
+   ess_bdr[interior_attr - 1] = ess_interior ? 1 : 0;
+
+   H1_FECollection h1_fec(order, 2);
+   ND_FECollection nd_fec(order, 2);
+   for (const FiniteElementCollection *fec :
+        std::vector<const FiniteElementCollection *> {&h1_fec, &nd_fec})
+   {
+      CAPTURE(fec->Name());
+      ParFiniteElementSpace fes(&mesh, fec);
+      Array<int> ess_tdof_list, ess_tdof_marker;
+      fes.GetEssentialTrueDofs(ess_bdr, ess_tdof_list);
+      FiniteElementSpace::ListToMarker(ess_tdof_list, fes.GetTrueVSize(),
+                                       ess_tdof_marker);
+      auto tdof_of = [&](int ldof) { return fes.GetLocalTDofNumber(ldof); };
+      int checked = CheckInteriorBoundaryEssentialDofs(
+                       mesh, fes, ess_tdof_marker, ess_interior, tdof_of);
+      MPI_Allreduce(MPI_IN_PLACE, &checked, 1, MPI_INT, MPI_SUM,
+                    MPI_COMM_WORLD);
+      REQUIRE(checked > 0);
+
+      // The true DOFs of a serial space on the part are not supported when the
+      // master edges of some of its slave edges are ghosts, so check its local
+      // DOFs instead.
+      FiniteElementSpace part_fes(&part, fec);
+      Array<int> ess_dof_marker;
+      part_fes.GetEssentialVDofs(ess_bdr, ess_dof_marker);
+      auto ldof_of = [](int ldof) { return ldof; };
+      checked = CheckInteriorBoundaryEssentialDofs(
+                   part, part_fes, ess_dof_marker, ess_interior, ldof_of);
+      MPI_Allreduce(MPI_IN_PLACE, &checked, 1, MPI_INT, MPI_SUM,
+                    MPI_COMM_WORLD);
+      REQUIRE(checked > 0);
+   }
+}
+
 #endif // MFEM_USE_MPI
 
 TEST_CASE("ReferenceCubeInternalBoundaries", "[NCMesh]")
@@ -1720,15 +2217,14 @@ TEST_CASE("ReferenceCubeInternalBoundaries", "[NCMesh]")
    Array<Refinement> refs(1);
    for (auto ref : {0,1})
    {
-      refs[0].index = ref;
-
       auto ssmesh = Mesh(smesh);
 
       CAPTURE(ref_type);
 
       // Now NC refine one of the attached elements, this should result in 2
       // internal boundary elements.
-      refs[0].ref_type = ref_type;
+      refs[0].index = ref;
+      refs[0].SetType(ref_type);
 
       ssmesh.GeneralRefinement(refs);
 
@@ -1833,7 +2329,7 @@ TEST_CASE("RefinedCubesInternalBoundaries", "[NCMesh]")
    {
       if (smesh.GetAttribute(n) == 2)
       {
-         refs.Append(Refinement{n, Refinement::XYZ});
+         refs.Append(Refinement{n});
       }
    }
 
@@ -1938,8 +2434,7 @@ TEST_CASE("ReferenceTetInternalBoundaries", "[NCMesh]")
    // internal boundary elements.
    for (int ref : {0, 1})
    {
-      refs[0].index = ref;
-      refs[0].ref_type = Refinement::XYZ;
+      refs[0].Set(ref, Refinement::XYZ);
       auto ssmesh = Mesh(smesh);
       ssmesh.GeneralRefinement(refs);
 
@@ -2047,7 +2542,7 @@ TEST_CASE("RefinedTetsInternalBoundaries", "[NCMesh]")
    {
       if (smesh.GetAttribute(n) == 2)
       {
-         refs.Append(Refinement{n, Refinement::XYZ});
+         refs.Append(Refinement{n});
       }
    }
 
@@ -2100,12 +2595,15 @@ TEST_CASE("PoissonOnReferenceCubeNC", "[NCMesh]")
                                  Refinement::XY, Refinement::XZ, Refinement::YZ,
                                  Refinement::XYZ));
    CAPTURE(ref_type);
+
+   const real_t scale = GENERATE(0.5, 0.25);
+   CAPTURE(scale);
+
    Array<Refinement> refs(1);
    for (auto refined_elem : {0}) // The left or the right element
    {
       auto ssmesh = Mesh(smesh);
-      refs[0].index = refined_elem;
-      refs[0].ref_type = ref_type;
+      refs[0].Set(refined_elem, ref_type, scale);
 
       ssmesh.GeneralRefinement(refs);
       ssmesh.FinalizeTopology();
@@ -2578,7 +3076,6 @@ TEST_CASE("TetFaceFlips", "[NCMesh]")
          CHECK(num_essential_vdof == vdof_list.Size());
       }
 
-      bool y_valid = true, z_valid = true;
       for (int n = 0; n < mesh.GetNBE(); n++)
       {
          // NOTE: only works for internal boundaries
@@ -2596,7 +3093,7 @@ TEST_CASE("TetFaceFlips", "[NCMesh]")
             face_element_transform.Loc1.Transform(ir, left_eir);
             face_element_transform.Loc2.Transform(ir, right_eir);
 
-            constexpr real_t tol = 1e-14;
+            constexpr real_t tol = 1e3*std::numeric_limits<real_t>::epsilon();
             REQUIRE(left_eir.GetNPoints() == ir.GetNPoints());
             REQUIRE(right_eir.GetNPoints() == ir.GetNPoints());
             Vector left_val, right_val;
@@ -2604,10 +3101,10 @@ TEST_CASE("TetFaceFlips", "[NCMesh]")
             {
                face_element_transform.Elem1->SetIntPoint(&left_eir[i]);
                coords->GetVectorValue(*face_element_transform.Elem1, left_eir[i], left_val);
-               coords->GetVectorValue(*face_element_transform.Elem1, left_eir[i], right_val);
-               REQUIRE(std::abs(left_val(0) - right_val(0)) < tol);
-               REQUIRE(std::abs(left_val(1) - right_val(1)) < tol);
-               REQUIRE(std::abs(left_val(2) - right_val(2)) < tol);
+               coords->GetVectorValue(*face_element_transform.Elem2, right_eir[i], right_val);
+               REQUIRE(left_val(0) - right_val(0) == MFEM_Approx(0.0, tol));
+               REQUIRE(left_val(1) - right_val(1) == MFEM_Approx(0.0, tol));
+               REQUIRE(left_val(2) - right_val(2) == MFEM_Approx(0.0, tol));
                E.GetVectorValue(*face_element_transform.Elem1, left_eir[i], left_val);
 
                face_element_transform.Elem2->SetIntPoint(&right_eir[i]);
@@ -2615,13 +3112,11 @@ TEST_CASE("TetFaceFlips", "[NCMesh]")
 
                // Check that the second and third rows agree. The y and z should
                // agree as the normal is in the x direction
-               y_valid &= (std::abs(left_val(1) - right_val(1)) < tol);
-               z_valid &= (std::abs(left_val(2) - right_val(2)) < tol);
+               REQUIRE(left_val(1) - right_val(1) == MFEM_Approx(0.0, tol));
+               REQUIRE(left_val(2) - right_val(2) == MFEM_Approx(0.0, tol));
             }
          }
       }
-      CHECK(y_valid);
-      CHECK(z_valid);
    };
 
    SECTION("Conformal")
@@ -2727,11 +3222,13 @@ TEST_CASE("RP=I", "[NCMesh]")
       for (int i = 0; i < R->Height(); i++)
       {
          e_i = 0.0;
+         e_i.HostReadWrite();
          e_i(i) = 1.0;
          R->MultTranspose(e_i, Rrow);
          for (int j = 0; j < P->Width(); j++)
          {
             e_j = 0.0;
+            e_j.HostReadWrite();
             e_j(j) = 1.0;
             P->Mult(e_j, Pcol);
 
@@ -2765,10 +3262,11 @@ TEST_CASE("RP=I", "[NCMesh]")
       // Split the hex into a pair, then isotropically refine one of them.
       Mesh mesh("../../data/ref-cube.mesh");
       Array<Refinement> refinements(1);
-      refinements[0].index = 0;
-      refinements[0].ref_type = Refinement::X;
+      refinements[0].Set(0, Refinement::X);
+
       mesh.GeneralRefinement(refinements);
-      refinements[0].ref_type = Refinement::XYZ;
+      refinements[0].SetType(Refinement::XYZ);
+
       mesh.GeneralRefinement(refinements);
       SECTION("ND")
       {
@@ -2791,11 +3289,10 @@ TEST_CASE("RP=I", "[NCMesh]")
       // Split the hex into a pair, then isotropically refine one of them.
       Mesh mesh("../../data/ref-tetrahedron.mesh");
       Array<Refinement> refinements(1);
-      refinements[0].index = 0;
-      refinements[0].ref_type = Refinement::X;
+      refinements[0].Set(0, Refinement::X);
       mesh.GeneralRefinement(refinements);
       mesh.EnsureNCMesh(true);
-      refinements[0].ref_type = Refinement::XYZ;
+      refinements[0].SetType(Refinement::XYZ);
       mesh.GeneralRefinement(refinements);
       SECTION("ND")
       {
@@ -2810,6 +3307,166 @@ TEST_CASE("RP=I", "[NCMesh]")
          check_fespace(fespace);
       }
    }
+}
+
+TEST_CASE("InternalBoundaryProjectBdrCoefficient", "[NCMesh]")
+{
+   auto test_project_H1 = [](Mesh &mesh, int order, double coef)
+   {
+      MFEM_ASSERT(std::abs(coef) > 0,
+                  "Non zero coef value required for meaningful test.");
+      H1_FECollection fe_collection(order, mesh.SpaceDimension());
+      FiniteElementSpace fe_space(&mesh, &fe_collection);
+      GridFunction x(&fe_space);
+      x = -coef;
+      ConstantCoefficient c(coef);
+
+      // Check projecting on the internal face sets essential dof.
+      Array<int> ess_bdr(mesh.bdr_attributes.Max());
+      ess_bdr = 0;
+      ess_bdr.Last() = 1; // internal boundary
+      x.ProjectBdrCoefficient(c, ess_bdr);
+
+      Array<int> ess_vdofs_list, ess_vdofs_marker;
+      fe_space.GetEssentialVDofs(ess_bdr, ess_vdofs_marker);
+      fe_space.MarkerToList(ess_vdofs_marker, ess_vdofs_list);
+      for (auto ess_dof : ess_vdofs_list)
+      {
+         CHECK(x[ess_dof] == Approx(coef).epsilon(1e-8));
+      }
+
+      int iess = 0;
+      for (int i = 0; i < x.Size(); i++)
+      {
+         if (iess < ess_vdofs_list.Size() && i == ess_vdofs_list[iess])
+         {
+            iess++;
+            continue;
+         }
+         CHECK(x[i] == Approx(-coef).epsilon(1e-8));
+      }
+
+   };
+
+   auto OneSidedNCRefine = [](Mesh &mesh)
+   {
+      // Pick one element attached to the new boundary attribute and refine.
+      const auto interface_attr = mesh.bdr_attributes.Max();
+      Array<int> el_to_ref;
+      for (int nbe = 0; nbe < mesh.GetNBE(); nbe++)
+      {
+         if (mesh.GetBdrAttribute(nbe) == interface_attr)
+         {
+            int f, o, e1, e2;
+            mesh.GetBdrElementFace(nbe, &f, &o);
+            mesh.GetFaceElements(f, &e1, &e2);
+            el_to_ref.Append(e1);
+         }
+      }
+      mesh.GeneralRefinement(el_to_ref);
+      return;
+   };
+
+   SECTION("Hex")
+   {
+      auto smesh = DividingPlaneMesh(false, true);
+      smesh.EnsureNCMesh(true);
+      OneSidedNCRefine(smesh);
+      test_project_H1(smesh, 2, 0.25);
+   }
+
+   SECTION("Tet")
+   {
+      auto smesh = DividingPlaneMesh(true, true);
+      smesh.EnsureNCMesh(true);
+      OneSidedNCRefine(smesh);
+      test_project_H1(smesh, 3, 0.25);
+   }
+}
+
+// Test case: Essential true DOFs of an interior boundary of a 2D non-conforming
+//            mesh refined on one side of it, see the parallel version above.
+TEST_CASE("InteriorBoundaryEssentialDofs2D", "[NCMesh]")
+{
+   const bool tri_mesh = GENERATE(false, true);
+   const int order = GENERATE(1, 2, 3);
+   const bool ess_interior = GENERATE(true, false);
+   CAPTURE(tri_mesh, order, ess_interior);
+
+   auto mesh = OneSidedRefinedDividingLineMesh(tri_mesh);
+   const int interior_attr = mesh.bdr_attributes.Max();
+   Array<int> ess_bdr(interior_attr);
+   ess_bdr = ess_interior ? 0 : 1;
+   ess_bdr[interior_attr - 1] = ess_interior ? 1 : 0;
+
+   H1_FECollection h1_fec(order, 2);
+   ND_FECollection nd_fec(order, 2);
+   for (const FiniteElementCollection *fec :
+        std::vector<const FiniteElementCollection *> {&h1_fec, &nd_fec})
+   {
+      CAPTURE(fec->Name());
+      FiniteElementSpace fes(&mesh, fec);
+      Array<int> ess_tdof_list, ess_tdof_marker;
+      fes.GetEssentialTrueDofs(ess_bdr, ess_tdof_list);
+      FiniteElementSpace::ListToMarker(ess_tdof_list, fes.GetTrueVSize(),
+                                       ess_tdof_marker);
+      const SparseMatrix *R = fes.GetConformingRestriction();
+      REQUIRE(R != nullptr);
+      std::vector<int> tdof_of_ldof(fes.GetVSize(), -1);
+      for (int t = 0; t < R->Height(); t++)
+      {
+         tdof_of_ldof[R->GetRowColumns(t)[0]] = t;
+      }
+      auto tdof_of = [&](int ldof) { return tdof_of_ldof[ldof]; };
+      const int checked = CheckInteriorBoundaryEssentialDofs(
+                             mesh, fes, ess_tdof_marker, ess_interior, tdof_of);
+      REQUIRE(checked > 0);
+   }
+}
+
+TEST_CASE("NCMesh high vertex reference count", "[NCMesh]")
+{
+   // Test large vertex reference counts, supported up to the limit of
+   // std::uint16_t. K tets share a central axis edge, so the two axis
+   // vertices each have reference count K.
+   auto make_spindle = [](int K)
+   {
+      Mesh mesh(3, K + 2, K);
+      Array<int> ring(K);
+      for (int i = 0; i < K; i++)
+      {
+         const real_t t = 2.0 * M_PI * i / K;
+         ring[i] = mesh.AddVertex(std::cos(t), std::sin(t), 0.0);
+      }
+      const int c = mesh.AddVertex(0.0, 0.0, -1.0);
+      const int a = mesh.AddVertex(0.0, 0.0,  1.0);
+      for (int i = 0; i < K; i++)
+      {
+         int v[4] = {c, a, ring[i], ring[(i + 1) % K]};
+         mesh.AddTet(v, 1);
+      }
+      mesh.FinalizeTetMesh(1, 0, true);
+      return mesh;
+   };
+
+   const int K = GENERATE(255, 256, 512);
+
+   Mesh mesh = make_spindle(K);
+   const int nv = mesh.GetNV();
+   REQUIRE(mesh.GetNE() == K);
+
+   mesh.EnsureNCMesh(true);
+
+   REQUIRE(mesh.GetNV() == nv);
+   REQUIRE_FALSE(mesh.Conforming());
+
+   // The non-conforming structure must be usable.
+   H1_FECollection fec(1, mesh.Dimension());
+   FiniteElementSpace fes(&mesh, &fec);
+   REQUIRE(fes.GetVSize() == nv);
+
+   mesh.UniformRefinement();
+   REQUIRE(mesh.GetNE() == 8 * K);
 }
 
 } // namespace mfem

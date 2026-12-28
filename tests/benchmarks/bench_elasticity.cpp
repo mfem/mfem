@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2024, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -67,7 +67,7 @@ struct ElasticityBench
       geometric_factors(fes.GetMesh()->
                         GetGeometricFactors(ir, GeometricFactors::JACOBIANS |
                                             GeometricFactors::DETERMINANTS)),
-      maps(&fes.GetFE(0)->GetDofToQuad(ir, DofToQuad::TENSOR)),
+      maps(&fes.GetTypicalFE()->GetDofToQuad(ir, DofToQuad::TENSOR)),
       d1d(maps->ndof),
       q1d(maps->nqpt),
       R(fes.GetElementRestriction(ElementDofOrdering::LEXICOGRAPHIC)),
@@ -160,7 +160,7 @@ static void Kernel(bm::State &state){\
    const bool use_cache = state.range(2);\
    ElasticityBench nle(p, side, use_cache);\
    if (nle.dofs > MAX_NDOFS) { state.SkipWithError("MAX_NDOFS"); }\
-   while (state.KeepRunning()) { nle.Kernel(); }\
+   for (auto _ : state) { nle.Kernel(); }\
    bm::Counter::Flags invrt_rate = bm::Counter::kIsIterationInvariantRate;\
    state.counters["MDof"] = bm::Counter(1e-6*nle.dofs, invrt_rate);\
    state.counters["dofs"] = bm::Counter(nle.dofs);\
@@ -186,10 +186,11 @@ int main(int argc, char *argv[])
 
    // Device setup, cpu by default
    std::string device_config = "cpu";
-   if (bmi::global_context != nullptr)
+   auto global_context = bmi::GetGlobalContext();
+   if (global_context != nullptr)
    {
-      const auto device = bmi::global_context->find("device");
-      if (device != bmi::global_context->end())
+      const auto device = global_context->find("device");
+      if (device != global_context->end())
       {
          mfem::out << device->first << " : " << device->second << std::endl;
          device_config = device->second;

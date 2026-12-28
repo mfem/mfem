@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2024, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -22,7 +22,7 @@ QuadratureSpaceBase::QuadratureSpaceBase(Mesh &mesh_, Geometry::Type geom,
 {
    for (int g = 0; g < Geometry::NumGeom; g++)
    {
-      int_rule[g] = NULL;
+      int_rule[g] = nullptr;
    }
    int_rule[geom] = &ir;
 }
@@ -34,6 +34,29 @@ void QuadratureSpaceBase::ConstructIntRules(int dim)
    for (Geometry::Type geom : geoms)
    {
       int_rule[geom] = &IntRules.Get(geom, order);
+   }
+}
+
+const Array<int> &QuadratureSpaceBase::Offsets(
+   QSpaceOffsetStorage storage) const
+{
+   if (storage == QSpaceOffsetStorage::COMPRESSED || offsets.Size() > 1)
+   {
+      return offsets;
+   }
+   else
+   {
+      if (full_offset_cache.Size() == 0)
+      {
+         const int nq = size / ne;
+         full_offset_cache.SetSize(ne + 1);
+         int *d_full_offset_cache = full_offset_cache.Write();
+         mfem::forall(ne + 1, [=] MFEM_HOST_DEVICE (int e)
+         {
+            d_full_offset_cache[e] = nq * e;
+         });
+      }
+      return full_offset_cache;
    }
 }
 
@@ -58,14 +81,32 @@ void ScaleByQuadratureWeights(Vector &weights, const IntegrationRule &ir)
 void QuadratureSpaceBase::ConstructWeights() const
 {
    // First get the Jacobian determinants (without the quadrature weight
-   // contributions). We also store the pointer to the Vector object, so that
-   // we know when the cached weights are invalidated.
+   // contributions). We also store the nodes_sequence, so that we know when the
+   // cached weights are invalidated.
    nodes_sequence = mesh.GetNodesSequence();
-   weights = GetGeometricFactorWeights();
+   GetGeometricFactorWeights(weights);
 
    // Then scale by the quadrature weights.
-   const IntegrationRule &ir = GetIntRule(0);
-   ScaleByQuadratureWeights(weights, ir);
+   if (offsets.Size() == 1)
+   {
+      // All entities have the same geometry type (and same integration rule).
+      ScaleByQuadratureWeights(weights, GetIntRule(0));
+   }
+   else
+   {
+      // Host fallback for mixed meshes.
+      offsets.HostRead();
+      weights.HostReadWrite();
+      for (int e = 0; e < ne; ++e)
+      {
+         const IntegrationRule &ir = GetIntRule(e);
+         const int offset = offsets[e];
+         for (int q = 0; q < ir.Size(); ++q)
+         {
+            weights[offset + q] *= ir.IntPoint(q).weight;
+         }
+      }
+   }
 }
 
 const Vector &QuadratureSpaceBase::GetWeights() const
@@ -97,16 +138,31 @@ void QuadratureSpaceBase::Integrate(VectorCoefficient &coeff,
 void QuadratureSpace::ConstructOffsets()
 {
    const int num_elem = mesh.GetNE();
-   offsets.SetSize(num_elem + 1);
-   int offset = 0;
-   for (int i = 0; i < num_elem; i++)
+   ne = num_elem;
+
+   if (mesh.GetNumGeometries(mesh.Dimension()) == 1)
    {
-      offsets[i] = offset;
-      int geom = mesh.GetElementBaseGeometry(i);
-      MFEM_ASSERT(int_rule[geom] != NULL, "Missing integration rule.");
-      offset += int_rule[geom]->GetNPoints();
+      Array<Geometry::Type> geoms;
+      mesh.GetGeometries(mesh.Dimension(), geoms);
+      offsets.SetSize(1);
+      offsets.HostWrite();
+      offsets[0] = int_rule[geoms[0]]->GetNPoints();
+      size = num_elem * offsets[0];
    }
-   offsets[num_elem] = size = offset;
+   else
+   {
+      offsets.SetSize(num_elem + 1);
+      int offset = 0;
+      for (int i = 0; i < num_elem; i++)
+      {
+         offsets[i] = offset;
+         const Geometry::Type geom = mesh.GetElementBaseGeometry(i);
+         MFEM_ASSERT(int_rule[geom] != nullptr, "Missing integration rule.");
+         offset += int_rule[geom]->GetNPoints();
+      }
+      offsets[num_elem] = offset;
+      size = offsets.Last();
+   }
 }
 
 void QuadratureSpace::Construct()
@@ -139,9 +195,9 @@ QuadratureSpace::QuadratureSpace(Mesh *mesh_, std::istream &in)
 }
 
 QuadratureSpace::QuadratureSpace(Mesh &mesh_, const IntegrationRule &ir)
-   : QuadratureSpaceBase(mesh_, mesh_.GetElementGeometry(0), ir)
+   : QuadratureSpaceBase(mesh_, mesh_.GetTypicalElementGeometry(), ir)
 {
-   MFEM_VERIFY(mesh.GetNumGeometries(mesh.Dimension()) == 1,
+   MFEM_VERIFY(mesh.GetNumGeometries(mesh.Dimension()) <= 1,
                "Constructor not valid for mixed meshes");
    ConstructOffsets();
 }
@@ -153,60 +209,86 @@ void QuadratureSpace::Save(std::ostream &os) const
       << "Order: " << order << '\n';
 }
 
-const Vector &QuadratureSpace::GetGeometricFactorWeights() const
+void QuadratureSpace::GetGeometricFactorWeights(Vector &geom_weights) const
 {
-   auto flags = GeometricFactors::DETERMINANTS;
-   // TODO: assumes only one integration rule. This should be fixed once
-   // Mesh::GetGeometricFactors acceps a QuadratureSpace instead of
+   // TODO: assumes only one integration rule per geometry type. This should be
+   // fixed once Mesh::GetGeometricFactors accepts a QuadratureSpace instead of
    // IntegrationRule.
-   const IntegrationRule &ir = GetIntRule(0);
-   auto *geom = mesh.GetGeometricFactors(ir, flags);
-   return geom->detJ;
+
+   if (offsets.Size() == 1) // only one element geometry
+   {
+      auto flags = GeometricFactors::DETERMINANTS;
+      const IntegrationRule &ir = GetIntRule(0);
+      auto *geom = mesh.GetGeometricFactors(ir, flags);
+      geom_weights = geom->detJ;
+   }
+   else // mixed mesh
+   {
+      geom_weights.SetSize(size);
+      geom_weights.HostWrite();
+      for (int e = 0; e < GetNE(); ++e)
+      {
+         const Geometry::Type geom = mesh.GetElementGeometry(e);
+         ElementTransformation &T = *mesh.GetElementTransformation(e);
+         const IntegrationRule &ir = *int_rule[geom];
+         const int offset = Offset(e);
+         for (int q = 0; q < ir.Size(); ++q)
+         {
+            const IntegrationPoint &ip = ir.IntPoint(q);
+            T.SetIntPoint(&ip);
+            geom_weights[offset + q] = T.Weight();
+         }
+      }
+   }
 }
 
 FaceQuadratureSpace::FaceQuadratureSpace(Mesh &mesh_, int order_,
                                          FaceType face_type_)
-   : QuadratureSpaceBase(mesh_, order_),
-     face_type(face_type_),
-     num_faces(mesh.GetNFbyType(face_type))
+   : QuadratureSpaceBase(mesh_, order_), face_type(face_type_),
+     face_indices(mesh.GetFaceIndices(face_type_)),
+     face_indices_inv(mesh.GetInvFaceIndices(face_type_))
 {
    Construct();
 }
 
 FaceQuadratureSpace::FaceQuadratureSpace(Mesh &mesh_, const IntegrationRule &ir,
                                          FaceType face_type_)
-   : QuadratureSpaceBase(mesh_, mesh_.GetFaceGeometry(0), ir),
+   : QuadratureSpaceBase(mesh_, mesh_.GetTypicalFaceGeometry(), ir),
      face_type(face_type_),
-     num_faces(mesh.GetNFbyType(face_type))
+     face_indices(mesh.GetFaceIndices(face_type_)),
+     face_indices_inv(mesh.GetInvFaceIndices(face_type_))
 {
-   MFEM_VERIFY(mesh.GetNumGeometries(mesh.Dimension() - 1) == 1,
+   MFEM_VERIFY(mesh.GetNumGeometries(mesh.Dimension() - 1) <= 1,
                "Constructor not valid for mixed meshes");
    ConstructOffsets();
 }
 
 void FaceQuadratureSpace::ConstructOffsets()
 {
-   face_indices.SetSize(num_faces);
-   offsets.SetSize(num_faces + 1);
-   int offset = 0;
-   int f_idx = 0;
-   for (int i = 0; i < mesh.GetNumFacesWithGhost(); i++)
-   {
-      const Mesh::FaceInformation face = mesh.GetFaceInformation(i);
-      if (face.IsNonconformingCoarse() || !face.IsOfFaceType(face_type))
-      {
-         continue;
-      }
-      face_indices[f_idx] = i;
-      face_indices_inv[i] = f_idx;
-      offsets[f_idx] = offset;
-      Geometry::Type geom = mesh.GetFaceGeometry(i);
-      MFEM_ASSERT(int_rule[geom] != NULL, "Missing integration rule");
-      offset += int_rule[geom]->GetNPoints();
+   ne = face_indices.Size();
 
-      f_idx++;
+   if (mesh.GetNumGeometries(mesh.Dimension() - 1) == 1)
+   {
+      Array<Geometry::Type> geoms;
+      mesh.GetGeometries(mesh.Dimension() - 1, geoms);
+      offsets.SetSize(1);
+      offsets.HostWrite();
+      offsets[0] = int_rule[geoms[0]]->GetNPoints();
+      size = ne * offsets[0];
    }
-   offsets[num_faces] = size = offset;
+   else
+   {
+      offsets.SetSize(face_indices.Size() + 1);
+      int offset = 0;
+      for (int i = 0; i < mesh.GetNFbyType(face_type); ++i)
+      {
+         offsets[i] = offset;
+         Geometry::Type geom = mesh.GetFaceGeometry(face_indices[i]);
+         MFEM_ASSERT(int_rule[geom] != nullptr, "Missing integration rule");
+         offset += int_rule[geom]->GetNPoints();
+      }
+      offsets[face_indices.Size()] = size = offset;
+   }
 }
 
 void FaceQuadratureSpace::Construct()
@@ -230,6 +312,16 @@ int FaceQuadratureSpace::GetPermutedIndex(int idx, int iq) const
    {
       return iq;
    }
+}
+
+ElementTransformation *FaceQuadratureSpace::GetTransformation(int idx)
+{
+   ElementTransformation *T = mesh.GetFaceTransformation(face_indices[idx]);
+   if (face_type == FaceType::Boundary)
+   {
+      T->Attribute = mesh.GetBdrFaceAttributes()[idx];
+   }
+   return T;
 }
 
 int FaceQuadratureSpace::GetEntityIndex(const ElementTransformation &T) const
@@ -261,15 +353,34 @@ void FaceQuadratureSpace::Save(std::ostream &os) const
       << "Order: " << order << '\n';
 }
 
-const Vector &FaceQuadratureSpace::GetGeometricFactorWeights() const
+void FaceQuadratureSpace::GetGeometricFactorWeights(Vector &geom_weights) const
 {
-   auto flags = FaceGeometricFactors::DETERMINANTS;
-   // TODO: assumes only one integration rule. This should be fixed once
-   // Mesh::GetFaceGeometricFactors acceps a QuadratureSpace instead of
-   // IntegrationRule.
-   const IntegrationRule &ir = GetIntRule(0);
-   auto *geom = mesh.GetFaceGeometricFactors(ir, flags, face_type);
-   return geom->detJ;
+   if (mesh.MeshGenerator() == (1 << 1)) // only tensor product elements
+   {
+      auto flags = FaceGeometricFactors::DETERMINANTS;
+      const IntegrationRule &ir = GetIntRule(0);
+      auto *geom = mesh.GetFaceGeometricFactors(ir, flags, face_type);
+      geom_weights = geom->detJ;
+   }
+   else
+   {
+      geom_weights.SetSize(size);
+      geom_weights.HostWrite();
+      for (int f = 0; f < face_indices.Size(); ++f)
+      {
+         const int f_idx = face_indices[f];
+         const Geometry::Type geom = mesh.GetFaceGeometry(f_idx);
+         ElementTransformation &T = *mesh.GetFaceTransformation(f_idx);
+         const IntegrationRule &ir = *int_rule[geom];
+         const int offset = Offset(f);
+         for (int q = 0; q < ir.Size(); ++q)
+         {
+            const IntegrationPoint &ip = ir.IntPoint(q);
+            T.SetIntPoint(&ip);
+            geom_weights[offset + GetPermutedIndex(f, q)] = T.Weight();
+         }
+      }
+   }
 }
 
 } // namespace mfem

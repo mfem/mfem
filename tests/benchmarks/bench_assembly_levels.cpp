@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2024, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -55,7 +55,7 @@ struct BakeOff
       mesh(Mesh::MakeCartesian3D(N,N,N,Element::HEXAHEDRON)),
       fec(p, dim, BasisType::GaussLobatto),
       fes(&mesh, &fec, vdim),
-      geom_type(fes.GetFE(0)->GetGeomType()),
+      geom_type(mesh.GetTypicalElementGeometry()),
       IntRulesGLL(0, Quadrature1D::GaussLobatto),
       irGLL(&IntRulesGLL.Get(geom_type, q)),
       ir(&IntRules.Get(geom_type, q)),
@@ -113,6 +113,8 @@ struct Problem: public BakeOff
    Array<int> ess_tdof_list;
    Array<int> ess_bdr;
    LinearForm b;
+   Vector uvec;
+   VectorConstantCoefficient unit_vec;
    OperatorPtr A;
    Vector B, X;
    CGSolver cg;
@@ -120,13 +122,27 @@ struct Problem: public BakeOff
    Problem(AssemblyLevel assembly, int order, int N):
       BakeOff(assembly,order,N,VDIM,GLL),
       ess_bdr(mesh.bdr_attributes.Max()),
-      b(&fes)
+      b(&fes),
+      uvec(VDIM),
+      unit_vec((uvec = 1.0, uvec))
    {
       if (is_runnable())
       {
+         // Initialize the solution: 'x' holds the essential boundary values used
+         // by FormLinearSystem below and it also makes the number of CG
+         // iterations, hence the measured work, reproducible.
+         x = 0.0;
+
          ess_bdr = 1;
          fes.GetEssentialTrueDofs(ess_bdr,ess_tdof_list);
-         b.AddDomainIntegrator(new DomainLFIntegrator(one));
+         if (VDIM == 1)
+         {
+            b.AddDomainIntegrator(new DomainLFIntegrator(one));
+         }
+         else
+         {
+            b.AddDomainIntegrator(new VectorDomainLFIntegrator(unit_vec));
+         }
          b.Assemble();
 
          a.SetAssemblyLevel(assembly);
@@ -169,7 +185,7 @@ static void SetupBP##i##assembly(bm::State &state){\
    Problem<Kernel##Integrator,VDIM,p_eq_q> ker(AssemblyLevel::assembly, p, N);\
    if ( !ker.is_runnable() ) { state.SkipWithError("MAX_MEM"); }\
    ker.setup();\
-   while (state.KeepRunning()) { ker.benchmark_setup(); }\
+   for (auto _ : state) { ker.benchmark_setup(); }\
    state.counters["MDof/s"] = bm::Counter(ker.SumMdofs(), bm::Counter::kIsRate);\
    state.counters["Dofs"] = bm::Counter(ker.dofs, bm::Counter::kDefaults);\
    state.counters["Order"] = bm::Counter(ker.p);\
@@ -186,7 +202,7 @@ static void BP##i##assembly(bm::State &state){\
    const int N = pow(target_dofs / elem_dofs, 1.0/dim) + 1;\
    Problem<Kernel##Integrator,VDIM,p_eq_q> ker(AssemblyLevel::assembly, p, N);\
    if ( !ker.is_runnable() ) { state.SkipWithError("MAX_MEM"); }\
-   while (state.KeepRunning()) { ker.benchmark_action(); }\
+   for (auto _ : state) { ker.benchmark_action(); }\
    state.counters["MDof/s"] = bm::Counter(ker.SumMdofs(), bm::Counter::kIsRate);\
    state.counters["Dofs"] = bm::Counter(ker.dofs, bm::Counter::kDefaults);\
    state.counters["Order"] = bm::Counter(ker.p);\
@@ -260,7 +276,7 @@ struct Kernel: public BakeOff
    GridFunction y;
 
    Kernel(AssemblyLevel assembly, int order, int N)
-   : BakeOff(assembly,order,N,VDIM,GLL), y(&fes)
+      : BakeOff(assembly,order,N,VDIM,GLL), y(&fes)
    {
       if (is_runnable())
       {
@@ -296,7 +312,7 @@ static void BK##i##assembly(bm::State &state){\
    const int N = pow(target_dofs / elem_dofs, 1.0/dim) + 1;\
    Kernel<KER##Integrator,VDIM,GLL> ker(AssemblyLevel::assembly, p, N);\
    if ( !ker.is_runnable() ) { state.SkipWithError("MAX_MEM"); }\
-   while (state.KeepRunning()) { ker.benchmark_action(); }\
+   for (auto _ : state) { ker.benchmark_action(); }\
    state.counters["MDof/s"] = bm::Counter(ker.SumMdofs(), bm::Counter::kIsRate);\
    state.counters["Dofs"] = bm::Counter(ker.dofs, bm::Counter::kDefaults);\
    state.counters["Order"] = bm::Counter(ker.p);\
@@ -376,10 +392,11 @@ int main(int argc, char *argv[])
 
    // Device setup, cpu by default
    std::string device_config = "cpu";
-   if (bmi::global_context != nullptr)
+   auto global_context = bmi::GetGlobalContext();
+   if (global_context != nullptr)
    {
-      const auto device = bmi::global_context->find("device");
-      if (device != bmi::global_context->end())
+      const auto device = global_context->find("device");
+      if (device != global_context->end())
       {
          mfem::out << device->first << " : " << device->second << std::endl;
          device_config = device->second;
