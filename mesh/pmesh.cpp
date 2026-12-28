@@ -973,9 +973,6 @@ void ParMesh::Load(istream &input, int generate_edges, int refine,
       pncmesh->GetConformingSharedStructures(*this);
    }
 
-   // Assume FinalizeTopology() has been called in Loader
-   FinalizeParTopo();
-
    Finalize(refine, fix_orientation);
 
    EnsureParNodes();
