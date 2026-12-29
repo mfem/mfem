@@ -421,7 +421,8 @@ protected: // implementation
 
       void WriteInt(int value);
       int  GetInt(int pos) const;
-      void FlagElements(const Array<int> &elements, char flag);
+      void FlagElements(const Array<int> &elements, char flag,
+                        Array<int> *roots = NULL /* optional output */);
 
 #ifdef MFEM_DEBUG
       mutable Array<int> ref_path;
