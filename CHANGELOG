@@ -13,6 +13,9 @@ Version 4.10.1 (development)
 
 GPU computing
 -------------
+- Fixed a shared-memory race between face iterations in the GPU kernels for
+  transposed L2 normal derivative face restrictions.
+
 - Fixed possible crashes in HypreParMatrix::AbsMult() and BooleanMult()
   when using GPU-enabled hypre.
 

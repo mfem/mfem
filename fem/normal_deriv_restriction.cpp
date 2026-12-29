@@ -659,8 +659,8 @@ void L2NormalDerivativeFaceRestriction::AddMultTranspose2D(
                xx(k,l) += g * y_s[p];
             }
          }
+         MFEM_SYNC_THREAD;
       }
-      MFEM_SYNC_THREAD;
 
       MFEM_FOREACH_THREAD(k,x,d)
       {
@@ -807,8 +807,8 @@ void L2NormalDerivativeFaceRestriction::AddMultTranspose3D(
                }
             }
          }
+         MFEM_SYNC_THREAD;
       }
-      MFEM_SYNC_THREAD;
 
       // map back to global array
       MFEM_FOREACH_THREAD(n, x, d)
