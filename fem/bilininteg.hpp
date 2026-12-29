@@ -1488,6 +1488,7 @@ protected:
    Vector pa_data;
    const DofToQuad *mapsO;         ///< Not owned. DOF-to-quad map, open.
    const DofToQuad *mapsC;         ///< Not owned. DOF-to-quad map, closed.
+   const DofToQuad *mapsTest;      ///< Not owned. Scalar test map.
    int dim, ne, dofs1D, quad1D, dofs1Dtest;
 };
 

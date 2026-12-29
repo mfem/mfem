@@ -844,20 +844,16 @@ void PAHcurlL2Apply2D(const int D1D,
                       const int Q1D,
                       const int NE,
                       const Array<real_t> &bo,
-                      const Array<real_t> &bot,
-                      const Array<real_t> &bt,
+                      const Array<real_t> &btestt,
                       const Array<real_t> &gc,
                       const Vector &pa_data,
                       const Vector &x, // trial = H(curl)
                       Vector &y)  // test = L2 or H1
 {
-   const int H1 = (D1Dtest == D1D);
-
    MFEM_VERIFY(y.Size() == NE*D1Dtest*D1Dtest, "Test vector of wrong dimension");
 
    auto Bo = Reshape(bo.Read(), Q1D, D1D-1);
-   auto Bot = Reshape(bot.Read(), D1D-1, Q1D);
-   auto Bt = Reshape(bt.Read(), D1D, Q1D);
+   auto Btestt = Reshape(btestt.Read(), D1Dtest, Q1D);
    auto Gc = Reshape(gc.Read(), Q1D, D1D);
    auto op = Reshape(pa_data.Read(), Q1D, Q1D, NE);
    auto X = Reshape(x.Read(), 2*(D1D-1)*D1D, NE);
@@ -939,12 +935,12 @@ void PAHcurlL2Apply2D(const int D1D,
             const real_t s = curl[qy][qx];
             for (int dx = 0; dx < D1Dtest; ++dx)
             {
-               sol_x[dx] += s * ((H1 == 1) ? Bt(dx,qx) : Bot(dx,qx));
+               sol_x[dx] += s * Btestt(dx,qx);
             }
          }
          for (int dy = 0; dy < D1Dtest; ++dy)
          {
-            const real_t wy = (H1 == 1) ? Bt(dy,qy) : Bot(dy,qy);
+            const real_t wy = Btestt(dy,qy);
 
             for (int dx = 0; dx < D1Dtest; ++dx)
             {
@@ -959,20 +955,16 @@ void PAHcurlL2ApplyTranspose2D(const int D1D,
                                const int D1Dtest,
                                const int Q1D,
                                const int NE,
-                               const Array<real_t> &bo,
                                const Array<real_t> &bot,
-                               const Array<real_t> &b,
+                               const Array<real_t> &btest,
                                const Array<real_t> &gct,
                                const Vector &pa_data,
                                const Vector &x, // trial = H(curl)
                                Vector &y)  // test = L2 or H1
 {
-   const int H1 = (D1Dtest == D1D);
-
    MFEM_VERIFY(x.Size() == NE*D1Dtest*D1Dtest, "Test vector of wrong dimension");
 
-   auto Bo = Reshape(bo.Read(), Q1D, D1D-1);
-   auto B = Reshape(b.Read(), Q1D, D1D);
+   auto Btest = Reshape(btest.Read(), Q1D, D1Dtest);
    auto Bot = Reshape(bot.Read(), D1D-1, Q1D);
    auto Gct = Reshape(gct.Read(), D1D, Q1D);
    auto op = Reshape(pa_data.Read(), Q1D, Q1D, NE);
@@ -1009,12 +1001,12 @@ void PAHcurlL2ApplyTranspose2D(const int D1D,
             const real_t s = X(dx,dy,e);
             for (int qx = 0; qx < Q1D; ++qx)
             {
-               sol_x[qx] += s * ((H1 == 1) ? B(qx,dx) : Bo(qx,dx));
+               sol_x[qx] += s * Btest(qx,dx);
             }
          }
          for (int qy = 0; qy < Q1D; ++qy)
          {
-            const real_t d2q = (H1 == 1) ? B(qy,dy) : Bo(qy,dy);
+            const real_t d2q = Btest(qy,dy);
             for (int qx = 0; qx < Q1D; ++qx)
             {
                mass[qy][qx] += d2q * sol_x[qx];

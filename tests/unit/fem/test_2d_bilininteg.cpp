@@ -3652,4 +3652,77 @@ TEST_CASE("2D Bilinear Scalar Curl Integrator PartialAssembly",
    }
 }
 
+TEST_CASE("2D Bilinear Scalar Curl Integrator uses scalar test basis",
+          "[MixedScalarCurlIntegrator]"
+          "[BilinearFormIntegrator]"
+          "[GPU]")
+{
+   const int order = 2;
+   const double tol = 1e-12;
+   Mesh mesh = Mesh::MakeCartesian2D(1, 1, Element::QUADRILATERAL, 1, 1.0,
+                                    1.0);
+   ND_FECollection trial_fec(order, 2);
+   FiniteElementSpace trial_fes(&mesh, &trial_fec);
+
+   auto check_test_space = [&](FiniteElementCollection &test_fec)
+   {
+      FiniteElementSpace test_fes(&mesh, &test_fec);
+
+      MixedBilinearForm blf_fa(&trial_fes, &test_fes);
+      blf_fa.AddDomainIntegrator(new MixedScalarCurlIntegrator());
+      blf_fa.Assemble();
+      blf_fa.Finalize();
+
+      MixedBilinearForm blf_pa(&trial_fes, &test_fes);
+      blf_pa.SetAssemblyLevel(mfem::AssemblyLevel::PARTIAL);
+      blf_pa.AddDomainIntegrator(new MixedScalarCurlIntegrator());
+      blf_pa.Assemble();
+
+      Vector x(trial_fes.GetVSize()), y_fa(test_fes.GetVSize()),
+         y_pa(test_fes.GetVSize());
+      for (int i = 0; i < x.Size(); ++i)
+      {
+         x = 0.0;
+         x(i) = 1.0;
+         blf_fa.Mult(x, y_fa);
+         blf_pa.Mult(x, y_pa);
+         y_pa -= y_fa;
+         REQUIRE(y_pa.Normlinf() < tol);
+      }
+
+      Vector xt(test_fes.GetVSize()), yt_fa(trial_fes.GetVSize()),
+         yt_pa(trial_fes.GetVSize());
+      for (int i = 0; i < xt.Size(); ++i)
+      {
+         xt = 0.0;
+         xt(i) = 1.0;
+         blf_fa.MultTranspose(xt, yt_fa);
+         blf_pa.MultTranspose(xt, yt_pa);
+         yt_pa -= yt_fa;
+         REQUIRE(yt_pa.Normlinf() < tol);
+      }
+   };
+
+   SECTION("L2 order 2 with default basis")
+   {
+      L2_FECollection test_fec(order, 2);
+      check_test_space(test_fec);
+   }
+   SECTION("H1 order 1 with default basis")
+   {
+      H1_FECollection test_fec(order - 1, 2);
+      check_test_space(test_fec);
+   }
+   SECTION("L2 order 1 with OpenUniform basis")
+   {
+      L2_FECollection test_fec(order - 1, 2, BasisType::OpenUniform);
+      check_test_space(test_fec);
+   }
+   SECTION("Matched L2 order 1 basis")
+   {
+      L2_FECollection test_fec(order - 1, 2);
+      check_test_space(test_fec);
+   }
+}
+
 } // namespace bilininteg_2d

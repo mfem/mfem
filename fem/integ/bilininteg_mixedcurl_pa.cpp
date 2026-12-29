@@ -1082,19 +1082,14 @@ void MixedScalarCurlIntegrator::AssemblePA(const FiniteElementSpace &trial_fes,
    ne = test_fes.GetNE();
    mapsC = &el->GetDofToQuad(*ir, DofToQuad::TENSOR);
    mapsO = &el->GetDofToQuadOpen(*ir, DofToQuad::TENSOR);
+   mapsTest = &eltest->GetDofToQuad(*ir, DofToQuad::TENSOR);
    dofs1D = mapsC->ndof;
    quad1D = mapsC->nqpt;
 
    MFEM_VERIFY(dofs1D == mapsO->ndof + 1 && quad1D == mapsO->nqpt, "");
 
-   if (el->GetOrder() == eltest->GetOrder())
-   {
-      dofs1Dtest = dofs1D;
-   }
-   else
-   {
-      dofs1Dtest = dofs1D - 1;
-   }
+   dofs1Dtest = mapsTest->ndof;
+   MFEM_VERIFY(quad1D == mapsTest->nqpt, "Trial/test quadrature mismatch");
 
    pa_data.SetSize(nq * ne, Device::GetMemoryType());
 
@@ -1132,7 +1127,7 @@ void MixedScalarCurlIntegrator::AddMultPA(const Vector &x, Vector &y) const
    if (dim == 2)
    {
       internal::PAHcurlL2Apply2D(dofs1D, dofs1Dtest, quad1D, ne, mapsO->B,
-                                 mapsO->Bt, mapsC->Bt, mapsC->G, pa_data,
+                                 mapsO->Bt, mapsTest->Bt, mapsC->G, pa_data,
                                  x, y);
    }
    else
@@ -1146,8 +1141,8 @@ void MixedScalarCurlIntegrator::AddMultTransposePA(const Vector &x,
 {
    if (dim == 2)
    {
-      internal::PAHcurlL2ApplyTranspose2D(dofs1D, dofs1Dtest, quad1D, ne, mapsO->B,
-                                          mapsO->Bt, mapsC->B, mapsC->Gt, pa_data,
+      internal::PAHcurlL2ApplyTranspose2D(dofs1D, dofs1Dtest, quad1D, ne,
+                                          mapsO->Bt, mapsTest->B, mapsC->Gt, pa_data,
                                           x, y);
    }
    else
