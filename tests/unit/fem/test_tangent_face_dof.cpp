@@ -79,17 +79,28 @@ TEST_CASE("ProjectBdrCoefficientTangent face DOF orientation",
    const int num_procs = Mpi::WorldSize();
    const auto type = GENERATE(MeshType::TET, MeshType::PRISM, MeshType::MIXED);
    const int order = GENERATE(2, 3);
-   CAPTURE(int(type), order, num_procs);
+   // Without the interior faces, which have the last attribute, the interior
+   // DOFs of the shared faces are not projected and must keep their values.
+   const bool interior = GENERATE(true, false);
+   // The boundary element of an interior face is on the rank of the first of
+   // its two elements. With the ranks in the order of the elements, this rank
+   // is the master of a shared face, and the other rank receives its values.
+   // In the reverse order, the master receives the values of the other rank.
+   const bool reverse = GENERATE(false, true);
+   CAPTURE(int(type), order, interior, reverse, num_procs);
 
    Mesh smesh = MakeMesh(type);
    Array<int> bdr(smesh.bdr_attributes.Max());
    bdr = 1;
+   if (!interior) { bdr.Last() = 0; }
    VectorFunctionCoefficient coeff(3, Field);
 
+   // Start from a nonzero function, for the DOFs that are not projected.
    ND_FECollection fec(order, 3);
    FiniteElementSpace sfes(&smesh, &fec);
    GridFunction sgf(&sfes);
-   sgf = 0.0;
+   sgf.ProjectCoefficient(coeff);
+   sgf *= 2.0;
    sgf.ProjectBdrCoefficientTangent(coeff, bdr);
 
    // Contiguous blocks of elements, so that the parts share triangular faces
@@ -97,14 +108,16 @@ TEST_CASE("ProjectBdrCoefficientTangent face DOF orientation",
    Array<int> partitioning(smesh.GetNE());
    for (int e = 0; e < smesh.GetNE(); e++)
    {
-      partitioning[e] = (e * num_procs) / smesh.GetNE();
+      const int part = (e * num_procs) / smesh.GetNE();
+      partitioning[e] = reverse ? num_procs - 1 - part : part;
    }
    ParMesh pmesh(MPI_COMM_WORLD, smesh, partitioning);
    ParFiniteElementSpace pfes(&pmesh, &fec);
    REQUIRE(pfes.SharedNDTriangleDofs() == (num_procs > 1));
 
    ParGridFunction pgf(&pfes);
-   pgf = 0.0;
+   pgf.ProjectCoefficient(coeff);
+   pgf *= 2.0;
    pgf.ProjectBdrCoefficientTangent(coeff, bdr);
 
    ParGridFunction expected(&pmesh, &sgf, partitioning);
