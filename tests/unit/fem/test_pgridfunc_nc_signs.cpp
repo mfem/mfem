@@ -31,6 +31,8 @@ using namespace mfem;
 namespace pgridfunc_nc_signs
 {
 
+// NONCONFORMING is a nonconforming mesh without hanging faces, and REFINED a
+// nonconforming mesh that is refined, with hanging faces; see MakeMesh().
 enum class MeshType { CONFORMING, NONCONFORMING, REFINED };
 
 // With interior_bdr, every interior face is also a boundary element. REFINED

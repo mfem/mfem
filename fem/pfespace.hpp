@@ -182,7 +182,7 @@ private:
 
    void ApplyLDofSigns(Array<int> &dofs) const;
    void ApplyLDofSigns(Table &el_dof) const;
-   /// Negate the entries of @a h_data, of size GetVSize(), with ldof_sign -1.
+   /// Negate the entries of @a h_data, of size GetVSize(), with ldof_sign < 0.
    void FlipLDofSigns(real_t *h_data) const;
 
    typedef NCMesh::MeshId MeshId;
