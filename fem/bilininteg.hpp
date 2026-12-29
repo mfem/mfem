@@ -3935,6 +3935,7 @@ private:
    const FiniteElementSpace *fespace = nullptr;   ///< Not owned.
 
    std::unique_ptr<QuadratureSpace> q_space;
+   long q_space_sequence = 0;
    /// Coefficients projected onto q_space
    std::unique_ptr<CoefficientVector> lambda_quad, mu_quad;
    Vector lambda_snapshot, mu_snapshot;
@@ -4043,6 +4044,8 @@ public:
 /// @brief Integrator that computes the PA action of one of the blocks in an
 /// ElasticityIntegrator, considering the elasticity operator as a dim x dim
 /// block operator.
+/// After the parent replaces its quadrature space, reassemble this integrator
+/// before applying it in partial assembly.
 class ElasticityComponentIntegrator : public BilinearFormIntegrator
 {
    ElasticityIntegrator &parent;
@@ -4054,6 +4057,9 @@ class ElasticityComponentIntegrator : public BilinearFormIntegrator
    /// Generic apply scratch; derivatives then flux, each sized for a
    /// scalar trial gradient.
    std::unique_ptr<QuadratureFunction> q_vec;
+   long q_space_sequence = -1;
+
+   void ApplyPA(int row, int col, const Vector &x, Vector &y) const;
 
 public:
    /// Component PA apply arguments: ndofs, fespace, maps, pa_data, x, q_vec, y

@@ -115,6 +115,7 @@ void ElasticityIntegrator::SetUpQuadratureSpaceAndCoefficients(
       lambda_quad.reset();
       mu_quad.reset();
       q_space = std::make_unique<QuadratureSpace>(mesh, *IntRule);
+      ++q_space_sequence;
       lambda_quad = std::make_unique<CoefficientVector>(
                        *q_space, CoefficientStorage::FULL);
       mu_quad = std::make_unique<CoefficientVector>(
@@ -282,22 +283,29 @@ void ElasticityComponentIntegrator::AssemblePA(const FiniteElementSpace &fes)
       DofToQuad::LEXICOGRAPHIC_FULL;
    maps = &fespace->GetTypicalFE()->GetDofToQuad(*parent.IntRule, mode);
    q_vec = std::make_unique<QuadratureFunction>(*parent.q_space, 2*dim);
+   q_space_sequence = parent.q_space_sequence;
+}
+
+void ElasticityComponentIntegrator::ApplyPA(int row, int col, const Vector &x,
+                                           Vector &y) const
+{
+   MFEM_VERIFY(q_space_sequence == parent.q_space_sequence,
+               "Reassemble the elasticity component for the parent's "
+               "current quadrature space before applying it.");
+   ApplyPAKernels::Run(parent.vdim, row, col, parent.ndofs, *fespace, *maps,
+                       parent.pa_data, x, *q_vec, y);
 }
 
 void ElasticityComponentIntegrator::AddMultPA(const Vector &x,
                                               Vector &y) const
 {
-   ApplyPAKernels::Run(parent.vdim, i_block, j_block,
-                       parent.ndofs, *fespace, *maps, parent.pa_data,
-                       x, *q_vec, y);
+   ApplyPA(i_block, j_block, x, y);
 }
 
 void ElasticityComponentIntegrator::AddMultTransposePA(
    const Vector &x, Vector &y) const
 {
-   ApplyPAKernels::Run(parent.vdim, j_block, i_block,
-                       parent.ndofs, *fespace, *maps, parent.pa_data,
-                       x, *q_vec, y);
+   ApplyPA(j_block, i_block, x, y);
 }
 
 } // namespace mfem

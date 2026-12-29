@@ -356,7 +356,24 @@ TEST_CASE("Elasticity component inherits updated parent quadrature",
       const auto &rule = IntRules.Get(Geometry::SQUARE, order);
       parent.SetIntRule(&rule);
       parent.AssemblePA(vector_space);
+#ifdef MFEM_USE_EXCEPTIONS
+      if (order == 7 && level == AssemblyLevel::PARTIAL)
+      {
+         Vector result(input.Size());
+         const auto stale = Catch::Matchers::Contains(
+                               "Reassemble the elasticity component");
+         REQUIRE_THROWS_WITH(block.Mult(input, result), stale);
+         REQUIRE_THROWS_WITH(block.MultTranspose(input, result), stale);
+
+         ElasticityComponentIntegrator explicit_block(parent, 0, 1);
+         explicit_block.SetIntRule(&IntRules.Get(Geometry::SQUARE, 3));
+         REQUIRE_THROWS_WITH(explicit_block.AssemblePA(scalar_space),
+                             Catch::Matchers::Contains(
+                                "integration rules differ"));
+      }
+#endif
       block.Assemble();
+      parent.AssemblePA(vector_space);
 
       BilinearForm full(&vector_space);
       auto *reference = new ElasticityIntegrator(material, q_lambda, q_mu);
@@ -367,6 +384,8 @@ TEST_CASE("Elasticity component inherits updated parent quadrature",
 
       scalar_space.GetQuadratureInterpolator(rule)->DisableTensorProducts();
       RequireBlockAction(block, full, input, vector_space, 0, 1);
+      RequireBlockAction(TransposeOperator(block), full, input, vector_space,
+                         1, 0);
    }
 }
 
