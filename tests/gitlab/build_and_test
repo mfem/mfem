@@ -270,11 +270,6 @@ then
     echo "Removing existing configuration"
     make distclean
 
-    # Add -O2 flag for debug builds to speed up the tests.
-    sed -e 's/^\(DEBUG_FLAGS =.*\)$/\1 -O2/g' config/defaults.mk > \
-        config/defaults.mk.new
-    mv -f config/defaults.mk.new config/defaults.mk
-
     # generate cmake cache file with uberenv and radiuss spack package
     timed_message "Spack setup and environment"
     ${uberenv_cmd} --setup-and-env-only --spec="${spec}" ${prefix_opt}

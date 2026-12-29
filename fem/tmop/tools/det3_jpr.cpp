@@ -34,7 +34,7 @@ void TMOP_MinDetJpr_3D(const int NE,
    {
       MFEM_SHARED real_t smem[MQ1][MQ1];
       MFEM_SHARED real_t sB[MD1][MQ1], sG[MD1][MQ1];
-      kernels::internal::vd_regs3d_t<3, 3, MQ1> r0, r1;
+      kernels::internal::m_regs3d_t<3, 3, MQ1> r0, r1;
 
       kernels::internal::LoadMatrix(D1D, Q1D, b, sB);
       kernels::internal::LoadMatrix(D1D, Q1D, g, sG);
@@ -61,8 +61,8 @@ void TMOP_MinDetJpr_3D(const int NE,
    });
 }
 
-MFEM_TMOP_MDQ_REGISTER(TMOPMinDetJpr3D, TMOP_MinDetJpr_3D);
-MFEM_TMOP_MDQ_SPECIALIZE(TMOPMinDetJpr3D);
+MFEM_TMOP_MDQ_REGISTER(TMOPMinDetJpr3D, TMOP_MinDetJpr_3D)
+MFEM_TMOP_MDQ_SPECIALIZE(TMOPMinDetJpr3D)
 
 real_t TMOPNewtonSolver::MinDetJpr_3D(const FiniteElementSpace *fes,
                                       const Vector &D) const
@@ -80,9 +80,11 @@ real_t TMOPNewtonSolver::MinDetJpr_3D(const FiniteElementSpace *fes,
    RX->Mult(x_0, XE);
    XE += DE;
 
-   const auto maps = fes->GetFE(0)->GetDofToQuad(ir, DofToQuad::TENSOR);
+   const FiniteElement &fe = *fes->GetTypicalFE();
+   const IntegrationRule &irule = GetIntegrationRule(fe);
+   const auto maps = fe.GetDofToQuad(irule, DofToQuad::TENSOR);
    const int NE = fes->GetMesh()->GetNE();
-   const int NQ = ir.GetNPoints();
+   const int NQ = irule.GetNPoints();
 
    const int d = maps.ndof, q = maps.nqpt;
    MFEM_VERIFY(d <= DeviceDofQuadLimits::Get().MAX_D1D, "");
