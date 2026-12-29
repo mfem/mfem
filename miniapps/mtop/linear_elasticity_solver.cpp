@@ -429,8 +429,35 @@ void LinearElasticitySolver::SetMonolithicLOROrdering(Ordering::Type ordering)
    }
 }
 
+void LinearElasticitySolver::VerifyBoundaryKeys() const
+{
+   if (fespace_.GetNRanks() == 1) { return; }
+
+   Array<int> keys;
+   keys.Append(static_cast<int>(boundary_ids_.size()));
+   keys.Append(static_cast<int>(displacement_bcs_.size()));
+   for (int id : boundary_ids_) { keys.Append(id); }
+   for (const auto &entry : displacement_bcs_)
+   {
+      keys.Append(entry.first.first);
+      keys.Append(entry.first.second);
+   }
+   for (const auto &entry : vector_displacement_bcs_) { keys.Append(entry.first); }
+
+   const MPI_Comm comm = fespace_.GetComm();
+   int count = keys.Size();
+   MPI_Bcast(&count, 1, MPI_INT, 0, comm);
+   Array<int> root_keys(count);
+   if (fespace_.GetMyRank() == 0) { root_keys = keys; }
+   MPI_Bcast(root_keys.GetData(), count, MPI_INT, 0, comm);
+   int mismatch = keys != root_keys;
+   MPI_Allreduce(MPI_IN_PLACE, &mismatch, 1, MPI_INT, MPI_MAX, comm);
+   MFEM_VERIFY(!mismatch, "Elasticity boundary keys must match on all ranks.");
+}
+
 void LinearElasticitySolver::BuildEssentialTrueDofs() const
 {
+   VerifyBoundaryKeys();
    ParMesh &mesh = *fespace_.GetParMesh();
    Array<int> marker(mesh.bdr_attributes.Size() ?
                      mesh.bdr_attributes.Max() : 0);

@@ -14,6 +14,7 @@
 #include "bilininteg_elasticity_kernels.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <tuple>
@@ -23,6 +24,26 @@ namespace mfem
 
 namespace
 {
+bool HasIsotropicTensorPoints(const IntegrationRule &rule, int dim)
+{
+   const int count = rule.GetNPoints();
+   if (count == 0) { return false; }
+   const int width = std::lround(dim == 2 ? std::sqrt(count) : std::cbrt(count));
+   if (1LL*width*width*(dim == 3 ? width : 1) != count) { return false; }
+   const IntegrationPoint *points = rule.HostRead();
+   for (int index = 0; index < count; ++index)
+   {
+      const IntegrationPoint &point = points[index];
+      if (point.x != points[index % width].x ||
+          point.y != points[(index / width) % width].x ||
+          (dim == 3 && point.z != points[index / width / width].x))
+      {
+         return false;
+      }
+   }
+   return true;
+}
+
 void VerifyElasticityPASpace(const FiniteElementSpace &fes,
                              const int expected_vdim)
 {
@@ -84,6 +105,10 @@ void ElasticityIntegrator::EnsureSharedPAData(const FiniteElementSpace &fes)
    if (!q_space || q_space->GetMesh() != &mesh || q_space_rule != IntRule ||
        q_space->GetSize() != size)
    {
+      MFEM_VERIFY(!Geometry::IsTensorProduct(mesh.GetTypicalElementGeometry()) ||
+                  HasIsotropicTensorPoints(*IntRule, vdim),
+                  "Elasticity PA/EA on quadrilaterals and hexahedra requires "
+                  "isotropic tensor-product quadrature points in x-fastest order.");
       q_vec.reset();
       lambda_quad.reset();
       mu_quad.reset();
@@ -157,6 +182,9 @@ void ElasticityIntegrator::AssemblePA(const FiniteElementSpace &fes)
    }
    if (!use_tensor_pa)
    {
+      MFEM_VERIFY(2LL*vdim*vdim*q_space->GetSize() <=
+                  std::numeric_limits<int>::max(),
+                  "The generic elasticity PA workspace exceeds the maximum Vector size.");
       q_vec = std::make_unique<QuadratureFunction>(*q_space, 2*vdim*vdim);
    }
 }

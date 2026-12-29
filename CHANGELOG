@@ -16,7 +16,9 @@ GPU computing
 - Added compact partial-assembly data and fused tensor-product apply kernels
   for ElasticityIntegrator. On eligible quadrilaterals and hexahedra, MFEM
   automatically selects a registered kernel matching the basis and quadrature
-  sizes. Otherwise it uses the generic full-map kernel.
+  sizes. Otherwise it uses the generic full-map kernel. On these geometries,
+  partial and element assembly require the same one-dimensional quadrature
+  points on every axis, in tensor-product order with x varying fastest.
 
 - Fixed possible crashes in HypreParMatrix::AbsMult() and BooleanMult()
   when using GPU-enabled hypre.

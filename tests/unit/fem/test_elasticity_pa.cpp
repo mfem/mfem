@@ -900,6 +900,43 @@ TEST_CASE("Elasticity PA oversized hexahedral quadrature on CPU",
 }
 
 #ifdef MFEM_USE_EXCEPTIONS
+TEST_CASE("Elasticity rejects incompatible tensor quadrature before geometry setup",
+          "[PartialAssembly][ElasticityPA][GPU]")
+{
+   const int dim = GENERATE(2, 3);
+   CAPTURE(dim);
+   Mesh mesh = MakeMesh(dim);
+   H1_FECollection collection(1, dim);
+   FiniteElementSpace space(&mesh, &collection, dim), scalar(&mesh, &collection);
+   IntegrationRule rule(1 << dim);
+   for (int index = 0; index < rule.Size(); ++index)
+   {
+      rule.IntPoint(index).Set3w(index & 1 ? 0.8 : 0.2, index & 2 ? 0.8 : 0.2,
+                                 index & 4 ? 0.8 : 0.2, 1.0/rule.Size());
+   }
+   SECTION("Different nodes on the last axis")
+   {
+      for (int index = 0; index < rule.Size(); ++index)
+      {
+         auto &point = rule.IntPoint(index);
+         (dim == 2 ? point.y : point.z) = index < rule.Size()/2 ? 0.1 : 0.9;
+      }
+   }
+   SECTION("Non-tensor point count") { rule.SetSize(rule.Size() - 1); }
+   SECTION("Permuted tensor points") { std::swap(rule.IntPoint(2), rule.IntPoint(3)); }
+
+   ConstantCoefficient material(1.0);
+   ElasticityIntegrator parent(material, q_lambda, q_mu);
+   parent.SetIntRule(&rule);
+   ElasticityComponentIntegrator block(parent, 0, 1);
+   const auto error = Catch::Matchers::Contains("isotropic tensor-product quadrature");
+   Vector matrix;
+   REQUIRE_THROWS_WITH(parent.AssemblePA(space), error);
+   REQUIRE_THROWS_WITH(parent.AssembleEA(space, matrix, false), error);
+   REQUIRE_THROWS_WITH(block.AssemblePA(scalar), error);
+   REQUIRE(mesh.GetNodes() == nullptr);
+}
+
 TEST_CASE("Elasticity rejects oversized tensor quadrature on GPU",
           "[PartialAssembly][ElasticityPA][GPU]")
 {

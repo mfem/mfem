@@ -105,7 +105,19 @@ int main(int argc, char *argv[])
       refinement[0] = 0;
       mesh.GeneralRefinement(refinement);
    }
-   ParMesh pmesh(MPI_COMM_WORLD, mesh);
+   Array<int> partition;
+#ifndef MFEM_USE_METIS
+   if (mesh.Conforming())
+   {
+      const int ranks = Mpi::WorldSize();
+      partition.SetSize(mesh.GetNE());
+      for (int element = 0; element < mesh.GetNE(); ++element)
+      {
+         partition[element] = static_cast<int>(1LL*element*ranks/mesh.GetNE());
+      }
+   }
+#endif
+   ParMesh pmesh(MPI_COMM_WORLD, mesh, partition.GetData());
    for (int i = 0; i < parallel_refinements; ++i)
    {
       pmesh.UniformRefinement();

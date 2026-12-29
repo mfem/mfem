@@ -35,6 +35,7 @@ if(MFEM_USE_MPI AND MFEM_USE_DOUBLE)
 					 LIBRARIES mfem)
 
 	if (MFEM_ENABLE_TESTING)
+		add_dependencies(${MFEM_ALL_TESTS_TARGET_NAME} mtop_ex_linear_elasticity_solver)
 		if (MFEM_USE_CEED)
 			add_test(NAME mtop_linear_elasticity_solver_rejects_ceed
 				COMMAND ${MPIEXEC} ${MPIEXEC_NUMPROC_FLAG} 1 ${MPIEXEC_PREFLAGS}

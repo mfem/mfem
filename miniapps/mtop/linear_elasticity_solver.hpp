@@ -30,6 +30,8 @@ namespace mfem
 /// and applies the configured displacement data. MultTranspose() is the
 /// corresponding adjoint solve and uses homogeneous data on constrained dofs.
 /// Solve() assembles all configured volume and boundary loads internally.
+/// All ranks must register the same homogeneous boundary IDs and the same
+/// displacement attributes and components. Coefficient values may vary by rank.
 /// All solve methods report an MFEM error if CG does not converge.
 class LinearElasticitySolver : public Solver
 {
@@ -263,6 +265,8 @@ private:
    void ResetPreconditioner(bool discard_lor = true) const;
 
    bool CanReuseLORStructure() const;
+
+   void VerifyBoundaryKeys() const;
 
    /// Build essential true dofs from homogeneous and component-wise data.
    void BuildEssentialTrueDofs() const;
