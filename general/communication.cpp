@@ -33,13 +33,41 @@
 #endif
 
 #include <iostream>
+#include <limits>
 #include <map>
+#include <string>
 #include <utility> // std::as_const
 
 using namespace std;
 
 namespace mfem
 {
+
+#ifdef MFEM_USE_EXCEPTIONS
+void internal::CheckLocalException(MPI_Comm comm, const char *operation,
+                                   const std::exception_ptr &error)
+{
+   const int no_failure = std::numeric_limits<int>::max();
+   int rank = no_failure;
+   if (error) { MPI_Comm_rank(comm, &rank); }
+   int first = rank;
+   MPI_Allreduce(MPI_IN_PLACE, &first, 1, MPI_INT, MPI_MIN, comm);
+   if (first == no_failure) { return; }
+
+   std::string message;
+   if (first == rank)
+   {
+      try { std::rethrow_exception(error); }
+      catch (const std::exception &exception) { message = exception.what(); }
+      catch (...) { message = "Unknown exception"; }
+   }
+   int length = static_cast<int>(message.size());
+   MPI_Bcast(&length, 1, MPI_INT, first, comm);
+   message.resize(length);
+   MPI_Bcast(message.data(), length, MPI_CHAR, first, comm);
+   MFEM_ABORT(operation << " failed on rank " << first << ": " << message);
+}
+#endif
 
 #if defined(MFEM_USE_STRUMPACK) && \
     (defined(STRUMPACK_USE_PTSCOTCH) || defined(STRUMPACK_USE_SLATE_SCALAPACK))

@@ -12,6 +12,9 @@
 #include "mfem.hpp"
 #include "unit_tests.hpp"
 
+#include <stdexcept>
+#include <string>
+
 using namespace mfem;
 
 #ifdef MFEM_USE_MPI
@@ -98,5 +101,40 @@ TEST_CASE("ProjectBdrCoefficient", "[Parallel]")
 
    REQUIRE(global_sum == MFEM_Approx(global_sum_expected));
 }
+
+#ifdef MFEM_USE_EXCEPTIONS
+TEST_CASE("ProjectBdrCoefficient propagates rank-local errors before sharing dofs",
+          "[Parallel][ParGridFunction]")
+{
+   const int ranks = Mpi::WorldSize();
+   Mesh mesh = Mesh::MakeCartesian2D(ranks, 1, Element::QUADRILATERAL);
+   Array<int> partition(ranks);
+   for (int rank = 0; rank < ranks; rank++) { partition[rank] = rank; }
+   ParMesh par_mesh(MPI_COMM_WORLD, mesh, partition);
+   H1_FECollection collection(1, par_mesh.Dimension());
+   ParFiniteElementSpace space(&par_mesh, &collection);
+   ParGridFunction field(&space);
+   field = 0.0;
+   Array<int> marker(par_mesh.bdr_attributes.Max());
+   marker = 1;
+
+   const int failing_rank = ranks - 1;
+   bool fail = Mpi::WorldRank() == failing_rank;
+   FunctionCoefficient boundary_value([&fail](const Vector &)
+   {
+      if (fail) { throw std::runtime_error("invalid boundary value"); }
+      return 2.0;
+   });
+   const std::string message = "Boundary projection failed on rank " +
+                               std::to_string(failing_rank) + ": invalid boundary value";
+   CHECK_THROWS_WITH(field.ProjectBdrCoefficient(boundary_value, marker),
+                     Catch::Matchers::Contains(message));
+
+   fail = false;
+   field.ProjectBdrCoefficient(boundary_value, marker);
+   CHECK(field.Min() == 2.0);
+   CHECK(field.Max() == 2.0);
+}
+#endif
 
 #endif
