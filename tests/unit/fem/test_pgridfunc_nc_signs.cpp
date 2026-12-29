@@ -154,6 +154,33 @@ TEST_CASE("ProjectDiscCoefficient with DOF signs", "[Parallel][NCMesh]")
    REQUIRE(MaxDiff(gf, exact) == MFEM_Approx(0.0, tol, tol));
 }
 
+// Tetrahedra, refined and rebalanced so that the processors store the nodes of
+// some shared edges in different orders. The lowest order has only edge DOFs.
+TEST_CASE("ProjectDiscCoefficient with shared edges", "[Parallel][NCMesh]")
+{
+   Mesh mesh = Mesh::MakeCartesian3D(2, 2, 2, Element::TETRAHEDRON);
+   mesh.EnsureNCMesh(true);
+   ParMesh pmesh(MPI_COMM_WORLD, mesh);
+   for (int k = 0; k < 2; k++)
+   {
+      Array<int> refs;
+      for (int i = 0; i < pmesh.GetNE(); i += 2) { refs.Append(i); }
+      pmesh.GeneralRefinement(refs, 1);
+   }
+   pmesh.Rebalance();
+
+   ND_FECollection fec(1, 3);
+   ParFiniteElementSpace fes(&pmesh, &fec);
+   Vector one(3);
+   one = 1.0;
+   VectorConstantCoefficient coeff(one);
+
+   ParGridFunction gf(&fes), exact(&fes);
+   gf.ProjectDiscCoefficient(coeff, GridFunction::ARITHMETIC);
+   exact.ProjectCoefficient(coeff);
+   REQUIRE(MaxDiff(gf, exact) == MFEM_Approx(0.0, tol, tol));
+}
+
 TEST_CASE("ProjectCoefficient ELEMENT_L2 with DOF signs", "[Parallel][NCMesh]")
 {
    const auto type = GENERATE(MeshType::CONFORMING, MeshType::NONCONFORMING,
