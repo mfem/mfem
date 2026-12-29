@@ -17,15 +17,6 @@
 
 using namespace mfem;
 
-/// F(u) = 1/2 u^T M u with M the mass matrix, derivative u -> M u.
-static CallableResponse MassResponse(SparseMatrix &M)
-{
-   return CallableResponse(
-             Array<int>({M.Height()}),
-   [&M](const MultiVector &X) { return 0.5*M.InnerProduct(X[0], X[0]); },
-   new LinearMVOperator(&M), true);
-}
-
 /// |f'(X).D - (f(X + h D) - f(X - h D)) / (2h)|; @a X is restored on return.
 static real_t DerivativeError(const ResponseFunction &f, MultiVector &X,
                               const MultiVector &D)
@@ -63,7 +54,7 @@ TEST_CASE("ResponseFunction derivative", "[OptimizationProblem]")
    MassMatrix mass;
    SparseMatrix &M = mass.a.SpMat();
    const int n = M.Height();
-   CallableResponse F = MassResponse(M);
+   QuadraticResponse F(M);
    // G(u, v) = 1/2 u.u + 2 sum(v): A = [I 0; 0 0], b = (0, -2).
    IdentityOperator I(n);
    const Array<int> offsets({0, n, n + 3});
@@ -82,6 +73,15 @@ TEST_CASE("ResponseFunction derivative", "[OptimizationProblem]")
       MultiVector X(xu), D(du);
       REQUIRE(F.Eval(X) == MFEM_Approx(0.5*M.InnerProduct(xu, xu)));
       REQUIRE(DerivativeError(F, X, D) == MFEM_Approx(0.0, 1e-10));
+   }
+   SECTION("Callable")
+   {
+      auto dF = F.Derivative();
+      CallableResponse f(Array<int>({n}), [&M](const MultiVector &X)
+      { return 0.5*M.InnerProduct(X[0], X[0]); }, dF.get());
+      MultiVector X(xu), D(du);
+      REQUIRE(f.Eval(X) == MFEM_Approx(F.Eval(X)));
+      REQUIRE(DerivativeError(f, X, D) == MFEM_Approx(0.0, 1e-10));
    }
    SECTION("Two fields")
    {
@@ -155,11 +155,8 @@ TEST_CASE("QuadraticResponse", "[OptimizationProblem]")
       A.SetBlock(0, 1, &M);
       A.SetBlock(1, 0, &M);
       A.SetBlock(1, 1, &M2);
-      BlockVector b(offsets);
-      b.GetBlock(0) = bu;
-      b.GetBlock(1) = bv;
 
-      QuadraticResponse f(A, b);
+      QuadraticResponse f(A, MultiVector(bu, bv));
       MultiVector X(xu, xv), D(du, dv);
       const real_t xAx = M.InnerProduct(xu, xu) + 2.0*M.InnerProduct(xu, xv)
                          + 2.0*M.InnerProduct(xv, xv);
@@ -296,7 +293,7 @@ TEST_CASE("OptimizationProblem assembly", "[OptimizationProblem]")
    MassMatrix mass;
    SparseMatrix &M = mass.a.SpMat();
    const int n = M.Height();
-   CallableResponse F = MassResponse(M);
+   QuadraticResponse F(M);
 
    OptimizationProblem prob;
    const int u = prob.RegisterField(n);
@@ -375,7 +372,7 @@ TEST_CASE("OptimizationProblem specification change", "[OptimizationProblem]")
 {
    MassMatrix mass;
    SparseMatrix &M = mass.a.SpMat();
-   CallableResponse F = MassResponse(M);
+   QuadraticResponse F(M);
 
    OptimizationProblem prob;
    const int u = prob.RegisterField(M.Height());
@@ -422,7 +419,7 @@ TEST_CASE("SubOptimizationProblem", "[OptimizationProblem]")
    MassMatrix mass;
    SparseMatrix &M = mass.a.SpMat();
    const int n = M.Height();
-   CallableResponse F = MassResponse(M);
+   QuadraticResponse F(M);
    // G(u, v) = 1/2 u.u + 2 sum(v): A = [I 0; 0 0], b = (0, -2).
    IdentityOperator I(n);
    const Array<int> offsets({0, n, n + 3});

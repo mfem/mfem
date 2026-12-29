@@ -10,7 +10,6 @@
 // CONTRIBUTING.md for details.
 
 #include "optimizationproblem.hpp"
-#include "blockvector.hpp"
 #include "blockmatrix.hpp"
 #include "blockoperator.hpp"
 #ifdef MFEM_USE_MPI
@@ -235,7 +234,6 @@ void OptimizationProblem::Finalize()
       if (spec.IsEquality() || spec.IsInequality()) { num_cons++; }
    }
 
-   constraints.SetSize(num_cons);
    constraint_ids.SetSize(num_cons);
    lower.SetSize(num_cons);
    upper.SetSize(num_cons);
@@ -251,10 +249,9 @@ void OptimizationProblem::Finalize()
          const ResponseSpec &spec = resp_specs[i];
          const bool use = pass == 0 ? spec.IsEquality() : spec.IsInequality();
          if (!use) { continue; }
-         constraints[id] = responses[i].get();
          constraint_ids[id] = i;
-         lower_data[id] = spec.GetLower();
-         upper_data[id] = spec.GetUpper();
+         lower_data[id] = spec.lower;
+         upper_data[id] = spec.upper;
          id++;
       }
    }
@@ -344,11 +341,11 @@ void OptimizationProblem::EvalObjectiveDerivative(const MultiVector &X,
 void OptimizationProblem::EvalConstraintJacobianTranspose(
    const MultiVector &X, DenseMatrix &JT, int start, int end) const
 {
-   if (end == -1) { end = constraints.Size(); }
+   if (end == -1) { end = constraint_ids.Size(); }
    MFEM_ASSERT(finalized,
                "OptimizationProblem must be finalized before evaluating "
                "constraints.");
-   MFEM_ASSERT(start >= 0 && end <= constraints.Size() && start <= end,
+   MFEM_ASSERT(start >= 0 && end <= constraint_ids.Size() && start <= end,
                "Invalid range for constraints: [" << start << ", " << end
                << ").");
    const int total_size = field_sizes.Sum();
@@ -375,22 +372,13 @@ void OptimizationProblem::EvalConstraintJacobianTranspose(
    mem.Sync(jt_flat.GetMemory());
 }
 
-const Array<const ResponseFunction*> &
-OptimizationProblem::GetConstraints() const
-{
-   MFEM_VERIFY(finalized,
-               "OptimizationProblem must be finalized before getting "
-               "constraints.");
-   return constraints;
-}
-
 void OptimizationProblem::EvalConstraintDerivative(int i, const MultiVector &X,
                                                    MultiVector &dc_dX) const
 {
    MFEM_ASSERT(finalized,
                "OptimizationProblem must be finalized before evaluating "
                "constraints.");
-   MFEM_ASSERT(i >= 0 && i < constraints.Size(),
+   MFEM_ASSERT(i >= 0 && i < constraint_ids.Size(),
                "Constraint index out of range.");
    EvalDerivative(constraint_ids[i], X, dc_dX);
 }
@@ -849,26 +837,8 @@ LinearResponse::LinearResponse(const Vector &c_)
    d = std::make_shared<ConstantMVOperator>(c);
 }
 
-LinearResponse::LinearResponse(const BlockVector &c_)
-   : ResponseFunction(Array<int>())
-{
-   const int n = c_.NumBlocks();
-   Array<int> sizes(n);
-   c.SetNumBlocks(n);
-   for (int i = 0; i < n; i++)
-   {
-      c.MakeRef(i, c_.GetBlock(i));
-      sizes[i] = c_.GetBlock(i).Size();
-   }
-   SetInputSizes(sizes);
-   d = std::make_shared<ConstantMVOperator>(c);
-}
-
 #ifdef MFEM_USE_MPI
 LinearResponse::LinearResponse(MPI_Comm comm_, const Vector &c_)
-   : LinearResponse(c_) { SetComm(comm_); }
-
-LinearResponse::LinearResponse(MPI_Comm comm_, const BlockVector &c_)
    : LinearResponse(c_) { SetComm(comm_); }
 
 LinearResponse::LinearResponse(MPI_Comm comm_, const MultiVector &c_)
@@ -918,15 +888,6 @@ QuadraticResponse::QuadraticResponse(const BlockMatrix &A)
 }
 
 QuadraticResponse::QuadraticResponse(const BlockMatrix &A,
-                                     const BlockVector &b_)
-   : QuadraticResponse(A)
-{
-   b.SetNumBlocks(b_.NumBlocks());
-   for (int i = 0; i < b.NumBlocks(); i++) { b.MakeRef(i, b_.GetBlock(i)); }
-   static_cast<AffineMVOperator&>(*der).SetLinearTerm(b);
-}
-
-QuadraticResponse::QuadraticResponse(const BlockMatrix &A,
                                      const MultiVector &b_)
    : QuadraticResponse(A)
 {
@@ -956,15 +917,6 @@ QuadraticResponse::QuadraticResponse(const BlockOperator &A)
 }
 
 QuadraticResponse::QuadraticResponse(const BlockOperator &A,
-                                     const BlockVector &b_)
-   : QuadraticResponse(A)
-{
-   b.SetNumBlocks(b_.NumBlocks());
-   for (int i = 0; i < b.NumBlocks(); i++) { b.MakeRef(i, b_.GetBlock(i)); }
-   static_cast<AffineMVOperator&>(*der).SetLinearTerm(b);
-}
-
-QuadraticResponse::QuadraticResponse(const BlockOperator &A,
                                      const MultiVector &b_)
    : QuadraticResponse(A)
 {
@@ -983,10 +935,6 @@ QuadraticResponse::QuadraticResponse(MPI_Comm comm_, const Operator &A,
 
 QuadraticResponse::QuadraticResponse(MPI_Comm comm_, const BlockOperator &A)
    : QuadraticResponse(A) { SetComm(comm_); }
-
-QuadraticResponse::QuadraticResponse(MPI_Comm comm_, const BlockOperator &A,
-                                     const BlockVector &b_)
-   : QuadraticResponse(A, b_) { SetComm(comm_); }
 
 QuadraticResponse::QuadraticResponse(MPI_Comm comm_, const BlockOperator &A,
                                      const MultiVector &b_)
@@ -1009,15 +957,6 @@ void QuadraticResponse::SetShift(std::shared_ptr<const MultiVector> y)
 
 void QuadraticResponse::SetShift(const Vector &y)
 { SetShift(MultiVector(y)); }
-
-void QuadraticResponse::SetShift(const BlockVector &y)
-{
-   MFEM_VERIFY(y.NumBlocks() == GetInputSizes().Size(),
-               "Shift blocks must match the field sizes.");
-   auto copy = std::make_shared<MultiVector>(GetInputSizes());
-   for (int i = 0; i < y.NumBlocks(); i++) { (*copy)[i] = y.GetBlock(i); }
-   SetShift(std::shared_ptr<const MultiVector>(std::move(copy)));
-}
 
 void QuadraticResponse::SetShift(const MultiVector &y)
 {
