@@ -205,7 +205,7 @@ public:
 
     @a constraint is borrowed and must outlive the returned response, its
     copies, and any derivative handles. */
-static ResponseFunctionWrapper ConstraintResponse(const Operator &constraint)
+static CallableResponse ConstraintResponse(const Operator &constraint)
 {
    auto eval = [&constraint](const MultiVector &state)
    {
@@ -213,7 +213,7 @@ static ResponseFunctionWrapper ConstraintResponse(const Operator &constraint)
       constraint.Mult(state[0], value);
       return value(0);
    };
-   return ResponseFunctionWrapper(
+   return CallableResponse(
              Array<int>({constraint.Width()}), eval,
              new ScalarOperatorDerivative(constraint), true);
 }
@@ -674,14 +674,14 @@ void FE_Evolution::Mult(const Vector &x, Vector &y) const
       subtract(state[0], y, difference);
       return 0.5 * InnerProduct(MPI_COMM_WORLD, difference, difference);
    };
-   ResponseFunctionWrapper objective(Array<int>({y.Size()}), objective_value,
-                                     &objective_derivative);
+   CallableResponse objective(Array<int>({y.Size()}), objective_value,
+                              &objective_derivative);
 
    LinearScaleOperator mass_operator(*pfes, M_rowsums);
    TanhSumOperator tanh_operator(*pfes);
-   ResponseFunctionWrapper mass_constraint =
+   CallableResponse mass_constraint =
       ConstraintResponse(mass_operator);
-   ResponseFunctionWrapper tanh_constraint =
+   CallableResponse tanh_constraint =
       ConstraintResponse(tanh_operator);
    const real_t lower = tanh_constraint.Eval(MultiVector(y_min_tdofs));
    const real_t upper = tanh_constraint.Eval(MultiVector(y_max_tdofs));
@@ -690,15 +690,15 @@ void FE_Evolution::Mult(const Vector &x, Vector &y) const
    const int field_id = opt_problem.RegisterField(y.Size());
    const Array<int> field_ids({field_id});
    opt_problem.SetFieldBounds(field_id, y_min_tdofs, y_max_tdofs, false);
-   opt_problem.RegisterResponse(ResponseRole::Objective(), field_ids,
+   opt_problem.RegisterResponse(ResponseSpec::Objective(), field_ids,
                                 &objective);
-   opt_problem.RegisterResponse(ResponseRole::Equality(mass_y),
+   opt_problem.RegisterResponse(ResponseSpec::Equality(mass_y),
                                 field_ids, &mass_constraint);
 
    OptimizationSolver* optsolver = NULL;
    if (optimizer_type == 2)
    {
-      opt_problem.RegisterResponse(ResponseRole::Inequality(lower, upper),
+      opt_problem.RegisterResponse(ResponseSpec::Inequality(lower, upper),
                                    field_ids, &tanh_constraint);
 #ifdef MFEM_USE_HIOP
       HiopNlpOptimizer *tmp_opt_ptr = new HiopNlpOptimizer(MPI_COMM_WORLD);

@@ -18,9 +18,9 @@
 using namespace mfem;
 
 /// F(u) = 1/2 u^T M u with M the mass matrix, derivative u -> M u.
-static ResponseFunctionWrapper MassResponse(SparseMatrix &M)
+static CallableResponse MassResponse(SparseMatrix &M)
 {
-   return ResponseFunctionWrapper(
+   return CallableResponse(
              Array<int>({M.Height()}),
    [&M](const MultiVector &X) { return 0.5*M.InnerProduct(X[0], X[0]); },
    new LinearMVOperator(&M), true);
@@ -31,7 +31,7 @@ static real_t DerivativeError(const ResponseFunction &f, MultiVector &X,
                               const MultiVector &D)
 {
    const real_t h = 1e-3;
-   MultiVector G(f.InputSizes());
+   MultiVector G(f.GetInputSizes());
    f.Derivative()->MultMV(X, G);
    real_t dfd = 0.0;
    for (int b = 0; b < X.NumBlocks(); b++) { dfd += G[b]*D[b]; }
@@ -63,7 +63,7 @@ TEST_CASE("ResponseFunction derivative", "[OptimizationProblem]")
    MassMatrix mass;
    SparseMatrix &M = mass.a.SpMat();
    const int n = M.Height();
-   ResponseFunctionWrapper F = MassResponse(M);
+   CallableResponse F = MassResponse(M);
    // G(u, v) = 1/2 u.u + 2 sum(v): A = [I 0; 0 0], b = (0, -2).
    IdentityOperator I(n);
    const Array<int> offsets({0, n, n + 3});
@@ -109,7 +109,7 @@ TEST_CASE("LinearResponse", "[OptimizationProblem]")
       const MultiVector C(cu, cv);
       LinearResponse f(C);
       MultiVector X(xu, xv), D(du, dv);
-      REQUIRE(f.InputSizes() == Array<int>({5, 3}));
+      REQUIRE(f.GetInputSizes() == Array<int>({5, 3}));
       REQUIRE(f.Eval(X) == MFEM_Approx(cu*xu + cv*xv));
       REQUIRE(DerivativeError(f, X, D) == MFEM_Approx(0.0, 1e-10));
 
@@ -234,7 +234,7 @@ TEST_CASE("QuadraticResponse", "[OptimizationProblem]")
 
       QuadraticResponse fm(Am, b), fo(Ao, b);
       MultiVector X(xu, xv), D(du, dv);
-      REQUIRE(fo.InputSizes() == Array<int>({n, n}));
+      REQUIRE(fo.GetInputSizes() == Array<int>({n, n}));
       REQUIRE(fo.Eval(X) == MFEM_Approx(fm.Eval(X)));
       REQUIRE(DerivativeError(fo, X, D) == MFEM_Approx(0.0, 1e-10));
    }
@@ -296,7 +296,7 @@ TEST_CASE("OptimizationProblem assembly", "[OptimizationProblem]")
    MassMatrix mass;
    SparseMatrix &M = mass.a.SpMat();
    const int n = M.Height();
-   ResponseFunctionWrapper F = MassResponse(M);
+   CallableResponse F = MassResponse(M);
 
    OptimizationProblem prob;
    const int u = prob.RegisterField(n);
@@ -305,11 +305,11 @@ TEST_CASE("OptimizationProblem assembly", "[OptimizationProblem]")
    lb = -1.0; ub = 1.0;
    prob.SetFieldBounds(u, lb, ub);
    prob.UpdateFieldSize(v, 3, Array<int>({0, 2}));
-   prob.RegisterResponse(ResponseRole::Objective(), Array<int>({u}), &F);
-   prob.RegisterResponse(ResponseRole::Inequality(0.0, 1.0),
+   prob.RegisterResponse(ResponseSpec::Objective(), Array<int>({u}), &F);
+   prob.RegisterResponse(ResponseSpec::Inequality(0.0, 1.0),
                          Array<int>({u}), &F);
-   prob.RegisterResponse(ResponseRole::Equality(0.5), Array<int>({u}), &F);
-   prob.RegisterResponse(ResponseRole::Inequality(-1.0, 2.0),
+   prob.RegisterResponse(ResponseSpec::Equality(0.5), Array<int>({u}), &F);
+   prob.RegisterResponse(ResponseSpec::Inequality(-1.0, 2.0),
                          Array<int>({u}), &F);
    prob.Finalize();
 
@@ -320,10 +320,10 @@ TEST_CASE("OptimizationProblem assembly", "[OptimizationProblem]")
    SECTION("Constraint ordering and bounds")
    {
       // equalities first, then inequalities in registration order
-      REQUIRE(prob.GetNumEqualities() == 1);
+      REQUIRE(prob.GetNumEqualityConstraints() == 1);
       REQUIRE(prob.GetNumConstraints() == 3);
-      const Vector &lo = prob.GetConstraintsLowerBounds();
-      const Vector &up = prob.GetConstraintsUpperBounds();
+      const Vector &lo = prob.GetConstraintLowerBounds();
+      const Vector &up = prob.GetConstraintUpperBounds();
       REQUIRE(lo(0) == 0.5);
       REQUIRE(lo(1) == 0.0);
       REQUIRE(lo(2) == -1.0);
@@ -371,47 +371,47 @@ TEST_CASE("OptimizationProblem assembly", "[OptimizationProblem]")
    }
 }
 
-TEST_CASE("OptimizationProblem role change", "[OptimizationProblem]")
+TEST_CASE("OptimizationProblem specification change", "[OptimizationProblem]")
 {
    MassMatrix mass;
    SparseMatrix &M = mass.a.SpMat();
-   ResponseFunctionWrapper F = MassResponse(M);
+   CallableResponse F = MassResponse(M);
 
    OptimizationProblem prob;
    const int u = prob.RegisterField(M.Height());
-   const int f0 = prob.RegisterResponse(ResponseRole::Objective(),
+   const int f0 = prob.RegisterResponse(ResponseSpec::Objective(),
                                         Array<int>({u}), &F);
-   const int f1 = prob.RegisterResponse(ResponseRole::Equality(0.5),
+   const int f1 = prob.RegisterResponse(ResponseSpec::Equality(0.5),
                                         Array<int>({u}), &F);
    prob.Finalize();
 
-   prob.ChangeRole(f1, ResponseRole::Inequality(0.0, 1.0));
+   prob.UpdateResponseSpec(f1, ResponseSpec::Inequality(0.0, 1.0));
    REQUIRE_FALSE(prob.IsFinalized());
    prob.Finalize();
    REQUIRE(prob.HasObjective());
-   REQUIRE(prob.GetNumEqualities() == 0);
+   REQUIRE(prob.GetNumEqualityConstraints() == 0);
    REQUIRE(prob.GetNumConstraints() == 1);
-   REQUIRE(prob.GetConstraintsLowerBounds()(0) == 0.0);
-   REQUIRE(prob.GetConstraintsUpperBounds()(0) == 1.0);
+   REQUIRE(prob.GetConstraintLowerBounds()(0) == 0.0);
+   REQUIRE(prob.GetConstraintUpperBounds()(0) == 1.0);
 
    // the new equality comes before the inequality registered after it
-   prob.ChangeRole(f0, ResponseRole::Equality(0.25));
+   prob.UpdateResponseSpec(f0, ResponseSpec::Equality(0.25));
    prob.Finalize();
    REQUIRE_FALSE(prob.HasObjective());
-   REQUIRE(prob.GetNumEqualities() == 1);
+   REQUIRE(prob.GetNumEqualityConstraints() == 1);
    REQUIRE(prob.GetNumConstraints() == 2);
-   REQUIRE(prob.GetConstraintsLowerBounds()(0) == 0.25);
-   REQUIRE(prob.GetConstraintsLowerBounds()(1) == 0.0);
+   REQUIRE(prob.GetConstraintLowerBounds()(0) == 0.25);
+   REQUIRE(prob.GetConstraintLowerBounds()(1) == 0.0);
 
    // a disabled response drops out and the others keep their order
-   prob.ChangeRole(f0, ResponseRole::Disabled());
+   prob.UpdateResponseSpec(f0, ResponseSpec::Disabled());
    prob.Finalize();
    REQUIRE_FALSE(prob.HasObjective());
-   REQUIRE(prob.GetNumEqualities() == 0);
+   REQUIRE(prob.GetNumEqualityConstraints() == 0);
    REQUIRE(prob.GetNumConstraints() == 1);
-   REQUIRE(prob.GetConstraintsLowerBounds()(0) == 0.0);
+   REQUIRE(prob.GetConstraintLowerBounds()(0) == 0.0);
 
-   prob.ChangeRole(f0, ResponseRole::Objective());
+   prob.UpdateResponseSpec(f0, ResponseSpec::Objective());
    prob.Finalize();
    REQUIRE(prob.HasObjective());
    REQUIRE(prob.GetNumConstraints() == 1);
@@ -422,7 +422,7 @@ TEST_CASE("SubOptimizationProblem", "[OptimizationProblem]")
    MassMatrix mass;
    SparseMatrix &M = mass.a.SpMat();
    const int n = M.Height();
-   ResponseFunctionWrapper F = MassResponse(M);
+   CallableResponse F = MassResponse(M);
    // G(u, v) = 1/2 u.u + 2 sum(v): A = [I 0; 0 0], b = (0, -2).
    IdentityOperator I(n);
    const Array<int> offsets({0, n, n + 3});
@@ -439,9 +439,9 @@ TEST_CASE("SubOptimizationProblem", "[OptimizationProblem]")
    Vector lb(n), ub(n);
    for (int i = 0; i < n; i++) { lb(i) = -i; ub(i) = i; }
    prob.SetFieldBounds(u, lb, ub);
-   const int f_obj = prob.RegisterResponse(ResponseRole::Objective(),
+   const int f_obj = prob.RegisterResponse(ResponseSpec::Objective(),
                                            Array<int>({u}), &F);
-   const int f_g = prob.RegisterResponse(ResponseRole::Inequality(0.0, 1.0),
+   const int f_g = prob.RegisterResponse(ResponseSpec::Inequality(0.0, 1.0),
                                          Array<int>({u, v}), &g);
    prob.Finalize();
 
@@ -515,7 +515,7 @@ TEST_CASE("SubOptimizationProblem", "[OptimizationProblem]")
       REQUIRE(d[0].Size() == 3);
       REQUIRE(d[0](0) == MFEM_Approx(2.0));
       REQUIRE(d[1](3) == MFEM_Approx(Gf[0](3)));
-      REQUIRE(s.ParentFieldId(0) == v);
+      REQUIRE(s.GetParentFieldId(0) == v);
       REQUIRE(s.GetConstraintFieldIds(0) == Array<int>({1, 0}));
    }
 }
@@ -536,7 +536,7 @@ TEST_CASE("SLBQP on an OptimizationProblem", "[OptimizationProblem][SLBQP]")
    OptimizationProblem prob;
    const int u = prob.RegisterField(n);
    prob.SetFieldBounds(u, lb, ub);
-   prob.RegisterResponse(ResponseRole::Equality(a), Array<int>({u}), &c);
+   prob.RegisterResponse(ResponseSpec::Equality(a), Array<int>({u}), &c);
    prob.Finalize();
 
    SLBQPOptimizer slbqp;

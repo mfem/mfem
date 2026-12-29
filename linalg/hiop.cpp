@@ -73,8 +73,8 @@ bool HiopOptimizationProblem::get_cons_info(const size_type &m,
 {
    MFEM_ASSERT(m == m_total, "Global constraint size mismatch.");
 
-   const real_t *lower = problem.GetConstraintsLowerBounds().HostRead();
-   const real_t *upper = problem.GetConstraintsUpperBounds().HostRead();
+   const real_t *lower = problem.GetConstraintLowerBounds().HostRead();
+   const real_t *upper = problem.GetConstraintUpperBounds().HostRead();
    for (int constraint = 0; constraint < m_total; constraint++)
    {
       clow[constraint] = lower[constraint];
@@ -117,21 +117,21 @@ bool HiopOptimizationProblem::eval_grad_f(const size_type &n,
 }
 
 bool HiopOptimizationProblem::eval_cons(const size_type &n, const size_type &m,
-                                        const size_type &num_constraints,
+                                        const size_type &num_cons,
                                         const index_type *idx_cons,
                                         const double *x, bool,
                                         double *constraints)
 {
    MFEM_ASSERT(n == ntdofs_glob, "Global input mismatch.");
    MFEM_ASSERT(m == m_total, "Constraint size mismatch.");
-   MFEM_ASSERT(num_constraints <= m,
-               "num_constraints should be at most m = " << m);
+   MFEM_ASSERT(num_cons <= m,
+               "num_cons should be at most m = " << m);
 
-   if (num_constraints == 0) { return true; }
+   if (num_cons == 0) { return true; }
 
    Vector state(const_cast<double *>(x), ntdofs_loc);
    const MultiVector fields(state, problem.GetFieldSizes());
-   for (int constraint = 0; constraint < num_constraints; constraint++)
+   for (int constraint = 0; constraint < num_cons; constraint++)
    {
       constraints[constraint] =
          problem.EvalConstraint(idx_cons[constraint], fields);
@@ -142,22 +142,22 @@ bool HiopOptimizationProblem::eval_cons(const size_type &n, const size_type &m,
 
 bool HiopOptimizationProblem::eval_Jac_cons(const size_type &n,
                                             const size_type &m,
-                                            const size_type &num_constraints,
+                                            const size_type &num_cons,
                                             const index_type *idx_cons,
                                             const double *x, bool,
                                             double *jacobian)
 {
    MFEM_ASSERT(n == ntdofs_glob, "Global input mismatch.");
    MFEM_ASSERT(m == m_total, "Constraint size mismatch.");
-   MFEM_ASSERT(num_constraints <= m,
-               "num_constraints should be at most m = " << m);
+   MFEM_ASSERT(num_cons <= m,
+               "num_cons should be at most m = " << m);
 
-   if (num_constraints == 0) { return true; }
+   if (num_cons == 0) { return true; }
 
    Vector state(const_cast<double *>(x), ntdofs_loc);
    const MultiVector fields(state, problem.GetFieldSizes());
-   Vector jacobian_values(jacobian, num_constraints * ntdofs_loc);
-   for (int constraint = 0; constraint < num_constraints; constraint++)
+   Vector jacobian_values(jacobian, num_cons * ntdofs_loc);
+   for (int constraint = 0; constraint < num_cons; constraint++)
    {
       Vector row(jacobian_values, constraint * ntdofs_loc, ntdofs_loc);
       MultiVector derivative(row, problem.GetFieldSizes());

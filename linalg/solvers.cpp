@@ -2573,7 +2573,8 @@ void SLBQPOptimizer::SetOptimizationProblem(const OptimizationProblem &prob)
 {
    MFEM_VERIFY(prob.GetFieldSizes().Size() == 1,
                "SLBQP expects exactly one field.");
-   MFEM_VERIFY(prob.GetNumEqualities() == 1 && prob.GetNumConstraints() == 1,
+   MFEM_VERIFY(prob.GetNumEqualityConstraints() == 1 &&
+               prob.GetNumConstraints() == 1,
                "SLBQP expects exactly one equality constraint and no other "
                "constraints.");
    MFEM_VERIFY(prob.HasFieldBounds(0),
@@ -2593,7 +2594,7 @@ void SLBQPOptimizer::SetOptimizationProblem(const OptimizationProblem &prob)
    origin[0] = 0.0;
    prob.EvalConstraintDerivative(0, origin, gradient);
    const real_t constraint_rhs =
-      prob.GetConstraintsLowerBounds().HostRead()[0] -
+      prob.GetConstraintLowerBounds().HostRead()[0] -
       prob.EvalConstraint(0, origin);
 
    Vector owned_weights(gradient[0]);

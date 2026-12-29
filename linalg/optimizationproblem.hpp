@@ -28,7 +28,7 @@ class BlockOperator;
 
 /** @brief Scalar response function with input split into MultiVector blocks.
 
-    Inputs must have the block sizes returned by InputSizes(). Derivative()
+    Inputs must have the block sizes returned by GetInputSizes(). Derivative()
     supplies a gradient operator, rather than the usual Operator Jacobian.
 
     In parallel, the input blocks and the gradient blocks hold the true dofs
@@ -71,14 +71,14 @@ public:
 
    /** @brief Evaluate the response.
 
-       @param[in] x  Input blocks with sizes InputSizes().
+       @param[in] x  Input blocks with sizes GetInputSizes().
        @return The response value. */
    virtual real_t Eval(const MultiVector &x) const = 0;
 
    /** @brief Return a shared handle to the gradient operator.
 
-       Its MultMV() maps an input to its gradient, using InputSizes() for both
-       input and output blocks. GetGradientMV() may supply the Hessian. The
+       Its MultMV() maps an input to its gradient, using GetInputSizes() for
+       both input and output blocks. GetGradientMV() may supply the Hessian. The
        operator is not tied to a particular evaluation point. Ownership is
        implementation-dependent; borrowed operators and their dependencies
        must remain valid while the handle is used. The default aborts.
@@ -87,7 +87,7 @@ public:
    virtual std::shared_ptr<Operator> Derivative() const;
 
    /// Return a borrowed reference to the stored input block sizes.
-   const Array<int> &InputSizes() const { return input_sizes; }
+   const Array<int> &GetInputSizes() const { return input_sizes; }
 
    /** @brief Replace the input block sizes.
 
@@ -95,7 +95,8 @@ public:
        any other size-dependent data, including derivative operators.
 
        @param[in] new_sizes  Nonnegative sizes of the input blocks. */
-   void SetSizes(Array<int> new_sizes) { input_sizes = std::move(new_sizes); }
+   void SetInputSizes(Array<int> new_sizes)
+   { input_sizes = std::move(new_sizes); }
 
 #ifdef MFEM_USE_MPI
    /// Set the communicator of GlobalSum(); MPI_COMM_NULL for serial.
@@ -125,15 +126,15 @@ public:
    { MFEM_VERIFY(op, "Operator must not be null."); }
    /** @brief Wrap an operator, optionally taking ownership.
 
-       @param[in] op_             Non-null operator.
-       @param[in] take_ownership  If true, ownership is transferred; otherwise
-                                  @a op_ is borrowed and must outlive this
-                                  wrapper and all its copies. */
-   LinearMVOperator(Operator *op_, bool take_ownership = false)
+       @param[in] op_  Non-null operator.
+       @param[in] own  If true, ownership is transferred; otherwise
+                       @a op_ is borrowed and must outlive this
+                       wrapper and all its copies. */
+   LinearMVOperator(Operator *op_, bool own = false)
       : Operator(op_ ? op_->Height() : 0, op_ ? op_->Width() : 0)
    {
       MFEM_VERIFY(op_, "Operator must not be null.");
-      if (take_ownership) { op = std::shared_ptr<Operator>(op_); }
+      if (own) { op = std::shared_ptr<Operator>(op_); }
       else { op = std::shared_ptr<Operator>(op_, [](Operator*) {}); }
    }
 
@@ -171,7 +172,7 @@ public:
     single-block linear gradients). The callable is stored by value; data it
     captures by reference must remain valid for this response and its
     copies. */
-class ResponseFunctionWrapper : public ResponseFunction
+class CallableResponse : public ResponseFunction
 {
 protected:
    /// Callable evaluating a scalar from the response's input blocks.
@@ -181,17 +182,17 @@ protected:
    /// Shared or borrowed gradient operator; null if no derivative is supplied.
    std::shared_ptr<Operator> df;
 protected:
-   /** @brief Construct a wrapper without a gradient operator.
+   /** @brief Construct a response without a gradient operator.
 
        For derived classes installing a gradient later with SetDerivative().
 
        @param[in] input_sizes  Nonnegative sizes of the input blocks.
        @param[in] eval_func_   Callable evaluating the response. */
-   ResponseFunctionWrapper(Array<int> input_sizes, EvalFunc eval_func_)
+   CallableResponse(Array<int> input_sizes, EvalFunc eval_func_)
       : ResponseFunction(std::move(input_sizes)),
         eval_func(std::move(eval_func_))
    {
-      for (auto s : InputSizes())
+      for (auto s : GetInputSizes())
       { MFEM_VERIFY(s >= 0, "Input sizes must be non-negative."); }
    }
 
@@ -200,8 +201,8 @@ protected:
        @param[in] derivative_op  Non-null square operator whose size is the
                                  total input size.
        @param[in] own            If true, ownership of @a derivative_op is
-                                 transferred to this wrapper. Otherwise it is
-                                 borrowed and must outlive this wrapper, its
+                                 transferred to this response. Otherwise it is
+                                 borrowed and must outlive this response, its
                                  copies, and any handles returned by
                                  Derivative(). */
    void SetDerivative(Operator* derivative_op, bool own)
@@ -209,34 +210,34 @@ protected:
       MFEM_VERIFY(derivative_op, "Derivative operator must not be null.");
       MFEM_VERIFY(derivative_op->Height() == derivative_op->Width(),
                   "Derivative operator must be square.");
-      MFEM_VERIFY(derivative_op->Width() == InputSizes().Sum(),
+      MFEM_VERIFY(derivative_op->Width() == GetInputSizes().Sum(),
                   "Derivative operator size must match the total size of the "
                   "input fields.");
       if (own) { df = std::shared_ptr<Operator>(derivative_op); }
       else { df = std::shared_ptr<Operator>(derivative_op, [](Operator*) {}); }
    }
 public:
-   /** @brief Construct a wrapper from a callable and a gradient operator.
+   /** @brief Construct a response from a callable and a gradient operator.
 
-       @param[in] input_sizes     Nonnegative sizes of the input blocks.
-       @param[in] eval_func_      Callable evaluating the response.
-       @param[in] derivative_op   Gradient operator satisfying
-                                  SetDerivative()'s requirements, or null for
-                                  evaluation-only use.
-       @param[in] take_ownership  If true, ownership of @a derivative_op is
-                                  transferred; otherwise it is borrowed and
-                                  must outlive this wrapper, its copies, and
-                                  returned derivative handles. */
-   ResponseFunctionWrapper(Array<int> input_sizes, EvalFunc eval_func_,
-                           Operator *derivative_op, bool take_ownership = false)
-      : ResponseFunctionWrapper(std::move(input_sizes), std::move(eval_func_))
+       @param[in] input_sizes    Nonnegative sizes of the input blocks.
+       @param[in] eval_func_     Callable evaluating the response.
+       @param[in] derivative_op  Gradient operator satisfying
+                                 SetDerivative()'s requirements, or null for
+                                 evaluation-only use.
+       @param[in] own            If true, ownership of @a derivative_op is
+                                 transferred; otherwise it is borrowed and
+                                 must outlive this response, its copies, and
+                                 returned derivative handles. */
+   CallableResponse(Array<int> input_sizes, EvalFunc eval_func_,
+                    Operator *derivative_op, bool own = false)
+      : CallableResponse(std::move(input_sizes), std::move(eval_func_))
    {
-      if (derivative_op) { SetDerivative(derivative_op, take_ownership); }
+      if (derivative_op) { SetDerivative(derivative_op, own); }
    }
 
    /** @brief Evaluate the stored callable; requires a non-empty callable.
 
-       @param[in] x  Input blocks with sizes InputSizes().
+       @param[in] x  Input blocks with sizes GetInputSizes().
        @return The response value. */
    real_t Eval(const MultiVector &x) const override
    {
@@ -286,7 +287,7 @@ public:
 
    /** @brief Evaluate c^T x.
 
-       @param[in] x  Input blocks with sizes InputSizes().
+       @param[in] x  Input blocks with sizes GetInputSizes().
        @return The response value. */
    real_t Eval(const MultiVector &x) const override;
 
@@ -349,7 +350,7 @@ public:
        The owner may update the values of @a y in place. Derivative handles
        obtained before this call keep the previous shift.
 
-       @param[in] y  Shift with blocks of sizes InputSizes(), or null. */
+       @param[in] y  Shift with blocks of sizes GetInputSizes(), or null. */
    void SetShift(std::shared_ptr<const MultiVector> y);
    /// Copy the single-field shift @a y.
    void SetShift(const Vector &y);
@@ -360,7 +361,7 @@ public:
 
    /** @brief Evaluate 1/2 z^T A z - b^T z with z = x - y.
 
-       @param[in] x  Input blocks with sizes InputSizes().
+       @param[in] x  Input blocks with sizes GetInputSizes().
        @return The response value. */
    real_t Eval(const MultiVector &x) const override;
 
@@ -372,9 +373,9 @@ public:
 /** @brief Role and scalar bounds of a response in an OptimizationProblem.
 
     Use Objective(), Equality(), Inequality(), or Disabled() to construct a
-    role. A disabled response stays registered but takes no part in the
-    problem. */
-class ResponseRole
+    specification. A disabled response stays registered but takes no part in
+    the problem. */
+class ResponseSpec
 {
 public:
    /// Supported uses of a registered response.
@@ -386,7 +387,7 @@ public:
       NONE  ///< Registered but unused.
    };
 private:
-   /// Kind of response represented by this role.
+   /// Use of the response.
    Role role;
    /// Lower constraint bound; equal to the target for an equality.
    real_t lower;
@@ -398,33 +399,33 @@ private:
        @param[in] role    Kind of response.
        @param[in] lower_  Lower bound.
        @param[in] upper_  Upper bound. */
-   ResponseRole(Role role, real_t lower_, real_t upper_)
+   ResponseSpec(Role role, real_t lower_, real_t upper_)
       : role(role), lower(lower_), upper(upper_) {}
 public:
-   /// Return an objective role, with no constraint bounds.
-   static ResponseRole Objective()
-   { return ResponseRole(Role::OBJ, -infinity(), infinity()); }
+   /// Return an objective specification, with no constraint bounds.
+   static ResponseSpec Objective()
+   { return ResponseSpec(Role::OBJ, -infinity(), infinity()); }
 
-   /** @brief Return an equality role.
+   /** @brief Return an equality specification.
 
        @param[in] target  Required response value. */
-   static ResponseRole Equality(real_t target)
-   { return ResponseRole(Role::EQ, target, target); }
+   static ResponseSpec Equality(real_t target)
+   { return ResponseSpec(Role::EQ, target, target); }
 
-   /** @brief Return an inequality role.
+   /** @brief Return an inequality specification.
 
        @param[in] lower  Inclusive lower bound.
        @param[in] upper  Inclusive upper bound, not smaller than @a lower. */
-   static ResponseRole Inequality(real_t lower, real_t upper)
+   static ResponseSpec Inequality(real_t lower, real_t upper)
    {
       MFEM_VERIFY(lower <= upper, "Inequality constraint lower bound "
                   << lower << " is greater than upper bound " << upper << ".");
-      return ResponseRole(Role::INEQ, lower, upper);
+      return ResponseSpec(Role::INEQ, lower, upper);
    }
 
-   /// Return a role that excludes the response from the problem.
-   static ResponseRole Disabled()
-   { return ResponseRole(Role::NONE, -infinity(), infinity()); }
+   /// Return a specification that excludes the response from the problem.
+   static ResponseSpec Disabled()
+   { return ResponseSpec(Role::NONE, -infinity(), infinity()); }
 
    /// Return whether this is an objective role.
    bool IsObjective() const { return role == Role::OBJ; }
@@ -434,7 +435,7 @@ public:
    /// Return the target value; requires an equality-constraint role.
    real_t GetTarget() const
    {
-      MFEM_VERIFY(IsEquality(), "ResponseRole is not an equality constraint.");
+      MFEM_VERIFY(IsEquality(), "ResponseSpec is not an equality constraint.");
       return lower;
    }
 
@@ -457,7 +458,7 @@ class SubOptimizationProblem;
 
     Register fields before their responses, then call Finalize() before
     evaluation or objective/constraint queries. Registration, field updates,
-    bound updates, and role changes require finalization again.
+    bound updates, and specification changes require finalization again.
 
     Evaluation inputs have one block per field, matching GetFieldSizes().
     Essential dofs remain in these inputs; use MakeSubProblem() to remove them.
@@ -488,11 +489,11 @@ protected:
    std::vector<std::shared_ptr<const Array<int>>> field_ess_dofs;
 
    /// Shared or non-owning handles to the registered responses.
-   std::vector<std::shared_ptr<ResponseFunction>> funcs;
+   std::vector<std::shared_ptr<ResponseFunction>> responses;
    /// Field ids for each response, in its input block order.
-   std::vector<Array<int>> func_input_ids;
-   /// Roles and constraint bounds of the registered responses.
-   std::vector<ResponseRole> funcs_roles;
+   std::vector<Array<int>> resp_input_ids;
+   /// Specifications of the registered responses.
+   std::vector<ResponseSpec> resp_specs;
 
    /// Shared or borrowed dofwise lower bounds for each field; null if unset.
    std::vector<std::shared_ptr<const Vector>> field_lower_bounds;
@@ -514,34 +515,35 @@ protected:
 
    /** @brief Check a response's field mapping against its input sizes.
 
-       @param[in] func_id  Response id. */
-   virtual void ValidateResponseInputs(int func_id) const;
+       @param[in] resp_id  Response id. */
+   virtual void ValidateResponseInputs(int resp_id) const;
    /** @brief Evaluate a response after Finalize().
 
-       @param[in] i  Response id.
-       @param[in] X  Input with one block per field.
+       @param[in] resp_id  Response id.
+       @param[in] X        Input with one block per field.
        @return The response value. */
-   virtual real_t Eval(int i, const MultiVector &X) const;
+   virtual real_t Eval(int resp_id, const MultiVector &X) const;
    /** @brief Evaluate a response's gradient on the fields it uses.
 
        Internal evaluation after Finalize().
 
-       @param[in]  i       Response id.
-       @param[in]  X       Input with one block per field.
-       @param[out] dfdXin  One pre-sized, writable block per
-                           func_input_ids[i], in that order. */
-   virtual void EvalDerivativeCompact(int i, const MultiVector &X,
+       @param[in]  resp_id  Response id.
+       @param[in]  X        Input with one block per field.
+       @param[out] dfdXin   One pre-sized, writable block per
+                            resp_input_ids[resp_id], in that order. */
+   virtual void EvalDerivativeCompact(int resp_id, const MultiVector &X,
                                       MultiVector &dfdXin) const;
    /** @brief Evaluate a response's gradient over all fields.
 
        Requires Finalize().
 
-       @param[in]  i     Response id.
-       @param[in]  X     Input with one block per field.
-       @param[out] dfdX  Resized to GetFieldSizes(); unused fields are zero,
-                         the other blocks are filled with
-                         EvalDerivativeCompact(). */
-   void EvalDerivative(int i, const MultiVector &X, MultiVector &dfdX) const;
+       @param[in]  resp_id  Response id.
+       @param[in]  X        Input with one block per field.
+       @param[out] dfdX     Resized to GetFieldSizes(); unused fields are zero,
+                            the other blocks are filled with
+                            EvalDerivativeCompact(). */
+   void EvalDerivative(int resp_id, const MultiVector &X,
+                       MultiVector &dfdX) const;
 
 public:
    /// Construct an empty, unfinalized problem.
@@ -656,26 +658,32 @@ public:
 
    /** @brief Register a response.
 
-       @param[in] role            Role of the response.
-       @param[in] field_ids       Valid, unique field ids; their sizes must
-                                  match f->InputSizes() in the given order.
-       @param[in] f               Non-null response.
-       @param[in] take_ownership  If true, ownership is transferred; otherwise
-                                  @a f is borrowed and must outlive this
-                                  problem and all copies or subproblems using
-                                  it.
+       The same ResponseFunction may be registered several times, with
+       different specifications or fields. Each registration gets its own
+       response id. If the response is owned, transfer its ownership in only
+       one of them.
+
+       @param[in] spec       Role and bounds of the response.
+       @param[in] field_ids  Valid, unique field ids; their sizes must
+                             match f->GetInputSizes() in the given order.
+       @param[in] f          Non-null response.
+       @param[in] own        If true, ownership is transferred; otherwise
+                             @a f is borrowed and must outlive this
+                             problem and all copies or subproblems using
+                             it.
        @return The new response id. */
-   int RegisterResponse(ResponseRole role, const Array<int> &field_ids,
-                        ResponseFunction *f, bool take_ownership=false);
+   int RegisterResponse(ResponseSpec spec, const Array<int> &field_ids,
+                        ResponseFunction *f, bool own=false);
 
-   /** @brief Change the role of a response; requires finalization again.
+   /** @brief Change the role and bounds of a response; requires finalization
+       again.
 
-       @param[in] func_id  Response id.
-       @param[in] role     New role. */
-   void ChangeRole(int func_id, ResponseRole role);
+       @param[in] resp_id  Response id.
+       @param[in] spec     New specification. */
+   void UpdateResponseSpec(int resp_id, ResponseSpec spec);
    /// Return handles in registration order with their existing ownership.
    std::vector<std::shared_ptr<ResponseFunction>> GetResponses() const
-   { return funcs; }
+   { return responses; }
 
    /** @brief Check registrations and prepare objective and constraint data.
 
@@ -689,7 +697,8 @@ public:
    int GetVersion() const
    {
       MFEM_VERIFY(IsFinalized(),
-                  "OptProblem must be finalized before checking version.");
+                  "OptimizationProblem must be finalized before checking "
+                  "version.");
       return version;
    }
 
@@ -697,7 +706,7 @@ public:
    bool HasObjective() const
    {
       MFEM_VERIFY(finalized,
-                  "OptProblem must be finalized before checking for "
+                  "OptimizationProblem must be finalized before checking for "
                   "objective.");
       return obj_id >= 0;
    }
@@ -708,27 +717,27 @@ public:
    bool HasConstraints() const
    {
       MFEM_VERIFY(finalized,
-                  "OptProblem must be finalized before checking for "
+                  "OptimizationProblem must be finalized before checking for "
                   "constraints.");
       return constraints.Size() > 0;
    }
    /// Return the stored lower bounds in constraint order, including equalities.
-   const Vector &GetConstraintsLowerBounds() const;
+   const Vector &GetConstraintLowerBounds() const;
    /// Return the stored upper bounds in constraint order, including equalities.
-   const Vector &GetConstraintsUpperBounds() const;
+   const Vector &GetConstraintUpperBounds() const;
 
    /// Return the total number of constraints after Finalize().
    int GetNumConstraints() const
    {
-      MFEM_VERIFY(finalized, "OptProblem must be finalized before counting "
-                  "constraints.");
+      MFEM_VERIFY(finalized, "OptimizationProblem must be finalized before "
+                  "counting constraints.");
       return constraints.Size();
    }
    /// Return the number of equality constraints after Finalize().
-   int GetNumEqualities() const
+   int GetNumEqualityConstraints() const
    {
-      MFEM_VERIFY(finalized, "OptProblem must be finalized before counting "
-                  "constraints.");
+      MFEM_VERIFY(finalized, "OptimizationProblem must be finalized before "
+                  "counting constraints.");
       return num_eq;
    }
 
@@ -785,9 +794,9 @@ public:
        SubOptimizationProblem, fields frozen at X0 are left out. */
    const Array<int> &GetConstraintFieldIds(int i) const
    {
-      MFEM_VERIFY(finalized, "OptProblem must be finalized before "
+      MFEM_VERIFY(finalized, "OptimizationProblem must be finalized before "
                   "GetConstraintFieldIds().");
-      return func_input_ids[constraint_ids[i]];
+      return resp_input_ids[constraint_ids[i]];
    }
 
    /** @brief Evaluate one constraint; its bounds are not subtracted.
@@ -798,7 +807,7 @@ public:
    real_t EvalConstraint(int i, const MultiVector &X) const
    {
       MFEM_ASSERT(finalized,
-                  "OptProblem must be finalized before evaluating "
+                  "OptimizationProblem must be finalized before evaluating "
                   "constraints.");
       MFEM_ASSERT(i >= 0 && i < constraints.Size(),
                   "Constraint index out of range.");
@@ -812,7 +821,7 @@ public:
    void EvalConstraints(const MultiVector &X, Vector &c) const
    {
       MFEM_ASSERT(finalized,
-                  "OptProblem must be finalized before evaluating "
+                  "OptimizationProblem must be finalized before evaluating "
                   "constraints.");
       c.SetSize(constraints.Size());
       real_t *c_data = c.HostWrite();
@@ -827,7 +836,7 @@ public:
    void EvalEqualityConstraints(const MultiVector &X, Vector &c) const
    {
       MFEM_ASSERT(finalized,
-                  "OptProblem must be finalized before evaluating "
+                  "OptimizationProblem must be finalized before evaluating "
                   "constraints.");
       c.SetSize(num_eq);
       real_t *c_data = c.HostWrite();
@@ -842,7 +851,7 @@ public:
    void EvalInequalityConstraints(const MultiVector &X, Vector &c) const
    {
       MFEM_ASSERT(finalized,
-                  "OptProblem must be finalized before evaluating "
+                  "OptimizationProblem must be finalized before evaluating "
                   "constraints.");
       c.SetSize(constraints.Size()-num_eq);
       real_t *c_data = c.HostWrite();
@@ -856,29 +865,29 @@ public:
        restrictions.
 
        @param[in] active_field_ids  Unique field ids, in the desired order.
-       @param[in] active_func_ids   Unique response ids, in the desired
+       @param[in] active_resp_ids   Unique response ids, in the desired
                                     order.
-       @param[in] X                 Parent-field values for frozen inputs and,
+       @param[in] X0                Parent-field values for frozen inputs and,
                                     if @a remove_ess_dofs is true, removed
                                     essential dofs.
        @param[in] copy_X            If true, the values are copied; otherwise
-                                    @a X and its blocks must outlive the
+                                    @a X0 and its blocks must outlive the
                                     returned problem and its copies.
        @param[in] remove_ess_dofs   Whether essential dofs are removed from the
                                     active fields.
        @return The reduced problem. */
    SubOptimizationProblem MakeSubProblem(
       const Array<int> &active_field_ids,
-      const Array<int> &active_func_ids,
-      const MultiVector *X=nullptr, bool copy_X=false,
+      const Array<int> &active_resp_ids,
+      const MultiVector *X0=nullptr, bool copy_X=false,
       bool remove_ess_dofs=false) const;
 };
 
 /** @brief Reduction of an OptimizationProblem to selected fields/responses.
 
-    Responses are shared; roles and field mappings are copied. The parent
-    object is not referenced after construction, but any borrowed parent data
-    must remain valid for the subproblem and its copies.
+    Responses are shared; specifications and field mappings are copied. The
+    parent object is not referenced after construction, but any borrowed parent
+    data must remain valid for the subproblem and its copies.
 
     Inputs contain only active fields. Inactive inputs are supplied from stored
     parent-field values, and their derivatives are discarded. When essential
@@ -920,60 +929,61 @@ class SubOptimizationProblem : public OptimizationProblem
        The source data and buffers must remain valid while the references in
        @a Xin are used.
 
-       @param[in]  i    Response id.
-       @param[in]  X    Input with one block per subproblem field.
-       @param[out] Xin  Resized to parent_input_ids[i].Size() blocks borrowing
-                        vectors from @a X, X0, or work storage. */
-   void BuildInput(int i, const MultiVector &X, MultiVector &Xin) const;
+       @param[in]  resp_id  Response id.
+       @param[in]  X        Input with one block per subproblem field.
+       @param[out] Xin      Resized to parent_input_ids[resp_id].Size() blocks
+                            borrowing vectors from @a X, X0, or work storage. */
+   void BuildInput(int resp_id, const MultiVector &X, MultiVector &Xin) const;
 
 protected:
    /** @brief Check a response's layout against its parent-field mapping.
 
-       @param[in] func_id  Response id. */
-   void ValidateResponseInputs(int func_id) const override;
+       @param[in] resp_id  Response id. */
+   void ValidateResponseInputs(int resp_id) const override;
    /** @brief Evaluate a response using the reconstructed parent input.
 
-       @param[in] i  Response id.
-       @param[in] X  Input with one block per subproblem field.
+       @param[in] resp_id  Response id.
+       @param[in] X        Input with one block per subproblem field.
        @return The response value. */
-   real_t Eval(int i, const MultiVector &X) const override;
+   real_t Eval(int resp_id, const MultiVector &X) const override;
    /** @brief Evaluate a response's gradient on the active fields it uses.
 
-       @param[in]  i       Response id.
-       @param[in]  X       Input with one block per subproblem field.
-       @param[out] dfdXin  Pre-sized blocks, one per active input field. */
-   void EvalDerivativeCompact(int i, const MultiVector &X,
+       @param[in]  resp_id  Response id.
+       @param[in]  X        Input with one block per subproblem field.
+       @param[out] dfdXin   Pre-sized blocks, one per active input field. */
+   void EvalDerivativeCompact(int resp_id, const MultiVector &X,
                               MultiVector &dfdXin) const override;
 
 public:
    /** @brief Construct a finalized reduction of @a parent.
 
-       Essential-dof removal supports either ownership mode of @a X0_.
+       Essential-dof removal supports either ownership mode of @a X0.
 
        @param[in] parent            Problem to reduce.
        @param[in] active_field_ids  Unique parent field ids, in the desired
                                     order.
-       @param[in] active_func_ids   Unique parent response ids, in the
+       @param[in] active_resp_ids   Unique parent response ids, in the
                                     desired order.
-       @param[in] X0_               Values matching the parent's field layout;
+       @param[in] X0                Values matching the parent's field layout;
                                     required if selected responses use
                                     inactive fields or if @a remove_ess_dofs is
                                     true and active fields have essential dofs.
        @param[in] copy_X            If true, the values are copied; otherwise
-                                    @a X0_ and its blocks are borrowed and must
+                                    @a X0 and its blocks are borrowed and must
                                     outlive this object and its copies.
        @param[in] remove_ess_dofs   Whether essential dofs are removed from the
                                     active fields. */
    SubOptimizationProblem(const OptimizationProblem &parent,
                           const Array<int> &active_field_ids,
-                          const Array<int> &active_func_ids,
-                          const MultiVector *X0_=nullptr, bool copy_X=false,
+                          const Array<int> &active_resp_ids,
+                          const MultiVector *X0=nullptr, bool copy_X=false,
                           bool remove_ess_dofs=false);
 
    /** @brief Return the parent field id of a subproblem field.
 
-       @param[in] i  Valid subproblem field id. */
-   int ParentFieldId(int i) const { return parent_field_ids[i]; }
+       @param[in] field_id  Valid subproblem field id. */
+   int GetParentFieldId(int field_id) const
+   { return parent_field_ids[field_id]; }
 };
 }
 
