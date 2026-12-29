@@ -648,7 +648,8 @@ TEST_CASE("NCMesh geometry-specific H1 field transfer round trip", "[NCMesh]")
 TEST_CASE("NCMesh mixed 2D attribute pattern round trip", "[NCMesh]")
 {
    Mesh mesh("../../data/rings-mixed.mesh", 1, 0);
-   REQUIRE(mesh.GetNE() == 25);
+   REQUIRE(mesh.GetNE() == 30);
+   const real_t original_area = SummarizeRefinedElements(mesh).volume;
    mesh.EnsureNCMesh(true);
    H1_FECollection fec(2, 2);
    FiniteElementSpace fes(&mesh, &fec);
@@ -657,20 +658,50 @@ TEST_CASE("NCMesh mixed 2D attribute pattern round trip", "[NCMesh]")
    { return 1.0 + 2.0*x[0] - 3.0*x[1]; });
    field.ProjectCoefficient(affine);
 
+   using Q = Refinement::Quadrilateral;
+   using T = Refinement::Triangle;
+   // Indexed by the source element attribute (minus one).
+   const std::array<Refinement::Pattern, 30> patterns =
+   {
+      {
+         Q::SPLIT_X, Q::SPLIT_Y, T::EDGE_01_2_TRIS,
+         Q::UNIFORM, Q::DIAGONAL_02_2_TRIS, T::EDGE_02_2_TRIS,
+         Q::DIAGONAL_13_2_TRIS, Q::DIAGONALS_4_TRIS, T::EDGE_12_2_TRIS,
+         Q::EDGE_01_3_TRIS, Q::EDGE_12_3_TRIS, T::UNIFORM,
+         Q::EDGE_23_3_TRIS, Q::EDGE_30_3_TRIS, T::CORNER_0_TRI_QUAD,
+         Q::EDGE_01_2_QUADS_1_TRI, Q::EDGE_12_2_QUADS_1_TRI,
+         T::CORNER_1_TRI_QUAD,
+         Q::EDGE_23_2_QUADS_1_TRI, Q::EDGE_30_2_QUADS_1_TRI,
+         T::CORNER_2_TRI_QUAD,
+         Q::EDGES_01_12_3_QUADS, T::CENTER_3_TRIS,
+         Q::EDGES_12_23_3_QUADS, Q::EDGES_23_30_3_QUADS,
+         T::CENTER_3_QUADS,
+         Q::EDGES_30_01_3_QUADS, Q::ALL_EDGES_4_TRIS_1_QUAD,
+         {Geometry::TRIANGLE, 0}, {Geometry::SQUARE, 0}
+      }
+   };
    Array<Refinement> refs;
-   int new_quad_patterns[4] = {0, 0, 0, 0};
+   std::array<int, 24> quad_counts = {};
+   std::array<int, 13> triangle_counts = {};
    for (int elem = 0; elem < mesh.GetNE(); elem++)
    {
-      const int pattern = mesh.GetElement(elem)->GetAttribute();
-      if (pattern == 19) { continue; }
+      const int attribute = mesh.GetElement(elem)->GetAttribute();
+      REQUIRE(attribute >= 1);
+      REQUIRE(attribute <= 30);
+      const Refinement::Pattern pattern = patterns[attribute - 1];
       const Geometry::Type geometry = mesh.GetElementBaseGeometry(elem);
-      const Refinement::Pattern ref_pattern {geometry, static_cast<char>(pattern)};
-      refs.Append(Refinement(elem, ref_pattern));
-      if (geometry == Geometry::SQUARE && pattern >= 15 && pattern <= 18)
-      { new_quad_patterns[pattern - 15]++; }
+      REQUIRE(pattern.GetParentGeometry() == geometry);
+      if (geometry == Geometry::SQUARE) { quad_counts[pattern.GetId()]++; }
+      else { triangle_counts[pattern.GetId()]++; }
+      if (pattern.GetId() != 0) { refs.Append(Refinement(elem, pattern)); }
    }
-   REQUIRE(refs.Size() == 23);
-   for (int count : new_quad_patterns) { REQUIRE(count == 1); }
+   REQUIRE(refs.Size() == 28);
+   const int quad_ids[] = {0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14,
+                           15, 16, 17, 18, 19, 20, 21, 22, 23
+                          };
+   const int triangle_ids[] = {0, 1, 2, 3, 4, 8, 9, 10, 11, 12};
+   for (int id : quad_ids) { REQUIRE(quad_counts[id] == 1); }
+   for (int id : triangle_ids) { REQUIRE(triangle_counts[id] == 1); }
    mesh.GeneralRefinement(refs);
    {
       std::ofstream mesh_ofs("rings-mixed-refined.mesh");
@@ -678,8 +709,13 @@ TEST_CASE("NCMesh mixed 2D attribute pattern round trip", "[NCMesh]")
       mesh.Print(mesh_ofs);
    }
 
-   REQUIRE(mesh.GetNE() == 64);
+   REQUIRE(mesh.GetNE() == 81);
    REQUIRE(mesh.CheckElementOrientation(false) == 0);
+   REQUIRE(SummarizeRefinedElements(mesh).volume ==
+           MFEM_Approx(original_area, EPS));
+   Mesh reloaded("rings-mixed-refined.mesh", 1, 1);
+   REQUIRE(reloaded.GetNE() == 81);
+   REQUIRE(reloaded.CheckElementOrientation(false) == 0);
    fes.Update();
    field.Update();
    GridFunction difference(&fes);
@@ -690,7 +726,9 @@ TEST_CASE("NCMesh mixed 2D attribute pattern round trip", "[NCMesh]")
    Vector errors(mesh.GetNE());
    errors = 0.0;
    REQUIRE(mesh.DerefineByError(errors, 1.0));
-   REQUIRE(mesh.GetNE() == 25);
+   REQUIRE(mesh.GetNE() == 30);
+   REQUIRE(SummarizeRefinedElements(mesh).volume ==
+           MFEM_Approx(original_area, EPS));
    fes.Update();
    field.Update();
    difference.Update();
