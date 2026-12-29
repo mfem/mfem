@@ -478,11 +478,11 @@ TEST_CASE("SubOptimizationProblem", "[OptimizationProblem]")
       REQUIRE(JT.Width() == 1);
       REQUIRE(JT(2, 0) == MFEM_Approx(Gf[0](2)));
    }
-   SECTION("Essential dofs removed, values shared")
+   SECTION("Essential dofs frozen, values shared")
    {
       SubOptimizationProblem s =
          prob.MakeSubProblem(Array<int>({u}), Array<int>({f_obj, f_g}), &X,
-                             false, true);
+                             false, {prob.GetEssDofs(u)});
       Vector xr(n-2);
       for (int i = 0; i < n-2; i++) { xr(i) = xu(i+1); }
       MultiVector Xs(xr);
@@ -499,6 +499,46 @@ TEST_CASE("SubOptimizationProblem", "[OptimizationProblem]")
          REQUIRE(dO[0](i) == MFEM_Approx(dOf[0](i+1)));
       }
       REQUIRE(s.GetEssDofs(0).Size() == 0);
+   }
+   SECTION("Subset of dofs frozen in each field")
+   {
+      // free dofs: v {0, 2}, u {0, 2, 4}; the essential dofs 0 and n-1 = 4 of
+      // u stay and are renumbered
+      const Array<int> free_v({0, 2}), free_u({0, 2, 4});
+      SubOptimizationProblem s =
+         prob.MakeSubProblem(Array<int>({v, u}), Array<int>({f_obj, f_g}), &X,
+                             false, {Array<int>({1}), Array<int>({3, 1})});
+      REQUIRE(s.GetFieldSizes() == Array<int>({2, 3}));
+      REQUIRE(s.GetEssDofs(0).Size() == 0);
+      REQUIRE(s.GetEssDofs(1) == Array<int>({0, 2}));
+      REQUIRE_FALSE(s.HasFieldBounds(0));
+      REQUIRE(s.GetFieldUpperBounds(1)(1) == 2.0);
+      REQUIRE(s.GetFieldLowerBounds(1)(2) == -4.0);
+
+      // move the free dofs away from X in both problems
+      Vector xv_free({1.0, 2.0}), xu_free({3.0, 4.0, 5.0});
+      Vector xu1(xu), xv1(xv);
+      xv1.SetSubVector(free_v, xv_free);
+      xu1.SetSubVector(free_u, xu_free);
+      MultiVector Xs(xv_free, xu_free), X1(xu1, xv1);
+      REQUIRE(s.EvalObjective(Xs) == MFEM_Approx(prob.EvalObjective(X1)));
+      REQUIRE(s.EvalConstraint(0, Xs) ==
+              MFEM_Approx(prob.EvalConstraint(0, X1)));
+      MultiVector d, d1, dO, dO1;
+      s.EvalConstraintDerivative(0, Xs, d);
+      prob.EvalConstraintDerivative(0, X1, d1);
+      s.EvalObjectiveDerivative(Xs, dO);
+      prob.EvalObjectiveDerivative(X1, dO1);
+      for (int i = 0; i < free_v.Size(); i++)
+      {
+         REQUIRE(d[0](i) == MFEM_Approx(d1[1](free_v[i])));
+         REQUIRE(dO[0](i) == 0.0);
+      }
+      for (int i = 0; i < free_u.Size(); i++)
+      {
+         REQUIRE(d[1](i) == MFEM_Approx(d1[0](free_u[i])));
+         REQUIRE(dO[1](i) == MFEM_Approx(dO1[0](free_u[i])));
+      }
    }
    SECTION("Fields reordered, constraint only")
    {

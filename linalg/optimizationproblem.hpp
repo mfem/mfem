@@ -368,7 +368,7 @@ class SubOptimizationProblem;
     bound updates, and specification changes require finalization again.
 
     Evaluation inputs have one block per field, matching GetFieldSizes().
-    Essential dofs remain in these inputs; use MakeSubProblem() to remove them.
+    Essential dofs remain in these inputs; use MakeSubProblem() to freeze them.
     At most one objective is allowed. Constraint indices list equalities before
     inequalities, preserving response registration order within each group.
     Disabled responses are neither objective nor constraints.
@@ -729,20 +729,21 @@ public:
        @param[in] active_field_ids  Unique field ids, in the desired order.
        @param[in] active_resp_ids   Unique response ids, in the desired
                                     order.
-       @param[in] X0                Parent-field values for frozen inputs and,
-                                    if @a remove_ess_dofs is true, removed
-                                    essential dofs.
+       @param[in] X0                Parent-field values for inactive fields
+                                    and frozen dofs.
        @param[in] copy_X            If true, the values are copied; otherwise
                                     @a X0 and its blocks must outlive the
                                     returned problem and its copies.
-       @param[in] remove_ess_dofs   Whether essential dofs are removed from the
-                                    active fields.
+       @param[in] frozen_dofs       Dofs to freeze in each active field, one
+                                    array per entry of @a active_field_ids;
+                                    empty if none. Use GetEssDofs() to
+                                    freeze the essential dofs of a field.
        @return The reduced problem. */
    SubOptimizationProblem MakeSubProblem(
       const Array<int> &active_field_ids,
       const Array<int> &active_resp_ids,
       const MultiVector *X0=nullptr, bool copy_X=false,
-      bool remove_ess_dofs=false) const;
+      const std::vector<Array<int>> &frozen_dofs= {}) const;
 };
 
 /** @brief Reduction of an OptimizationProblem to selected fields/responses.
@@ -752,40 +753,36 @@ public:
     data must remain valid for the subproblem and its copies.
 
     Inputs contain only active fields. Inactive inputs are supplied from stored
-    parent-field values, and their derivatives are discarded. When essential
-    dofs are removed, their stored values are restored for evaluation; gradients
-    and dofwise bounds contain only the remaining dofs.
+    parent-field values, and their derivatives are discarded. Frozen dofs
+    of active fields are removed from the inputs, and their stored values are
+    restored for evaluation; gradients, dofwise bounds, and essential dofs
+    contain only the remaining dofs, renumbered in their original order.
 
     @note Do not add fields or responses or resize fields after construction.
-    Nested reductions with frozen fields or removed essential dofs are not
-    supported. */
+    Nested reductions with inactive fields or frozen dofs are not supported. */
 class SubOptimizationProblem : public OptimizationProblem
 {
    /// Map each subproblem field id to its parent field id.
    Array<int> parent_field_ids;
    /// Map parent field ids to subproblem ids, or -1 for inactive fields.
    Array<int> sub_field_ids;
-   /// Parent field sizes before any essential-dof removal.
+   /// Parent field sizes, including frozen dofs.
    Array<int> parent_field_sizes;
-   /// Shared or borrowed essential-dof arrays for the parent fields.
-   std::vector<std::shared_ptr<const Array<int>>> parent_ess_dofs;
-   /// Remaining dofs of each parent field with removed essential dofs.
+   /// Remaining dofs of each parent field with frozen dofs.
    std::vector<Array<int>> free_dofs;
    /// Parent field ids in each selected response's original input order.
    std::vector<Array<int>> parent_input_ids;
    /// Parent-field values, copied or borrowed; may be null if not needed.
    std::shared_ptr<const MultiVector> X0;
-   /// Whether essential dofs are removed from active fields.
-   bool remove_ess_dofs;
 
    /// Work vectors per parent field for reconstructed inputs and derivatives.
    mutable std::vector<Vector> xwork, dwork;
 
-   /** @brief Return whether essential dofs are removed from a parent field.
+   /** @brief Return whether an active parent field has frozen dofs.
 
-       @param[in] p  Parent field id. */
-   bool IsEssRemoved(int p) const
-   { return remove_ess_dofs && parent_ess_dofs[p]->Size() > 0; }
+       @param[in] p  Parent field id of an active field. */
+   bool HasFrozenDofs(int p) const
+   { return field_sizes[sub_field_ids[p]] < parent_field_sizes[p]; }
    /** @brief Reconstruct a response's input from the active fields.
 
        The source data and buffers must remain valid while the references in
@@ -819,8 +816,6 @@ protected:
 public:
    /** @brief Construct a finalized reduction of @a parent.
 
-       Essential-dof removal supports either ownership mode of @a X0.
-
        @param[in] parent            Problem to reduce.
        @param[in] active_field_ids  Unique parent field ids, in the desired
                                     order.
@@ -828,18 +823,18 @@ public:
                                     desired order.
        @param[in] X0                Values matching the parent's field layout;
                                     required if selected responses use
-                                    inactive fields or if @a remove_ess_dofs is
-                                    true and active fields have essential dofs.
+                                    inactive fields or if any dofs are frozen.
        @param[in] copy_X            If true, the values are copied; otherwise
                                     @a X0 and its blocks are borrowed and must
                                     outlive this object and its copies.
-       @param[in] remove_ess_dofs   Whether essential dofs are removed from the
-                                    active fields. */
+       @param[in] frozen_dofs       Dofs to freeze in each active field, one
+                                    array per entry of @a active_field_ids;
+                                    empty if none. */
    SubOptimizationProblem(const OptimizationProblem &parent,
                           const Array<int> &active_field_ids,
                           const Array<int> &active_resp_ids,
                           const MultiVector *X0=nullptr, bool copy_X=false,
-                          bool remove_ess_dofs=false);
+                          const std::vector<Array<int>> &frozen_dofs= {});
 
    /** @brief Return the parent field id of a subproblem field.
 

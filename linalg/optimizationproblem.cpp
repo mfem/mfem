@@ -157,7 +157,6 @@ void OptimizationProblem::UpdateFieldSize(int field_id, int new_size,
    const int n_ess = new_ess_dofs.Size();
    const int *ess = new_ess_dofs.HostRead();
 #ifdef MFEM_DEBUG
-   // SubOptimizationProblem relies on this to list the remaining dofs
    for (int i = 1; i < n_ess; i++)
    {
       MFEM_ASSERT(ess[i-1] < ess[i],
@@ -387,21 +386,18 @@ SubOptimizationProblem OptimizationProblem::MakeSubProblem(
    const Array<int> &active_field_ids,
    const Array<int> &active_resp_ids,
    const MultiVector *X0, bool copy_X,
-   bool remove_ess_dofs) const
+   const std::vector<Array<int>> &frozen_dofs) const
 {
    return SubOptimizationProblem(*this, active_field_ids, active_resp_ids, X0,
-                                 copy_X,
-                                 remove_ess_dofs);
+                                 copy_X, frozen_dofs);
 }
 
 SubOptimizationProblem::SubOptimizationProblem(
    const OptimizationProblem &parent, const Array<int> &active_field_ids,
    const Array<int> &active_resp_ids, const MultiVector *X0_, bool copy_X,
-   bool remove_ess_dofs_)
+   const std::vector<Array<int>> &frozen_dofs)
    : parent_field_ids(active_field_ids),
-     parent_field_sizes(parent.field_sizes),
-     parent_ess_dofs(parent.field_ess_dofs),
-     remove_ess_dofs(remove_ess_dofs_)
+     parent_field_sizes(parent.field_sizes)
 {
    const int np = parent.field_sizes.Size();
    const int n_resp = static_cast<int>(parent.responses.size());
@@ -427,6 +423,9 @@ SubOptimizationProblem::SubOptimizationProblem(
    }
 
    // active fields
+   MFEM_VERIFY(frozen_dofs.empty() ||
+               (int)frozen_dofs.size() == parent_field_ids.Size(),
+               "frozen_dofs must have one array per active field.");
    sub_field_ids.SetSize(np);
    sub_field_ids = -1;
    free_dofs.resize(np);
@@ -438,22 +437,37 @@ SubOptimizationProblem::SubOptimizationProblem(
       MFEM_VERIFY(sub_field_ids[p] == -1, "Duplicate active field id " << p);
       sub_field_ids[p] = s;
 
-      const Array<int> &ess = *parent_ess_dofs[p];
-      if (IsEssRemoved(p))
+      const int size = parent_field_sizes[p];
+      if (!frozen_dofs.empty() && frozen_dofs[s].Size() > 0)
       {
-         MFEM_VERIFY(X0, "X0 is required to supply values at the removed "
-                     "essential dofs of field " << p << ".");
-         // ess is sorted, see UpdateFieldSize()
-         Array<int> &dofs = free_dofs[p];
-         dofs.Reserve(parent_field_sizes[p] - ess.Size());
-         const int *e = ess.HostRead();
-         for (int j = 0, k = 0; j < parent_field_sizes[p]; j++)
+         MFEM_VERIFY(X0, "X0 is required to supply values at the frozen dofs "
+                     "of field " << p << ".");
+         // index of each parent dof in the subproblem field, -1 if frozen
+         Array<int> sub_dofs(size);
+         sub_dofs = 0;
+         const int *frozen = frozen_dofs[s].HostRead();
+         for (int j = 0; j < frozen_dofs[s].Size(); j++)
          {
-            if (k < ess.Size() && e[k] == j) { k++; }
-            else { dofs.Append(j); }
+            MFEM_VERIFY(frozen[j] >= 0 && frozen[j] < size,
+                        "Frozen dof " << frozen[j] << " of field " << p
+                        << " is out of range.");
+            sub_dofs[frozen[j]] = -1;
+         }
+         Array<int> &dofs = free_dofs[p];
+         dofs.Reserve(size);
+         for (int j = 0; j < size; j++)
+         {
+            if (sub_dofs[j] >= 0) { sub_dofs[j] = dofs.Append(j) - 1; }
+         }
+         const Array<int> &ess = *parent.field_ess_dofs[p];
+         const int *e = ess.HostRead();
+         Array<int> sub_ess;
+         for (int j = 0; j < ess.Size(); j++)
+         {
+            if (sub_dofs[e[j]] >= 0) { sub_ess.Append(sub_dofs[e[j]]); }
          }
          dofs.UseDevice(true);
-         RegisterField(dofs.Size());
+         RegisterField(dofs.Size(), sub_ess);
          if (parent.field_lower_bounds[p])
          {
             Vector lb, ub;
@@ -464,8 +478,8 @@ SubOptimizationProblem::SubOptimizationProblem(
       }
       else
       {
-         RegisterField(parent_field_sizes[p]);
-         field_ess_dofs[s] = parent_ess_dofs[p]; // shared
+         RegisterField(size);
+         field_ess_dofs[s] = parent.field_ess_dofs[p]; // shared
          field_lower_bounds[s] = parent.field_lower_bounds[p]; // shared
          field_upper_bounds[s] = parent.field_upper_bounds[p];
       }
@@ -521,9 +535,9 @@ void SubOptimizationProblem::BuildInput(int resp_id, const MultiVector &X,
       const int p = pids[k];
       const int s = sub_field_ids[p];
       if (s < 0) { Xin.MakeRef(k, (*X0)[p]); } // X0 checked in the constructor
-      else if (IsEssRemoved(p))
+      else if (HasFrozenDofs(p))
       {
-         xwork[p] = (*X0)[p]; // values at essential dofs
+         xwork[p] = (*X0)[p]; // values at frozen dofs
          xwork[p].SetSubVector(free_dofs[p], X[s]);
          Xin.MakeRef(k, std::as_const(xwork[p]));
       }
@@ -547,8 +561,8 @@ void SubOptimizationProblem::EvalDerivativeCompact(int resp_id,
    BuildInput(resp_id, X, Xin);
 
    // dfin points (not aliases) to the caller's block if the field is active
-   // with all dofs kept, and to dwork[p] otherwise (inactive: discarded; ess
-   // dofs removed: gathered below).
+   // with no frozen dofs, and to dwork[p] otherwise (inactive: discarded;
+   // frozen dofs: remaining ones gathered below).
    const Array<int> &sids = resp_input_ids[resp_id];
    MultiVector dfin;
    dfin.SetNumBlocks(pids.Size());
@@ -556,7 +570,8 @@ void SubOptimizationProblem::EvalDerivativeCompact(int resp_id,
    {
       const int p = pids[k];
       const int s = sub_field_ids[p];
-      if (s >= 0 && !IsEssRemoved(p)) { dfin.MakeRef(k, dfdXin[sids.Find(s)]); }
+      if (s >= 0 && !HasFrozenDofs(p))
+      { dfin.MakeRef(k, dfdXin[sids.Find(s)]); }
       else
       {
          dwork[p].SetSize(parent_field_sizes[p]);
@@ -570,7 +585,7 @@ void SubOptimizationProblem::EvalDerivativeCompact(int resp_id,
    for (int c = 0; c < sids.Size(); c++)
    {
       const int p = parent_field_ids[sids[c]];
-      if (IsEssRemoved(p))
+      if (HasFrozenDofs(p))
       { dwork[p].GetSubVector(free_dofs[p], dfdXin[c]); }
    }
 }
