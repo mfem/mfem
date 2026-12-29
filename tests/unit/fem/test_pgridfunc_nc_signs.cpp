@@ -179,7 +179,10 @@ TEST_CASE("ProjectDiscCoefficient with DOF signs", "[Parallel][NCMesh]")
 }
 
 // Tetrahedra, refined and rebalanced so that the processors store the nodes of
-// some shared edges in different orders. The lowest order has only edge DOFs.
+// some shared edges in different orders. GroupComm() must give these edges the
+// same direction on all processors: the ND space of the lowest order has one
+// DOF in each edge, with the sign of the direction, and the H1 space of order 3
+// has two, in the order of the direction.
 TEST_CASE("ProjectDiscCoefficient with shared edges", "[Parallel][NCMesh]")
 {
    Mesh mesh = Mesh::MakeCartesian3D(2, 2, 2, Element::TETRAHEDRON);
@@ -202,7 +205,21 @@ TEST_CASE("ProjectDiscCoefficient with shared edges", "[Parallel][NCMesh]")
    ParGridFunction gf(&fes), exact(&fes);
    gf.ProjectDiscCoefficient(coeff, GridFunction::ARITHMETIC);
    exact.ProjectCoefficient(coeff);
-   REQUIRE(MaxDiff(gf, exact) == MFEM_Approx(0.0, tol, tol));
+   CHECK(MaxDiff(gf, exact) == MFEM_Approx(0.0, tol, tol));
+
+   // The H1 space contains the cubic polynomials.
+   H1_FECollection h1_fec(3, 3);
+   ParFiniteElementSpace h1_fes(&pmesh, &h1_fec);
+   FunctionCoefficient cubic([](const Vector &x)
+   {
+      const real_t s = 0.3 + 0.5 * x(0) - 0.4 * x(1) + 0.2 * x(2);
+      return s * s * s;
+   });
+
+   ParGridFunction h1_gf(&h1_fes), h1_exact(&h1_fes);
+   h1_gf.ProjectDiscCoefficient(cubic, GridFunction::ARITHMETIC);
+   h1_exact.ProjectCoefficient(cubic);
+   CHECK(MaxDiff(h1_gf, h1_exact) == MFEM_Approx(0.0, tol, tol));
 }
 
 TEST_CASE("ProjectCoefficient ELEMENT_L2 with DOF signs", "[Parallel][NCMesh]")
