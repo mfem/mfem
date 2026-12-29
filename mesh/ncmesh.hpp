@@ -639,18 +639,24 @@ protected: // implementation
    {
       int attribute; ///< boundary element attribute, -1 if internal face
       int index;     ///< face number in the Mesh
-      int elem[2];   ///< up to 2 elements sharing the face
+      /** Up to 2 elements sharing the face. A free slot is negative, and keeps
+          the fourth node of the face, see FreeSlot() and FaceTable. */
+      int elem[2];
 
       Face() : attribute(-1), index(-1) { elem[0] = elem[1] = -1; }
+
+      /** The value of a free slot of a face with the largest node @a p4, or
+          with p4 = -1 for a triangle. This function is its own inverse. */
+      static int FreeSlot(int p4) { return -2 - p4; }
 
       bool Boundary() const { return attribute >= 0; }
       bool Unused() const { return elem[0] < 0 && elem[1] < 0; }
 
       // add or remove an element from the 'elem[2]' array
       void RegisterElement(int e);
-      void ForgetElement(int e);
+      void ForgetElement(int e, int p4);
 
-      /// Return one of elem[0] or elem[1] and make sure the other is -1.
+      /// Return one of elem[0] or elem[1] and make sure the other is free.
       int GetSingleElement() const;
       int GetAttribute() const { return attribute; }
    };
@@ -680,10 +686,52 @@ protected: // implementation
       int GetAttribute() const { return attribute; }
    };
 
+   /** @brief HashTable of the Faces that compares all four nodes of a
+       quadrilateral face. Hashed4 stores only the three smallest, which two
+       faces can share, for example where vertices are duplicated to model a
+       crack.
+
+       The free slots of Face::elem keep the fourth node. For a face without a
+       free slot, the elements of the face have it. */
+   class FaceTable : public HashTable<Face>
+   {
+      const NCMesh &mesh;
+
+      /// Return true if @a p4 is the fourth node of @a face.
+      bool HasFourthNode(const Face &face, int p4, int elem) const;
+
+      /// FindId() for nodes sorted by internal::sort4_ext().
+      int FindSorted(int p1, int p2, int p3, int p4, int elem) const;
+
+   public:
+      FaceTable(const NCMesh &mesh) : mesh(mesh) { }
+      FaceTable(const FaceTable &other, const NCMesh &mesh)
+         : HashTable<Face>(other), mesh(mesh) { }
+      FaceTable(const FaceTable &) = delete; // would keep the other mesh
+
+      /** Find a face. If an element is known to have this face, @a elem makes
+          the search faster. With another element, the result can be wrong. */
+      int FindId(int p1, int p2, int p3, int p4 = -1, int elem = -1) const;
+      int GetId(int p1, int p2, int p3, int p4 = -1);
+
+      Face *Find(int p1, int p2, int p3, int p4 = -1, int elem = -1)
+      {
+         const int id = FindId(p1, p2, p3, p4, elem);
+         return id < 0 ? NULL : &At(id);
+      }
+      const Face *Find(int p1, int p2, int p3, int p4 = -1, int elem = -1) const
+      {
+         const int id = FindId(p1, p2, p3, p4, elem);
+         return id < 0 ? NULL : &At(id);
+      }
+      Face *Get(int p1, int p2, int p3, int p4 = -1)
+      { return &At(GetId(p1, p2, p3, p4)); }
+   };
+
 
    // primary data
    HashTable<Node> nodes; // associative container holding all Nodes
-   HashTable<Face> faces; // associative container holding all Faces
+   FaceTable faces{*this}; // associative container holding all Faces
 
    bool using_scaling = false; // Whether Node::scale is being used
 

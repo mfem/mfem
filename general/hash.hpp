@@ -385,10 +385,13 @@ protected:
        @return The hash key "idx" identifying a bin/bucket.
 
        NOTE: The constants are arbitrary.
-       NOTE: p4 is not hashed nor stored as p1, p2, p3 identify a face uniquely.
+       NOTE: p4 is not hashed nor stored, so two items cannot differ only in p4.
        @warning This method should be called only if T inherits from Hashed4. */
    inline int Hash(size_t p1, size_t p2, size_t p3) const
    { return (984120265ul*p1 + 125965121ul*p2 + 495698413ul*p3) & mask; }
+
+   /// Add an item with the sorted key (p1,p2,p3) and return its "id".
+   int AddItem(int p1, int p2, int p3);
 
    // Delete() and Reparent() use one of these:
    /// Hash function for items of type T that inherit from Hashed2.
@@ -654,11 +657,14 @@ int HashTable<T>::GetId(int p1, int p2, int p3, int p4)
 {
    // search for the item in the hashtable
    internal::sort4_ext(p1, p2, p3, p4);
-   int idx = Hash(p1, p2, p3);
-   int id = SearchList(table[idx], p1, p2, p3);
-   if (id >= 0) { return id; }
+   int id = SearchList(table[Hash(p1, p2, p3)], p1, p2, p3);
+   return (id >= 0) ? id : AddItem(p1, p2, p3);
+}
 
-   // not found - use an unused item or create a new one
+template<typename T>
+int HashTable<T>::AddItem(int p1, int p2, int p3)
+{
+   // use an unused item or create a new one
    int new_id;
    if (unused.Size())
    {
@@ -675,7 +681,7 @@ int HashTable<T>::GetId(int p1, int p2, int p3, int p4)
    item.p3 = p3;
 
    // insert into hashtable
-   Insert(idx, new_id, item);
+   Insert(Hash(p1, p2, p3), new_id, item);
    CheckRehash();
 
    return new_id;

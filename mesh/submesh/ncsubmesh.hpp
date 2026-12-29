@@ -87,9 +87,9 @@ private:
     * @brief Accessor for parent faces
     * @details Required to bypass access protection in parent class.
     *
-    * @return const HashTable<Face>&
+    * @return const FaceTable&
     */
-   const HashTable<Face> &ParentFaces() const { return parent_->faces; }
+   const FaceTable &ParentFaces() const { return parent_->faces; }
 };
 
 } // namespace mfem

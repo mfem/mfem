@@ -23,6 +23,7 @@ class STable3DNode
 public:
    STable3DNode *Prev;
    int Column, Floor, Number;
+   int Fourth; ///< Largest index of a quadruplet, -1 for a triplet.
 };
 
 /** @brief Symmetric 3D Table stored as an array of rows each of which has a
@@ -30,7 +31,11 @@ public:
     counting the nodes from zero as they are pushed into the table. Diagonals of
     any kind are not allowed so the row, column and floor must all be different
     for each node. Only one node is stored for all 6 symmetric entries that are
-    indexable by unique triplets of row, column, and floor. */
+    indexable by unique triplets of row, column, and floor.
+
+    The table also stores quadruplets, with one node for all the permutations
+    of their indices. Quadruplets that differ in any index are different
+    entries, and a triplet is never the same entry as a quadruplet. */
 class STable3D
 {
 private:
@@ -40,6 +45,13 @@ private:
 #ifdef MFEM_USE_MEMALLOC
    MemAlloc <STable3DNode, 1024> NodesMem;
 #endif
+
+   /** Return the number of the entry with the sorted indices r < c < f < t,
+       where t is -1 for a triplet. Return -1 if it is not there. */
+   int Find (int r, int c, int f, int t) const;
+
+   /// Find() that adds the entry if it is not there.
+   int FindOrAdd (int r, int c, int f, int t);
 
 public:
    /// Construct the table with a total of 'nr' rows.
@@ -56,15 +68,17 @@ public:
        there. */
    int Index (int r, int c, int f) const;
 
-   /** @brief Check to see if this entry is in the table and add it to the table
-       if it is not there. The entry is addressed by the three smallest values
-       of (r,c,f,t). Returns the number assigned to the table entry. */
+   /** @brief Check to see if the quadruplet is in the table and add it to the
+       table if it is not there. Returns the number assigned to the table
+       entry. */
    int Push4 (int r, int c, int f, int t);
 
-   /** @brief Return the number assigned to the table entry. The entry is
-       addressed by the three smallest values of (r,c,f,t). Return -1 if it is
-       not there. */
+   /// Return the number assigned to the quadruplet. Abort if it's not there.
    int operator() (int r, int c, int f, int t) const;
+
+   /** Return the number assigned to the quadruplet. Return -1 if it's not
+       there. */
+   int Index (int r, int c, int f, int t) const;
 
    /// Return the number of elements added to the table.
    int NumberOfElements() { return NElem; }

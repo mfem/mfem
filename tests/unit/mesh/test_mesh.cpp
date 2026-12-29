@@ -590,3 +590,151 @@ TEST_CASE("Mesh::Swap preserves named attribute sets", "[Mesh]")
    REQUIRE(a_bdr_result == b_bdr_attrs);
    REQUIRE(b_bdr_result == a_bdr_attrs);
 }
+
+// A mesh of 2x2x2 hexahedra with a crack at z = 0.5, where only the vertex at
+// the center is duplicated. The faces on the two sides of the crack share three
+// vertices. The vertices of the mesh without the crack are x+3*y+9*z.
+static Mesh MakeCrackedMesh()
+{
+   Mesh orig = Mesh::MakeCartesian3D(2, 2, 2, Element::HEXAHEDRON);
+   const int center = 13, duplicate = orig.GetNV();
+   Mesh mesh(3, orig.GetNV() + 1, orig.GetNE(), orig.GetNBE() + 8);
+   for (int i = 0; i < orig.GetNV(); i++) { mesh.AddVertex(orig.GetVertex(i)); }
+   mesh.AddVertex(orig.GetVertex(center));
+   Array<int> v;
+   for (int i = 0; i < orig.GetNE(); i++)
+   {
+      Vector x(3);
+      orig.GetElementCenter(i, x);
+      orig.GetElementVertices(i, v);
+      if (x(2) > 0.5) { v[v.Find(center)] = duplicate; }
+      mesh.AddHex(v);
+   }
+   for (int i = 0; i < orig.GetNBE(); i++)
+   {
+      orig.GetBdrElementVertices(i, v);
+      mesh.AddBdrQuad(v);
+   }
+   for (int c : {center, duplicate})
+   {
+      mesh.AddBdrQuad(9, 10, c, 12);
+      mesh.AddBdrQuad(10, 11, 14, c);
+      mesh.AddBdrQuad(c, 14, 17, 16);
+      mesh.AddBdrQuad(12, c, 16, 15);
+   }
+   mesh.FinalizeHexMesh(1, 0, true);
+   return mesh;
+}
+
+TEST_CASE("Quadrilateral faces that share three vertices", "[Mesh][NCMesh]")
+{
+   Mesh mesh = MakeCrackedMesh();
+
+   auto check_boundary = [&mesh]()
+   {
+      Array<int> bdr_faces, bdr_element_faces;
+      for (int i = 0; i < mesh.GetNumFaces(); i++)
+      {
+         if (mesh.GetFaceInformation(i).IsBoundary()) { bdr_faces.Append(i); }
+      }
+      for (int i = 0; i < mesh.GetNBE(); i++)
+      {
+         bdr_element_faces.Append(mesh.GetBdrElementFaceIndex(i));
+      }
+      bdr_element_faces.Sort();
+      REQUIRE(bdr_element_faces == bdr_faces);
+   };
+
+   for (int n = 2; n <= 4; n *= 2)
+   {
+      CAPTURE(n);
+      REQUIRE(mesh.GetNumFaces() == 3*n*n*(n + 1) + n*n);
+      check_boundary();
+      mesh.UniformRefinement();
+   }
+
+   // Refine an element away from the crack.
+   mesh.GeneralRefinement(Array<int>({0}), 1);
+   REQUIRE(mesh.Nonconforming());
+   check_boundary();
+
+   const int num_bdr_elements = mesh.GetNBE();
+   std::stringstream stream;
+   mesh.Print(stream);
+   mesh = Mesh(stream);
+   REQUIRE(mesh.GetNBE() == num_bdr_elements);
+   check_boundary();
+}
+
+TEST_CASE("Interior faces that share three vertices", "[NCMesh]")
+{
+   // Two pairs of hexahedra on top of each other. The face (0,1,2,3) is in the
+   // first pair and the face (0,1,2,7) in the second pair. The vertex 7 is also
+   // in the first hexahedron.
+   Mesh mesh(3, 20, 4);
+   const real_t x[4] = {0.0, 1.0, 1.0, 0.0}, y[4] = {0.0, 0.0, 1.0, 1.0};
+   for (const real_t z : {0.0, -1.0, 1.0, -2.0, 1.0})
+   {
+      for (int i = 0; i < 4; i++) { mesh.AddVertex(x[i], y[i], z); }
+   }
+   mesh.AddHex(4, 5, 6, 7, 0, 1, 2, 3);
+   mesh.AddHex(0, 1, 2, 3, 8, 9, 10, 11);
+   mesh.AddHex(12, 13, 14, 15, 0, 1, 2, 7);
+   mesh.AddHex(0, 1, 2, 7, 16, 17, 18, 19);
+   mesh.FinalizeHexMesh(1);
+   REQUIRE(mesh.GetNumFaces() == 22);
+   mesh.EnsureNCMesh();
+   REQUIRE(mesh.GetNumFaces() == 22);
+
+   // Change a copy, whose faces must not depend on the elements of the
+   // original.
+   Mesh copy(mesh);
+   auto derefine = [&copy]()
+   {
+      Vector error(copy.GetNE());
+      error = 0.0;
+      REQUIRE(copy.DerefineByError(error, 1.0));
+      REQUIRE(copy.GetNumFaces() == 22);
+   };
+
+   // Leave the face (0,1,2,7) with only its second element.
+   copy.GeneralRefinement(Array<int>({2}), 1);
+   REQUIRE(copy.GetNumFaces() == 53);
+   REQUIRE(copy.ncmesh->GetFaceList().conforming.Size() == 13);
+   REQUIRE(copy.ncmesh->GetFaceList().masters.Size() == 1);
+   derefine();
+
+   copy.UniformRefinement();
+   REQUIRE(copy.GetNumFaces() == 136);
+   derefine();
+}
+
+#ifdef MFEM_USE_MPI
+
+TEST_CASE("Shared faces that share three vertices", "[Parallel][NCMesh]")
+{
+   Mesh mesh = MakeCrackedMesh();
+   mesh.UniformRefinement();
+
+   const bool nonconforming = GENERATE(false, true);
+   CAPTURE(nonconforming);
+   if (nonconforming) { mesh.EnsureNCMesh(); }
+
+   // Elements on opposite sides of the crack are on different ranks.
+   Array<int> partitioning(mesh.GetNE());
+   for (int i = 0; i < mesh.GetNE(); i++)
+   {
+      Vector x(3);
+      mesh.GetElementCenter(i, x);
+      partitioning[i] = ((x(0) > 0.5) + 2*(x(1) > 0.5) + (x(2) > 0.5))
+                        % Mpi::WorldSize();
+   }
+   ParMesh pmesh(MPI_COMM_WORLD, mesh, partitioning);
+
+   // The DOFs are on a grid of 9x9x9 points, twice for those inside the crack.
+   H1_FECollection fec(2, 3);
+   ParFiniteElementSpace fespace(&pmesh, &fec);
+   REQUIRE(fespace.GlobalTrueVSize() == 9*9*9 + 7*7);
+}
+
+#endif // MFEM_USE_MPI
