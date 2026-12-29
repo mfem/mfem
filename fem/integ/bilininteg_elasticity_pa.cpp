@@ -47,8 +47,7 @@ bool HasIsotropicTensorPoints(const IntegrationRule &rule, int dim)
 void VerifyTensorGradientLimits(const FiniteElementSpace &fes,
                                 const IntegrationRule &rule)
 {
-   if (!Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK) ||
-       !UsesTensorBasis(fes)) { return; }
+   if (!UsesTensorBasis(fes)) { return; }
 
    const auto &maps = fes.GetTypicalFE()->GetDofToQuad(rule, DofToQuad::TENSOR);
    const auto &limits = DeviceDofQuadLimits::Get();
@@ -56,7 +55,7 @@ void VerifyTensorGradientLimits(const FiniteElementSpace &fes,
    const int max_d1d = dim == 3 ? limits.MAX_INTERP_1D : limits.MAX_D1D;
    const int max_q1d = dim == 3 ? limits.MAX_INTERP_1D : limits.MAX_Q1D;
    MFEM_VERIFY(maps.ndof <= max_d1d && maps.nqpt <= max_q1d,
-               "Elasticity GPU tensor gradient in " << dim
+               "Elasticity tensor gradient in " << dim
                << "D requires D1D <= " << max_d1d << " and Q1D <= " << max_q1d
                << "; got D1D=" << maps.ndof << ", Q1D=" << maps.nqpt << '.');
 }
@@ -91,29 +90,33 @@ void VerifyElasticityPASpace(const FiniteElementSpace &fes,
                "Elasticity PA requires scalar, VALUE-mapped finite elements.");
 }
 
+const IntegrationRule &ElasticityPARule(const FiniteElementSpace &fes,
+                                        const IntegrationRule *rule)
+{
+   if (rule) { return *rule; }
+   const auto &T = *fes.GetMesh()->GetTypicalElementTransformation();
+   const int order = 2 * T.OrderGrad(fes.GetTypicalFE());
+   return IntRules.Get(T.GetGeometryType(), order);
+}
+
 } // namespace
 
-void ElasticityIntegrator::EnsureSharedPAData(const FiniteElementSpace &fes)
+void ElasticityIntegrator::EnsureSharedPAData(Mesh &mesh,
+                                              const IntegrationRule &rule)
 {
    MFEM_VERIFY(mu != nullptr, "The shear modulus coefficient is not set.");
-   Mesh &mesh = *fes.GetMesh();
-   if (IntRule == nullptr)
-   {
-      const auto &T = *mesh.GetTypicalElementTransformation();
-      const int quad_order = 2 * T.OrderGrad(fes.GetTypicalFE());
-      IntRule = &IntRules.Get(T.GetGeometryType(), quad_order);
-   }
-
-   const int nq = IntRule->GetNPoints();
-   if (Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK) &&
-       Geometry::IsTensorProduct(mesh.GetTypicalElementGeometry()))
+   const int nq = rule.GetNPoints();
+   if (Geometry::IsTensorProduct(mesh.GetTypicalElementGeometry()))
    {
       const auto &limits = DeviceDofQuadLimits::Get();
       const int max_q1d = vdim == 3 ? limits.MAX_INTERP_1D : limits.MAX_Q1D;
-      const int max_points =
-         std::min(1024, max_q1d*max_q1d*(vdim == 3 ? max_q1d : 1));
+      int max_points = max_q1d*max_q1d*(vdim == 3 ? max_q1d : 1);
+      if (Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK))
+      {
+         max_points = std::min(1024, max_points);
+      }
       MFEM_VERIFY(nq <= max_points,
-                  "Elasticity PA/EA GPU tensor geometry supports at most "
+                  "Elasticity PA/EA tensor geometry supports at most "
                   << max_points << " quadrature points per element in " << vdim
                   << "D; the integration rule has " << nq << '.');
    }
@@ -122,66 +125,68 @@ void ElasticityIntegrator::EnsureSharedPAData(const FiniteElementSpace &fes)
                "The size of the quadrature data exceeds the maximum Vector size.");
    // Component QuadratureFunctions keep a raw pointer to this space, so a
    // refresh replaces it only when the mesh, rule, or layout changes.
-   if (!q_space || q_space->GetMesh() != &mesh || q_space_rule != IntRule ||
+   if (!q_space || q_space->GetMesh() != &mesh || q_space_rule != &rule ||
        q_space->GetSize() != size)
    {
       MFEM_VERIFY(!Geometry::IsTensorProduct(mesh.GetTypicalElementGeometry()) ||
-                  HasIsotropicTensorPoints(*IntRule, vdim),
+                  HasIsotropicTensorPoints(rule, vdim),
                   "Elasticity PA/EA on quadrilaterals and hexahedra requires "
                   "isotropic tensor-product quadrature points in x-fastest order.");
+      maps = nullptr;
       q_vec.reset();
       lambda_quad.reset();
       mu_quad.reset();
-      q_space = std::make_unique<QuadratureSpace>(mesh, *IntRule);
-      q_space_rule = IntRule;
+      q_space = std::make_unique<QuadratureSpace>(mesh, rule);
+      q_space_rule = &rule;
       ++q_space_sequence;
       pa_geom_sequence = -1;
-      lambda_quad = std::make_unique<CoefficientVector>(
-                       *q_space, CoefficientStorage::CONSTANTS);
-      mu_quad = std::make_unique<CoefficientVector>(
-                   *q_space, CoefficientStorage::CONSTANTS);
    }
 
    if (pa_geom_sequence != mesh.GetNodesSequence())
    {
       if (const auto *nodes = mesh.GetNodalFESpace())
       {
-         VerifyTensorGradientLimits(*nodes, *IntRule);
+         VerifyTensorGradientLimits(*nodes, rule);
       }
       const int flags = GeometricFactors::JACOBIANS | GeometricFactors::DETERMINANTS;
-      const auto *geom = mesh.GetGeometricFactors(*IntRule, flags);
+      const auto *geom = mesh.GetGeometricFactors(rule, flags);
       internal::ElasticitySetupPAGeometry(vdim, *geom, pa_data);
       pa_geom_sequence = mesh.GetNodesSequence();
    }
 
    const bool separate_lambda = lambda && lambda != mu;
-   if (separate_lambda) { lambda_quad->Project(*lambda); }
-   mu_quad->Project(*mu);
+   lambda_quad = separate_lambda ? std::make_unique<CoefficientVector>(
+                    *lambda, *q_space, CoefficientStorage::CONSTANTS) : nullptr;
+   mu_quad = std::make_unique<CoefficientVector>(
+                *mu, *q_space, CoefficientStorage::CONSTANTS);
    internal::ElasticityUpdatePAMaterial(
       vdim, nq, q_space->GetWeights(), separate_lambda ? *lambda_quad : *mu_quad,
       *mu_quad, lambda ? 1.0 : q_lambda, lambda ? 1.0 : q_mu, pa_data);
 }
 
-void ElasticityIntegrator::SetUpAssemblyData(const FiniteElementSpace &fes)
+const DofToQuad &ElasticityIntegrator::SetUpAssemblyData(
+   const FiniteElementSpace &fes)
 {
+   maps = nullptr;
    fespace = &fes;
    Mesh &mesh = *fespace->GetMesh();
    VerifyElasticityPASpace(fes, mesh.Dimension());
 
    vdim = mesh.Dimension();
    ndofs = fespace->GetTypicalFE()->GetDof();
-   EnsureSharedPAData(fes);
+   const auto &rule = ElasticityPARule(fes, IntRule);
+   EnsureSharedPAData(mesh, rule);
 
    const auto ordering = GetEVectorOrdering(*fespace);
    const auto mode =
       ordering == ElementDofOrdering::NATIVE ?
       DofToQuad::FULL : DofToQuad::LEXICOGRAPHIC_FULL;
-   maps = &fespace->GetTypicalFE()->GetDofToQuad(*IntRule, mode);
+   return fespace->GetTypicalFE()->GetDofToQuad(rule, mode);
 }
 
 void ElasticityIntegrator::AssemblePA(const FiniteElementSpace &fes)
 {
-   SetUpAssemblyData(fes);
+   const auto &pa_maps = SetUpAssemblyData(fes);
    use_tensor_pa = false;
    tensor_maps = nullptr;
    tensor_apply = nullptr;
@@ -190,10 +195,10 @@ void ElasticityIntegrator::AssemblePA(const FiniteElementSpace &fes)
    const FiniteElement &fe = *fespace->GetTypicalFE();
    // Tensor kernels require lexicographic element vectors. Unspecialized
    // D1D/Q1D pairs keep the generic maps and skip the aborting Fallback.
-   if (maps->mode == DofToQuad::LEXICOGRAPHIC_FULL &&
+   if (pa_maps.mode == DofToQuad::LEXICOGRAPHIC_FULL &&
        dynamic_cast<const TensorBasisElement *>(&fe) != nullptr)
    {
-      tensor_maps = &fe.GetDofToQuad(*IntRule, DofToQuad::TENSOR);
+      tensor_maps = &fe.GetDofToQuad(*q_space_rule, DofToQuad::TENSOR);
       d1d = tensor_maps->ndof;
       q1d = tensor_maps->nqpt;
       const auto &table = ApplyPAKernels::GetDispatchTable();
@@ -206,22 +211,27 @@ void ElasticityIntegrator::AssemblePA(const FiniteElementSpace &fes)
    }
    if (!use_tensor_pa)
    {
-      VerifyTensorGradientLimits(fes, *IntRule);
+      VerifyTensorGradientLimits(fes, *q_space_rule);
       MFEM_VERIFY(2LL*vdim*vdim*q_space->GetSize() <=
                   std::numeric_limits<int>::max(),
                   "The generic elasticity PA workspace exceeds the maximum Vector size.");
       q_vec = std::make_unique<QuadratureFunction>(*q_space, 2*vdim*vdim);
    }
+   maps = &pa_maps;
 }
 
 void ElasticityIntegrator::AssembleDiagonalPA(Vector &diag)
 {
-   internal::ElasticityAssembleDiagonalPA(vdim, ndofs, *maps, *IntRule,
+   MFEM_VERIFY(maps,
+               "Reassemble the elasticity parent for its current quadrature space.");
+   internal::ElasticityAssembleDiagonalPA(vdim, ndofs, *maps, *q_space_rule,
                                           pa_data, diag);
 }
 
 void ElasticityIntegrator::AddMultPA(const Vector &x, Vector &y) const
 {
+   MFEM_VERIFY(maps,
+               "Reassemble the elasticity parent for its current quadrature space.");
    if (use_tensor_pa)
    {
       tensor_apply(fespace->GetNE(), *tensor_maps, pa_data, x, y);
@@ -240,6 +250,7 @@ void ElasticityIntegrator::AddMultTransposePA(const Vector &x, Vector &y) const
 void ElasticityComponentIntegrator::SetUpAssemblyData(
    const FiniteElementSpace &fes)
 {
+   q_space_sequence = -1;
    Mesh &mesh = *fes.GetMesh();
    const int dim = mesh.Dimension();
    VerifyElasticityPASpace(fes, 1);
@@ -254,39 +265,28 @@ void ElasticityComponentIntegrator::SetUpAssemblyData(
                   "Elasticity component and parent use different meshes.");
       MFEM_VERIFY(parent.vdim == dim,
                   "Elasticity component and parent dimensions differ.");
-      MFEM_VERIFY(parent.ndofs == fes.GetTypicalFE()->GetDof(),
-                  "Elasticity component and parent finite elements differ.");
-      MFEM_VERIFY(IntRule == nullptr || IntRule == parent.IntRule,
-                  "Elasticity component and parent integration rules differ.");
-   }
-   else if (parent.IntRule == nullptr)
-   {
-      parent.IntRule = IntRule;
-   }
-   else if (IntRule != nullptr)
-   {
-      MFEM_VERIFY(parent.IntRule == IntRule,
-                  "Elasticity component and parent integration rules differ.");
    }
 
+   const IntegrationRule *override_rule = parent.IntRule;
+   if (!parent.fespace && !override_rule) { override_rule = IntRule; }
+   const auto &rule = ElasticityPARule(parent.fespace ? *parent.fespace : fes,
+                                       override_rule);
+   MFEM_VERIFY(!IntRule || IntRule == &rule,
+               "Elasticity component and parent integration rules differ.");
    parent.vdim = dim;
-   parent.ndofs = fes.GetTypicalFE()->GetDof();
-   parent.EnsureSharedPAData(fes);
-
-   MFEM_VERIFY(parent.IntRule != nullptr,
-               "Elasticity component integration rule was not initialized.");
+   parent.EnsureSharedPAData(mesh, rule);
 
    const auto ordering = GetEVectorOrdering(*fespace);
    const auto mode =
       ordering == ElementDofOrdering::NATIVE ? DofToQuad::FULL :
       DofToQuad::LEXICOGRAPHIC_FULL;
-   maps = &fespace->GetTypicalFE()->GetDofToQuad(*parent.IntRule, mode);
+   maps = &fespace->GetTypicalFE()->GetDofToQuad(rule, mode);
 }
 
 void ElasticityComponentIntegrator::AssemblePA(const FiniteElementSpace &fes)
 {
    SetUpAssemblyData(fes);
-   VerifyTensorGradientLimits(fes, *parent.IntRule);
+   VerifyTensorGradientLimits(fes, *parent.q_space_rule);
    q_vec = std::make_unique<QuadratureFunction>(*parent.q_space, 2*parent.vdim);
    q_space_sequence = parent.q_space_sequence;
 }

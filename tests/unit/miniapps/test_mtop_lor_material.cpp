@@ -30,7 +30,8 @@ TEST_CASE("Elasticity LOR rejects high-order quadrature materials",
    ProductCoefficient scaled(1.5, sampled);
 
    LinearElasticitySolver solver(space);
-   if (wrapped || Mpi::Root())
+   const int material_rank = wrapped ? Mpi::WorldSize() - 1 : 0;
+   if (Mpi::WorldRank() == material_rank)
    {
       Coefficient *material = &sampled;
       if (wrapped) { material = &scaled; }

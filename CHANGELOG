@@ -19,6 +19,8 @@ GPU computing
   sizes. Otherwise it uses the generic full-map kernel. On these geometries,
   partial and element assembly require the same one-dimensional quadrature
   points on every axis, in tensor-product order with x varying fastest.
+  CPU and GPU assembly check the tensor geometry and gradient interpolators'
+  per-direction limits; only GPUs impose a thread-block limit per element.
 
 - Fixed possible crashes in HypreParMatrix::AbsMult() and BooleanMult()
   when using GPU-enabled hypre.
@@ -56,6 +58,9 @@ Discretization improvements
   assembly. AssembleDiagonalPA now adds to the output vector, and
   ElasticityComponentIntegrator::AssembleEA honors the add flag and stores
   entries in the (trial, test, element) order expected by EABilinearFormExtension.
+  Reassembling elasticity after a polynomial-order change selects a new default
+  quadrature rule unless an explicit rule was supplied. Components use the
+  assembled vector parent's rule, or their own space's rule when used alone.
 
 - Added framework for mixed systems represented by classes (Par)MixedSystemForm,
   which make construction of such systems easier and offer single-line algebraic
@@ -141,6 +146,8 @@ New and updated examples and miniapps
 -------------------------------------
 - Added LinearElasticitySolver and the mtop_ex_linear_elasticity_solver driver
   in miniapps/mtop for lazy partial-assembly isotropic linear elasticity.
+  Volume and boundary loads on the same attribute add together. Vector delta
+  volume loads are located collectively and applied on the owning element.
 
 - Modified example 5(p) to demonstrate usage of (Par)MixedSystemForm.
 

@@ -257,6 +257,86 @@ TEST_CASE("Elasticity PA diagonal accumulation",
    RequireClose(accumulated, expected);
 }
 
+TEST_CASE("Element assembly invalidates a shared elasticity PA integrator",
+          "[PartialAssembly][ElasticityPA][GPU]")
+{
+   const bool tensor = GENERATE(true, false);
+   CAPTURE(tensor);
+   Mesh mesh = tensor ? MakeMesh(2) :
+               Mesh::MakeCartesian2D(2, 2, Element::TRIANGLE);
+   H1_FECollection collection(2, 2);
+   FiniteElementSpace space(&mesh, &collection, 2);
+   FunctionCoefficient material(MaterialFunction);
+   ElasticityIntegrator shared(material, q_lambda, q_mu);
+   BilinearForm partial(&space), element(&space);
+   partial.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+   element.SetAssemblyLevel(AssemblyLevel::ELEMENT);
+   partial.UseExternalIntegrators();
+   element.UseExternalIntegrators();
+   partial.AddDomainIntegrator(&shared);
+   element.AddDomainIntegrator(&shared);
+   partial.Assemble();
+   shared.SetIntRule(&IntRules.Get(mesh.GetTypicalElementGeometry(), 7));
+   element.Assemble();
+
+   Vector input(space.GetVSize()), actual(input.Size()), expected(input.Size());
+   FillVector(input, 5);
+#ifdef MFEM_USE_EXCEPTIONS
+   const auto stale =
+      Catch::Matchers::Contains("Reassemble the elasticity parent");
+   REQUIRE_THROWS_WITH(partial.Mult(input, actual), stale);
+   REQUIRE_THROWS_WITH(partial.MultTranspose(input, actual), stale);
+   REQUIRE_THROWS_WITH(partial.AssembleDiagonal(actual), stale);
+#endif
+   partial.Assemble();
+   element.Mult(input, expected);
+   partial.Mult(input, actual);
+   RequireClose(actual, expected);
+   partial.MultTranspose(input, actual);
+   RequireClose(actual, expected);
+   element.AssembleDiagonal(expected);
+   partial.AssembleDiagonal(actual);
+   RequireClose(actual, expected);
+}
+
+TEST_CASE("Element assembly invalidates a shared elasticity component basis",
+          "[PartialAssembly][ElasticityPA][GPU]")
+{
+   Mesh mesh = MakeMesh(2);
+   H1_FECollection lobatto(3, 2), uniform(3, 2, BasisType::ClosedUniform);
+   FiniteElementSpace scalar(&mesh, &lobatto), other(&mesh, &uniform);
+   FiniteElementSpace vector_space(&mesh, &lobatto, 2);
+   FunctionCoefficient material(MaterialFunction);
+   ElasticityIntegrator parent(material, q_lambda, q_mu);
+   ElasticityComponentIntegrator component(parent, 0, 1);
+   BilinearForm partial(&scalar), element(&other);
+   partial.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+   element.SetAssemblyLevel(AssemblyLevel::ELEMENT);
+   partial.UseExternalIntegrators();
+   element.UseExternalIntegrators();
+   partial.AddDomainIntegrator(&component);
+   element.AddDomainIntegrator(&component);
+   partial.Assemble();
+   element.Assemble();
+
+   Vector input(scalar.GetVSize());
+   FillVector(input, 5);
+#ifdef MFEM_USE_EXCEPTIONS
+   Vector output(input.Size());
+   const auto stale =
+      Catch::Matchers::Contains("Reassemble the elasticity component");
+   REQUIRE_THROWS_WITH(partial.Mult(input, output), stale);
+   REQUIRE_THROWS_WITH(partial.MultTranspose(input, output), stale);
+#endif
+   partial.Assemble();
+   BilinearForm full(&vector_space);
+   full.AddDomainIntegrator(new ElasticityIntegrator(material, q_lambda, q_mu));
+   full.Assemble();
+   full.Finalize();
+   RequireBlockAction(partial, full, input, vector_space, 0, 1);
+   RequireBlockAction(TransposeOperator(partial), full, input, vector_space, 1, 0);
+}
+
 TEST_CASE("Elasticity PA multi-integrator diagonal",
           "[PartialAssembly][ElasticityPA][GPU]")
 {
@@ -402,20 +482,41 @@ TEST_CASE("Elasticity component inherits updated parent quadrature",
       RequireBlockAction(TransposeOperator(block), full, input, vector_space,
                          1, 0);
    }
+#ifdef MFEM_USE_EXCEPTIONS
+   parent.SetIntRule(&IntRules.Get(Geometry::SQUARE, 3));
+   block.Assemble();
+   Vector element_input(vector_space.GetElementRestriction(
+                           GetEVectorOrdering(vector_space))->Height());
+   Vector element_output(element_input.Size());
+   element_input = 0.0;
+   element_output = 0.0;
+   const auto stale_parent =
+      Catch::Matchers::Contains("Reassemble the elasticity parent");
+   REQUIRE_THROWS_WITH(parent.AddMultPA(element_input, element_output),
+                       stale_parent);
+   REQUIRE_THROWS_WITH(parent.AssembleDiagonalPA(element_output), stale_parent);
+   parent.AssemblePA(vector_space);
+   parent.AddMultPA(element_input, element_output);
+#endif
 }
 
 TEST_CASE("Elasticity component keeps its basis when the parent changes order",
           "[PartialAssembly][ElasticityPA][GPU]")
 {
+   const bool explicit_rule = GENERATE(false, true);
+   CAPTURE(explicit_rule);
    Mesh mesh = MakeMesh(2);
    H1_FECollection quadratic(2, 2), linear(1, 2);
    FiniteElementSpace scalar(&mesh, &quadratic);
    FiniteElementSpace vector_space(&mesh, &quadratic, 2);
    FiniteElementSpace lower_order(&mesh, &linear, 2);
-   const auto &rule = IntRules.Get(Geometry::SQUARE, 5);
-   ConstantCoefficient lambda(2.0), mu(3.0);
+   const auto &trans = *mesh.GetTypicalElementTransformation();
+   const int order = 2 * trans.OrderGrad(lower_order.GetTypicalFE());
+   const auto &rule = IntRules.Get(Geometry::SQUARE, explicit_rule ? 5 : order);
+   ConstantCoefficient lambda(2.0);
+   FunctionCoefficient mu(MaterialFunction);
    ElasticityIntegrator parent(lambda, mu);
-   parent.SetIntRule(&rule);
+   if (explicit_rule) { parent.SetIntRule(&rule); }
    parent.AssemblePA(vector_space);
 
    BilinearForm block(&scalar);
@@ -423,6 +524,7 @@ TEST_CASE("Elasticity component keeps its basis when the parent changes order",
    block.AddDomainIntegrator(new ElasticityComponentIntegrator(parent, 0, 1));
    block.Assemble();
    parent.AssemblePA(lower_order);
+   if (!explicit_rule) { block.Assemble(); }
 
    BilinearForm full(&vector_space);
    auto *reference = new ElasticityIntegrator(lambda, mu);
@@ -435,6 +537,80 @@ TEST_CASE("Elasticity component keeps its basis when the parent changes order",
    RequireBlockAction(block, full, input, vector_space, 0, 1);
    RequireBlockAction(TransposeOperator(block), full, input,
                       vector_space, 1, 0);
+}
+
+TEST_CASE("Standalone elasticity component can change polynomial order",
+          "[PartialAssembly][ElasticityPA][GPU]")
+{
+   const auto level = GENERATE(AssemblyLevel::PARTIAL, AssemblyLevel::ELEMENT);
+   const bool explicit_rule = GENERATE(false, true);
+   CAPTURE(level, explicit_rule);
+   Mesh mesh = MakeMesh(2);
+   H1_FECollection linear(1, 2), quadratic(2, 2);
+   FiniteElementSpace lower(&mesh, &linear), higher(&mesh, &quadratic);
+   FiniteElementSpace vector_space(&mesh, &quadratic, 2);
+   const auto &rule = IntRules.Get(Geometry::SQUARE, 3);
+   ConstantCoefficient lambda(2.0), mu(3.0);
+   ElasticityIntegrator parent(lambda, mu);
+
+   BilinearForm block(&lower);
+   block.SetAssemblyLevel(level);
+   auto *component = new ElasticityComponentIntegrator(parent, 0, 0);
+   if (explicit_rule) { component->SetIntRule(&rule); }
+   block.AddDomainIntegrator(component);
+   block.Assemble();
+   block.Update(&higher);
+   block.Assemble();
+
+   BilinearForm full(&vector_space);
+   auto *reference = new ElasticityIntegrator(lambda, mu);
+   if (explicit_rule) { reference->SetIntRule(&rule); }
+   full.AddDomainIntegrator(reference);
+   full.Assemble();
+   full.Finalize();
+   Vector input(higher.GetVSize());
+   FillVector(input, 5);
+   RequireBlockAction(block, full, input, vector_space, 0, 0);
+   RequireBlockAction(TransposeOperator(block), full, input,
+                      vector_space, 0, 0);
+}
+
+TEST_CASE("Standalone elasticity component can clear and replace its quadrature",
+          "[PartialAssembly][ElasticityPA][GPU]")
+{
+   const auto level = GENERATE(AssemblyLevel::PARTIAL, AssemblyLevel::ELEMENT);
+   Mesh mesh = MakeMesh(2);
+   H1_FECollection collection(2, 2);
+   FiniteElementSpace scalar(&mesh, &collection);
+   FiniteElementSpace vector_space(&mesh, &collection, 2);
+   FunctionCoefficient material(MaterialFunction);
+   ElasticityIntegrator parent(material, q_lambda, q_mu);
+   BilinearForm block(&scalar);
+   block.SetAssemblyLevel(level);
+   auto *component = new ElasticityComponentIntegrator(parent, 0, 0);
+   block.AddDomainIntegrator(component);
+
+   Vector input(scalar.GetVSize());
+   FillVector(input, 5);
+   const IntegrationRule *rules[] =
+   {
+      &IntRules.Get(Geometry::SQUARE, 3), nullptr, &IntRules.Get(Geometry::SQUARE, 7)
+   };
+   for (const auto *rule : rules)
+   {
+      CAPTURE(level, rule ? rule->GetOrder() : -1);
+      component->SetIntRule(rule);
+      block.Assemble();
+      CHECK(parent.GetIntRule() == nullptr);
+
+      BilinearForm full(&vector_space);
+      auto *reference = new ElasticityIntegrator(material, q_lambda, q_mu);
+      reference->SetIntRule(rule);
+      full.AddDomainIntegrator(reference);
+      full.Assemble();
+      full.Finalize();
+      RequireBlockAction(block, full, input, vector_space, 0, 0);
+   }
 }
 
 TEST_CASE("Elasticity component assembly preserves parent PA",
@@ -611,6 +787,51 @@ TEST_CASE("Elasticity PA material refresh", "[PartialAssembly][ElasticityPA][GPU
       parent.AssembleDiagonalPA(diagonal);
       CHECK(diagonal.CheckFinite() == (std::isnan(value) ? diagonal.Size() : 0));
    }
+}
+
+TEST_CASE("Replacing a sampled elasticity material preserves shared samples",
+          "[PartialAssembly][ElasticityPA][GPU]")
+{
+   class MutableElasticityIntegrator : public ElasticityIntegrator
+   {
+   public:
+      using ElasticityIntegrator::ElasticityIntegrator;
+      void SetMu(Coefficient &material) { mu = &material; }
+   };
+
+   Mesh mesh = MakeMesh(2);
+   H1_FECollection collection(2, 2);
+   FiniteElementSpace space(&mesh, &collection, 2);
+   const auto &rule = IntRules.Get(Geometry::SQUARE, 5);
+   QuadratureSpace qs(mesh, rule);
+   QuadratureFunction samples(qs);
+   FunctionCoefficient lambda(MaterialFunction);
+   lambda.Project(samples);
+   Vector original(samples);
+   QuadratureFunctionCoefficient sampled(samples);
+   ConstantCoefficient replacement(3.0);
+
+   BilinearForm pa(&space);
+   pa.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+   auto *integrator = new MutableElasticityIntegrator(sampled, sampled);
+   integrator->SetIntRule(&rule);
+   pa.AddDomainIntegrator(integrator);
+   pa.Assemble();
+   integrator->SetMu(replacement);
+   pa.Assemble();
+   RequireClose(samples, original);
+
+   BilinearForm full(&space);
+   auto *reference = new ElasticityIntegrator(lambda, replacement);
+   reference->SetIntRule(&rule);
+   full.AddDomainIntegrator(reference);
+   full.Assemble();
+   full.Finalize();
+   Vector input(space.GetVSize()), actual(input.Size()), expected(input.Size());
+   FillVector(input, 5);
+   pa.Mult(input, actual);
+   full.Mult(input, expected);
+   RequireClose(actual, expected);
 }
 
 TEST_CASE("Elasticity PA in-place quadrature material updates",
@@ -934,6 +1155,32 @@ TEST_CASE("Elasticity PA oversized hexahedral quadrature on CPU",
 }
 
 #ifdef MFEM_USE_EXCEPTIONS
+TEST_CASE("Elasticity CPU quadrilateral geometry respects the scratch limit",
+          "[PartialAssembly][ElasticityPA]")
+{
+   if (Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK)) { return; }
+   const bool oversized = GENERATE(false, true);
+   const int width = DeviceDofQuadLimits::Get().MAX_Q1D + int(oversized);
+   const auto &rule = IntRules.Get(Geometry::SQUARE, 2*width - 1);
+   REQUIRE(rule.GetNPoints() == width*width);
+   Mesh mesh = Mesh::MakeCartesian2D(1, 1, Element::QUADRILATERAL);
+   H1_FECollection collection(1, 2);
+   FiniteElementSpace space(&mesh, &collection, 2);
+   ConstantCoefficient material(1.0);
+   ElasticityIntegrator parent(material, material);
+   parent.SetIntRule(&rule);
+   if (oversized)
+   {
+      REQUIRE_THROWS_WITH(parent.AssemblePA(space),
+                          Catch::Matchers::Contains("tensor geometry supports at most"));
+      REQUIRE(mesh.GetNodes() == nullptr);
+   }
+   else
+   {
+      REQUIRE_NOTHROW(parent.AssemblePA(space));
+   }
+}
+
 TEST_CASE("Elasticity rejects incompatible tensor quadrature before geometry setup",
           "[PartialAssembly][ElasticityPA][GPU]")
 {
@@ -987,18 +1234,21 @@ TEST_CASE("Elasticity rejects oversized tensor quadrature on GPU",
    ElasticityIntegrator parent(material, q_lambda, q_mu);
    parent.SetIntRule(&rule);
    const auto limit = Catch::Matchers::Contains(
-                         "GPU tensor geometry supports at most");
+                         "tensor geometry supports at most");
    REQUIRE_THROWS_WITH(parent.AssemblePA(vector_fes), limit);
    ElasticityComponentIntegrator component(parent, 0, 1);
    REQUIRE_THROWS_WITH(component.AssemblePA(scalar_fes), limit);
    REQUIRE(mesh.GetNodes() == nullptr);
 }
 
-TEST_CASE("Elasticity rejects oversized tensor gradient bases on GPU",
+TEST_CASE("Elasticity rejects oversized tensor gradient bases",
           "[PartialAssembly][ElasticityPA][GPU]")
 {
-   if (!Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK)) { return; }
    const int dim = GENERATE(2, 3);
+   if (dim == 3 && !Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK))
+   {
+      return;
+   }
    const bool curved = GENERATE(false, true);
    const auto &limits = DeviceDofQuadLimits::Get();
    const int order = dim == 3 ? limits.MAX_INTERP_1D : limits.MAX_D1D;

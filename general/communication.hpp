@@ -22,6 +22,9 @@
 #include "globals.hpp"
 #include <mpi.h>
 #include <cstdint>
+#ifdef MFEM_USE_EXCEPTIONS
+#include <exception>
+#endif
 #include <type_traits>
 
 // can't directly use MPI_CXX_BOOL because Microsoft's MPI implementation
@@ -34,6 +37,30 @@
 
 namespace mfem
 {
+
+namespace internal
+{
+#ifdef MFEM_USE_EXCEPTIONS
+void CheckLocalException(MPI_Comm comm, const char *operation,
+                         const std::exception_ptr &error);
+#endif
+
+template <typename Action>
+void RunLocalWithCollectiveError(MPI_Comm comm, const char *operation,
+                                 Action action)
+{
+#ifdef MFEM_USE_EXCEPTIONS
+   std::exception_ptr error;
+   try { action(); }
+   catch (...) { error = std::current_exception(); }
+   CheckLocalException(comm, operation, error);
+#else
+   MFEM_CONTRACT_VAR(comm);
+   MFEM_CONTRACT_VAR(operation);
+   action();
+#endif
+}
+}
 
 /** @brief A simple singleton class that calls MPI_Init() at construction and
     MPI_Finalize() at destruction. It also provides easy access to

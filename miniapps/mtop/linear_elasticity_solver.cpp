@@ -63,6 +63,87 @@ void SetAuxiliaryAMGOptions(HypreBoomerAMG &amg, ParFiniteElementSpace &space)
    }
 }
 
+void AssembleLocalForm(ParBilinearForm &form, int skip_zeros = 1)
+{
+   internal::RunLocalWithCollectiveError(form.ParFESpace()->GetComm(),
+                                         "Elasticity assembly",
+                                         [&] { form.Assemble(skip_zeros); });
+}
+
+template <typename T>
+void VerifyMatchingKeys(const ParFiniteElementSpace &space, const Array<T> &keys,
+                        const char *description)
+{
+   if (space.GetNRanks() == 1) { return; }
+   const MPI_Comm comm = space.GetComm();
+   int count = keys.Size();
+   MPI_Bcast(&count, 1, MPI_INT, 0, comm);
+   Array<T> root_keys(count);
+   if (count)
+   {
+      if (space.GetMyRank() == 0) { root_keys = keys; }
+      MPI_Bcast(root_keys.GetData(), count, MPITypeMap<T>::mpi_type, 0, comm);
+   }
+   int mismatch = keys != root_keys;
+   MPI_Allreduce(MPI_IN_PLACE, &mismatch, 1, MPI_INT, MPI_MAX, comm);
+   MFEM_VERIFY(!mismatch, description << " must match on all ranks.");
+}
+
+class ElasticityLoadForm : public ParLinearForm
+{
+public:
+   using ParLinearForm::ParLinearForm;
+
+   void AddPointLoads(
+      const std::multimap<int, std::shared_ptr<VectorDeltaCoefficient>> &points)
+   {
+      ParMesh &mesh = *ParFESpace()->GetParMesh();
+      const int dim = mesh.SpaceDimension();
+      DenseMatrix centers(dim, points.size());
+      Array<double> keys;
+      Vector center;
+      bool valid_dimension = true;
+      for (const auto &[attribute, force] : points)
+      {
+         force->GetDeltaCenter(center);
+         keys.Append(attribute);
+         keys.Append(center.Size());
+         for (real_t coordinate : center) { keys.Append(coordinate); }
+         if (center.Size() != dim) { valid_dimension = false; }
+         else { centers.SetCol(domain_delta_integs.Size(), center); }
+         AddDomainIntegrator(new VectorDomainLFIntegrator(*force));
+      }
+      VerifyMatchingKeys(*ParFESpace(), keys, "Point load attributes and centers");
+      MFEM_VERIFY(valid_dimension, "Point load center has the wrong dimension.");
+      if (points.empty()) { return; }
+
+      mesh.FindPoints(centers, domain_delta_integs_elem_id, domain_delta_integs_ip);
+      int index = 0;
+      for (const auto &point : points)
+      {
+         int &element = domain_delta_integs_elem_id[index++];
+         if (element >= 0 && mesh.GetAttribute(element) != point.first)
+         {
+            element = -1;
+         }
+      }
+   }
+};
+
+Array<int> &LoadMarker(std::map<int, Array<int>> &markers,
+                       const Array<int> &attributes, int id)
+{
+   auto [entry, inserted] = markers.try_emplace(id);
+   Array<int> &marker = entry->second;
+   if (inserted)
+   {
+      marker.SetSize(attributes.Size() ? attributes.Max() : 0);
+      marker = 0;
+      if (id <= marker.Size()) { marker[id - 1] = 1; }
+   }
+   return marker;
+}
+
 class ReusableElasticityIntegrator : public ElasticityIntegrator
 {
 public:
@@ -319,7 +400,11 @@ void LinearElasticitySolver::AddVolumeLoad(
 {
    MFEM_VERIFY(coefficient != nullptr, "Volume load coefficient is null.");
    ValidateVectorCoefficient(id, *coefficient);
-   volume_loads_[id] = coefficient;
+   if (auto point = std::dynamic_pointer_cast<VectorDeltaCoefficient>(coefficient))
+   {
+      point_loads_.emplace(id, std::move(point));
+   }
+   else { volume_loads_.emplace(id, std::move(coefficient)); }
 }
 
 void LinearElasticitySolver::AddBoundaryLoad(
@@ -334,13 +419,16 @@ void LinearElasticitySolver::AddBoundaryLoad(
 {
    MFEM_VERIFY(coefficient != nullptr, "Boundary load coefficient is null.");
    ValidateVectorCoefficient(id, *coefficient);
-   boundary_loads_[id] = coefficient;
+   MFEM_VERIFY(!dynamic_cast<VectorDeltaCoefficient *>(coefficient.get()),
+               "Register point loads with AddVolumeLoad.");
+   boundary_loads_.emplace(id, std::move(coefficient));
 }
 
 void LinearElasticitySolver::ClearLoads()
 {
    volume_loads_.clear();
    boundary_loads_.clear();
+   point_loads_.clear();
 }
 
 void LinearElasticitySolver::ClearBoundaryConditions()
@@ -444,15 +532,7 @@ void LinearElasticitySolver::VerifyBoundaryKeys() const
    }
    for (const auto &entry : vector_displacement_bcs_) { keys.Append(entry.first); }
 
-   const MPI_Comm comm = fespace_.GetComm();
-   int count = keys.Size();
-   MPI_Bcast(&count, 1, MPI_INT, 0, comm);
-   Array<int> root_keys(count);
-   if (fespace_.GetMyRank() == 0) { root_keys = keys; }
-   MPI_Bcast(root_keys.GetData(), count, MPI_INT, 0, comm);
-   int mismatch = keys != root_keys;
-   MPI_Allreduce(MPI_IN_PLACE, &mismatch, 1, MPI_INT, MPI_MAX, comm);
-   MFEM_VERIFY(!mismatch, "Elasticity boundary keys must match on all ranks.");
+   VerifyMatchingKeys(fespace_, keys, "Elasticity boundary keys");
 }
 
 void LinearElasticitySolver::BuildEssentialTrueDofs() const
@@ -556,7 +636,7 @@ void LinearElasticitySolver::BuildLORDiagonalAMG() const
       {
          lor_forms_[component]->Update();
       }
-      lor_forms_[component]->Assemble();
+      AssembleLocalForm(*lor_forms_[component]);
 
       Array<int> marker, block_ess_tdofs;
       BuildComponentBoundaryMarker(component, marker);
@@ -623,7 +703,7 @@ void LinearElasticitySolver::BuildAMG() const
 
    amg_form_.reset(new ParBilinearForm(amg_fespace_.get()));
    amg_form_->AddDomainIntegrator(new ElasticityIntegrator(*lambda_, *mu_));
-   amg_form_->Assemble();
+   AssembleLocalForm(*amg_form_);
    amg_form_->Finalize();
    amg_matrix_.reset(amg_form_->ParallelAssemble());
    amg_matrix_->EliminateBC(auxiliary_ess_tdofs,
@@ -669,7 +749,7 @@ void LinearElasticitySolver::BuildLORMonolithicAMG() const
                            (*lor_monolithic_form_->GetDBFI())[0]);
       integrator->SetCoefficients(*lambda_, *mu_);
    }
-   lor_monolithic_form_->Assemble(0);
+   AssembleLocalForm(*lor_monolithic_form_, 0);
    lor_monolithic_form_->Finalize(0);
    lor_monolithic_matrix_.reset(lor_monolithic_form_->ParallelAssemble());
    lor_monolithic_matrix_->EliminateBC(
@@ -828,13 +908,15 @@ void LinearElasticitySolver::Assemble() const
    int global_updates[num_flags];
    MPI_Allreduce(local_updates, global_updates, num_flags, MPI_INT, MPI_MAX,
                  fespace_.GetComm());
+   needs_assembly_ = global_updates[0] != 0;
+   needs_preconditioner_assembly_ = global_updates[1] != 0;
    MFEM_VERIFY(!global_updates[4],
                "LOR/AMG cannot use QuadratureFunctionCoefficient for lambda or "
                "mu. Use Jacobi or supply materials evaluable on the refined mesh.");
    has_prescribed_displacement_ = global_updates[3] != 0;
-   if (!global_updates[0] && !global_updates[1]) { return; }
+   if (!NeedsAssembly()) { return; }
 
-   if (global_updates[0])
+   if (needs_assembly_)
    {
       BuildEssentialTrueDofs();
       ResetAssembly(global_updates[2] != 0);
@@ -844,7 +926,7 @@ void LinearElasticitySolver::Assemble() const
       form_.reset(new ParBilinearForm(&fespace_));
       form_->SetAssemblyLevel(AssemblyLevel::PARTIAL);
       form_->AddDomainIntegrator(new ElasticityIntegrator(*lambda_, *mu_));
-      form_->Assemble();
+      AssembleLocalForm(*form_);
       system_operator_.SetType(Operator::ANY_TYPE);
       form_->FormSystemMatrix(ess_tdofs_, system_operator_);
       assembly_timer.Stop();
@@ -919,11 +1001,10 @@ void LinearElasticitySolver::SolveForward(const Vector &rhs,
    solution.SetSize(Height());
    solution.UseDevice(true);
    if (!use_initial_guess) { solution = 0.0; }
-   if (use_initial_guess || has_prescribed_displacement_)
-   {
-      SetBoundaryValues(solution);
-   }
-   RunCG(solution, use_initial_guess, "forward");
+   const bool use_constrained_guess =
+      use_initial_guess || has_prescribed_displacement_;
+   if (use_constrained_guess) { SetBoundaryValues(solution); }
+   RunCG(solution, use_constrained_guess, "forward");
    SetBoundaryValues(solution);
 }
 
@@ -943,6 +1024,7 @@ void LinearElasticitySolver::MultTransposeAssembled(
    solve_rhs_ = rhs;
    ZeroConstrainedDofs(solve_rhs_);
    solution.SetSize(Width());
+   if (iterative_mode) { ZeroConstrainedDofs(solution); }
    RunCG(solution, iterative_mode, "adjoint");
    ZeroConstrainedDofs(solution);
 }
@@ -965,28 +1047,22 @@ void LinearElasticitySolver::Solve(ParGridFunction &solution) const
    MFEM_VERIFY(solution.ParFESpace() == &fespace_,
                "Solution must use the solver finite element space.");
 
-   ParLinearForm loads(&fespace_);
-   std::unique_ptr<PWVectorCoefficient> volume;
-   std::unique_ptr<PWVectorCoefficient> boundary;
-   if (!volume_loads_.empty())
+   const ParMesh &mesh = *fespace_.GetParMesh();
+   std::map<int, Array<int>> domain_markers, boundary_markers;
+   ElasticityLoadForm loads(&fespace_);
+   for (const auto &[id, coefficient] : volume_loads_)
    {
-      volume.reset(new PWVectorCoefficient(fespace_.GetVDim()));
-      for (const auto &entry : volume_loads_)
-      {
-         volume->UpdateCoefficient(entry.first, *entry.second);
-      }
-      loads.AddDomainIntegrator(new VectorDomainLFIntegrator(*volume));
+      loads.AddDomainIntegrator(new VectorDomainLFIntegrator(*coefficient),
+                                LoadMarker(domain_markers, mesh.attributes, id));
    }
-   if (!boundary_loads_.empty())
+   for (const auto &[id, coefficient] : boundary_loads_)
    {
-      boundary.reset(new PWVectorCoefficient(fespace_.GetVDim()));
-      for (const auto &entry : boundary_loads_)
-      {
-         boundary->UpdateCoefficient(entry.first, *entry.second);
-      }
-      loads.AddBoundaryIntegrator(new VectorBoundaryLFIntegrator(*boundary));
+      loads.AddBoundaryIntegrator(new VectorBoundaryLFIntegrator(*coefficient),
+                                  LoadMarker(boundary_markers, mesh.bdr_attributes, id));
    }
-   loads.Assemble();
+   loads.AddPointLoads(point_loads_);
+   internal::RunLocalWithCollectiveError(fespace_.GetComm(), "Elasticity assembly",
+                                         [&] { loads.Assemble(); });
    Vector true_rhs(fespace_.GetTrueVSize());
    loads.ParallelAssemble(true_rhs);
    Vector candidate(previous_solution_);

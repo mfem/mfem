@@ -104,7 +104,10 @@ public:
    void AddDisplacementBC(int id,
                           std::shared_ptr<VectorCoefficient> coefficient);
 
-   /// Add a vector-valued volume load on a domain attribute.
+   /** @brief Add a volume load on a domain attribute; loads accumulate.
+       For a VectorDeltaCoefficient, all ranks must register matching attributes
+       and centers (in the same order within each attribute). Only the element
+       selected by ParMesh::FindPoints contributes, if its attribute is @a id. */
    void AddVolumeLoad(int id, VectorCoefficient &coefficient,
                       bool transfer_ownership = false);
 
@@ -112,7 +115,7 @@ public:
    void AddVolumeLoad(int id,
                       std::shared_ptr<VectorCoefficient> coefficient);
 
-   /// Add a vector-valued traction on a boundary attribute.
+   /// Add a vector-valued traction on a boundary attribute; loads accumulate.
    void AddBoundaryLoad(int id, VectorCoefficient &coefficient,
                         bool transfer_ownership = false);
 
@@ -320,8 +323,9 @@ private:
    std::map<std::pair<int, int>, std::shared_ptr<Coefficient> >
    displacement_bcs_;
    std::map<int, std::shared_ptr<VectorCoefficient> > vector_displacement_bcs_;
-   std::map<int, std::shared_ptr<VectorCoefficient> > volume_loads_;
-   std::map<int, std::shared_ptr<VectorCoefficient> > boundary_loads_;
+   std::multimap<int, std::shared_ptr<VectorCoefficient> > volume_loads_;
+   std::multimap<int, std::shared_ptr<VectorCoefficient> > boundary_loads_;
+   std::multimap<int, std::shared_ptr<VectorDeltaCoefficient> > point_loads_;
 
    mutable bool needs_assembly_ = true;
    mutable bool needs_preconditioner_assembly_ = true;

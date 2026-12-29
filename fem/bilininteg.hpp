@@ -3919,7 +3919,9 @@ public:
     per element. Tensor gradient interpolation also limits the number of basis
     functions per direction to DeviceDofQuadLimits::MAX_D1D on quadrilaterals
     and DeviceDofQuadLimits::MAX_INTERP_1D on hexahedra. The native partial
-    assembly kernels do not support CEED backends. */
+    assembly kernels do not support CEED backends. If an integrator is shared
+    between partial and element assembly, reassemble the partial form after
+    assembling the element form before applying the partial form again. */
 class ElasticityIntegrator : public BilinearFormIntegrator
 {
    friend class ElasticityComponentIntegrator;
@@ -3957,9 +3959,9 @@ private:
    std::unique_ptr<QuadratureFunction> q_vec;
 
    /// Reuse the geometry and refresh the weighted materials on every assembly.
-   void EnsureSharedPAData(const FiniteElementSpace &fes);
+   void EnsureSharedPAData(Mesh &mesh, const IntegrationRule &rule);
 
-   void SetUpAssemblyData(const FiniteElementSpace &fes);
+   const DofToQuad &SetUpAssemblyData(const FiniteElementSpace &fes);
    static void InitKernels();
 
 public:
@@ -4049,8 +4051,8 @@ public:
 /// @brief Integrator that computes the PA action of one of the blocks in an
 /// ElasticityIntegrator, considering the elasticity operator as a dim x dim
 /// block operator.
-/// After the parent replaces its quadrature space, reassemble this integrator
-/// before applying it in partial assembly.
+/// Reassemble this integrator before applying it in partial assembly if it has
+/// been used for element assembly or its parent has replaced its quadrature space.
 class ElasticityComponentIntegrator : public BilinearFormIntegrator
 {
    ElasticityIntegrator &parent;
