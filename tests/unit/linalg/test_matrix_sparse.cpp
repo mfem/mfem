@@ -427,6 +427,7 @@ TEST_CASE("SparseMatrix batch EliminateRowCol asymmetric", "[SparseMatrix]")
    constexpr int n = 16;
    auto make_matrix = [](bool finalize)
    {
+      constexpr int n = 16;
       SparseMatrix *a = new SparseMatrix(n, n);
       for (int i = 0; i < n; i++)
       {
