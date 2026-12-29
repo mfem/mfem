@@ -44,12 +44,32 @@ bool HasIsotropicTensorPoints(const IntegrationRule &rule, int dim)
    return true;
 }
 
+void VerifyTensorGradientLimits(const FiniteElementSpace &fes,
+                                const IntegrationRule &rule)
+{
+   if (!Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK) ||
+       !UsesTensorBasis(fes)) { return; }
+
+   const auto &maps = fes.GetTypicalFE()->GetDofToQuad(rule, DofToQuad::TENSOR);
+   const auto &limits = DeviceDofQuadLimits::Get();
+   const int dim = fes.GetMesh()->Dimension();
+   const int max_d1d = dim == 3 ? limits.MAX_INTERP_1D : limits.MAX_D1D;
+   const int max_q1d = dim == 3 ? limits.MAX_INTERP_1D : limits.MAX_Q1D;
+   MFEM_VERIFY(maps.ndof <= max_d1d && maps.nqpt <= max_q1d,
+               "Elasticity GPU tensor gradient in " << dim
+               << "D requires D1D <= " << max_d1d << " and Q1D <= " << max_q1d
+               << "; got D1D=" << maps.ndof << ", Q1D=" << maps.nqpt << '.');
+}
+
 void VerifyElasticityPASpace(const FiniteElementSpace &fes,
                              const int expected_vdim)
 {
    Mesh &mesh = *fes.GetMesh();
    const int dim = mesh.Dimension();
 
+   MFEM_VERIFY(!Device::Allows(Backend::CEED_MASK),
+               "Elasticity PA/EA does not support CEED backends: "
+               "the native kernels require element restriction.");
    MFEM_VERIFY(dim == 2 || dim == 3,
                "Elasticity PA is implemented only in dimensions 2 and 3.");
    MFEM_VERIFY(dim == mesh.SpaceDimension(),
@@ -124,6 +144,10 @@ void ElasticityIntegrator::EnsureSharedPAData(const FiniteElementSpace &fes)
 
    if (pa_geom_sequence != mesh.GetNodesSequence())
    {
+      if (const auto *nodes = mesh.GetNodalFESpace())
+      {
+         VerifyTensorGradientLimits(*nodes, *IntRule);
+      }
       const int flags = GeometricFactors::JACOBIANS | GeometricFactors::DETERMINANTS;
       const auto *geom = mesh.GetGeometricFactors(*IntRule, flags);
       internal::ElasticitySetupPAGeometry(vdim, *geom, pa_data);
@@ -182,6 +206,7 @@ void ElasticityIntegrator::AssemblePA(const FiniteElementSpace &fes)
    }
    if (!use_tensor_pa)
    {
+      VerifyTensorGradientLimits(fes, *IntRule);
       MFEM_VERIFY(2LL*vdim*vdim*q_space->GetSize() <=
                   std::numeric_limits<int>::max(),
                   "The generic elasticity PA workspace exceeds the maximum Vector size.");
@@ -212,7 +237,8 @@ void ElasticityIntegrator::AddMultTransposePA(const Vector &x, Vector &y) const
    AddMultPA(x, y); // Operator is symmetric
 }
 
-void ElasticityComponentIntegrator::AssemblePA(const FiniteElementSpace &fes)
+void ElasticityComponentIntegrator::SetUpAssemblyData(
+   const FiniteElementSpace &fes)
 {
    Mesh &mesh = *fes.GetMesh();
    const int dim = mesh.Dimension();
@@ -255,7 +281,13 @@ void ElasticityComponentIntegrator::AssemblePA(const FiniteElementSpace &fes)
       ordering == ElementDofOrdering::NATIVE ? DofToQuad::FULL :
       DofToQuad::LEXICOGRAPHIC_FULL;
    maps = &fespace->GetTypicalFE()->GetDofToQuad(*parent.IntRule, mode);
-   q_vec = std::make_unique<QuadratureFunction>(*parent.q_space, 2*dim);
+}
+
+void ElasticityComponentIntegrator::AssemblePA(const FiniteElementSpace &fes)
+{
+   SetUpAssemblyData(fes);
+   VerifyTensorGradientLimits(fes, *parent.IntRule);
+   q_vec = std::make_unique<QuadratureFunction>(*parent.q_space, 2*parent.vdim);
    q_space_sequence = parent.q_space_sequence;
 }
 
@@ -265,7 +297,7 @@ void ElasticityComponentIntegrator::ApplyPA(int row, int col, const Vector &x,
    MFEM_VERIFY(q_space_sequence == parent.q_space_sequence,
                "Reassemble the elasticity component for the parent's "
                "current quadrature space before applying it.");
-   ApplyPAKernels::Run(parent.vdim, row, col, parent.ndofs, *fespace, *maps,
+   ApplyPAKernels::Run(parent.vdim, row, col, maps->ndof, *fespace, *maps,
                        parent.pa_data, x, *q_vec, y);
 }
 

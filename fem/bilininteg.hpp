@@ -3916,7 +3916,10 @@ public:
     require quadrature rules within the geometry interpolator's limits:
     DeviceDofQuadLimits::MAX_Q1D points per direction on quadrilaterals,
     DeviceDofQuadLimits::MAX_INTERP_1D on hexahedra, and at most 1024 points
-    per element. */
+    per element. Tensor gradient interpolation also limits the number of basis
+    functions per direction to DeviceDofQuadLimits::MAX_D1D on quadrilaterals
+    and DeviceDofQuadLimits::MAX_INTERP_1D on hexahedra. The native partial
+    assembly kernels do not support CEED backends. */
 class ElasticityIntegrator : public BilinearFormIntegrator
 {
    friend class ElasticityComponentIntegrator;
@@ -3957,6 +3960,7 @@ private:
    void EnsureSharedPAData(const FiniteElementSpace &fes);
 
    void SetUpAssemblyData(const FiniteElementSpace &fes);
+   static void InitKernels();
 
 public:
    /// Tensor PA apply arguments: ne, maps, pa_data, x, y
@@ -3982,14 +3986,14 @@ public:
    ElasticityIntegrator(Coefficient &l, Coefficient &m)
    {
       lambda = &l; mu = &m;
-      static Kernels kernels;
+      InitKernels();
    }
    /** With this constructor $\lambda = q_l m$ and $\mu = q_m m$
        if $dim q_l + 2 q_m = 0$ then $tr(\sigma) = 0$. */
    ElasticityIntegrator(Coefficient &m, real_t q_l, real_t q_m)
    {
       lambda = nullptr; mu = &m; q_lambda = q_l; q_mu = q_m;
-      static Kernels kernels;
+      InitKernels();
    }
 
    void AssembleElementMatrix(const FiniteElement &el,
@@ -4060,6 +4064,7 @@ class ElasticityComponentIntegrator : public BilinearFormIntegrator
    std::unique_ptr<QuadratureFunction> q_vec;
    long q_space_sequence = -1;
 
+   void SetUpAssemblyData(const FiniteElementSpace &fes);
    void ApplyPA(int row, int col, const Vector &x, Vector &y) const;
 
 public:

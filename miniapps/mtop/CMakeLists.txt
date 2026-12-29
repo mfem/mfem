@@ -50,6 +50,11 @@ if(MFEM_USE_MPI AND MFEM_USE_DOUBLE)
 			$<TARGET_FILE:mtop_ex_linear_elasticity_solver>
 			-m ${CMAKE_CURRENT_SOURCE_DIR}/sq_2D_9_quad.mesh -rp 0 -no-pv
 			${MPIEXEC_POSTFLAGS})
+		add_test(NAME mtop_linear_elasticity_solver_fully_constrained_np1
+			COMMAND ${MPIEXEC} ${MPIEXEC_NUMPROC_FLAG} 1 ${MPIEXEC_PREFLAGS}
+			$<TARGET_FILE:mtop_ex_linear_elasticity_solver>
+			-m ${PROJECT_SOURCE_DIR}/data/ref-square.mesh -o 1 -rs 0 -rp 0 -no-pv
+			${MPIEXEC_POSTFLAGS})
 		add_test(NAME mtop_linear_elasticity_solver_3d_np${MFEM_MPI_NP}
 			COMMAND ${MPIEXEC} ${MPIEXEC_NUMPROC_FLAG} ${MFEM_MPI_NP}
 			${MPIEXEC_PREFLAGS}

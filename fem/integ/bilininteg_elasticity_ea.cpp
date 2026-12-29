@@ -28,9 +28,9 @@ void ElasticityComponentIntegrator::AssembleEA(const FiniteElementSpace &fes,
                                                Vector &emat,
                                                const bool add)
 {
-   AssemblePA(fes);
+   SetUpAssemblyData(fes);
    if (fes.GetNE() == 0) { return; }
-   internal::ElasticityAssembleEA(parent.vdim, i_block, j_block, parent.ndofs,
+   internal::ElasticityAssembleEA(parent.vdim, i_block, j_block, maps->ndof,
                                   *parent.IntRule, *maps, parent.pa_data, emat, add);
 }
 

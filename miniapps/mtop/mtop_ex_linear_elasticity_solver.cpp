@@ -334,9 +334,9 @@ int main(int argc, char *argv[])
    const real_t taylor_floor = real_t(1.0e2) * eps *
                                std::max(std::abs(functional),
                                         initial_second_remainder);
-   const bool taylor_passed =
-      final_second_remainder < std::max(real_t(2.0e-5)*initial_second_remainder,
-                                        taylor_floor);
+   const real_t taylor_tol = std::max(real_t(2.0e-5)*initial_second_remainder,
+                                      taylor_floor);
+   const bool taylor_passed = final_second_remainder <= taylor_tol;
    if (Mpi::Root())
    {
       std::cout << std::defaultfloat << std::setprecision(6);

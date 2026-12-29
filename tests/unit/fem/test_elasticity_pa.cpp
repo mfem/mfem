@@ -13,6 +13,7 @@
 #include "fem/integ/bilininteg_elasticity_kernels.hpp"
 #include "unit_tests.hpp"
 #include <limits>
+#include <string>
 
 using namespace mfem;
 
@@ -401,6 +402,39 @@ TEST_CASE("Elasticity component inherits updated parent quadrature",
       RequireBlockAction(TransposeOperator(block), full, input, vector_space,
                          1, 0);
    }
+}
+
+TEST_CASE("Elasticity component keeps its basis when the parent changes order",
+          "[PartialAssembly][ElasticityPA][GPU]")
+{
+   Mesh mesh = MakeMesh(2);
+   H1_FECollection quadratic(2, 2), linear(1, 2);
+   FiniteElementSpace scalar(&mesh, &quadratic);
+   FiniteElementSpace vector_space(&mesh, &quadratic, 2);
+   FiniteElementSpace lower_order(&mesh, &linear, 2);
+   const auto &rule = IntRules.Get(Geometry::SQUARE, 5);
+   ConstantCoefficient lambda(2.0), mu(3.0);
+   ElasticityIntegrator parent(lambda, mu);
+   parent.SetIntRule(&rule);
+   parent.AssemblePA(vector_space);
+
+   BilinearForm block(&scalar);
+   block.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+   block.AddDomainIntegrator(new ElasticityComponentIntegrator(parent, 0, 1));
+   block.Assemble();
+   parent.AssemblePA(lower_order);
+
+   BilinearForm full(&vector_space);
+   auto *reference = new ElasticityIntegrator(lambda, mu);
+   reference->SetIntRule(&rule);
+   full.AddDomainIntegrator(reference);
+   full.Assemble();
+   full.Finalize();
+   Vector input(scalar.GetVSize());
+   FillVector(input, 5);
+   RequireBlockAction(block, full, input, vector_space, 0, 1);
+   RequireBlockAction(TransposeOperator(block), full, input,
+                      vector_space, 1, 0);
 }
 
 TEST_CASE("Elasticity component assembly preserves parent PA",
@@ -958,6 +992,33 @@ TEST_CASE("Elasticity rejects oversized tensor quadrature on GPU",
    ElasticityComponentIntegrator component(parent, 0, 1);
    REQUIRE_THROWS_WITH(component.AssemblePA(scalar_fes), limit);
    REQUIRE(mesh.GetNodes() == nullptr);
+}
+
+TEST_CASE("Elasticity rejects oversized tensor gradient bases on GPU",
+          "[PartialAssembly][ElasticityPA][GPU]")
+{
+   if (!Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK)) { return; }
+   const int dim = GENERATE(2, 3);
+   const bool curved = GENERATE(false, true);
+   const auto &limits = DeviceDofQuadLimits::Get();
+   const int order = dim == 3 ? limits.MAX_INTERP_1D : limits.MAX_D1D;
+   const int q1d = dim == 3 ? 8 : 2;
+   Mesh mesh = dim == 3 ? Mesh::MakeCartesian3D(1, 1, 1, Element::HEXAHEDRON) :
+               Mesh::MakeCartesian2D(1, 1, Element::QUADRILATERAL);
+   if (curved) { mesh.SetCurvature(order); }
+   H1_FECollection fec(curved ? 1 : order, dim);
+   FiniteElementSpace vector_fes(&mesh, &fec, dim), scalar_fes(&mesh, &fec);
+   const auto &rule = IntRules.Get(mesh.GetTypicalElementGeometry(), 2*q1d - 1);
+   ConstantCoefficient material(1.0);
+   ElasticityIntegrator parent(material, material);
+   parent.SetIntRule(&rule);
+   ElasticityComponentIntegrator component(parent, 0, 1);
+   CAPTURE(dim, curved, order, q1d);
+   const std::string extents = "got D1D=" + std::to_string(order + 1) +
+                               ", Q1D=" + std::to_string(q1d);
+   const auto limit = Catch::Matchers::Contains(extents);
+   REQUIRE_THROWS_WITH(parent.AssemblePA(vector_fes), limit);
+   REQUIRE_THROWS_WITH(component.AssemblePA(scalar_fes), limit);
 }
 #endif
 

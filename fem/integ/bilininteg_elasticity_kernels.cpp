@@ -153,6 +153,11 @@ ElasticityIntegrator::ApplyPAKernels::Fallback(int dim, int, int)
    return nullptr;
 }
 
+void ElasticityIntegrator::InitKernels()
+{
+   static Kernels kernels;
+}
+
 ElasticityIntegrator::Kernels::Kernels()
 {
    // 2D: Q = P+1, P+2, P+3
