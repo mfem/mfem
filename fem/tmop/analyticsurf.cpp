@@ -39,14 +39,14 @@ const AnalyticSurface *AnalyticCompositeSurface::GetSurface(int dof_id) const
 }
 
 void AnalyticCompositeSurface::AssembleMapJacobian(const Vector &t,
-                                                   int dim) const
+                                                   int dim, Vector &jac) const
 {
    const int ndof = dof_to_surface.Size();
    MFEM_VERIFY(t.Size() == dim * ndof, "invalid parametric state size");
-   map_jac.SetSize(dim * dim * ndof, Device::GetMemoryType());
-   map_jac.UseDevice(true);
-   real_t *J = map_jac.HostWrite();
-   std::fill(J, J + map_jac.Size(), 0.0);
+   jac.SetSize(dim * dim * ndof, Device::GetMemoryType());
+   jac.UseDevice(true);
+   real_t *J = jac.HostWrite();
+   std::fill(J, J + jac.Size(), 0.0);
 
    const real_t *T = t.HostRead();
    for (int i = 0; i < ndof; i++)
@@ -154,7 +154,7 @@ void AnalyticCompositeSurface::PushForwardTangent(const Vector &t,
 
    const int ndof = dof_to_surface.Size();
    const int dim = t.Size() / ndof;
-   AssembleMapJacobian(t, dim);
+   AssembleMapJacobian(t, dim, map_jac);
 
    ApplyMapJacobian(dt, dx, dim);
 }
@@ -194,11 +194,11 @@ void AnalyticCompositeSurface::PullBackDual(const Vector &t,
 
    const int ndof = dof_to_surface.Size();
    const int dim = t.Size() / ndof;
-   AssembleMapJacobian(t, dim);
+   AssembleMapJacobian(t, dim, map_jac_work);
 
    rt.SetSize(t.Size(), Device::GetMemoryType());
    rt.UseDevice(true);
-   const real_t *J = map_jac.Read();
+   const real_t *J = map_jac_work.Read();
    const real_t *RX = rx.Read();
    real_t *RT = rt.Write();
 
@@ -223,7 +223,7 @@ void AnalyticCompositeSurface::CacheEvalPoint(const Vector &t) const
                "invalid parametric state size");
 
    const int dim = t.Size() / dof_to_surface.Size();
-   AssembleMapJacobian(t, dim);
+   AssembleMapJacobian(t, dim, map_jac);
    AssembleMapHessian(t, dim);
    map_dim = dim;
    ParametricStateTransformation::CacheEvalPoint(t);
@@ -251,7 +251,7 @@ void AnalyticCompositeSurface::PullBackHessianAction(
 
    const int ndof = dof_to_surface.Size();
    const int dim = t.Size() / ndof;
-   AssembleMapJacobian(t, dim);
+   AssembleMapJacobian(t, dim, map_jac);
    AssembleMapHessian(t, dim);
 
    ApplyMapHessianAction(rx, dt, hx_dx, rt, dim);

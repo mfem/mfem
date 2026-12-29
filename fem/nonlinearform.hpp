@@ -27,6 +27,8 @@ namespace mfem
 /// applied after true-dof prolongation and before element restriction.
 /// Here @a t and @a x denote parametric and physical states, @a dt and @a dx
 /// their tangent vectors, and @a rt and @a rx their dual vectors.
+/// Implementations own the cache of state-dependent data used by the
+/// @c *AtEvalPoint methods.
 class ParametricStateTransformation
 {
 protected:
@@ -46,8 +48,10 @@ public:
    virtual void PullBackDual(const Vector &t, const Vector &rx,
                              Vector &rt) const = 0;
 
-   /// Cache @a t as the state at which repeated transformation actions are
-   /// evaluated.
+   /// Cache @a t and data needed by repeated transformation actions.
+   /// The default implementation only records the state pointer. Derived
+   /// implementations must cache and maintain any state-dependent data used by
+   /// subsequent @c *AtEvalPoint calls, and overrides must call this method.
    virtual void CacheEvalPoint(const Vector &t) const
    { eval_point = &t; }
 
@@ -77,9 +81,10 @@ public:
                                       Vector &rt) const = 0;
 
    /// Apply the pulled-back Hessian at the cached evaluation point.
-   virtual void PullBackHessianActionAtEvalPoint(
-      const Vector &rx, const Vector &dt, const Vector &hx_dx,
-      Vector &rt) const
+   virtual void PullBackHessianActionAtEvalPoint(const Vector &rx,
+                                                 const Vector &dt,
+                                                 const Vector &hx_dx,
+                                                 Vector &rt) const
    {
       MFEM_VERIFY(eval_point, "evaluation point is not set");
       PullBackHessianAction(*eval_point, rx, dt, hx_dx, rt);
