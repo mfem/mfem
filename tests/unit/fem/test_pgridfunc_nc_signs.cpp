@@ -35,12 +35,15 @@ enum class MeshType { CONFORMING, NONCONFORMING, REFINED };
 
 // With interior_bdr, every interior face is also a boundary element. REFINED
 // refines all elements, then one element on the even processors, so the
-// processors share conforming faces and hanging faces.
+// processors share conforming faces and hanging faces. The elements have
+// attribute 1 on the even processors and 2 on the others.
 std::unique_ptr<ParMesh> MakeMesh(MeshType type, bool interior_bdr)
 {
    const int num_procs = Mpi::WorldSize();
    Mesh mesh = Mesh::MakeCartesian3D(num_procs, 1, 1, Element::HEXAHEDRON,
                                      1.0, 1.0, 1.0, false);
+   for (int i = 0; i < num_procs; i++) { mesh.SetAttribute(i, 1 + i % 2); }
+   mesh.SetAttributes();
    if (interior_bdr)
    {
       const int attr = mesh.bdr_attributes.Max() + 1;
@@ -220,6 +223,35 @@ TEST_CASE("ComputeFlux with DOF signs", "[Parallel][NCMesh]")
    VectorFunctionCoefficient curl(3, LinearFieldCurl);
    exact.ProjectCoefficient(curl);
    REQUIRE(MaxDiff(flux, exact) == MFEM_Approx(0.0, tol, tol));
+}
+
+// The submesh has the elements of the even processors, so the odd processors
+// get the DOFs of their shared faces from the others.
+TEST_CASE("ParSubMesh Transfer with DOF signs", "[Parallel][NCMesh]")
+{
+   const auto type = GENERATE(MeshType::CONFORMING, MeshType::NONCONFORMING,
+                              MeshType::REFINED);
+   const bool nd = GENERATE(true, false);
+   CAPTURE(int(type), nd, Mpi::WorldSize());
+
+   auto pmesh = MakeMesh(type, false);
+   Array<int> attr({1});
+   auto submesh = ParSubMesh::CreateFromDomain(*pmesh, attr);
+
+   std::unique_ptr<FiniteElementCollection> fec;
+   if (nd) { fec.reset(new ND_FECollection(2, 3)); }
+   else { fec.reset(new RT_FECollection(1, 3)); }
+   ParFiniteElementSpace fes(pmesh.get(), fec.get());
+   ParFiniteElementSpace sub_fes(&submesh, fec.get());
+   VectorFunctionCoefficient coeff(3, LinearField);
+
+   // The transfer must not change the values, inside or outside the submesh.
+   ParGridFunction gf(&fes), exact(&fes), sub_gf(&sub_fes);
+   exact.ProjectCoefficient(coeff);
+   gf = exact;
+   sub_gf.ProjectCoefficient(coeff);
+   ParSubMesh::Transfer(sub_gf, gf);
+   REQUIRE(MaxDiff(gf, exact) == MFEM_Approx(0.0, tol, tol));
 }
 
 TEST_CASE("Save and SaveAsOne with DOF signs", "[Parallel][NCMesh]")
