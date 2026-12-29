@@ -21,17 +21,6 @@ using namespace mfem;
 namespace bounds_test
 {
 
-// Linear interpolation of the values v at the (sorted) points cp, at x.
-static real_t PLInterp(const Vector &cp, const Vector &v, real_t x)
-{
-   const int n = cp.Size();
-   const real_t *b = cp.GetData();
-   int k = int(std::upper_bound(b, b + n, x) - b) - 1;
-   k = std::max(0, std::min(k, n - 2));
-   const real_t t = (x - cp(k)) / (cp(k+1) - cp(k));
-   return (1.0 - t) * v(k) + t * v(k+1);
-}
-
 // q(x) = sum_i c_i B_i(x) + s with the quadratic Bernstein polynomials B_i.
 // Its minimum on [0,1] is negative for s < 0.026835, and it is attained in the
 // interior of the element (see https://github.com/mfem/mfem/issues/5834).
@@ -71,18 +60,24 @@ TEST_CASE("PLBound bounds of 1D bases", "[PLBound]")
       const DenseMatrix upper = plb.GetUpperBoundMatrix(1);
       Poly_1D::Basis &basis = poly1d.GetBasis(nb - 1, b_type);
 
-      Vector shape(nb), lcol(ncp), ucol(ncp);
+      Vector shape(nb);
+      int j = 0;
       real_t max_lower_violation = 0.0, max_upper_violation = 0.0;
       for (int k = 0; k <= nsamples; k++)
       {
          const real_t x = real_t(k) / nsamples;
+
+         // Samples are ordered, so the interval only moves forward.
+         while (j < ncp - 2 && cp(j+1) <= x) { ++j; }
+         const real_t t = (x - cp(j)) / (cp(j+1) - cp(j));
+
          basis.Eval(x, shape);
          for (int i = 0; i < nb; i++)
          {
-            lower.GetColumn(i, lcol);
-            upper.GetColumn(i, ucol);
-            const real_t lv = PLInterp(cp, lcol, x) - shape(i);
-            const real_t uv = shape(i) - PLInterp(cp, ucol, x);
+            const real_t lo = (1.0 - t) * lower(j, i) + t * lower(j+1, i);
+            const real_t hi = (1.0 - t) * upper(j, i) + t * upper(j+1, i);
+            const real_t lv = lo - shape(i);
+            const real_t uv = shape(i) - hi;
             max_lower_violation = std::max(max_lower_violation, lv);
             max_upper_violation = std::max(max_upper_violation, uv);
          }
