@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -159,8 +159,8 @@ void TMOP_AssembleDiagPA_2D(const int NE,
    });
 }
 
-MFEM_TMOP_MDQ_REGISTER(TMOPAssembleDiag2D, TMOP_AssembleDiagPA_2D);
-MFEM_TMOP_MDQ_SPECIALIZE(TMOPAssembleDiag2D);
+MFEM_TMOP_MDQ_REGISTER(TMOPAssembleDiag2D, TMOP_AssembleDiagPA_2D)
+MFEM_TMOP_MDQ_SPECIALIZE(TMOPAssembleDiag2D)
 
 void TMOP_Integrator::AssembleDiagonalPA_2D(Vector &diagonal) const
 {

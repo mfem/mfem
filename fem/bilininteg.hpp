@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -98,7 +98,17 @@ public:
 
    /// Method defining element assembly.
    /** The result of the element assembly is added to the @a emat Vector if
-       @a add is true. Otherwise, if @a add is false, we set @a emat. */
+       @a add is true. Otherwise, if @a add is false, we set @a emat.
+
+       @a emat must be preallocated with ne*nd*nd entries, where ne = fes.GetNE()
+       and nd = fes.GetTypicalFE()->GetDof()*fes.GetVDim(). Each element matrix
+       is stored in row-major order: the entry in row r and column s of element
+       e is at emat[s + nd*(r + nd*e)].
+
+       The local dofs follow the E-vector layout using GetEVectorOrdering():
+       lexicographic for tensor bases and native otherwise. For vector spaces,
+       dof i of component c has local index i + c*fes.GetTypicalFE()->GetDof(),
+       independently of the global Ordering::Type. */
    virtual void AssembleEA(const FiniteElementSpace &fes, Vector &emat,
                            const bool add = true);
    /** Used with BilinearFormIntegrators that have different spaces. */
@@ -202,6 +212,32 @@ public:
                                         FaceElementTransformations &Trans,
                                         DenseMatrix &elmat);
 
+   /// Assemble the HDG face matrix (double-side version)
+   /** The HDG matrix is composed of the element part (block diagonal), trace
+       flux, constraint and face part. Note that the face term contains
+       contributions from both sides.
+       @see AssembleHDGFaceMatrix(int, const FiniteElement &,
+       const FiniteElement &, FaceElementTransformations &,
+       DenseMatrix &) */
+   virtual void AssembleHDGFaceMatrix(const FiniteElement &trace_el,
+                                      const FiniteElement &el1,
+                                      const FiniteElement &el2,
+                                      FaceElementTransformations &Trans,
+                                      DenseMatrix &elmat);
+
+   /// Assemble the HDG face matrix (single-side version)
+   /** The HDG matrix is composed of the element part, trace flux, constraint
+       and face part. All terms correspond to the contributions from designated
+       side (@a side) of the face (0=side 1, 1=side 2).
+       @note The default implementation in the base class assumes symmetry of
+       the face term, equally splitting the value from the double-side version.
+       @see AssembleHDGFaceMatrix(const FiniteElement &, const FiniteElement &,
+       const FiniteElement &, FaceElementTransformations &, DenseMatrix &) */
+   virtual void AssembleHDGFaceMatrix(int side,
+                                      const FiniteElement &trace_el,
+                                      const FiniteElement &el,
+                                      FaceElementTransformations &Trans,
+                                      DenseMatrix &elmat);
 
    /// @brief Perform the local action of the BilinearFormIntegrator.
    /// Note that the default implementation in the base class is general but not
@@ -295,6 +331,30 @@ public:
                                     Vector &flux, Vector *d_energy = NULL)
    { return 0.0; }
 
+   /// Virtual method required in HDGErrorEstimator for energy-like estimator.
+   /** This method evaluates energy-like norm of the provided solution of the
+       hybridized scheme on a face proportional to @a p̂-λ for @a p̂ being
+       trace of the potential and @a λ the trace solution. Refer to
+       HDGErrorEstimator for further explanation.
+       @param[in] side            Side of the face
+       @param[in] trace_face_fe   Trace unknown face finite element
+       @param[in] fe              Finite element of the potential
+       @param[in] Tr              Face element transformations
+       @param[in] trfun           Trace solution
+       @param[in] elfun           Potential solution
+       @param[out] d_energy       If not NULL, the given Vector should be set
+                                  to represent directional energy split that
+                                  can be used for anisotropic error estimation.
+       @returns The computed energy.
+    */
+   virtual real_t ComputeHDGFaceEnergy(int side,
+                                       const FiniteElement &trace_face_fe,
+                                       const FiniteElement &fe,
+                                       FaceElementTransformations &Tr,
+                                       const Vector &trfun, const Vector &elfun,
+                                       Vector *d_energy = NULL)
+   { return 0.0; }
+
    /** @brief For bilinear forms on element faces, specifies if the normal
               derivatives are needed on the faces or just the face restriction.
 
@@ -335,7 +395,7 @@ public:
     matrices. See for example ex9, ex9p. */
 class TransposeIntegrator : public BilinearFormIntegrator
 {
-private:
+protected:
    int own_bfi;
    BilinearFormIntegrator *bfi;
 
@@ -491,6 +551,21 @@ public:
                            FaceElementTransformations &Trans,
                            DenseMatrix &elmat) override;
 
+   void AssembleHDGFaceMatrix(const FiniteElement &trace_el,
+                              const FiniteElement &el1,
+                              const FiniteElement &el2,
+                              FaceElementTransformations &Trans,
+                              DenseMatrix &elmat) override;
+
+   void AssembleHDGFaceMatrix(int side, const FiniteElement &trace_el,
+                              const FiniteElement &el,
+                              FaceElementTransformations &Trans,
+                              DenseMatrix &elmat) override;
+
+   real_t GetElementEnergy(const FiniteElement &el,
+                           ElementTransformation &Tr,
+                           const Vector &elfun) override;
+
    using BilinearFormIntegrator::AssemblePA;
    void AssemblePA(const FiniteElementSpace& fes) override;
 
@@ -532,6 +607,371 @@ public:
    virtual ~SumIntegrator();
 };
 
+/// Integrator extending the given integrator(s) in the vector dimension
+/** When given a single intergrator and dimension, the element/face matrix of
+    the integrator is repated along the diagonal. With an array of integrators,
+    their element/face matrices are placed along diagonal instead. */
+class VectorBlockDiagonalIntegrator : public BilinearFormIntegrator
+{
+   int numBlocks;
+   std::vector<BilinearFormIntegrator*> integs;
+   bool own_integs{true};
+
+   std::vector<DenseMatrix> elmats;
+
+   template<typename FType, typename... Args> void AssembleElementMat(
+      FType f, DenseMatrix &elmat, Args&&... args)
+   {
+      AssembleMat<FType, 0, 0, Args...>(f, {}, {}, elmat, args...);
+   }
+
+   template<typename FType, typename... Args> void AssembleTraceMat(
+      FType f, const FiniteElement &test_fe1, const FiniteElement &test_fe2,
+      DenseMatrix &elmat, Args&&... args)
+   {
+      AssembleMat<FType, 0, 2, Args...>(f, {}, {&test_fe1, &test_fe2}, elmat,
+                                        args...);
+   }
+
+   template<typename FType, typename... Args> void AssembleFaceMat(
+      FType f, const FiniteElement &trial_fe1, const FiniteElement &test_fe1,
+      const FiniteElement &trial_fe2, const FiniteElement &test_fe2,
+      DenseMatrix &elmat, Args&&... args)
+   {
+      AssembleMat<FType, 2, 2, Args...>(f, {&trial_fe1, &trial_fe2}, {&test_fe1, &test_fe2},
+                                        elmat, args...);
+   }
+
+   template<typename FType, typename... Args> void AssembleHDGFaceMat(
+      FType f, const FiniteElement &trace_el, const FiniteElement &fe1,
+      const FiniteElement &fe2, DenseMatrix &elmat, Args&&... args)
+   {
+      AssembleMat<FType, 3, 3, Args...>(f, {&fe1, &fe2, &trace_el}, {&fe1, &fe2, &trace_el},
+                                        elmat, args...);
+   }
+
+   template<typename FType, int N, int M, typename... Args> void AssembleMat(
+      FType f,
+      std::array<const FiniteElement*,N> trial_fe,
+      std::array<const FiniteElement*,M> test_fe,
+      DenseMatrix &elmat, Args&&... args);
+
+public:
+   /// Pointer to a BilinearFormIntegrator
+   /** (Necessary for parsing by SWIG) */
+   using BFIPtr = BilinearFormIntegrator*;
+
+   /// Constructor (dimension only)
+   VectorBlockDiagonalIntegrator(int n) : numBlocks(n) { integs.resize(n); }
+
+   /// Constructor (single repeated integrator)
+   VectorBlockDiagonalIntegrator(int n, BFIPtr integ_)
+      : numBlocks(n) { integs.push_back(integ_); }
+
+   /// Constructor (compounded integrators)
+   VectorBlockDiagonalIntegrator(const std::vector<BFIPtr> &integs_)
+      : numBlocks(integs_.size())
+   {
+      integs.reserve(numBlocks);
+      for (BilinearFormIntegrator *bfi : integs_)
+      {
+         integs.push_back(bfi);
+      }
+   }
+
+   /// Constructor (compounded integrators)
+   template<int N>
+   VectorBlockDiagonalIntegrator(BFIPtr (&integs_)[N])
+      : numBlocks(N)
+   {
+      integs.reserve(numBlocks);
+      for (int i = 0; i < numBlocks; i++)
+      {
+         integs.push_back(integs_[i]);
+      }
+   }
+
+   /// Constructor (compounded integrators)
+   VectorBlockDiagonalIntegrator(std::initializer_list<BFIPtr> integs_)
+      : numBlocks(integs_.size())
+   {
+      integs.reserve(numBlocks);
+      for (BilinearFormIntegrator *bfi : integs_)
+      {
+         integs.push_back(bfi);
+      }
+   }
+
+   /// Destructor
+   ~VectorBlockDiagonalIntegrator()
+   {
+      if (own_integs)
+      {
+         for (BilinearFormIntegrator *bfi : integs) { delete bfi; }
+      }
+   }
+
+   /// Set the integrator for the given block index
+   void SetIntegrator(int i, BilinearFormIntegrator *integ_) { integs[i] = integ_; }
+
+   /// Get the integrator for the given block index
+   BilinearFormIntegrator *GetIntegrator(int i) const { return integs[i]; }
+
+   /// Get the number of diagonal blocks
+   inline int GetNumBlocks() const { return numBlocks; }
+
+   /// Set the flag of ownership of the integrator(s)
+   void UseExternalIntegrators() { own_integs = false; }
+
+   void AssembleElementMatrix(const FiniteElement &el,
+                              ElementTransformation &Trans,
+                              DenseMatrix &elmat) override
+   {
+      AssembleElementMat<>(&BilinearFormIntegrator::AssembleElementMatrix,
+                           elmat, el, Trans);
+   }
+
+   void AssembleElementMatrix2(const FiniteElement &trial_fe,
+                               const FiniteElement &test_fe,
+                               ElementTransformation &Trans,
+                               DenseMatrix &elmat) override
+   {
+      AssembleElementMat<>(&BilinearFormIntegrator::AssembleElementMatrix2,
+                           elmat, trial_fe, test_fe, Trans);
+   }
+
+   void AssembleFaceMatrix(const FiniteElement &fe1,
+                           const FiniteElement &fe2,
+                           FaceElementTransformations &Trans,
+                           DenseMatrix &elmat) override
+   {
+      using face_fx = void (BilinearFormIntegrator::*)(
+                         const FiniteElement &, const FiniteElement &,
+                         FaceElementTransformations &, DenseMatrix &);
+      face_fx fx = &BilinearFormIntegrator::AssembleFaceMatrix;
+      if (Trans.Elem2No >= 0)
+         AssembleFaceMat<>(fx, fe1, fe1, fe2, fe2,
+                           elmat, fe1, fe2, Trans);
+      else
+      {
+         AssembleElementMat<>(fx, elmat, fe1, fe2, Trans);
+      }
+
+   }
+
+   void AssembleFaceMatrix(const FiniteElement &trial_face_fe,
+                           const FiniteElement &test_fe1,
+                           const FiniteElement &test_fe2,
+                           FaceElementTransformations &Trans,
+                           DenseMatrix &elmat) override
+   {
+      using face_fx = void (BilinearFormIntegrator::*)(
+                         const FiniteElement &, const FiniteElement &, const FiniteElement &,
+                         FaceElementTransformations &, DenseMatrix &);
+      face_fx fx = &BilinearFormIntegrator::AssembleFaceMatrix;
+      if (Trans.Elem2No >= 0)
+         AssembleTraceMat<>(fx, test_fe1, test_fe2, elmat, trial_face_fe,
+                            test_fe1, test_fe2, Trans);
+      else
+         AssembleElementMat<>(fx, elmat, trial_face_fe, test_fe1,
+                              test_fe2, Trans);
+   }
+
+   void AssembleFaceMatrix(const FiniteElement &trial_fe1,
+                           const FiniteElement &test_fe1,
+                           const FiniteElement &trial_fe2,
+                           const FiniteElement &test_fe2,
+                           FaceElementTransformations &Trans,
+                           DenseMatrix &elmat) override
+   {
+      using face_fx = void (BilinearFormIntegrator::*)(
+                         const FiniteElement &, const FiniteElement &,
+                         const FiniteElement &, const FiniteElement &,
+                         FaceElementTransformations &, DenseMatrix &);
+      face_fx fx = &BilinearFormIntegrator::AssembleFaceMatrix;
+      if (Trans.Elem2No >= 0)
+         AssembleFaceMat<>(fx, trial_fe1, test_fe1, trial_fe2, test_fe2,
+                           elmat, trial_fe1, test_fe1, trial_fe2, test_fe2,
+                           Trans);
+      else
+         AssembleElementMat<>(fx, elmat, trial_fe1, test_fe1,
+                              trial_fe2, test_fe2, Trans);
+   }
+
+   void AssembleHDGFaceMatrix(const FiniteElement &trace_el,
+                              const FiniteElement &el1,
+                              const FiniteElement &el2,
+                              FaceElementTransformations &Trans,
+                              DenseMatrix &elmat) override
+   {
+      using face_fx = void (BilinearFormIntegrator::*)(
+                         const FiniteElement &,
+                         const FiniteElement &, const FiniteElement &,
+                         FaceElementTransformations &, DenseMatrix &);
+      face_fx fx = &BilinearFormIntegrator::AssembleHDGFaceMatrix;
+      if (Trans.Elem2No >= 0)
+         AssembleHDGFaceMat<>(fx, trace_el, el1, el2, elmat,
+                              trace_el, el1, el2, Trans);
+      else
+         AssembleFaceMat<>(fx, el1, el1, trace_el, trace_el,
+                           elmat, trace_el, el1, el2, Trans);
+   }
+
+   void AssembleHDGFaceMatrix(int side,
+                              const FiniteElement &trace_el,
+                              const FiniteElement &el,
+                              FaceElementTransformations &Trans,
+                              DenseMatrix &elmat) override
+   {
+      using face_fx = void (BilinearFormIntegrator::*)(
+                         int, const FiniteElement &, const FiniteElement &,
+                         FaceElementTransformations &, DenseMatrix &);
+      face_fx fx = &BilinearFormIntegrator::AssembleHDGFaceMatrix;
+      AssembleFaceMat<>(fx, el, el, trace_el, trace_el,
+                        elmat, side, trace_el, el, Trans);
+   }
+
+   real_t ComputeHDGFaceEnergy(int side,
+                               const FiniteElement &trace_face_fe,
+                               const FiniteElement &fe,
+                               FaceElementTransformations &Tr,
+                               const Vector &trfun, const Vector &elfun,
+                               Vector *d_energy = NULL) override;
+};
+
+template<typename FType, int N, int M, typename... Args>
+void VectorBlockDiagonalIntegrator::AssembleMat(
+   FType f,
+   std::array<const FiniteElement*,N> trial_fes,
+   std::array<const FiniteElement*,M> test_fes,
+   DenseMatrix &elmat, Args&&... args)
+{
+   constexpr int NN = (N > 0)?(N):(1);
+   constexpr int MM = (M > 0)?(M):(1);
+   int tr_ndofs = 0, te_ndofs = 0;
+   for (auto *fe : trial_fes) { tr_ndofs += fe->GetDof(); }
+   for (auto *fe : test_fes) { te_ndofs += fe->GetDof(); }
+
+   if (numBlocks > (int)integs.size())
+   {
+      // single integrator
+      elmats.resize(1);
+      (integs[0]->*f)(args..., elmats[0]);
+      const int w = elmats[0].Width();
+      const int h = elmats[0].Height();
+      const int tr_vdim = (N > 0)?(w / tr_ndofs):(1);
+      const int te_vdim = (M > 0)?(h / te_ndofs):(1);
+
+      elmat.SetSize(numBlocks * h, numBlocks * w);
+      elmat = 0.0;
+
+      int off_n = 0;
+      for (int n = 0; n < NN; n++)
+      {
+         const int w_n = (N != 0)?(trial_fes[n]->GetDof() * tr_vdim):(w);
+
+         int off_m = 0;
+         for (int m = 0; m < MM; m++)
+         {
+            const int h_m = (M != 0)?(test_fes[m]->GetDof() * te_vdim):(h);
+
+            for (int i = 0; i < numBlocks; i++)
+            {
+               elmat.CopyMN(elmats[0],
+                            h_m, w_n, off_m, off_n,
+                            numBlocks * off_m + i * h_m,
+                            numBlocks * off_n + i * w_n);
+            }
+            off_m += h_m;
+         }
+         off_n += w_n;
+      }
+   }
+   else
+   {
+      // corresponding number of integrators
+      elmats.resize(numBlocks);
+      std::array<int, NN> ws{};
+      std::array<int, MM> hs{};
+      for (int i = 0; i < numBlocks; i++)
+      {
+         if (!integs[i])
+         {
+            elmats[i].SetSize(0);
+            continue;
+         }
+         (integs[i]->*f)(args..., elmats[i]);
+         const int w = elmats[i].Width();
+         const int h = elmats[i].Height();
+         if (N > 0)
+         {
+            const int tr_vdim = w / tr_ndofs;
+            for (int n = 0; n < N; n++)
+            { ws[n] += trial_fes[n]->GetDof() * tr_vdim; }
+         }
+         else
+         {
+            ws[0] += w;
+         }
+
+         if (M > 0)
+         {
+            const int te_vdim = h / te_ndofs;
+            for (int m = 0; m < M; m++)
+            { hs[m] += test_fes[m]->GetDof() * te_vdim; }
+         }
+         else
+         {
+            hs[0] += h;
+         }
+      }
+
+      int tot_w = 0;
+      for (int w : ws) { tot_w += w; }
+      int tot_h = 0;
+      for (int h : hs) { tot_h += h; }
+
+      elmat.SetSize(tot_h, tot_w);
+      elmat = 0.0;
+
+      std::array<int, NN> off_js{};
+      std::array<int, MM> off_is{};
+      for (int j = 0; j < NN-1; j++)
+      {
+         off_js[j+1] = off_js[j] + ws[j];
+      }
+      for (int i = 0; i < MM-1; i++)
+      {
+         off_is[i+1] = off_is[i] + hs[i];
+      }
+      for (int i = 0; i < numBlocks; i++)
+      {
+         const int w = elmats[i].Width();
+         const int h = elmats[i].Height();
+         const int tr_vdim = (N > 0)?(w / tr_ndofs):(1);
+         const int te_vdim = (M > 0)?(h / te_ndofs):(1);
+         int off_n = 0;
+         for (int n = 0; n < NN; n++)
+         {
+            const int w_n = (N > 0)?(trial_fes[n]->GetDof() * tr_vdim):(w);
+            int off_m = 0;
+            for (int m = 0; m < MM; m++)
+            {
+               const int h_m = (M > 0)?(test_fes[m]->GetDof() * te_vdim):(h);
+               elmat.CopyMN(elmats[i], h_m, w_n, off_m, off_n, off_is[m], off_js[n]);
+               off_m += h_m;
+               if (n == NN-1)
+               {
+                  off_is[m] += h_m;
+               }
+            }
+            off_n += w_n;
+            off_js[n] += w_n;
+         }
+      }
+   }
+}
+
 /** An abstract class for integrating the product of two scalar basis functions
     with an optional scalar coefficient. */
 class MixedScalarIntegrator: public BilinearFormIntegrator
@@ -557,7 +997,7 @@ protected:
    MixedScalarIntegrator() : same_calc_shape(false), Q(NULL) {}
    MixedScalarIntegrator(Coefficient &q) : same_calc_shape(false), Q(&q) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   virtual bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
       const FiniteElement & test_fe) const
    {
@@ -565,26 +1005,26 @@ protected:
               test_fe.GetRangeType()  == mfem::FiniteElement::SCALAR );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   virtual const char * FiniteElementTypeFailureMessage() const
    {
       return "MixedScalarIntegrator:  "
              "Trial and test spaces must both be scalar fields.";
    }
 
-   inline virtual int GetIntegrationOrder(const FiniteElement & trial_fe,
-                                          const FiniteElement & test_fe,
-                                          ElementTransformation &Trans)
+   virtual int GetIntegrationOrder(const FiniteElement & trial_fe,
+                                   const FiniteElement & test_fe,
+                                   ElementTransformation &Trans)
    { return trial_fe.GetOrder() + test_fe.GetOrder() + Trans.OrderW(); }
 
 
-   inline virtual void CalcTestShape(const FiniteElement & test_fe,
-                                     ElementTransformation &Trans,
-                                     Vector & shape)
+   virtual void CalcTestShape(const FiniteElement & test_fe,
+                              ElementTransformation &Trans,
+                              Vector & shape)
    { test_fe.CalcPhysShape(Trans, shape); }
 
-   inline virtual void CalcTrialShape(const FiniteElement & trial_fe,
-                                      ElementTransformation &Trans,
-                                      Vector & shape)
+   virtual void CalcTrialShape(const FiniteElement & trial_fe,
+                               ElementTransformation &Trans,
+                               Vector & shape)
    { trial_fe.CalcPhysShape(Trans, shape); }
 
    Coefficient *Q;
@@ -631,7 +1071,7 @@ protected:
    MixedVectorIntegrator(MatrixCoefficient &mq)
       : same_calc_shape(false), Q(NULL), VQ(NULL), DQ(NULL), MQ(&mq) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   virtual bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
       const FiniteElement & test_fe) const
    {
@@ -639,32 +1079,32 @@ protected:
               test_fe.GetRangeType()  == mfem::FiniteElement::VECTOR );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   virtual const char * FiniteElementTypeFailureMessage() const
    {
       return "MixedVectorIntegrator:  "
              "Trial and test spaces must both be vector fields";
    }
 
-   inline virtual int GetIntegrationOrder(const FiniteElement & trial_fe,
-                                          const FiniteElement & test_fe,
-                                          ElementTransformation &Trans)
+   virtual int GetIntegrationOrder(const FiniteElement & trial_fe,
+                                   const FiniteElement & test_fe,
+                                   ElementTransformation &Trans)
    { return trial_fe.GetOrder() + test_fe.GetOrder() + Trans.OrderW(); }
 
 
-   inline virtual int GetTestVDim(const FiniteElement & test_fe)
+   virtual int GetTestVDim(const FiniteElement & test_fe)
    { return std::max(space_dim, test_fe.GetRangeDim()); }
 
-   inline virtual void CalcTestShape(const FiniteElement & test_fe,
-                                     ElementTransformation &Trans,
-                                     DenseMatrix & shape)
+   virtual void CalcTestShape(const FiniteElement & test_fe,
+                              ElementTransformation &Trans,
+                              DenseMatrix & shape)
    { test_fe.CalcVShape(Trans, shape); }
 
-   inline virtual int GetTrialVDim(const FiniteElement & trial_fe)
+   virtual int GetTrialVDim(const FiniteElement & trial_fe)
    { return std::max(space_dim, trial_fe.GetRangeDim()); }
 
-   inline virtual void CalcTrialShape(const FiniteElement & trial_fe,
-                                      ElementTransformation &Trans,
-                                      DenseMatrix & shape)
+   virtual void CalcTrialShape(const FiniteElement & trial_fe,
+                               ElementTransformation &Trans,
+                               DenseMatrix & shape)
    { trial_fe.CalcVShape(Trans, shape); }
 
    int space_dim;
@@ -714,7 +1154,7 @@ protected:
                                bool cross_2d_ = false)
       : VQ(&vq), transpose(transpose_), cross_2d(cross_2d_) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   virtual bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
       const FiniteElement & test_fe) const
    {
@@ -727,7 +1167,7 @@ protected:
              );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   virtual const char * FiniteElementTypeFailureMessage() const
    {
       if ( transpose )
       {
@@ -743,23 +1183,23 @@ protected:
       }
    }
 
-   inline virtual int GetIntegrationOrder(const FiniteElement & trial_fe,
-                                          const FiniteElement & test_fe,
-                                          ElementTransformation &Trans)
+   virtual int GetIntegrationOrder(const FiniteElement & trial_fe,
+                                   const FiniteElement & test_fe,
+                                   ElementTransformation &Trans)
    { return trial_fe.GetOrder() + test_fe.GetOrder() + Trans.OrderW(); }
 
 
-   inline virtual int GetVDim(const FiniteElement & vector_fe)
+   virtual int GetVDim(const FiniteElement & vector_fe)
    { return std::max(space_dim, vector_fe.GetRangeDim()); }
 
-   inline virtual void CalcVShape(const FiniteElement & vector_fe,
-                                  ElementTransformation &Trans,
-                                  DenseMatrix & shape_)
+   virtual void CalcVShape(const FiniteElement & vector_fe,
+                           ElementTransformation &Trans,
+                           DenseMatrix & shape_)
    { vector_fe.CalcVShape(Trans, shape_); }
 
-   inline virtual void CalcShape(const FiniteElement & scalar_fe,
-                                 ElementTransformation &Trans,
-                                 Vector & shape_)
+   virtual void CalcShape(const FiniteElement & scalar_fe,
+                          ElementTransformation &Trans,
+                          Vector & shape_)
    { scalar_fe.CalcPhysShape(Trans, shape_); }
 
    VectorCoefficient *VQ;
@@ -790,7 +1230,7 @@ public:
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (\vec{V} u, v)$ in either 2D, or
-    3D and where $\vec{V}$ is a vector coefficient, $u$ is in $H^1$ or $L_2$ and $v$ is in $H(curl$
+    3D and where $\vec{V}$ is a vector coefficient, $u$ is in $H^1$ or $L_2$ and $v$ is in $H(curl)$
     or $H(div)$. */
 class MixedVectorProductIntegrator : public MixedScalarVectorIntegrator
 {
@@ -809,25 +1249,25 @@ public:
       : MixedScalarIntegrator(q) {}
 
 protected:
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetDim() == 1 && test_fe.GetDim() == 1 &&
               trial_fe.GetDerivType() == mfem::FiniteElement::GRAD &&
               test_fe.GetRangeType()  == mfem::FiniteElement::SCALAR );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedScalarDerivativeIntegrator:  "
              "Trial and test spaces must both be scalar fields in 1D "
              "and the trial space must implement CalcDShape.";
    }
 
-   inline virtual void CalcTrialShape(const FiniteElement & trial_fe,
-                                      ElementTransformation &Trans,
-                                      Vector & shape)
+   void CalcTrialShape(const FiniteElement & trial_fe,
+                       ElementTransformation &Trans,
+                       Vector & shape) override
    {
       DenseMatrix dshape(shape.GetData(), shape.Size(), 1);
       trial_fe.CalcPhysDShape(Trans, dshape);
@@ -844,16 +1284,16 @@ public:
       : MixedScalarIntegrator(q) {}
 
 protected:
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetDim() == 1 && test_fe.GetDim() == 1 &&
               trial_fe.GetRangeType() == mfem::FiniteElement::SCALAR &&
               test_fe.GetDerivType()  == mfem::FiniteElement::GRAD );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedScalarWeakDerivativeIntegrator:  "
              "Trial and test spaces must both be scalar fields in 1D "
@@ -861,9 +1301,9 @@ protected:
              "map type \"VALUE\".";
    }
 
-   inline virtual void CalcTestShape(const FiniteElement & test_fe,
-                                     ElementTransformation &Trans,
-                                     Vector & shape)
+   void CalcTestShape(const FiniteElement & test_fe,
+                      ElementTransformation &Trans,
+                      Vector & shape) override
    {
       DenseMatrix dshape(shape.GetData(), shape.Size(), 1);
       test_fe.CalcPhysDShape(Trans, dshape);
@@ -882,29 +1322,29 @@ public:
       : MixedScalarIntegrator(q) {}
 
 protected:
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetDerivType() == mfem::FiniteElement::DIV &&
               test_fe.GetRangeType()  == mfem::FiniteElement::SCALAR );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedScalarDivergenceIntegrator:  "
              "Trial must be $H(div)$ and the test space must be a "
              "scalar field";
    }
 
-   inline virtual int GetIntegrationOrder(const FiniteElement & trial_fe,
-                                          const FiniteElement & test_fe,
-                                          ElementTransformation &Trans)
+   int GetIntegrationOrder(const FiniteElement & trial_fe,
+                           const FiniteElement & test_fe,
+                           ElementTransformation &Trans) override
    { return trial_fe.GetOrder() + test_fe.GetOrder() + Trans.OrderW() - 1; }
 
-   inline virtual void CalcTrialShape(const FiniteElement & trial_fe,
-                                      ElementTransformation &Trans,
-                                      Vector & shape)
+   void CalcTrialShape(const FiniteElement & trial_fe,
+                       ElementTransformation &Trans,
+                       Vector & shape) override
    { trial_fe.CalcPhysDivShape(Trans, shape); }
 };
 
@@ -917,15 +1357,15 @@ public:
       : MixedScalarVectorIntegrator(vq) {}
 
 protected:
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetDerivType() == mfem::FiniteElement::DIV &&
               test_fe.GetRangeType()  == mfem::FiniteElement::VECTOR );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedVectorDivergenceIntegrator:  "
              "Trial must be H(Div) and the test space must be a "
@@ -934,14 +1374,14 @@ protected:
 
    // Subtract one due to the divergence and add one for the coefficient
    // which is assumed to be at least linear.
-   inline virtual int GetIntegrationOrder(const FiniteElement & trial_fe,
-                                          const FiniteElement & test_fe,
-                                          ElementTransformation &Trans)
+   int GetIntegrationOrder(const FiniteElement & trial_fe,
+                           const FiniteElement & test_fe,
+                           ElementTransformation &Trans) override
    { return trial_fe.GetOrder() + test_fe.GetOrder() + Trans.OrderW() - 1 + 1; }
 
-   inline virtual void CalcShape(const FiniteElement & scalar_fe,
-                                 ElementTransformation &Trans,
-                                 Vector & shape)
+   void CalcShape(const FiniteElement & scalar_fe,
+                  ElementTransformation &Trans,
+                  Vector & shape) override
    { scalar_fe.CalcPhysDivShape(Trans, shape); }
 };
 
@@ -955,38 +1395,50 @@ public:
    MixedScalarWeakGradientIntegrator(Coefficient &q)
       : MixedScalarIntegrator(q) {}
 
+   using BilinearFormIntegrator::AssemblePA;
+   void AssemblePA(const FiniteElementSpace &trial_fes,
+                   const FiniteElementSpace &test_fes) override;
+
+   void AddMultPA(const Vector &x, Vector &y) const override;
+   void AddMultTransposePA(const Vector &x, Vector &y) const override;
+
 protected:
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetRangeType() == mfem::FiniteElement::SCALAR &&
               test_fe.GetDerivType()  == mfem::FiniteElement::DIV );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedScalarWeakGradientIntegrator:  "
              "Trial space must be a scalar field "
              "and the test space must be H(Div)";
    }
 
-   inline virtual int GetIntegrationOrder(const FiniteElement & trial_fe,
-                                          const FiniteElement & test_fe,
-                                          ElementTransformation &Trans)
+   int GetIntegrationOrder(const FiniteElement &trial_fe,
+                           const FiniteElement &test_fe,
+                           ElementTransformation &Trans) override
    { return trial_fe.GetOrder() + test_fe.GetOrder() + Trans.OrderW() - 1; }
 
-   virtual void CalcTestShape(const FiniteElement & test_fe,
-                              ElementTransformation &Trans,
-                              Vector & shape)
+   void CalcTestShape(const FiniteElement &test_fe,
+                      ElementTransformation &Trans, Vector &shape) override
    {
       test_fe.CalcPhysDivShape(Trans, shape);
       shape *= -1.0;
    }
+
+   Vector pa_data;
+   const DofToQuad *mapsO = nullptr;   ///< Not owned. HDiv open map.
+   const DofToQuad *L2mapsO = nullptr; ///< Not owned. Scalar open/closed map.
+   const DofToQuad *mapsC = nullptr;   ///< Not owned. HDiv closed map.
+   int dim = 0, ne = 0, dofs1D = 0, L2dofs1D = 0, quad1D = 0;
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (Q \mathrm{curl}(u), v)$ in 2D where
-    $Q$ is an optional scalar coefficient, $u$ is in $H(curl$, and $v$ is in $L_2$ or
+    $Q$ is an optional scalar coefficient, $u$ is in $H(curl)$, and $v$ is in $L_2$ or
     $H^1$. */
 class MixedScalarCurlIntegrator : public MixedScalarIntegrator
 {
@@ -996,7 +1448,7 @@ public:
       : MixedScalarIntegrator(q) {}
 
 protected:
-   inline bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
       const FiniteElement & test_fe) const override
    {
@@ -1005,21 +1457,21 @@ protected:
               test_fe.GetRangeType()  == mfem::FiniteElement::SCALAR);
    }
 
-   inline const char * FiniteElementTypeFailureMessage() const override
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedScalarCurlIntegrator:  "
              "Trial must be H(Curl) and the test space must be a "
              "scalar field";
    }
 
-   inline int GetIntegrationOrder(const FiniteElement & trial_fe,
-                                  const FiniteElement & test_fe,
-                                  ElementTransformation &Trans) override
+   int GetIntegrationOrder(const FiniteElement & trial_fe,
+                           const FiniteElement & test_fe,
+                           ElementTransformation &Trans) override
    { return trial_fe.GetOrder() + test_fe.GetOrder() + Trans.OrderW() - 1; }
 
-   inline void CalcTrialShape(const FiniteElement & trial_fe,
-                              ElementTransformation &Trans,
-                              Vector & shape) override
+   void CalcTrialShape(const FiniteElement & trial_fe,
+                       ElementTransformation &Trans,
+                       Vector & shape) override
    {
       DenseMatrix dshape(shape.GetData(), shape.Size(), 1);
       trial_fe.CalcPhysCurlShape(Trans, dshape);
@@ -1041,7 +1493,7 @@ protected:
 
 /** Class for integrating the bilinear form $a(u,v) := (Q u, \mathrm{curl}(v))$ in 2D where
     $Q$ is an optional scalar coefficient, $u$ is in $L_2$ or $H^1$, and $v$ is in
-    $H(curl$. Partial assembly (PA) is supported but could be further optimized
+    $H(curl)$. Partial assembly (PA) is supported but could be further optimized
     by using more efficient threading and shared memory.
 */
 class MixedScalarWeakCurlIntegrator : public MixedScalarIntegrator
@@ -1052,25 +1504,25 @@ public:
       : MixedScalarIntegrator(q) {}
 
 protected:
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetDim() == 2 && test_fe.GetDim() == 2 &&
               trial_fe.GetRangeType() == mfem::FiniteElement::SCALAR &&
               test_fe.GetDerivType()  == mfem::FiniteElement::CURL );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedScalarWeakCurlIntegrator:  "
              "Trial space must be a scalar field "
              "and the test space must be H(Curl)";
    }
 
-   inline virtual void CalcTestShape(const FiniteElement & test_fe,
-                                     ElementTransformation &Trans,
-                                     Vector & shape)
+   void CalcTestShape(const FiniteElement & test_fe,
+                      ElementTransformation &Trans,
+                      Vector & shape) override
    {
       DenseMatrix dshape(shape.GetData(), shape.Size(), 1);
       test_fe.CalcPhysCurlShape(Trans, dshape);
@@ -1079,7 +1531,7 @@ protected:
 
 /** Class for integrating the bilinear form $a(u,v) := (Q u, v)$ in either 2D or
     3D and where $Q$ is an optional coefficient (of type scalar, matrix, or
-    diagonal matrix) $u$ and $v$ are each in $H(curl$ or $H(div)$. */
+    diagonal matrix) $u$ and $v$ are each in $H(curl)$ or $H(div)$. */
 class MixedVectorMassIntegrator : public MixedVectorIntegrator
 {
 public:
@@ -1093,7 +1545,7 @@ public:
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (\vec{V} \times u, v)$ in 3D and where
-    $\vec{V}$ is a vector coefficient $u$ and $v$ are each in $H(curl$ or $H(div)$. */
+    $\vec{V}$ is a vector coefficient $u$ and $v$ are each in $H(curl)$ or $H(div)$. */
 class MixedCrossProductIntegrator : public MixedVectorIntegrator
 {
 public:
@@ -1102,7 +1554,7 @@ public:
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (\vec{V} \cdot u, v)$ in 2D or 3D and
-    where $\vec{V}$ is a vector coefficient $u$ is in $H(curl$ or $H(div)$ and $v$ is in $H^1$ or
+    where $\vec{V}$ is a vector coefficient $u$ is in $H(curl)$ or $H(div)$ and $v$ is in $H^1$ or
     $L_2$. */
 class MixedDotProductIntegrator : public MixedScalarVectorIntegrator
 {
@@ -1110,24 +1562,40 @@ public:
    MixedDotProductIntegrator(VectorCoefficient &vq)
       : MixedScalarVectorIntegrator(vq, true) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetRangeType() == mfem::FiniteElement::VECTOR &&
               test_fe.GetRangeType()  == mfem::FiniteElement::SCALAR );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedDotProductIntegrator:  "
              "Trial space must be a vector field "
              "and the test space must be a scalar field";
    }
+
+   using BilinearFormIntegrator::AssemblePA;
+   void AssemblePA(const FiniteElementSpace &trial_fes,
+                   const FiniteElementSpace &test_fes) override;
+
+   void AddMultPA(const Vector&, Vector&) const override;
+   void AddMultTransposePA(const Vector&, Vector&) const override;
+
+private:
+   Vector pa_data;
+   const DofToQuad *mapsO = nullptr;      ///< Not owned. Trial open map.
+   const DofToQuad *mapsC = nullptr;      ///< Not owned. Trial closed map.
+   const DofToQuad *mapsTest = nullptr;   ///< Not owned. Scalar test map.
+   const GeometricFactors *geom = nullptr;///< Not owned.
+   int dim = 0, ne = 0, dofs1D = 0, dofs1Dtest = 0, quad1D = 0;
+   bool test_map_integral = false;
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (-\vec{V} \cdot u, \nabla \cdot v)$ in 2D or
-    3D and where $\vec{V}$ is a vector coefficient $u$ is in $H(curl$ or $H(div)$ and $v$ is in
+    3D and where $\vec{V}$ is a vector coefficient $u$ is in $H(curl)$ or $H(div)$ and $v$ is in
     $H(div)$. */
 class MixedWeakGradDotIntegrator : public MixedScalarVectorIntegrator
 {
@@ -1135,16 +1603,16 @@ public:
    MixedWeakGradDotIntegrator(VectorCoefficient &vq)
       : MixedScalarVectorIntegrator(vq, true) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetRangeType() == mfem::FiniteElement::VECTOR &&
               test_fe.GetRangeType()  == mfem::FiniteElement::VECTOR &&
               test_fe.GetDerivType()  == mfem::FiniteElement::DIV );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedWeakGradDotIntegrator:  "
              "Trial space must be a vector field "
@@ -1153,28 +1621,28 @@ public:
 
    // Subtract one due to the gradient and add one for the coefficient
    // which is assumed to be at least linear.
-   inline virtual int GetIntegrationOrder(const FiniteElement & trial_fe,
-                                          const FiniteElement & test_fe,
-                                          ElementTransformation &Trans)
+   int GetIntegrationOrder(const FiniteElement & trial_fe,
+                           const FiniteElement & test_fe,
+                           ElementTransformation &Trans) override
    { return trial_fe.GetOrder() + test_fe.GetOrder() + Trans.OrderW() - 1 + 1; }
 
-   inline virtual void CalcShape(const FiniteElement & scalar_fe,
-                                 ElementTransformation &Trans,
-                                 Vector & shape)
+   void CalcShape(const FiniteElement & scalar_fe,
+                  ElementTransformation &Trans,
+                  Vector & shape) override
    { scalar_fe.CalcPhysDivShape(Trans, shape); shape *= -1.0; }
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (v \vec{V} \times u, \nabla v)$ in 3D and
-    where $\vec{V}$ is a vector coefficient $u$ is in $H(curl$ or $H(div)$ and $v$ is in $H^1$. */
+    where $\vec{V}$ is a vector coefficient $u$ is in $H(curl)$ or $H(div)$ and $v$ is in $H^1$. */
 class MixedWeakDivCrossIntegrator : public MixedVectorIntegrator
 {
 public:
    MixedWeakDivCrossIntegrator(VectorCoefficient &vq)
       : MixedVectorIntegrator(vq, false) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetRangeDim() == 3 &&
               trial_fe.GetRangeType() == mfem::FiniteElement::VECTOR &&
@@ -1182,19 +1650,19 @@ public:
               test_fe.GetDerivType()  == mfem::FiniteElement::GRAD );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedWeakDivCrossIntegrator:  "
              "Trial space must be a vector field in 3D "
              "and the test space must be a scalar field with a gradient";
    }
 
-   inline virtual int GetTestVDim(const FiniteElement & test_fe)
+   int GetTestVDim(const FiniteElement & test_fe) override
    { return space_dim; }
 
-   inline virtual void CalcTestShape(const FiniteElement & test_fe,
-                                     ElementTransformation &Trans,
-                                     DenseMatrix & shape)
+   void CalcTestShape(const FiniteElement & test_fe,
+                      ElementTransformation &Trans,
+                      DenseMatrix & shape) override
    { test_fe.CalcPhysDShape(Trans, shape); shape *= -1.0; }
 };
 
@@ -1212,9 +1680,9 @@ public:
    MixedGradGradIntegrator(MatrixCoefficient &mq)
       : MixedVectorIntegrator(mq) { same_calc_shape = true; }
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetRangeType() == mfem::FiniteElement::SCALAR &&
               trial_fe.GetDerivType() == mfem::FiniteElement::GRAD &&
@@ -1222,16 +1690,16 @@ public:
               test_fe.GetDerivType()  == mfem::FiniteElement::GRAD );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedGradGradIntegrator:  "
              "Trial and test spaces must both be scalar fields "
              "with a gradient operator.";
    }
 
-   inline virtual int GetIntegrationOrder(const FiniteElement & trial_fe,
-                                          const FiniteElement & test_fe,
-                                          ElementTransformation &Trans)
+   int GetIntegrationOrder(const FiniteElement & trial_fe,
+                           const FiniteElement & test_fe,
+                           ElementTransformation &Trans) override
    {
       // Same as DiffusionIntegrator
       return test_fe.Space() == FunctionSpace::Pk ?
@@ -1239,20 +1707,20 @@ public:
              trial_fe.GetOrder() + test_fe.GetOrder() + test_fe.GetDim() - 1;
    }
 
-   inline virtual int GetTrialVDim(const FiniteElement & trial_fe)
+   int GetTrialVDim(const FiniteElement & trial_fe) override
    { return space_dim; }
 
-   inline virtual void CalcTrialShape(const FiniteElement & trial_fe,
-                                      ElementTransformation &Trans,
-                                      DenseMatrix & shape)
+   void CalcTrialShape(const FiniteElement & trial_fe,
+                       ElementTransformation &Trans,
+                       DenseMatrix & shape) override
    { trial_fe.CalcPhysDShape(Trans, shape); }
 
-   inline virtual int GetTestVDim(const FiniteElement & test_fe)
+   int GetTestVDim(const FiniteElement & test_fe) override
    { return space_dim; }
 
-   inline virtual void CalcTestShape(const FiniteElement & test_fe,
-                                     ElementTransformation &Trans,
-                                     DenseMatrix & shape)
+   void CalcTestShape(const FiniteElement & test_fe,
+                      ElementTransformation &Trans,
+                      DenseMatrix & shape) override
    { test_fe.CalcPhysDShape(Trans, shape); }
 };
 
@@ -1264,9 +1732,9 @@ public:
    MixedCrossGradGradIntegrator(VectorCoefficient &vq)
       : MixedVectorIntegrator(vq, false) { same_calc_shape = true; }
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetRangeType() == mfem::FiniteElement::SCALAR &&
               trial_fe.GetDerivType() == mfem::FiniteElement::GRAD &&
@@ -1274,33 +1742,33 @@ public:
               test_fe.GetDerivType()  == mfem::FiniteElement::GRAD );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedCrossGradGradIntegrator:  "
              "Trial and test spaces must both be scalar fields "
              "with a gradient operator.";
    }
 
-   inline virtual int GetTrialVDim(const FiniteElement & trial_fe)
+   int GetTrialVDim(const FiniteElement & trial_fe) override
    { return space_dim; }
 
-   inline virtual void CalcTrialShape(const FiniteElement & trial_fe,
-                                      ElementTransformation &Trans,
-                                      DenseMatrix & shape)
+   void CalcTrialShape(const FiniteElement & trial_fe,
+                       ElementTransformation &Trans,
+                       DenseMatrix & shape) override
    { trial_fe.CalcPhysDShape(Trans, shape); }
 
-   inline virtual int GetTestVDim(const FiniteElement & test_fe)
+   int GetTestVDim(const FiniteElement & test_fe) override
    { return space_dim; }
 
-   inline virtual void CalcTestShape(const FiniteElement & test_fe,
-                                     ElementTransformation &Trans,
-                                     DenseMatrix & shape)
+   void CalcTestShape(const FiniteElement & test_fe,
+                      ElementTransformation &Trans,
+                      DenseMatrix & shape) override
    { test_fe.CalcPhysDShape(Trans, shape); }
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (Q \mathrm{curl}(u), \mathrm{curl}(v))$ in 3D
     and where $Q$ is a scalar or matrix coefficient $u$ and $v$ are both in
-    $H(curl$. */
+    $H(curl)$. */
 class MixedCurlCurlIntegrator : public MixedVectorIntegrator
 {
 public:
@@ -1312,9 +1780,9 @@ public:
    MixedCurlCurlIntegrator(MatrixCoefficient &mq)
       : MixedVectorIntegrator(mq) { same_calc_shape = true; }
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetCurlDim() == 3 && test_fe.GetCurlDim() == 3 &&
               trial_fe.GetRangeType() == mfem::FiniteElement::VECTOR &&
@@ -1323,41 +1791,41 @@ public:
               test_fe.GetDerivType()  == mfem::FiniteElement::CURL );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedCurlCurlIntegrator"
              "Trial and test spaces must both be vector fields in 3D "
              "with a curl.";
    }
 
-   inline virtual int GetTrialVDim(const FiniteElement & trial_fe)
+   int GetTrialVDim(const FiniteElement & trial_fe) override
    { return trial_fe.GetCurlDim(); }
 
-   inline virtual void CalcTrialShape(const FiniteElement & trial_fe,
-                                      ElementTransformation &Trans,
-                                      DenseMatrix & shape)
+   void CalcTrialShape(const FiniteElement & trial_fe,
+                       ElementTransformation &Trans,
+                       DenseMatrix & shape) override
    { trial_fe.CalcPhysCurlShape(Trans, shape); }
 
-   inline virtual int GetTestVDim(const FiniteElement & test_fe)
+   int GetTestVDim(const FiniteElement & test_fe) override
    { return test_fe.GetCurlDim(); }
 
-   inline virtual void CalcTestShape(const FiniteElement & test_fe,
-                                     ElementTransformation &Trans,
-                                     DenseMatrix & shape)
+   void CalcTestShape(const FiniteElement & test_fe,
+                      ElementTransformation &Trans,
+                      DenseMatrix & shape) override
    { test_fe.CalcPhysCurlShape(Trans, shape); }
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (\vec{V} \times \mathrm{curl}(u), \mathrm{curl}(v))$ in 3D
-    and where $\vec{V}$ is a vector coefficient $u$ and $v$ are both in $H(curl$. */
+    and where $\vec{V}$ is a vector coefficient $u$ and $v$ are both in $H(curl)$. */
 class MixedCrossCurlCurlIntegrator : public MixedVectorIntegrator
 {
 public:
    MixedCrossCurlCurlIntegrator(VectorCoefficient &vq)
       : MixedVectorIntegrator(vq, false) { same_calc_shape = true; }
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetCurlDim() == 3 && trial_fe.GetRangeDim() == 3 &&
               test_fe.GetCurlDim() == 3 && test_fe.GetRangeDim() == 3 &&
@@ -1367,41 +1835,41 @@ public:
               test_fe.GetDerivType()  == mfem::FiniteElement::CURL );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedCrossCurlCurlIntegrator:  "
              "Trial and test spaces must both be vector fields in 3D "
              "with a curl.";
    }
 
-   inline virtual int GetTrialVDim(const FiniteElement & trial_fe)
+   int GetTrialVDim(const FiniteElement & trial_fe) override
    { return trial_fe.GetCurlDim(); }
 
-   inline virtual void CalcTrialShape(const FiniteElement & trial_fe,
-                                      ElementTransformation &Trans,
-                                      DenseMatrix & shape)
+   void CalcTrialShape(const FiniteElement & trial_fe,
+                       ElementTransformation &Trans,
+                       DenseMatrix & shape) override
    { trial_fe.CalcPhysCurlShape(Trans, shape); }
 
-   inline virtual int GetTestVDim(const FiniteElement & test_fe)
+   int GetTestVDim(const FiniteElement & test_fe) override
    { return test_fe.GetCurlDim(); }
 
-   inline virtual void CalcTestShape(const FiniteElement & test_fe,
-                                     ElementTransformation &Trans,
-                                     DenseMatrix & shape)
+   void CalcTestShape(const FiniteElement & test_fe,
+                      ElementTransformation &Trans,
+                      DenseMatrix & shape) override
    { test_fe.CalcPhysCurlShape(Trans, shape); }
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (\vec{V} \times \mathrm{curl}(u), \nabla \cdot v)$ in 3D
-    and where $\vec{V}$ is a vector coefficient $u$ is in $H(curl$ and $v$ is in $H^1$. */
+    and where $\vec{V}$ is a vector coefficient $u$ is in $H(curl)$ and $v$ is in $H^1$. */
 class MixedCrossCurlGradIntegrator : public MixedVectorIntegrator
 {
 public:
    MixedCrossCurlGradIntegrator(VectorCoefficient &vq)
       : MixedVectorIntegrator(vq, false) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetCurlDim() == 3 &&
               trial_fe.GetRangeType() == mfem::FiniteElement::VECTOR &&
@@ -1410,41 +1878,41 @@ public:
               test_fe.GetDerivType()  == mfem::FiniteElement::GRAD );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedCrossCurlGradIntegrator"
              "Trial space must be a vector field in 3D with a curl"
              "and the test space must be a scalar field with a gradient";
    }
 
-   inline virtual int GetTrialVDim(const FiniteElement & trial_fe)
+   int GetTrialVDim(const FiniteElement & trial_fe) override
    { return trial_fe.GetCurlDim(); }
 
-   inline virtual void CalcTrialShape(const FiniteElement & trial_fe,
-                                      ElementTransformation &Trans,
-                                      DenseMatrix & shape)
+   void CalcTrialShape(const FiniteElement & trial_fe,
+                       ElementTransformation &Trans,
+                       DenseMatrix & shape) override
    { trial_fe.CalcPhysCurlShape(Trans, shape); }
 
-   inline virtual int GetTestVDim(const FiniteElement & test_fe)
+   int GetTestVDim(const FiniteElement & test_fe) override
    { return space_dim; }
 
-   inline virtual void CalcTestShape(const FiniteElement & test_fe,
-                                     ElementTransformation &Trans,
-                                     DenseMatrix & shape)
+   void CalcTestShape(const FiniteElement & test_fe,
+                      ElementTransformation &Trans,
+                      DenseMatrix & shape) override
    { test_fe.CalcPhysDShape(Trans, shape); }
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (v \times \nabla \cdot u, \mathrm{curl}(v))$ in 3D
-    and where $v$ is a scalar coefficient $u$ is in $H^1$ and $v$ is in $H(curl$. */
+    and where $v$ is a scalar coefficient $u$ is in $H^1$ and $v$ is in $H(curl)$. */
 class MixedCrossGradCurlIntegrator : public MixedVectorIntegrator
 {
 public:
    MixedCrossGradCurlIntegrator(VectorCoefficient &vq)
       : MixedVectorIntegrator(vq, false) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (test_fe.GetCurlDim() == 3 &&
               trial_fe.GetRangeType()  == mfem::FiniteElement::SCALAR &&
@@ -1453,42 +1921,42 @@ public:
               test_fe.GetDerivType() == mfem::FiniteElement::CURL );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedCrossGradCurlIntegrator"
              "Trial space must be a scalar field in 3D with a gradient"
              "and the test space must be a vector field with a curl";
    }
 
-   inline virtual int GetTrialVDim(const FiniteElement & trial_fe)
+   int GetTrialVDim(const FiniteElement & trial_fe) override
    { return space_dim; }
 
-   inline virtual void CalcTrialShape(const FiniteElement & trial_fe,
-                                      ElementTransformation &Trans,
-                                      DenseMatrix & shape)
+   void CalcTrialShape(const FiniteElement & trial_fe,
+                       ElementTransformation &Trans,
+                       DenseMatrix & shape) override
    { trial_fe.CalcPhysDShape(Trans, shape); }
 
-   inline virtual int GetTestVDim(const FiniteElement & test_fe)
+   int GetTestVDim(const FiniteElement & test_fe) override
    { return test_fe.GetCurlDim(); }
 
-   inline virtual void CalcTestShape(const FiniteElement & test_fe,
-                                     ElementTransformation &Trans,
-                                     DenseMatrix & shape)
+   void CalcTestShape(const FiniteElement & test_fe,
+                      ElementTransformation &Trans,
+                      DenseMatrix & shape) override
    { test_fe.CalcPhysCurlShape(Trans, shape); }
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (\vec{V} \times u, \mathrm{curl}(v))$ in 3D and
-    where $\vec{V}$ is a vector coefficient $u$ is in $H(curl$ or $H(div)$ and $v$ is in
-    $H(curl$. */
+    where $\vec{V}$ is a vector coefficient $u$ is in $H(curl)$ or $H(div)$ and $v$ is in
+    $H(curl)$. */
 class MixedWeakCurlCrossIntegrator : public MixedVectorIntegrator
 {
 public:
    MixedWeakCurlCrossIntegrator(VectorCoefficient &vq)
       : MixedVectorIntegrator(vq, false) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetRangeDim() == 3 && test_fe.GetCurlDim() == 3 &&
               trial_fe.GetRangeType() == mfem::FiniteElement::VECTOR &&
@@ -1496,34 +1964,34 @@ public:
               test_fe.GetDerivType()  == mfem::FiniteElement::CURL );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedWeakCurlCrossIntegrator:  "
              "Trial space must be a vector field in 3D "
              "and the test space must be a vector field with a curl";
    }
 
-   inline virtual int GetTestVDim(const FiniteElement & test_fe)
+   int GetTestVDim(const FiniteElement & test_fe) override
    { return test_fe.GetCurlDim(); }
 
-   inline virtual void CalcTestShape(const FiniteElement & test_fe,
-                                     ElementTransformation &Trans,
-                                     DenseMatrix & shape)
+   void CalcTestShape(const FiniteElement & test_fe,
+                      ElementTransformation &Trans,
+                      DenseMatrix & shape) override
    { test_fe.CalcPhysCurlShape(Trans, shape); }
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (\vec{V} \times u, \mathrm{curl}(v))$ in 2D and
-    where $\vec{V}$ is a vector coefficient $u$ is in $H(curl$ or $H(div)$ and $v$ is in
-    $H(curl$. */
+    where $\vec{V}$ is a vector coefficient $u$ is in $H(curl)$ or $H(div)$ and $v$ is in
+    $H(curl)$. */
 class MixedScalarWeakCurlCrossIntegrator : public MixedScalarVectorIntegrator
 {
 public:
    MixedScalarWeakCurlCrossIntegrator(VectorCoefficient &vq)
       : MixedScalarVectorIntegrator(vq, true, true) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetDim() == 2 && test_fe.GetDim() == 2 &&
               trial_fe.GetRangeType() == mfem::FiniteElement::VECTOR &&
@@ -1531,16 +1999,16 @@ public:
               test_fe.GetDerivType()  == mfem::FiniteElement::CURL );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedScalarWeakCurlCrossIntegrator:  "
              "Trial space must be a vector field in 2D "
              "and the test space must be a vector field with a curl";
    }
 
-   inline virtual void CalcShape(const FiniteElement & scalar_fe,
-                                 ElementTransformation &Trans,
-                                 Vector & shape)
+   void CalcShape(const FiniteElement & scalar_fe,
+                  ElementTransformation &Trans,
+                  Vector & shape) override
    {
       DenseMatrix dshape(shape.GetData(), shape.Size(), 1);
       scalar_fe.CalcPhysCurlShape(Trans, dshape);
@@ -1548,7 +2016,7 @@ public:
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (\vec{V} \times \nabla \cdot u, v)$ in 3D or
-    in 2D and where $\vec{V}$ is a vector coefficient $u$ is in $H^1$ and $v$ is in $H(curl$ or
+    in 2D and where $\vec{V}$ is a vector coefficient $u$ is in $H^1$ and $v$ is in $H(curl)$ or
     $H(div)$. */
 class MixedCrossGradIntegrator : public MixedVectorIntegrator
 {
@@ -1556,9 +2024,9 @@ public:
    MixedCrossGradIntegrator(VectorCoefficient &vq)
       : MixedVectorIntegrator(vq, false) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (test_fe.GetRangeDim() == 3 &&
               trial_fe.GetRangeType() == mfem::FiniteElement::SCALAR &&
@@ -1566,29 +2034,29 @@ public:
               test_fe.GetRangeType()  == mfem::FiniteElement::VECTOR );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedCrossGradIntegrator:  "
              "Trial space must be a scalar field with a gradient operator"
              " and the test space must be a vector field both in 3D.";
    }
 
-   inline virtual int GetTrialVDim(const FiniteElement & trial_fe)
+   int GetTrialVDim(const FiniteElement & trial_fe) override
    { return space_dim; }
 
-   inline virtual void CalcTrialShape(const FiniteElement & trial_fe,
-                                      ElementTransformation &Trans,
-                                      DenseMatrix & shape)
+   void CalcTrialShape(const FiniteElement & trial_fe,
+                       ElementTransformation &Trans,
+                       DenseMatrix & shape) override
    { trial_fe.CalcPhysDShape(Trans, shape); }
 
-   inline virtual void CalcTestShape(const FiniteElement & test_fe,
-                                     ElementTransformation &Trans,
-                                     DenseMatrix & shape)
+   void CalcTestShape(const FiniteElement & test_fe,
+                      ElementTransformation &Trans,
+                      DenseMatrix & shape) override
    { test_fe.CalcVShape(Trans, shape); }
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (\vec{V} \times \mathrm{curl}(u), v)$ in 3D and
-    where $\vec{V}$ is a vector coefficient $u$ is in $H(curl$ and $v$ is in $H(curl$ or
+    where $\vec{V}$ is a vector coefficient $u$ is in $H(curl)$ and $v$ is in $H(curl)$ or
     $H(div)$. */
 class MixedCrossCurlIntegrator : public MixedVectorIntegrator
 {
@@ -1596,9 +2064,9 @@ public:
    MixedCrossCurlIntegrator(VectorCoefficient &vq)
       : MixedVectorIntegrator(vq, false) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetCurlDim() == 3 && test_fe.GetRangeDim() == 3 &&
               trial_fe.GetRangeType() == mfem::FiniteElement::VECTOR &&
@@ -1606,24 +2074,24 @@ public:
               test_fe.GetRangeType()  == mfem::FiniteElement::VECTOR );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedCrossCurlIntegrator:  "
              "Trial space must be a vector field in 3D with a curl "
              "and the test space must be a vector field";
    }
 
-   inline virtual int GetTrialVDim(const FiniteElement & trial_fe)
+   int GetTrialVDim(const FiniteElement & trial_fe) override
    { return trial_fe.GetCurlDim(); }
 
-   inline virtual void CalcTrialShape(const FiniteElement & trial_fe,
-                                      ElementTransformation &Trans,
-                                      DenseMatrix & shape)
+   void CalcTrialShape(const FiniteElement & trial_fe,
+                       ElementTransformation &Trans,
+                       DenseMatrix & shape) override
    { trial_fe.CalcPhysCurlShape(Trans, shape); }
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (\vec{V} \times \mathrm{curl}(u), v)$ in 2D and
-    where $\vec{V}$ is a vector coefficient $u$ is in $H(curl$ and $v$ is in $H(curl$ or
+    where $\vec{V}$ is a vector coefficient $u$ is in $H(curl)$ and $v$ is in $H(curl)$ or
     $H(div)$. */
 class MixedScalarCrossCurlIntegrator : public MixedScalarVectorIntegrator
 {
@@ -1631,9 +2099,9 @@ public:
    MixedScalarCrossCurlIntegrator(VectorCoefficient &vq)
       : MixedScalarVectorIntegrator(vq, false, true) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetDim() == 2 && test_fe.GetDim() == 2 &&
               trial_fe.GetRangeType() == mfem::FiniteElement::VECTOR &&
@@ -1641,16 +2109,16 @@ public:
               test_fe.GetRangeType()  == mfem::FiniteElement::VECTOR );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedCrossCurlIntegrator:  "
              "Trial space must be a vector field in 2D with a curl "
              "and the test space must be a vector field";
    }
 
-   inline virtual void CalcShape(const FiniteElement & scalar_fe,
-                                 ElementTransformation &Trans,
-                                 Vector & shape)
+   void CalcShape(const FiniteElement & scalar_fe,
+                  ElementTransformation &Trans,
+                  Vector & shape) override
    {
       DenseMatrix dshape(shape.GetData(), shape.Size(), 1);
       scalar_fe.CalcPhysCurlShape(Trans, dshape); shape *= -1.0;
@@ -1665,9 +2133,9 @@ public:
    MixedScalarCrossGradIntegrator(VectorCoefficient &vq)
       : MixedScalarVectorIntegrator(vq, true, true) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetDim() == 2 && test_fe.GetDim() == 2 &&
               trial_fe.GetRangeType() == mfem::FiniteElement::SCALAR &&
@@ -1675,78 +2143,112 @@ public:
               test_fe.GetRangeType()  == mfem::FiniteElement::SCALAR );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedScalarCrossGradIntegrator:  "
              "Trial space must be a scalar field in 2D with a gradient "
              "and the test space must be a scalar field";
    }
 
-   inline int GetVDim(const FiniteElement & vector_fe)
+   int GetVDim(const FiniteElement & vector_fe) override
    { return space_dim; }
 
-   inline virtual void CalcVShape(const FiniteElement & vector_fe,
-                                  ElementTransformation &Trans,
-                                  DenseMatrix & shape)
+   void CalcVShape(const FiniteElement & vector_fe,
+                   ElementTransformation &Trans,
+                   DenseMatrix & shape) override
    { vector_fe.CalcPhysDShape(Trans, shape); }
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (\vec{V} \times u, v)$ in 2D and where
-    $\vec{V}$ is a vector coefficient $u$ is in $H(curl$ or $H(div)$ and $v$ is in $H^1$ or $L_2$. */
+    $\vec{V}$ is a vector coefficient $u$ is in $H(curl)$ or $H(div)$ and $v$ is in $H^1$ or $L_2$. */
 class MixedScalarCrossProductIntegrator : public MixedScalarVectorIntegrator
 {
 public:
    MixedScalarCrossProductIntegrator(VectorCoefficient &vq)
       : MixedScalarVectorIntegrator(vq, true, true) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   using BilinearFormIntegrator::AssemblePA;
+   void AssemblePA(const FiniteElementSpace &trial_fes,
+                   const FiniteElementSpace &test_fes) override;
+
+   void AddMultPA(const Vector &x, Vector &y) const override;
+   void AddMultTransposePA(const Vector &x, Vector &y) const override;
+
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetDim() == 2 && test_fe.GetDim() == 2 &&
               trial_fe.GetRangeType() == mfem::FiniteElement::VECTOR &&
               test_fe.GetRangeType()  == mfem::FiniteElement::SCALAR );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedScalarCrossProductIntegrator:  "
              "Trial space must be a vector field in 2D "
              "and the test space must be a scalar field";
    }
+
+private:
+   Vector pa_data;
+   const DofToQuad *mapsO = nullptr;      ///< Not owned. H(div) open map.
+   const DofToQuad *mapsC = nullptr;      ///< Not owned. H(div) closed map.
+   const DofToQuad *mapsTest = nullptr;   ///< Not owned. Scalar test map.
+   const GeometricFactors *geom = nullptr;///< Not owned.
+   int dim = 0, ne = 0, dofs1D = 0, dofs1Dtest = 0, quad1D = 0;
+   bool test_map_integral = false;
 };
 
-/** Class for integrating the bilinear form $a(u,v) := (\vec{V} \times u \hat{z}, v)$ in 2D and
-    where $\vec{V}$ is a vector coefficient $u$ is in $H^1$ or $L_2$ and $v$ is in $H(curl$ or $H(div)$.
+/** @brief Class for integrating the bilinear form
+    $a(u,v) := (\vec{V} \times u \hat{z}, v)$ in 2D and where $\vec{V}$ is a
+    vector coefficient $u$ is in $H^1$ or $L_2$, $v$ is in $H(curl)$ or
+    $H(div)$, and $\hat{z}$ denotes the out-of-plane normal direction.
 
-    \todo Documentation what $\hat{z}$ is (also missing in https://mfem.org/bilininteg/).
-   */
+    @note The vector coefficient should be a 2D coefficient with implicit 0
+    third component. */
 class MixedScalarWeakCrossProductIntegrator : public MixedScalarVectorIntegrator
 {
 public:
    MixedScalarWeakCrossProductIntegrator(VectorCoefficient &vq)
       : MixedScalarVectorIntegrator(vq, false, true) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   using BilinearFormIntegrator::AssemblePA;
+   void AssemblePA(const FiniteElementSpace &trial_fes,
+                   const FiniteElementSpace &test_fes) override;
+
+   void AddMultPA(const Vector &x, Vector &y) const override;
+   void AddMultTransposePA(const Vector &x, Vector &y) const override;
+
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetDim() == 2 && test_fe.GetDim() == 2 &&
               trial_fe.GetRangeType() == mfem::FiniteElement::SCALAR &&
               test_fe.GetRangeType()  == mfem::FiniteElement::VECTOR );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedScalarWeakCrossProductIntegrator:  "
              "Trial space must be a scalar field in 2D "
              "and the test space must be a vector field";
    }
 
-   inline virtual void CalcShape(const FiniteElement & scalar_fe,
-                                 ElementTransformation &Trans,
-                                 Vector & shape)
+   void CalcShape(const FiniteElement & scalar_fe,
+                  ElementTransformation &Trans,
+                  Vector & shape) override
    { scalar_fe.CalcPhysShape(Trans, shape); shape *= -1.0; }
+
+private:
+   Vector pa_data;
+   const DofToQuad *mapsO = nullptr;      ///< Not owned. H(curl) open map.
+   const DofToQuad *mapsC = nullptr;      ///< Not owned. H(curl) closed map.
+   const DofToQuad *mapsTrial = nullptr;  ///< Not owned. Scalar trial map.
+   const GeometricFactors *geom = nullptr;///< Not owned.
+   int dim = 0, ne = 0, dofs1D = 0, dofs1Dtrial = 0, quad1D = 0;
+   bool trial_map_integral = false;
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (\vec{V} \cdot \nabla u, v)$ in 2D or
@@ -1757,28 +2259,28 @@ public:
    MixedDirectionalDerivativeIntegrator(VectorCoefficient &vq)
       : MixedScalarVectorIntegrator(vq, true) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetRangeType() == mfem::FiniteElement::SCALAR &&
               trial_fe.GetDerivType() == mfem::FiniteElement::GRAD  &&
               test_fe.GetRangeType()  == mfem::FiniteElement::SCALAR );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedDirectionalDerivativeIntegrator:  "
              "Trial space must be a scalar field with a gradient "
              "and the test space must be a scalar field";
    }
 
-   inline virtual int GetVDim(const FiniteElement & vector_fe)
+   int GetVDim(const FiniteElement & vector_fe) override
    { return space_dim; }
 
-   inline virtual void CalcVShape(const FiniteElement & vector_fe,
-                                  ElementTransformation &Trans,
-                                  DenseMatrix & shape)
+   void CalcVShape(const FiniteElement & vector_fe,
+                   ElementTransformation &Trans,
+                   DenseMatrix & shape) override
    { vector_fe.CalcPhysDShape(Trans, shape); }
 };
 
@@ -1790,9 +2292,9 @@ public:
    MixedGradDivIntegrator(VectorCoefficient &vq)
       : MixedScalarVectorIntegrator(vq, true) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetRangeType() == mfem::FiniteElement::SCALAR &&
               trial_fe.GetDerivType() == mfem::FiniteElement::GRAD  &&
@@ -1800,24 +2302,24 @@ public:
               test_fe.GetDerivType()  == mfem::FiniteElement::DIV   );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedGradDivIntegrator:  "
              "Trial space must be a scalar field with a gradient"
              "and the test space must be a vector field with a divergence";
    }
 
-   inline virtual int GetVDim(const FiniteElement & vector_fe)
+   int GetVDim(const FiniteElement & vector_fe) override
    { return space_dim; }
 
-   inline virtual void CalcVShape(const FiniteElement & vector_fe,
-                                  ElementTransformation &Trans,
-                                  DenseMatrix & shape)
+   void CalcVShape(const FiniteElement & vector_fe,
+                   ElementTransformation &Trans,
+                   DenseMatrix & shape) override
    { vector_fe.CalcPhysDShape(Trans, shape); shape *= -1.0; }
 
-   inline virtual void CalcShape(const FiniteElement & scalar_fe,
-                                 ElementTransformation &Trans,
-                                 Vector & shape)
+   void CalcShape(const FiniteElement & scalar_fe,
+                  ElementTransformation &Trans,
+                  Vector & shape) override
    { scalar_fe.CalcPhysDivShape(Trans, shape); }
 };
 
@@ -1829,9 +2331,9 @@ public:
    MixedDivGradIntegrator(VectorCoefficient &vq)
       : MixedScalarVectorIntegrator(vq, false) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetRangeType() == mfem::FiniteElement::VECTOR &&
               trial_fe.GetDerivType() == mfem::FiniteElement::DIV   &&
@@ -1840,24 +2342,24 @@ public:
              );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedDivGradIntegrator:  "
              "Trial space must be a vector field with a divergence"
              "and the test space must be a scalar field with a gradient";
    }
 
-   inline virtual int GetVDim(const FiniteElement & vector_fe)
+   int GetVDim(const FiniteElement & vector_fe) override
    { return space_dim; }
 
-   inline virtual void CalcVShape(const FiniteElement & vector_fe,
-                                  ElementTransformation &Trans,
-                                  DenseMatrix & shape)
+   void CalcVShape(const FiniteElement & vector_fe,
+                   ElementTransformation &Trans,
+                   DenseMatrix & shape) override
    { vector_fe.CalcPhysDShape(Trans, shape); shape *= -1.0; }
 
-   inline virtual void CalcShape(const FiniteElement & scalar_fe,
-                                 ElementTransformation &Trans,
-                                 Vector & shape)
+   void CalcShape(const FiniteElement & scalar_fe,
+                  ElementTransformation &Trans,
+                  Vector & shape) override
    { scalar_fe.CalcPhysDivShape(Trans, shape); }
 };
 
@@ -1869,34 +2371,34 @@ public:
    MixedScalarWeakDivergenceIntegrator(VectorCoefficient &vq)
       : MixedScalarVectorIntegrator(vq, false) {}
 
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetRangeType() == mfem::FiniteElement::SCALAR &&
               test_fe.GetRangeType()  == mfem::FiniteElement::SCALAR &&
               test_fe.GetDerivType()  == mfem::FiniteElement::GRAD   );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedScalarWeakDivergenceIntegrator:  "
              "Trial space must be a scalar field "
              "and the test space must be a scalar field with a gradient";
    }
 
-   inline int GetVDim(const FiniteElement & vector_fe)
+   int GetVDim(const FiniteElement & vector_fe) override
    { return space_dim; }
 
-   inline virtual void CalcVShape(const FiniteElement & vector_fe,
-                                  ElementTransformation &Trans,
-                                  DenseMatrix & shape)
+   void CalcVShape(const FiniteElement & vector_fe,
+                   ElementTransformation &Trans,
+                   DenseMatrix & shape) override
    { vector_fe.CalcPhysDShape(Trans, shape); shape *= -1.0; }
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (Q \nabla u, v)$ in either 2D
     or 3D and where $Q$ is an optional coefficient (of type scalar, matrix, or
-    diagonal matrix) $u$ is in $H^1$ and $v$ is in $H(curl$ or $H(div)$. Partial assembly
+    diagonal matrix) $u$ is in $H^1$ and $v$ is in $H(curl)$ or $H(div)$. Partial assembly
     (PA) is supported but could be further optimized by using more efficient
     threading and shared memory.
 */
@@ -1912,7 +2414,7 @@ public:
       : MixedVectorIntegrator(mq) {}
 
 protected:
-   inline bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
       const FiniteElement & test_fe) const override
    {
@@ -1920,19 +2422,19 @@ protected:
               test_fe.GetRangeType()  == mfem::FiniteElement::VECTOR );
    }
 
-   inline const char * FiniteElementTypeFailureMessage() const override
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedVectorGradientIntegrator:  "
              "Trial spaces must be $H^1$ and the test space must be a "
              "vector field in 2D or 3D";
    }
 
-   inline int GetTrialVDim(const FiniteElement & trial_fe) override
+   int GetTrialVDim(const FiniteElement & trial_fe) override
    { return space_dim; }
 
-   inline void CalcTrialShape(const FiniteElement & trial_fe,
-                              ElementTransformation &Trans,
-                              DenseMatrix & shape) override
+   void CalcTrialShape(const FiniteElement & trial_fe,
+                       ElementTransformation &Trans,
+                       DenseMatrix & shape) override
    {
       trial_fe.CalcPhysDShape(Trans, shape);
    }
@@ -1953,11 +2455,14 @@ private:
    const DofToQuad *mapsC;         ///< Not owned. DOF-to-quad map, closed.
    const GeometricFactors *geom;   ///< Not owned
    int dim, ne, dofs1D, quad1D;
+   int op_entries;
+   FiniteElement::DerivType test_fetype =
+      mfem::FiniteElement::NONE; ///< Derivative type of the vector test space.
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (Q \mathrm{curl}(u), v)$ in 3D and
     where $Q$ is an optional coefficient (of type scalar, matrix, or diagonal
-    matrix) $u$ is in $H(curl$ and $v$ is in $H(div)$ or $H(curl$. */
+    matrix) $u$ is in $H(curl)$ and $v$ is in $H(div)$ or $H(curl)$. */
 class MixedVectorCurlIntegrator : public MixedVectorIntegrator
 {
 public:
@@ -1970,7 +2475,7 @@ public:
       : MixedVectorIntegrator(mq) {}
 
 protected:
-   inline bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
       const FiniteElement & test_fe) const override
    {
@@ -1979,19 +2484,19 @@ protected:
               test_fe.GetRangeType()  == mfem::FiniteElement::VECTOR );
    }
 
-   inline const char * FiniteElementTypeFailureMessage() const override
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedVectorCurlIntegrator:  "
              "Trial space must be H(Curl) and the test space must be a "
              "vector field in 3D";
    }
 
-   inline int GetTrialVDim(const FiniteElement & trial_fe) override
+   int GetTrialVDim(const FiniteElement & trial_fe) override
    { return trial_fe.GetCurlDim(); }
 
-   inline void CalcTrialShape(const FiniteElement & trial_fe,
-                              ElementTransformation &Trans,
-                              DenseMatrix & shape) override
+   void CalcTrialShape(const FiniteElement & trial_fe,
+                       ElementTransformation &Trans,
+                       DenseMatrix & shape) override
    {
       trial_fe.CalcPhysCurlShape(Trans, shape);
    }
@@ -2016,7 +2521,7 @@ private:
 
 /** Class for integrating the bilinear form $a(u,v) := (Q u, \mathrm{curl}(v))$ in 3D and
     where $Q$ is an optional coefficient (of type scalar, matrix, or diagonal
-    matrix) $u$ is in $H(div)$ or $H(curl$ and $v$ is in $H(curl$. */
+    matrix) $u$ is in $H(div)$ or $H(curl)$ and $v$ is in $H(curl)$. */
 class MixedVectorWeakCurlIntegrator : public MixedVectorIntegrator
 {
 public:
@@ -2029,7 +2534,7 @@ public:
       : MixedVectorIntegrator(mq) {}
 
 protected:
-   inline bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
       const FiniteElement & test_fe) const override
    {
@@ -2038,19 +2543,19 @@ protected:
               test_fe.GetDerivType()  == mfem::FiniteElement::CURL );
    }
 
-   inline const char * FiniteElementTypeFailureMessage() const override
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedVectorWeakCurlIntegrator:  "
              "Trial space must be vector field in 3D and the "
              "test space must be H(Curl)";
    }
 
-   inline int GetTestVDim(const FiniteElement & test_fe) override
+   int GetTestVDim(const FiniteElement & test_fe) override
    { return test_fe.GetCurlDim(); }
 
-   inline void CalcTestShape (const FiniteElement & test_fe,
-                              ElementTransformation &Trans,
-                              DenseMatrix & shape) override
+   void CalcTestShape (const FiniteElement & test_fe,
+                       ElementTransformation &Trans,
+                       DenseMatrix & shape) override
    {
       test_fe.CalcPhysCurlShape(Trans, shape);
    }
@@ -2073,7 +2578,7 @@ private:
 
 /** Class for integrating the bilinear form $a(u,v) := - (Q u, \nabla v)$ in either
     2D or 3D and where $Q$ is an optional coefficient (of type scalar, matrix, or
-    diagonal matrix) $u$ is in $H(div)$ or $H(curl$ and $v$ is in $H^1$. */
+    diagonal matrix) $u$ is in $H(div)$ or $H(curl)$ and $v$ is in $H^1$. */
 class MixedVectorWeakDivergenceIntegrator : public MixedVectorIntegrator
 {
 public:
@@ -2086,27 +2591,27 @@ public:
       : MixedVectorIntegrator(mq) {}
 
 protected:
-   inline virtual bool VerifyFiniteElementTypes(
+   bool VerifyFiniteElementTypes(
       const FiniteElement & trial_fe,
-      const FiniteElement & test_fe) const
+      const FiniteElement & test_fe) const override
    {
       return (trial_fe.GetRangeType() == mfem::FiniteElement::VECTOR &&
               test_fe.GetDerivType()  == mfem::FiniteElement::GRAD );
    }
 
-   inline virtual const char * FiniteElementTypeFailureMessage() const
+   const char * FiniteElementTypeFailureMessage() const override
    {
       return "MixedVectorWeakDivergenceIntegrator:  "
              "Trial space must be vector field and the "
              "test space must be H1";
    }
 
-   inline virtual int GetTestVDim(const FiniteElement & test_fe)
+   int GetTestVDim(const FiniteElement & test_fe) override
    { return space_dim; }
 
-   inline virtual void CalcTestShape(const FiniteElement & test_fe,
-                                     ElementTransformation &Trans,
-                                     DenseMatrix & shape)
+   void CalcTestShape(const FiniteElement & test_fe,
+                      ElementTransformation &Trans,
+                      DenseMatrix & shape) override
    {
       test_fe.CalcPhysDShape(Trans, shape);
       shape *= -1.0;
@@ -2117,7 +2622,7 @@ protected:
     scalar coefficient, $u$ is in ($H^1$), and $v$ is a vector with components
     $v_i$ in ($H^1$) or ($L^2$).
 
-    See also MixedVectorGradientIntegrator when $v$ is in $H(curl$. */
+    See also MixedVectorGradientIntegrator when $v$ is in $H(curl)$. */
 class GradientIntegrator : public BilinearFormIntegrator
 {
 protected:
@@ -2357,7 +2862,9 @@ public:
 
    bool SupportsCeed() const override { return DeviceCanUseCeed(); }
 
-   Coefficient *GetCoefficient() const { return Q; }
+   MFEM_DEPRECATED Coefficient *GetCoefficient() const { return Q; }
+
+   CoefficientBase *GetCoefficientBase() const { return CoefficientBase::Get(Q, VQ, MQ); }
 
    template <int DIM, int D1D, int Q1D>
    static void AddSpecialization()
@@ -2452,10 +2959,10 @@ public:
    void AssembleEA(const FiniteElementSpace &fes, Vector &emat,
                    const bool add) override;
 
-   virtual void AssembleEABoundary(const FiniteElementSpace &fes, Vector &emat,
-                                   const bool add) override;
+   void AssembleEABoundary(const FiniteElementSpace &fes, Vector &emat,
+                           const bool add) override;
 
-   virtual void AssembleDiagonalPA(Vector &diag) override;
+   void AssembleDiagonalPA(Vector &diag) override;
 
    void AssembleDiagonalMF(Vector &diag) override;
 
@@ -2477,6 +2984,8 @@ public:
    bool SupportsCeed() const override { return DeviceCanUseCeed(); }
 
    const Coefficient *GetCoefficient() const { return Q; }
+
+   CoefficientBase *GetCoefficientBase() const { return Q; }
 
    template <int DIM, int D1D, int Q1D>
    static void AddSpecialization()
@@ -2535,6 +3044,9 @@ private:
 
 public:
    ConvectionIntegrator(VectorCoefficient &q, real_t a = 1.0);
+
+   /// Get the velocity coefficient $Q$
+   VectorCoefficient& GetVelocity() const { return *Q; }
 
    void AssembleElementMatrix(const FiniteElement &,
                               ElementTransformation &,
@@ -2608,6 +3120,10 @@ class ConservativeConvectionIntegrator : public TransposeIntegrator
 public:
    ConservativeConvectionIntegrator(VectorCoefficient &q, real_t a = 1.0)
       : TransposeIntegrator(new ConvectionIntegrator(q, -a)) { }
+
+   /// Get the velocity coefficient $q$
+   VectorCoefficient& GetVelocity() const
+   { return static_cast<ConvectionIntegrator*>(bfi)->GetVelocity(); }
 };
 
 /// $\alpha (Q \cdot \nabla u, v)$ using the "group" FE discretization
@@ -2672,6 +3188,14 @@ public:
    int GetVDim() const { return vdim; }
    void SetVDim(int vdim_) { vdim = vdim_; }
 
+   /** @brief Return the default integration rule, of order
+       trial_order + test_order + Trans.OrderW() + Q_order, used by the
+       legacy, partial, element and full assembly when no integration rule
+       has been set. */
+   const IntegrationRule &GetRule(const FiniteElement &trial_fe,
+                                  const FiniteElement &test_fe,
+                                  const ElementTransformation &Trans) const;
+
    void AssembleElementMatrix(const FiniteElement &el,
                               ElementTransformation &Trans,
                               DenseMatrix &elmat) override;
@@ -2682,6 +3206,11 @@ public:
 
    using BilinearFormIntegrator::AssemblePA;
    void AssemblePA(const FiniteElementSpace &fes) override;
+   /** @brief Assemble the element matrices, coupling all the vector
+       components, for tensor product elements.
+       @see BilinearFormIntegrator::AssembleEA() for the buffer size and layout. */
+   void AssembleEA(const FiniteElementSpace &fes, Vector &emat,
+                   const bool add = true) override;
    void AssembleMF(const FiniteElementSpace &fes) override;
    void AssembleDiagonalPA(Vector &diag) override;
    void AssembleDiagonalMF(Vector &diag) override;
@@ -2911,7 +3440,9 @@ public:
    void AddAbsMultPA(const Vector &x, Vector &y) const override;
    void AssembleDiagonalPA(Vector& diag) override;
 
-   const Coefficient *GetCoefficient() const { return Q; }
+   MFEM_DEPRECATED const Coefficient *GetCoefficient() const { return Q; }
+
+   CoefficientBase *GetCoefficientBase() const { return CoefficientBase::Get(Q, DQ, MQ); }
 
    /// arguments: d1d, q1d, symmetric, NE, bo, bc, bot, bct, gc, gct, pa_data,
    /// x, y, useAbs
@@ -2972,8 +3503,8 @@ public:
 /** Class for integrating the bilinear form $a(u,v) := (Q \mathrm{curl}(u), v)$ where $Q$ is
     an optional scalar coefficient, and $v$ is a vector with components $v_i$ in
     the $L_2$ or $H^1$ space. This integrator handles 3 cases:
-    1. u ∈ $H(curl$ in 3D, $v$ is a 3D vector with components $v_i$ in $L^2$ or $H^1$
-    2. u ∈ $H(curl$ in 2D, $v$ is a scalar field in $L^2$ or $H^1$
+    1. u ∈ $H(curl)$ in 3D, $v$ is a 3D vector with components $v_i$ in $L^2$ or $H^1$
+    2. u ∈ $H(curl)$ in 2D, $v$ is a scalar field in $L^2$ or $H^1$
     3. u is a scalar field in $H^1$, i.e, $\mathrm{curl}(u) := \begin{pmatrix} 0 & 1 \\ -1 & 0 \end{pmatrix}$, $\nabla u$ and $v$ is a
         2D vector field with components $v_i$ in $L^2$ or $H^1$ space.
 
@@ -3000,14 +3531,13 @@ public:
 };
 
 /** Integrator for $(Q u, v)$, where $Q$ is an optional coefficient (of type scalar,
-    vector (diagonal matrix), or matrix), trial function $u$ is in $H(curl$ or
-    $H(div)$, and test function $v$ is in $H(curl$, $H(div)$, or $v=(v_1,\dots,v_n)$, where
+    vector (diagonal matrix), or matrix), trial function $u$ is in $H(curl)$ or
+    $H(div)$, and test function $v$ is in $H(curl)$, $H(div)$, or $v=(v_1,\dots,v_n)$, where
     $v_i$ are in $H^1$. */
-class VectorFEMassIntegrator: public BilinearFormIntegrator
+class VectorFEMassIntegrator : public BilinearFormIntegrator
 {
 private:
-   void Init(Coefficient *q, DiagonalMatrixCoefficient *dq, MatrixCoefficient *mq)
-   { Q = q; DQ = dq; MQ = mq; }
+   void Init(Coefficient *q, DiagonalMatrixCoefficient *dq, MatrixCoefficient *mq);
 
 #ifndef MFEM_THREAD_SAFE
    Vector shape;
@@ -3030,7 +3560,8 @@ protected:
    const DofToQuad *mapsOtest;     ///< Not owned. DOF-to-quad map, open.
    const DofToQuad *mapsCtest;     ///< Not owned. DOF-to-quad map, closed.
    const GeometricFactors *geom;   ///< Not owned
-   int dim, ne, nq, dofs1D, dofs1Dtest, quad1D, trial_fetype, test_fetype;
+   int dim, ne, nq, dofs1D, dofs1Dtest, quad1D;
+   FiniteElement::DerivType trial_fetype, test_fetype;
    bool symmetric = true; ///< False if using a nonsymmetric matrix coefficient
 
 public:
@@ -3060,7 +3591,32 @@ public:
    void AssembleEA(const FiniteElementSpace &fes, Vector &emat,
                    const bool add) override;
 
-   const Coefficient *GetCoefficient() const { return Q; }
+   MFEM_DEPRECATED const Coefficient *GetCoefficient() const { return Q; }
+
+   CoefficientBase *GetCoefficientBase() const { return CoefficientBase::Get(Q, DQ, MQ); }
+
+   using ApplyKernelType =
+      void (*)(const int NE, bool symmetric, const bool scalar_coeff,
+               const Array<real_t> &trialBO, const Array<real_t> &trialBC,
+               const Array<real_t> &testBOt, const Array<real_t> &testBCt,
+               const Vector &pa_data, const Vector &x, Vector &y,
+               const int triald1d, const int testd1d, const int q1d);
+
+   /// parameters: trial_fetype, test_fetype, ndims, trial_d1d, test_d1d, q1d
+   MFEM_REGISTER_KERNELS(ApplyPAKernels, ApplyKernelType,
+                         (FiniteElement::DerivType, FiniteElement::DerivType,
+                          int, int, int, int));
+
+   struct Kernels { Kernels(); };
+
+   template <FiniteElement::DerivType TrialType,
+             FiniteElement::DerivType TestType, int DIM, int TRIAL_D1D,
+             int TEST_D1D, int Q1D>
+   static void AddSpecialization()
+   {
+      ApplyPAKernels::Specialization<TrialType, TestType, DIM, TRIAL_D1D,
+                     TEST_D1D, Q1D>::Add();
+   }
 };
 
 /** Integrator for $(Q \nabla \cdot u, v)$ where $u=(u_1,\cdots,u_n)$ and all $u_i$ are in the same
@@ -3138,6 +3694,48 @@ protected:
    }
 };
 
+/** Integrator for $(Q \nabla \cdot u, v)$ where $u$ is the decomposed stress
+    tensor (scalar and symmetric gradient parts) with all components in the
+    same scalar FE space; $v$ is the displacement also in a (different)
+    scalar FE space.  */
+class StressDivergenceIntegrator : public BilinearFormIntegrator
+{
+protected:
+   real_t sign;
+   Coefficient *Q;
+
+private:
+   Vector shape;
+   DenseMatrix dshape;
+   DenseMatrix gshape;
+   DenseMatrix Jadj;
+
+public:
+   StressDivergenceIntegrator(real_t s = 1.)
+      : sign(s), Q(NULL) {  }
+
+   StressDivergenceIntegrator(Coefficient &Q_, real_t s = 1.)
+      : sign(s), Q(&Q_) {  }
+
+   void AssembleElementMatrix2(const FiniteElement &trial_fe,
+                               const FiniteElement &test_fe,
+                               ElementTransformation &Trans,
+                               DenseMatrix &elmat) override;
+
+   static const IntegrationRule &GetRule(const FiniteElement &trial_fe,
+                                         const FiniteElement &test_fe,
+                                         const ElementTransformation &Trans);
+
+protected:
+   const IntegrationRule* GetDefaultIntegrationRule(
+      const FiniteElement& trial_fe,
+      const FiniteElement& test_fe,
+      const ElementTransformation& trans) const override
+   {
+      return &GetRule(trial_fe, test_fe, trans);
+   }
+};
+
 /// $(Q \nabla \cdot u, \nabla \cdot v)$ for Raviart-Thomas elements
 class DivDivIntegrator: public BilinearFormIntegrator
 {
@@ -3157,9 +3755,8 @@ private:
    int dim, ne, dofs1D, quad1D;
 
 public:
-   DivDivIntegrator() { Q = NULL; }
-   DivDivIntegrator(Coefficient &q, const IntegrationRule *ir = NULL) :
-      BilinearFormIntegrator(ir), Q(&q) { }
+   DivDivIntegrator();
+   DivDivIntegrator(Coefficient &q, const IntegrationRule *ir = NULL);
 
    void AssembleElementMatrix(const FiniteElement &el,
                               ElementTransformation &Trans,
@@ -3177,7 +3774,26 @@ public:
    void AssembleEA(const FiniteElementSpace &fes, Vector &emat,
                    const bool add) override;
 
-   const Coefficient *GetCoefficient() const { return Q; }
+   MFEM_DEPRECATED const Coefficient *GetCoefficient() const { return Q; }
+
+   CoefficientBase *GetCoefficientBase() const { return Q; }
+
+   /// arguments: d1d, q1d, NE, Bo, Gc, Bot, Gct, pa_data, x, y
+   using ApplyKernelType = void (*)(const int, const int, const int,
+                                    const Array<real_t> &,
+                                    const Array<real_t> &,
+                                    const Array<real_t> &,
+                                    const Array<real_t> &, const Vector &,
+                                    const Vector &, Vector &);
+
+   /// parameters: dim, d1d, q1d
+   MFEM_REGISTER_KERNELS(ApplyPAKernels, ApplyKernelType, (int, int, int));
+   struct Kernels { Kernels(); };
+
+   template <int DIM, int D1D, int Q1D> static void AddSpecialization()
+   {
+      ApplyPAKernels::Specialization<DIM, D1D, Q1D>::Add();
+   }
 };
 
 /** Class for integrating the bilinear form $a(u,v) := (Q \nabla u, \nabla v)$,
@@ -3326,6 +3942,10 @@ private:
    /// Set up the quadrature space and project lambda and mu coefficients
    void SetUpQuadratureSpaceAndCoefficients(const FiniteElementSpace &fes);
 
+   /// @brief Set up the data shared by the PA and EA kernels: quadrature
+   /// space, projected coefficients, DofToQuad maps and geometric factors.
+   void SetUpAssemblyData(const FiniteElementSpace &fes);
+
 public:
    ElasticityIntegrator(Coefficient &l, Coefficient &m)
    { lambda = &l; mu = &m; }
@@ -3346,6 +3966,13 @@ public:
    void AddMultPA(const Vector &x, Vector &y) const override;
 
    void AddMultTransposePA(const Vector &x, Vector &y) const override;
+
+   /** @brief Assemble the element matrices of the vector operator, coupling
+       all dimensional components, on device. Supports both Ordering::byNODES
+       and Ordering::byVDIM.
+       @see BilinearFormIntegrator::AssembleEA() for the buffer size and layout. */
+   void AssembleEA(const FiniteElementSpace &fes, Vector &emat,
+                   const bool add = true) override;
 
    /** Compute the stress corresponding to the local displacement @a $u$ and
        interpolate it at the nodes of the given @a fluxelem. Only the symmetric
@@ -3525,13 +4152,116 @@ private:
    void SetupPA(const FiniteElementSpace &fes, FaceType type);
 };
 
+/** Integrator for the DG form:
+    $$
+      \alpha \langle \rho_u \{v\},[w \cdot n] \rangle
+      + \beta \langle \rho_u (u \cdot n) / |u \cdot n| [v],[w \cdot n] \rangle,
+    $$
+    where $v$ is the scalar trial variable and $w$ is the vector test variable.
+    $\rho$/$u$ are given scalar/vector coefficients. $\{v\}$ represents the
+    average value of $v$ on the face and $[v]$ is the jump such that
+    $\{v\}=(v_1+v_2)/2$ and $[v]=(v_1-v_2)$ for the face between elements $1$
+    and $2$. For boundary elements, $v_2=0$. The vector coefficient, $u$, is
+    assumed to be continuous across the faces and when given the scalar
+    coefficient, $\rho$, is assumed to be discontinuous. The integrator uses
+    the upwind value of $\rho$, denoted by $\rho_u$, which is value from the
+    side into which the vector coefficient, $u$, points.
+    */
+class DGNormalTraceIntegrator : public BilinearFormIntegrator
+{
+protected:
+   Coefficient *rho = nullptr;
+   VectorCoefficient *u = nullptr;
+   real_t alpha, beta;
+
+private:
+   DenseMatrix te_vshape1, te_vshape2;
+   Vector tr_shape1, te_shape1, tr_shape2, te_shape2;
+
+public:
+   /// Construct integrator with $\rho = 1$, $\beta = 0$.
+   DGNormalTraceIntegrator(real_t a) : alpha(a), beta(0.) { }
+
+   /// Construct integrator with $\rho = 1$, $\beta = \alpha/2$.
+   DGNormalTraceIntegrator(VectorCoefficient &u_, real_t a)
+      : u(&u_), alpha(a), beta(0.5*a) { }
+
+   /// Construct integrator with $\rho = 1$.
+   DGNormalTraceIntegrator(VectorCoefficient &u_, real_t a, real_t b)
+      : u(&u_), alpha(a), beta(b) { }
+
+   DGNormalTraceIntegrator(Coefficient &rho_, VectorCoefficient &u_,
+                           real_t a, real_t b)
+      : rho(&rho_), u(&u_), alpha(a), beta(b) { }
+
+   using BilinearFormIntegrator::AssembleFaceMatrix;
+   void AssembleFaceMatrix(const FiniteElement &trial_fe1,
+                           const FiniteElement &test_fe1,
+                           const FiniteElement &trial_fe2,
+                           const FiniteElement &test_fe2,
+                           FaceElementTransformations &Trans,
+                           DenseMatrix &elmat) override;
+};
+
+/** Integrator for the DG form:
+    $$
+      \alpha \langle \rho_u \{v\},[w \cdot n] \rangle
+      + \beta \langle \rho_u (u \cdot n) / |u \cdot n| [v],[w \cdot n] \rangle,
+    $$
+    where $v$ is the trial displacement variable and $w$ is the test decomposed
+    stress tensor (scalar and symmetric gradient parts). $\rho$/$u$ are given
+    scalar/vector coefficients. $\{v\}$ represents the average value of $v$ on
+    the face and $[v]$ is the jump such that $\{v\}=(v_1+v_2)/2$ and
+    $[v]=(v_1-v_2)$ for the face between elements $1$ and $2$. For boundary
+    elements, $v_2=0$. The vector coefficient, $u$, is assumed to be continuous
+    across the faces and when given the scalar coefficient, $\rho$, is assumed
+    to be discontinuous. The integrator uses the upwind value of $\rho$,
+    denoted by $\rho_u$, which is value from the side into which the vector
+    coefficient, $u$, points.
+    */
+class DGNormalStressIntegrator : public BilinearFormIntegrator
+{
+protected:
+   Coefficient *rho;
+   VectorCoefficient *u;
+   real_t alpha, beta;
+
+private:
+   Vector tr_shape1, te_shape1, tr_shape2, te_shape2;
+
+public:
+   /// Construct integrator with $\rho = 1$, $\beta = 0$.
+   DGNormalStressIntegrator(real_t a)
+   { rho = NULL; u = NULL; alpha = a; beta = 0.; }
+
+   /// Construct integrator with $\rho = 1$, $\beta = \alpha/2$.
+   DGNormalStressIntegrator(VectorCoefficient &u_, real_t a)
+   { rho = NULL; u = &u_; alpha = a; beta = 0.5*a; }
+
+   /// Construct integrator with $\rho = 1$.
+   DGNormalStressIntegrator(VectorCoefficient &u_, real_t a, real_t b)
+   { rho = NULL; u = &u_; alpha = a; beta = b; }
+
+   DGNormalStressIntegrator(Coefficient &rho_, VectorCoefficient &u_,
+                            real_t a, real_t b)
+   { rho = &rho_; u = &u_; alpha = a; beta = b; }
+
+   using BilinearFormIntegrator::AssembleFaceMatrix;
+   void AssembleFaceMatrix(const FiniteElement &trial_fe1,
+                           const FiniteElement &test_fe1,
+                           const FiniteElement &trial_fe2,
+                           const FiniteElement &test_fe2,
+                           FaceElementTransformations &Trans,
+                           DenseMatrix &elmat) override;
+};
+
 // Alias for @a DGTraceIntegrator.
 using ConservativeDGTraceIntegrator = DGTraceIntegrator;
 
 /** Integrator that represents the face terms used for the non-conservative
     DG discretization of the convection equation:
     $$
-      -\alpha \langle \rho_u (u \cdot n) \{v\},[w] \rangle + \beta \langle \rho_u |u \cdot n| [v],[w] \rangle.
+      -\alpha \langle \rho_u [v], (u \cdot n) \{w\} \rangle + \beta \langle \rho_u [v], |u \cdot n| [w] \rangle.
     $$
     This integrator can be used with together with ConvectionIntegrator to
     implement an upwind DG discretization in non-conservative form, see ex9 and
@@ -3820,17 +4550,22 @@ public:
                            DenseMatrix &elmat) override;
 };
 
-/** Integrator for the form:$ \langle v, [w \cdot n] \rangle $ over all faces (the interface) where
-    the trial variable $v$ is defined on the interface and the test variable $w$ is
-    in an $H(div)$-conforming space. */
+/** Integrator for the form:$ \langle v, [w \cdot n] \rangle $ over all faces
+    (the interface) where the trial variable $v$ is defined on the interface
+    and the test variable $w$ is in an $H(div)$-conforming space or in a DG
+    space. */
 class NormalTraceJumpIntegrator : public BilinearFormIntegrator
 {
+protected:
+   real_t sign;
+
 private:
    Vector face_shape, normal, shape1_n, shape2_n;
    DenseMatrix shape1, shape2;
 
 public:
-   NormalTraceJumpIntegrator() { }
+   NormalTraceJumpIntegrator(real_t sign_ = 1.) : sign(sign_) { }
+
    using BilinearFormIntegrator::AssembleFaceMatrix;
    void AssembleFaceMatrix(const FiniteElement &trial_face_fe,
                            const FiniteElement &test_fe1,
@@ -3843,6 +4578,29 @@ public:
                                 const FiniteElementSpace &test_fes,
                                 Vector &emat,
                                 const bool add = true) override;
+};
+
+/** Integrator for the form:$ \langle v, [w \cdot n] \rangle $ over all faces
+    (the interface) where the trial variable $v$ is defined on the interface
+    and the test decomposed stress variable $w$ (scalar and symmetric gradient
+    parts) is in a DG space. */
+class NormalStressJumpIntegrator : public BilinearFormIntegrator
+{
+protected:
+   real_t sign;
+
+private:
+   Vector face_shape, shape1, shape2;
+
+public:
+   NormalStressJumpIntegrator(real_t sign_ = 1.) : sign(sign_) { }
+
+   using BilinearFormIntegrator::AssembleFaceMatrix;
+   void AssembleFaceMatrix(const FiniteElement &trial_face_fe,
+                           const FiniteElement &test_fe1,
+                           const FiniteElement &test_fe2,
+                           FaceElementTransformations &Trans,
+                           DenseMatrix &elmat) override;
 };
 
 /** Integrator for the DPG form:$ \langle v, w \rangle $ over a face (the interface) where
@@ -3882,9 +4640,9 @@ public:
 
 
 /** Integrator for the form: $\langle v, w \times n \rangle$ over a face (the interface)
- *  In 3D the trial variable $v$ is defined on the interface ($H^{-1/2}$(curl), trace of $H(curl$)
+ *  In 3D the trial variable $v$ is defined on the interface ($H^{-1/2}$(curl), trace of $H(curl)$)
  *  In 2D it's defined on the interface ($H^{1/2}$, trace of $H^1$)
- *  The test variable $w$ is in an $H(curl$-conforming space. */
+ *  The test variable $w$ is in an $H(curl)$-conforming space. */
 class TangentTraceIntegrator : public BilinearFormIntegrator
 {
 private:
@@ -3932,7 +4690,7 @@ class DiscreteInterpolator : public BilinearFormIntegrator { };
 
 
 /** Class for constructing the gradient as a DiscreteLinearOperator from an
-    $H^1$-conforming space to an $H(curl$-conforming space. The range space can be
+    $H^1$-conforming space to an $H(curl)$-conforming space. The range space can be
     vector $L_2$ space as well. */
 class GradientInterpolator : public DiscreteInterpolator
 {
@@ -3951,7 +4709,7 @@ public:
    /** @brief Setup method for PA data.
 
        @param[in] trial_fes   $H^1$ Lagrange space
-       @param[in] test_fes    $H(curl$ Nedelec space
+       @param[in] test_fes    $H(curl)$ Nedelec space
     */
    void AssemblePA(const FiniteElementSpace &trial_fes,
                    const FiniteElementSpace &test_fes) override;
@@ -4041,12 +4799,62 @@ public:
     discrete curl matrix. */
 class CurlInterpolator : public DiscreteInterpolator
 {
+   // members only required for partial assembly
+   /// 1D finite elements that generate and own the 1D DofToQuad maps below
+   std::unique_ptr<FiniteElement> closed_dofquad_fe;
+   std::unique_ptr<FiniteElement> open_dofquad_fe;
+   const DofToQuad *maps_C_C =
+      nullptr; // one-d map with Lobatto rows, Lobatto columns
+   const DofToQuad *maps_O_C =
+      nullptr; // one-d map with Legendre rows, Lobatto columns
+   const DofToQuad *maps_O_O =
+      nullptr; // one-d map with Legendre rows, Legendre columns
+
+   int dim, ne;
+   // "dof" are the domain fespace dof counts
+   int ndof_o;
+   // "quads" are the range fespace dof counts
+   int nquad_o;
+   int c_dofs1D = 0;
+   int o_dofs1D = 0;
+   int pa_mode_2d = 0;
+
+   Vector pa_data;
+
 public:
+   CurlInterpolator();
+
    void AssembleElementMatrix2(const FiniteElement &dom_fe,
                                const FiniteElement &ran_fe,
                                ElementTransformation &Trans,
                                DenseMatrix &elmat) override
    { ran_fe.ProjectCurl(dom_fe, Trans, elmat); }
+
+   void AssemblePA(const FiniteElementSpace &dom_fes,
+                   const FiniteElementSpace &ran_fes) override;
+   void AssemblePA(const FiniteElementSpace &fes) override
+   {
+      AssemblePA(fes, fes);
+   }
+   void AddMultPA(const Vector &x, Vector &y) const override;
+   void AddMultTransposePA(const Vector &x, Vector &y) const override;
+
+   using ApplyKernelType = void (*)(const int ne, const int ndof_o,
+                                    const int nquad_o, const Vector &pa,
+                                    const Vector &x, Vector &y);
+
+   /// arguments: DIM, ndof_o, nquad_o
+   MFEM_REGISTER_KERNELS(ApplyPAKernels, ApplyKernelType, (int, int, int));
+   /// arguments: DIM, ndof_o, nquad_o
+   MFEM_REGISTER_KERNELS(ApplyTPAKernels, ApplyKernelType, (int, int, int));
+
+   template <int DIM, int NDOF_O, int NQUAD_O> static void AddSpecialization()
+   {
+      ApplyPAKernels::Specialization<DIM, NDOF_O, NQUAD_O>::Add();
+      ApplyTPAKernels::Specialization<DIM, NDOF_O, NQUAD_O>::Add();
+   }
+
+   struct Kernels { Kernels(); };
 };
 
 
@@ -4133,7 +4941,7 @@ protected:
 };
 
 /** Interpolator of the 2D cross product between a vector coefficient and an
-    $H(curl$-conforming field onto an $L_2$-conforming field. */
+    $H(curl)$-conforming field onto an $L_2$-conforming field. */
 class ScalarCrossProductInterpolator : public DiscreteInterpolator
 {
 public:
@@ -4149,7 +4957,7 @@ protected:
 };
 
 /** Interpolator of the cross product between a vector coefficient and an
-    $H(curl$-conforming field onto an $H(div)$-conforming field. The range space
+    $H(curl)$-conforming field onto an $H(div)$-conforming field. The range space
     can also be vector $L_2$. */
 class VectorCrossProductInterpolator : public DiscreteInterpolator
 {

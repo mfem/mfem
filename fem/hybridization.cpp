@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -30,7 +30,7 @@ namespace mfem
 
 Hybridization::Hybridization(FiniteElementSpace *fespace,
                              FiniteElementSpace *c_fespace)
-   : fes(*fespace), c_fes(*c_fespace)
+   : Operator(c_fespace->GetVSize()), fes(*fespace), c_fes(*c_fespace)
 {
 #ifdef MFEM_USE_MPI
    pH.SetType(Operator::Hypre_ParCSR);
@@ -57,14 +57,7 @@ void Hybridization::ConstructC()
    int num_hat_dofs = hat_offsets[NE];
    Array<int> vdofs, c_vdofs;
 
-#if defined(MFEM_USE_DOUBLE)
-   constexpr real_t mtol = 1e-12;
-#elif defined(MFEM_USE_SINGLE)
-   constexpr real_t mtol = 4e-6;
-#else
-#error "Only single and double precision are supported!"
-   constexpr real_t mtol = 1.;
-#endif
+   constexpr real_t mtol = MFEM_PRECISION_SWITCH(1e-12,4e-6f);
 
    int c_num_face_nbr_dofs = 0;
 #ifdef MFEM_USE_MPI
@@ -963,6 +956,18 @@ void Hybridization::ReduceRHS(const Vector &b, Vector &b_r) const
    b_r.SetSize(Ct->Width());
    Ct->MultTranspose(bf, b_r);
 #endif
+}
+
+void Hybridization::Mult(const Vector &x, Vector &y) const
+{
+   MFEM_VERIFY(H, "Hybridization must be finalized");
+   H->Mult(x, y);
+}
+
+Operator &Hybridization::GetGradient(const Vector &x) const
+{
+   MFEM_VERIFY(H, "Hybridization must be finalized");
+   return *H;
 }
 
 void Hybridization::ComputeSolution(const Vector &b, const Vector &sol_r,

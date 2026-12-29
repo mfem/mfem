@@ -1,4 +1,4 @@
-# Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+# Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 # at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 # LICENSE and NOTICE for details. LLNL-CODE-806117.
 #
@@ -40,6 +40,7 @@ set(SRCS
   integ/bilininteg_vecdiffusion_mf.cpp
   integ/bilininteg_vecdiffusion_pa.cpp
   integ/bilininteg_vecdiv_pa.cpp
+  integ/bilininteg_vecmass_ea.cpp
   integ/bilininteg_vecmass_mf.cpp
   integ/bilininteg_vecmass_pa.cpp
   integ/bilininteg_vectorfediv_pa.cpp
@@ -183,6 +184,11 @@ set(SRCS
   gslib/interpolate_local_3.cpp
   transfer.cpp
   hyperbolic.cpp
+  mixed_system/bilininteg_hdg.cpp
+  mixed_system/estimators_hdg.cpp
+  mixed_system/mixed_system_form.cpp
+  mixed_system/mixed_system_hybridization.cpp
+  mixed_system/mixed_system_reduction.cpp
   integrator.cpp
   bounds.cpp
   particleset.cpp
@@ -205,6 +211,7 @@ set(HDRS
   integ/bilininteg_hcurlhdiv_kernels.hpp
   integ/bilininteg_mass_kernels.hpp
   integ/bilininteg_mass_pa_simplices.hpp
+  integ/bilininteg_vectorfemass_kernels.hpp
   integ/bilininteg_vecdiffusion_pa.hpp
   integ/bilininteg_vecdiv_pa.hpp
   integ/bilininteg_vecmass_pa.hpp
@@ -310,7 +317,7 @@ set(HDRS
   tmop.hpp
   tmop/pa.hpp
   tmop/assemble/grad2.hpp
-  tmop/assemble/grad2.hpp
+  tmop/assemble/grad3.hpp
   tmop/mult/mult2.hpp
   tmop/mult/mult3.hpp
   tmop/tools/energy2.hpp
@@ -320,15 +327,16 @@ set(HDRS
   gslib/gslib_kernel_helpers.hpp
   transfer.hpp
   hyperbolic.hpp
+  mixed_system/bilininteg_hdg.hpp
+  mixed_system/estimators_hdg.hpp
+  mixed_system/mixed_system.hpp
+  mixed_system/mixed_system_form.hpp
+  mixed_system/mixed_system_hybridization.hpp
+  mixed_system/mixed_system_reduction.hpp
   integrator.hpp
   bounds.hpp
   particleset.hpp
   )
-
-if (MFEM_USE_SIDRE)
-  list(APPEND SRCS sidredatacollection.cpp)
-  list(APPEND HDRS sidredatacollection.hpp)
-endif()
 
 if (MFEM_USE_CONDUIT)
   list(APPEND SRCS conduitdatacollection.cpp)
@@ -352,7 +360,8 @@ if (MFEM_USE_MPI)
     pgridfunc.cpp
     plinearform.cpp
     pnonlinearform.cpp
-    prestriction.cpp)
+    prestriction.cpp
+    mixed_system/pmixed_system_form.cpp)
   # If this list (HDRS -> HEADERS) is used for install, we probably want the
   # headers added all the time.
   list(APPEND HDRS
@@ -361,7 +370,8 @@ if (MFEM_USE_MPI)
     pgridfunc.hpp
     plinearform.hpp
     pnonlinearform.hpp
-    prestriction.hpp)
+    prestriction.hpp
+    mixed_system/pmixed_system_form.hpp)
 endif()
 
 convert_filenames_to_full_paths(SRCS)

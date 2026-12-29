@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -26,6 +26,7 @@ void TMOP_AssembleGradPA_C0_3D(const real_t lim_normal,
                                const int NE,
                                const DeviceTensor<6, const real_t> &J,
                                const ConstDeviceCube &W,
+                               const bool integ_over_target,
                                const real_t *b,
                                const real_t *bld,
                                const DeviceTensor<5, const real_t> &X0,
@@ -65,7 +66,8 @@ void TMOP_AssembleGradPA_C0_3D(const real_t lim_normal,
             MFEM_FOREACH_THREAD_DIRECT(qx, x, Q1D)
             {
                const real_t *Jtr = &J(0, 0, qx, qy, qz, e);
-               const real_t detJtr = kernels::Det<3>(Jtr);
+               const real_t detJtr =
+                  integ_over_target ? kernels::Det<3>(Jtr) : 1.0;
                const real_t weight = W(qx, qy, qz) * detJtr;
                const real_t coeff0 = const_c0
                                      ? C0(0, 0, 0, 0)
@@ -135,8 +137,8 @@ void TMOP_AssembleGradPA_C0_3D(const real_t lim_normal,
    });
 }
 
-MFEM_TMOP_MDQ_REGISTER(TMOPAssembleGradCoef3D, TMOP_AssembleGradPA_C0_3D);
-MFEM_TMOP_MDQ_SPECIALIZE(TMOPAssembleGradCoef3D);
+MFEM_TMOP_MDQ_REGISTER(TMOPAssembleGradCoef3D, TMOP_AssembleGradPA_C0_3D)
+MFEM_TMOP_MDQ_SPECIALIZE(TMOPAssembleGradCoef3D)
 
 void TMOP_Integrator::AssembleGradPA_C0_3D(const Vector &x) const
 {
@@ -161,7 +163,8 @@ void TMOP_Integrator::AssembleGradPA_C0_3D(const Vector &x) const
    const bool exp_lim = (el) ? true : false;
 
    TMOPAssembleGradCoef3D::Run(d, q, ln, LD, const_c0, C0, NE,
-                               J, W, b, bld, XL, X, H0, exp_lim, d, q);
+                               J, W, integ_over_target, b, bld, XL, X, H0,
+                               exp_lim, d, q);
 }
 
 // Assemble gradient and Hessian of ALF field at quadr points for AdaptLim (3D)
@@ -197,7 +200,7 @@ void TMOP_AssembleGradPA_AdaptLim_3D(const int NE,
       kernels::internal::LoadMatrix(D1D, Q1D, B, sB_q);
 
       // Compute the physical Jacobian at DOF nodes.
-      kernels::internal::vd_regs3d_t<3, 3, MD1> r_X, r_J;
+      kernels::internal::m_regs3d_t<3, 3, MD1> r_X, r_J;
       kernels::internal::LoadDofs3d(e, D1D, X, r_X);
       kernels::internal::Grad3d(D1D, D1D, smem.d, sB_nodes, sG_nodes, r_X, r_J);
 
@@ -227,7 +230,7 @@ void TMOP_AssembleGradPA_AdaptLim_3D(const int NE,
          kernels::internal::s_regs3d_t<MD1> dd_dxi_n, dd_deta_n, dd_dzeta_n;
 
          // Precompute the inverse of the physical Jacobian.
-         kernels::internal::vd_regs3d_t<3, 3, MD1> Jpr_inv;
+         kernels::internal::m_regs3d_t<3, 3, MD1> Jpr_inv;
          for (int dz = 0; dz < D1D; dz++)
          {
             MFEM_FOREACH_THREAD_DIRECT(dy, y, D1D)
@@ -390,8 +393,8 @@ void TMOP_AssembleGradPA_AdaptLim_3D(const int NE,
 }
 
 MFEM_TMOP_MDQ_REGISTER(TMOPAssembleGradAdaptLim3D,
-                       TMOP_AssembleGradPA_AdaptLim_3D);
-MFEM_TMOP_MDQ_SPECIALIZE(TMOPAssembleGradAdaptLim3D);
+                       TMOP_AssembleGradPA_AdaptLim_3D)
+MFEM_TMOP_MDQ_SPECIALIZE(TMOPAssembleGradAdaptLim3D)
 
 void TMOP_Integrator::AssembleGradPA_AdaptLim_3D(const Vector &x) const
 {

@@ -1,4 +1,4 @@
-# Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+# Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 # at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 # LICENSE and NOTICE for details. LLNL-CODE-806117.
 #
@@ -17,8 +17,8 @@ inputs:
     description: 'Whether to build for parallel (true/false)'
     default: false
   sanitizer:
-    description: 'Sanitizer to use (asan, msan, ubsan)'
-    default: asan
+    description: 'Sanitizer set to use (asan-ubsan, msan)'
+    default: asan-ubsan
   cache-path:
     description: 'path to what needs to be restored'
     default: none
@@ -59,7 +59,8 @@ runs:
       run: |
         sed -i -e 's/CXX_STATIC_LIBRARY_LINKER__mfem_Release.*/CUSTOM_COMMAND/' build.ninja
         sed -i -e '/build tests\/unit\/all:/ s/tests\/unit\/[^ ]*unit_tests[^ ]*//g' build.ninja
-        sed -i -e '/^add_test(\[=\[\(unit_tests\|punit_tests\)\]=\]/ s/)/ "--input-file .\/list-test-names-${{matrix.tag}}" "--min-duration 1")/' tests/unit/CTestTestfile.cmake
+        # CMake can write test names as bracket arguments or quoted strings.
+        sed -i -E '/^add_test\((\[(=*)\[unit_tests_cpu(_np=2)?\]\2\]|"unit_tests_cpu(_np=2)?")[[:blank:]]/ s/\)$/ "--input-file .\/list-test-names-${{matrix.tag}}" "--min-duration 1")/' tests/unit/CTestTestfile.cmake
       shell: bash
 
     - name: Copy Data

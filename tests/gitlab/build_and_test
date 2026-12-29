@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+# Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 # at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 # LICENSE and NOTICE for details. LLNL-CODE-806117.
 #
@@ -269,11 +269,6 @@ then
 
     echo "Removing existing configuration"
     make distclean
-
-    # Add -O2 flag for debug builds to speed up the tests.
-    sed -e 's/^\(DEBUG_FLAGS =.*\)$/\1 -O2/g' config/defaults.mk > \
-        config/defaults.mk.new
-    mv -f config/defaults.mk.new config/defaults.mk
 
     # generate cmake cache file with uberenv and radiuss spack package
     timed_message "Spack setup and environment"

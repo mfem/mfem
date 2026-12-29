@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -23,7 +23,7 @@ void TransposeIntegrator::AssembleEA(const FiniteElementSpace &fes,
       Vector ea_data_tmp(ea_data.Size());
       bfi->AssembleEA(fes, ea_data_tmp, false);
       const int ne = fes.GetNE();
-      const int dofs = fes.GetTypicalFE()->GetDof();
+      const int dofs = fes.GetTypicalFE()->GetDof() * fes.GetVDim();
       auto A = Reshape(ea_data_tmp.Read(), dofs, dofs, ne);
       auto AT = Reshape(ea_data.ReadWrite(), dofs, dofs, ne);
       mfem::forall(ne, [=] MFEM_HOST_DEVICE (int e)
@@ -42,7 +42,7 @@ void TransposeIntegrator::AssembleEA(const FiniteElementSpace &fes,
    {
       bfi->AssembleEA(fes, ea_data, false);
       const int ne = fes.GetNE();
-      const int dofs = fes.GetTypicalFE()->GetDof();
+      const int dofs = fes.GetTypicalFE()->GetDof() * fes.GetVDim();
       auto A = Reshape(ea_data.ReadWrite(), dofs, dofs, ne);
       mfem::forall(ne, [=] MFEM_HOST_DEVICE (int e)
       {

@@ -1,4 +1,4 @@
-# Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+# Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 # at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 # LICENSE and NOTICE for details. LLNL-CODE-806117.
 #
@@ -25,8 +25,9 @@ mfem_find_library(Libunwind LIBUNWIND "unwind" "The libunwind library."
 int main()
 {
   unw_context_t uc;
+  unw_cursor_t cursor;
   unw_getcontext(&uc);
-  return 0;
+  return unw_init_local(&cursor, &uc);
 }
 ")
 unset(Libunwind_SKIP_FPHSA)

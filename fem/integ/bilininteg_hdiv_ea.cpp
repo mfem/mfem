@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -267,6 +267,9 @@ void VectorFEMassIntegrator::AssembleEA(const FiniteElementSpace &fes,
                                         Vector &ea_data,
                                         const bool add)
 {
+   MFEM_VERIFY(fes.GetVDim() == 1,
+               "VectorFEMassIntegrator::AssembleEA does not support "
+               "vector spaces (vdim > 1).");
    AssemblePA(fes);
 
    if (trial_fetype != mfem::FiniteElement::DIV ||
@@ -311,6 +314,9 @@ void DivDivIntegrator::AssembleEA(const FiniteElementSpace &fes,
                                   Vector &ea_data,
                                   const bool add)
 {
+   MFEM_VERIFY(fes.GetVDim() == 1,
+               "DivDivIntegrator::AssembleEA does not support "
+               "vector spaces (vdim > 1).");
    AssemblePA(fes);
 
    const Array<real_t> &Bo = mapsO->B;
