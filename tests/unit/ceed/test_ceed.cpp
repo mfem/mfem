@@ -506,6 +506,31 @@ void test_ceed_convection(const char* mesh_filename, int order,
    REQUIRE(r.Norml2() < 1e-12);
 }
 
+#ifdef MFEM_USE_EXCEPTIONS
+TEST_CASE("Native elasticity PA rejects CEED", "[CEED]")
+{
+   if (!Device::Allows(Backend::CEED_MASK)) { return; }
+   const bool component = GENERATE(false, true);
+   Mesh mesh = Mesh::MakeCartesian2D(2, 1, Element::QUADRILATERAL);
+   H1_FECollection fec(1, 2);
+   FiniteElementSpace space(&mesh, &fec, component ? 1 : 2);
+   ConstantCoefficient material(1.0);
+   ElasticityIntegrator parent(material, material);
+   BilinearForm form(&space);
+   form.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+   if (component)
+   {
+      form.AddDomainIntegrator(new ElasticityComponentIntegrator(parent, 0, 1));
+   }
+   else
+   {
+      form.AddDomainIntegrator(new ElasticityIntegrator(material, material));
+   }
+   const auto error = Catch::Matchers::Contains("does not support CEED");
+   REQUIRE_THROWS_WITH(form.Assemble(), error);
+}
+#endif
+
 TEST_CASE("CEED mass & diffusion", "[CEED]")
 {
    auto assembly = GENERATE(AssemblyLevel::PARTIAL,AssemblyLevel::NONE);
