@@ -1077,13 +1077,13 @@ TEST_CASE("Elasticity EA across gradient batches", "[ElasticityPA][GPU]")
       CAPTURE(add);
       if (full)
       {
-         internal::ElasticityAssembleEABatches<dim, true>(
-            nDofs, ir, maps, pa_data, matrices, add, 0, 0, scratchEntries);
+         internal::ElasticityAssembleEAVector(dim, nDofs, ir, maps, pa_data,
+                                              matrices, add, scratchEntries);
       }
       else
       {
-         internal::ElasticityAssembleEABatches<dim, false>(
-            nDofs, ir, maps, pa_data, matrices, add, 0, 1, scratchEntries);
+         internal::ElasticityAssembleEA(dim, 0, 1, nDofs, ir, maps, pa_data,
+                                        matrices, add, scratchEntries);
       }
       if (add) { expected *= 2.0; }
       Vector error(matrices);

@@ -79,16 +79,20 @@ void ElasticityAssembleDiagonalPA(const int dim, const int nDofs,
                                   const IntegrationRule &ir,
                                   const Vector &pa_data, Vector &diag);
 
+constexpr int ELASTICITY_EA_SCRATCH_ENTRIES = 32*1024*1024/sizeof(real_t);
+
 void ElasticityAssembleEA(const int dim, const int i_block,
                           const int j_block, const int nDofs,
                           const IntegrationRule &ir,
                           const DofToQuad &maps,
                           const Vector &pa_data, Vector &emat,
-                          const bool add);
+                          const bool add,
+                          int scratchEntries = ELASTICITY_EA_SCRATCH_ENTRIES);
 
 void ElasticityAssembleEAVector(const int dim, const int nDofs,
                                 const IntegrationRule &ir, const DofToQuad &maps,
-                                const Vector &pa_data, Vector &emat, const bool add);
+                                const Vector &pa_data, Vector &emat, const bool add,
+                                int scratchEntries = ELASTICITY_EA_SCRATCH_ENTRIES);
 
 
 template<int dim>
@@ -460,8 +464,6 @@ void ElasticityAssembleEAVectorBatch(const ConstDeviceCube &D,
    });
 }
 
-constexpr int ELASTICITY_EA_SCRATCH_ENTRIES = 32*1024*1024/sizeof(real_t);
-
 inline int ElasticityEABatchSize(int numEls, long long gradEntries,
                                  int scratchEntries)
 {
@@ -475,8 +477,7 @@ template<int d, bool full>
 void ElasticityAssembleEABatches(
    const int nDofs, const IntegrationRule &ir, const DofToQuad &maps,
    const Vector &pa_data, Vector &emat, const bool add,
-   const int i_block = 0, const int j_block = 0,
-   const int scratchEntries = ELASTICITY_EA_SCRATCH_ENTRIES)
+   const int i_block, const int j_block, const int scratchEntries)
 {
    constexpr int entries = d*d + 2;
    const int numPoints = ir.GetNPoints();
