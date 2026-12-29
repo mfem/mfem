@@ -95,9 +95,6 @@ public:
    ///
    /// When appropriate, MFEM functions and class methods will enable the use
    /// of the mfem::Device for their ComplexVector parameters.
-   ///
-   /// Some derived classes, e.g. GridFunction, enable the use of the
-   /// mfem::Device by default.
    virtual void UseDevice(bool use_dev) const { data.UseDevice(use_dev); }
 
    /// Return the device flag of the Memory object used by the ComplexVector.

@@ -45,12 +45,10 @@ private:
    private:
       ComplexCoefficient &complex_coef_;
 
-      void SetLocalTime(real_t t);
-
-      friend class ComplexCoefficient;
-
    public:
       PartCoefficient(ComplexCoefficient &complex_coef);
+
+      void SetLocalTime(real_t t);
 
       void SetTime(real_t t) override;
 
@@ -163,12 +161,10 @@ private:
       ComplexVector value_;
 #endif
 
-      void SetLocalTime(real_t t);
-
-      friend class ComplexVectorCoefficient;
-
    public:
       PartCoefficient(ComplexVectorCoefficient &complex_vcoef);
+
+      void SetLocalTime(real_t t);
 
       void SetTime(real_t t) override;
 
@@ -286,12 +282,10 @@ private:
       ComplexDenseMatrixData value_;
 #endif
 
-      void SetLocalTime(real_t t);
-
-      friend class ComplexMatrixCoefficient;
-
    public:
       PartCoefficient(ComplexMatrixCoefficient &complex_mcoef);
+
+      void SetLocalTime(real_t t);
 
       void SetTime(real_t t) override;
 
@@ -492,33 +486,6 @@ public:
                               (const Vector &, real_t)> TDF)
       : TDFunction(std::move(TDF))
    { }
-
-   /// (DEPRECATED) Define a time-independent coefficient from a C-function
-   /** @deprecated Use the method where the C-function, @a f, uses a const
-       Vector argument instead of Vector. */
-   MFEM_DEPRECATED ComplexFunctionCoefficient(complex_t
-                                              (*f)(Vector &))
-   {
-      // Cast first to (void*) to suppress a warning from newer version of
-      // Clang when using -Wextra.
-      Function = reinterpret_cast<complex_t(*)
-                 (const Vector&)>((void*)f);
-      TDFunction = NULL;
-   }
-
-   /// (DEPRECATED) Define a time-dependent coefficient from a C-function
-   /** @deprecated Use the method where the C-function, @a tdf, uses a const
-       Vector argument instead of Vector. */
-   MFEM_DEPRECATED ComplexFunctionCoefficient(complex_t
-                                              (*tdf)(Vector &, real_t))
-   {
-      Function = NULL;
-      // Cast first to (void*) to suppress a warning from newer version of
-      // Clang when using -Wextra.
-      TDFunction =
-         reinterpret_cast<complex_t(*)(const Vector&,
-                                       real_t)>((void*)tdf);
-   }
 
    /// Evaluate the coefficient at @a ip.
    complex_t Eval(ElementTransformation &T,

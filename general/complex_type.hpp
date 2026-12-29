@@ -76,6 +76,7 @@ struct complex_t
    friend MFEM_HOST_DEVICE complex_t exp(const complex_t &q)
    {
       const real_t e = std::exp(q.x);
+      if (q.y == 0) { return complex_t{e, q.y}; }
       return complex_t{std::cos(q.y) * e, std::sin(q.y) * e};
    }
 
@@ -123,19 +124,30 @@ struct complex_t
 
    friend MFEM_HOST_DEVICE complex_t sin(const complex_t &z)
    {
+      if (z.x == 0) { return complex_t{z.x, std::sinh(z.y)}; }
       return complex_t{std::sin(z.x) * std::cosh(z.y),
                        std::cos(z.x) * std::sinh(z.y)};
    }
 
    friend MFEM_HOST_DEVICE complex_t cos(const complex_t &z)
    {
+      if (z.x == 0)
+      {
+         return complex_t{std::cosh(z.y),
+                          -z.x * std::copysign(real_t{1}, z.y)};
+      }
       return complex_t{std::cos(z.x) * std::cosh(z.y),
                        -std::sin(z.x) * std::sinh(z.y)};
    }
 
    friend MFEM_HOST_DEVICE complex_t tan(const complex_t &z)
    {
-      return sin(z) / cos(z);
+      // tan(x+iy) = (sin(x) cos(x) sech(y)^2 + i tanh(y)) /
+      //              (cos(x)^2 sech(y)^2 + tanh(y)^2).
+      const real_t sx = std::sin(z.x), cx = std::cos(z.x);
+      const real_t t = std::tanh(z.y), s = 1 / std::cosh(z.y);
+      const real_t s2 = s * s, den = cx * cx * s2 + t * t;
+      return complex_t{sx * cx * s2 / den, t / den};
    }
 };
 

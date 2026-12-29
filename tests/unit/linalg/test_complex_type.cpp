@@ -199,6 +199,32 @@ TEST_CASE("complex_t functions, qualified and unqualified", "[Complex]")
    }
 }
 
+TEST_CASE("complex_t functions at the range limits", "[Complex]")
+{
+   const real_t large = 1000.0;
+   const real_t eps = 8 * std::numeric_limits<real_t>::epsilon();
+
+   const complex_t exponential = exp(complex_t(large, 0.0));
+   REQUIRE(std::isinf(exponential.real()));
+   REQUIRE(exponential.imag() == 0.0);
+   REQUIRE_FALSE(std::isnan(exponential.imag()));
+
+   const complex_t sine = sin(complex_t(0.0, large));
+   REQUIRE(sine.real() == 0.0);
+   REQUIRE(std::isinf(sine.imag()));
+   REQUIRE_FALSE(std::isnan(sine.real()));
+
+   const complex_t cosine = cos(complex_t(0.0, large));
+   REQUIRE(std::isinf(cosine.real()));
+   REQUIRE(cosine.imag() == 0.0);
+   REQUIRE_FALSE(std::isnan(cosine.imag()));
+
+   const complex_t tangent = tan(complex_t(1.0, large));
+   CheckClose(tangent, 0.0, 1.0, eps);
+   const complex_t negative_tangent = tan(complex_t(1.0, -large));
+   CheckClose(negative_tangent, 0.0, -1.0, eps);
+}
+
 TEST_CASE("complex_t division", "[Complex]")
 {
    const real_t eps = 8 * std::numeric_limits<real_t>::epsilon();

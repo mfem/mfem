@@ -178,8 +178,8 @@ ComplexVector::ComplexVector(const Vector &v)
    size = s;
    if (s > 0)
    {
-      MFEM_ASSERT(!v.data.Empty(), "invalid source vector");
-      data.New(s, v.data.GetMemoryType());
+      MFEM_ASSERT(!v.GetMemory().Empty(), "invalid source vector");
+      data.New(s, v.GetMemory().GetMemoryType());
       const bool use_dev = v.UseDevice();
       const auto x = v.Read(use_dev);
       auto y = Write(use_dev);
@@ -209,29 +209,33 @@ const complex_t &ComplexVector::Elem(int i) const
 complex_t ComplexVector::operator*(const complex_t *v) const
 {
    HostRead();
-   complex_t dot = 0.0;
+   real_t real_dot = 0.0, imag_dot = 0.0;
 #ifdef MFEM_USE_LEGACY_OPENMP
-   #pragma omp parallel for reduction(+:dot)
+   #pragma omp parallel for reduction(+:real_dot,imag_dot)
 #endif
    for (int i = 0; i < size; i++)
    {
-      dot += data[i] * v[i];
+      real_dot += data[i].real() * v[i].real()
+                  - data[i].imag() * v[i].imag();
+      imag_dot += data[i].real() * v[i].imag()
+                  + data[i].imag() * v[i].real();
    }
-   return dot;
+   return complex_t(real_dot, imag_dot);
 }
 
 complex_t ComplexVector::operator*(const real_t *v) const
 {
    HostRead();
-   complex_t dot = 0.0;
+   real_t real_dot = 0.0, imag_dot = 0.0;
 #ifdef MFEM_USE_LEGACY_OPENMP
-   #pragma omp parallel for reduction(+:dot)
+   #pragma omp parallel for reduction(+:real_dot,imag_dot)
 #endif
    for (int i = 0; i < size; i++)
    {
-      dot += data[i] * v[i];
+      real_dot += data[i].real() * v[i];
+      imag_dot += data[i].imag() * v[i];
    }
-   return dot;
+   return complex_t(real_dot, imag_dot);
 }
 
 complex_t ComplexVector::operator*(const ComplexVector &v) const
@@ -259,7 +263,7 @@ complex_t ComplexVector::operator*(const ComplexVector &v) const
 
 complex_t ComplexVector::operator*(const Vector &v) const
 {
-   MFEM_ASSERT(size == v.size, "incompatible Vectors!");
+   MFEM_ASSERT(size == v.Size(), "incompatible Vectors!");
 
    if (size == 0) { return 0.0; }
 
@@ -294,11 +298,8 @@ ComplexVector &ComplexVector::operator=(const real_t *v)
 
 ComplexVector &ComplexVector::operator=(const ComplexVector &v)
 {
-#if 0
-   SetSize(v.Size(), v.data.GetMemoryType());
-   data.CopyFrom(v.data, v.Size());
-   UseDevice(v.UseDevice());
-#else
+   if (this == &v) { return *this; }
+
    SetSize(v.Size());
    const bool vuse = v.UseDevice();
    const bool use_dev = UseDevice() || vuse;
@@ -307,7 +308,6 @@ ComplexVector &ComplexVector::operator=(const ComplexVector &v)
    if (use_dev) { Write(); }
    data.CopyFrom(v.data, v.Size());
    v.UseDevice(vuse);
-#endif
    return *this;
 }
 
@@ -388,7 +388,7 @@ ComplexVector &ComplexVector::operator*=(const ComplexVector &v)
 
 ComplexVector &ComplexVector::operator*=(const Vector &v)
 {
-   MFEM_ASSERT(size == v.size, "incompatible Vectors!");
+   MFEM_ASSERT(size == v.Size(), "incompatible Vectors!");
 
    const bool use_dev = UseDevice() || v.UseDevice();
    const int N = size;
@@ -436,7 +436,7 @@ ComplexVector &ComplexVector::operator/=(const ComplexVector &v)
 
 ComplexVector &ComplexVector::operator/=(const Vector &v)
 {
-   MFEM_ASSERT(size == v.size, "incompatible Vectors!");
+   MFEM_ASSERT(size == v.Size(), "incompatible Vectors!");
 
    const bool use_dev = UseDevice() || v.UseDevice();
    const int N = size;
@@ -482,7 +482,7 @@ ComplexVector &ComplexVector::operator-=(const ComplexVector &v)
 
 ComplexVector &ComplexVector::operator-=(const Vector &v)
 {
-   MFEM_ASSERT(size == v.size, "incompatible Vectors!");
+   MFEM_ASSERT(size == v.Size(), "incompatible Vectors!");
 
    const bool use_dev = UseDevice() || v.UseDevice();
    const int N = size;
@@ -528,7 +528,7 @@ ComplexVector &ComplexVector::operator+=(const ComplexVector &v)
 
 ComplexVector &ComplexVector::operator+=(const Vector &v)
 {
-   MFEM_ASSERT(size == v.size, "incompatible Vectors!");
+   MFEM_ASSERT(size == v.Size(), "incompatible Vectors!");
 
    const bool use_dev = UseDevice() || v.UseDevice();
    const int N = size;
@@ -541,7 +541,7 @@ ComplexVector &ComplexVector::operator+=(const Vector &v)
 
 ComplexVector &ComplexVector::Set(const Vector &Vr, const Vector &Vi)
 {
-   MFEM_ASSERT(size == Vr.size && size == Vi.size, "incompatible Vectors!");
+   MFEM_ASSERT(size == Vr.Size() && size == Vi.Size(), "incompatible Vectors!");
 
    const bool use_dev = UseDevice() || Vr.UseDevice() || Vi.UseDevice();
    const int N = size;

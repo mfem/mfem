@@ -209,16 +209,38 @@ TEST_CASE("Complex Vector arithmetic and component extraction",
    REQUIRE(dot.real() == MFEM_Approx(44.0));
    REQUIRE(dot.imag() == MFEM_Approx(-21.0));
 
+   const complex_t complex_values[] = {complex_t(2.0, -1.0),
+                                       complex_t(-3.0, 2.0),
+                                       complex_t(4.0, 5.0)
+                                      };
+   const complex_t pointer_dot = v * complex_values;
+   REQUIRE(pointer_dot.real() == MFEM_Approx(44.0));
+   REQUIRE(pointer_dot.imag() == MFEM_Approx(-21.0));
+
    const Vector weights({2.0, -3.0, 4.0});
    const complex_t mixed_dot = v * weights;
    REQUIRE(mixed_dot.real() == MFEM_Approx(20.0));
    REQUIRE(mixed_dot.imag() == MFEM_Approx(-31.0));
 
+   const real_t raw_real_values[] = {2.0, -3.0, 4.0};
+   const complex_t real_pointer_dot = v * raw_real_values;
+   REQUIRE(real_pointer_dot.real() == MFEM_Approx(20.0));
+   REQUIRE(real_pointer_dot.imag() == MFEM_Approx(-31.0));
+
+   ComplexVector *self = &v;
+   v = *self;
+   const complex_t *v_data = v.HostRead();
+   for (int i = 0; i < v.Size(); i++)
+   {
+      REQUIRE(v_data[i].real() == MFEM_Approx(real_part(i)));
+      REQUIRE(v_data[i].imag() == MFEM_Approx(imag_part(i)));
+   }
+
    ComplexVector expected(v);
    expected += w;
    expected -= w;
    const complex_t *expected_data = expected.HostRead();
-   const complex_t *v_data = v.HostRead();
+   v_data = v.HostRead();
    for (int i = 0; i < v.Size(); i++)
    {
       REQUIRE(expected_data[i].real() == MFEM_Approx(v_data[i].real()));

@@ -1074,7 +1074,7 @@ ComplexDenseMatrixData::ComplexDenseMatrixData(const DenseMatrix &m)
    const int hw = height * width;
    if (hw > 0)
    {
-      MFEM_ASSERT(m.data, "invalid source matrix");
+      MFEM_ASSERT(!m.GetMemory().Empty(), "invalid source matrix");
       data.New(hw, m.GetMemory().GetMemoryType());
       const auto x = m.HostRead();
       auto y = HostWrite();
@@ -1187,7 +1187,7 @@ ComplexDenseMatrixData &ComplexDenseMatrixData::operator=
 /// Sets the matrix size and elements equal to those of m
 ComplexDenseMatrixData &ComplexDenseMatrixData::operator=(const DenseMatrix &m)
 {
-   SetSize(m.height, m.width);
+   SetSize(m.Height(), m.Width());
 
    const int hw = height * width;
    const auto x = m.HostRead();
