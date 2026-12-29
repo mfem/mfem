@@ -24,7 +24,8 @@
 //
 //               The example demonstrates discretization with Nedelec finite
 //               elements in 2D or 3D, as well as the use of complex-valued
-//               bilinear and linear forms. Several test problems are included,
+//               coefficients, bilinear forms, and linear forms. Several test
+//               problems are included,
 //               with prob = 0-3 having known exact solutions, see "On perfectly
 //               matched layers for discontinuous Petrov-Galerkin methods" by
 //               Vaziri Astaneh, Keith, Demkowicz, Comput Mech 63, 2019.
@@ -401,7 +402,8 @@ int main(int argc, char *argv[])
    x = 0.0;
    VectorFunctionCoefficient E_Re(dim, E_bdr_data_Re);
    VectorFunctionCoefficient E_Im(dim, E_bdr_data_Im);
-   x.ProjectBdrCoefficientTangent(E_Re, E_Im, ess_bdr);
+   ComplexVectorCoefficientFromRealImag E(E_Re, E_Im);
+   x.ProjectBdrCoefficientTangent(E, ess_bdr);
 
    // 14. Set up the parallel sesquilinear form a(.,.)
    //
@@ -433,8 +435,8 @@ int main(int argc, char *argv[])
 
    // Integrators inside the computational domain (excluding the PML region)
    ParSesquilinearForm a(fespace, conv);
-   a.AddDomainIntegrator(new CurlCurlIntegrator(restr_muinv),NULL);
-   a.AddDomainIntegrator(new VectorFEMassIntegrator(restr_omeg),NULL);
+   a.AddDomainIntegrator<CurlCurlIntegrator>(restr_muinv);
+   a.AddDomainIntegrator<VectorFEMassIntegrator>(restr_omeg);
 
    int cdim = (dim == 2) ? 1 : dim;
    PMLDiagMatrixCoefficient pml_c1_Re(cdim,detJ_inv_JT_J_Re, pml);
@@ -443,6 +445,8 @@ int main(int argc, char *argv[])
    ScalarVectorProductCoefficient c1_Im(muinv,pml_c1_Im);
    VectorRestrictedCoefficient restr_c1_Re(c1_Re,attrPML);
    VectorRestrictedCoefficient restr_c1_Im(c1_Im,attrPML);
+   ComplexVectorCoefficientFromRealImag restr_c1(restr_c1_Re,
+                                                 restr_c1_Im);
 
    PMLDiagMatrixCoefficient pml_c2_Re(dim, detJ_JT_J_inv_Re,pml);
    PMLDiagMatrixCoefficient pml_c2_Im(dim, detJ_JT_J_inv_Im,pml);
@@ -450,12 +454,12 @@ int main(int argc, char *argv[])
    ScalarVectorProductCoefficient c2_Im(omeg,pml_c2_Im);
    VectorRestrictedCoefficient restr_c2_Re(c2_Re,attrPML);
    VectorRestrictedCoefficient restr_c2_Im(c2_Im,attrPML);
+   ComplexVectorCoefficientFromRealImag restr_c2(restr_c2_Re,
+                                                 restr_c2_Im);
 
    // Integrators inside the PML region
-   a.AddDomainIntegrator(new CurlCurlIntegrator(restr_c1_Re),
-                         new CurlCurlIntegrator(restr_c1_Im));
-   a.AddDomainIntegrator(new VectorFEMassIntegrator(restr_c2_Re),
-                         new VectorFEMassIntegrator(restr_c2_Im));
+   a.AddDomainIntegrator<CurlCurlIntegrator>(restr_c1);
+   a.AddDomainIntegrator<VectorFEMassIntegrator>(restr_c2);
 
    // 15. Assemble the parallel bilinear form and the corresponding linear
    //     system, applying any necessary transformations such as: parallel
@@ -595,6 +599,7 @@ int main(int argc, char *argv[])
    {
       VectorFunctionCoefficient E_ex_Re(dim, E_exact_Re);
       VectorFunctionCoefficient E_ex_Im(dim, E_exact_Im);
+      ComplexVectorCoefficientFromRealImag E_ex(E_ex_Re, E_ex_Im);
       int order_quad = max(2, 2 * order + 1);
       const IntegrationRule *irs[Geometry::NumGeom];
       for (int i = 0; i < Geometry::NumGeom; ++i)
@@ -606,6 +611,8 @@ int main(int argc, char *argv[])
                                                   pml->GetMarkedPMLElements());
       real_t L2Error_Im = x.imag().ComputeL2Error(E_ex_Im, irs,
                                                   pml->GetMarkedPMLElements());
+      real_t L2Error = x.ComputeL2Error(E_ex, irs,
+                                        pml->GetMarkedPMLElements());
 
       ParComplexGridFunction x_gf0(fespace);
       x_gf0 = 0.0;
@@ -621,8 +628,7 @@ int main(int argc, char *argv[])
               << L2Error_Re / norm_E_Re
               << "\n Relative Error (Im part): || E_h - E || / ||E|| = "
               << L2Error_Im / norm_E_Im
-              << "\n Total Error: "
-              << sqrt(L2Error_Re*L2Error_Re + L2Error_Im*L2Error_Im) << "\n\n";
+              << "\n Total Error: " << L2Error << "\n\n";
       }
    }
 
