@@ -107,6 +107,25 @@ real_t MaxDiff(const ParGridFunction &a, const ParGridFunction &b,
    return glob_diff;
 }
 
+// Global max of the L2 errors of the grid functions that the processors read
+// back, as serial ones, from what Print and Save write, as GLVis does
+real_t SaveError(const ParMesh &pmesh, const ParGridFunction &gf,
+                 VectorCoefficient &coeff)
+{
+   const int precision = std::numeric_limits<real_t>::max_digits10;
+   std::stringstream mesh_str, gf_str;
+   mesh_str.precision(precision);
+   gf_str.precision(precision);
+   pmesh.Print(mesh_str);
+   gf.Save(gf_str);
+   Mesh local_mesh(mesh_str, 1, 1);
+   GridFunction local_gf(&local_mesh, gf_str);
+   real_t error = local_gf.ComputeL2Error(coeff), glob_error = 0.0;
+   MPI_Allreduce(&error, &glob_error, 1, MFEM_MPI_REAL_T, MPI_MAX,
+                 MPI_COMM_WORLD);
+   return glob_error;
+}
+
 const real_t tol = 100 * std::numeric_limits<real_t>::epsilon();
 
 } // namespace pgridfunc_nc_signs
@@ -267,26 +286,15 @@ TEST_CASE("Save and SaveAsOne with DOF signs", "[Parallel][NCMesh]")
    ParGridFunction gf(&fes);
    gf.ProjectCoefficient(coeff);
 
-   // Read the files back as serial meshes and grid functions, as GLVis does.
-   const int precision = std::numeric_limits<real_t>::max_digits10;
-   std::stringstream mesh_str, gf_str;
-   mesh_str.precision(precision);
-   gf_str.precision(precision);
-   pmesh->Print(mesh_str);
-   gf.Save(gf_str);
-   Mesh local_mesh(mesh_str, 1, 1);
-   GridFunction local_gf(&local_mesh, gf_str);
-   real_t error = local_gf.ComputeL2Error(coeff), glob_error = 0.0;
-   MPI_Allreduce(&error, &glob_error, 1, MFEM_MPI_REAL_T, MPI_MAX,
-                 MPI_COMM_WORLD);
-   CHECK(glob_error == MFEM_Approx(0.0, tol, tol));
+   CHECK(SaveError(*pmesh, gf, coeff) == MFEM_Approx(0.0, tol, tol));
 
+   const int precision = std::numeric_limits<real_t>::max_digits10;
    std::ostringstream mesh_one, gf_one;
    mesh_one.precision(precision);
    gf_one.precision(precision);
    pmesh->PrintAsOne(mesh_one);
    gf.SaveAsOne(gf_one);
-   error = 0.0;
+   real_t error = 0.0;
    if (Mpi::Root())
    {
       std::istringstream mesh_in(mesh_one.str()), gf_in(gf_one.str());
@@ -296,6 +304,47 @@ TEST_CASE("Save and SaveAsOne with DOF signs", "[Parallel][NCMesh]")
    }
    MPI_Bcast(&error, 1, MFEM_MPI_REAL_T, 0, MPI_COMM_WORLD);
    CHECK(error == MFEM_Approx(0.0, tol, tol));
+}
+
+// A low-order refined space is on a conforming mesh, so its local DOFs have the
+// signs of GroupComm(), but it is not Conforming(), because its prolongation is
+// a copy of that of the high-order space. The spaces contain the constants.
+TEST_CASE("Low-order refined space with DOF signs", "[Parallel]")
+{
+   const bool nd = GENERATE(true, false);
+   CAPTURE(nd, Mpi::WorldSize());
+
+   auto pmesh = MakeMesh(MeshType::CONFORMING, false);
+   const int cb = BasisType::GaussLobatto, ob = BasisType::IntegratedGLL;
+   std::unique_ptr<FiniteElementCollection> fec;
+   if (nd) { fec.reset(new ND_FECollection(2, 3, cb, ob)); }
+   else { fec.reset(new RT_FECollection(1, 3, cb, ob)); }
+   ParFiniteElementSpace ho_fes(pmesh.get(), fec.get());
+   ParLORDiscretization lor(ho_fes);
+   ParFiniteElementSpace &fes = lor.GetParFESpace();
+   ParMesh &lor_mesh = *fes.GetParMesh();
+
+   Vector c(3);
+   c(0) = 0.3;
+   c(1) = -0.2;
+   c(2) = 0.7;
+   VectorConstantCoefficient coeff(c);
+   ParGridFunction gf(&fes), exact(&fes);
+   exact.ProjectCoefficient(coeff);
+
+   gf.ProjectDiscCoefficient(coeff, GridFunction::ARITHMETIC);
+   CHECK(MaxDiff(gf, exact) == MFEM_Approx(0.0, tol, tol));
+
+   Array<int> attr({1});
+   auto submesh = ParSubMesh::CreateFromDomain(lor_mesh, attr);
+   ParFiniteElementSpace sub_fes(&submesh, fes.FEColl());
+   ParGridFunction sub_gf(&sub_fes);
+   sub_gf.ProjectCoefficient(coeff);
+   gf = exact;
+   ParSubMesh::Transfer(sub_gf, gf);
+   CHECK(MaxDiff(gf, exact) == MFEM_Approx(0.0, tol, tol));
+
+   CHECK(SaveError(lor_mesh, exact, coeff) == MFEM_Approx(0.0, tol, tol));
 }
 
 #endif // MFEM_USE_MPI

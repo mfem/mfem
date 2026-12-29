@@ -853,7 +853,8 @@ void ParFiniteElementSpace::ApplyDofSigns(real_t *h_data) const
 
 void ParFiniteElementSpace::ApplyGroupCommSigns(real_t *h_data) const
 {
-   if (Conforming() || ldof_sign.Size() == 0) { return; }
+   // As in HaveDofSigns(), check the mesh and not Conforming().
+   if (pmesh->pncmesh == NULL || ldof_sign.Size() == 0) { return; }
    FlipLDofSigns(h_data);
 }
 

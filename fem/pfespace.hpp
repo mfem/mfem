@@ -365,7 +365,11 @@ public:
    /** On nonconforming meshes the local DOFs keep the serial signs, so this
        returns false. The signs of GroupComm() can still differ there, see
        ApplyGroupCommSigns(). */
-   bool HaveDofSigns() const { return Conforming() && ldof_sign.Size() != 0; }
+   // This checks the mesh, not Conforming(): a space with a copied
+   // prolongation, e.g. a low-order refined one, is not Conforming() on a
+   // conforming mesh, but its local DOFs have the signs.
+   bool HaveDofSigns() const
+   { return pmesh->pncmesh == NULL && ldof_sign.Size() != 0; }
 
    /** @brief Apply the DOF signs to the given host data @a h_data which must be
        of size GetVSize() if HaveDofSigns() is true. If HaveDofSigns() is false,
