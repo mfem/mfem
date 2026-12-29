@@ -35,6 +35,14 @@ if(MFEM_USE_MPI AND MFEM_USE_DOUBLE)
 					 LIBRARIES mfem)
 
 	if (MFEM_ENABLE_TESTING)
+		if (MFEM_USE_CEED)
+			add_test(NAME mtop_linear_elasticity_solver_rejects_ceed
+				COMMAND ${MPIEXEC} ${MPIEXEC_NUMPROC_FLAG} 1 ${MPIEXEC_PREFLAGS}
+				$<TARGET_FILE:mtop_ex_linear_elasticity_solver> -d ceed-cpu -rp 0
+				${MPIEXEC_POSTFLAGS})
+			set_tests_properties(mtop_linear_elasticity_solver_rejects_ceed PROPERTIES
+				PASS_REGULAR_EXPRESSION "LinearElasticitySolver does not support CEED backends")
+		endif()
 		add_test(NAME mtop_linear_elasticity_solver_2d_np${MFEM_MPI_NP}
 			COMMAND ${MPIEXEC} ${MPIEXEC_NUMPROC_FLAG} ${MFEM_MPI_NP}
 			${MPIEXEC_PREFLAGS}

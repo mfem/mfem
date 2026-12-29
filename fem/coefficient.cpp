@@ -2068,6 +2068,9 @@ QuadratureFunctionCoefficient::QuadratureFunctionCoefficient(
 real_t QuadratureFunctionCoefficient::Eval(ElementTransformation &T,
                                            const IntegrationPoint &ip)
 {
+   MFEM_VERIFY(T.mesh == QuadF.GetSpace()->GetMesh(),
+               "Cannot evaluate a QuadratureFunctionCoefficient on a "
+               "different mesh.");
    QuadF.HostRead();
    Vector temp(1);
    const int el_idx = QuadF.GetSpace()->GetEntityIndex(T);
@@ -2086,6 +2089,10 @@ void QuadratureFunctionCoefficient::Project(CoefficientVector &vec)
 
 void QuadratureFunctionCoefficient::Project(QuadratureFunction &qf)
 {
+   MFEM_VERIFY(!qf.GetSpace() ||
+               qf.GetSpace()->GetMesh() == QuadF.GetSpace()->GetMesh(),
+               "Cannot project a QuadratureFunctionCoefficient onto a "
+               "different mesh.");
    qf = QuadF;
 }
 

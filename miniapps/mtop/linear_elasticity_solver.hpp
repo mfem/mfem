@@ -24,6 +24,7 @@ namespace mfem
 
 /// Lazy partial-assembly solver for isotropic linear elasticity.
 ///
+/// CEED backends are not supported.
 /// The supplied space must be an H1 vector space with vector dimension equal
 /// to the mesh dimension. Mult() accepts an unconstrained true-dof load vector
 /// and applies the configured displacement data. MultTranspose() is the
@@ -161,6 +162,9 @@ public:
    /// Diagonal LOR/AMG requires Ordering::byNODES. Plain AMG and monolithic
    /// LOR/AMG support either auxiliary ordering and enable rigid-body
    /// near-nullspace vectors only for Ordering::byVDIM.
+   /// Both LOR options require lambda and mu to be evaluable on the refined
+   /// mesh. For materials sampled only on the high-order quadrature space,
+   /// use Jacobi instead.
    void SetPreconditionerType(PreconditionerType type);
 
    /// Change the auxiliary ordering, rebuilding only the affected preconditioner.

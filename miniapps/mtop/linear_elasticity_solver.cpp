@@ -157,6 +157,9 @@ LinearElasticitySolver::LinearElasticitySolver(
 
 void LinearElasticitySolver::ValidateSpace() const
 {
+   MFEM_VERIFY(!Device::Allows(Backend::CEED_MASK),
+               "LinearElasticitySolver does not support CEED backends: "
+               "its partial assembly kernels require element restriction.");
    MFEM_VERIFY(fespace_.GetParMesh() != nullptr,
                "LinearElasticitySolver requires a parallel FE space.");
    MFEM_VERIFY(fespace_.GetVDim() == fespace_.GetParMesh()->Dimension(),
@@ -783,14 +786,25 @@ void LinearElasticitySolver::SetBoundaryValues(Vector &vector) const
 
 void LinearElasticitySolver::Assemble() const
 {
-   const int local_updates[4] =
+   const bool use_lor =
+      preconditioner_type_ == PreconditionerType::LORDiagonalAMG ||
+      preconditioner_type_ == PreconditionerType::LORMonolithicAMG;
+   const bool sampled_lor_material = use_lor &&
+      (dynamic_cast<const QuadratureFunctionCoefficient *>(lambda_.get()) ||
+       dynamic_cast<const QuadratureFunctionCoefficient *>(mu_.get()));
+   constexpr int num_flags = 5;
+   const int local_updates[num_flags] =
    {
       needs_assembly_, needs_preconditioner_assembly_, !CanReuseLORStructure(),
-      !displacement_bcs_.empty() || !vector_displacement_bcs_.empty()
+      !displacement_bcs_.empty() || !vector_displacement_bcs_.empty(),
+      sampled_lor_material
    };
-   int global_updates[4] = {0, 0, 0, 0};
-   MPI_Allreduce(local_updates, global_updates, 4, MPI_INT, MPI_MAX,
+   int global_updates[num_flags];
+   MPI_Allreduce(local_updates, global_updates, num_flags, MPI_INT, MPI_MAX,
                  fespace_.GetComm());
+   MFEM_VERIFY(!global_updates[4],
+               "LOR/AMG cannot use QuadratureFunctionCoefficient for lambda or "
+               "mu. Use Jacobi or supply materials evaluable on the refined mesh.");
    has_prescribed_displacement_ = global_updates[3] != 0;
    if (!global_updates[0] && !global_updates[1]) { return; }
 
