@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -567,8 +567,8 @@ public:
                           uint /*window*/) const {}
    virtual void enditer(const Graph* /*graph*/, Float /*mincost*/,
                         Float /*cost*/) const {}
-   virtual void beginphase(const Graph* /*graph*/, std::string /*name*/) const {};
-   virtual void endphase(const Graph* /*graph*/, bool /*show*/) const {};
+   virtual void beginphase(const Graph* /*graph*/, std::string /*name*/) const {}
+   virtual void endphase(const Graph* /*graph*/, bool /*show*/) const {}
    virtual bool quit() const { return false; }
 };
 

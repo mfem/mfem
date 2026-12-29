@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -138,7 +138,7 @@ void PANonlinearFormExtension::Gradient::AssembleDiagonal(Vector &diag) const
    {
       ext.dnfi[i]->AssembleGradDiagonalPA(ext.ye);
    }
-   ext.elemR->MultTranspose(ext.ye, diag);
+   ext.elemR->AbsMultTranspose(ext.ye, diag);
 }
 
 void PANonlinearFormExtension::Gradient::Update()

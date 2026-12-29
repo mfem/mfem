@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -11,9 +11,9 @@
 //
 //                          MFEM NURBS knot vector example
 //
-// Compile with: make nurbs_curveint
+// Compile with: make nurbs_printfunc
 //
-// Sample runs:  nurbs_curveint
+// Sample runs:  nurbs_printfunc
 //
 // Description:  This example code demonstrates the use of MFEM to define a
 //               simple KnotVector and print its corresponding shape functions.

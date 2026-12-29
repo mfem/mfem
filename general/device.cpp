@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -440,6 +440,22 @@ int Device::GetDeviceCount()
 #endif
 }
 
+void Device::DeviceSync()
+{
+   if (Allows(Backend::DEVICE_MASK & ~Backend::DEBUG_DEVICE))
+   {
+      MFEM_DEVICE_SYNC;
+   }
+}
+
+void Device::StreamSync()
+{
+   if (Allows(Backend::DEVICE_MASK & ~Backend::DEBUG_DEVICE))
+   {
+      MFEM_STREAM_SYNC;
+   }
+}
+
 static void CudaDeviceSetup(const int dev, int &ngpu)
 {
 #ifdef MFEM_USE_CUDA
@@ -578,6 +594,20 @@ void Device::Setup(const std::string &device_option, const int device_id)
    MFEM_VERIFY(!Allows(Backend::CEED_MASK),
                "the CEED backends require MFEM built with MFEM_USE_CEED=YES");
 #endif
+#ifdef MFEM_USE_RAJA
+#ifndef RAJA_ENABLE_CUDA
+   MFEM_VERIFY(!Allows(Backend::RAJA_CUDA),
+               "the RAJA CUDA backend requires RAJA built with CUDA support");
+#endif
+#ifndef RAJA_ENABLE_HIP
+   MFEM_VERIFY(!Allows(Backend::RAJA_HIP),
+               "the RAJA HIP backend requires RAJA built with HIP support");
+#endif
+#ifndef RAJA_ENABLE_OPENMP
+   MFEM_VERIFY(!Allows(Backend::RAJA_OMP),
+               "the RAJA OpenMP backend requires RAJA built with OpenMP support");
+#endif
+#endif
    if (Allows(Backend::CUDA)) { CudaDeviceSetup(dev, ngpu); }
    if (Allows(Backend::HIP)) { HipDeviceSetup(dev, ngpu); }
    if (Allows(Backend::RAJA_CUDA) || Allows(Backend::RAJA_HIP))
@@ -655,18 +685,18 @@ MemoryType Device::QueryMemoryType(const void* ptr)
 #elif defined(MFEM_USE_HIP)
    struct hipPointerAttribute_t attr;
 
-   hipError_t err = hipPointerGetAttributes(&attr, ptr);
-   if (err != hipSuccess)
+   hipError_t error = hipPointerGetAttributes(&attr, ptr);
+   if (error != hipSuccess)
    {
-      if (err == hipErrorInvalidValue)
+      if (error == hipErrorInvalidValue)
       {
          // host memory
          /* clear the error */
-         hipGetLastError();
+         (void)hipGetLastError();
       }
       else
       {
-         MFEM_GPU_CHECK(err);
+         MFEM_GPU_CHECK(error);
       }
    }
    else if (attr.isManaged)
@@ -706,7 +736,7 @@ void Device::DeviceMem(size_t *free, size_t *total)
 #if defined(MFEM_USE_CUDA)
    cudaMemGetInfo(free, total);
 #elif defined(MFEM_USE_HIP)
-   hipMemGetInfo(free, total);
+   MFEM_GPU_CHECK(hipMemGetInfo(free, total));
 #else
    // not compiled with GPU support
    if (free)
@@ -751,7 +781,8 @@ int Device::NumMultiprocessors(int dev)
    return res;
 #elif defined(MFEM_USE_HIP)
    int res;
-   hipDeviceGetAttribute(&res, hipDeviceAttributeMultiprocessorCount, dev);
+   MFEM_GPU_CHECK(
+      hipDeviceGetAttribute(&res, hipDeviceAttributeMultiprocessorCount, dev));
    return res;
 #else
    // not compiled with GPU support
@@ -766,7 +797,7 @@ int Device::NumMultiprocessors()
 #if defined(MFEM_USE_CUDA)
    cudaGetDevice(&dev);
 #elif defined(MFEM_USE_HIP)
-   hipGetDevice(&dev);
+   MFEM_GPU_CHECK(hipGetDevice(&dev));
 #endif
    return NumMultiprocessors(dev);
 }
@@ -779,7 +810,7 @@ int Device::WarpSize(int dev)
    return res;
 #elif defined(MFEM_USE_HIP)
    int res;
-   hipDeviceGetAttribute(&res, hipDeviceAttributeWarpSize, dev);
+   MFEM_GPU_CHECK(hipDeviceGetAttribute(&res, hipDeviceAttributeWarpSize, dev));
    return res;
 #else
    // not compiled with GPU support
@@ -794,7 +825,7 @@ int Device::WarpSize()
 #if defined(MFEM_USE_CUDA)
    cudaGetDevice(&dev);
 #elif defined(MFEM_USE_HIP)
-   hipGetDevice(&dev);
+   MFEM_GPU_CHECK(hipGetDevice(&dev));
 #endif
    return WarpSize(dev);
 }

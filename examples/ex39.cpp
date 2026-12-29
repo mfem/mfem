@@ -30,7 +30,8 @@
 //               run with "compass_nc.mesh" uses the same named regions in an
 //               MFEM nonconforming mesh. The input mesh
 //               defines eight boundary regions corresponding to eight compass
-//               headings; "ENE", "NNE", "NNW", "WSW", "SSW", "SSE", and "ESE".
+//               headings: "ENE", "NNE", "NNW", "WNW", "WSW", "SSW", "SSE",
+//               and "ESE".
 //               It also defines nine domain regions; "Base", "N Even", "N Odd",
 //               "W Even", "W Odd", "S Even", "S Odd", "E Even", and "E Odd".
 //               These regions split the four compass pointers into two halves

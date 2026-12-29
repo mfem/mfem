@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -112,9 +112,15 @@ void QuadratureFunction::ProjectGridFunction(const GridFunction &gf)
                                           ElementDofOrdering::LEXICOGRAPHIC :
                                           ElementDofOrdering::NATIVE;
 
-      // Use quadrature interpolator to go from E-vector to Q-vector
+      // Use quadrature interpolator to go from E-vector to Q-vector. Without
+      // faces of the given type (e.g. an MPI rank without boundary faces),
+      // face 0 does not exist: use an empty rule, since there is nothing to
+      // interpolate.
+      static const IntegrationRule empty_ir;
+      const IntegrationRule &ir =
+         qs_face->GetNE() > 0 ? qspace->GetIntRule(0) : empty_ir;
       const FaceQuadratureInterpolator *qi =
-         gf_fes.GetFaceQuadratureInterpolator(qspace->GetIntRule(0), face_type);
+         gf_fes.GetFaceQuadratureInterpolator(ir, face_type);
 
       // If quadrature interpolator doesn't support this space, then fallback
       // on slower (non-device) version, and return early. Also, currently,

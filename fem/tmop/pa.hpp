@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -203,7 +203,7 @@ int KernelSpecializations1()
 #define MFEM_TMOP_REGISTER_METRIC_INSTANCE(i, Metric, Name)               \
    using Name##_t = tmop::TMOPFunction<Name>;                             \
    MFEM_REGISTER_KERNELS(Name##_##i, Name##_t, (int, int));               \
-   MFEM_TMOP_MDQ_SPECIALIZE(Name##_##i);                                  \
+   MFEM_TMOP_MDQ_SPECIALIZE(Name##_##i)                                   \
    template <int D, int Q>                                                \
    Name##_t Name##_##i::Kernel()                                          \
    {                                                                      \

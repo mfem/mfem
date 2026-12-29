@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -20,6 +20,7 @@ namespace mfem
 
 class ConstrainedOperator;
 class RectangularConstrainedOperator;
+class ODESolver;
 
 /// Abstract operator
 class Operator
@@ -417,10 +418,10 @@ protected:
    Type type; /**< @brief Describes the form of the TimeDependentOperator, see
                    the documentation of #Type. */
    EvalMode eval_mode; ///< Current evaluation mode.
+private:
+   /// Restrict direct access to this member; use SetImplicitVariableType() instead.
    ImplicitVariableType implicit_variable_type =
-      ImplicitVariableType::SLOPE; /**< @brief
-                                                        Return variable for
-                                                        ImplicitSolve()*/
+      ImplicitVariableType::SLOPE; /**< @brief Return variable for ImplicitSolve()*/
 
 public:
    /** @brief Construct a "square" TimeDependentOperator (u,t) -> k(u,t), where
@@ -464,10 +465,16 @@ public:
    virtual void SetEvalMode(const EvalMode new_eval_mode)
    { eval_mode = new_eval_mode; }
 
-   /** @brief Sets the #ImplicitVariableType for ImplicitSolve()*/
+protected:
+   friend class ODESolver; // This is fine since friend is not inherited
+
+   /** @brief Sets the #ImplicitVariableType for ImplicitSolve(). This is
+    * called by the #ODESolver after confirming the #ODESolver supports the @a variable_type.
+   */
    virtual void SetImplicitVariableType(const ImplicitVariableType variable_type)
    { implicit_variable_type = variable_type; }
 
+public:
    /** @brief Returns the #ImplicitVariableType for ImplicitSolve(). */
    virtual ImplicitVariableType GetImplicitVariableType() const
    { return implicit_variable_type; }
@@ -707,7 +714,7 @@ public:
    {}
 
    /// Destructor
-   virtual ~TimeDependentAdjointOperator() {};
+   virtual ~TimeDependentAdjointOperator() {}
 
    /**
       \brief Provide the operator integration of a quadrature equation
@@ -715,7 +722,7 @@ public:
       \param[in] y The current value at time t
       \param[out] qdot The current quadrature rate value at t
    */
-   virtual void QuadratureIntegration(const Vector &y, Vector &qdot) const {};
+   virtual void QuadratureIntegration(const Vector &y, Vector &qdot) const {}
 
    /** @brief Perform the action of the operator:
        @a yBdot = k = f(@a y,@2 yB, t), where
@@ -953,6 +960,9 @@ public:
 
    void MultTranspose(const Vector &x, Vector &y) const override
    { z.SetSize(A->Width()); A->MultTranspose(x, z); B->MultTranspose(x, y); add(alpha, z, beta, y, y); }
+
+   void AssembleDiagonal(Vector &diag) const override
+   { z.SetSize(std::min(A->Height(), A->Width())); A->AssembleDiagonal(z); B->AssembleDiagonal(diag); add(alpha, z, beta, diag, diag); }
 
    virtual ~SumOperator();
 };

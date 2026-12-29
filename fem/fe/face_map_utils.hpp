@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -281,7 +281,7 @@ inline int FaceIdxToVolIdx(int dim, int i, int size1d, int face0, int face1,
       MFEM_ABORT_KERNEL("Invalid dimension");
       return -1;
    }
-};
+}
 
 } // namespace internal
 

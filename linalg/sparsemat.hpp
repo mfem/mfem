@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -348,6 +348,9 @@ public:
 
    /// Returns the Diagonal of A
    void GetDiag(Vector & d) const;
+
+   /// Return the diagonal of the matrix (Operator interface).
+   void AssembleDiagonal(Vector &diag) const override { GetDiag(diag); }
 
    /// Produces a DenseMatrix from a SparseMatrix
    DenseMatrix *ToDenseMatrix() const;

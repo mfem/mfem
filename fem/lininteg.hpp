@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -388,17 +388,18 @@ public:
 
    using LinearFormIntegrator::AssembleRHSElementVect;
 
-   /// @param ne number of elements
+   /// @param NE number of elements
    /// @param markers array where entry markers[e] == 0 to skip assembly over
-   /// element e element
+   /// element e
    /// @param jac Spatial Jacobians evaluated at all quadrature points
    /// @param weights 1D quadrature weights
    /// @param testBO 1D open basis test functions
    /// @param testBC 1D closed basis test functions
    /// @param coeff coefficient values evaluated at quadrature points, possibly
    /// compressed.
-   /// @param d number of 1D closed dofs
-   /// @param q number of 1D quadrature points
+   /// @param y output E-vector of assembled contributions
+   /// @param testd1d number of 1D closed dofs
+   /// @param q1d number of 1D quadrature points
    using AssembleKernelType = void (*)(const int NE, const Array<int> &markers,
                                        const Vector &jac,
                                        const Array<real_t> &weights,
@@ -471,9 +472,36 @@ public:
    using LinearFormIntegrator::AssembleRHSElementVect;
 };
 
+/** $ (f, v \cdot n)_{\partial\Omega} $ for test decomposed stress function $v$
+    (scalar and symmetric gradient parts) where all components are in the same
+    scalar FE space and $f$ is a vector function, typically representing the
+    boundary displacement. */
+class DGBdrDisplacementLFIntegrator : public LinearFormIntegrator
+{
+private:
+   real_t Sign;
+   VectorCoefficient &VF;
+   Vector shape, nor, vf;
+
+public:
+   DGBdrDisplacementLFIntegrator(VectorCoefficient &f, real_t s = 1.0,
+                                 const IntegrationRule *ir = NULL)
+      : LinearFormIntegrator(ir), Sign(s), VF(f) { }
+
+   void AssembleRHSElementVect(const FiniteElement &el,
+                               ElementTransformation &Tr,
+                               Vector &elvect) override;
+
+   void AssembleRHSElementVect(const FiniteElement &el,
+                               FaceElementTransformations &Tr,
+                               Vector &elvect) override;
+
+   using LinearFormIntegrator::AssembleRHSElementVect;
+};
+
 /** $ (f, v \cdot n)_{\partial\Omega} $ for vector test function
-    $v=(v_1,\dots,v_n)$ where all vi are in the same scalar FE space and $f$ is a
-    scalar function. */
+    $v=(v_1,\dots,v_n)$ where all vi are in the same scalar FE space and $f$ is
+    a scalar function. */
 class VectorBoundaryFluxLFIntegrator : public LinearFormIntegrator
 {
 private:
@@ -486,31 +514,48 @@ public:
                                   const IntegrationRule *ir = NULL)
       : LinearFormIntegrator(ir), Sign(s), F(&f) { }
 
+   bool SupportsDevice() const override { return true; }
+
+   /// Method defining assembly on device
+   void AssembleDevice(const FiniteElementSpace &fes,
+                       const Array<int> &markers,
+                       Vector &b) override;
+
    void AssembleRHSElementVect(const FiniteElement &el,
                                ElementTransformation &Tr,
+                               Vector &elvect) override;
+
+   void AssembleRHSElementVect(const FiniteElement &el,
+                               FaceElementTransformations &Tr,
                                Vector &elvect) override;
 
    using LinearFormIntegrator::AssembleRHSElementVect;
 };
 
-/** Class for boundary integration of $ (f, v \cdot n) $ for scalar coefficient $f$ and
-    RT vector test function $v$. This integrator works with RT spaces defined
-    using the RT_FECollection class. */
+/** Class for boundary integration of $ (f, v \cdot n) $ for a scalar
+    coefficient $f$ and RT vector test function $v$. This integrator works with
+    RT spaces defined using the RT_FECollection class. */
 class VectorFEBoundaryFluxLFIntegrator : public LinearFormIntegrator
 {
 private:
    Coefficient *F;
-   Vector shape;
+   DenseMatrix vshape;
+   Vector shape, nor, nor_xt;
    int oa, ob; // these control the quadrature order, see DomainLFIntegrator
 
 public:
    VectorFEBoundaryFluxLFIntegrator(int a = 1, int b = -1)
       : F(NULL), oa(a), ob(b) { }
+
    VectorFEBoundaryFluxLFIntegrator(Coefficient &f, int a = 2, int b = 0)
       : F(&f), oa(a), ob(b) { }
 
    void AssembleRHSElementVect(const FiniteElement &el,
                                ElementTransformation &Tr,
+                               Vector &elvect) override;
+
+   void AssembleRHSElementVect(const FiniteElement &el,
+                               FaceElementTransformations &Tr,
                                Vector &elvect) override;
 
    using LinearFormIntegrator::AssembleRHSElementVect;
@@ -564,12 +609,16 @@ public:
 /** Class for boundary integration of the linear form:
     $ \frac{\alpha}{2} \langle (u \cdot n) f, w \rangle - \beta \langle |u \cdot n| f, w \rangle $
     where $f$ and $u$ are given scalar and vector coefficients, respectively,
-    and $w$ is the scalar test function. */
+    and $w$ is the scalar test function. Alternatively, vector coefficient $vf$
+    can ber provided to calculate $f = vf \cdot n / |u \cdot n|$, which allows
+    to integrate a vector boundary flux with upwinding given by a different
+    field. */
 class BoundaryFlowIntegrator : public LinearFormIntegrator
 {
 private:
-   Coefficient *f;
-   VectorCoefficient *u;
+   Coefficient *f = nullptr;
+   VectorCoefficient *vf = nullptr;
+   VectorCoefficient *u = nullptr;
    real_t alpha, beta;
 
    Vector shape;
@@ -582,6 +631,14 @@ public:
    BoundaryFlowIntegrator(Coefficient &f_, VectorCoefficient &u_,
                           real_t a, real_t b)
    { f = &f_; u = &u_; alpha = a; beta = b; }
+
+   BoundaryFlowIntegrator(VectorCoefficient &vf_, VectorCoefficient &u_,
+                          real_t a)
+   { vf = &vf_; u = &u_; alpha = a; beta = 0.5*a; }
+
+   BoundaryFlowIntegrator(VectorCoefficient &vf_, VectorCoefficient &u_,
+                          real_t a, real_t b)
+   { vf = &vf_; u = &u_; alpha = a; beta = b; }
 
    void AssembleRHSElementVect(const FiniteElement &el,
                                ElementTransformation &Tr,

@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -211,6 +211,10 @@ protected:
    int plb_rec_depth = 0;
 
    MemoryType temp_mt = MemoryType::DEFAULT;
+
+   // Storage for the local displacement used by ProcessNewState(). Keeping
+   // this vector avoids reallocating it on every Newton iteration.
+   mutable Vector dx_loc;
 
    const IntegrationRule &GetIntegrationRule(const FiniteElement &el) const
    {

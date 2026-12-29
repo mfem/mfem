@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -270,6 +270,12 @@ public:
        Backend::*_MASK, or combinations of those. */
    static inline bool Allows(unsigned long b_mask)
    { return Get().backends & b_mask; }
+
+   /// Synchronize the GPU device if a GPU backend is enabled.
+   static void DeviceSync();
+
+   /// Synchronize the default GPU stream if a GPU backend is enabled.
+   static void StreamSync();
 
 #if defined(MFEM_USE_RAJA) &&                                                  \
    (defined(RAJA_ENABLE_CUDA) || defined(RAJA_ENABLE_HIP))

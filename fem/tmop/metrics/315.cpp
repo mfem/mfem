@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -83,6 +83,6 @@ using assemble = TMOPAssembleGradPA3D;
 using energy = TMOPEnergyPA3D;
 using mult = TMOPAddMultPA3D;
 
-MFEM_TMOP_REGISTER_METRIC(metric, assemble, energy, mult, 315);
+MFEM_TMOP_REGISTER_METRIC(metric, assemble, energy, mult, 315)
 
 } // namespace mfem

@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -160,8 +160,10 @@ TEST_CASE("Quadrature Function Integration", "[QuadratureFunction][GPU]")
    auto fname = GENERATE(
                    "../../data/star.mesh",
                    "../../data/star-q3.mesh",
+                   "../../data/beam-tri.mesh",
                    "../../data/fichera.mesh",
-                   "../../data/fichera-q3.mesh"
+                   "../../data/fichera-q3.mesh",
+                   "../../data/beam-tet.mesh"
                 );
    const int order = GENERATE(1, 2, 3);
 

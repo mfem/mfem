@@ -1,4 +1,4 @@
-// Copyright (c) 2010-2025, Lawrence Livermore National Security, LLC. Produced
+// Copyright (c) 2010-2026, Lawrence Livermore National Security, LLC. Produced
 // at the Lawrence Livermore National Laboratory. All Rights reserved. See files
 // LICENSE and NOTICE for details. LLNL-CODE-806117.
 //
@@ -95,7 +95,7 @@ struct Kernel: public KernelMesh
          a.Assemble();
          x = 0.0;
          a.Mult(x, y);
-         MFEM_DEVICE_SYNC;
+         Device::DeviceSync();
       }
    }
 
@@ -119,14 +119,14 @@ struct Kernel: public KernelMesh
    void benchmark_setup()
    {
       setup();
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       mdofs += MDofs();
    }
 
    void benchmark_action()
    {
       a.Mult(x, y);
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       mdofs += MDofs();
    }
 
@@ -146,7 +146,7 @@ static void BK_DG(bm::State &state)
    const double prob = ((double)state.range(2))/100;
    Kernel ker(p, N, prob);
    if ( !ker.is_runnable() ) { state.SkipWithError("MAX_MEM"); }
-   while (state.KeepRunning()) { ker.benchmark_action(); }
+   for (auto _ : state) { ker.benchmark_action(); }
    state.counters["MDof/s"] = bm::Counter(ker.SumMdofs(), bm::Counter::kIsRate);
    state.counters["Dofs"] = bm::Counter(ker.dofs, bm::Counter::kDefaults);
    state.counters["Order"] = bm::Counter(ker.p);
