@@ -12,6 +12,7 @@
 #include "mfem.hpp"
 #include "unit_tests.hpp"
 
+#include <memory>
 #include <sstream>
 
 namespace mfem
@@ -314,6 +315,110 @@ TEST_CASE("ParMesh MakeRefined tetrahedra shared faces", "[Parallel][ParMesh]")
    REQUIRE(refined.GetNE() ==
            pmesh.GetNE() * ref_factor * ref_factor * ref_factor);
    REQUIRE(refined.CheckElementOrientation(false) == 0);
+}
+
+// Check the boundary of one tetrahedron of the two-tet mesh below: the face in
+// the plane z = 0 is the shared interface, so it must never be a boundary
+// element, while each of the three exterior faces appears exactly once (if
+// boundary elements are present at all).
+static void CheckTwoTetBoundary(ParMesh &pmesh, bool expect_bdr)
+{
+   if (pmesh.GetMyRank() >= 2)
+   {
+      // Extra ranks own no elements.
+      REQUIRE(pmesh.GetNE() == 0);
+      REQUIRE(pmesh.GetNBE() == 0);
+      return;
+   }
+
+   REQUIRE(pmesh.GetNE() == 1);
+   REQUIRE(pmesh.GetNumFaces() == 4);
+   REQUIRE(pmesh.GetNSharedFaces() == 1);
+
+   const auto on_interface = [&](const Array<int> &v)
+   {
+      for (int i : v) { if (pmesh.GetVertex(i)[2] != 0.0) { return false; } }
+      return true;
+   };
+
+   Array<int> v;
+   int interface_face = -1;
+   for (int f = 0; f < 4; f++)
+   {
+      pmesh.GetFaceVertices(f, v);
+      if (on_interface(v)) { interface_face = f; }
+   }
+   REQUIRE(interface_face >= 0);
+   // The shared-to-local face map must match the current face numbering.
+   REQUIRE(pmesh.GetSharedFace(0) == interface_face);
+
+   const int nbe = pmesh.GetNBE();
+   REQUIRE(nbe == (expect_bdr ? 3 : 0));
+
+   int count[4] = {0, 0, 0, 0};
+   for (int be = 0; be < nbe; be++)
+   {
+      const int f = pmesh.GetBdrElementFaceIndex(be);
+      REQUIRE((f >= 0 && f < 4));
+      REQUIRE(f != interface_face);
+      pmesh.GetBdrElementVertices(be, v);
+      REQUIRE(!on_interface(v));
+      count[f]++;
+   }
+   for (int f = 0; f < 4; f++)
+   {
+      REQUIRE(count[f] == ((nbe > 0 && f != interface_face) ? 1 : 0));
+   }
+}
+
+TEST_CASE("ParMesh Finalize interface boundary", "[Parallel][ParMesh]")
+{
+   // ParMesh::Finalize with refinement reorders the tetrahedra and regenerates
+   // the faces (and possibly the boundary elements). The shared-to-local face
+   // map must be updated before the boundary elements are generated, otherwise
+   // the shared interface becomes boundary.
+   if (Mpi::WorldSize() < 2) { return; }
+
+   const bool stream = GENERATE(false, true);
+   const bool refine = GENERATE(false, true);
+   const bool input_bdr = GENERATE(false, true);
+   CAPTURE(stream, refine, input_bdr);
+
+   // Two tetrahedra sharing the face in the plane z = 0.
+   Mesh serial(3, 5, 2, 0);
+   serial.AddVertex(0.0, 0.0, 0.0);
+   serial.AddVertex(2.0, 0.0, 0.0);
+   serial.AddVertex(0.0, 1.0, 0.0);
+   serial.AddVertex(0.0, 0.0, 3.0);
+   serial.AddVertex(0.0, 0.0, -3.0);
+   serial.AddTet(0, 1, 2, 3);
+   serial.AddTet(2, 1, 0, 4);
+   serial.FinalizeTopology(input_bdr);
+   serial.Finalize(false, false);
+
+   int partitioning[2] = {0, 1};
+   ParMesh pmesh(MPI_COMM_WORLD, serial, partitioning);
+   CheckTwoTetBoundary(pmesh, input_bdr);
+
+   std::unique_ptr<ParMesh> loaded;
+   ParMesh *mesh = &pmesh;
+   if (stream)
+   {
+      std::stringstream io;
+      pmesh.ParPrint(io);
+      loaded.reset(new ParMesh(MPI_COMM_WORLD, io, refine, 1, false));
+      mesh = loaded.get();
+   }
+   else
+   {
+      pmesh.Finalize(refine, false);
+   }
+
+   CheckTwoTetBoundary(*mesh, input_bdr || refine);
+
+   // Explicit regeneration must also skip the shared interface.
+   mesh->GenerateBoundaryElements();
+   CheckTwoTetBoundary(*mesh, true);
 }
 
 #endif // MFEM_USE_MPI
