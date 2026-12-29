@@ -3997,7 +3997,7 @@ bool ParMesh::AnisotropicConflict(const Array<Refinement> &refinements,
 }
 
 void ParMesh::NonconformingRefinement(const Array<Refinement> &refinements,
-                                      int nc_limit)
+                                      int nc_limit, bool assume_no_aniso_conflicts)
 {
    if (NURBSext)
    {
@@ -4020,7 +4020,7 @@ void ParMesh::NonconformingRefinement(const Array<Refinement> &refinements,
 
    // do the refinements
    pncmesh->MarkCoarseLevel();
-   pncmesh->Refine(refinements);
+   pncmesh->Refine(refinements, assume_no_aniso_conflicts);
 
    if (nc_limit > 0)
    {

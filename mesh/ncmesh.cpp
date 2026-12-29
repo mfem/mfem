@@ -827,6 +827,17 @@ void NCMesh::ForceRefinement(int vn1, int vn2, int vn3, int vn4)
    Face* face = faces.Find(vn1, vn2, vn3, vn4);
    if (!face) { return; }
 
+   if (aniso_batch_state == AnisotropicBatchState::Applying)
+   {
+      // A ghost may have neighbors outside this rank's halo. Its owning rank
+      // checks the complete interface after collecting all proposals.
+      if (elements[face->GetSingleElement()].rank == MyRank)
+      {
+         deferred_aniso_faces.push_back({{vn1, vn2, vn3, vn4}});
+      }
+      return;
+   }
+
    MFEM_VERIFY(!IsParallel(), "ForceRefinement is supported only in serial");
 
    const int elem = face->GetSingleElement();
@@ -1944,8 +1955,11 @@ void NCMesh::RefineElement(const Refinement & ref)
 }
 
 
-void NCMesh::Refine(const Array<Refinement>& refinements)
+void NCMesh::Refine(const Array<Refinement>& refinements,
+                    bool assume_no_aniso_conflicts)
 {
+   // The trust policy applies to the parallel anisotropic batch path only.
+   MFEM_CONTRACT_VAR(assume_no_aniso_conflicts);
    // push all refinements on the stack in reverse order
    ref_stack.Reserve(refinements.Size());
    for (int i = refinements.Size()-1; i >= 0; i--)

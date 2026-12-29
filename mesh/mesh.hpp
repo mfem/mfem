@@ -485,7 +485,8 @@ protected:
 
    /// This function is not public anymore. Use GeneralRefinement instead.
    virtual void NonconformingRefinement(const Array<Refinement> &refinements,
-                                        int nc_limit = 0);
+                                        int nc_limit = 0,
+                                        bool assume_no_aniso_conflicts = false);
 
    /// NC version of GeneralDerefinement.
    virtual bool NonconformingDerefinement(Array<real_t> &elem_error,
@@ -2499,14 +2500,20 @@ public:
        suitable refinement method is selected automatically (namely, conforming
        refinement for triangles). Use nonconforming = 0/1 to force the method.
        For nonconforming refinements, nc_limit optionally specifies the maximum
-       level of hanging nodes (unlimited by default). */
+       level of hanging nodes (unlimited by default).
+       For parallel anisotropic refinement, assume_no_aniso_conflicts skips
+       geometric conflict checking and trusts the caller's guarantee for the
+       complete distributed batch. All ranks must use the same flag. The flag
+       does not change serial or conforming refinement. */
    void GeneralRefinement(const Array<Refinement> &refinements,
-                          int nonconforming = -1, int nc_limit = 0);
+                          int nonconforming = -1, int nc_limit = 0,
+                          bool assume_no_aniso_conflicts = false);
 
    /** Simplified version of GeneralRefinement taking a simple list of elements
        to refine, without refinement types. */
    void GeneralRefinement(const Array<int> &el_to_refine,
-                          int nonconforming = -1, int nc_limit = 0);
+                          int nonconforming = -1, int nc_limit = 0,
+                          bool assume_no_aniso_conflicts = false);
 
    /// Refine each element with given probability. Uses GeneralRefinement.
    void RandomRefinement(real_t prob, bool aniso = false,

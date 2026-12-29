@@ -194,7 +194,8 @@ protected:
 
    /// This function is not public anymore. Use GeneralRefinement instead.
    void NonconformingRefinement(const Array<Refinement> &refinements,
-                                int nc_limit = 0) override;
+                                int nc_limit = 0,
+                                bool assume_no_aniso_conflicts = false) override;
 
    bool NonconformingDerefinement(Array<real_t> &elem_error,
                                   real_t threshold, int nc_limit = 0,
@@ -868,19 +869,26 @@ public:
    /// Debugging method
    void PrintSharedEntities(const std::string &fname_prefix) const;
 
-   /** @brief Return true if the input array of refinements to be performed would
-       result in conflicting anisotropic directions on a face. Indices of
-       @a refinements entries are contained in @a conflicts, for marked elements
-       neighboring a face with a conflict.
+   /** @brief Return true if the input array of refinements would produce an
+       anisotropic face conflict on some MPI process. For a face conflict,
+       @a conflicts contains local indices of the input @a refinements array
+       corresponding to marked elements neighboring a face with a conflict.
 
        The return value is globally MPI-reduced (true if any MPI process has a
        conflict), whereas @a conflicts contains local indices of conflicting
-       entries of @a refinements. Conflicts are defined as anisotropic
-       refinements in different directions on a face shared by two elements.
-       Conflicts are checked for the mesh that would result from the input
-       refinements. If there are no conflicts, then the refinements can be
-       performed without forced refinements. This function is supported only for
-       3D meshes with all hexahedral elements with consistent refinement scales.
+       entries of @a refinements. Face compatibility is checked without changing
+       the mesh. Conflicts are checked for the mesh that would result from the
+       complete input batch, independently of the order of entries and MPI
+       partitioning. If there are no conflicts, the same batch can be passed to
+       GeneralRefinement without forced refinements. An accepted anisotropic
+       batch is cached until the hierarchy is updated or application begins;
+       Refine reuses it only when every rank's input exactly matches its cached
+       entries, including order and scales. GeneralRefinement can also take
+       assume_no_aniso_conflicts=true to trust a caller-guaranteed compatible
+       batch without calling this checker. The parallel anisotropic batch mode
+       supports only 3D hexahedral meshes whose existing and proposed refinements
+       all use the midpoint scale 0.5. Other scales are supported only for purely
+       isotropic meshes.
    */
    bool AnisotropicConflict(const Array<Refinement> &refinements,
                             std::set<int> &conflicts) const;

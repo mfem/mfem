@@ -11384,7 +11384,7 @@ void Mesh::LocalRefinement(const Array<int> &marked_el, int type)
 }
 
 void Mesh::NonconformingRefinement(const Array<Refinement> &refinements,
-                                   int nc_limit)
+                                   int nc_limit, bool assume_no_aniso_conflicts)
 {
    MFEM_VERIFY(!NURBSext, "Nonconforming refinement of NURBS meshes is "
                "not supported. Project the NURBS to Nodes first.");
@@ -11405,7 +11405,7 @@ void Mesh::NonconformingRefinement(const Array<Refinement> &refinements,
 
    // do the refinements
    ncmesh->MarkCoarseLevel();
-   ncmesh->Refine(refinements);
+   ncmesh->Refine(refinements, assume_no_aniso_conflicts);
 
    if (nc_limit > 0)
    {
@@ -11767,7 +11767,8 @@ void Mesh::NURBSCoarsening(int cf, real_t tol)
 }
 
 void Mesh::GeneralRefinement(const Array<Refinement> &refinements,
-                             int nonconforming, int nc_limit)
+                             int nonconforming, int nc_limit,
+                             bool assume_no_aniso_conflicts)
 {
    if (ncmesh)
    {
@@ -11793,7 +11794,7 @@ void Mesh::GeneralRefinement(const Array<Refinement> &refinements,
    if (nonconforming)
    {
       // non-conforming refinement (hanging nodes)
-      NonconformingRefinement(refinements, nc_limit);
+      NonconformingRefinement(refinements, nc_limit, assume_no_aniso_conflicts);
    }
    else
    {
@@ -11824,14 +11825,15 @@ void Mesh::GeneralRefinement(const Array<Refinement> &refinements,
 }
 
 void Mesh::GeneralRefinement(const Array<int> &el_to_refine, int nonconforming,
-                             int nc_limit)
+                             int nc_limit, bool assume_no_aniso_conflicts)
 {
    Array<Refinement> refinements(el_to_refine.Size());
    for (int i = 0; i < el_to_refine.Size(); i++)
    {
       refinements[i] = Refinement(el_to_refine[i]);
    }
-   GeneralRefinement(refinements, nonconforming, nc_limit);
+   GeneralRefinement(refinements, nonconforming, nc_limit,
+                     assume_no_aniso_conflicts);
 }
 
 void Mesh::EnsureNCMesh(bool simplices_nonconforming)

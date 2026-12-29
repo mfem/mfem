@@ -261,6 +261,393 @@ TEST_CASE("NCMesh 3D Derefined Volume", "[NCMesh]")
 
 #ifdef MFEM_USE_MPI
 
+TEST_CASE("Parallel anisotropic face batch", "[Parallel], [NCMesh]")
+{
+   const int nranks = Mpi::WorldSize();
+   if (nranks != 2 && nranks != 3) { return; }
+   const int rank = Mpi::WorldRank();
+   auto center = [](const Mesh &mesh, int elem, int axis)
+   {
+      const Element *el = mesh.GetElement(elem);
+      const int *vertices = el->GetVertices();
+      real_t sum = 0.0;
+      for (int j = 0; j < el->GetNVertices(); j++)
+      {
+         sum += mesh.GetVertex(vertices[j])[axis];
+      }
+      return sum / el->GetNVertices();
+   };
+
+   Mesh mesh = Mesh::MakeCartesian3D(2, 1, 1, Element::HEXAHEDRON);
+   mesh.EnsureNCMesh();
+   for (int pass = 0; pass < 2; pass++)
+   {
+      Array<Refinement> strips;
+      for (int e = 0; e < mesh.GetNE(); e++)
+      {
+         if (center(mesh, e, 0) > 0.5)
+         {
+            strips.Append(Refinement(e, Refinement::Y));
+         }
+      }
+      mesh.GeneralRefinement(strips);
+   }
+   REQUIRE(mesh.GetNE() == 5);
+   Array<int> partition(mesh.GetNE());
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      partition[e] = center(mesh, e, 0) < 0.5 ? 0 :
+                     (nranks == 2 || center(mesh, e, 1) < 0.5 ? 1 : 2);
+   }
+   ParMesh pmesh(MPI_COMM_WORLD, mesh, partition.GetData());
+
+   Array<Refinement> refs;
+   for (int e = 0; e < pmesh.GetNE(); e++)
+   {
+      // The interface is normal to global X; Z cuts its four Y strips.
+      refs.Append(Refinement(e, Refinement::Z));
+   }
+   Array<Refinement> incomplete;
+   for (int i = 0; i < refs.Size(); i++)
+   {
+      if (!(rank == 1 && i == 0)) { incomplete.Append(refs[i]); }
+   }
+   std::set<int> conflicts;
+   CHECK(pmesh.AnisotropicConflict(incomplete, conflicts));
+   if (rank == 0) { CHECK(conflicts.count(0) == 1); }
+   conflicts.clear();
+
+   Array<Refinement> reversed;
+   for (int i = refs.Size() - 1; i >= 0; i--)
+   {
+      reversed.Append(refs[i]);
+   }
+   CHECK_FALSE(pmesh.AnisotropicConflict(reversed, conflicts));
+   CHECK(conflicts.empty());
+   conflicts.clear();
+   CHECK_FALSE(pmesh.AnisotropicConflict(refs, conflicts));
+   CHECK(conflicts.empty());
+
+   // The old recursion also rejected this valid state after all strips were
+   // split in Z but before the coarse master was split.
+   ParMesh staged(pmesh);
+   Array<Refinement> slave_only;
+   if (rank != 0) { slave_only = refs; }
+   conflicts.clear();
+   CHECK_FALSE(staged.AnisotropicConflict(slave_only, conflicts));
+   staged.GeneralRefinement(slave_only);
+   Array<Refinement> master_only;
+   if (rank == 0) { master_only.Append(Refinement(0, Refinement::Z)); }
+   conflicts.clear();
+   CHECK_FALSE(staged.AnisotropicConflict(master_only, conflicts));
+   staged.GeneralRefinement(master_only);
+
+   // Rank zero processes the master before receiving the remote slave splits.
+   pmesh.GeneralRefinement(refs);
+   int local = pmesh.GetNE(), total = 0;
+   MPI_Allreduce(&local, &total, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+   CHECK(total == 10);
+}
+
+TEST_CASE("Parallel anisotropic retained ghost subtree", "[Parallel], [NCMesh]")
+{
+   if (Mpi::WorldSize() != 2) { return; }
+   const bool trusted = GENERATE(false, true);
+   CAPTURE(trusted);
+
+   Mesh coarse = Mesh::MakeCartesian3D(2, 1, 1, Element::HEXAHEDRON,
+                                       2.0, 1.0, 1.0);
+   coarse.EnsureNCMesh();
+   Array<Refinement> refs;
+   refs.Append(Refinement(1, Refinement::X));
+   coarse.GeneralRefinement(refs);
+   refs.SetSize(0);
+   Vector center(3);
+   for (int e = 0; e < coarse.GetNE(); e++)
+   {
+      coarse.GetElementCenter(e, center);
+      if (center(0) > 1.5) { refs.Append(Refinement(e, Refinement::Y)); }
+   }
+   coarse.GeneralRefinement(refs);
+   Array<int> partition(coarse.GetNE());
+   for (int e = 0; e < coarse.GetNE(); e++)
+   {
+      coarse.GetElementCenter(e, center);
+      partition[e] = center(0) < 1.0 ? 0 : 1;
+   }
+   ParMesh mesh(MPI_COMM_WORLD, coarse, partition.GetData());
+
+   // Rank 0 retains the two far Y halves, outside its active ghost layer.
+   // Their owner's Z splits must reach this retained subtree before the near
+   // slab's Z split reparents its shared face-center/edge node.
+   for (int phase = 0; phase < 2; phase++)
+   {
+      refs.SetSize(0);
+      for (int e = 0; e < mesh.GetNE(); e++)
+      {
+         mesh.GetElementCenter(e, center);
+         const bool far = center(0) > 1.5;
+         const bool near = center(0) > 1.0 && center(0) < 1.5;
+         if (phase == 0 ? far : near)
+         {
+            refs.Append(Refinement(e, Refinement::Z));
+         }
+      }
+      if (!trusted)
+      {
+         std::set<int> conflicts;
+         REQUIRE_FALSE(mesh.AnisotropicConflict(refs, conflicts));
+      }
+      // Exercise trusted activation through the inherited Mesh API, without
+      // a preceding conflict check in either phase.
+      Mesh &base = mesh;
+      base.GeneralRefinement(refs, 1, 0, trusted);
+   }
+   CHECK(mesh.GetGlobalNE() == 7);
+}
+
+TEST_CASE("Parallel anisotropic accepted batch cache", "[Parallel], [NCMesh]")
+{
+   if (Mpi::WorldSize() != 2) { return; }
+   struct InspectMesh : ParMesh
+   {
+      using ParMesh::ParMesh;
+      const ParNCMesh &NC() const { return *pncmesh; }
+   };
+   struct InspectNC : ParNCMesh
+   {
+      InspectNC(const ParNCMesh &other) : ParNCMesh(other) { }
+      using ParNCMesh::HasAcceptedRefinements;
+      using ParNCMesh::Update;
+      int OwnedLeaves() const { return NElements; }
+   };
+   Mesh coarse = Mesh::MakeCartesian3D(4, 1, 1, Element::HEXAHEDRON);
+   coarse.EnsureNCMesh();
+   InspectMesh mesh(MPI_COMM_WORLD, coarse);
+   InspectNC nc(mesh.NC());
+   REQUIRE(nc.OwnedLeaves() == 2);
+   Array<Refinement> refs;
+   refs.Append(Refinement(0, Refinement::X));
+   refs.Append(Refinement(1, Refinement::X));
+   std::set<int> conflicts;
+   REQUIRE_FALSE(nc.AnisotropicConflict(refs, conflicts));
+   REQUIRE(nc.HasAcceptedRefinements(refs));
+
+   SECTION("Exact comparison and consumption")
+   {
+      Array<Refinement> changed(refs);
+      CHECK(nc.HasAcceptedRefinements(changed));
+      std::swap(changed[0], changed[1]);
+      CHECK_FALSE(nc.HasAcceptedRefinements(changed));
+      changed = refs;
+      changed[0].s[0] = real_t(0.25);
+      CHECK_FALSE(nc.HasAcceptedRefinements(changed));
+      changed = refs;
+      changed[0].index = 1;
+      CHECK_FALSE(nc.HasAcceptedRefinements(changed));
+      changed = refs;
+      changed[0].SetType(Refinement::Y);
+      CHECK_FALSE(nc.HasAcceptedRefinements(changed));
+      nc.Refine(refs);
+      CHECK_FALSE(nc.HasAcceptedRefinements(refs));
+      CHECK(nc.OwnedLeaves() == 4);
+   }
+   SECTION("Update invalidates acceptance without disabling the batch")
+   {
+      nc.Update();
+      CHECK_FALSE(nc.HasAcceptedRefinements(refs));
+      nc.MarkCoarseLevel();
+      nc.Refine(refs);
+      CHECK(nc.OwnedLeaves() == 4);
+   }
+   SECTION("One rank changes its proposals")
+   {
+      if (Mpi::WorldRank() == 1)
+      {
+         for (Refinement &ref : refs) { ref.SetType(Refinement::XYZ); }
+      }
+      // The unchanged rank must also enter the full checker on a remote miss.
+      nc.Refine(refs);
+      CHECK(nc.OwnedLeaves() == (Mpi::WorldRank() == 0 ? 4 : 16));
+   }
+   SECTION("One rank reorders its proposals")
+   {
+      if (Mpi::WorldRank() == 1) { std::swap(refs[0], refs[1]); }
+      nc.Refine(refs);
+      CHECK(nc.OwnedLeaves() == 4);
+   }
+   SECTION("A cache miss can select ordinary non-midpoint isotropic refinement")
+   {
+      for (Refinement &ref : refs)
+      {
+         ref.SetType(Refinement::XYZ, real_t(0.25));
+      }
+      nc.Refine(refs);
+      CHECK(nc.OwnedLeaves() == 16);
+   }
+   SECTION("An empty local batch has a valid cache entry")
+   {
+      if (Mpi::WorldRank() == 1) { refs.SetSize(0); }
+      REQUIRE_FALSE(nc.AnisotropicConflict(refs, conflicts));
+      CHECK(nc.HasAcceptedRefinements(refs));
+      nc.Refine(refs);
+      CHECK(nc.OwnedLeaves() == (Mpi::WorldRank() == 0 ? 4 : 2));
+   }
+   SECTION("A rejected batch clears the previous acceptance")
+   {
+      for (Refinement &ref : refs)
+      {
+         ref.SetType(Mpi::WorldRank() == 0 ? Refinement::Y : Refinement::Z);
+      }
+      CHECK(nc.AnisotropicConflict(refs, conflicts));
+      refs[0].SetType(Refinement::X);
+      refs[1].SetType(Refinement::X);
+      CHECK_FALSE(nc.HasAcceptedRefinements(refs));
+   }
+}
+
+TEST_CASE("Parallel anisotropic batch shared H1 constraints",
+          "[Parallel], [NCMesh]")
+{
+   if (Mpi::WorldSize() != 8) { return; }
+
+   const int accepted_target = GENERATE(13, 150);
+   CAPTURE(accepted_target);
+
+   Mesh coarse = Mesh::MakeCartesian3D(2, 2, 2, Element::HEXAHEDRON);
+   coarse.EnsureNCMesh();
+   ParMesh mesh(MPI_COMM_WORLD, coarse);
+   int seed = Mpi::WorldRank();
+   auto next = [&]()
+   {
+      seed++;
+      return int(std::abs(1.0e5 * std::sin(seed * 1.1234 * M_PI)));
+   };
+   int attempt = 0;
+   bool checked_stale_ghost_batch = false;
+   for (int accepted = 0; accepted < accepted_target;)
+   {
+      attempt++;
+      const int elem = next() % mesh.GetNE();
+      next(); // phpref's h/p choice also advances the deterministic sequence.
+      const int type = next() % 7 + 1;
+      Array<Refinement> refs;
+      refs.Append(Refinement(elem, type));
+      std::set<int> conflicts;
+      const bool conflict = mesh.AnisotropicConflict(refs, conflicts);
+      if (accepted == 141 && attempt == 3)
+      {
+         // This face-compatible batch used to reparent an edge on a stale
+         // rank-0 leaf retained outside rank 7's active ghost layer. Rejecting
+         // it in a trial only hid the missing synchronization.
+         REQUIRE_FALSE(conflict);
+         checked_stale_ghost_batch = true;
+      }
+      if (conflict) { continue; }
+      mesh.GeneralRefinement(refs);
+      accepted++;
+      attempt = 0;
+   }
+   if (accepted_target > 141) { CHECK(checked_stale_ghost_batch); }
+
+   H1_FECollection fec(1, 3);
+   ParFiniteElementSpace fes(&mesh, &fec);
+   ParGridFunction x(&fes);
+   FunctionCoefficient linear([](const Vector &p)
+   {
+      return p(0) + 2*p(1) + 3*p(2);
+   });
+   x.ProjectCoefficient(linear);
+   Vector true_x(fes.GetTrueVSize());
+   fes.GetRestrictionMatrix()->Mult(x, true_x);
+   fes.GetProlongationMatrix()->Mult(true_x, x);
+   x.ExchangeFaceNbrData();
+
+   real_t error = 0.0;
+   for (int f = 0; f < mesh.GetNumFaces(); f++)
+   {
+      if (!mesh.FaceIsInterior(f)) { continue; }
+      int inf1, inf2, nc_face;
+      mesh.GetFaceInfos(f, &inf1, &inf2, &nc_face);
+      auto *tr = mesh.GetFaceElementTransformations(f);
+      const bool conforming = tr->Elem2No >= 0 && nc_face == -1;
+      const bool slave = tr->Elem2No >= 0 && nc_face >= 0;
+      if (!(slave || (conforming && tr->Elem1No < tr->Elem2No)))
+      {
+         continue;
+      }
+      const auto &rule = IntRules.Get(tr->FaceGeom, 2);
+      for (int i = 0; i < rule.GetNPoints(); i++)
+      {
+         IntegrationPoint ip1, ip2;
+         tr->Loc1.Transform(rule.IntPoint(i), ip1);
+         tr->Loc2.Transform(rule.IntPoint(i), ip2);
+         error = std::max(error,
+                          std::abs(x.GetValue(tr->Elem1No, ip1) -
+                                   x.GetValue(tr->Elem2No, ip2)));
+      }
+   }
+   for (int sf = 0; sf < mesh.GetNSharedFaces(); sf++)
+   {
+      const int f = mesh.GetSharedFace(sf);
+      if (!mesh.FaceIsTrueInterior(f)) { continue; }
+      auto *tr = mesh.GetSharedFaceTransformations(sf, true);
+      const auto &rule = IntRules.Get(tr->FaceGeom, 2);
+      for (int i = 0; i < rule.GetNPoints(); i++)
+      {
+         IntegrationPoint ip1, ip2;
+         tr->Loc1.Transform(rule.IntPoint(i), ip1);
+         tr->Loc2.Transform(rule.IntPoint(i), ip2);
+         error = std::max(error,
+                          std::abs(x.GetValue(tr->Elem1No, ip1) -
+                                   x.GetValue(tr->Elem2No, ip2)));
+      }
+   }
+   real_t global_error = 0.0;
+   MPI_Allreduce(&error, &global_error, 1, MFEM_MPI_REAL_T, MPI_MAX,
+                 MPI_COMM_WORLD);
+   CHECK(global_error < 1e-12);
+}
+
+TEST_CASE("Parallel isotropic non-midpoint refinement", "[Parallel], [NCMesh]")
+{
+   if (Mpi::WorldSize() != 2) { return; }
+   const int dim = GENERATE(2, 3);
+   const bool trusted = GENERATE(false, true);
+   CAPTURE(dim);
+   CAPTURE(trusted);
+
+   Mesh coarse = dim == 2 ?
+                 Mesh::MakeCartesian2D(2, 1, Element::QUADRILATERAL) :
+                 Mesh::MakeCartesian3D(2, 1, 1, Element::HEXAHEDRON);
+   coarse.EnsureNCMesh();
+   ParMesh mesh(MPI_COMM_WORLD, coarse);
+   Array<Refinement> refs;
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      refs.Append(Refinement(e, dim == 2 ? Refinement::XY : Refinement::XYZ,
+                             real_t(0.25)));
+   }
+   std::set<int> conflicts;
+   CHECK_FALSE(mesh.AnisotropicConflict(refs, conflicts));
+   CHECK(conflicts.empty());
+   mesh.GeneralRefinement(refs, 1, 0, trusted);
+
+   int local_elements = mesh.GetNE(), total_elements = 0;
+   MPI_Allreduce(&local_elements, &total_elements, 1, MPI_INT, MPI_SUM,
+                 MPI_COMM_WORLD);
+   CHECK(total_elements == (dim == 2 ? 8 : 16));
+
+   bool local_quarter = false, global_quarter = false;
+   for (int v = 0; v < mesh.GetNV(); v++)
+   {
+      local_quarter |= mesh.GetVertex(v)[1] == real_t(0.25);
+   }
+   MPI_Allreduce(&local_quarter, &global_quarter, 1, MFEM_MPI_CXX_BOOL,
+                 MPI_LOR, MPI_COMM_WORLD);
+   CHECK(global_quarter);
+}
+
 // Test case: Verify that a conforming mesh yields the same norm for the
 //            assembled diagonal with PA when using the standard (conforming)
 //            Mesh vs. the corresponding (non-conforming) NCMesh. (note:

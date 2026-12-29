@@ -17,6 +17,7 @@
 #ifdef MFEM_USE_MPI
 
 #include <map>
+#include <optional>
 #include <set>
 
 #include "ncmesh.hpp"
@@ -83,8 +84,13 @@ public:
    /** An override of NCMesh::Refine, which is called eventually, after making
        sure that refinements that occur on the processor boundary are sent to
        the neighbor processors so they can keep their ghost layers up to
-       date. */
-   void Refine(const Array<Refinement> &refinements) override;
+       date. In enabled anisotropic batch mode, the default path reuses an
+       exactly matching accepted batch on an unchanged mesh, or rechecks it.
+       assume_no_aniso_conflicts selects this mode for supported batches and
+       bypasses the geometric checker for caller-guaranteed compatibility,
+       while retaining mode requirements and application checks. */
+   void Refine(const Array<Refinement> &refinements,
+               bool assume_no_aniso_conflicts = false) override;
 
    /** See Mesh::AnisotropicConflict. The return value is globally MPI-reduced,
        whereas @a conflicts contains local indices of conflicting entries of
@@ -385,6 +391,23 @@ protected: // implementation
 
    void UpdateLayers();
 
+   // Bring retained remote subtrees up to date during an anisotropic refinement
+   // batch. Reconstruct missing ghost refinements, updating element children
+   // and parent links, node/edge/face data, and reference counts; then set the
+   // resulting leaves' ranks from the owners' responses. Rebuild leaf/vertex
+   // numbering and invalidate cached parallel structures. Since 3D anisotropic
+   // pruning is unsupported, retained leaves outside the current ghost layer
+   // must also be updated to keep their edge references consistent.
+   void SynchronizeAnisotropicGhosts();
+
+   // Returns whether the batch requires the supported anisotropic mode,
+   // verifying its geometry and scales without comparing prospective faces.
+   bool CheckAnisotropicBatchRequirements(const Array<Refinement> &refinements);
+
+   // Exact local comparison, including input order and all scale components.
+   // Refine reduces this decision collectively before reusing an acceptance.
+   bool HasAcceptedRefinements(const Array<Refinement> &refinements) const;
+
    void MakeSharedTable(int ngroups, int ent, Array<int> &shared_local,
                         Table &group_shared, Array<char> *entity_geom = NULL,
                         char geom = 0);
@@ -461,7 +484,8 @@ protected: // implementation
 
    /** Traverse the (local) refinement tree and determine which subtrees are
        no longer needed, i.e., their leaves are not owned by us nor are they our
-       ghosts. These subtrees are then derefined. */
+       ghosts. These subtrees are then derefined.
+       Pruning is not implemented for 3D anisotropic meshes. */
    void Prune();
 
    /// Internal. Recursive part of Prune().
@@ -505,6 +529,9 @@ protected: // implementation
    {
       char ref_type;
       real_t scale[3];
+      // Index in the sender's input refinements array for conflict reporting;
+      // -1 when no input index is supplied.
+      int original_index;
    };
 
    class NeighborRefinementMessage
@@ -512,10 +539,12 @@ protected: // implementation
         VarMessageTag::NEIGHBOR_REFINEMENT_VM>
    {
    public:
-      void AddRefinement(int elem, const Refinement &ref)
+      void AddRefinement(int elem, const Refinement &ref,
+                         int original_index = -1)
       {
          NeighborRefinement data{};
          data.ref_type = ref.GetType();
+         data.original_index = original_index;
          for (int i = 0; i < 3; i++)
          {
             data.scale[i] = ref.s[i];
@@ -626,51 +655,10 @@ protected: // implementation
 
    std::size_t GroupsMemoryUsage() const;
 
-   // The following functions help with checking for anisotropic refinements in
-   // different directions on a face shared by two hexahedral elements.
-
-   /** For the face with ordered vertices vn* and neighboring element @a elem,
-       check whether the other neighboring element (if it exists) is marked for
-       a horizontal refinement conflicting with a vertical split. */
-   void CheckRefAnisoFace(const Refinement &ref, int elem,
-                          int vn1, int vn2, int vn3, int vn4,
-                          const Array<Refinement> &refinements,
-                          const std::map<int, int> &elemToRef,
-                          std::set<int> &conflicts,
-                          real_t elem_scale = -1.0);
-
-   /** For the face with ordered vertices vn*, edge midpoints en*, and
-       neighboring element @a elem, check whether the other neighboring element
-       (if it exists) is marked for a refinement conflicting with an isotropic
-       refinement of the face. */
-   void CheckRefIsoFace(const Refinement &ref, int elem,
-                        int vn1, int vn2, int vn3, int vn4,
-                        int en1, int en2, int en3, int en4,
-                        const Array<Refinement> &refinements,
-                        const std::map<int, int> &elemToRef,
-                        std::set<int> &conflicts);
-
-   /// Check whether any master face is marked for a conflicting refinement.
-   void CheckRefinementMaster(const Array<Refinement> &refinements,
-                              const std::map<int, int> &elemToRef,
-                              std::set<int> &conflicts);
-
-   /// Check whether the input refinement would cause a conflict.
-   void CheckRefinement(int elem, const Refinement &ref,
-                        const Array<Refinement> &refinements,
-                        const std::map<int, int> &elemToRef,
-                        std::set<int> &conflicts);
-
-   /** For a vertical split of the master face with ordered vertices
-       (vn1, vn2, vn3, vn4), check whether there is a horizontal split among the
-       slave faces. */
-   bool CheckRefAnisoFaceSplits(int vn1, int vn2, int vn3, int vn4,
-                                int level = 0);
-
-   /** For an isotropic split of the master face with ordered vertices vn* and
-       edge midpoints en*, check the resulting subfaces for conflicts. */
-   bool CheckRefIsoFaceSplits(int vn1, int vn2, int vn3, int vn4,
-                              int en1, int en2, int en3, int en4);
+   // Present only after an eligible batch was globally accepted. Update clears
+   // it without altering application state; Refine consumes it before mutation.
+   // Presence is separate from array size: an empty local batch can be valid.
+   std::optional<Array<Refinement>> accepted_refinements;
 
    friend class NeighborRowMessage;
    friend class NeighborOrderMessage;
