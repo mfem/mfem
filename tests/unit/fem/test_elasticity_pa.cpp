@@ -10,6 +10,7 @@
 // CONTRIBUTING.md for details.
 
 #include "mfem.hpp"
+#include "fem/integ/bilininteg_elasticity_kernels.hpp"
 #include "unit_tests.hpp"
 
 using namespace mfem;
@@ -682,6 +683,89 @@ TEST_CASE("Elasticity component EA", "[PartialAssembly][ElasticityPA][GPU]")
          component_second.Mult(x_scalar, y_component_second);
          RequireClose(y_component_second, expected_with_mass);
       }
+   }
+}
+
+TEST_CASE("Elasticity EA gradient batch capacity", "[ElasticityPA]")
+{
+   constexpr int numEls = 512000, gradEntries = 27*3*64;
+   constexpr int budget = internal::ELASTICITY_EA_SCRATCH_ENTRIES;
+   const int capacity = internal::ElasticityEABatchSize(numEls, gradEntries,
+                                                        budget);
+   REQUIRE(capacity > 0);
+   REQUIRE(1LL*capacity*gradEntries <= budget);
+   REQUIRE((capacity + 1LL)*gradEntries > budget);
+   REQUIRE(internal::ElasticityEABatchSize(numEls, gradEntries,
+                                           gradEntries-1) == 1);
+}
+
+TEST_CASE("Elasticity EA across gradient batches", "[ElasticityPA][GPU]")
+{
+   constexpr int dim = 2;
+   const bool full = GENERATE(false, true);
+   CAPTURE(full);
+   Mesh mesh = Mesh::MakeCartesian2D(5, 1, Element::QUADRILATERAL);
+   mesh.Transform([](const Vector &x, Vector &y)
+   {
+      y = x;
+      y[1] += 0.2*x[0]*x[0];
+   });
+   H1_FECollection fec(2, dim);
+   FiniteElementSpace fes(&mesh, &fec);
+   const FiniteElement &fe = *fes.GetTypicalFE();
+   const IntegrationRule &ir = IntRules.Get(fe.GetGeomType(), 5);
+   const DofToQuad &maps = fe.GetDofToQuad(ir, DofToQuad::FULL);
+   FunctionCoefficient lambda(MaterialFunction);
+   ConstantCoefficient mu(0.7);
+
+   const int nDofs = fe.GetDof(), matrixDofs = full ? dim*nDofs : nDofs;
+   Vector expected(matrixDofs*matrixDofs*mesh.GetNE());
+   auto reference = Reshape(expected.HostWrite(), matrixDofs, matrixDofs,
+                            mesh.GetNE());
+   ElasticityIntegrator legacy(lambda, mu);
+   legacy.SetIntRule(&ir);
+   DenseMatrix element;
+   for (int e = 0; e < mesh.GetNE(); ++e)
+   {
+      legacy.AssembleElementMatrix(fe, *mesh.GetElementTransformation(e),
+                                   element);
+      for (int test = 0; test < matrixDofs; ++test)
+      {
+         for (int trial = 0; trial < matrixDofs; ++trial)
+         {
+            reference(trial, test, e) =
+               element(test, full ? trial : nDofs + trial);
+         }
+      }
+   }
+
+   QuadratureSpace qs(mesh, ir);
+   CoefficientVector lam(lambda, qs, CoefficientStorage::FULL);
+   CoefficientVector muv(mu, qs, CoefficientStorage::FULL);
+   const int flags = GeometricFactors::JACOBIANS | GeometricFactors::DETERMINANTS;
+   const auto *geom = mesh.GetGeometricFactors(ir, flags);
+   Vector pa_data, matrices(expected.Size());
+   internal::ElasticitySetupPAData(dim, ir, lam, muv, *geom, pa_data);
+   const int scratchEntries = 2*maps.G.Size();
+   matrices = -1.0;
+   for (bool add : {false, true})
+   {
+      CAPTURE(add);
+      if (full)
+      {
+         internal::ElasticityAssembleEABatches<dim, true>(
+            nDofs, ir, maps, pa_data, matrices, add, 0, 0, scratchEntries);
+      }
+      else
+      {
+         internal::ElasticityAssembleEABatches<dim, false>(
+            nDofs, ir, maps, pa_data, matrices, add, 0, 1, scratchEntries);
+      }
+      if (add) { expected *= 2.0; }
+      Vector error(matrices);
+      error -= expected;
+      REQUIRE(error.Normlinf()/expected.Normlinf() ==
+              MFEM_Approx(0.0, MFEM_PRECISION_SWITCH(1e-12, 1e-5)));
    }
 }
 

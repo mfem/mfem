@@ -346,58 +346,15 @@ void ElasticityAssembleDiagonalPA_(const int nDofs,
 }
 
 
-template<int dim>
-void ElasticityAssembleEA_(const int i_block,
-                           const int j_block,
-                           const int nDofs,
-                           const IntegrationRule &ir,
-                           const DofToQuad &maps,
-                           const Vector &pa_data,
-                           Vector &emat,
-                           const bool add)
+template<int d>
+void ElasticityAssembleEAComponentBatch(const int i_block, const int j_block,
+                                        const ConstDeviceCube &D,
+                                        const DeviceTensor<4> &PG,
+                                        const DeviceCube &E, const bool add)
 {
-   using future::make_tensor;
-
-   static constexpr int d = dim;
-   static constexpr int entries = d*d + 2;
-   const int numPoints = ir.GetNPoints();
-   const int numEls = pa_data.Size()/(entries*numPoints);
-   const auto D = Reshape(pa_data.Read(), numPoints, entries, numEls);
-   const auto G = Reshape(maps.G.Read(), numPoints, d, nDofs);
-   auto E = Reshape(add ? emat.ReadWrite() : emat.Write(),
-                    nDofs, nDofs, numEls);
-
-   Vector phys_grad;
-   phys_grad.UseDevice(true);
-   phys_grad.SetSize(numEls * numPoints * d * nDofs);
-   auto g = Reshape(phys_grad.Write(), numPoints, d, nDofs, numEls);
-
-   mfem::forall_2D(numEls, std::min(nDofs, ELASTICITY_BLOCKS), 1,
-                   [=] MFEM_HOST_DEVICE (int e)
-   {
-      MFEM_FOREACH_THREAD(i, x, nDofs)
-      {
-         for (int p = 0; p < numPoints; ++p)
-         {
-            const auto invJ = make_tensor<d, d>([&](int r, int c)
-            {
-               return D(p, r*d + c, e);
-            });
-            for (int b = 0; b < d; ++b)
-            {
-               real_t gi = 0.0;
-               for (int m = 0; m < d; ++m)
-               {
-                  gi += G(p, m, i)*invJ(m, b);
-               }
-               g(p, b, i, e) = gi;
-            }
-         }
-      }
-   });
-
-   const auto gR = Reshape(phys_grad.Read(), numPoints, d, nDofs, numEls);
-
+   const int nDofs = PG.GetShape()[0];
+   const int numPoints = D.GetShape()[0];
+   const int numEls = D.GetShape()[2];
    const int nt = std::min(nDofs, 16);
    mfem::forall_2D(numEls, nt, nt,
                    [=] MFEM_HOST_DEVICE (int e)
@@ -412,12 +369,12 @@ void ElasticityAssembleEA_(const int i_block,
                real_t dot = 0.0;
                for (int b = 0; b < d; ++b)
                {
-                  dot += gR(p, b, trial, e)*gR(p, b, test, e);
+                  dot += PG(trial, b, p, e)*PG(test, b, p, e);
                }
                const real_t alpha = D(p, d*d, e);
                const real_t beta = D(p, d*d + 1, e);
-               sum += alpha*gR(p, j_block, trial, e)*gR(p, i_block, test, e)
-                      + beta*gR(p, i_block, trial, e)*gR(p, j_block, test, e);
+               sum += alpha*PG(trial, j_block, p, e)*PG(test, i_block, p, e)
+                      + beta*PG(trial, i_block, p, e)*PG(test, j_block, p, e);
                if (i_block == j_block)
                {
                   sum += beta*dot;
@@ -439,40 +396,14 @@ void ElasticityAssembleEA_(const int i_block,
 }
 
 
-template<int dim>
-void ElasticityAssembleEAVector_(const int nDofs, const IntegrationRule &ir,
-                                 const DofToQuad &maps, const Vector &pa_data,
-                                 Vector &emat, const bool add)
+template<int d>
+void ElasticityAssembleEAVectorBatch(const ConstDeviceCube &D,
+                                     const DeviceTensor<4> &PG,
+                                     const DeviceCube &ematDev, const bool add)
 {
-   static constexpr int d = dim;
-   static constexpr int nQData = d*d + 2;
-   const int numPoints = ir.GetNPoints();
-   const int numEls = pa_data.Size()/nQData/numPoints;
-   const int vDofs = d*nDofs;
-   MFEM_VERIFY(emat.Size() == (long long)vDofs*vDofs*numEls,
-               "Invalid element matrix size.");
-   const long long pgrad_size = (long long)nDofs*d*numPoints*numEls;
-   MFEM_VERIFY(pgrad_size <= std::numeric_limits<int>::max(),
-               "The size of the physical gradients exceeds the maximum Vector size.");
-   const auto D = Reshape(pa_data.Read(), numPoints, nQData, numEls);
-   Vector pgrad((int)pgrad_size);
-   {
-      const auto G = Reshape(maps.G.Read(), numPoints, d, nDofs);
-      auto PG = Reshape(pgrad.Write(), nDofs, d, numPoints, numEls);
-      mfem::forall(nDofs*numPoints*numEls, [=] MFEM_HOST_DEVICE (int idx)
-      {
-         const int i = idx % nDofs;
-         const int p = (idx / nDofs) % numPoints;
-         const int e = idx / nDofs / numPoints;
-         for (int c = 0; c < d; c++)
-         {
-            real_t g = 0.0;
-            for (int m = 0; m < d; m++) { g += G(p, m, i)*D(p, m*d + c, e); }
-            PG(i, c, p, e) = g;
-         }
-      });
-   }
-
+   const int nDofs = PG.GetShape()[0];
+   const int numPoints = D.GetShape()[0];
+   const int numEls = D.GetShape()[2];
    // Assemble the element matrices. With u = phi_J e_b and v = phi_I e_a,
    //    the entry of the element matrix in row (I,a) and column (J,b) is
    //    lambda*(dphi_I/dx_a)*(dphi_J/dx_b)
@@ -481,9 +412,6 @@ void ElasticityAssembleEAVector_(const int nDofs, const IntegrationRule &ir,
    //    convention of the EA operator (see EABilinearFormExtension). The
    //    matrix is symmetric, so only the blocks with I <= J are computed, and
    //    the blocks with I > J are obtained by transposition.
-   const auto PG = Reshape(pgrad.Read(), nDofs, d, numPoints, numEls);
-   auto ematDev = Reshape(add ? emat.ReadWrite() : emat.Write(),
-                          vDofs, vDofs, numEls);
    // Limit the thread block size; the thread loops below are strided.
    const int nThreads = nDofs < 16 ? nDofs : 16;
    mfem::forall_2D(numEls, nThreads, nThreads, [=] MFEM_HOST_DEVICE (int e)
@@ -535,6 +463,74 @@ void ElasticityAssembleEAVector_(const int nDofs, const IntegrationRule &ir,
          }
       }
    });
+}
+
+constexpr int ELASTICITY_EA_SCRATCH_ENTRIES = 32*1024*1024/sizeof(real_t);
+
+inline int ElasticityEABatchSize(int numEls, long long gradEntries,
+                                 int scratchEntries)
+{
+   MFEM_VERIFY(gradEntries > 0 &&
+               gradEntries <= std::numeric_limits<int>::max(),
+               "Physical gradients for one element must fit in a Vector.");
+   return std::min(numEls, std::max(1, int(scratchEntries/gradEntries)));
+}
+
+template<int d, bool full>
+void ElasticityAssembleEABatches(
+   const int nDofs, const IntegrationRule &ir, const DofToQuad &maps,
+   const Vector &pa_data, Vector &emat, const bool add,
+   const int i_block = 0, const int j_block = 0,
+   const int scratchEntries = ELASTICITY_EA_SCRATCH_ENTRIES)
+{
+   constexpr int entries = d*d + 2;
+   const int numPoints = ir.GetNPoints();
+   const int numEls = pa_data.Size()/entries/numPoints;
+   if (numEls == 0) { return; }
+   const long long gradEntries = 1LL*nDofs*d*numPoints;
+   const int capacity = ElasticityEABatchSize(numEls, gradEntries,
+                                              scratchEntries);
+   const int matrixDofs = full ? d*nDofs : nDofs;
+   const long long matrixEntries = 1LL*matrixDofs*matrixDofs;
+   MFEM_VERIFY(matrixEntries <= std::numeric_limits<int>::max() &&
+               matrixEntries*numEls == emat.Size(),
+               "Invalid element matrix size.");
+
+   const auto G = Reshape(maps.G.Read(), numPoints, d, nDofs);
+   const real_t *data = pa_data.Read();
+   real_t *matrices = add ? emat.ReadWrite() : emat.Write();
+   Vector pgrad(int(capacity*gradEntries), Device::GetDeviceMemoryType());
+   real_t *grad = pgrad.Write();
+   for (int first = 0; first < numEls; )
+   {
+      const int count = std::min(capacity, numEls - first);
+      const auto D = Reshape(data + first*entries*numPoints,
+                             numPoints, entries, count);
+      const auto E = Reshape(matrices + first*matrixEntries,
+                             matrixDofs, matrixDofs, count);
+      const auto PG = Reshape(grad, nDofs, d, numPoints, count);
+      mfem::forall(nDofs*numPoints*count, [=] MFEM_HOST_DEVICE (int idx)
+      {
+         const int i = idx % nDofs;
+         const int p = (idx / nDofs) % numPoints;
+         const int e = idx / nDofs / numPoints;
+         for (int c = 0; c < d; c++)
+         {
+            real_t g = 0.0;
+            for (int m = 0; m < d; m++) { g += G(p, m, i)*D(p, m*d + c, e); }
+            PG(i, c, p, e) = g;
+         }
+      });
+      if constexpr (full)
+      {
+         ElasticityAssembleEAVectorBatch<d>(D, PG, E, add);
+      }
+      else
+      {
+         ElasticityAssembleEAComponentBatch<d>(i_block, j_block, D, PG, E, add);
+      }
+      first += count;
+   }
 }
 
 

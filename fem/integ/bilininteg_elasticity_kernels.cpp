@@ -96,13 +96,13 @@ void ElasticityAssembleEA(const int dim, const int i_block,
 {
    if (dim == 2)
    {
-      ElasticityAssembleEA_<2>(i_block, j_block, nDofs, ir, maps,
-                               pa_data, emat, add);
+      ElasticityAssembleEABatches<2, false>(nDofs, ir, maps, pa_data, emat, add,
+                                            i_block, j_block);
    }
    else if (dim == 3)
    {
-      ElasticityAssembleEA_<3>(i_block, j_block, nDofs, ir, maps,
-                               pa_data, emat, add);
+      ElasticityAssembleEABatches<3, false>(nDofs, ir, maps, pa_data, emat, add,
+                                            i_block, j_block);
    }
    else
    {
@@ -117,10 +117,12 @@ void ElasticityAssembleEAVector(const int dim, const int nDofs,
    switch (dim)
    {
       case 2:
-         ElasticityAssembleEAVector_<2>(nDofs, ir, maps, pa_data, emat, add);
+         ElasticityAssembleEABatches<2, true>(nDofs, ir, maps, pa_data,
+                                              emat, add);
          break;
       case 3:
-         ElasticityAssembleEAVector_<3>(nDofs, ir, maps, pa_data, emat, add);
+         ElasticityAssembleEABatches<3, true>(nDofs, ir, maps, pa_data,
+                                              emat, add);
          break;
       default:
          MFEM_ABORT("Only dimensions 2 and 3 supported.");
