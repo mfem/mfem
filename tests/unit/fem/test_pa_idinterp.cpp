@@ -16,7 +16,9 @@
 using namespace mfem;
 
 real_t compare_pa_id_assembly(int dim, int num_elements, int order,
-                              bool transpose)
+                              bool transpose,
+                              int nd_closed_basis = BasisType::GaussLobatto,
+                              int nd_open_basis = BasisType::GaussLegendre)
 {
    Mesh mesh;
    if (num_elements == 0)
@@ -55,7 +57,8 @@ real_t compare_pa_id_assembly(int dim, int num_elements, int order,
       }
    }
    FiniteElementCollection *h1_fec = new H1_FECollection(order, dim);
-   FiniteElementCollection *nd_fec = new ND_FECollection(order, dim);
+   FiniteElementCollection *nd_fec =
+      new ND_FECollection(order, dim, nd_closed_basis, nd_open_basis);
    FiniteElementSpace h1_fespace(&mesh, h1_fec, dim);
    FiniteElementSpace nd_fespace(&mesh, nd_fec);
 
@@ -118,5 +121,14 @@ TEST_CASE("PAIdentityInterp", "[GPU]")
    auto num_elements = GENERATE(0, 1, 2, 3, 4);
 
    real_t error = compare_pa_id_assembly(dim, num_elements, order, transpose);
+   REQUIRE(error == MFEM_Approx(0.0, 1.0e-14));
+}
+
+TEST_CASE("PAIdentityInterpCustomNDBasis", "[GPU]")
+{
+   auto transpose = GENERATE(true, false);
+   const real_t error = compare_pa_id_assembly(3, 1, 3, transpose,
+                                               BasisType::ClosedUniform,
+                                               BasisType::GaussLegendre);
    REQUIRE(error == MFEM_Approx(0.0, 1.0e-14));
 }
