@@ -110,8 +110,8 @@ int main(int argc, char *argv[])
       pmesh.UniformRefinement();
    }
 
-   // 3. Construct the high-order vector H1 space. Elasticity PA requires
-   // byNODES. The ordering option controls the auxiliary space used by plain
+   // 3. Construct the high-order vector H1 space with byNODES ordering.
+   // The ordering option controls the auxiliary space used by plain
    // AMG and monolithic LOR/AMG.
    H1_FECollection fec(order, pmesh.Dimension());
    ParFiniteElementSpace fes(&pmesh, &fec, pmesh.Dimension(),

@@ -31,11 +31,6 @@ void VerifyElasticityPASpace(const FiniteElementSpace &fes,
                "Elasticity PA is implemented only in dimensions 2 and 3.");
    MFEM_VERIFY(dim == mesh.SpaceDimension(),
                "Elasticity PA does not support embedded meshes.");
-   if (expected_vdim > 1)
-   {
-      MFEM_VERIFY(fes.GetOrdering() == Ordering::byNODES,
-                  "Elasticity PA only supports Ordering::byNODES.");
-   }
    MFEM_VERIFY(fes.GetVDim() == expected_vdim,
                "Unexpected vector dimension for elasticity PA.");
    MFEM_VERIFY(!fes.IsVariableOrder(),
@@ -45,6 +40,9 @@ void VerifyElasticityPASpace(const FiniteElementSpace &fes,
    MFEM_VERIFY(mesh.GetNumGeometries(dim) <= 1,
                "Elasticity PA requires a single element geometry.");
    const FiniteElement &typical_fe = *fes.GetTypicalFE();
+   MFEM_VERIFY(GetEVectorOrdering(fes) == ElementDofOrdering::NATIVE ||
+               !dynamic_cast<const PositiveFiniteElement*>(&typical_fe),
+               "The positive (Bernstein) basis is not supported for this element type.");
    MFEM_VERIFY(typical_fe.GetRangeType() == FiniteElement::SCALAR &&
                typical_fe.GetMapType() == FiniteElement::VALUE,
                "Elasticity PA requires scalar, VALUE-mapped finite elements.");
@@ -85,10 +83,15 @@ void ElasticityIntegrator::ProjectCoefficients(
    }
    else
    {
-      ProductCoefficient lambda_coefficient(q_lambda, *mu);
-      ProductCoefficient mu_coefficient(q_mu, *mu);
-      lambda_out.Project(lambda_coefficient);
-      mu_out.Project(mu_coefficient);
+      CoefficientVector material(*mu, *q_space, CoefficientStorage::FULL);
+      auto scale = [&material](real_t factor, CoefficientVector &out)
+      {
+         QuadratureFunction &values = out.SetupQuadratureFunction(1);
+         values.Set(factor, material);
+         out.SyncMemory(values);
+      };
+      scale(q_lambda, lambda_out);
+      scale(q_mu, mu_out);
    }
 }
 
@@ -128,8 +131,8 @@ void ElasticityIntegrator::EnsureSharedPAData(const FiniteElementSpace &fes)
    const long seq = mesh.GetNodesSequence();
    const bool same_space = q_space && IntRule != nullptr &&
                            SameQuadrature(*q_space, mesh, *IntRule);
-   const int expected =
-      same_space ? (vdim * vdim + 2)*mesh.GetNE()*IntRule->GetNPoints() : -1;
+   const long long expected =
+      same_space ? (vdim * vdim + 2LL)*mesh.GetNE()*IntRule->GetNPoints() : -1;
    const bool geom_ok =
       same_space && pa_geom_sequence == seq && pa_data.Size() == expected;
 
@@ -164,7 +167,7 @@ void ElasticityIntegrator::EnsureSharedPAData(const FiniteElementSpace &fes)
    pa_geom_sequence = mesh.GetNodesSequence();
 }
 
-void ElasticityIntegrator::AssemblePA(const FiniteElementSpace &fes)
+void ElasticityIntegrator::SetUpAssemblyData(const FiniteElementSpace &fes)
 {
    fespace = &fes;
    Mesh &mesh = *fespace->GetMesh();
@@ -179,7 +182,11 @@ void ElasticityIntegrator::AssemblePA(const FiniteElementSpace &fes)
       ordering == ElementDofOrdering::NATIVE ?
       DofToQuad::FULL : DofToQuad::LEXICOGRAPHIC_FULL;
    maps = &fespace->GetTypicalFE()->GetDofToQuad(*IntRule, mode);
+}
 
+void ElasticityIntegrator::AssemblePA(const FiniteElementSpace &fes)
+{
+   SetUpAssemblyData(fes);
    use_tensor_pa = false;
    tensor_maps = nullptr;
    tensor_apply = nullptr;
@@ -188,7 +195,7 @@ void ElasticityIntegrator::AssemblePA(const FiniteElementSpace &fes)
    const FiniteElement &fe = *fespace->GetTypicalFE();
    // Tensor kernels require lexicographic element vectors. Unspecialized
    // D1D/Q1D pairs keep the generic maps and skip the aborting Fallback.
-   if (ordering == ElementDofOrdering::LEXICOGRAPHIC &&
+   if (maps->mode == DofToQuad::LEXICOGRAPHIC_FULL &&
        dynamic_cast<const TensorBasisElement *>(&fe) != nullptr)
    {
       tensor_maps = &fe.GetDofToQuad(*IntRule, DofToQuad::TENSOR);
@@ -266,15 +273,14 @@ void ElasticityComponentIntegrator::AssemblePA(const FiniteElementSpace &fes)
    parent.ndofs = fes.GetTypicalFE()->GetDof();
    parent.EnsureSharedPAData(fes);
 
-   IntRule = parent.IntRule;
-   MFEM_VERIFY(IntRule != nullptr,
+   MFEM_VERIFY(parent.IntRule != nullptr,
                "Elasticity component integration rule was not initialized.");
 
    const auto ordering = GetEVectorOrdering(*fespace);
    const auto mode =
       ordering == ElementDofOrdering::NATIVE ? DofToQuad::FULL :
       DofToQuad::LEXICOGRAPHIC_FULL;
-   maps = &fespace->GetTypicalFE()->GetDofToQuad(*IntRule, mode);
+   maps = &fespace->GetTypicalFE()->GetDofToQuad(*parent.IntRule, mode);
    q_vec = std::make_unique<QuadratureFunction>(*parent.q_space, 2*dim);
 }
 

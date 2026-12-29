@@ -25,6 +25,10 @@ void ElasticitySetupPAData(const int dim, const IntegrationRule &ir,
                            Vector &pa_data)
 {
    const int entries = dim*dim + 2;
+   MFEM_VERIFY(lambda.Size() == mu.Size(),
+               "Lame coefficients must be stored at all quadrature points.");
+   MFEM_VERIFY(lambda.Size() <= std::numeric_limits<int>::max()/entries,
+               "The size of the quadrature data exceeds the maximum Vector size.");
    pa_data.SetSize(entries*lambda.Size());
    pa_data.UseDevice(true);
    if (dim == 2)
@@ -103,6 +107,23 @@ void ElasticityAssembleEA(const int dim, const int i_block,
    else
    {
       MFEM_ABORT("Elasticity EA is implemented only in dimensions 2 and 3.");
+   }
+}
+
+void ElasticityAssembleEAVector(const int dim, const int nDofs,
+                                const IntegrationRule &ir, const DofToQuad &maps,
+                                const Vector &pa_data, Vector &emat, const bool add)
+{
+   switch (dim)
+   {
+      case 2:
+         ElasticityAssembleEAVector_<2>(nDofs, ir, maps, pa_data, emat, add);
+         break;
+      case 3:
+         ElasticityAssembleEAVector_<3>(nDofs, ir, maps, pa_data, emat, add);
+         break;
+      default:
+         MFEM_ABORT("Only dimensions 2 and 3 supported.");
    }
 }
 

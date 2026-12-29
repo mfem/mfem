@@ -15,6 +15,15 @@
 namespace mfem
 {
 
+void ElasticityIntegrator::AssembleEA(const FiniteElementSpace &fes,
+                                      Vector &emat, const bool add)
+{
+   SetUpAssemblyData(fes);
+   if (fes.GetNE() == 0) { return; }
+   internal::ElasticityAssembleEAVector(vdim, ndofs, *IntRule, *maps,
+                                        pa_data, emat, add);
+}
+
 void ElasticityComponentIntegrator::AssembleEA(const FiniteElementSpace &fes,
                                                Vector &emat,
                                                const bool add)
@@ -22,7 +31,7 @@ void ElasticityComponentIntegrator::AssembleEA(const FiniteElementSpace &fes,
    AssemblePA(fes);
    if (fes.GetNE() == 0) { return; }
    internal::ElasticityAssembleEA(parent.vdim, i_block, j_block, parent.ndofs,
-                                  *IntRule, *maps, parent.pa_data, emat, add);
+                                  *parent.IntRule, *maps, parent.pa_data, emat, add);
 }
 
 } // namespace mfem

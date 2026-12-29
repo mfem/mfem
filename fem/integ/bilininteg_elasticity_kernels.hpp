@@ -22,9 +22,8 @@
  *        Weak form :     lambda*div(u)*div(v) + 2*mu*sym(grad(u))*sym(grad(v))
  *
  *        DATA LAYOUT ASSUMPTIONS :
- *        Finite element space - Ordering::byNODES
- *        Finite element basis - NATIVE for the generic fallback;
- *                               LEXICOGRAPHIC for tensor kernels
+ *        Finite element space - any Ordering (the kernels act on E-vectors)
+ *        Finite element basis - GetEVectorOrdering(fespace)
  *        Quadrature functions - QVectorLayout::byNODES
  *        All elements in "fespace" are the same.
  */
@@ -41,6 +40,7 @@
 #include "../quadinterpolator.hpp"
 #include "../coefficient.hpp"
 #include "../qfunction.hpp"
+#include <limits>
 
 namespace mfem
 {
@@ -80,6 +80,10 @@ void ElasticityAssembleEA(const int dim, const int i_block,
                           const DofToQuad &maps,
                           const Vector &pa_data, Vector &emat,
                           const bool add);
+
+void ElasticityAssembleEAVector(const int dim, const int nDofs,
+                                const IntegrationRule &ir, const DofToQuad &maps,
+                                const Vector &pa_data, Vector &emat, const bool add);
 
 
 template<int dim>
@@ -154,6 +158,7 @@ void ElasticityAddMultPA_(const int nDofs,
    const QuadratureInterpolator *EToQ =
       fespace.GetQuadratureInterpolator(ir);
    EToQ->SetOutputLayout(QVectorLayout::byNODES);
+   EToQ->DisableTensorProducts(maps.mode != DofToQuad::LEXICOGRAPHIC_FULL);
 
    // Reference derivatives avoid the geometric inverse performed by
    // PhysDerivatives. The compact PA data supplies inv(J) below.
@@ -427,6 +432,105 @@ void ElasticityAssembleEA_(const int i_block,
             else
             {
                E(trial, test, e) = sum;
+            }
+         }
+      }
+   });
+}
+
+
+template<int dim>
+void ElasticityAssembleEAVector_(const int nDofs, const IntegrationRule &ir,
+                                 const DofToQuad &maps, const Vector &pa_data,
+                                 Vector &emat, const bool add)
+{
+   static constexpr int d = dim;
+   static constexpr int nQData = d*d + 2;
+   const int numPoints = ir.GetNPoints();
+   const int numEls = pa_data.Size()/nQData/numPoints;
+   const int vDofs = d*nDofs;
+   MFEM_VERIFY(emat.Size() == (long long)vDofs*vDofs*numEls,
+               "Invalid element matrix size.");
+   const long long pgrad_size = (long long)nDofs*d*numPoints*numEls;
+   MFEM_VERIFY(pgrad_size <= std::numeric_limits<int>::max(),
+               "The size of the physical gradients exceeds the maximum Vector size.");
+   const auto D = Reshape(pa_data.Read(), numPoints, nQData, numEls);
+   Vector pgrad((int)pgrad_size);
+   {
+      const auto G = Reshape(maps.G.Read(), numPoints, d, nDofs);
+      auto PG = Reshape(pgrad.Write(), nDofs, d, numPoints, numEls);
+      mfem::forall(nDofs*numPoints*numEls, [=] MFEM_HOST_DEVICE (int idx)
+      {
+         const int i = idx % nDofs;
+         const int p = (idx / nDofs) % numPoints;
+         const int e = idx / nDofs / numPoints;
+         for (int c = 0; c < d; c++)
+         {
+            real_t g = 0.0;
+            for (int m = 0; m < d; m++) { g += G(p, m, i)*D(p, m*d + c, e); }
+            PG(i, c, p, e) = g;
+         }
+      });
+   }
+
+   // Assemble the element matrices. With u = phi_J e_b and v = phi_I e_a,
+   //    the entry of the element matrix in row (I,a) and column (J,b) is
+   //    lambda*(dphi_I/dx_a)*(dphi_J/dx_b)
+   //    + mu*(delta_ab*grad(phi_I).grad(phi_J) + (dphi_I/dx_b)*(dphi_J/dx_a)).
+   //    It is stored at emat(J + b*nDofs, I + a*nDofs, e), following the
+   //    convention of the EA operator (see EABilinearFormExtension). The
+   //    matrix is symmetric, so only the blocks with I <= J are computed, and
+   //    the blocks with I > J are obtained by transposition.
+   const auto PG = Reshape(pgrad.Read(), nDofs, d, numPoints, numEls);
+   auto ematDev = Reshape(add ? emat.ReadWrite() : emat.Write(),
+                          vDofs, vDofs, numEls);
+   // Limit the thread block size; the thread loops below are strided.
+   const int nThreads = nDofs < 16 ? nDofs : 16;
+   mfem::forall_2D(numEls, nThreads, nThreads, [=] MFEM_HOST_DEVICE (int e)
+   {
+      MFEM_FOREACH_THREAD(JDof, y, nDofs)
+      {
+         MFEM_FOREACH_THREAD(IDof, x, nDofs)
+         {
+            if (IDof > JDof) { continue; }
+            real_t A[d][d];
+            for (int a = 0; a < d; a++)
+            {
+               for (int b = 0; b < d; b++) { A[a][b] = 0.0; }
+            }
+            for (int p = 0; p < numPoints; p++)
+            {
+               real_t gI[d], gJ[d];
+               real_t gIgJ = 0.0;
+               for (int c = 0; c < d; c++)
+               {
+                  gI[c] = PG(IDof, c, p, e);
+                  gJ[c] = PG(JDof, c, p, e);
+                  gIgJ += gI[c]*gJ[c];
+               }
+               const real_t wl = D(p, d*d, e);
+               const real_t wm = D(p, d*d + 1, e);
+               for (int a = 0; a < d; a++)
+               {
+                  for (int b = 0; b < d; b++)
+                  {
+                     A[a][b] += wl*gI[a]*gJ[b]
+                                + wm*(gI[b]*gJ[a] + ((a == b) ? gIgJ : 0.0));
+                  }
+               }
+            }
+            for (int a = 0; a < d; a++)
+            {
+               for (int b = 0; b < d; b++)
+               {
+                  const int iI = IDof + a*nDofs, iJ = JDof + b*nDofs;
+                  if (add) { ematDev(iJ, iI, e) += A[a][b]; }
+                  else { ematDev(iJ, iI, e) = A[a][b]; }
+                  // The (J,I) block is the transpose of the (I,J) block
+                  if (IDof == JDof) { continue; }
+                  if (add) { ematDev(iI, iJ, e) += A[a][b]; }
+                  else { ematDev(iI, iJ, e) = A[a][b]; }
+               }
             }
          }
       }

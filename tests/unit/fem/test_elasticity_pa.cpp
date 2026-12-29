@@ -333,6 +333,42 @@ TEST_CASE("Elasticity component PA", "[PartialAssembly][ElasticityPA][GPU]")
    }
 }
 
+TEST_CASE("Elasticity component inherits updated parent quadrature",
+          "[PartialAssembly][ElasticityPA][GPU]")
+{
+   const auto level = GENERATE(AssemblyLevel::PARTIAL, AssemblyLevel::ELEMENT);
+   Mesh mesh = MakeMesh(2);
+   H1_FECollection collection(2, 2);
+   FiniteElementSpace scalar_space(&mesh, &collection);
+   FiniteElementSpace vector_space(&mesh, &collection, 2, Ordering::byVDIM);
+   FunctionCoefficient material(MaterialFunction);
+   ElasticityIntegrator parent(material, q_lambda, q_mu);
+   BilinearForm block(&scalar_space);
+   block.SetAssemblyLevel(level);
+   block.AddDomainIntegrator(new ElasticityComponentIntegrator(parent, 0, 1));
+   Vector input(scalar_space.GetVSize());
+   FillVector(input, 5);
+
+   for (const int order : {3, 7})
+   {
+      CAPTURE(level, order);
+      const auto &rule = IntRules.Get(Geometry::SQUARE, order);
+      parent.SetIntRule(&rule);
+      parent.AssemblePA(vector_space);
+      block.Assemble();
+
+      BilinearForm full(&vector_space);
+      auto *reference = new ElasticityIntegrator(material, q_lambda, q_mu);
+      reference->SetIntRule(&rule);
+      full.AddDomainIntegrator(reference);
+      full.Assemble();
+      full.Finalize();
+
+      scalar_space.GetQuadratureInterpolator(rule)->DisableTensorProducts();
+      RequireBlockAction(block, full, input, vector_space, 0, 1);
+   }
+}
+
 TEST_CASE("Elasticity component assembly preserves parent PA",
           "[PartialAssembly][ElasticityPA][GPU]")
 {
