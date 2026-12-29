@@ -969,6 +969,7 @@ void ElasticityAddMultPATensor3D_(const int numEls,
 
 } // namespace internal
 
+/// \cond DO_NOT_DOCUMENT
 template<int DIM, int D1D, int Q1D>
 ElasticityIntegrator::ApplyKernelType
 ElasticityIntegrator::ApplyPAKernels::Kernel()
@@ -989,6 +990,7 @@ ElasticityIntegrator::ApplyPAKernels::Kernel()
       return internal::ElasticityAddMultPATensor3D_<D1D, Q1D>;
    }
 }
+/// \endcond
 
 } // namespace mfem
 
