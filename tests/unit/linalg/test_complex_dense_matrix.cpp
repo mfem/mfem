@@ -788,4 +788,264 @@ TEST_CASE("ComplexDenseMatrix", "[ComplexDenseMatrix]")
       REQUIRE(norm_i == MFEM_Approx(0.));
       delete BinvA;
    }
+   SECTION("ComplexLUFactors::Mult")
+   {
+      DenseMatrix luAB_r(B_r);
+      DenseMatrix luAB_i(B_i);
+      lu.Mult(m, m, luAB_r.Data(), luAB_i.Data());
+
+      diff_r = AB_r; diff_r -= luAB_r;
+      diff_i = AB_i; diff_i -= luAB_i;
+      norm_r = diff_r.MaxMaxNorm();
+      norm_i = diff_i.MaxMaxNorm();
+      REQUIRE(norm_r == MFEM_Approx(0.));
+      REQUIRE(norm_i == MFEM_Approx(0.));
+
+      Vector x_r(m), x_i(m), y_r(m), y_i(m);
+      for (int i = 0; i < m; i++)
+      {
+         x_r(i) = B_r(i, 0);
+         x_i(i) = B_i(i, 0);
+      }
+      lu.Mult(m, 1, x_r.GetData(), x_i.GetData());
+      for (int i = 0; i < m; i++)
+      {
+         y_r(i) = AB_r(i, 0);
+         y_i(i) = AB_i(i, 0);
+      }
+      x_r -= y_r;
+      x_i -= y_i;
+      REQUIRE(x_r.Normlinf() == MFEM_Approx(0.));
+      REQUIRE(x_i.Normlinf() == MFEM_Approx(0.));
+   }
+}
+
+TEST_CASE("ComplexDenseMatrix Rectangular GetSystemMatrix",
+          "[ComplexDenseMatrix]")
+{
+   const int dims[2][2] = {{3, 2}, {2, 3}};
+   const ComplexOperator::Convention convs[2] =
+   {
+      ComplexOperator::HERMITIAN,
+      ComplexOperator::BLOCK_SYMMETRIC
+   };
+
+   for (int d = 0; d < 2; d++)
+   {
+      const int h = dims[d][0];
+      const int w = dims[d][1];
+
+      DenseMatrix R_r(h, w), R_i(h, w);
+      for (int j = 0; j < w; j++)
+      {
+         for (int i = 0; i < h; i++)
+         {
+            R_r(i, j) = static_cast<real_t>(1 + i + 3 * j);
+            R_i(i, j) = static_cast<real_t>(2 + 2 * i - j);
+         }
+      }
+
+      Vector x(2 * w);
+      for (int k = 0; k < 2 * w; k++)
+      {
+         x(k) = static_cast<real_t>(k + 1) * 0.5;
+      }
+
+      for (int c = 0; c < 2; c++)
+      {
+         const ComplexOperator::Convention conv = convs[c];
+         const real_t factor =
+            (conv == ComplexOperator::HERMITIAN) ? 1.0 : -1.0;
+
+         for (int mode = 0; mode < 3; mode++)
+         {
+            DenseMatrix *pr = (mode != 2) ? &R_r : nullptr;
+            DenseMatrix *pi = (mode != 1) ? &R_i : nullptr;
+            ComplexDenseMatrix R(pr, pi, false, false, conv);
+            std::unique_ptr<DenseMatrix> sR(R.GetSystemMatrix());
+
+            REQUIRE(sR->Height() == 2 * h);
+            REQUIRE(sR->Width() == 2 * w);
+
+            for (int j = 0; j < w; j++)
+            {
+               for (int i = 0; i < h; i++)
+               {
+                  const real_t rv = pr ? R_r(i, j) : 0.0;
+                  const real_t iv = pi ? R_i(i, j) : 0.0;
+                  REQUIRE((*sR)(i, j) == MFEM_Approx(rv));
+                  REQUIRE((*sR)(i + h, j + w) == MFEM_Approx(factor * rv));
+                  REQUIRE((*sR)(i + h, j) == MFEM_Approx(factor * iv));
+                  REQUIRE((*sR)(i, j + w) == MFEM_Approx(-iv));
+               }
+            }
+
+            Vector y_op(2 * h), y_sys(2 * h);
+            R.Mult(x, y_op);
+            sR->Mult(x, y_sys);
+            y_sys -= y_op;
+            REQUIRE(y_sys.Normlinf() == MFEM_Approx(0.0));
+         }
+      }
+   }
+}
+
+TEST_CASE("ComplexDenseMatrix Partial-Part Mult and MultAtB",
+          "[ComplexDenseMatrix]")
+{
+   DenseMatrix A_r({{1.0, -2.0}, {3.0, 0.5}, {-1.5, 2.0}});
+   DenseMatrix A_i({{2.0, 1.0}, {-0.5, 3.0}, {1.0, -2.5}});
+   DenseMatrix B_r({{0.5, 2.0, -1.0}, {1.5, -0.5, 3.0}});
+   DenseMatrix B_i({{-1.0, 1.5, 0.5}, {2.0, 0.5, -1.5}});
+
+   DenseMatrix AiBi(3, 3), ArBi(3, 3), AiBr(3, 3);
+   Mult(A_i, B_i, AiBi);
+   Mult(A_r, B_i, ArBi);
+   Mult(A_i, B_r, AiBr);
+
+   SECTION("Mult(i*A_i, i*B_i)")
+   {
+      ComplexDenseMatrix A(nullptr, &A_i, false, false);
+      ComplexDenseMatrix B(nullptr, &B_i, false, false);
+      std::unique_ptr<ComplexDenseMatrix> C(Mult(A, B));
+
+      REQUIRE(C->hasRealPart());
+      REQUIRE(!C->hasImagPart());
+      DenseMatrix expected(AiBi);
+      expected.Neg();
+      expected -= C->real();
+      REQUIRE(expected.MaxMaxNorm() == MFEM_Approx(0.0));
+   }
+
+   SECTION("Mult(A_r + i*A_i, i*B_i)")
+   {
+      ComplexDenseMatrix A(&A_r, &A_i, false, false);
+      ComplexDenseMatrix B(nullptr, &B_i, false, false);
+      std::unique_ptr<ComplexDenseMatrix> C(Mult(A, B));
+
+      REQUIRE(C->hasRealPart());
+      REQUIRE(C->hasImagPart());
+      DenseMatrix expected_r(AiBi);
+      expected_r.Neg();
+      expected_r -= C->real();
+      DenseMatrix expected_i(ArBi);
+      expected_i -= C->imag();
+      REQUIRE(expected_r.MaxMaxNorm() == MFEM_Approx(0.0));
+      REQUIRE(expected_i.MaxMaxNorm() == MFEM_Approx(0.0));
+   }
+
+   SECTION("Mult(i*A_i, B_r + i*B_i)")
+   {
+      ComplexDenseMatrix A(nullptr, &A_i, false, false);
+      ComplexDenseMatrix B(&B_r, &B_i, false, false);
+      std::unique_ptr<ComplexDenseMatrix> C(Mult(A, B));
+
+      REQUIRE(C->hasRealPart());
+      REQUIRE(C->hasImagPart());
+      DenseMatrix expected_r(AiBi);
+      expected_r.Neg();
+      expected_r -= C->real();
+      DenseMatrix expected_i(AiBr);
+      expected_i -= C->imag();
+      REQUIRE(expected_r.MaxMaxNorm() == MFEM_Approx(0.0));
+      REQUIRE(expected_i.MaxMaxNorm() == MFEM_Approx(0.0));
+   }
+
+   DenseMatrix C_r({{1.0, 2.0}, {-1.5, 0.5}, {2.5, -1.0}});
+   DenseMatrix C_i({{-0.5, 1.5}, {2.0, -1.0}, {1.0, 3.0}});
+
+   DenseMatrix ArtCr(2, 2), AitCi(2, 2), AitCr(2, 2);
+   MultAtB(A_r, C_r, ArtCr);
+   MultAtB(A_i, C_i, AitCi);
+   MultAtB(A_i, C_r, AitCr);
+
+   SECTION("MultAtB(i*A_i, C_r)")
+   {
+      ComplexDenseMatrix A(nullptr, &A_i, false, false);
+      ComplexDenseMatrix C(&C_r, nullptr, false, false);
+      std::unique_ptr<ComplexDenseMatrix> AtC(MultAtB(A, C));
+
+      REQUIRE(!AtC->hasRealPart());
+      REQUIRE(AtC->hasImagPart());
+      DenseMatrix expected_i(AitCr);
+      expected_i.Neg();
+      expected_i -= AtC->imag();
+      REQUIRE(expected_i.MaxMaxNorm() == MFEM_Approx(0.0));
+   }
+
+   SECTION("MultAtB(A_r + i*A_i, C_r)")
+   {
+      ComplexDenseMatrix A(&A_r, &A_i, false, false);
+      ComplexDenseMatrix C(&C_r, nullptr, false, false);
+      std::unique_ptr<ComplexDenseMatrix> AtC(MultAtB(A, C));
+
+      REQUIRE(AtC->hasRealPart());
+      REQUIRE(AtC->hasImagPart());
+      DenseMatrix expected_r(ArtCr);
+      expected_r -= AtC->real();
+      DenseMatrix expected_i(AitCr);
+      expected_i.Neg();
+      expected_i -= AtC->imag();
+      REQUIRE(expected_r.MaxMaxNorm() == MFEM_Approx(0.0));
+      REQUIRE(expected_i.MaxMaxNorm() == MFEM_Approx(0.0));
+   }
+
+   SECTION("MultAtB(i*A_i, C_r + i*C_i)")
+   {
+      ComplexDenseMatrix A(nullptr, &A_i, false, false);
+      ComplexDenseMatrix C(&C_r, &C_i, false, false);
+      std::unique_ptr<ComplexDenseMatrix> AtC(MultAtB(A, C));
+
+      REQUIRE(AtC->hasRealPart());
+      REQUIRE(AtC->hasImagPart());
+      DenseMatrix expected_r(AitCi);
+      expected_r -= AtC->real();
+      DenseMatrix expected_i(AitCr);
+      expected_i.Neg();
+      expected_i -= AtC->imag();
+      REQUIRE(expected_r.MaxMaxNorm() == MFEM_Approx(0.0));
+      REQUIRE(expected_i.MaxMaxNorm() == MFEM_Approx(0.0));
+   }
+}
+
+TEST_CASE("ComplexFactors RealToComplex", "[ComplexDenseMatrix]")
+{
+   struct TestComplexFactors : public ComplexFactors
+   {
+      using ComplexFactors::ComplexFactors;
+      std::complex<real_t> *Convert(int m, const real_t *x_r,
+                                    const real_t *x_i) const
+      {
+         return RealToComplex(m, x_r, x_i);
+      }
+   };
+
+   real_t mat_r[4] = {1.0, 2.0, 3.0, 4.0};
+   real_t mat_i[4] = {-1.0, 0.5, 2.0, -3.0};
+   real_t vec_r[3] = {1.5, -2.5, 3.0};
+   real_t vec_i[3] = {-0.5, 4.0, 2.25};
+
+   SECTION("Imag-only input with real-only factor storage")
+   {
+      TestComplexFactors factors(mat_r, nullptr);
+      std::unique_ptr<std::complex<real_t>[]> z(
+         factors.Convert(3, nullptr, vec_i));
+      for (int i = 0; i < 3; i++)
+      {
+         REQUIRE(z[i].real() == MFEM_Approx(0.0));
+         REQUIRE(z[i].imag() == MFEM_Approx(vec_i[i]));
+      }
+   }
+
+   SECTION("Real-only input with imag-only factor storage")
+   {
+      TestComplexFactors factors(nullptr, mat_i);
+      std::unique_ptr<std::complex<real_t>[]> z(
+         factors.Convert(3, vec_r, nullptr));
+      for (int i = 0; i < 3; i++)
+      {
+         REQUIRE(z[i].real() == MFEM_Approx(vec_r[i]));
+         REQUIRE(z[i].imag() == MFEM_Approx(0.0));
+      }
+   }
 }
