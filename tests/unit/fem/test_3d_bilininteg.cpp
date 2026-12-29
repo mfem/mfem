@@ -6002,7 +6002,6 @@ namespace
 struct FourElementTraits : NoSIMDTraits<real_t, real_t>
 {
    static constexpr int simd_size = 4;
-   static constexpr int align_bytes = simd_size*sizeof(real_t);
    using vcomplex_t = AutoSIMD<real_t, simd_size, align_bytes>;
    using vreal_t = vcomplex_t;
    using vint_t = AutoSIMD<int, simd_size, simd_size*sizeof(int)>;
@@ -6042,14 +6041,18 @@ TEST_CASE("Templated diffusion with a partial element batch",
    Vector input(space.GetVSize()), expected(input.Size()), actual(input.Size());
    input.Randomize(19);
    reference.Mult(input, expected);
+   input.HostRead();
+   expected.UseDevice(false);
    const real_t tolerance =
       MFEM_PRECISION_SWITCH(1e-12, 1e-5)*expected.Normlinf();
    test.Mult(input, actual);
    actual -= expected;
+   REQUIRE(actual.CheckFinite() == 0);
    REQUIRE(actual.Normlinf() <= tolerance);
    test.Assemble();
    test.Mult(input, actual);
    actual -= expected;
+   REQUIRE(actual.CheckFinite() == 0);
    REQUIRE(actual.Normlinf() <= tolerance);
 
    SparseMatrix matrix(space.GetVSize());
@@ -6057,6 +6060,7 @@ TEST_CASE("Templated diffusion with a partial element batch",
    matrix.Finalize();
    matrix.Mult(input, actual);
    actual -= expected;
+   REQUIRE(actual.CheckFinite() == 0);
    REQUIRE(actual.Normlinf() <= tolerance);
 }
 
