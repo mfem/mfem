@@ -2574,9 +2574,9 @@ public:
    virtual ~VectorQuadratureFunctionCoefficient() { }
 };
 
-/** @brief Quadrature function coefficient which requires that the quadrature
-    rules used for this coefficient be the same as those that live within the
-    supplied QuadratureFunction. */
+/** @brief Scalar coefficient sampled on the mesh and quadrature rules of the
+    supplied QuadratureFunction. Its values are not interpolated onto other
+    meshes or quadrature rules. */
 class QuadratureFunctionCoefficient : public Coefficient
 {
 private:
