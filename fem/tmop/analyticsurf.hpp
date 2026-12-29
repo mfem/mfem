@@ -57,13 +57,13 @@ public:
    /// 2D curve:  t     -> (dx/dt, dy/dt).
    /// 3D curve:  t     -> (dx/dt, dy/dt, dz/dt).
    /// 3D surf:  (u, v) -> (dx/du, dy/du, dz/du, dx/dv, dy/dv, dz/dv).
-   virtual void Deriv_1(const double *param, DenseMatrix &deriv) const = 0;
+   virtual void Deriv_1(const real_t *param, DenseMatrix &deriv) const = 0;
 
    /// Second derivatives at a point:
    /// 2D curve:  t     -> (dx_dtdt, dy_dtdt).
    /// 3D curve:  t     -> (dx_dtdt, dy_dtdt, dz_dtdt).
    /// 3D surf:  (u, v) -> (dx/dudu, dx/dudv, dx/dvdv, ...).
-   virtual void Deriv_2(const double *param, DenseTensor &deriv) const = 0;
+   virtual void Deriv_2(const real_t *param, DenseTensor &deriv) const = 0;
 };
 
 /// Mesh-wide parametric transformation composed from analytic surfaces.
@@ -159,21 +159,21 @@ public:
    int NumParams() const override { return 1; }
 
    /// t -> (dx_dt, dy_dt).
-   void Deriv_1(const double *param, DenseMatrix &deriv) const override;
+   void Deriv_1(const real_t *param, DenseMatrix &deriv) const override;
 
    /// t -> (dx_dtdt, dy_dtdt).
-   void Deriv_2(const double *param, DenseTensor &deriv) const override;
+   void Deriv_2(const real_t *param, DenseTensor &deriv) const override;
 
-   virtual void t_of_xy(double x, double y,
-                        double &dist, double &t) const = 0;
-   virtual void xy_of_t(double t, double dist,
-                        double &x, double &y) const = 0;
+   virtual void t_of_xy(real_t x, real_t y,
+                        real_t &dist, real_t &t) const = 0;
+   virtual void xy_of_t(real_t t, real_t dist,
+                        real_t &x, real_t &y) const = 0;
 
-   virtual double dx_dt(double t) const = 0;
-   virtual double dy_dt(double t) const = 0;
+   virtual real_t dx_dt(real_t t) const = 0;
+   virtual real_t dy_dt(real_t t) const = 0;
 
-   virtual double dx_dtdt(double t) const = 0;
-   virtual double dy_dtdt(double t) const = 0;
+   virtual real_t dx_dtdt(real_t t) const = 0;
+   virtual real_t dy_dtdt(real_t t) const = 0;
 };
 
 /// Base class for analytic curves embedded in three dimensions.
@@ -195,23 +195,23 @@ public:
    int NumParams() const override { return 1; }
 
    /// t -> (dx_dt, dy_dt, dz_dt).
-   void Deriv_1(const double *param, DenseMatrix &deriv) const override;
+   void Deriv_1(const real_t *param, DenseMatrix &deriv) const override;
 
    /// t -> (dx_dtdt, dy_dtdt, dz_dtdt).
-   void Deriv_2(const double *param, DenseTensor &deriv) const override;
+   void Deriv_2(const real_t *param, DenseTensor &deriv) const override;
 
-   virtual void t_of_xyz(double x, double y, double z,
-                         double &dist1, double &dist2, double &t) const = 0;
-   virtual void xyz_of_t(double t, double dist1, double dist2,
-                         double &x, double &y, double &z) const = 0;
+   virtual void t_of_xyz(real_t x, real_t y, real_t z,
+                         real_t &dist1, real_t &dist2, real_t &t) const = 0;
+   virtual void xyz_of_t(real_t t, real_t dist1, real_t dist2,
+                         real_t &x, real_t &y, real_t &z) const = 0;
 
-   virtual double dx_dt(double t) const = 0;
-   virtual double dy_dt(double t) const = 0;
-   virtual double dz_dt(double t) const = 0;
+   virtual real_t dx_dt(real_t t) const = 0;
+   virtual real_t dy_dt(real_t t) const = 0;
+   virtual real_t dz_dt(real_t t) const = 0;
 
-   virtual double dx_dtdt(double t) const = 0;
-   virtual double dy_dtdt(double t) const = 0;
-   virtual double dz_dtdt(double t) const = 0;
+   virtual real_t dx_dtdt(real_t t) const = 0;
+   virtual real_t dy_dtdt(real_t t) const = 0;
+   virtual real_t dz_dtdt(real_t t) const = 0;
 };
 
 /// Base class for analytic surfaces embedded in three dimensions.
@@ -235,34 +235,34 @@ public:
    /// (u,v) -> (dx_du, dx_dv
    ///           dy_du, dy_dv,
    ///           dz_du, dz_dv)
-   void Deriv_1(const double *param, DenseMatrix &deriv) const override;
+   void Deriv_1(const real_t *param, DenseMatrix &deriv) const override;
 
    /// (u,v) -> ( (dx_dudu, dx_dudv    (dx_dudv, dx_dvdv,
    ///             dy_dudu, dy_dudv,    dy_dudv, dy_dvdv,
    ///             dz_dudu, dz_dudv),   dz_dudv, dz_dvdv) )
-   void Deriv_2(const double *param, DenseTensor &deriv) const override;
+   void Deriv_2(const real_t *param, DenseTensor &deriv) const override;
 
-   virtual void uv_of_xyz(double x, double y, double z,
-                          double &dist, double &u, double &v) const = 0;
-   virtual void xyz_of_uv(double u, double v, double dist,
-                          double &x, double &y, double &z) const = 0;
+   virtual void uv_of_xyz(real_t x, real_t y, real_t z,
+                          real_t &dist, real_t &u, real_t &v) const = 0;
+   virtual void xyz_of_uv(real_t u, real_t v, real_t dist,
+                          real_t &x, real_t &y, real_t &z) const = 0;
 
-   virtual double dx_du(double u, double v) const = 0;
-   virtual double dy_du(double u, double v) const = 0;
-   virtual double dz_du(double u, double v) const = 0;
-   virtual double dx_dv(double u, double v) const = 0;
-   virtual double dy_dv(double u, double v) const = 0;
-   virtual double dz_dv(double u, double v) const = 0;
+   virtual real_t dx_du(real_t u, real_t v) const = 0;
+   virtual real_t dy_du(real_t u, real_t v) const = 0;
+   virtual real_t dz_du(real_t u, real_t v) const = 0;
+   virtual real_t dx_dv(real_t u, real_t v) const = 0;
+   virtual real_t dy_dv(real_t u, real_t v) const = 0;
+   virtual real_t dz_dv(real_t u, real_t v) const = 0;
 
-   virtual double dx_dudu(double u, double v) const = 0;
-   virtual double dy_dudu(double u, double v) const = 0;
-   virtual double dz_dudu(double u, double v) const = 0;
-   virtual double dx_dudv(double u, double v) const = 0;
-   virtual double dy_dudv(double u, double v) const = 0;
-   virtual double dz_dudv(double u, double v) const = 0;
-   virtual double dx_dvdv(double u, double v) const = 0;
-   virtual double dy_dvdv(double u, double v) const = 0;
-   virtual double dz_dvdv(double u, double v) const = 0;
+   virtual real_t dx_dudu(real_t u, real_t v) const = 0;
+   virtual real_t dy_dudu(real_t u, real_t v) const = 0;
+   virtual real_t dz_dudu(real_t u, real_t v) const = 0;
+   virtual real_t dx_dudv(real_t u, real_t v) const = 0;
+   virtual real_t dy_dudv(real_t u, real_t v) const = 0;
+   virtual real_t dz_dudv(real_t u, real_t v) const = 0;
+   virtual real_t dx_dvdv(real_t u, real_t v) const = 0;
+   virtual real_t dy_dvdv(real_t u, real_t v) const = 0;
+   virtual real_t dz_dvdv(real_t u, real_t v) const = 0;
 };
 
 }

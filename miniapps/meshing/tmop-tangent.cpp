@@ -90,11 +90,11 @@ int main (int argc, char *argv[])
    // Move the mesh nodes to have non-trivial problem.
    coord_x.HostReadWrite();
    const int N = coord_x.Size() / dim;
-   double a, b, q;
+   real_t a = 0.0, b = 0.0, q = 0.0;
    for (int i = 0; i < N; i++)
    {
-      double x = coord_x(i);
-      double y = coord_x(i + N);
+      real_t x = coord_x(i);
+      real_t y = coord_x(i + N);
 
       // Displace all x and y, so that the spacing is non-uniform.
       x = x + x * (1 - x) * 0.4;
@@ -113,18 +113,18 @@ int main (int argc, char *argv[])
 
       else if (dim == 3)
       {
-         double z = coord_x(i + 2*N);
+         real_t z = coord_x(i + 2*N);
          z = z + z * (1 - z) * 0.4;
 
          // a, b, and q have similar actions to the 2D case.
          a = 0.2, b = 0.1, q = 1.1;
 
-         coord_x(i)       = x + a * sin(0.5 * M_PI * x) * sin(q * M_PI * y) * sin(
-                               q * M_PI * z) + b * x * y * z;
-         coord_x(i + N)   = y + a * sin(q * M_PI * x) * sin(0.5 * M_PI * y) * sin(
-                               q * M_PI * z) + b * x * y * z;
-         coord_x(i + 2*N) = z + a * sin(q * M_PI * x) * sin(q * M_PI * y) * sin(
-                               0.5 * M_PI * z) + b * x * y * z;
+         coord_x(i)       = x + a * sin(0.5 * M_PI * x) * sin(q * M_PI * y) *
+                              sin(q * M_PI * z) + b * x * y * z;
+         coord_x(i + N)   = y + a * sin(q * M_PI * x) * sin(0.5 * M_PI * y) *
+                              sin(q * M_PI * z) + b * x * y * z;
+         coord_x(i + 2*N) = z + a * sin(q * M_PI * x) * sin(q * M_PI * y) *
+                              sin(0.5 * M_PI * z) + b * x * y * z;
       }
 
    }
@@ -132,7 +132,7 @@ int main (int argc, char *argv[])
    ParGridFunction x0(coord_x);
 
    // Compute the minimum det(J) of the starting mesh.
-   double min_detJ = infinity();
+   real_t min_detJ = infinity();
    const int NE = pmesh.GetNE();
    for (int e = 0; e < NE; e++)
    {
@@ -145,7 +145,8 @@ int main (int argc, char *argv[])
          min_detJ = min(min_detJ, transf->Jacobian().Det());
       }
    }
-   MPI_Allreduce(MPI_IN_PLACE, &min_detJ, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+   MPI_Allreduce(MPI_IN_PLACE, &min_detJ, 1, MPITypeMap<real_t>::mpi_type,
+                 MPI_MIN, MPI_COMM_WORLD);
    if (myid == 0)
    { cout << "Minimum det(J) of the original mesh is " << min_detJ << endl; }
    MFEM_VERIFY(min_detJ > 0.0, "Inverted initial meshes are not supported.");

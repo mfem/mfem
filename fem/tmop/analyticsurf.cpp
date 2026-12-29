@@ -61,7 +61,7 @@ void AnalyticCompositeSurface::AssembleMapJacobian(const Vector &t,
          continue;
       }
 
-      double param[3] = { 0.0, 0.0, 0.0 };
+      real_t param[3] = { 0.0, 0.0, 0.0 };
       for (int d = 0; d < dim; d++) { param[d] = T[i + d * ndof]; }
 
       DenseMatrix deriv;
@@ -95,7 +95,7 @@ void AnalyticCompositeSurface::AssembleMapHessian(const Vector &t,
       const AnalyticSurface *surface = GetSurface(i);
       if (!surface) { continue; }
 
-      double param[3] = { 0.0, 0.0, 0.0 };
+      real_t param[3] = { 0.0, 0.0, 0.0 };
       for (int d = 0; d < dim; d++) { param[d] = T[i + d * ndof]; }
 
       DenseTensor deriv;
@@ -308,7 +308,7 @@ void Analytic2DCurve::ConvertPhysCoordToParam(const Vector &coord_x,
                                               int surface_id)
 {
    const int ndof = coord_x.Size() / 2;
-   double t;
+   real_t t;
    dists.SetSize(ndof);
    dists = 0.0;
    dists.HostReadWrite();
@@ -330,7 +330,7 @@ void Analytic2DCurve::ConvertParamCoordToPhys(const Vector &coord_t,
 {
    const int ndof = coord_x.Size() / 2;
    dists.HostRead();
-   double x, y;
+   real_t x, y;
    for (int i = 0; i < ndof; i++)
    {
       if (dof_to_surface[i] == surface_id)
@@ -342,14 +342,14 @@ void Analytic2DCurve::ConvertParamCoordToPhys(const Vector &coord_t,
    }
 }
 
-void Analytic2DCurve::Deriv_1(const double *param, DenseMatrix &deriv) const
+void Analytic2DCurve::Deriv_1(const real_t *param, DenseMatrix &deriv) const
 {
    deriv.SetSize(2, 1);
    deriv(0, 0) = dx_dt(param[0]);
    deriv(1, 0) = dy_dt(param[0]);
 }
 
-void Analytic2DCurve::Deriv_2(const double *param, DenseTensor &deriv) const
+void Analytic2DCurve::Deriv_2(const real_t *param, DenseTensor &deriv) const
 {
    deriv.SetSize(2, 1, 1);
    deriv(0, 0, 0) = dx_dtdt(param[0]);
@@ -362,7 +362,7 @@ void Analytic3DCurve::ConvertPhysCoordToParam(const Vector &coord_x,
                                               int surface_id)
 {
    const int ndof = coord_x.Size() / 3;
-   double t;
+   real_t t;
    dists.SetSize(2 * ndof);
    dists = 0.0;
    dists.HostReadWrite();
@@ -386,7 +386,7 @@ void Analytic3DCurve::ConvertParamCoordToPhys(const Vector &coord_t,
 {
    const int ndof = coord_x.Size() / 3;
    dists.HostRead();
-   double x, y, z;
+   real_t x, y, z;
    for (int i = 0; i < ndof; i++)
    {
       if (dof_to_surface[i] == surface_id)
@@ -400,7 +400,7 @@ void Analytic3DCurve::ConvertParamCoordToPhys(const Vector &coord_t,
    }
 }
 
-void Analytic3DCurve::Deriv_1(const double *param, DenseMatrix &deriv) const
+void Analytic3DCurve::Deriv_1(const real_t *param, DenseMatrix &deriv) const
 {
    deriv.SetSize(3, 1);
    deriv(0, 0) = dx_dt(param[0]);
@@ -408,7 +408,7 @@ void Analytic3DCurve::Deriv_1(const double *param, DenseMatrix &deriv) const
    deriv(2, 0) = dz_dt(param[0]);
 }
 
-void Analytic3DCurve::Deriv_2(const double *param, DenseTensor &deriv) const
+void Analytic3DCurve::Deriv_2(const real_t *param, DenseTensor &deriv) const
 {
    deriv.SetSize(3, 1, 1);
    deriv(0, 0, 0) = dx_dtdt(param[0]);
@@ -422,7 +422,7 @@ void Analytic3DSurface::ConvertPhysCoordToParam(const Vector &coord_x,
                                                 int surface_id)
 {
    const int ndof = coord_x.Size() / 3;
-   double u, v;
+   real_t u, v;
    dists.SetSize(ndof);
    dists = 0.0;
    dists.HostReadWrite();
@@ -446,7 +446,7 @@ void Analytic3DSurface::ConvertParamCoordToPhys(const Vector &coord_t,
 {
    const int ndof = coord_x.Size() / 3;
    dists.HostRead();
-   double x, y, z;
+   real_t x, y, z;
    for (int i = 0; i < ndof; i++)
    {
       if (dof_to_surface[i] == surface_id)
@@ -459,7 +459,7 @@ void Analytic3DSurface::ConvertParamCoordToPhys(const Vector &coord_t,
    }
 }
 
-void Analytic3DSurface::Deriv_1(const double *param, DenseMatrix &deriv) const
+void Analytic3DSurface::Deriv_1(const real_t *param, DenseMatrix &deriv) const
 {
    deriv.SetSize(3, 2);
    deriv(0, 0) = dx_du(param[0], param[1]);
@@ -470,7 +470,7 @@ void Analytic3DSurface::Deriv_1(const double *param, DenseMatrix &deriv) const
    deriv(2, 1) = dz_dv(param[0], param[1]);
 }
 
-void Analytic3DSurface::Deriv_2(const double *param, DenseTensor &deriv) const
+void Analytic3DSurface::Deriv_2(const real_t *param, DenseTensor &deriv) const
 {
    deriv.SetSize(3, 2, 2);
    deriv(0, 0, 0) = dx_dudu(param[0], param[1]);

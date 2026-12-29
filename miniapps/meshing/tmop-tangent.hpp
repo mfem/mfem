@@ -25,21 +25,21 @@ using namespace std;
 class Line_Bottom : public Analytic2DCurve
 {
 public:
-   void t_of_xy(double x, double y, double &dist, double &t) const override
+   void t_of_xy(real_t x, real_t y, real_t &dist, real_t &t) const override
    {
       t    = x;
       dist = y - 0.0;
    }
-   void xy_of_t(double t, double dist, double &x, double &y) const override
+   void xy_of_t(real_t t, real_t dist, real_t &x, real_t &y) const override
    {
       x = t;
       y = 0.0 + dist;
    }
 
-   virtual double dx_dt(double t) const override { return 1.0; }
-   virtual double dy_dt(double t) const override { return 0.0; }
-   virtual double dx_dtdt(double t) const override { return 0.0; }
-   virtual double dy_dtdt(double t) const override { return 0.0; }
+   virtual real_t dx_dt(real_t t) const override { return 1.0; }
+   virtual real_t dy_dt(real_t t) const override { return 0.0; }
+   virtual real_t dx_dtdt(real_t t) const override { return 0.0; }
+   virtual real_t dy_dtdt(real_t t) const override { return 0.0; }
 };
 
 // x = 0.
@@ -48,21 +48,21 @@ public:
 class Line_Left : public Analytic2DCurve
 {
 public:
-   void t_of_xy(double x, double y, double &dist, double &t) const override
+   void t_of_xy(real_t x, real_t y, real_t &dist, real_t &t) const override
    {
       t    = y;
       dist = x - 0.0;
    }
-   void xy_of_t(double t, double dist, double &x, double &y) const override
+   void xy_of_t(real_t t, real_t dist, real_t &x, real_t &y) const override
    {
       x = 0.0 + dist;
       y = t;
    }
 
-   virtual double dx_dt(double t) const override { return 0.0; }
-   virtual double dy_dt(double t) const override { return 1.0; }
-   virtual double dx_dtdt(double t) const override { return 0.0; }
-   virtual double dy_dtdt(double t) const override { return 0.0; }
+   virtual real_t dx_dt(real_t t) const override { return 0.0; }
+   virtual real_t dy_dt(real_t t) const override { return 1.0; }
+   virtual real_t dx_dtdt(real_t t) const override { return 0.0; }
+   virtual real_t dy_dtdt(real_t t) const override { return 0.0; }
 };
 
 // x = [1.0 + a sin(c pi) + b] t.
@@ -71,30 +71,30 @@ public:
 class Curve_Sine_Top : public Analytic2DCurve
 {
 private:
-   const double a, b, c, x_scale;
+   const real_t a, b, c, x_scale;
 
 public:
-   Curve_Sine_Top(double a_, double b_, double c_)
+   Curve_Sine_Top(real_t a_, real_t b_, real_t c_)
       : a(a_), b(b_), c(c_), x_scale(1.0 + a * sin(c * M_PI) + b) { }
 
-   void t_of_xy(double x, double y, double &dist, double &t) const override
+   void t_of_xy(real_t x, real_t y, real_t &dist, real_t &t) const override
    {
       t    = x / x_scale;
       dist = y - (1.0 + a * sin(c * M_PI * t) + b * t);
    }
-   void xy_of_t(double t, double dist, double &x, double &y) const override
+   void xy_of_t(real_t t, real_t dist, real_t &x, real_t &y) const override
    {
       x = x_scale * t;
       y = dist + 1.0 + a * sin(c * M_PI * t) + b * t;
    }
 
-   virtual double dx_dt(double t) const override
+   virtual real_t dx_dt(real_t t) const override
    { return x_scale; }
-   virtual double dy_dt(double t) const override
+   virtual real_t dy_dt(real_t t) const override
    { return a * c * M_PI * cos(c * M_PI * t) + b; }
 
-   virtual double dx_dtdt(double t) const override { return 0.0; }
-   virtual double dy_dtdt(double t) const override
+   virtual real_t dx_dtdt(real_t t) const override { return 0.0; }
+   virtual real_t dy_dtdt(real_t t) const override
    { return -a * c * c * M_PI * M_PI * sin(c * M_PI * t); }
 };
 
@@ -104,32 +104,32 @@ public:
 class Curve_Sine_Right : public Analytic2DCurve
 {
 private:
-   const double a, b, c, y_scale;
+   const real_t a, b, c, y_scale;
 
 public:
-   Curve_Sine_Right(double a_, double b_, double c_)
+   Curve_Sine_Right(real_t a_, real_t b_, real_t c_)
       : a(a_), b(b_), c(c_), y_scale(1.0 + a * sin(c * M_PI) + b) { }
 
-   void t_of_xy(double x, double y, double &dist, double &t) const override
+   void t_of_xy(real_t x, real_t y, real_t &dist, real_t &t) const override
    {
       t    = y / y_scale;
       dist = x - (1.0 + a * sin(c * M_PI * t) + b * t);
    }
-   void xy_of_t(double t,  double dist, double &x, double &y) const override
+   void xy_of_t(real_t t,  real_t dist, real_t &x, real_t &y) const override
    {
       x = dist + 1.0 + a * sin(c * M_PI * t) + b * t;
       y = y_scale * t;
    }
 
-   virtual double dx_dt(double t) const override
+   virtual real_t dx_dt(real_t t) const override
    { return a * c * M_PI * cos(c * M_PI * t) + b; }
-   virtual double dy_dt(double t) const override
+   virtual real_t dy_dt(real_t t) const override
    { return y_scale; }
 
 
-   virtual double dx_dtdt(double t) const override
+   virtual real_t dx_dtdt(real_t t) const override
    { return -a * c * c * M_PI * M_PI * sin(c * M_PI * t); }
-   virtual double dy_dtdt(double t) const override
+   virtual real_t dy_dtdt(real_t t) const override
    { return 0.0; }
 };
 
@@ -137,19 +137,19 @@ class AxisAlignedEdge : public Analytic3DCurve
 {
 private:
    const int axis;
-   const double fixed_1;
-   const double fixed_2;
+   const real_t fixed_1;
+   const real_t fixed_2;
 
 public:
    // Creates straight edge aligned with an axis (0 <-> x, 1 <-> y, 2 <-> z).
    // fixed_1 and fixed_2 give the coordinates on the normal plane to the axis.
-   AxisAlignedEdge(int axis_, double fixed_1_, double fixed_2_)
+   AxisAlignedEdge(int axis_, real_t fixed_1_, real_t fixed_2_)
       : axis(axis_),
         fixed_1(fixed_1_),
         fixed_2(fixed_2_) { }
 
-   void t_of_xyz(double x, double y, double z,
-                 double &dist1, double &dist2, double &t) const override
+   void t_of_xyz(real_t x, real_t y, real_t z,
+                 real_t &dist1, real_t &dist2, real_t &t) const override
    {
       if (axis == 0)
       {
@@ -171,8 +171,8 @@ public:
       }
    }
 
-   void xyz_of_t(double t, double dist1, double dist2,
-                 double &x, double &y, double &z) const override
+   void xyz_of_t(real_t t, real_t dist1, real_t dist2,
+                 real_t &x, real_t &y, real_t &z) const override
    {
       if (axis == 0)
       {
@@ -194,28 +194,28 @@ public:
       }
    }
 
-   double dx_dt(double) const override { return axis == 0 ? 1.0 : 0.0; }
-   double dy_dt(double) const override { return axis == 1 ? 1.0 : 0.0; }
-   double dz_dt(double) const override { return axis == 2 ? 1.0 : 0.0; }
+   real_t dx_dt(real_t) const override { return axis == 0 ? 1.0 : 0.0; }
+   real_t dy_dt(real_t) const override { return axis == 1 ? 1.0 : 0.0; }
+   real_t dz_dt(real_t) const override { return axis == 2 ? 1.0 : 0.0; }
 
-   double dx_dtdt(double) const override { return 0.0; }
-   double dy_dtdt(double) const override { return 0.0; }
-   double dz_dtdt(double) const override { return 0.0; }
+   real_t dx_dtdt(real_t) const override { return 0.0; }
+   real_t dy_dtdt(real_t) const override { return 0.0; }
+   real_t dz_dtdt(real_t) const override { return 0.0; }
 };
 
 class AxisAlignedPlane : public Analytic3DSurface
 {
 private:
    const int normal_axis;
-   const double fixed_value;
+   const real_t fixed_value;
 
 public:
-   AxisAlignedPlane(int normal_axis_, double fixed_value_)
+   AxisAlignedPlane(int normal_axis_, real_t fixed_value_)
       : normal_axis(normal_axis_),
         fixed_value(fixed_value_) { }
 
-   void uv_of_xyz(double x, double y, double z,
-                  double &dist, double &u, double &v) const override
+   void uv_of_xyz(real_t x, real_t y, real_t z,
+                  real_t &dist, real_t &u, real_t &v) const override
    {
       if (normal_axis == 0)
       {
@@ -237,8 +237,8 @@ public:
       }
    }
 
-   void xyz_of_uv(double u, double v, double dist,
-                  double &x, double &y, double &z) const override
+   void xyz_of_uv(real_t u, real_t v, real_t dist,
+                  real_t &x, real_t &y, real_t &z) const override
    {
       if (normal_axis == 0)
       {
@@ -260,453 +260,453 @@ public:
       }
    }
 
-   double dx_du(double, double) const override { return normal_axis == 1 || normal_axis == 2 ? 1.0 : 0.0; }
-   double dy_du(double, double) const override { return normal_axis == 0 ? 1.0 : 0.0; }
-   double dz_du(double, double) const override { return 0.0; }
-   double dx_dv(double, double) const override { return 0.0; }
-   double dy_dv(double, double) const override { return normal_axis == 2 ? 1.0 : 0.0; }
-   double dz_dv(double, double) const override { return normal_axis == 0 || normal_axis == 1 ? 1.0 : 0.0; }
+   real_t dx_du(real_t, real_t) const override { return normal_axis == 1 || normal_axis == 2 ? 1.0 : 0.0; }
+   real_t dy_du(real_t, real_t) const override { return normal_axis == 0 ? 1.0 : 0.0; }
+   real_t dz_du(real_t, real_t) const override { return 0.0; }
+   real_t dx_dv(real_t, real_t) const override { return 0.0; }
+   real_t dy_dv(real_t, real_t) const override { return normal_axis == 2 ? 1.0 : 0.0; }
+   real_t dz_dv(real_t, real_t) const override { return normal_axis == 0 || normal_axis == 1 ? 1.0 : 0.0; }
 
-   double dx_dudu(double, double) const override { return 0.0; }
-   double dy_dudu(double, double) const override { return 0.0; }
-   double dz_dudu(double, double) const override { return 0.0; }
-   double dx_dudv(double, double) const override { return 0.0; }
-   double dy_dudv(double, double) const override { return 0.0; }
-   double dz_dudv(double, double) const override { return 0.0; }
-   double dx_dvdv(double, double) const override { return 0.0; }
-   double dy_dvdv(double, double) const override { return 0.0; }
-   double dz_dvdv(double, double) const override { return 0.0; }
+   real_t dx_dudu(real_t, real_t) const override { return 0.0; }
+   real_t dy_dudu(real_t, real_t) const override { return 0.0; }
+   real_t dz_dudu(real_t, real_t) const override { return 0.0; }
+   real_t dx_dudv(real_t, real_t) const override { return 0.0; }
+   real_t dy_dudv(real_t, real_t) const override { return 0.0; }
+   real_t dz_dudv(real_t, real_t) const override { return 0.0; }
+   real_t dx_dvdv(real_t, real_t) const override { return 0.0; }
+   real_t dy_dvdv(real_t, real_t) const override { return 0.0; }
+   real_t dz_dvdv(real_t, real_t) const override { return 0.0; }
 };
 
 class CubeEdge_XY : public Analytic3DCurve
 {
 private:
-   const double a, b, c;
-   const double s = sin(c * M_PI);
+   const real_t a, b, c;
+   const real_t s = sin(c * M_PI);
 
 public:
-   CubeEdge_XY(double a_, double b_, double c_)
+   CubeEdge_XY(real_t a_, real_t b_, real_t c_)
       : a(a_), b(b_), c(c_) { }
 
-   void t_of_xyz(double x, double y, double z,
-                 double &dist1, double &dist2, double &t) const override
+   void t_of_xyz(real_t x, real_t y, real_t z,
+                 real_t &dist1, real_t &dist2, real_t &t) const override
    {
-      t = std::max(0.0, std::min(1.0, z));
+      t = std::max(real_t(0.0), std::min(real_t(1.0), z));
       for (int it = 0; it < 12; it++)
       {
-         const double f = z_of_t(t) - z;
-         const double df = dz_dt(t);
+         const real_t f = z_of_t(t) - z;
+         const real_t df = dz_dt(t);
          if (std::abs(df) < 1e-12) { break; }
-         const double dt = -f / df;
-         t = std::max(0.0, std::min(1.0, t + dt));
+         const real_t dt = -f / df;
+         t = std::max(real_t(0.0), std::min(real_t(1.0), t + dt));
          if (std::abs(dt) < 1e-12) { break; }
       }
       dist1 = x - x_of_t(t);
       dist2 = y - y_of_t(t);
    }
 
-   void xyz_of_t(double t, double dist1, double dist2,
-                 double &x, double &y, double &z) const override
+   void xyz_of_t(real_t t, real_t dist1, real_t dist2,
+                 real_t &x, real_t &y, real_t &z) const override
    {
       x = x_of_t(t) + dist1;
       y = y_of_t(t) + dist2;
       z = z_of_t(t);
    }
 
-   double dx_dt(double t) const override
+   real_t dx_dt(real_t t) const override
    { return a * s * c * M_PI * cos(c * M_PI * t) + b; }
-   double dy_dt(double t) const override
+   real_t dy_dt(real_t t) const override
    { return a * s * c * M_PI * cos(c * M_PI * t) + b; }
-   double dz_dt(double t) const override
+   real_t dz_dt(real_t t) const override
    { return 1.0 + 0.5 * a * s * s * M_PI * cos(0.5 * M_PI * t) + b; }
 
-   double dx_dtdt(double t) const override
+   real_t dx_dtdt(real_t t) const override
    { return -a * s * c * c * M_PI * M_PI * sin(c * M_PI * t); }
-   double dy_dtdt(double t) const override
+   real_t dy_dtdt(real_t t) const override
    { return -a * s * c * c * M_PI * M_PI * sin(c * M_PI * t); }
-   double dz_dtdt(double t) const override
+   real_t dz_dtdt(real_t t) const override
    { return -0.25 * a * s * s * M_PI * M_PI * sin(0.5 * M_PI * t); }
 
 private:
-   double x_of_t(double t) const
+   real_t x_of_t(real_t t) const
    { return 1.0 + a * s * sin(c * M_PI * t) + b * t; }
-   double y_of_t(double t) const
+   real_t y_of_t(real_t t) const
    { return 1.0 + a * s * sin(c * M_PI * t) + b * t; }
-   double z_of_t(double t) const
+   real_t z_of_t(real_t t) const
    { return t + a * s * s * sin(0.5 * M_PI * t) + b * t; }
 };
 
 class CubeEdge_XZ : public Analytic3DCurve
 {
 private:
-   const double a, b, c;
-   const double s = sin(c * M_PI);
+   const real_t a, b, c;
+   const real_t s = sin(c * M_PI);
 
 public:
-   CubeEdge_XZ(double a_, double b_, double c_)
+   CubeEdge_XZ(real_t a_, real_t b_, real_t c_)
       : a(a_), b(b_), c(c_) { }
 
-   void t_of_xyz(double x, double y, double z,
-                 double &dist1, double &dist2, double &t) const override
+   void t_of_xyz(real_t x, real_t y, real_t z,
+                 real_t &dist1, real_t &dist2, real_t &t) const override
    {
       // Because the transformation is nonlinear, the problem to find t
       // to parameterize the curve is solved using Newton's method.
-      t = std::max(0.0, std::min(1.0, y));
+      t = std::max(real_t(0.0), std::min(real_t(1.0), y));
       for (int it = 0; it < 12; it++)
       {
-         const double f = y_of_t(t) - y;
-         const double df = dy_dt(t);
+         const real_t f = y_of_t(t) - y;
+         const real_t df = dy_dt(t);
          if (std::abs(df) < 1e-12) { break; }
-         const double dt = -f / df;
-         t = std::max(0.0, std::min(1.0, t + dt));
+         const real_t dt = -f / df;
+         t = std::max(real_t(0.0), std::min(real_t(1.0), t + dt));
          if (std::abs(dt) < 1e-12) { break; }
       }
       dist1 = x - x_of_t(t);
       dist2 = z - z_of_t(t);
    }
 
-   void xyz_of_t(double t, double dist1, double dist2,
-                 double &x, double &y, double &z) const override
+   void xyz_of_t(real_t t, real_t dist1, real_t dist2,
+                 real_t &x, real_t &y, real_t &z) const override
    {
       x = x_of_t(t) + dist1;
       y = y_of_t(t);
       z = z_of_t(t) + dist2;
    }
 
-   double dx_dt(double t) const override
+   real_t dx_dt(real_t t) const override
    { return a * s * c * M_PI * cos(c * M_PI * t) + b; }
-   double dy_dt(double t) const override
+   real_t dy_dt(real_t t) const override
    { return 1.0 + 0.5 * a * s * s * M_PI * cos(0.5 * M_PI * t) + b; }
-   double dz_dt(double t) const override
+   real_t dz_dt(real_t t) const override
    { return a * s * c * M_PI * cos(c * M_PI * t) + b; }
 
-   double dx_dtdt(double t) const override
+   real_t dx_dtdt(real_t t) const override
    { return -a * s * c * c * M_PI * M_PI * sin(c * M_PI * t); }
-   double dy_dtdt(double t) const override
+   real_t dy_dtdt(real_t t) const override
    { return -0.25 * a * s * s * M_PI * M_PI * sin(0.5 * M_PI * t); }
-   double dz_dtdt(double t) const override
+   real_t dz_dtdt(real_t t) const override
    { return -a * s * c * c * M_PI * M_PI * sin(c * M_PI * t); }
 
 private:
-   double x_of_t(double t) const
+   real_t x_of_t(real_t t) const
    { return 1.0 + a * s * sin(c * M_PI * t) + b * t; }
-   double y_of_t(double t) const
+   real_t y_of_t(real_t t) const
    { return t + a * s * s * sin(0.5 * M_PI * t) + b * t; }
-   double z_of_t(double t) const
+   real_t z_of_t(real_t t) const
    { return 1.0 + a * s * sin(c * M_PI * t) + b * t; }
 };
 
 class CubeEdge_YZ : public Analytic3DCurve
 {
 private:
-   const double a, b, c;
-   const double s = sin(c * M_PI);
+   const real_t a, b, c;
+   const real_t s = sin(c * M_PI);
 
 public:
-   CubeEdge_YZ(double a_, double b_, double c_)
+   CubeEdge_YZ(real_t a_, real_t b_, real_t c_)
       : a(a_), b(b_), c(c_) { }
 
-   void t_of_xyz(double x, double y, double z,
-                 double &dist1, double &dist2, double &t) const override
+   void t_of_xyz(real_t x, real_t y, real_t z,
+                 real_t &dist1, real_t &dist2, real_t &t) const override
    {
       // Because the transformation is nonlinear, the problem to find t
       // to parameterize the curve is solved using Newton's method.
-      t = std::max(0.0, std::min(1.0, x));
+      t = std::max(real_t(0.0), std::min(real_t(1.0), x));
       for (int it = 0; it < 12; it++)
       {
-         const double f = x_of_t(t) - x;
-         const double df = dx_dt(t);
+         const real_t f = x_of_t(t) - x;
+         const real_t df = dx_dt(t);
          if (std::abs(df) < 1e-12) { break; }
-         const double dt = -f / df;
-         t = std::max(0.0, std::min(1.0, t + dt));
+         const real_t dt = -f / df;
+         t = std::max(real_t(0.0), std::min(real_t(1.0), t + dt));
          if (std::abs(dt) < 1e-12) { break; }
       }
       dist1 = y - y_of_t(t);
       dist2 = z - z_of_t(t);
    }
 
-   void xyz_of_t(double t, double dist1, double dist2,
-                 double &x, double &y, double &z) const override
+   void xyz_of_t(real_t t, real_t dist1, real_t dist2,
+                 real_t &x, real_t &y, real_t &z) const override
    {
       x = x_of_t(t);
       y = y_of_t(t) + dist1;
       z = z_of_t(t) + dist2;
    }
 
-   double dx_dt(double t) const override
+   real_t dx_dt(real_t t) const override
    { return 1.0 + 0.5 * a * s * s * M_PI * cos(0.5 * M_PI * t) + b; }
-   double dy_dt(double t) const override
+   real_t dy_dt(real_t t) const override
    { return a * s * c * M_PI * cos(c * M_PI * t) + b; }
-   double dz_dt(double t) const override
+   real_t dz_dt(real_t t) const override
    { return a * s * c * M_PI * cos(c * M_PI * t) + b; }
 
-   double dx_dtdt(double t) const override
+   real_t dx_dtdt(real_t t) const override
    { return -0.25 * a * s * s * M_PI * M_PI * sin(0.5 * M_PI * t); }
-   double dy_dtdt(double t) const override
+   real_t dy_dtdt(real_t t) const override
    { return -a * s * c * c * M_PI * M_PI * sin(c * M_PI * t); }
-   double dz_dtdt(double t) const override
+   real_t dz_dtdt(real_t t) const override
    { return -a * s * c * c * M_PI * M_PI * sin(c * M_PI * t); }
 
 private:
-   double x_of_t(double t) const
+   real_t x_of_t(real_t t) const
    { return t + a * s * s * sin(0.5 * M_PI * t) + b * t; }
-   double y_of_t(double t) const
+   real_t y_of_t(real_t t) const
    { return 1.0 + a * s * sin(c * M_PI * t) + b * t; }
-   double z_of_t(double t) const
+   real_t z_of_t(real_t t) const
    { return 1.0 + a * s * sin(c * M_PI * t) + b * t; }
 };
 
 class CubeFace_X : public Analytic3DSurface
 {
 private:
-   const double a, b, c;
-   const double s = sin(c * M_PI);
+   const real_t a, b, c;
+   const real_t s = sin(c * M_PI);
 
 public:
-   CubeFace_X(double a_, double b_, double c_)
+   CubeFace_X(real_t a_, real_t b_, real_t c_)
       : a(a_), b(b_), c(c_) { }
 
-   void uv_of_xyz(double x, double y, double z,
-                  double &dist, double &u, double &v) const override
+   void uv_of_xyz(real_t x, real_t y, real_t z,
+                  real_t &dist, real_t &u, real_t &v) const override
    {
       // Because the transformation is nonlinear, the problem to find u and v
       // to parameterize the surface is solved using Newton's method.
-      u = std::max(0.0, std::min(1.0, y));
-      v = std::max(0.0, std::min(1.0, z));
+      u = std::max(real_t(0.0), std::min(real_t(1.0), y));
+      v = std::max(real_t(0.0), std::min(real_t(1.0), z));
       for (int it = 0; it < 15; it++)
       {
-         const double r1 = y_of_uv(u, v) - y;
-         const double r2 = z_of_uv(u, v) - z;
-         const double j11 = dy_du(u, v);
-         const double j12 = dy_dv(u, v);
-         const double j21 = dz_du(u, v);
-         const double j22 = dz_dv(u, v);
-         const double det = j11 * j22 - j12 * j21;
+         const real_t r1 = y_of_uv(u, v) - y;
+         const real_t r2 = z_of_uv(u, v) - z;
+         const real_t j11 = dy_du(u, v);
+         const real_t j12 = dy_dv(u, v);
+         const real_t j21 = dz_du(u, v);
+         const real_t j22 = dz_dv(u, v);
+         const real_t det = j11 * j22 - j12 * j21;
          if (std::abs(det) < 1e-12) { break; }
-         const double du = (-r1 * j22 + r2 * j12) / det;
-         const double dv = (-j11 * r2 + j21 * r1) / det;
-         u = std::max(0.0, std::min(1.0, u + du));
-         v = std::max(0.0, std::min(1.0, v + dv));
+         const real_t du = (-r1 * j22 + r2 * j12) / det;
+         const real_t dv = (-j11 * r2 + j21 * r1) / det;
+         u = std::max(real_t(0.0), std::min(real_t(1.0), u + du));
+         v = std::max(real_t(0.0), std::min(real_t(1.0), v + dv));
          if (std::max(std::abs(du), std::abs(dv)) < 1e-12) { break; }
       }
       dist = x - x_of_uv(u, v);
    }
 
-   void xyz_of_uv(double u, double v, double dist,
-                  double &x, double &y, double &z) const override
+   void xyz_of_uv(real_t u, real_t v, real_t dist,
+                  real_t &x, real_t &y, real_t &z) const override
    {
       x = x_of_uv(u, v) + dist;
       y = y_of_uv(u, v);
       z = z_of_uv(u, v);
    }
 
-   double dx_du(double u, double v) const override
+   real_t dx_du(real_t u, real_t v) const override
    { return a * c * M_PI * cos(c * M_PI * u) * sin(c * M_PI * v) + b * v; }
-   double dy_du(double u, double v) const override
+   real_t dy_du(real_t u, real_t v) const override
    { return 1.0 + 0.5 * a * s * M_PI * cos(0.5 * M_PI * u) * sin(c * M_PI * v) + b * v; }
-   double dz_du(double u, double v) const override
+   real_t dz_du(real_t u, real_t v) const override
    { return a * s * c * M_PI * cos(c * M_PI * u) * sin(0.5 * M_PI * v) + b * v; }
-   double dx_dv(double u, double v) const override
+   real_t dx_dv(real_t u, real_t v) const override
    { return a * c * M_PI * sin(c * M_PI * u) * cos(c * M_PI * v) + b * u; }
-   double dy_dv(double u, double v) const override
+   real_t dy_dv(real_t u, real_t v) const override
    { return a * s * c * M_PI * sin(0.5 * M_PI * u) * cos(c * M_PI * v) + b * u; }
-   double dz_dv(double u, double v) const override
+   real_t dz_dv(real_t u, real_t v) const override
    { return 1.0 + 0.5 * a * s * M_PI * sin(c * M_PI * u) * cos(0.5 * M_PI * v) + b * u; }
 
-   double dx_dudu(double u, double v) const override
+   real_t dx_dudu(real_t u, real_t v) const override
    { return -a * c * c * M_PI * M_PI * sin(c * M_PI * u) * sin(c * M_PI * v); }
-   double dy_dudu(double u, double v) const override
+   real_t dy_dudu(real_t u, real_t v) const override
    { return -0.25 * a * s * M_PI * M_PI * sin(0.5 * M_PI * u) * sin(c * M_PI * v); }
-   double dz_dudu(double u, double v) const override
+   real_t dz_dudu(real_t u, real_t v) const override
    { return -a * s * c * c * M_PI * M_PI * sin(c * M_PI * u) * sin(0.5 * M_PI * v); }
-   double dx_dudv(double u, double v) const override
+   real_t dx_dudv(real_t u, real_t v) const override
    { return a * c * c * M_PI * M_PI * cos(c * M_PI * u) * cos(c * M_PI * v) + b; }
-   double dy_dudv(double u, double v) const override
+   real_t dy_dudv(real_t u, real_t v) const override
    { return 0.5 * a * s * c * M_PI * M_PI * cos(0.5 * M_PI * u) * cos(c * M_PI * v) + b; }
-   double dz_dudv(double u, double v) const override
+   real_t dz_dudv(real_t u, real_t v) const override
    { return 0.5 * a * s * c * M_PI * M_PI * cos(c * M_PI * u) * cos(0.5 * M_PI * v) + b; }
-   double dx_dvdv(double u, double v) const override
+   real_t dx_dvdv(real_t u, real_t v) const override
    { return -a * c * c * M_PI * M_PI * sin(c * M_PI * u) * sin(c * M_PI * v); }
-   double dy_dvdv(double u, double v) const override
+   real_t dy_dvdv(real_t u, real_t v) const override
    { return -a * s * c * c * M_PI * M_PI * sin(0.5 * M_PI * u) * sin(c * M_PI * v); }
-   double dz_dvdv(double u, double v) const override
+   real_t dz_dvdv(real_t u, real_t v) const override
    { return -0.25 * a * s * M_PI * M_PI * sin(c * M_PI * u) * sin(0.5 * M_PI * v); }
 
 private:
-   double x_of_uv(double u, double v) const
+   real_t x_of_uv(real_t u, real_t v) const
    { return 1.0 + a * sin(c * M_PI * u) * sin(c * M_PI * v) + b * u * v; }
-   double y_of_uv(double u, double v) const
+   real_t y_of_uv(real_t u, real_t v) const
    { return u + a * s * sin(0.5 * M_PI * u) * sin(c * M_PI * v) + b * u * v; }
-   double z_of_uv(double u, double v) const
+   real_t z_of_uv(real_t u, real_t v) const
    { return v + a * s * sin(c * M_PI * u) * sin(0.5 * M_PI * v) + b * u * v; }
 };
 
 class CubeFace_Y : public Analytic3DSurface
 {
 private:
-   const double a, b, c;
-   const double s = sin(c * M_PI);
+   const real_t a, b, c;
+   const real_t s = sin(c * M_PI);
 
 public:
-   CubeFace_Y(double a_, double b_, double c_)
+   CubeFace_Y(real_t a_, real_t b_, real_t c_)
       : a(a_), b(b_), c(c_) { }
 
-   void uv_of_xyz(double x, double y, double z,
-                  double &dist, double &u, double &v) const override
+   void uv_of_xyz(real_t x, real_t y, real_t z,
+                  real_t &dist, real_t &u, real_t &v) const override
    {
       // Because the transformation is nonlinear, the problem to find u and v
       // to parameterize the surface is solved using Newton's method.
-      u = std::max(0.0, std::min(1.0, x));
-      v = std::max(0.0, std::min(1.0, z));
+      u = std::max(real_t(0.0), std::min(real_t(1.0), x));
+      v = std::max(real_t(0.0), std::min(real_t(1.0), z));
       for (int it = 0; it < 15; it++)
       {
-         const double r1 = x_of_uv(u, v) - x;
-         const double r2 = z_of_uv(u, v) - z;
-         const double j11 = dx_du(u, v);
-         const double j12 = dx_dv(u, v);
-         const double j21 = dz_du(u, v);
-         const double j22 = dz_dv(u, v);
-         const double det = j11 * j22 - j12 * j21;
+         const real_t r1 = x_of_uv(u, v) - x;
+         const real_t r2 = z_of_uv(u, v) - z;
+         const real_t j11 = dx_du(u, v);
+         const real_t j12 = dx_dv(u, v);
+         const real_t j21 = dz_du(u, v);
+         const real_t j22 = dz_dv(u, v);
+         const real_t det = j11 * j22 - j12 * j21;
          if (std::abs(det) < 1e-12) { break; }
-         const double du = (-r1 * j22 + r2 * j12) / det;
-         const double dv = (-j11 * r2 + j21 * r1) / det;
-         u = std::max(0.0, std::min(1.0, u + du));
-         v = std::max(0.0, std::min(1.0, v + dv));
+         const real_t du = (-r1 * j22 + r2 * j12) / det;
+         const real_t dv = (-j11 * r2 + j21 * r1) / det;
+         u = std::max(real_t(0.0), std::min(real_t(1.0), u + du));
+         v = std::max(real_t(0.0), std::min(real_t(1.0), v + dv));
          if (std::max(std::abs(du), std::abs(dv)) < 1e-12) { break; }
       }
       dist = y - y_of_uv(u, v);
    }
 
-   void xyz_of_uv(double u, double v, double dist,
-                  double &x, double &y, double &z) const override
+   void xyz_of_uv(real_t u, real_t v, real_t dist,
+                  real_t &x, real_t &y, real_t &z) const override
    {
       x = x_of_uv(u, v);
       y = y_of_uv(u, v) + dist;
       z = z_of_uv(u, v);
    }
 
-   double dx_du(double u, double v) const override
+   real_t dx_du(real_t u, real_t v) const override
    { return 1.0 + 0.5 * a * s * M_PI * cos(0.5 * M_PI * u) * sin(c * M_PI * v) + b * v; }
-   double dy_du(double u, double v) const override
+   real_t dy_du(real_t u, real_t v) const override
    { return a * c * M_PI * cos(c * M_PI * u) * sin(c * M_PI * v) + b * v; }
-   double dz_du(double u, double v) const override
+   real_t dz_du(real_t u, real_t v) const override
    { return a * s * c * M_PI * cos(c * M_PI * u) * sin(0.5 * M_PI * v) + b * v; }
-   double dx_dv(double u, double v) const override
+   real_t dx_dv(real_t u, real_t v) const override
    { return a * s * c * M_PI * sin(0.5 * M_PI * u) * cos(c * M_PI * v) + b * u; }
-   double dy_dv(double u, double v) const override
+   real_t dy_dv(real_t u, real_t v) const override
    { return a * c * M_PI * sin(c * M_PI * u) * cos(c * M_PI * v) + b * u; }
-   double dz_dv(double u, double v) const override
+   real_t dz_dv(real_t u, real_t v) const override
    { return 1.0 + 0.5 * a * s * M_PI * sin(c * M_PI * u) * cos(0.5 * M_PI * v) + b * u; }
 
-   double dx_dudu(double u, double v) const override
+   real_t dx_dudu(real_t u, real_t v) const override
    { return -0.25 * a * s * M_PI * M_PI * sin(0.5 * M_PI * u) * sin(c * M_PI * v); }
-   double dy_dudu(double u, double v) const override
+   real_t dy_dudu(real_t u, real_t v) const override
    { return -a * c * c * M_PI * M_PI * sin(c * M_PI * u) * sin(c * M_PI * v); }
-   double dz_dudu(double u, double v) const override
+   real_t dz_dudu(real_t u, real_t v) const override
    { return -a * s * c * c * M_PI * M_PI * sin(c * M_PI * u) * sin(0.5 * M_PI * v); }
-   double dx_dudv(double u, double v) const override
+   real_t dx_dudv(real_t u, real_t v) const override
    { return 0.5 * a * s * c * M_PI * M_PI * cos(0.5 * M_PI * u) * cos(c * M_PI * v) + b; }
-   double dy_dudv(double u, double v) const override
+   real_t dy_dudv(real_t u, real_t v) const override
    { return a * c * c * M_PI * M_PI * cos(c * M_PI * u) * cos(c * M_PI * v) + b; }
-   double dz_dudv(double u, double v) const override
+   real_t dz_dudv(real_t u, real_t v) const override
    { return 0.5 * a * s * c * M_PI * M_PI * cos(c * M_PI * u) * cos(0.5 * M_PI * v) + b; }
-   double dx_dvdv(double u, double v) const override
+   real_t dx_dvdv(real_t u, real_t v) const override
    { return -a * s * c * c * M_PI * M_PI * sin(0.5 * M_PI * u) * sin(c * M_PI * v); }
-   double dy_dvdv(double u, double v) const override
+   real_t dy_dvdv(real_t u, real_t v) const override
    { return -a * c * c * M_PI * M_PI * sin(c * M_PI * u) * sin(c * M_PI * v); }
-   double dz_dvdv(double u, double v) const override
+   real_t dz_dvdv(real_t u, real_t v) const override
    { return -0.25 * a * s * M_PI * M_PI * sin(c * M_PI * u) * sin(0.5 * M_PI * v); }
 
 private:
-   double x_of_uv(double u, double v) const
+   real_t x_of_uv(real_t u, real_t v) const
    { return u + a * s * sin(0.5 * M_PI * u) * sin(c * M_PI * v) + b * u * v; }
-   double y_of_uv(double u, double v) const
+   real_t y_of_uv(real_t u, real_t v) const
    { return 1.0 + a * sin(c * M_PI * u) * sin(c * M_PI * v) + b * u * v; }
-   double z_of_uv(double u, double v) const
+   real_t z_of_uv(real_t u, real_t v) const
    { return v + a * s * sin(c * M_PI * u) * sin(0.5 * M_PI * v) + b * u * v; }
 };
 
 class CubeFace_Z : public Analytic3DSurface
 {
 private:
-   const double a, b, c;
-   const double s = sin(c * M_PI);
+   const real_t a, b, c;
+   const real_t s = sin(c * M_PI);
 
 public:
-   CubeFace_Z(double a_, double b_, double c_)
+   CubeFace_Z(real_t a_, real_t b_, real_t c_)
       : a(a_), b(b_), c(c_) { }
 
-   void uv_of_xyz(double x, double y, double z,
-                  double &dist, double &u, double &v) const override
+   void uv_of_xyz(real_t x, real_t y, real_t z,
+                  real_t &dist, real_t &u, real_t &v) const override
    {
       // Because the transformation is nonlinear, the problem to find u and v
       // to parameterize the surface is solved using Newton's method.
-      u = std::max(0.0, std::min(1.0, x));
-      v = std::max(0.0, std::min(1.0, y));
+      u = std::max(real_t(0.0), std::min(real_t(1.0), x));
+      v = std::max(real_t(0.0), std::min(real_t(1.0), y));
       for (int it = 0; it < 15; it++)
       {
-         const double r1 = x_of_uv(u, v) - x;
-         const double r2 = y_of_uv(u, v) - y;
-         const double j11 = dx_du(u, v);
-         const double j12 = dx_dv(u, v);
-         const double j21 = dy_du(u, v);
-         const double j22 = dy_dv(u, v);
-         const double det = j11 * j22 - j12 * j21;
+         const real_t r1 = x_of_uv(u, v) - x;
+         const real_t r2 = y_of_uv(u, v) - y;
+         const real_t j11 = dx_du(u, v);
+         const real_t j12 = dx_dv(u, v);
+         const real_t j21 = dy_du(u, v);
+         const real_t j22 = dy_dv(u, v);
+         const real_t det = j11 * j22 - j12 * j21;
          if (std::abs(det) < 1e-12) { break; }
-         const double du = (-r1 * j22 + r2 * j12) / det;
-         const double dv = (-j11 * r2 + j21 * r1) / det;
-         u = std::max(0.0, std::min(1.0, u + du));
-         v = std::max(0.0, std::min(1.0, v + dv));
+         const real_t du = (-r1 * j22 + r2 * j12) / det;
+         const real_t dv = (-j11 * r2 + j21 * r1) / det;
+         u = std::max(real_t(0.0), std::min(real_t(1.0), u + du));
+         v = std::max(real_t(0.0), std::min(real_t(1.0), v + dv));
          if (std::max(std::abs(du), std::abs(dv)) < 1e-12) { break; }
       }
       dist = z - z_of_uv(u, v);
    }
 
-   void xyz_of_uv(double u, double v, double dist,
-                  double &x, double &y, double &z) const override
+   void xyz_of_uv(real_t u, real_t v, real_t dist,
+                  real_t &x, real_t &y, real_t &z) const override
    {
       x = x_of_uv(u, v);
       y = y_of_uv(u, v);
       z = z_of_uv(u, v) + dist;
    }
 
-   double dx_du(double u, double v) const override
+   real_t dx_du(real_t u, real_t v) const override
    { return 1.0 + 0.5 * a * s * M_PI * cos(0.5 * M_PI * u) * sin(c * M_PI * v) + b * v; }
-   double dy_du(double u, double v) const override
+   real_t dy_du(real_t u, real_t v) const override
    { return a * s * c * M_PI * cos(c * M_PI * u) * sin(0.5 * M_PI * v) + b * v; }
-   double dz_du(double u, double v) const override
+   real_t dz_du(real_t u, real_t v) const override
    { return a * c * M_PI * cos(c * M_PI * u) * sin(c * M_PI * v) + b * v; }
-   double dx_dv(double u, double v) const override
+   real_t dx_dv(real_t u, real_t v) const override
    { return a * s * c * M_PI * sin(0.5 * M_PI * u) * cos(c * M_PI * v) + b * u; }
-   double dy_dv(double u, double v) const override
+   real_t dy_dv(real_t u, real_t v) const override
    { return 1.0 + 0.5 * a * s * M_PI * sin(c * M_PI * u) * cos(0.5 * M_PI * v) + b * u; }
-   double dz_dv(double u, double v) const override
+   real_t dz_dv(real_t u, real_t v) const override
    { return a * c * M_PI * sin(c * M_PI * u) * cos(c * M_PI * v) + b * u; }
 
-   double dx_dudu(double u, double v) const override
+   real_t dx_dudu(real_t u, real_t v) const override
    { return -0.25 * a * s * M_PI * M_PI * sin(0.5 * M_PI * u) * sin(c * M_PI * v); }
-   double dy_dudu(double u, double v) const override
+   real_t dy_dudu(real_t u, real_t v) const override
    { return -a * s * c * c * M_PI * M_PI * sin(c * M_PI * u) * sin(0.5 * M_PI * v); }
-   double dz_dudu(double u, double v) const override
+   real_t dz_dudu(real_t u, real_t v) const override
    { return -a * c * c * M_PI * M_PI * sin(c * M_PI * u) * sin(c * M_PI * v); }
-   double dx_dudv(double u, double v) const override
+   real_t dx_dudv(real_t u, real_t v) const override
    { return 0.5 * a * s * c * M_PI * M_PI * cos(0.5 * M_PI * u) * cos(c * M_PI * v) + b; }
-   double dy_dudv(double u, double v) const override
+   real_t dy_dudv(real_t u, real_t v) const override
    { return 0.5 * a * s * c * M_PI * M_PI * cos(c * M_PI * u) * cos(0.5 * M_PI * v) + b; }
-   double dz_dudv(double u, double v) const override
+   real_t dz_dudv(real_t u, real_t v) const override
    { return a * c * c * M_PI * M_PI * cos(c * M_PI * u) * cos(c * M_PI * v) + b; }
-   double dx_dvdv(double u, double v) const override
+   real_t dx_dvdv(real_t u, real_t v) const override
    { return -a * s * c * c * M_PI * M_PI * sin(0.5 * M_PI * u) * sin(c * M_PI * v); }
-   double dy_dvdv(double u, double v) const override
+   real_t dy_dvdv(real_t u, real_t v) const override
    { return -0.25 * a * s * M_PI * M_PI * sin(c * M_PI * u) * sin(0.5 * M_PI * v); }
-   double dz_dvdv(double u, double v) const override
+   real_t dz_dvdv(real_t u, real_t v) const override
    { return -a * c * c * M_PI * M_PI * sin(c * M_PI * u) * sin(c * M_PI * v); }
 
 private:
-   double x_of_uv(double u, double v) const
+   real_t x_of_uv(real_t u, real_t v) const
    { return u + a * s * sin(0.5 * M_PI * u) * sin(c * M_PI * v) + b * u * v; }
-   double y_of_uv(double u, double v) const
+   real_t y_of_uv(real_t u, real_t v) const
    { return v + a * s * sin(c * M_PI * u) * sin(0.5 * M_PI * v) + b * u * v; }
-   double z_of_uv(double u, double v) const
+   real_t z_of_uv(real_t u, real_t v) const
    { return 1.0 + a * sin(c * M_PI * u) * sin(c * M_PI * v) + b * u * v; }
 };
