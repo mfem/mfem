@@ -1263,7 +1263,7 @@ public:
 
       AddPhysicalNames(mesh);
       mesh.RemoveUnusedVertices();
-      mesh.FinalizeTopology();
+      mesh.FinalizeLoadedTopology(true);
 
       // Now that the mesh topology has been fully created, set the high-order
       // nodal information (if needed). For periodic meshes, we need to set the

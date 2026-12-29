@@ -1420,6 +1420,9 @@ protected:
    int PrintBoundary(std::ostream *out) const;
    /// Load the "boundary" section of the mesh file.
    void LoadBoundary(std::istream &input);
+   /// Abort if a boundary element from LoadBoundary() is not a face of any leaf
+   /// element. Call it before the mesh is modified.
+   void CheckLoadedBoundary() const;
 
    /// Print the "coordinates" section of the mesh file.
    void PrintCoordinates(std::ostream &out) const;

@@ -100,6 +100,11 @@ Meshing improvements
   orientations are now exchanged on all 3D non-conforming meshes, so, as for
   conforming meshes, ExchangeFaceNbrData must be called on all ranks.
 
+- Boundary elements that are not a face of any element are now an error that
+  names the element. In 2D and in non-conforming meshes, they were accepted. A
+  class derived from Mesh can remove them from a conforming mesh after
+  Mesh::Loader, where they have the face index -1 also in 3D.
+
 - Quadrilateral faces of 3D meshes are now identified by all four of their
   vertices, also in STable3D. Faces that shared the three smallest vertices, for
   example where vertices are duplicated to model a crack, were merged into one

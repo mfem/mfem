@@ -591,6 +591,164 @@ TEST_CASE("Mesh::Swap preserves named attribute sets", "[Mesh]")
    REQUIRE(b_bdr_result == a_bdr_attrs);
 }
 
+// A mesh that keeps the boundary elements that are not faces until they are
+// removed.
+struct UnfinalizedMesh : public Mesh
+{
+   UnfinalizedMesh(std::istream &input) { Loader(input); }
+
+   void RemoveBdrElementsNotFaces()
+   {
+      int num_valid = 0;
+      for (int i = 0; i < NumOfBdrElements; i++)
+      {
+         if (be_to_face[i] < 0) { FreeElement(boundary[i]); }
+         else { boundary[num_valid++] = boundary[i]; }
+      }
+      NumOfBdrElements = num_valid;
+      boundary.SetSize(num_valid);
+      FinalizeTopology();
+   }
+};
+
+TEST_CASE("Boundary elements that are not faces", "[Mesh]")
+{
+   const auto type = GENERATE(Element::TRIANGLE, Element::TETRAHEDRON,
+                              Element::HEXAHEDRON);
+   const int order = GENERATE(1, 2);
+   CAPTURE(type, order);
+
+   // The vertices of the 3D mesh are x+3*y+9*z.
+   Mesh mesh = (type == Element::TRIANGLE) ? Mesh::MakeCartesian2D(2, 2, type)
+               : Mesh::MakeCartesian3D(2, 2, 2, type);
+   const int num_valid = mesh.GetNBE();
+   const real_t x[3] = {3.0, 0.0, 0.0};
+   const int unused = mesh.AddVertex(x); // removed by RemoveUnusedVertices
+   mesh.SetCurvature(order);
+   mesh.SetNode(unused, x); // SetCurvature sets only the nodes of the elements
+   std::string error("(attribute 7, vertices ");
+   if (type == Element::TRIANGLE)
+   {
+      mesh.AddBdrSegment(0, 8, 7);
+      error += "0 8";
+   }
+   if (type == Element::TETRAHEDRON)
+   {
+      // Only (0,13) is an edge of the mesh. Finalize(true) must not rotate it.
+      mesh.AddBdrTriangle(0, 8, 13, 7);
+      error += "0 8 13";
+   }
+   if (type == Element::HEXAHEDRON)
+   {
+      // The three smallest vertices are those of the face (0,1,10,9).
+      mesh.AddBdrQuad(0, 1, 26, 9, 7);
+      mesh.AddBdrTriangle(0, 1, 9);
+      error += "0 1 26 9";
+   }
+   error += ") is not a face of any element";
+   std::stringstream stream;
+   mesh.Print(stream);
+
+   UnfinalizedMesh loaded(stream);
+   REQUIRE(loaded.GetNBE() > num_valid);
+   for (int i = 0; i < loaded.GetNBE(); i++)
+   {
+      const int face = (i < num_valid) ? mesh.GetBdrElementFaceIndex(i) : -1;
+      REQUIRE(loaded.GetBdrElementFaceIndex(i) == face);
+   }
+
+#ifdef MFEM_USE_EXCEPTIONS
+   const auto message = Catch::Matchers::Contains(error);
+   REQUIRE_THROWS_WITH(loaded.Finalize(GENERATE(false, true)), message);
+   if (mesh.Dimension() == 3)
+   {
+      REQUIRE_THROWS_WITH(loaded.FinalizeTopology(), message);
+      REQUIRE_THROWS_WITH(mesh.RemoveUnusedVertices(), message);
+   }
+#endif
+   if (mesh.Dimension() == 2) { loaded.FinalizeTopology(); }
+
+   loaded.RemoveBdrElementsNotFaces();
+   loaded.Finalize();
+   REQUIRE(loaded.GetNBE() == num_valid);
+   REQUIRE(loaded.CheckBdrElementOrientation(false) == 0);
+}
+
+TEST_CASE("Boundary triangle added after FinalizeTopology", "[Mesh]")
+{
+   Mesh mesh = Mesh::MakeCartesian3D(1, 1, 1, Element::TETRAHEDRON);
+   int face = 0;
+   while (!mesh.FaceIsInterior(face)) { face++; }
+   Array<int> v;
+   mesh.GetFaceVertices(face, v);
+   const int be = mesh.AddBdrTriangle(v);
+   mesh.Finalize(true);
+   REQUIRE(mesh.FaceIsInterior(mesh.GetBdrElementFaceIndex(be)));
+}
+
+TEST_CASE("Gmsh boundary elements that are not faces", "[Mesh]")
+{
+   // The triangle (1,2,5) comes before the only boundary element that is a
+   // face.
+   std::stringstream stream("$MeshFormat\n2.2 0 8\n$EndMeshFormat\n"
+                            "$Nodes\n5\n"
+                            "1 0 0 0\n2 1 0 0\n3 0 1 0\n4 0 0 1\n5 1 1 1\n"
+                            "$EndNodes\n"
+                            "$Elements\n3\n"
+                            "1 2 2 7 7 1 2 5\n"
+                            "2 2 2 8 8 1 3 2\n"
+                            "3 4 2 1 1 1 2 3 4\n"
+                            "$EndElements\n");
+   UnfinalizedMesh mesh(stream);
+   REQUIRE(mesh.GetNBE() == 2);
+   REQUIRE(mesh.GetBdrElementFaceIndex(0) == -1);
+   REQUIRE(mesh.GetBdrElementFaceIndex(1) >= 0);
+
+   mesh.RemoveBdrElementsNotFaces();
+   mesh.Finalize();
+   REQUIRE(mesh.GetNBE() == 1);
+   REQUIRE(mesh.GetBdrAttribute(0) == 8);
+}
+
+#ifdef MFEM_USE_EXCEPTIONS
+
+TEST_CASE("Nonconforming boundary elements that are not faces", "[NCMesh]")
+{
+   const int dim = GENERATE(2, 3);
+   const bool nurbs = GENERATE(false, true);
+   CAPTURE(dim, nurbs);
+   std::stringstream valid;
+   if (nurbs)
+   {
+      valid << std::ifstream(dim == 2 ? "../../data/nc3-nurbs.mesh"
+                             : "../../data/nc-nurbs3d.mesh").rdbuf();
+   }
+   else
+   {
+      Mesh mesh = (dim == 2)
+                  ? Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL)
+                  : Mesh::MakeCartesian3D(2, 2, 2, Element::HEXAHEDRON);
+      mesh.EnsureNCMesh();
+      mesh.Print(valid);
+   }
+
+   // Replace the last vertex of the first boundary element.
+   std::string file = valid.str();
+   const size_t begin = file.find('\n', file.find("boundary\n") + 9) + 1;
+   const size_t end = file.find('\n', begin);
+   const std::string attribute =
+      file.substr(begin, file.find(' ', begin) - begin);
+   const size_t vertex = file.rfind(' ', end) + 1;
+   file.replace(vertex, end - vertex, "999");
+   std::stringstream stream(file);
+   REQUIRE_THROWS_WITH(Mesh(stream),
+                       Catch::Matchers::Contains("(attribute " + attribute) &&
+                       Catch::Matchers::Contains(dim == 2 ? "vertices 0 999)"
+                                                 : " 999)"));
+}
+
+#endif // MFEM_USE_EXCEPTIONS
+
 // A mesh of 2x2x2 hexahedra with a crack at z = 0.5, where only the vertex at
 // the center is duplicated. The faces on the two sides of the crack share three
 // vertices. The vertices of the mesh without the crack are x+3*y+9*z.

@@ -1856,13 +1856,7 @@ void ParMesh::MarkTetMeshForRefinement(const DSTable &v_to_v)
       }
    }
 
-   for (int i = 0; i < NumOfBdrElements; i++)
-   {
-      if (boundary[i]->GetType() == Element::TRIANGLE)
-      {
-         boundary[i]->MarkEdge(v_to_v, order);
-      }
-   }
+   MarkBdrTrianglesForRefinement(v_to_v, order);
 
    for (int i = 0; i < shared_trias.Size(); i++)
    {

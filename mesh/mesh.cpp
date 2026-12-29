@@ -3180,10 +3180,22 @@ void Mesh::MarkTetMeshForRefinement(const DSTable &v_to_v)
          elements[i]->MarkEdge(v_to_v, order);
       }
    }
+   MarkBdrTrianglesForRefinement(v_to_v, order);
+}
+
+void Mesh::MarkBdrTrianglesForRefinement(const DSTable &v_to_v,
+                                         const int *order)
+{
    for (int i = 0; i < NumOfBdrElements; i++)
    {
       if (boundary[i]->GetType() == Element::TRIANGLE)
       {
+         const int *v = boundary[i]->GetVertices();
+         if (v_to_v(v[0], v[1]) < 0 || v_to_v(v[1], v[2]) < 0 ||
+             v_to_v(v[2], v[0]) < 0)
+         {
+            AbortBdrElementNotFace(i);
+         }
          boundary[i]->MarkEdge(v_to_v, order);
       }
    }
@@ -3662,6 +3674,13 @@ void Mesh::FinalizeMesh(int refine, bool fix_orientation)
 
 void Mesh::FinalizeTopology(bool generate_bdr)
 {
+   FinalizeLoadedTopology(generate_bdr);
+   // in 2D, only Finalize() reports boundary elements that are not faces
+   if (Dim == 3) { CheckBdrElementFaces(); }
+}
+
+void Mesh::FinalizeLoadedTopology(bool generate_bdr)
+{
    // Requirements: the following should be defined:
    //   1) Dim
    //   2) NumOfElements, elements
@@ -3702,7 +3721,7 @@ void Mesh::FinalizeTopology(bool generate_bdr)
    // generate the faces
    if (Dim > 2)
    {
-      GetElementToFaceTable();
+      GetElementToFaceTable(0, /* check_bdr: */ false);
       GenerateFaces();
       if (!HasBoundaryElements() && generate_bdr)
       {
@@ -5194,6 +5213,7 @@ void Mesh::Loader(std::istream &input, int generate_edges,
       {
          ncmesh = new NCMesh(input, mfem_nc_version, curved, is_nc);
       }
+      ncmesh->CheckLoadedBoundary();
       InitFromNCMesh(*ncmesh);
 
       if (!is_nc)
@@ -5315,7 +5335,7 @@ void Mesh::Loader(std::istream &input, int generate_edges,
       // don't generate any boundary elements, especially in parallel
       bool generate_bdr = false;
 
-      FinalizeTopology(generate_bdr);
+      FinalizeLoadedTopology(generate_bdr);
    }
 
    if (curved && read_gf)
@@ -7115,6 +7135,7 @@ void Mesh::LoadNonconformingPatchTopo(std::istream &input,
    int is_nc = 1;
 
    ncmesh = new NCMesh(input, 10, curved, is_nc);
+   ncmesh->CheckLoadedBoundary();
 
    InitFromNCMesh(*ncmesh);
 
@@ -7845,6 +7866,7 @@ int Mesh::CheckBdrElementOrientation(bool fix_it)
          NumOfEdges = GetElementToEdgeTable(*el_to_edge);
          GenerateFaces(); // 'Faces' in 2D refers to the edges
       }
+      CheckBdrElementFaces();
       for (int i = 0; i < NumOfBdrElements; i++)
       {
          if (faces_info[be_to_face[i]].Elem2No < 0) // boundary face
@@ -7865,6 +7887,7 @@ int Mesh::CheckBdrElementOrientation(bool fix_it)
 
    if (Dim == 3)
    {
+      CheckBdrElementFaces();
       for (int i = 0; i < NumOfBdrElements; i++)
       {
          const int fi = be_to_face[i];
@@ -9015,7 +9038,6 @@ STable3D *Mesh::GetFacesTable()
          }
          case Element::HEXAHEDRON:
          {
-            // find the face by the vertices with the smallest 3 numbers
             // z = 0, y = 0, x = 1, y = 1, x = 0, z = 1
             for (int j = 0; j < 6; j++)
             {
@@ -9031,7 +9053,7 @@ STable3D *Mesh::GetFacesTable()
    return faces_tbl;
 }
 
-STable3D *Mesh::GetElementToFaceTable(int ret_ftbl)
+STable3D *Mesh::GetElementToFaceTable(int ret_ftbl, bool check_bdr)
 {
    Array<int> v;
    STable3D *faces_tbl;
@@ -9091,7 +9113,6 @@ STable3D *Mesh::GetElementToFaceTable(int ret_ftbl)
          }
          case Element::HEXAHEDRON:
          {
-            // find the face by the vertices with the smallest 3 numbers
             // z = 0, y = 0, x = 1, y = 1, x = 0, z = 1
             for (int j = 0; j < 6; j++)
             {
@@ -9116,18 +9137,19 @@ STable3D *Mesh::GetElementToFaceTable(int ret_ftbl)
       {
          case Element::TRIANGLE:
          {
-            be_to_face[i] = (*faces_tbl)(v[0], v[1], v[2]);
+            be_to_face[i] = faces_tbl->Index(v[0], v[1], v[2]);
             break;
          }
          case Element::QUADRILATERAL:
          {
-            be_to_face[i] = (*faces_tbl)(v[0], v[1], v[2], v[3]);
+            be_to_face[i] = faces_tbl->Index(v[0], v[1], v[2], v[3]);
             break;
          }
          default:
             MFEM_ABORT("Unexpected type of boundary Element.");
       }
    }
+   if (check_bdr) { CheckBdrElementFaces(); }
 
    if (ret_ftbl)
    {
@@ -9135,6 +9157,26 @@ STable3D *Mesh::GetElementToFaceTable(int ret_ftbl)
    }
    delete faces_tbl;
    return NULL;
+}
+
+void Mesh::CheckBdrElementFaces() const
+{
+   for (int i = 0; i < NumOfBdrElements; i++)
+   {
+      if (be_to_face[i] < 0) { AbortBdrElementNotFace(i); }
+   }
+}
+
+void Mesh::AbortBdrElementNotFace(int i) const
+{
+   std::ostringstream verts;
+   for (int j = 0; j < boundary[i]->GetNVertices(); j++)
+   {
+      verts << ' ' << boundary[i]->GetVertices()[j];
+   }
+   MFEM_ABORT("Boundary element " << i << " (attribute "
+              << boundary[i]->GetAttribute() << ", vertices" << verts.str()
+              << ") is not a face of any element.");
 }
 
 // shift cyclically 3 integers so that the smallest is first
@@ -14248,8 +14290,9 @@ void Mesh::RemoveUnusedVertices()
    }
    if (Dim > 2)
    {
-      // generate el_to_face, be_to_face
-      GetElementToFaceTable();
+      // generate el_to_face, be_to_face; the mesh readers call this method
+      // before the faces are generated, and Finalize() checks be_to_face
+      GetElementToFaceTable(0, /* check_bdr: */ faces.Size() > 0);
    }
    // Update faces and faces_info
    GenerateFaces();

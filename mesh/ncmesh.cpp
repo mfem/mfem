@@ -6374,6 +6374,24 @@ void NCMesh::LoadBoundary(std::istream &input)
    }
 }
 
+void NCMesh::CheckLoadedBoundary() const
+{
+   for (const Face &face : faces)
+   {
+      if (!face.Unused()) { continue; }
+
+      std::ostringstream verts;
+      int last = -1; // skip the repeated vertices of points and segments
+      for (int v : {face.p1, face.p2, face.p3, Face::FreeSlot(face.elem[0])})
+      {
+         if (v > last) { verts << ' ' << v; last = v; }
+      }
+      MFEM_ABORT("Boundary element (attribute " << face.attribute
+                 << ", vertices" << verts.str()
+                 << ") is not a face of any element.");
+   }
+}
+
 void NCMesh::PrintCoordinates(std::ostream &os) const
 {
    int nv = coordinates.Size()/3;
