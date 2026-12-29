@@ -108,6 +108,47 @@ TEST_CASE("Named Attribute Sets in Mesh",
    REQUIRE(bdr_attr_sets.attr_sets == ncmesh_copy.bdr_attribute_sets.attr_sets);
 }
 
+TEST_CASE("Deleted NC named sets stay deleted after refinement", "[NCMesh]")
+{
+   Mesh source = CreateNCMesh();
+   source.attribute_sets.CreateAttributeSet("TemporaryDomain");
+   source.attribute_sets.AddToAttributeSet("TemporaryDomain", 1);
+   source.bdr_attribute_sets.CreateAttributeSet("TemporaryBoundary");
+   source.bdr_attribute_sets.AddToAttributeSet("TemporaryBoundary", 1);
+
+   std::ostringstream output;
+   source.Print(output);
+   std::istringstream input(output.str());
+   Mesh loaded(input);
+   loaded.attribute_sets.DeleteAttributeSet("TemporaryDomain");
+   loaded.bdr_attribute_sets.DeleteAttributeSet("TemporaryBoundary");
+
+   Array<int> refinements(1);
+   refinements[0] = 0;
+   loaded.GeneralRefinement(refinements);
+
+   REQUIRE_FALSE(loaded.attribute_sets.SetsExist());
+   REQUIRE_FALSE(loaded.bdr_attribute_sets.SetsExist());
+   std::ostringstream refined_output;
+   loaded.Print(refined_output);
+   REQUIRE(refined_output.str().find("MFEM NC mesh v1.0") == 0);
+}
+
+TEST_CASE("NC submesh prints its named sets", "[NCMesh][SubMesh]")
+{
+   Mesh parent = CreateNCMesh();
+   Array<int> selected(1);
+   selected[0] = 1;
+   SubMesh submesh = SubMesh::CreateFromDomain(parent, selected);
+   submesh.attribute_sets.CreateAttributeSet("Subdomain");
+   submesh.attribute_sets.AddToAttributeSet("Subdomain", 1);
+
+   std::ostringstream output;
+   submesh.Print(output);
+   REQUIRE(output.str().find("MFEM NC mesh v1.2") == 0);
+   REQUIRE(output.str().find("Subdomain") != std::string::npos);
+}
+
 #ifdef MFEM_USE_MPI
 
 TEST_CASE("Named Attribute Sets in ParMesh",
@@ -150,6 +191,7 @@ TEST_CASE("Named Attribute Sets in ParMesh",
    REQUIRE(oss.str().find("\nattribute_sets\n") != std::string::npos);
    REQUIRE(oss.str().find("\nbdr_attribute_sets\n") !=
            std::string::npos);
+   REQUIRE(oss.str().find("\"Frame\"\n1\n") != std::string::npos);
 
    std::istringstream iss(oss.str());
    ParMesh pmesh_load(MPI_COMM_WORLD, iss);
@@ -260,6 +302,45 @@ TEST_CASE("NC named attribute sets survive file round trip", "[NCMesh]")
 }
 
 #ifdef MFEM_USE_MPI
+
+class DebugParMesh : public ParMesh
+{
+public:
+   using ParMesh::ParMesh;
+   const ParNCMesh &GetParNCMesh() const { return *pncmesh; }
+};
+
+TEST_CASE("Parallel NC debug mesh discards named sets", "[Parallel][ParNCMesh]")
+{
+   Mesh source = CreateNCMesh();
+   DebugParMesh parallel(MPI_COMM_WORLD, source);
+   parallel.attribute_sets.CreateAttributeSet("OutOfRange");
+   parallel.attribute_sets.AddToAttributeSet("OutOfRange", 9);
+
+   Mesh debug;
+   parallel.GetParNCMesh().GetDebugMesh(debug);
+   REQUIRE_FALSE(debug.attribute_sets.SetsExist());
+   REQUIRE_FALSE(debug.bdr_attribute_sets.SetsExist());
+   std::ostringstream output;
+   debug.Print(output);
+   REQUIRE(output.str().find("MFEM NC mesh v1.0") == 0);
+}
+
+TEST_CASE("Parallel NC submesh prints its named sets", "[Parallel][SubMesh]")
+{
+   Mesh source = CreateNCMesh();
+   ParMesh parallel(MPI_COMM_WORLD, source);
+   Array<int> selected(1);
+   selected[0] = 1;
+   ParSubMesh submesh = ParSubMesh::CreateFromDomain(parallel, selected);
+   submesh.attribute_sets.CreateAttributeSet("ParallelSubdomain");
+   submesh.attribute_sets.AddToAttributeSet("ParallelSubdomain", 1);
+   std::ostringstream submesh_output;
+   submesh.ParPrint(submesh_output);
+   REQUIRE(submesh_output.str().find("MFEM NC mesh v1.2") == 0);
+   REQUIRE(submesh_output.str().find("ParallelSubdomain") !=
+           std::string::npos);
+}
 
 TEST_CASE("Named Attribute Sets in ParNCMesh",
           "[Parallel]"

@@ -133,13 +133,6 @@ NCMesh::NCMesh(const Mesh *mesh)
    Iso = true;
    Legacy = false;
 
-   // Store pointers to named attribute sets
-   attribute_sets = &mesh->attribute_sets;
-   bdr_attribute_sets = &mesh->bdr_attribute_sets;
-
-   temp_attr_sets = NULL;
-   temp_bdr_attr_sets = NULL;
-
    // create the NCMesh::Element struct for each Mesh element
    for (int i = 0; i < mesh->GetNE(); i++)
    {
@@ -244,10 +237,6 @@ NCMesh::NCMesh(const NCMesh &other)
    , Iso(other.Iso)
    , Geoms(other.Geoms)
    , Legacy(other.Legacy)
-   , attribute_sets(other.attribute_sets)
-   , bdr_attribute_sets(other.bdr_attribute_sets)
-   , temp_attr_sets(NULL)
-   , temp_bdr_attr_sets(NULL)
    , nodes(other.nodes)
    , faces(other.faces)
    , using_scaling(other.using_scaling)
@@ -266,12 +255,12 @@ NCMesh::NCMesh(const NCMesh &other)
 {
    if (other.temp_attr_sets)
    {
-      temp_attr_sets = new ArraysByName<int>;
+      temp_attr_sets.reset(new ArraysByName<int>);
       *temp_attr_sets = *other.temp_attr_sets;
    }
    if (other.temp_bdr_attr_sets)
    {
-      temp_bdr_attr_sets = new ArraysByName<int>;
+      temp_bdr_attr_sets.reset(new ArraysByName<int>);
       *temp_bdr_attr_sets = *other.temp_bdr_attr_sets;
    }
 
@@ -301,9 +290,6 @@ void NCMesh::Update()
 
 NCMesh::~NCMesh()
 {
-   delete temp_attr_sets;
-   delete temp_bdr_attr_sets;
-
 #ifdef MFEM_DEBUG
    // sign off of all faces and nodes
    Array<int> elemFaces;
@@ -6397,11 +6383,12 @@ bool NCMesh::ZeroRootStates() const
 }
 
 void NCMesh::Print(std::ostream &os, const std::string &comments,
-                   bool nurbs) const
+                   bool nurbs, const AttributeSets *domain_sets,
+                   const AttributeSets *boundary_sets) const
 {
    const bool set_names =
-      (attribute_sets ? attribute_sets->SetsExist() : false) ||
-      (bdr_attribute_sets ? bdr_attribute_sets->SetsExist() : false);
+      (domain_sets && domain_sets->SetsExist()) ||
+      (boundary_sets && boundary_sets->SetsExist());
 
    if (nurbs)
    {
@@ -6457,9 +6444,9 @@ void NCMesh::Print(std::ostream &os, const std::string &comments,
    if (set_names)
    {
       os << "\nattribute_sets\n";
-      if (attribute_sets)
+      if (domain_sets)
       {
-         attribute_sets->Print(os);
+         domain_sets->Print(os);
       }
       else
       {
@@ -6479,9 +6466,9 @@ void NCMesh::Print(std::ostream &os, const std::string &comments,
    if (set_names)
    {
       os << "\nbdr_attribute_sets\n";
-      if (bdr_attribute_sets)
+      if (boundary_sets)
       {
-         bdr_attribute_sets->Print(os);
+         boundary_sets->Print(os);
       }
       else
       {
@@ -6583,8 +6570,6 @@ int NCMesh::CountTopLevelNodes() const
 
 NCMesh::NCMesh(std::istream &input, int version, int &curved, int &is_nc)
    : spaceDim(0), MyRank(0), Iso(true), Legacy(false),
-     attribute_sets(NULL), bdr_attribute_sets(NULL),
-     temp_attr_sets(NULL), temp_bdr_attr_sets(NULL),
      using_scaling(version == 11 || version == 13)
 {
    is_nc = 1;
@@ -6696,7 +6681,7 @@ NCMesh::NCMesh(std::istream &input, int version, int &curved, int &is_nc)
 
       MFEM_VERIFY(ident == "attribute_sets", "invalid mesh file");
 
-      temp_attr_sets = new ArraysByName<int>;
+      temp_attr_sets.reset(new ArraysByName<int>);
       temp_attr_sets->Load(input);
       temp_attr_sets->SortAll();
       temp_attr_sets->UniqueAll();
@@ -6719,7 +6704,7 @@ NCMesh::NCMesh(std::istream &input, int version, int &curved, int &is_nc)
       // load named boundary attribute sets
       MFEM_VERIFY(ident == "bdr_attribute_sets", "invalid mesh file");
 
-      temp_bdr_attr_sets = new ArraysByName<int>;
+      temp_bdr_attr_sets.reset(new ArraysByName<int>);
       temp_bdr_attr_sets->Load(input);
       temp_bdr_attr_sets->SortAll();
       temp_bdr_attr_sets->UniqueAll();

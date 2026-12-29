@@ -3643,6 +3643,10 @@ void ParNCMesh::GetDebugMesh(Mesh &debug_mesh) const
    }
 
    debug_mesh.InitFromNCMesh(*copy);
+   // Domain attributes now represent ranks. Existing named sets cannot be
+   // applied to this diagnostic mesh; also discard any old boundary sets.
+   debug_mesh.attribute_sets.attr_sets.DeleteAll();
+   debug_mesh.bdr_attribute_sets.attr_sets.DeleteAll();
    debug_mesh.SetAttributes();
    debug_mesh.ncmesh = copy;
 }

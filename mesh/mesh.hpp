@@ -634,9 +634,11 @@ protected:
    void Loader(std::istream &input, int generate_edges = 0,
                std::string parse_tag = "");
 
-   /** @brief If NURBS mesh, write NURBS format. If NCMesh, write mfem v1.1
-       format. If section_delimiter is empty, write mfem v1.0 format. Otherwise,
-       write mfem v1.2 format with the given section_delimiter at the end.
+   /** @brief Write a NURBS, nonconforming, or conforming MFEM mesh.
+       Nonconforming meshes use NC v1.0/v1.1, or v1.2/v1.3 with named sets
+       (the higher number in each pair includes refinement spacing).
+       Conforming meshes use v1.0 by default, v1.2 with a section delimiter,
+       or v1.3 with named sets. Older MFEM readers may not read these formats.
 
        If @a comments is non-empty, it will be printed after the first line of
        the file, and each line should begin with '#'. */
@@ -2546,8 +2548,9 @@ public:
    bool Conforming() const;
    bool Nonconforming() const { return !Conforming(); }
 
-   /** Designate this mesh for output as "NC mesh v1.1", meaning it is
-       nonconforming with nonuniform refinement spacings. */
+   /** Designate this mesh for output with nonuniform refinement spacings.
+       The format is NC mesh v1.1, or v1.3 when named sets are present.
+       Parallel NC mesh loading does not support the scaled v1.3 format. */
    void SetScaledNCMesh()
    {
       ncmesh->using_scaling = true;

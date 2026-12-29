@@ -4721,11 +4721,6 @@ Mesh::Mesh(const Mesh &mesh, bool copy_nodes)
 #endif
    {
       ncmesh = mesh.ncmesh ? new NCMesh(*mesh.ncmesh) : NULL;
-      if (ncmesh)
-      {
-         ncmesh->attribute_sets = &attribute_sets;
-         ncmesh->bdr_attribute_sets = &bdr_attribute_sets;
-      }
    }
 
    // Duplicate the Nodes, including the FiniteElementCollection and the
@@ -5204,9 +5199,18 @@ void Mesh::Loader(std::istream &input, int generate_edges,
          ncmesh = new NCMesh(input, mfem_nc_version, curved, is_nc);
       }
       InitFromNCMesh(*ncmesh);
-      // The sets loaded by NCMesh now belong to this Mesh.
-      ncmesh->attribute_sets = &attribute_sets;
-      ncmesh->bdr_attribute_sets = &bdr_attribute_sets;
+      // Consume the parsed sets once; later topology updates use the current
+      // collections in this Mesh rather than a snapshot of the input file.
+      if (ncmesh->temp_attr_sets)
+      {
+         attribute_sets.attr_sets = std::move(*ncmesh->temp_attr_sets);
+         ncmesh->temp_attr_sets.reset();
+      }
+      if (ncmesh->temp_bdr_attr_sets)
+      {
+         bdr_attribute_sets.attr_sets = std::move(*ncmesh->temp_bdr_attr_sets);
+         ncmesh->temp_bdr_attr_sets.reset();
+      }
 
       if (!is_nc)
       {
@@ -11427,6 +11431,8 @@ void Mesh::NonconformingRefinement(const Array<Refinement> &refinements,
    // create a second mesh containing the finest elements from 'ncmesh'
    Mesh* mesh2 = new Mesh(*ncmesh);
    ncmesh->OnMeshUpdated(mesh2);
+   attribute_sets.Copy(mesh2->attribute_sets);
+   bdr_attribute_sets.Copy(mesh2->bdr_attribute_sets);
 
    // now swap the meshes, the second mesh will become the old coarse mesh
    // and this mesh will be the new fine mesh
@@ -11498,6 +11504,8 @@ bool Mesh::NonconformingDerefinement(Array<real_t> &elem_error,
 
    Mesh* mesh2 = new Mesh(*ncmesh);
    ncmesh->OnMeshUpdated(mesh2);
+   attribute_sets.Copy(mesh2->attribute_sets);
+   bdr_attribute_sets.Copy(mesh2->bdr_attribute_sets);
 
    Swap(*mesh2, false);
    delete mesh2;
@@ -11573,31 +11581,6 @@ void Mesh::InitFromNCMesh(const NCMesh &ncmesh_)
    CheckBdrElementOrientation(false);
 #endif
 
-   if (ncmesh_.attribute_sets &&
-       ncmesh_.attribute_sets->SetsExist() &&
-       ncmesh_.attribute_sets != &attribute_sets)
-   {
-      // Copy named attribute sets if they exist
-      attribute_sets.attr_sets = ncmesh_.attribute_sets->attr_sets;
-   }
-   else if (ncmesh_.temp_attr_sets)
-   {
-      // Copy named attribute sets read from input file if present
-      attribute_sets.attr_sets = *ncmesh_.temp_attr_sets;
-   }
-   if (ncmesh_.bdr_attribute_sets &&
-       ncmesh_.bdr_attribute_sets->SetsExist() &&
-       ncmesh_.bdr_attribute_sets != &bdr_attribute_sets)
-   {
-      // Copy named boundary attribute sets if they exist
-      bdr_attribute_sets.attr_sets = ncmesh_.bdr_attribute_sets->attr_sets;
-   }
-   else if (ncmesh_.temp_bdr_attr_sets)
-   {
-      // Copy named boundary attribute sets read from input file if present
-      bdr_attribute_sets.attr_sets = *ncmesh_.temp_bdr_attr_sets;
-   }
-
    // NOTE: ncmesh->OnMeshUpdated() and GenerateNCFaceInfo() should be called
    // outside after this method.
 }
@@ -11660,17 +11643,6 @@ void Mesh::Swap(Mesh& other, bool non_geometry)
    {
       mfem::Swap(NURBSext, other.NURBSext);
       mfem::Swap(ncmesh, other.ncmesh);
-      if (ncmesh)
-      {
-         ncmesh->attribute_sets = &attribute_sets;
-         ncmesh->bdr_attribute_sets = &bdr_attribute_sets;
-      }
-      if (other.ncmesh)
-      {
-         other.ncmesh->attribute_sets = &other.attribute_sets;
-         other.ncmesh->bdr_attribute_sets = &other.bdr_attribute_sets;
-      }
-
       mfem::Swap(Nodes, other.Nodes);
       if (Nodes) { Nodes->FESpace()->UpdateMeshPointer(this); }
       if (other.Nodes) { other.Nodes->FESpace()->UpdateMeshPointer(&other); }
@@ -12594,7 +12566,8 @@ void Mesh::Printer(std::ostream &os, std::string section_delimiter,
       if (Nodes) { mfem::Swap(coords_save, ncmesh->coordinates); }
 
       // nonconforming mesh format
-      ncmesh->Print(os, comments);
+      ncmesh->Print(os, comments, false, &attribute_sets,
+                    &bdr_attribute_sets);
 
       if (Nodes)
       {
