@@ -17,7 +17,6 @@
 #include <cmath>
 #include <limits>
 #include <memory>
-#include <tuple>
 
 namespace mfem
 {
@@ -187,35 +186,33 @@ const DofToQuad &ElasticityIntegrator::SetUpAssemblyData(
 void ElasticityIntegrator::AssemblePA(const FiniteElementSpace &fes)
 {
    const auto &pa_maps = SetUpAssemblyData(fes);
-   use_tensor_pa = false;
    tensor_maps = nullptr;
    tensor_apply = nullptr;
-   d1d = 0;
-   q1d = 0;
    const FiniteElement &fe = *fespace->GetTypicalFE();
    // Tensor kernels require lexicographic element vectors. Unspecialized
    // D1D/Q1D pairs keep the generic maps and skip the aborting Fallback.
    if (pa_maps.mode == DofToQuad::LEXICOGRAPHIC_FULL &&
        dynamic_cast<const TensorBasisElement *>(&fe) != nullptr)
    {
-      tensor_maps = &fe.GetDofToQuad(*q_space_rule, DofToQuad::TENSOR);
-      d1d = tensor_maps->ndof;
-      q1d = tensor_maps->nqpt;
+      const auto &tensor = fe.GetDofToQuad(*q_space_rule, DofToQuad::TENSOR);
       const auto &table = ApplyPAKernels::GetDispatchTable();
-      const auto it = table.find(std::make_tuple(vdim, d1d, q1d));
+      const auto it = table.find({vdim, tensor.ndof, tensor.nqpt});
       if (it != table.end())
       {
-         use_tensor_pa = true;
+         tensor_maps = &tensor;
          tensor_apply = it->second;
       }
    }
-   if (!use_tensor_pa)
+   if (!tensor_apply)
    {
       VerifyTensorGradientLimits(fes, *q_space_rule);
       MFEM_VERIFY(2LL*vdim*vdim*q_space->GetSize() <=
                   std::numeric_limits<int>::max(),
                   "The generic elasticity PA workspace exceeds the maximum Vector size.");
-      q_vec = std::make_unique<QuadratureFunction>(*q_space, 2*vdim*vdim);
+      if (!q_vec)
+      {
+         q_vec = std::make_unique<QuadratureFunction>(*q_space, 2*vdim*vdim);
+      }
    }
    maps = &pa_maps;
 }
@@ -232,7 +229,7 @@ void ElasticityIntegrator::AddMultPA(const Vector &x, Vector &y) const
 {
    MFEM_VERIFY(maps,
                "Reassemble the elasticity parent for its current quadrature space.");
-   if (use_tensor_pa)
+   if (tensor_apply)
    {
       tensor_apply(fespace->GetNE(), *tensor_maps, pa_data, x, y);
       return;
@@ -285,9 +282,14 @@ void ElasticityComponentIntegrator::SetUpAssemblyData(
 
 void ElasticityComponentIntegrator::AssemblePA(const FiniteElementSpace &fes)
 {
+   const long previous_sequence = q_space_sequence;
    SetUpAssemblyData(fes);
    VerifyTensorGradientLimits(fes, *parent.q_space_rule);
-   q_vec = std::make_unique<QuadratureFunction>(*parent.q_space, 2*parent.vdim);
+   if (previous_sequence != parent.q_space_sequence)
+   {
+      q_vec = std::make_unique<QuadratureFunction>(*parent.q_space,
+                                                   2*parent.vdim);
+   }
    q_space_sequence = parent.q_space_sequence;
 }
 

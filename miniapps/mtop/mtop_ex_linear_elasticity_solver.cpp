@@ -157,11 +157,9 @@ int main(int argc, char *argv[])
       solver.AddBoundaryID(id);
    }
 
-   // Assemble explicitly so operator and preconditioner costs are measured
-   // separately from the first linear solve.
-   solver.Assemble();
-   MFEM_VERIFY(solver.GetPreconditioner()->Height() == fes.GetTrueVSize() &&
-               solver.GetPreconditioner()->Width() == fes.GetTrueVSize(),
+   const Solver *assembled_prec = solver.GetPreconditioner();
+   MFEM_VERIFY(assembled_prec->Height() == fes.GetTrueVSize() &&
+               assembled_prec->Width() == fes.GetTrueVSize(),
                "Preconditioner and high-order true-dof sizes differ.");
    double initial_assembly_time = solver.GetAssemblyTime();
    double initial_prec_time = solver.GetPrecAssemblyTime();

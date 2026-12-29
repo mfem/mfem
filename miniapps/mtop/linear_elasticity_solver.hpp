@@ -272,7 +272,8 @@ private:
    void VerifyBoundaryKeys() const;
 
    /// Build essential true dofs from homogeneous and component-wise data.
-   void BuildEssentialTrueDofs() const;
+   void BuildEssentialTrueDofs(const ParFiniteElementSpace &space,
+                               Array<int> &ess_tdofs) const;
 
    /// Build a boundary marker for one displacement component.
    void BuildComponentBoundaryMarker(int component, Array<int> &marker) const;
@@ -282,10 +283,6 @@ private:
 
    /// Build AMG on a fully assembled high-order auxiliary elasticity matrix.
    void BuildAMG() const;
-
-   /// Build essential true dofs on an auxiliary vector space.
-   void BuildAuxiliaryEssentialTrueDofs(ParFiniteElementSpace &space,
-                                        Array<int> &ess_tdofs) const;
 
    /// Build independent scalar LOR/AMG blocks for displacement components.
    void BuildLORDiagonalAMG() const;
@@ -347,7 +344,6 @@ private:
    mutable long lor_nodes_sequence_ = -1;
    mutable long lor_fespace_sequence_ = -1;
    mutable std::unique_ptr<ParFiniteElementSpace> amg_fespace_;
-   mutable std::unique_ptr<ParBilinearForm> amg_form_;
    mutable std::unique_ptr<HypreParMatrix> amg_matrix_;
    mutable std::unique_ptr<ElasticityIntegrator> lor_integrator_;
    mutable std::vector<std::unique_ptr<ParBilinearForm> > lor_forms_;

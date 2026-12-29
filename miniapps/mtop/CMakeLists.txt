@@ -12,26 +12,16 @@
 # Skip dFEM qfunction with floats
 if(MFEM_USE_MPI AND MFEM_USE_DOUBLE)
 
-	list(APPEND PAR_MTOP_SOURCES mtop_solvers.cpp)
-	list(APPEND PAR_MTOP_SOURCES linear_elasticity_solver.cpp)
-	list(APPEND PAR_MTOP_HEADERS mtop_solvers.hpp)
-	list(APPEND PAR_MTOP_HEADERS linear_elasticity_solver.hpp)
-
-	convert_filenames_to_full_paths(PAR_MTOP_SOURCES)
-	convert_filenames_to_full_paths(PAR_MTOP_HEADERS)
-
-	set(PAR_MTOP_COMMON_FILES
-		EXTRA_SOURCES ${PAR_MTOP_SOURCES}
-		EXTRA_HEADERS ${PAR_MTOP_HEADERS})
-
 	add_mfem_miniapp(mtop_test_iso_elasticity
 					 MAIN mtop_test_iso_elasticity.cpp
-					 ${PAR_MTOP_COMMON_FILES}
+					 EXTRA_SOURCES mtop_solvers.cpp
+					 EXTRA_HEADERS mtop_solvers.hpp
 					 LIBRARIES mfem)
 
 	add_mfem_miniapp(mtop_ex_linear_elasticity_solver
 					 MAIN mtop_ex_linear_elasticity_solver.cpp
-					 ${PAR_MTOP_COMMON_FILES}
+					 EXTRA_SOURCES linear_elasticity_solver.cpp
+					 EXTRA_HEADERS linear_elasticity_solver.hpp
 					 LIBRARIES mfem)
 
 	if (MFEM_ENABLE_TESTING)

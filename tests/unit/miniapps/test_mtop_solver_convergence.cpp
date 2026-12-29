@@ -50,6 +50,7 @@ TEST_CASE("Elasticity solver reports nonconvergence and can retry",
    exact.Randomize(107 + Mpi::WorldRank());
    exact.SetSubVector(solver.GetEssentialTrueDofs(), 0.0);
    solver.GetOperator()->Mult(exact, rhs);
+   solution = exact;
    const auto solve = [&]()
    {
       if (adjoint) { solver.MultTranspose(rhs, solution); }
@@ -89,6 +90,46 @@ TEST_CASE("Elasticity solver checks boundary keys collectively",
    solver.ClearBoundaryConditions();
    solver.AddDisplacementBC(1, 0, real_t(Mpi::WorldRank()));
    solver.Assemble();
+}
+
+TEST_CASE("Elasticity AMG preconditioners preserve mixed boundary constraints",
+          "[Parallel][ElasticitySolver]")
+{
+   ParMesh mesh = MakeSolverMesh();
+   H1_FECollection collection(2, 2);
+   ParFiniteElementSpace space(&mesh, &collection, 2, Ordering::byNODES);
+   VectorConstantCoefficient zero(Vector({0.0, 0.0}));
+   LinearElasticitySolver solver(space);
+   using Prec = LinearElasticitySolver::PreconditionerType;
+   const auto preconditioner = GENERATE(Prec::AMG, Prec::LORMonolithicAMG);
+   const auto ordering = GENERATE(Ordering::byNODES, Ordering::byVDIM);
+   CAPTURE(preconditioner, ordering);
+   solver.SetPreconditionerType(preconditioner);
+   solver.SetMonolithicLOROrdering(ordering);
+   solver.AddBoundaryID(1);
+   solver.AddDisplacementBC(2, zero);
+   solver.AddDisplacementBC(3, 1, 0.0);
+
+   Array<int> marker(mesh.bdr_attributes.Max()), expected, component_dofs;
+   marker = 0;
+   marker[0] = marker[1] = 1;
+   for (int component = 0; component < 2; ++component)
+   {
+      marker[2] = (component == 1);
+      space.GetEssentialTrueDofs(marker, component_dofs, component);
+      expected.Append(component_dofs);
+   }
+   expected.Sort();
+   CHECK(solver.GetEssentialTrueDofs() == expected);
+
+   Vector exact(space.GetTrueVSize()), rhs(exact.Size()), solution;
+   exact.Randomize(147 + Mpi::WorldRank());
+   exact.SetSubVector(expected, 0.0);
+   solver.GetOperator()->Mult(exact, rhs);
+   solver.MultTransposeAssembled(rhs, solution);
+   solution -= exact;
+   CHECK(InnerProduct(space.GetComm(), solution, solution) <
+         1e-16 * InnerProduct(space.GetComm(), exact, exact));
 }
 
 TEST_CASE("Elasticity solver propagates local load errors and can retry",
@@ -324,7 +365,20 @@ TEST_CASE("Cold elasticity solve preserves a prescribed rigid translation",
    LinearElasticitySolver solver(space);
    solver.SetLambda(modulus);
    solver.SetMu(modulus);
-   solver.AddDisplacementBC(1, translation);
+   VectorConstantCoefficient zero(Vector({0.0, 0.0}));
+   FunctionCoefficient height([](const Vector &point) { return point(1); });
+   SECTION("Vector displacement")
+   {
+      solver.AddDisplacementBC(1, translation);
+   }
+   SECTION("Scalar components override vector data only on their attribute")
+   {
+      solver.AddDisplacementBC(1, zero);
+      solver.AddDisplacementBC(1, 0, shift(0));
+      solver.AddDisplacementBC(1, 1, height);
+      solver.AddDisplacementBC(2, translation);
+      solver.AddDisplacementBC(2, 0, shift(0));
+   }
 
    Vector rhs(space.GetTrueVSize()), solution;
    rhs = 0.0;

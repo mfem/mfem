@@ -3941,8 +3941,7 @@ private:
 
    const DofToQuad *maps = nullptr;         ///< Not owned
    const DofToQuad *tensor_maps = nullptr;  ///< Not owned
-   int vdim = 0, ndofs = 0, d1d = 0, q1d = 0;
-   bool use_tensor_pa = false;
+   int vdim = 0, ndofs = 0;
    const FiniteElementSpace *fespace = nullptr;   ///< Not owned.
 
    std::unique_ptr<QuadratureSpace> q_space;

@@ -11,7 +11,7 @@
 
 #include "linear_elasticity_solver.hpp"
 
-#include <algorithm>
+#include <utility>
 
 namespace mfem
 {
@@ -535,43 +535,32 @@ void LinearElasticitySolver::VerifyBoundaryKeys() const
    VerifyMatchingKeys(fespace_, keys, "Elasticity boundary keys");
 }
 
-void LinearElasticitySolver::BuildEssentialTrueDofs() const
+void LinearElasticitySolver::BuildEssentialTrueDofs(
+   const ParFiniteElementSpace &space, Array<int> &ess_tdofs) const
 {
-   VerifyBoundaryKeys();
-   ParMesh &mesh = *fespace_.GetParMesh();
+   const ParMesh &mesh = *space.GetParMesh();
    Array<int> marker(mesh.bdr_attributes.Size() ?
                      mesh.bdr_attributes.Max() : 0);
-   marker = 0;
-   for (const int id : boundary_ids_)
+   auto mark = [&](int id)
    {
       MFEM_VERIFY(id <= marker.Size(), "Boundary id is not present in mesh.");
       marker[id - 1] = 1;
-   }
-   fespace_.GetEssentialTrueDofs(marker, ess_tdofs_);
+   };
+   marker = 0;
+   for (int id : boundary_ids_) { mark(id); }
+   for (const auto &entry : vector_displacement_bcs_) { mark(entry.first); }
+   space.GetEssentialTrueDofs(marker, ess_tdofs);
 
+   Array<int> component_tdofs;
    for (const auto &entry : displacement_bcs_)
    {
-      const int id = entry.first.first;
-      const int component = entry.first.second;
-      MFEM_VERIFY(id <= marker.Size(), "Boundary id is not present in mesh.");
       marker = 0;
-      marker[id - 1] = 1;
-      Array<int> component_tdofs;
-      fespace_.GetEssentialTrueDofs(marker, component_tdofs, component);
-      ess_tdofs_.Append(component_tdofs);
+      mark(entry.first.first);
+      space.GetEssentialTrueDofs(marker, component_tdofs, entry.first.second);
+      ess_tdofs.Append(component_tdofs);
    }
-   for (const auto &entry : vector_displacement_bcs_)
-   {
-      MFEM_VERIFY(entry.first <= marker.Size(),
-                  "Boundary id is not present in mesh.");
-      marker = 0;
-      marker[entry.first - 1] = 1;
-      Array<int> vector_tdofs;
-      fespace_.GetEssentialTrueDofs(marker, vector_tdofs);
-      ess_tdofs_.Append(vector_tdofs);
-   }
-   ess_tdofs_.Sort();
-   ess_tdofs_.Unique();
+   ess_tdofs.Sort();
+   ess_tdofs.Unique();
 }
 
 void LinearElasticitySolver::BuildComponentBoundaryMarker(
@@ -667,50 +656,28 @@ void LinearElasticitySolver::BuildLORDiagonalAMG() const
    preconditioner_ = std::move(block_prec);
 }
 
-void LinearElasticitySolver::BuildAuxiliaryEssentialTrueDofs(
-   ParFiniteElementSpace &space, Array<int> &ess_tdofs) const
-{
-   ParMesh &mesh = *space.GetParMesh();
-   Array<int> marker(mesh.bdr_attributes.Size() ?
-                     mesh.bdr_attributes.Max() : 0);
-   marker = 0;
-   for (const int id : boundary_ids_) { marker[id - 1] = 1; }
-   for (const auto &entry : vector_displacement_bcs_)
-   {
-      marker[entry.first - 1] = 1;
-   }
-   space.GetEssentialTrueDofs(marker, ess_tdofs);
-   for (const auto &entry : displacement_bcs_)
-   {
-      marker = 0;
-      marker[entry.first.first - 1] = 1;
-      Array<int> component_tdofs;
-      space.GetEssentialTrueDofs(marker, component_tdofs,
-                                 entry.first.second);
-      ess_tdofs.Append(component_tdofs);
-   }
-   ess_tdofs.Sort();
-   ess_tdofs.Unique();
-}
-
 void LinearElasticitySolver::BuildAMG() const
 {
-   amg_fespace_.reset(new ParFiniteElementSpace(
-                         fespace_.GetParMesh(), fespace_.FEColl(), fespace_.GetVDim(),
-                         monolithic_lor_ordering_));
-   Array<int> auxiliary_ess_tdofs;
-   BuildAuxiliaryEssentialTrueDofs(*amg_fespace_, auxiliary_ess_tdofs);
+   Array<int> reordered_ess_tdofs;
+   if (monolithic_lor_ordering_ != fespace_.GetOrdering())
+   {
+      amg_fespace_.reset(new ParFiniteElementSpace(
+                            fespace_.GetParMesh(), fespace_.FEColl(),
+                            fespace_.GetVDim(), monolithic_lor_ordering_));
+      BuildEssentialTrueDofs(*amg_fespace_, reordered_ess_tdofs);
+   }
+   ParFiniteElementSpace &space = amg_fespace_ ? *amg_fespace_ : fespace_;
 
-   amg_form_.reset(new ParBilinearForm(amg_fespace_.get()));
-   amg_form_->AddDomainIntegrator(new ElasticityIntegrator(*lambda_, *mu_));
-   AssembleLocalForm(*amg_form_);
-   amg_form_->Finalize();
-   amg_matrix_.reset(amg_form_->ParallelAssemble());
-   amg_matrix_->EliminateBC(auxiliary_ess_tdofs,
+   ParBilinearForm form(&space);
+   form.AddDomainIntegrator(new ElasticityIntegrator(*lambda_, *mu_));
+   AssembleLocalForm(form);
+   form.Finalize();
+   amg_matrix_.reset(form.ParallelAssemble());
+   amg_matrix_->EliminateBC(amg_fespace_ ? reordered_ess_tdofs : ess_tdofs_,
                             Operator::DiagonalPolicy::DIAG_ONE);
 
    std::unique_ptr<HypreBoomerAMG> amg(new HypreBoomerAMG(*amg_matrix_));
-   SetAuxiliaryAMGOptions(*amg, *amg_fespace_);
+   SetAuxiliaryAMGOptions(*amg, space);
    amg->SetPrintLevel(print_level_ > 1 ? 1 : 0);
    preconditioner_.reset(new ReorderedFixedPreconditioner(
                             std::move(amg), fespace_.GetVDim(), fespace_.GetOrdering(),
@@ -733,8 +700,11 @@ void LinearElasticitySolver::BuildLORMonolithicAMG() const
    }
    ParFiniteElementSpace &lor_space = lor_disc_->GetParFESpace();
 
-   Array<int> lor_ess_tdofs;
-   BuildAuxiliaryEssentialTrueDofs(*high_order_space, lor_ess_tdofs);
+   Array<int> reordered_ess_tdofs;
+   if (lor_ho_fespace_)
+   {
+      BuildEssentialTrueDofs(*lor_ho_fespace_, reordered_ess_tdofs);
+   }
 
    if (!lor_monolithic_form_)
    {
@@ -753,7 +723,8 @@ void LinearElasticitySolver::BuildLORMonolithicAMG() const
    lor_monolithic_form_->Finalize(0);
    lor_monolithic_matrix_.reset(lor_monolithic_form_->ParallelAssemble());
    lor_monolithic_matrix_->EliminateBC(
-      lor_ess_tdofs, Operator::DiagonalPolicy::DIAG_ONE);
+      lor_ho_fespace_ ? reordered_ess_tdofs : ess_tdofs_,
+      Operator::DiagonalPolicy::DIAG_ONE);
 
    std::unique_ptr<HypreBoomerAMG> amg(
       new HypreBoomerAMG(*lor_monolithic_matrix_));
@@ -787,7 +758,6 @@ void LinearElasticitySolver::ResetPreconditioner(bool discard_lor) const
    cg_.reset();
    preconditioner_.reset();
    amg_matrix_.reset();
-   amg_form_.reset();
    amg_fespace_.reset();
    lor_amg_blocks_.clear();
    lor_monolithic_matrix_.reset();
@@ -846,27 +816,21 @@ void LinearElasticitySolver::ProjectBoundaryValues(
       marker[entry.first - 1] = 1;
       solution.ProjectBdrCoefficient(*entry.second, marker);
    }
-   std::set<int> prescribed_attributes;
-   for (const auto &entry : displacement_bcs_)
+   if (displacement_bcs_.empty()) { return; }
+   Array<Coefficient *> values(fespace_.GetVDim());
+   auto entry = displacement_bcs_.begin();
+   while (entry != displacement_bcs_.end())
    {
-      prescribed_attributes.insert(entry.first.first);
-   }
-
-   for (const int id : prescribed_attributes)
-   {
+      const int id = entry->first.first;
+      values = nullptr;
+      do
+      {
+         values[entry->first.second] = entry->second.get();
+         ++entry;
+      }
+      while (entry != displacement_bcs_.end() && entry->first.first == id);
       marker = 0;
       marker[id - 1] = 1;
-      Array<Coefficient *> values(fespace_.GetVDim());
-      values = nullptr;
-      for (int component = 0; component < fespace_.GetVDim(); ++component)
-      {
-         const auto entry = displacement_bcs_.find(
-                               std::make_pair(id, component));
-         if (entry != displacement_bcs_.end())
-         {
-            values[component] = entry->second.get();
-         }
-      }
       solution.ProjectBdrCoefficient(values.GetData(), marker);
    }
 }
@@ -918,7 +882,8 @@ void LinearElasticitySolver::Assemble() const
 
    if (needs_assembly_)
    {
-      BuildEssentialTrueDofs();
+      VerifyBoundaryKeys();
+      BuildEssentialTrueDofs(fespace_, ess_tdofs_);
       ResetAssembly(global_updates[2] != 0);
 
       StopWatch assembly_timer;
@@ -951,8 +916,7 @@ void LinearElasticitySolver::Assemble() const
    cg_.reset(new CGSolver(fespace_.GetComm()));
    cg_->SetRelTol(rel_tol_);
    cg_->SetAbsTol(abs_tol_);
-   cg_->SetMaxIter(max_iter_ > 0 ? max_iter_ :
-                   std::max(200, 2*system_operator_->Height()));
+   cg_->SetMaxIter(max_iter_);
    cg_->SetPrintLevel(print_level_);
    cg_->SetOperator(*system_operator_);
    cg_->SetPreconditioner(*preconditioner_);
@@ -1000,7 +964,7 @@ void LinearElasticitySolver::SolveForward(const Vector &rhs,
 
    solution.SetSize(Height());
    solution.UseDevice(true);
-   if (!use_initial_guess) { solution = 0.0; }
+   if (!use_initial_guess && has_prescribed_displacement_) { solution = 0.0; }
    const bool use_constrained_guess =
       use_initial_guess || has_prescribed_displacement_;
    if (use_constrained_guess) { SetBoundaryValues(solution); }
