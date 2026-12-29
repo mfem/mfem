@@ -12,6 +12,7 @@
 #include "mfem.hpp"
 #include "fem/integ/bilininteg_elasticity_kernels.hpp"
 #include "unit_tests.hpp"
+#include <limits>
 
 using namespace mfem;
 
@@ -168,6 +169,19 @@ void AddElasticityAndMass(BilinearForm &form,
       form.AddDomainIntegrator(
          new ElasticityIntegrator(material, q_lambda, q_mu));
    }
+}
+
+TEST_CASE("Elasticity tensor PA kernel specializations",
+          "[ElasticityPA][Specializations]")
+{
+   ElasticityIntegrator::AddSpecialization<2, 2, 5>();
+   ElasticityIntegrator::AddSpecialization<3, 2, 5>();
+
+   const auto &table = ElasticityIntegrator::ApplyPAKernels::GetDispatchTable();
+   REQUIRE(table.at({2, 2, 5}) ==
+           (internal::ElasticityAddMultPATensor2D_<2, 5>));
+   REQUIRE(table.at({3, 2, 5}) ==
+           (internal::ElasticityAddMultPATensor3D_<2, 5>));
 }
 
 TEST_CASE("Elasticity PA action and diagonal",
@@ -531,6 +545,40 @@ TEST_CASE("Elasticity PA refinement with shared components",
    }
 }
 
+TEST_CASE("Elasticity PA material refresh", "[PartialAssembly][ElasticityPA][GPU]")
+{
+   const bool scaled = GENERATE(false, true);
+   CAPTURE(scaled);
+   Mesh mesh = Mesh::MakeCartesian2D(1, 1, Element::QUADRILATERAL);
+   H1_FECollection fec(1, 2);
+   FiniteElementSpace scalar_fes(&mesh, &fec), vector_fes(&mesh, &fec, 2);
+   const IntegrationRule &rule = IntRules.Get(Geometry::SQUARE, 3);
+   int lambda_samples = 0, mu_samples = 0;
+   real_t value = 1.0;
+   FunctionCoefficient lambda([&](const Vector &)
+   { ++lambda_samples; return 2.0; });
+   FunctionCoefficient mu([&](const Vector &) { ++mu_samples; return value; });
+   ElasticityIntegrator independent(lambda, mu), shared(mu, q_lambda, q_mu);
+   ElasticityIntegrator &parent = scaled ? shared : independent;
+   parent.SetIntRule(&rule);
+   parent.AssemblePA(vector_fes);
+   ElasticityComponentIntegrator block(parent, 0, 0);
+   Vector diagonal(vector_fes.GetVSize());
+
+   for (real_t next : {real_t(1), real_t(2),
+                       std::numeric_limits<real_t>::quiet_NaN(), real_t(3)})
+   {
+      value = next;
+      lambda_samples = mu_samples = 0;
+      block.AssemblePA(scalar_fes);
+      CHECK(lambda_samples == (scaled ? 0 : rule.GetNPoints()));
+      CHECK(mu_samples == rule.GetNPoints());
+      diagonal = 0.0;
+      parent.AssembleDiagonalPA(diagonal);
+      CHECK(diagonal.CheckFinite() == (std::isnan(value) ? diagonal.Size() : 0));
+   }
+}
+
 TEST_CASE("Elasticity PA in-place quadrature material updates",
           "[PartialAssembly][ElasticityPA][GPU]")
 {
@@ -764,7 +812,9 @@ TEST_CASE("Elasticity EA across gradient batches", "[ElasticityPA][GPU]")
    const int flags = GeometricFactors::JACOBIANS | GeometricFactors::DETERMINANTS;
    const auto *geom = mesh.GetGeometricFactors(ir, flags);
    Vector pa_data, matrices(expected.Size());
-   internal::ElasticitySetupPAData(dim, ir, lam, muv, *geom, pa_data);
+   internal::ElasticitySetupPAGeometry(dim, *geom, pa_data);
+   internal::ElasticityUpdatePAMaterial(dim, ir.GetNPoints(), qs.GetWeights(),
+                                        lam, muv, 1.0, 1.0, pa_data);
    const int scratchEntries = 2*maps.G.Size();
    matrices = -1.0;
    for (bool add : {false, true})
@@ -788,18 +838,15 @@ TEST_CASE("Elasticity EA across gradient batches", "[ElasticityPA][GPU]")
    }
 }
 
-// Element-local extents above 1024: numPoints on hexes (generic kernels for
-// an unspecialized Q1D) and nDofs^2 on tetrahedra (element assembly)
-TEST_CASE("Elasticity PA large extents", "[PartialAssembly][ElasticityPA][GPU]")
+void CheckElasticityLargeExtents(Element::Type type, int quadrature_order)
 {
-   const auto type = GENERATE(Element::HEXAHEDRON, Element::TETRAHEDRON);
    const bool hex = type == Element::HEXAHEDRON;
    Mesh mesh = Mesh::MakeCartesian3D(1, 1, 1, type, 1.2, 0.9, 1.1);
    H1_FECollection fec(hex ? 2 : 4, 3);
    FiniteElementSpace scalar_fes(&mesh, &fec, 1, Ordering::byNODES);
    FiniteElementSpace vector_fes(&mesh, &fec, 3, Ordering::byNODES);
    const IntegrationRule &ir =
-      IntRules.Get(mesh.GetTypicalElementGeometry(), hex ? 20 : 12);
+      IntRules.Get(mesh.GetTypicalElementGeometry(), quadrature_order);
    FunctionCoefficient material(MaterialFunction);
    ElasticityIntegrator parent(material, q_lambda, q_mu);
    parent.SetIntRule(&ir);
@@ -832,6 +879,50 @@ TEST_CASE("Elasticity PA large extents", "[PartialAssembly][ElasticityPA][GPU]")
    FillVector(x_scalar, 7);
    RequireBlockAction(block, full_form, x_scalar, vector_fes, 0, 1);
 }
+
+TEST_CASE("Elasticity PA large extents", "[PartialAssembly][ElasticityPA][GPU]")
+{
+   SECTION("Hexahedron with 8 cubed quadrature points")
+   {
+      CheckElasticityLargeExtents(Element::HEXAHEDRON, 14);
+   }
+   SECTION("Tetrahedron with more than 1024 element matrix entries per block")
+   {
+      CheckElasticityLargeExtents(Element::TETRAHEDRON, 12);
+   }
+}
+
+TEST_CASE("Elasticity PA oversized hexahedral quadrature on CPU",
+          "[PartialAssembly][ElasticityPA]")
+{
+   if (Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK)) { return; }
+   CheckElasticityLargeExtents(Element::HEXAHEDRON, 20);
+}
+
+#ifdef MFEM_USE_EXCEPTIONS
+TEST_CASE("Elasticity rejects oversized tensor quadrature on GPU",
+          "[PartialAssembly][ElasticityPA][GPU]")
+{
+   if (!Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK)) { return; }
+   const int dim = GENERATE(2, 3);
+   Mesh mesh = MakeMesh(dim);
+   H1_FECollection fec(2, dim);
+   FiniteElementSpace vector_fes(&mesh, &fec, dim), scalar_fes(&mesh, &fec);
+   const int order = dim == 2 ? 2*DeviceDofQuadLimits::Get().MAX_Q1D :
+                     GENERATE(16, 20);
+   const auto &rule = IntRules.Get(mesh.GetTypicalElementGeometry(), order);
+   CAPTURE(dim, order, rule.GetNPoints());
+   ConstantCoefficient material(1.0);
+   ElasticityIntegrator parent(material, q_lambda, q_mu);
+   parent.SetIntRule(&rule);
+   const auto limit = Catch::Matchers::Contains(
+                         "GPU tensor geometry supports at most");
+   REQUIRE_THROWS_WITH(parent.AssemblePA(vector_fes), limit);
+   ElasticityComponentIntegrator component(parent, 0, 1);
+   REQUIRE_THROWS_WITH(component.AssemblePA(scalar_fes), limit);
+   REQUIRE(mesh.GetNodes() == nullptr);
+}
+#endif
 
 TEST_CASE("Elasticity PA empty mesh",
           "[PartialAssembly][ElasticityPA][GPU]")

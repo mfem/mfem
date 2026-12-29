@@ -13,6 +13,8 @@
 #include "../qfunction.hpp"
 #include "bilininteg_elasticity_kernels.hpp"
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 #include <tuple>
 
@@ -48,124 +50,67 @@ void VerifyElasticityPASpace(const FiniteElementSpace &fes,
                "Elasticity PA requires scalar, VALUE-mapped finite elements.");
 }
 
-bool SameQuadrature(const QuadratureSpace &qs, const Mesh &mesh,
-                    const IntegrationRule &ir)
-{
-   if (qs.GetMesh() != &mesh ||
-       qs.GetSize() != mesh.GetNE()*ir.GetNPoints())
-   {
-      return false;
-   }
-   // An empty partition has no element whose rule can be queried.
-   if (mesh.GetNE() == 0) { return true; }
-   return &qs.GetIntRule(0) == &ir;
-}
-
-bool SameValues(const Vector &a, const Vector &b)
-{
-   if (a.Size() != b.Size()) { return false; }
-   Vector difference(a);
-   difference -= b;
-   return difference.Norml2() == 0.0;
-}
-
 } // namespace
 
-
-void ElasticityIntegrator::ProjectCoefficients(
-   CoefficientVector &lambda_out, CoefficientVector &mu_out) const
+void ElasticityIntegrator::EnsureSharedPAData(const FiniteElementSpace &fes)
 {
    MFEM_VERIFY(mu != nullptr, "The shear modulus coefficient is not set.");
-   if (lambda != nullptr)
-   {
-      lambda_out.Project(*lambda);
-      mu_out.Project(*mu);
-   }
-   else
-   {
-      CoefficientVector material(*mu, *q_space, CoefficientStorage::FULL);
-      auto scale = [&material](real_t factor, CoefficientVector &out)
-      {
-         QuadratureFunction &values = out.SetupQuadratureFunction(1);
-         values.Set(factor, material);
-         out.SyncMemory(values);
-      };
-      scale(q_lambda, lambda_out);
-      scale(q_mu, mu_out);
-   }
-}
-
-void ElasticityIntegrator::SetUpQuadratureSpaceAndCoefficients(
-   const FiniteElementSpace &fes)
-{
+   Mesh &mesh = *fes.GetMesh();
    if (IntRule == nullptr)
    {
-      const auto &T = *fes.GetMesh()->GetTypicalElementTransformation();
+      const auto &T = *mesh.GetTypicalElementTransformation();
       const int quad_order = 2 * T.OrderGrad(fes.GetTypicalFE());
       IntRule = &IntRules.Get(T.GetGeometryType(), quad_order);
    }
 
-   Mesh &mesh = *fes.GetMesh();
+   const int nq = IntRule->GetNPoints();
+   if (Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK) &&
+       Geometry::IsTensorProduct(mesh.GetTypicalElementGeometry()))
+   {
+      const auto &limits = DeviceDofQuadLimits::Get();
+      const int max_q1d = vdim == 3 ? limits.MAX_INTERP_1D : limits.MAX_Q1D;
+      const int max_points =
+         std::min(1024, max_q1d*max_q1d*(vdim == 3 ? max_q1d : 1));
+      MFEM_VERIFY(nq <= max_points,
+                  "Elasticity PA/EA GPU tensor geometry supports at most "
+                  << max_points << " quadrature points per element in " << vdim
+                  << "D; the integration rule has " << nq << '.');
+   }
+   const long long size = 1LL*mesh.GetNE()*nq;
+   MFEM_VERIFY(size <= std::numeric_limits<int>::max()/(vdim*vdim + 2),
+               "The size of the quadrature data exceeds the maximum Vector size.");
    // Component QuadratureFunctions keep a raw pointer to this space, so a
    // refresh replaces it only when the mesh, rule, or layout changes.
-   const bool reuse = q_space && SameQuadrature(*q_space, mesh, *IntRule);
-   if (!reuse)
+   if (!q_space || q_space->GetMesh() != &mesh || q_space_rule != IntRule ||
+       q_space->GetSize() != size)
    {
       q_vec.reset();
       lambda_quad.reset();
       mu_quad.reset();
       q_space = std::make_unique<QuadratureSpace>(mesh, *IntRule);
+      q_space_rule = IntRule;
       ++q_space_sequence;
+      pa_geom_sequence = -1;
       lambda_quad = std::make_unique<CoefficientVector>(
-                       *q_space, CoefficientStorage::FULL);
+                       *q_space, CoefficientStorage::CONSTANTS);
       mu_quad = std::make_unique<CoefficientVector>(
-                   *q_space, CoefficientStorage::FULL);
+                   *q_space, CoefficientStorage::CONSTANTS);
    }
 
-   ProjectCoefficients(*lambda_quad, *mu_quad);
-   pa_data.SetSize(0);
-}
-
-void ElasticityIntegrator::EnsureSharedPAData(const FiniteElementSpace &fes)
-{
-   Mesh &mesh = *fes.GetMesh();
-   const long seq = mesh.GetNodesSequence();
-   const bool same_space = q_space && IntRule != nullptr &&
-                           SameQuadrature(*q_space, mesh, *IntRule);
-   const long long expected =
-      same_space ? (vdim * vdim + 2LL)*mesh.GetNE()*IntRule->GetNPoints() : -1;
-   const bool geom_ok =
-      same_space && pa_geom_sequence == seq && pa_data.Size() == expected;
-
-   if (geom_ok)
+   if (pa_geom_sequence != mesh.GetNodesSequence())
    {
-      CoefficientVector lambda_next(*q_space, CoefficientStorage::FULL);
-      CoefficientVector mu_next(*q_space, CoefficientStorage::FULL);
-      ProjectCoefficients(lambda_next, mu_next);
-      // Same nodes and the same material: the other blocks share pa_data.
-      if (SameValues(lambda_snapshot, lambda_next) &&
-          SameValues(mu_snapshot, mu_next))
-      {
-         return;
-      }
-      ProjectCoefficients(*lambda_quad, *mu_quad);
-   }
-   else
-   {
-      SetUpQuadratureSpaceAndCoefficients(fes);
+      const int flags = GeometricFactors::JACOBIANS | GeometricFactors::DETERMINANTS;
+      const auto *geom = mesh.GetGeometricFactors(*IntRule, flags);
+      internal::ElasticitySetupPAGeometry(vdim, *geom, pa_data);
+      pa_geom_sequence = mesh.GetNodesSequence();
    }
 
-   const GeometricFactors *geom = mesh.GetGeometricFactors(
-                                     *IntRule,
-                                     GeometricFactors::JACOBIANS |
-                                     GeometricFactors::DETERMINANTS);
-   internal::ElasticitySetupPAData(vdim, *IntRule, *lambda_quad, *mu_quad,
-                                   *geom, pa_data);
-   lambda_snapshot.UseDevice(true);
-   mu_snapshot.UseDevice(true);
-   lambda_snapshot = *lambda_quad;
-   mu_snapshot = *mu_quad;
-   pa_geom_sequence = mesh.GetNodesSequence();
+   const bool separate_lambda = lambda && lambda != mu;
+   if (separate_lambda) { lambda_quad->Project(*lambda); }
+   mu_quad->Project(*mu);
+   internal::ElasticityUpdatePAMaterial(
+      vdim, nq, q_space->GetWeights(), separate_lambda ? *lambda_quad : *mu_quad,
+      *mu_quad, lambda ? 1.0 : q_lambda, lambda ? 1.0 : q_mu, pa_data);
 }
 
 void ElasticityIntegrator::SetUpAssemblyData(const FiniteElementSpace &fes)

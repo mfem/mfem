@@ -30,6 +30,7 @@ namespace mfem
 /// and applies the configured displacement data. MultTranspose() is the
 /// corresponding adjoint solve and uses homogeneous data on constrained dofs.
 /// Solve() assembles all configured volume and boundary loads internally.
+/// All solve methods report an MFEM error if CG does not converge.
 class LinearElasticitySolver : public Solver
 {
 public:
@@ -160,16 +161,16 @@ public:
    /// Change the preconditioner without invalidating the PA operator.
    ///
    /// Diagonal LOR/AMG requires Ordering::byNODES. Plain AMG and monolithic
-   /// LOR/AMG support either auxiliary ordering and enable rigid-body
-   /// near-nullspace vectors only for Ordering::byVDIM.
+   /// LOR/AMG support either auxiliary ordering; see SetMonolithicLOROrdering().
    /// Both LOR options require lambda and mu to be evaluable on the refined
    /// mesh. For materials sampled only on the high-order quadrature space,
    /// use Jacobi instead.
    void SetPreconditionerType(PreconditionerType type);
 
    /// Change the auxiliary ordering, rebuilding only the affected preconditioner.
-   /// Ordering::byVDIM enables BoomerAMG rigid-body near-nullspace vectors;
-   /// Ordering::byNODES uses generic systems AMG without rigid-body modes.
+   /// When hypre runs on the CPU, Ordering::byVDIM enables elasticity AMG with
+   /// rotational rigid-body modes. When hypre runs on the GPU, or when the
+   /// ordering is byNODES, systems AMG is used without explicit rotational modes.
    void SetMonolithicLOROrdering(Ordering::Type ordering);
 
    /// Return the CG relative tolerance.
@@ -192,7 +193,8 @@ public:
    Ordering::Type GetMonolithicLOROrdering() const
    { return monolithic_lor_ordering_; }
 
-   /// Return the last CG iteration count locally, or -1 before the first solve.
+   /// Return the last CG iteration count locally, including failed attempts,
+   /// or -1 before the first solve.
    int GetNumIterations() const { return last_num_iterations_; }
 
    /// Return seconds spent in PA and constrained-system assembly.
@@ -216,8 +218,8 @@ public:
    /// Apply MultTranspose() without performing the lazy assembly check.
    void MultTransposeAssembled(const Vector &rhs, Vector &solution) const;
 
-   /// Assemble configured loads and solve, reusing the previous state as a
-   /// warm start when available.
+   /// Assemble configured loads and solve using the last converged warm start.
+   /// If CG does not converge, @a solution and the cached state are unchanged.
    void Solve(ParGridFunction &solution) const;
 
    /// This solver always uses its internally assembled PA elasticity operator;
@@ -298,6 +300,9 @@ private:
    /// Apply the forward solve with optional reuse of @a solution as a guess.
    void SolveForward(const Vector &rhs, Vector &solution,
                      bool use_initial_guess) const;
+
+   void RunCG(Vector &solution, bool use_initial_guess,
+              const char *solve_name) const;
 
    /// Validate an attribute ID and vector coefficient dimension.
    void ValidateVectorCoefficient(int id,

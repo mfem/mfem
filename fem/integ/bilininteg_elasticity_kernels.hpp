@@ -37,6 +37,7 @@
 #include "../../linalg/dtensor.hpp"
 #include "../../linalg/vector.hpp"
 #include "../../linalg/tensor.hpp"
+#include "../bilininteg.hpp"
 #include "../quadinterpolator.hpp"
 #include "../coefficient.hpp"
 #include "../qfunction.hpp"
@@ -55,13 +56,17 @@ constexpr int ELASTICITY_BLOCKS = MFEM_HIP_BLOCKS;
 constexpr int ELASTICITY_BLOCKS = MFEM_CUDA_BLOCKS;
 #endif
 
-/// Precompute compact elasticity PA data at every element quadrature point.
+/// Fill the inverse Jacobians in the compact PA data.
 /// Layout: [invJ(0,0), ..., invJ(d-1,d-1), lambda*detJ*w,
 ///          mu*detJ*w], with quadrature point as the fastest index.
-void ElasticitySetupPAData(const int dim, const IntegrationRule &ir,
-                           const CoefficientVector &lambda,
-                           const CoefficientVector &mu,
-                           const GeometricFactors &geom, Vector &pa_data);
+void ElasticitySetupPAGeometry(int dim, const GeometricFactors &geom,
+                               Vector &pa_data);
+
+/// Overwrite only the two weighted material entries in the compact PA data.
+void ElasticityUpdatePAMaterial(int dim, int nq, const Vector &JxW,
+                                const CoefficientVector &lambda,
+                                const CoefficientVector &mu, real_t lambda_scale,
+                                real_t mu_scale, Vector &pa_data);
 
 /// Generic reference-gradient fallback, valid for all supported H1 elements.
 void ElasticityAddMultPA(const int dim, const int nDofs,
@@ -87,26 +92,20 @@ void ElasticityAssembleEAVector(const int dim, const int nDofs,
 
 
 template<int dim>
-void ElasticitySetupPAData_(const IntegrationRule &ir,
-                            const CoefficientVector &lambda,
-                            const CoefficientVector &mu,
-                            const GeometricFactors &geom,
-                            Vector &pa_data)
+void ElasticitySetupPAGeometry_(const GeometricFactors &geom, Vector &pa_data)
 {
    using future::inv;
    using future::make_tensor;
 
    static constexpr int d = dim;
    static constexpr int entries = d*d + 2;
-   const int numPoints = ir.GetNPoints();
-   const int numEls = lambda.Size()/numPoints;
+   const int numPoints = geom.IntRule->GetNPoints();
+   const int numEls = geom.mesh->GetNE();
 
-   const auto lam = Reshape(lambda.Read(), numPoints, numEls);
-   const auto muv = Reshape(mu.Read(), numPoints, numEls);
+   pa_data.SetSize(entries*(numPoints*numEls));
+   pa_data.UseDevice(true);
    const auto J = Reshape(geom.J.Read(), numPoints, d, d, numEls);
-   const auto detJ = Reshape(geom.detJ.Read(), numPoints, numEls);
    auto D = Reshape(pa_data.Write(), numPoints, entries, numEls);
-   const real_t *weights = ir.GetWeights().Read();
 
    mfem::forall_2D(numEls, std::min(numPoints, ELASTICITY_BLOCKS), 1,
                    [=] MFEM_HOST_DEVICE (int e)
@@ -123,10 +122,6 @@ void ElasticitySetupPAData_(const IntegrationRule &ir,
                D(p, i*d + j, e) = invJ(i, j);
             }
          }
-
-         const real_t JxW = detJ(p, e)*weights[p];
-         D(p, d*d, e) = lam(p, e)*JxW;
-         D(p, d*d + 1, e) = muv(p, e)*JxW;
       }
    });
 }
@@ -973,6 +968,28 @@ void ElasticityAddMultPATensor3D_(const int numEls,
 }
 
 } // namespace internal
+
+template<int DIM, int D1D, int Q1D>
+ElasticityIntegrator::ApplyKernelType
+ElasticityIntegrator::ApplyPAKernels::Kernel()
+{
+   static_assert(DIM == 2 || DIM == 3,
+                 "Elasticity tensor PA requires 2D or 3D.");
+   static_assert(D1D > 0 && D1D <= Q1D,
+                 "Elasticity tensor PA requires 0 < D1D <= Q1D.");
+   if constexpr (DIM == 2)
+   {
+      static_assert(Q1D <= DofQuadLimits::MAX_Q1D,
+                    "2D elasticity tensor PA exceeds the supported Q1D.");
+      return internal::ElasticityAddMultPATensor2D_<D1D, Q1D>;
+   }
+   else
+   {
+      static_assert(Q1D <= 7, "3D elasticity tensor PA requires Q1D <= 7.");
+      return internal::ElasticityAddMultPATensor3D_<D1D, Q1D>;
+   }
+}
+
 } // namespace mfem
 
 #endif // MFEM_BILININTEG_ELASTICITY_KERNELS_HPP

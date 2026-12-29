@@ -211,6 +211,7 @@ set(UNIT_TESTS_SRCS
 #-----------------------------------------------------------
 if (MFEM_USE_MPI AND MFEM_USE_DOUBLE AND MFEM_USE_EXCEPTIONS)
     list(APPEND UNIT_TESTS_SRCS miniapps/test_mtop_lor_material.cpp
+         miniapps/test_mtop_solver_convergence.cpp
          ${CMAKE_CURRENT_SOURCE_DIR}/../../miniapps/mtop/linear_elasticity_solver.cpp)
 endif()
 if (MFEM_USE_CUDA)

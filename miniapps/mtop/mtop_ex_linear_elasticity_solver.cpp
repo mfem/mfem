@@ -57,7 +57,8 @@ int main(int argc, char *argv[])
                   "--no-paraview", "Write the solution for ParaView.");
    args.AddOption(&use_by_vdim, "-vdim", "--by-vdim", "-nodes",
                   "--by-nodes", "Use byVDIM instead of byNODES for plain "
-                  "and monolithic auxiliary AMG.");
+                  "and monolithic auxiliary AMG. On the GPU, hypre uses "
+                  "systems AMG without explicit rotational rigid-body modes.");
    args.AddOption(&preconditioner, "-pc", "--preconditioner",
                   "Preconditioner: jacobi, amg, lor-diagonal, or "
                   "lor-monolithic.");
@@ -163,8 +164,7 @@ int main(int argc, char *argv[])
    // entries are zeroed before applying the constrained PA operator K.
    Vector exact(fes.GetTrueVSize());
    exact.Randomize(1729);
-   const Array<int> &ess_tdofs = solver.GetEssentialTrueDofs();
-   for (int i = 0; i < ess_tdofs.Size(); ++i) { exact[ess_tdofs[i]] = 0.0; }
+   exact.SetSubVector(solver.GetEssentialTrueDofs(), 0.0);
 
    Vector rhs(fes.GetTrueVSize());
    solver.GetOperator()->Mult(exact, rhs);
@@ -198,7 +198,10 @@ int main(int argc, char *argv[])
    // derivative is M u, the adjoint satisfies K^T p = M u, and
    // dJ/dalpha = p^T f.
    ParBilinearForm mass(&fes);
-   mass.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+   if (UsesTensorBasis(fes))
+   {
+      mass.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+   }
    mass.AddDomainIntegrator(new VectorMassIntegrator);
    mass.Assemble();
    Array<int> no_constraints;

@@ -55,6 +55,25 @@ if(MFEM_USE_MPI AND MFEM_USE_DOUBLE)
 			$<TARGET_FILE:mtop_ex_linear_elasticity_solver>
 			-m ${PROJECT_SOURCE_DIR}/data/inline-hex.mesh -rp 0 -no-pv
 			${MPIEXEC_POSTFLAGS})
+		foreach(geometry tri tet)
+			add_test(NAME mtop_linear_elasticity_solver_${geometry}_np${MFEM_MPI_NP}
+				COMMAND ${MPIEXEC} ${MPIEXEC_NUMPROC_FLAG} ${MFEM_MPI_NP}
+				${MPIEXEC_PREFLAGS}
+				$<TARGET_FILE:mtop_ex_linear_elasticity_solver>
+				-m ${PROJECT_SOURCE_DIR}/data/inline-${geometry}.mesh -rp 0 -no-pv
+				${MPIEXEC_POSTFLAGS})
+		endforeach()
+		set(amg_test_device cpu)
+		if (MFEM_USE_CUDA OR MFEM_USE_HIP)
+			set(amg_test_device gpu)
+		endif()
+		foreach(preconditioner amg lor-monolithic)
+			add_test(NAME mtop_linear_elasticity_solver_${preconditioner}_vdim_${amg_test_device}_np1
+				COMMAND ${MPIEXEC} ${MPIEXEC_NUMPROC_FLAG} 1 ${MPIEXEC_PREFLAGS}
+				$<TARGET_FILE:mtop_ex_linear_elasticity_solver>
+				-d ${amg_test_device} -pc ${preconditioner} -vdim -rp 0 -no-pv
+				${MPIEXEC_POSTFLAGS})
+		endforeach()
 		foreach(dimension 2 3)
 			if (dimension EQUAL 2)
 				set(lor_test_mesh ${CMAKE_CURRENT_SOURCE_DIR}/sq_2D_9_quad.mesh)

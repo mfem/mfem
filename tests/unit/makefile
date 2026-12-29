@@ -33,6 +33,7 @@ SOURCE_FILES := $(filter-out \
    $(CEED_SOURCE_FILES) $(MINI_SOURCE_FILES), $(SOURCE_FILES))
 ifeq ($(MFEM_USE_MPI)$(MFEM_USE_DOUBLE)$(MFEM_USE_EXCEPTIONS),YESYESYES)
    SOURCE_FILES += $(SRC)miniapps/test_mtop_lor_material.cpp
+   SOURCE_FILES += $(SRC)miniapps/test_mtop_solver_convergence.cpp
    MTOP_SOLVER_OBJ = miniapps/linear_elasticity_solver.o
 endif
 HEADER_FILES = $(SRC)catch.hpp $(SRC)unit_tests.hpp

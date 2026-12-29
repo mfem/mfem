@@ -50,6 +50,19 @@ void ReorderVector(const Vector &input, Vector &output, int components,
    });
 }
 
+void SetAuxiliaryAMGOptions(HypreBoomerAMG &amg, ParFiniteElementSpace &space)
+{
+   const bool by_nodes = space.GetOrdering() == Ordering::byNODES;
+   if (!by_nodes && !HypreUsingGPU())
+   {
+      amg.SetElasticityOptions(&space);
+   }
+   else
+   {
+      amg.SetSystemsOptions(space.GetVDim(), by_nodes);
+   }
+}
+
 class ReusableElasticityIntegrator : public ElasticityIntegrator
 {
 public:
@@ -590,14 +603,7 @@ void LinearElasticitySolver::BuildAMG() const
                             Operator::DiagonalPolicy::DIAG_ONE);
 
    std::unique_ptr<HypreBoomerAMG> amg(new HypreBoomerAMG(*amg_matrix_));
-   if (monolithic_lor_ordering_ == Ordering::byVDIM)
-   {
-      amg->SetElasticityOptions(amg_fespace_.get());
-   }
-   else
-   {
-      amg->SetSystemsOptions(fespace_.GetVDim(), true);
-   }
+   SetAuxiliaryAMGOptions(*amg, *amg_fespace_);
    amg->SetPrintLevel(print_level_ > 1 ? 1 : 0);
    preconditioner_.reset(new ReorderedFixedPreconditioner(
                             std::move(amg), fespace_.GetVDim(), fespace_.GetOrdering(),
@@ -644,14 +650,7 @@ void LinearElasticitySolver::BuildLORMonolithicAMG() const
 
    std::unique_ptr<HypreBoomerAMG> amg(
       new HypreBoomerAMG(*lor_monolithic_matrix_));
-   if (monolithic_lor_ordering_ == Ordering::byVDIM)
-   {
-      amg->SetElasticityOptions(high_order_space);
-   }
-   else
-   {
-      amg->SetSystemsOptions(fespace_.GetVDim(), true);
-   }
+   SetAuxiliaryAMGOptions(*amg, *high_order_space);
    amg->SetPrintLevel(print_level_ > 1 ? 1 : 0);
    preconditioner_.reset(new ReorderedFixedPreconditioner(
                             std::move(amg), fespace_.GetVDim(), fespace_.GetOrdering(),
@@ -897,9 +896,7 @@ void LinearElasticitySolver::SolveForward(const Vector &rhs,
    {
       SetBoundaryValues(solution);
    }
-   cg_->iterative_mode = use_initial_guess;
-   cg_->Mult(solve_rhs_, solution);
-   last_num_iterations_ = cg_->GetNumIterations();
+   RunCG(solution, use_initial_guess, "forward");
    SetBoundaryValues(solution);
 }
 
@@ -919,10 +916,20 @@ void LinearElasticitySolver::MultTransposeAssembled(
    solve_rhs_ = rhs;
    ZeroConstrainedDofs(solve_rhs_);
    solution.SetSize(Width());
-   cg_->iterative_mode = iterative_mode;
+   RunCG(solution, iterative_mode, "adjoint");
+   ZeroConstrainedDofs(solution);
+}
+
+void LinearElasticitySolver::RunCG(Vector &solution, bool use_initial_guess,
+                                   const char *solve_name) const
+{
+   cg_->iterative_mode = use_initial_guess;
    cg_->Mult(solve_rhs_, solution);
    last_num_iterations_ = cg_->GetNumIterations();
-   ZeroConstrainedDofs(solution);
+   MFEM_VERIFY(cg_->GetConverged(),
+               "Elasticity " << solve_name << " CG did not converge "
+               "(iterations: " << last_num_iterations_ << ", final norm: "
+               << cg_->GetFinalNorm() << ").");
 }
 
 void LinearElasticitySolver::Solve(ParGridFunction &solution) const
@@ -955,14 +962,11 @@ void LinearElasticitySolver::Solve(ParGridFunction &solution) const
    loads.Assemble();
    Vector true_rhs(fespace_.GetTrueVSize());
    loads.ParallelAssemble(true_rhs);
-   if (!has_previous_solution_)
-   {
-      previous_solution_.SetSize(fespace_.GetTrueVSize());
-      previous_solution_ = 0.0;
-   }
-   SolveForward(true_rhs, previous_solution_, has_previous_solution_);
+   Vector candidate(previous_solution_);
+   SolveForward(true_rhs, candidate, has_previous_solution_);
+   solution.SetFromTrueDofs(candidate);
+   previous_solution_.Swap(candidate);
    has_previous_solution_ = true;
-   solution.SetFromTrueDofs(previous_solution_);
 }
 
 void LinearElasticitySolver::SetOperator(const Operator &)

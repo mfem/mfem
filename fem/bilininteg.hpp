@@ -3910,7 +3910,13 @@ public:
     $$
     where $\varepsilon(v) = \frac{1}{2} (\mathrm{grad}(v) + \mathrm{grad}(v)^{\mathrm{T}})$.
     This is a 'Vector' integrator, i.e. defined for FE spaces
-    using multiple copies of a scalar FE space. */
+    using multiple copies of a scalar FE space.
+
+    On CUDA and HIP, partial and element assembly on tensor-product elements
+    require quadrature rules within the geometry interpolator's limits:
+    DeviceDofQuadLimits::MAX_Q1D points per direction on quadrilaterals,
+    DeviceDofQuadLimits::MAX_INTERP_1D on hexahedra, and at most 1024 points
+    per element. */
 class ElasticityIntegrator : public BilinearFormIntegrator
 {
    friend class ElasticityComponentIntegrator;
@@ -3935,28 +3941,19 @@ private:
    const FiniteElementSpace *fespace = nullptr;   ///< Not owned.
 
    std::unique_ptr<QuadratureSpace> q_space;
+   const IntegrationRule *q_space_rule = nullptr;
    long q_space_sequence = 0;
    /// Coefficients projected onto q_space
    std::unique_ptr<CoefficientVector> lambda_quad, mu_quad;
-   Vector lambda_snapshot, mu_snapshot;
    /// Compact PA data: inv(J), lambda*det(J)*w, mu*det(J)*w.
    Vector pa_data;
-   /// Node sequence of the snapshot in @a pa_data. Negative before setup.
+   /// Node sequence of the inverse Jacobians in @a pa_data.
    long pa_geom_sequence = -1;
    /// Workspace used only by the generic (non-tensor) apply path.
    /// Layout: reference derivatives, then flux (each vdim*vdim).
    std::unique_ptr<QuadratureFunction> q_vec;
 
-   /// Set up the quadrature space and project lambda and mu.
-   /// Reuse the QuadratureSpace when the mesh and rule are unchanged.
-   void SetUpQuadratureSpaceAndCoefficients(const FiniteElementSpace &fes);
-
-   /// Project lambda and mu onto vectors bound to @a q_space.
-   void ProjectCoefficients(CoefficientVector &lambda_out,
-                            CoefficientVector &mu_out) const;
-
-   /** Rebuild @a pa_data when the mesh nodes or the projected coefficients
-       differ from the shared snapshot. Later component assemblies reuse it. */
+   /// Reuse the geometry and refresh the weighted materials on every assembly.
    void EnsureSharedPAData(const FiniteElementSpace &fes);
 
    void SetUpAssemblyData(const FiniteElementSpace &fes);
@@ -3972,6 +3969,10 @@ public:
    /// Dispatch parameters: dim, d1d, q1d
    MFEM_REGISTER_KERNELS(ApplyPAKernels, ApplyKernelType, (int, int, int));
    struct Kernels { Kernels(); };
+   /** @brief Register a tensor PA apply kernel for dimension 2 or 3.
+       Include fem/integ/bilininteg_elasticity_kernels.hpp to register a custom
+       kernel. Requires 0 < D1D <= Q1D, with Q1D at most DofQuadLimits::MAX_Q1D
+       in 2D or 7 in 3D. */
    template <int DIM, int D1D, int Q1D>
    static void AddSpecialization()
    {

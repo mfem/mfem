@@ -18,31 +18,43 @@ namespace mfem
 namespace internal
 {
 
-void ElasticitySetupPAData(const int dim, const IntegrationRule &ir,
-                           const CoefficientVector &lambda,
-                           const CoefficientVector &mu,
-                           const GeometricFactors &geom,
-                           Vector &pa_data)
+void ElasticitySetupPAGeometry(int dim, const GeometricFactors &geom,
+                               Vector &pa_data)
 {
-   const int entries = dim*dim + 2;
-   MFEM_VERIFY(lambda.Size() == mu.Size(),
-               "Lame coefficients must be stored at all quadrature points.");
-   MFEM_VERIFY(lambda.Size() <= std::numeric_limits<int>::max()/entries,
-               "The size of the quadrature data exceeds the maximum Vector size.");
-   pa_data.SetSize(entries*lambda.Size());
-   pa_data.UseDevice(true);
    if (dim == 2)
    {
-      ElasticitySetupPAData_<2>(ir, lambda, mu, geom, pa_data);
+      ElasticitySetupPAGeometry_<2>(geom, pa_data);
    }
    else if (dim == 3)
    {
-      ElasticitySetupPAData_<3>(ir, lambda, mu, geom, pa_data);
+      ElasticitySetupPAGeometry_<3>(geom, pa_data);
    }
    else
    {
       MFEM_ABORT("Elasticity PA is implemented only in dimensions 2 and 3.");
    }
+}
+
+void ElasticityUpdatePAMaterial(int dim, int nq, const Vector &JxW,
+                                const CoefficientVector &lambda,
+                                const CoefficientVector &mu, real_t lambda_scale,
+                                real_t mu_scale, Vector &pa_data)
+{
+   const bool const_lambda = lambda.Size() == 1, const_mu = mu.Size() == 1;
+   const int size = JxW.Size();
+   MFEM_VERIFY((const_lambda || lambda.Size() == size) &&
+               (const_mu || mu.Size() == size), "Unexpected Lame coefficient size.");
+   const auto *lam = lambda.Read(), *muv = mu.Read(), *weights = JxW.Read();
+   const int offset = dim*dim;
+   auto data = Reshape(pa_data.ReadWrite(), nq, offset + 2, size/nq);
+   mfem::forall(size, [=] MFEM_HOST_DEVICE(int k)
+   {
+      const int point = k%nq, element = k/nq;
+      data(point, offset, element) =
+         lambda_scale*lam[const_lambda ? 0 : k]*weights[k];
+      data(point, offset + 1, element) =
+         mu_scale*muv[const_mu ? 0 : k]*weights[k];
+   });
 }
 
 void ElasticityAddMultPA(const int dim, const int nDofs,
@@ -132,22 +144,6 @@ void ElasticityAssembleEAVector(const int dim, const int nDofs,
 } // namespace internal
 
 /// \cond DO_NOT_DOCUMENT
-
-template<int DIM, int D1D, int Q1D>
-ElasticityIntegrator::ApplyKernelType
-ElasticityIntegrator::ApplyPAKernels::Kernel()
-{
-   if constexpr (DIM == 2)
-   {
-      return internal::ElasticityAddMultPATensor2D_<D1D, Q1D>;
-   }
-   else if constexpr (DIM == 3)
-   {
-      return internal::ElasticityAddMultPATensor3D_<D1D, Q1D>;
-   }
-   MFEM_ABORT("Elasticity tensor PA is implemented only in dimensions 2 and 3.");
-   return nullptr;
-}
 
 ElasticityIntegrator::ApplyKernelType
 ElasticityIntegrator::ApplyPAKernels::Fallback(int dim, int, int)
