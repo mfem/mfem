@@ -74,7 +74,9 @@ public:
    virtual ~GridTransfer() { }
 
    /** Uses device friendly element assembly versions for L2Projection
-       transfers, L2, H1 FEM spaces currently supported */
+       transfers. L2 and H1 FEM spaces are currently supported. If element
+       assembly does not support the coarse/fine element layout, the transfer
+       falls back to standard assembly and issues a warning. */
    void UseEA(bool use_ea_) { use_ea = use_ea_;}
 
    /** Set memory type for large data structures */
@@ -193,7 +195,12 @@ struct CoefficientWithOrder
     Mesh::MakeRefined. Generally, the coarse and fine FE spaces can have
     different orders, however, in order for the backward operator to be
     well-defined, the number of fine dofs (in a coarse element) should not be
-    smaller than the number of coarse dofs. */
+    smaller than the number of coarse dofs.
+
+    @note Element assembly currently requires uniform parent and child element
+    layouts. When element assembly is requested for an unsupported layout,
+    such as a pyramid refined into pyramid and tetrahedron children, standard
+    assembly is used and a warning is issued. */
 class L2ProjectionGridTransfer : public GridTransfer
 {
    // Must be public due to host device lambdas
@@ -227,6 +234,10 @@ public:
       MemoryType d_mt;
       Array<int> offsets;
       Table ho2lor;
+      /// Number of fine-space element dofs in each coarse-element patch.
+      Array<int> patch_dofs;
+      /// Offset of each fine element in its coarse-element patch.
+      Array<int> lor_dof_offsets;
 
       L2Projection(const FiniteElementSpace& fes_ho_,
                    const FiniteElementSpace& fes_lor_,
@@ -242,7 +253,7 @@ public:
       void BuildHo2Lor(int nel_ho, int nel_lor,
                        const CoarseFineTransformations& cf_tr);
 
-      void ElemMixedMass(Geometry::Type geom, const FiniteElement& fe_ho,
+      void ElemMixedMass(Geometry::Type child_geom, const FiniteElement& fe_ho,
                          const FiniteElement& fe_lor, ElementTransformation* tr_ho,
                          ElementTransformation* tr_lor,
                          IntegrationPointTransformation& ip_tr,
@@ -269,7 +280,7 @@ public:
    protected:
       const FiniteElementSpace* fes_ho;
       const FiniteElementSpace* fes_lor;
-      Table* ho2lor;
+      const Table* ho2lor;
       Vector* M_LH_ea;
    public:
       H1SpaceMixedMassOperator(const FiniteElementSpace* fes_ho_,
@@ -458,7 +469,7 @@ public:
       /// is also provided as an Operator by L2Prolongation.
       void ProlongateTranspose(const Vector& x, Vector& y) const override;
 
-      /// Returns the inverse of an on-rank lumped mass matrix
+      /// Returns the inverse lumped mass diagonal on true dofs.
       void LumpedMassInverse(Vector& ML_inv) const;
 
       void SetRelTol(real_t p_rtol_) override;
@@ -468,10 +479,8 @@ public:
       /// Sets up the PCG solver (sets parameters, operator, and preconditioner)
       void SetupPCG();
 
-      /// @brief Computes on-rank R and M_LH matrices. If true, computes mixed mass and/or
-      /// inverse lumped mass matrix error when compared to device implementation.
-      std::pair<std::unique_ptr<SparseMatrix>,
-          std::unique_ptr<SparseMatrix>> ComputeSparseRAndM_LH();
+      /// Computes the local mixed mass and inverse lumped mass on true dofs.
+      std::unique_ptr<SparseMatrix> ComputeSparseM_LH(Vector &ML_inv);
 
       /// @brief Recovers vector of tdofs given a vector of dofs and a finite
       /// element space
@@ -512,8 +521,7 @@ public:
       std::unique_ptr<Operator> M_LH;
       // Inverted operator in P = (RT*M_LH)^(-1) M_LH^T. Used to compute P via PCG.
       std::unique_ptr<Operator> RTxM_LH;
-      // Lumped M_L inverse operator built via EA. Wrapped with restriction maps
-      // to multiply with scalar TDof LOR vectors.
+      // Inverse lumped mass on scalar true LOR dofs, built via EA.
       std::unique_ptr<Operator> ML_inv_vea;
       // LDof Mixed mass operator built via EA. Wrapped with restriction maps to send
       // scalar LDof HO vectors to LDof LOR vectors.
@@ -524,13 +532,12 @@ public:
       std::unique_ptr<FiniteElementSpace> fes_lor_scalar;
       // Element Assembled mixed mass
       Vector M_LH_ea;
-      // Element Assembled lumped M_L inverse built via EA. Stores diagonal as a Ldof vector.
+      // Inverse lumped mass diagonal on true dofs, built via EA.
       Vector ML_inv_ea;
 
 #ifdef MFEM_USE_MPI
       std::unique_ptr<ParFiniteElementSpace> pfes_ho_scalar;
       std::unique_ptr<ParFiniteElementSpace> pfes_lor_scalar;
-      Vector RML_inv;
 #endif
 
       friend class L2ProjectionL2Space;
@@ -597,6 +604,7 @@ public:
    bool SupportsBackwardsOperator() const override;
 
 private:
+   bool SupportsEA() const;
    void BuildF();
 };
 
@@ -695,6 +703,7 @@ private:
    int NE;
    int D1D;
    int Q1D;
+   int vdim;
    Array<real_t> B;
    Array<real_t> Bt;
    const Operator* elem_restrict_lex_l;
