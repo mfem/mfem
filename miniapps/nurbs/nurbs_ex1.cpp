@@ -20,6 +20,8 @@
 //               nurbs_ex1 -m ../../data/segment-nurbs.mesh -r 2 -o 2 -lod 3
 //               nurbs_ex1 -m meshes/square-nurbs-deformed.mesh -o 2
 //               nurbs_ex1 -m meshes/square-nurbs-deformed.mesh -o 2 -no-ibp
+//               nurbs_ex1 -m meshes/square-nurbs-distorted.mesh -o 2 -mo 3
+//               nurbs_ex1 -m meshes/square-nurbs-distorted.mesh -o 2 -mo 3 -no-ibp
 //               nurbs_ex1 -m meshes/cube-nurbs-deformed.mesh -o 2
 //               nurbs_ex1 -m meshes/cube-nurbs-deformed.mesh -o 2 -no-ibp
 //               nurbs_ex1 -m ../../data/disc-nurbs-single-patch.mesh -o 2
@@ -165,6 +167,7 @@ int main(int argc, char *argv[])
 {
    // 1. Parse command-line options.
    const char *mesh_file = "../../data/square-nurbs.mesh";
+   int mesh_order = -1;
    const char *per_file  = "none";
    const char *ref_file  = "";
    int ref_levels = -1;
@@ -185,6 +188,9 @@ int main(int argc, char *argv[])
    OptionsParser args(argc, argv);
    args.AddOption(&mesh_file, "-m", "--mesh",
                   "Mesh file to use.");
+   args.AddOption(&mesh_order, "-mo", "--mesh-order",
+                  "Elevate the NURBS mesh to at least this order,"
+                  " -1 to keep the mesh order.");
    args.AddOption(&ref_levels, "-r", "--refine",
                   "Number of times to refine the mesh uniformly, -1 for auto.");
    args.AddOption(&per_file, "-p", "--per",
@@ -243,6 +249,12 @@ int main(int argc, char *argv[])
    //    in a refinement file. We choose 'ref_levels' to be the largest number
    //    that gives a final mesh with no more than 50,000 elements.
    {
+      // Elevate the degree of all knot vectors to at least 'mesh_order'
+      if (mesh->NURBSext && (mesh_order > 0))
+      {
+         mesh->DegreeElevate(mesh_order, mesh_order);
+      }
+
       // Mesh refinement as defined in refinement file
       if (mesh->NURBSext && (strlen(ref_file) != 0))
       {
