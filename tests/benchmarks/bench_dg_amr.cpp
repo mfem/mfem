@@ -95,7 +95,7 @@ struct Kernel: public KernelMesh
          a.Assemble();
          x = 0.0;
          a.Mult(x, y);
-         MFEM_DEVICE_SYNC;
+         Device::DeviceSync();
       }
    }
 
@@ -119,14 +119,14 @@ struct Kernel: public KernelMesh
    void benchmark_setup()
    {
       setup();
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       mdofs += MDofs();
    }
 
    void benchmark_action()
    {
       a.Mult(x, y);
-      MFEM_DEVICE_SYNC;
+      Device::DeviceSync();
       mdofs += MDofs();
    }
 
