@@ -526,11 +526,13 @@ public:
    void SetAttribute(int i, int attr)
    { elements[leaf_elements[i]].attribute = attr; }
 
-   /** I/O: Print the mesh in "MFEM NC mesh v1.0" format. If @a comments is
-       non-empty, it will be printed after the first line of the file, and each
-       line should begin with '#'. */
+   /** I/O: Print the mesh in the MFEM NC mesh format. When
+       @a attribute_sets is true, use v1.2, which supports named attribute
+       sets. Nonuniform refinement scales automatically select v1.1 or newer.
+       If @a comments is non-empty, it will be printed after the first
+       line of the file, and each line should begin with '#'. */
    void Print(std::ostream &out, const std::string &comments = "",
-              bool nurbs=false) const;
+              bool nurbs=false, bool attribute_sets=false) const;
 
    /// I/O: Return true if the mesh was loaded from the legacy v1.1 format.
    bool IsLegacyLoaded() const { return Legacy; }
@@ -573,6 +575,7 @@ public:
 protected: // non-public interface for the Mesh class
 
    friend class Mesh;
+   friend class MeshPartitioner;
 
    /// Fill Mesh::{vertices,elements,boundary} for the current finest level.
    void GetMeshComponents(Mesh &mesh) const;
@@ -607,21 +610,38 @@ protected: // implementation
       std::uint16_t vert_refc, edge_refc;
       int vert_index, edge_index;
 
-      Node() : vert_refc(0), edge_refc(0), vert_index(-1), edge_index(-1),
-         scale(0.5), scaleSet(false) {}
+      Node() : vert_refc(0), edge_refc(0), vert_index(-1), edge_index(-1)
+      {
+         Reset();
+      }
       ~Node();
 
       bool HasVertex() const { return vert_refc > 0; }
       bool HasEdge()   const { return edge_refc > 0; }
 
       // decrease vertex/edge ref count, return false if Node should be deleted
-      bool UnrefVertex() { --vert_refc; return vert_refc || edge_refc; }
-      bool UnrefEdge()   { --edge_refc; return vert_refc || edge_refc; }
+      bool UnrefVertex() { return Unref(vert_refc); }
+      bool UnrefEdge()   { return Unref(edge_refc); }
 
       real_t GetScale() const { return scale; }
       void SetScale(real_t s, bool overwrite = false);
 
    private:
+      void Reset()
+      {
+         scale = 0.5;
+         scaleSet = false;
+      }
+
+      bool Unref(std::uint16_t &refc)
+      {
+         --refc;
+         if (vert_refc || edge_refc) { return true; }
+         // HashTable reuses deleted nodes without calling their constructor.
+         Reset();
+         return false;
+      }
+
       real_t scale;  ///< Scale from struct Refinement, default 0.5
       bool scaleSet; ///< Indicates whether scale is set and cannot be changed
 #ifdef MFEM_USE_DOUBLE
@@ -1027,13 +1047,34 @@ protected:
    void UnreferenceElement(int elem, Array<int> &elemFaces);
 
    Face* GetFace(Element &elem, int face_no);
+   const Face* GetFace(const Element &elem, int face_no) const;
    void RegisterFaces(int elem, int *fattr = NULL);
    void DeleteUnusedFaces(const Array<int> &elemFaces);
 
    void CollectDerefinements(int elem, Array<Connection> &list);
 
+   /** Build a compact hierarchy in an empty @a part with its owned and ghost
+       leaves.
+       Return whether it stores root coordinates. If a linear mesh needs nodal
+       geometry, also return the source indices of the part's owned vertices. */
+   bool ExtractPart(const Mesh &mesh, int part_id, const Array<int> &partitioning,
+                    NCMesh &part, Array<int> &owned_global_elem_ids,
+                    Array<int> &owned_global_vertex_ids);
+
+   /// Whether the live mesh vertices can be represented by root coordinates.
+   bool CanUseRootCoordinates(const Mesh &mesh) const;
+
+   /// Build the edge and face references of an initialized hierarchy.
+   int InitLeafTopology();
+
+   /// Return the face attribute, descending the tree when the element is refined.
+   int RetrieveFaceAttribute(const Element &el, int face) const;
+
    /// Return el.node[index] correctly, even if the element is refined.
-   int RetrieveNode(const Element &el, int index);
+   int RetrieveNode(const Element &el, int index) const;
+
+   /// Recover directed tensor-product refinement scales from child vertices.
+   void GetRefinementScales(const Element &el, real_t scales[3]) const;
 
    /// Extended version of find_node: works if 'el' is refined.
    int FindNodeExt(const Element &el, int node, bool abort = true);
@@ -1252,11 +1293,17 @@ protected:
 
    using RefPathMap = std::map<std::string, int>;
 
+   /// Append a refinement type, optional non-midpoint scales, and child byte.
+   void AppendRefinementPath(const Element &el, std::string &path) const;
+
    void TraverseRefinements(int elem, int coarse_index,
                             std::string &ref_path, RefPathMap &map) const;
 
    /// storage for data returned by Get[De]RefinementTransforms()
    mutable CoarseFineTransformations transforms;
+
+   /// Refinement paths captured before derefinement deletes the edge nodes.
+   mutable RefPathMap derefinement_paths[Geometry::NumGeom];
 
    /// state of leaf_elements before Refine(), set by MarkCoarseLevel()
    Array<int> coarse_elements;
@@ -1356,10 +1403,11 @@ protected:
 
    // I/O
 
-   /// Print the "vertex_parents" section of the mesh file.
-   int PrintVertexParents(std::ostream *out) const;
+   /// Print vertex parents, including scales when required by the output format.
+   int PrintVertexParents(std::ostream *out, bool scaled) const;
    /// Load the vertex parent hierarchy from a mesh file.
    void LoadVertexParents(std::istream &input);
+   void SetVertexParents(int id, int p1, int p2, real_t scale);
 
    /// Load VertexToKnotSpan data for the NC patch topology mesh of a 2D or 3D
    /// MFEM NURBS NC-patch mesh.
@@ -1372,6 +1420,10 @@ protected:
    int PrintBoundary(std::ostream *out) const;
    /// Load the "boundary" section of the mesh file.
    void LoadBoundary(std::istream &input);
+
+   /// Write an NC hierarchy, optionally omitting the stored root coordinates.
+   void PrintHierarchy(std::ostream &os, const std::string &comments, bool nurbs,
+                       bool attribute_sets, bool with_coordinates) const;
 
    /// Print the "coordinates" section of the mesh file.
    void PrintCoordinates(std::ostream &out) const;

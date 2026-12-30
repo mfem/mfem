@@ -5159,6 +5159,7 @@ void Mesh::Loader(std::istream &input, int generate_edges,
    int mfem_nc_version = 0;
    if (mesh_type == "MFEM NC mesh v1.0") { mfem_nc_version = 10; }
    else if (mesh_type == "MFEM NC mesh v1.1") { mfem_nc_version = 11; }
+   else if (mesh_type == "MFEM NC mesh v1.2") { mfem_nc_version = 12; }
    else if (mesh_type == "MFEM mesh v1.1") { mfem_nc_version = 1 /*legacy*/; }
 
    if (mfem_version)
@@ -5321,7 +5322,6 @@ void Mesh::Loader(std::istream &input, int generate_edges,
    if (curved && read_gf)
    {
       Nodes = new GridFunction(this, input);
-
       own_nodes = 1;
       // Query the collection because a parallel partition may have no
       // elements here (meshgen is reduced later in ParMesh::Load()). Mesh
@@ -5330,8 +5330,6 @@ void Mesh::Loader(std::istream &input, int generate_edges,
                   FiniteElement::SCALAR, "the nodal space must be scalar");
       spaceDim = Nodes->FESpace()->GetVDim();
       if (ncmesh) { ncmesh->spaceDim = spaceDim; }
-
-      // Set vertex coordinates from the 'Nodes'
       SetVerticesFromNodes(Nodes);
    }
 
@@ -5358,7 +5356,28 @@ void Mesh::Loader(std::istream &input, int generate_edges,
    {
       string ident;
       skip_comment_lines(input, '#');
-      input >> ident;
+      if (mfem_nc_version >= 12)
+      {
+         input >> ident;
+         MFEM_VERIFY(ident == "attribute_sets", "invalid mesh file");
+         attribute_sets.attr_sets.Load(input);
+         attribute_sets.attr_sets.SortAll();
+         attribute_sets.attr_sets.UniqueAll();
+
+         skip_comment_lines(input, '#');
+         input >> ident;
+         MFEM_VERIFY(ident == "bdr_attribute_sets", "invalid mesh file");
+         bdr_attribute_sets.attr_sets.Load(input);
+         bdr_attribute_sets.attr_sets.SortAll();
+         bdr_attribute_sets.attr_sets.UniqueAll();
+
+         skip_comment_lines(input, '#');
+         input >> ident;
+      }
+      else
+      {
+         input >> ident;
+      }
       MFEM_VERIFY(ident == "mfem_mesh_end",
                   "invalid mesh: end of file tag not found");
    }
@@ -9402,10 +9421,20 @@ int *Mesh::GeneratePartitioning(int nparts, int part_method)
                                             options,
                                             &edgecut,
                                             mpartitioning);
-         if (errflag != 1)
+         if (errflag != METIS_OK)
          {
-            mfem_error("Mesh::GeneratePartitioning: "
-                       " error in METIS_PartGraphRecursive!");
+            switch (errflag)
+            {
+               case METIS_ERROR_INPUT:
+                  mfem_error("Mesh::GeneratePartitioning: "
+                             " error in METIS_PartGraphRecursive! METIS_ERROR_INPUT");
+               case METIS_ERROR_MEMORY:
+                  mfem_error("Mesh::GeneratePartitioning: "
+                             " error in METIS_PartGraphRecursive! METIS_ERROR_MEMORY");
+               default:
+                  mfem_error("Mesh::GeneratePartitioning: "
+                             " error in METIS_PartGraphRecursive! METIS_ERROR");
+            }
          }
 #endif
       }
@@ -9440,10 +9469,20 @@ int *Mesh::GeneratePartitioning(int nparts, int part_method)
                                        options,
                                        &edgecut,
                                        mpartitioning);
-         if (errflag != 1)
+         if (errflag != METIS_OK)
          {
-            mfem_error("Mesh::GeneratePartitioning: "
-                       " error in METIS_PartGraphKway!");
+            switch (errflag)
+            {
+               case METIS_ERROR_INPUT:
+                  mfem_error("Mesh::GeneratePartitioning: "
+                             " error in METIS_PartGraphKway! METIS_ERROR_INPUT");
+               case METIS_ERROR_MEMORY:
+                  mfem_error("Mesh::GeneratePartitioning: "
+                             " error in METIS_PartGraphKway! METIS_ERROR_MEMORY");
+               default:
+                  mfem_error("Mesh::GeneratePartitioning: "
+                             " error in METIS_PartGraphKway! METIS_ERROR");
+            }
          }
 #endif
       }
@@ -12517,6 +12556,32 @@ void Mesh::PrintXG(std::ostream &os) const
    os << flush;
 }
 
+void Mesh::PrintNCMesh(std::ostream &os, const NCMesh &hierarchy,
+                       const GridFunction *nodes,
+                       const std::string &comments) const
+{
+   const bool set_names = attribute_sets.SetsExist() ||
+                          bdr_attribute_sets.SetsExist();
+   // An attached nodal field takes precedence over stored root coordinates.
+   hierarchy.PrintHierarchy(os, comments, false, set_names, !nodes);
+
+   if (nodes)
+   {
+      os << "\n# mesh curvature GridFunction";
+      os << "\nnodes\n";
+      nodes->Save(os);
+   }
+
+   if (set_names)
+   {
+      os << "\nattribute_sets\n";
+      attribute_sets.Print(os);
+      os << "\nbdr_attribute_sets\n";
+      bdr_attribute_sets.Print(os);
+   }
+   os << "\nmfem_mesh_end" << endl;
+}
+
 void Mesh::Printer(std::ostream &os, std::string section_delimiter,
                    const std::string &comments) const
 {
@@ -12539,26 +12604,7 @@ void Mesh::Printer(std::ostream &os, std::string section_delimiter,
 
    if (Nonconforming())
    {
-      // Workaround for inconsistent Mesh state where the Mesh has nodes and
-      // ncmesh->coordinates is not empty. Such state can be created with the
-      // method Mesh::SwapNodes(), see the comment at the beginning of its
-      // implementation.
-      Array<real_t> coords_save;
-      if (Nodes) { mfem::Swap(coords_save, ncmesh->coordinates); }
-
-      // nonconforming mesh format
-      ncmesh->Print(os, comments);
-
-      if (Nodes)
-      {
-         mfem::Swap(coords_save, ncmesh->coordinates);
-
-         os << "\n# mesh curvature GridFunction";
-         os << "\nnodes\n";
-         Nodes->Save(os);
-      }
-
-      os << "\nmfem_mesh_end" << endl;
+      PrintNCMesh(os, *ncmesh, Nodes, comments);
       return;
    }
 
@@ -14628,7 +14674,8 @@ MeshPart::Entity MeshPart::EntityHelper::FindEntity(int bytype_entity_id)
 
 void MeshPart::Print(std::ostream &os) const
 {
-   os << "MFEM mesh v1.2\n";
+   const bool set_names = attribute_sets.Size() || bdr_attribute_sets.Size();
+   os << (set_names ? "MFEM mesh v1.3\n" : "MFEM mesh v1.2\n");
 
    // optional
    os <<
@@ -14669,6 +14716,12 @@ void MeshPart::Print(std::ostream &os) const
       }
    }
 
+   if (set_names)
+   {
+      os << "\nattribute_sets\n";
+      attribute_sets.Print(os);
+   }
+
    os << "\nboundary\n" << num_bdr_elements << '\n';
    {
       const bool have_boundary_map = (boundary_map.Size() == num_bdr_elements);
@@ -14690,6 +14743,12 @@ void MeshPart::Print(std::ostream &os) const
          }
          os << '\n';
       }
+   }
+
+   if (set_names)
+   {
+      os << "\nbdr_attribute_sets\n";
+      bdr_attribute_sets.Print(os);
    }
 
    os << "\nvertices\n" << num_vertices << '\n';
@@ -14885,16 +14944,49 @@ Mesh &MeshPart::GetMesh()
 
    mesh->FinalizeTopology(/* generate_bdr: */ false);
 
+   mesh->attribute_sets.attr_sets = attribute_sets;
+   mesh->bdr_attribute_sets.attr_sets = bdr_attribute_sets;
+
    return *mesh;
 }
+
+namespace
+{
+
+std::unique_ptr<GridFunction>
+ExtractElementwiseGridFunction(const Array<int> &global_elem_ids,
+                               const GridFunction &global_gf,
+                               FiniteElementSpace &local_fespace)
+{
+   std::unique_ptr<GridFunction> local_gf(new GridFunction(&local_fespace));
+
+   Array<int> gvdofs, lvdofs;
+   Vector loc_vals;
+   for (int loc_elem_id = 0; loc_elem_id < global_elem_ids.Size(); loc_elem_id++)
+   {
+      const int glob_elem_id = global_elem_ids[loc_elem_id];
+      DofTransformation glob_dt, local_dt;
+      global_gf.FESpace()->GetElementVDofs(glob_elem_id, gvdofs, glob_dt);
+      global_gf.GetSubVector(gvdofs, loc_vals);
+      glob_dt.InvTransformPrimal(loc_vals);
+      local_fespace.GetElementVDofs(loc_elem_id, lvdofs, local_dt);
+      local_dt.TransformPrimal(loc_vals);
+      local_gf->SetSubVector(lvdofs, loc_vals);
+   }
+
+   return local_gf;
+}
+
+} // namespace
 
 
 MeshPartitioner::MeshPartitioner(Mesh &mesh_,
                                  int num_parts_,
                                  const int *partitioning_,
                                  int part_method)
-   : mesh(mesh_)
+   : mesh(mesh_), num_parts(num_parts_)
 {
+   MFEM_VERIFY(mesh.NURBSext == nullptr, "NURBS meshes not supported yet");
    if (partitioning_)
    {
       partitioning.MakeRef(const_cast<int *>(partitioning_), mesh.GetNE(),
@@ -14908,6 +15000,10 @@ MeshPartitioner::MeshPartitioner(Mesh &mesh_,
       constexpr MemoryType mt = MemoryType::HOST;
       partitioning.MakeRef(mesh.GeneratePartitioning(num_parts_, part_method),
                            mesh.GetNE(), mt, true);
+   }
+   if (mesh.Nonconforming())
+   {
+      return;
    }
 
    Transpose(partitioning, part_to_element, num_parts_);
@@ -14958,12 +15054,15 @@ MeshPartitioner::MeshPartitioner(Mesh &mesh_,
 
    Table *vert_element = mesh.GetVertexToElementTable(); // we must delete this
    vertex_to_element.Swap(*vert_element);
+   MFEM_ASSERT(num_parts == part_to_element.Size(), "");
+
    delete vert_element;
 }
 
 void MeshPartitioner::ExtractPart(int part_id, MeshPart &mesh_part) const
 {
-   const int num_parts = part_to_element.Size();
+   MFEM_VERIFY(mesh.Conforming(),
+               "ExtractPart not supported for non-conforming meshes");
 
    MFEM_VERIFY(0 <= part_id && part_id < num_parts,
                "invalid part_id = " << part_id
@@ -14991,6 +15090,8 @@ void MeshPartitioner::ExtractPart(int part_id, MeshPart &mesh_part) const
    mesh_part.boundary_map.SetSize(0); // 0 or 'num_bdr_elements', if needed
    mesh_part.attributes.SetSize(num_elems);
    mesh_part.bdr_attributes.SetSize(num_bdr_elems);
+   mesh_part.attribute_sets = mesh.attribute_sets.attr_sets;
+   mesh_part.bdr_attribute_sets = mesh.bdr_attribute_sets.attr_sets;
    mesh_part.vertex_coordinates.SetSize(0);
 
    mesh_part.num_parts = num_parts;
@@ -15430,10 +15531,78 @@ void MeshPartitioner::ExtractPart(int part_id, MeshPart &mesh_part) const
    }
 }
 
+void MeshPartitioner::PrintPart(int part_id, std::ostream &os) const
+{
+   MFEM_VERIFY(!mesh.GetNodes() ||
+               !mesh.GetNodes()->FESpace()->IsVariableOrder(),
+               "PrintPart does not support variable-order nodal geometry.");
+   MFEM_VERIFY(0 <= part_id && part_id < num_parts,
+               "invalid part_id = " << part_id
+               << ", num_parts = " << num_parts);
+
+   if (mesh.Nonconforming())
+   {
+      MFEM_VERIFY(mesh.ncmesh, "missing NCMesh.");
+
+      NCMesh part;
+      Array<int> owned_global_elem_ids, owned_global_vertex_ids;
+      const bool have_root_coordinates =
+         mesh.ncmesh->ExtractPart(mesh, part_id, partitioning, part,
+                                  owned_global_elem_ids, owned_global_vertex_ids);
+      if (have_root_coordinates)
+      {
+         mesh.PrintNCMesh(os, part, nullptr);
+         return;
+      }
+
+      const GridFunction *global_nodes = mesh.GetNodes();
+      Mesh part_mesh(part);
+      // For linear meshes with moved vertices, construct only local nodes.
+      H1_FECollection linear_fec(1, mesh.Dimension());
+      const FiniteElementCollection *fec = global_nodes ?
+                                           global_nodes->FESpace()->FEColl() :
+                                           &linear_fec;
+      FiniteElementSpace nodal_fes(&part_mesh, fec,
+                                   global_nodes ? global_nodes->VectorDim() :
+                                   mesh.SpaceDimension(),
+                                   global_nodes ?
+                                   global_nodes->FESpace()->GetOrdering() :
+                                   Ordering::byNODES);
+      std::unique_ptr<GridFunction> local_nodes;
+      if (global_nodes)
+      {
+         local_nodes = ExtractElementwiseGridFunction(owned_global_elem_ids,
+                                                      *global_nodes,
+                                                      nodal_fes);
+      }
+      else
+      {
+         local_nodes.reset(new GridFunction(&nodal_fes));
+         Array<int> vdofs;
+         for (int i = 0; i < part_mesh.GetNV(); i++)
+         {
+            const real_t *coord = mesh.GetVertex(owned_global_vertex_ids[i]);
+            nodal_fes.GetVertexVDofs(i, vdofs);
+            for (int d = 0; d < vdofs.Size(); d++)
+            {
+               (*local_nodes)[vdofs[d]] = coord[d];
+            }
+         }
+      }
+      mesh.PrintNCMesh(os, part, local_nodes.get());
+      return;
+   }
+   MeshPart mesh_part;
+   ExtractPart(part_id, mesh_part);
+   mesh_part.Print(os);
+}
+
 std::unique_ptr<FiniteElementSpace>
 MeshPartitioner::ExtractFESpace(MeshPart &mesh_part,
                                 const FiniteElementSpace &global_fespace) const
 {
+   MFEM_VERIFY(mesh.Conforming(),
+               "ExtractFESpace not supported for non-conforming meshes");
    mesh_part.GetMesh(); // initialize 'mesh_part.mesh'
    // Note: the nodes of 'mesh_part.mesh' are not set by GetMesh() unless they
    // were already constructed, e.g. by ExtractPart().
@@ -15450,26 +15619,15 @@ MeshPartitioner::ExtractGridFunction(const MeshPart &mesh_part,
                                      const GridFunction &global_gf,
                                      FiniteElementSpace &local_fespace) const
 {
-   std::unique_ptr<GridFunction> local_gf(new GridFunction(&local_fespace));
-
-   // Transfer data from 'global_gf' to 'local_gf'.
-   Array<int> gvdofs, lvdofs;
-   Vector loc_vals;
+   MFEM_VERIFY(mesh.Conforming(),
+               "ExtractGridFunction not supported for non-conforming meshes");
    const int part_id = mesh_part.my_part_id;
    const int num_elems = part_to_element.RowSize(part_id);
    const int *elem_list = part_to_element.GetRow(part_id); // sorted
-   for (int loc_elem_id = 0; loc_elem_id < num_elems; loc_elem_id++)
-   {
-      const int glob_elem_id = elem_list[loc_elem_id];
-      DofTransformation glob_dt, local_dt;
-      global_gf.FESpace()->GetElementVDofs(glob_elem_id, gvdofs, glob_dt);
-      global_gf.GetSubVector(gvdofs, loc_vals);
-      glob_dt.InvTransformPrimal(loc_vals);
-      local_fespace.GetElementVDofs(loc_elem_id, lvdofs, local_dt);
-      local_dt.TransformPrimal(loc_vals);
-      local_gf->SetSubVector(lvdofs, loc_vals);
-   }
-   return local_gf;
+   // Borrow the table row without copying or modifying its element IDs.
+   const Array<int> global_elem_ids(const_cast<int *>(elem_list), num_elems);
+   return ExtractElementwiseGridFunction(global_elem_ids, global_gf,
+                                         local_fespace);
 }
 
 
