@@ -211,6 +211,8 @@ void GradientIntegrator::AssemblePA(const FiniteElementSpace &trial_fes,
    const int dimsToStore = dims * dims;
    nq = ir->GetNPoints();
    dim = mesh->Dimension();
+   MFEM_VERIFY(mesh->SpaceDimension() == dim, "PA GradientIntegrator requires "
+               "the space dimension to equal the mesh dimension");
    ne = trial_fes.GetNE();
    geom = mesh->GetGeometricFactors(*ir, GeometricFactors::JACOBIANS |
                                     GeometricFactors::DETERMINANTS);
