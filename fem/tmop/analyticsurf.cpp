@@ -20,9 +20,10 @@ namespace mfem
 
 CompositeSurfaceTransformation::CompositeSurfaceTransformation
 (const Array<AnalyticSurface *> &surf, Array<int> dof_surface,
- Ordering::Type ordering)
-   : surfaces(surf), dof_to_surface(std::move(dof_surface))
+ int vector_dim, Ordering::Type ordering)
+   : surfaces(surf), dof_to_surface(std::move(dof_surface)), vdim(vector_dim)
 {
+   MFEM_VERIFY(vdim > 0, "invalid vector dimension");
    MFEM_VERIFY(ordering == Ordering::byNODES,
                "CompositeSurfaceTransformation requires Ordering::byNODES.");
    for (int i = 0; i < dof_to_surface.Size(); i++)
@@ -48,6 +49,7 @@ void CompositeSurfaceTransformation::AssembleMapJacobian(const Vector &t,
    MFEM_VERIFY(t.Size() == dim * ndof, "invalid parametric state size");
    jac.SetSize(dim * dim * ndof, Device::GetMemoryType());
    jac.UseDevice(true);
+   if (ndof == 0) { return; }
    real_t *J = jac.HostWrite();
    std::fill(J, J + jac.Size(), 0.0);
 
@@ -89,6 +91,7 @@ void CompositeSurfaceTransformation::AssembleMapHessian(const Vector &t,
    MFEM_VERIFY(t.Size() == dim * ndof, "invalid parametric state size");
    map_hess.SetSize(dim * dim * dim * ndof, Device::GetMemoryType());
    map_hess.UseDevice(true);
+   if (ndof == 0) { return; }
    real_t *H = map_hess.HostWrite();
    std::fill(H, H + map_hess.Size(), 0.0);
 
@@ -151,15 +154,12 @@ void CompositeSurfaceTransformation::PushForwardTangent(const Vector &t,
                                                         Vector &dx) const
 {
    MFEM_VERIFY(t.Size() == dt.Size(), "incompatible state and direction");
-   MFEM_VERIFY(dof_to_surface.Size() > 0 &&
-               t.Size() % dof_to_surface.Size() == 0,
+   MFEM_VERIFY(t.Size() == vdim * dof_to_surface.Size(),
                "invalid parametric state size");
 
-   const int ndof = dof_to_surface.Size();
-   const int dim = t.Size() / ndof;
-   AssembleMapJacobian(t, dim, map_jac);
+   AssembleMapJacobian(t, vdim, map_jac);
 
-   ApplyMapJacobian(dt, dx, dim);
+   ApplyMapJacobian(dt, dx, vdim);
 }
 
 void CompositeSurfaceTransformation::ApplyMapJacobian(const Vector &dt,
@@ -191,13 +191,11 @@ void CompositeSurfaceTransformation::PullBackDual(const Vector &t,
                                                   Vector &rt) const
 {
    MFEM_VERIFY(t.Size() == rx.Size(), "incompatible state and dual vector");
-   MFEM_VERIFY(dof_to_surface.Size() > 0 &&
-               t.Size() % dof_to_surface.Size() == 0,
+   MFEM_VERIFY(t.Size() == vdim * dof_to_surface.Size(),
                "invalid parametric state size");
 
    const int ndof = dof_to_surface.Size();
-   const int dim = t.Size() / ndof;
-   AssembleMapJacobian(t, dim, map_jac_work);
+   AssembleMapJacobian(t, vdim, map_jac_work);
 
    rt.SetSize(t.Size(), Device::GetMemoryType());
    rt.UseDevice(true);
@@ -207,12 +205,12 @@ void CompositeSurfaceTransformation::PullBackDual(const Vector &t,
 
    mfem::forall(ndof, [=] MFEM_HOST_DEVICE (int i)
    {
-      for (int a = 0; a < dim; a++)
+      for (int a = 0; a < vdim; a++)
       {
          real_t value = 0.0;
-         for (int c = 0; c < dim; c++)
+         for (int c = 0; c < vdim; c++)
          {
-            value += J[i + ndof * (c + dim * a)] * RX[i + c * ndof];
+            value += J[i + ndof * (c + vdim * a)] * RX[i + c * ndof];
          }
          RT[i + a * ndof] = value;
       }
@@ -221,24 +219,21 @@ void CompositeSurfaceTransformation::PullBackDual(const Vector &t,
 
 void CompositeSurfaceTransformation::CacheEvalPoint(const Vector &t) const
 {
-   MFEM_VERIFY(dof_to_surface.Size() > 0 &&
-               t.Size() % dof_to_surface.Size() == 0,
+   MFEM_VERIFY(t.Size() == vdim * dof_to_surface.Size(),
                "invalid parametric state size");
 
-   const int dim = t.Size() / dof_to_surface.Size();
-   AssembleMapJacobian(t, dim, map_jac);
-   AssembleMapHessian(t, dim);
-   map_dim = dim;
+   AssembleMapJacobian(t, vdim, map_jac);
+   AssembleMapHessian(t, vdim);
    ParametricStateTransformation::CacheEvalPoint(t);
 }
 
 void CompositeSurfaceTransformation::PushForwardTangentAtEvalPoint(
    const Vector &dt, Vector &dx) const
 {
-   MFEM_VERIFY(eval_point && dt.Size() == map_dim * dof_to_surface.Size(),
+   MFEM_VERIFY(eval_point && dt.Size() == vdim * dof_to_surface.Size(),
                "incompatible state and direction");
 
-   ApplyMapJacobian(dt, dx, map_dim);
+   ApplyMapJacobian(dt, dx, vdim);
 }
 
 void CompositeSurfaceTransformation::PullBackHessianAction(
@@ -248,16 +243,13 @@ void CompositeSurfaceTransformation::PullBackHessianAction(
    MFEM_VERIFY(t.Size() == rx.Size() && t.Size() == dt.Size() &&
                t.Size() == hx_dx.Size(),
                "incompatible gradient action vectors");
-   MFEM_VERIFY(dof_to_surface.Size() > 0 &&
-               t.Size() % dof_to_surface.Size() == 0,
+   MFEM_VERIFY(t.Size() == vdim * dof_to_surface.Size(),
                "invalid parametric state size");
 
-   const int ndof = dof_to_surface.Size();
-   const int dim = t.Size() / ndof;
-   AssembleMapJacobian(t, dim, map_jac);
-   AssembleMapHessian(t, dim);
+   AssembleMapJacobian(t, vdim, map_jac);
+   AssembleMapHessian(t, vdim);
 
-   ApplyMapHessianAction(rx, dt, hx_dx, rt, dim);
+   ApplyMapHessianAction(rx, dt, hx_dx, rt, vdim);
 }
 
 void CompositeSurfaceTransformation::ApplyMapHessianAction(
@@ -298,11 +290,11 @@ void CompositeSurfaceTransformation::PullBackHessianActionAtEvalPoint(
    const Vector &rx, const Vector &dt, const Vector &hx_dx, Vector &rt) const
 {
    const int ndof = dof_to_surface.Size();
-   MFEM_VERIFY(eval_point && rx.Size() == map_dim * ndof &&
+   MFEM_VERIFY(eval_point && rx.Size() == vdim * ndof &&
                dt.Size() == rx.Size() && hx_dx.Size() == rx.Size(),
                "incompatible gradient action vectors");
 
-   ApplyMapHessianAction(rx, dt, hx_dx, rt, map_dim);
+   ApplyMapHessianAction(rx, dt, hx_dx, rt, vdim);
 }
 
 void Analytic2DCurve::ConvertPhysCoordToParam(const Vector &coord_x,

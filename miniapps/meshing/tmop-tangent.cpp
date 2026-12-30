@@ -29,9 +29,10 @@ using namespace std;
 
 int main (int argc, char *argv[])
 {
-   // Initialize MPI.
+   // Initialize MPI and HYPRE.
    Mpi::Init();
    int myid = Mpi::WorldRank();
+   Hypre::Init();
    int dim           = 2;
    int rs_levels     = 1;
    int mesh_poly_deg = 2;
@@ -132,12 +133,12 @@ int main (int argc, char *argv[])
    ParGridFunction x0(coord_x);
 
    // Compute the minimum det(J) of the starting mesh.
+   const IntegrationRule &ir =
+      IntRules.Get(pfes_mesh.GetTypicalFE()->GetGeomType(), quad_order);
    real_t min_detJ = infinity();
    const int NE = pmesh.GetNE();
    for (int e = 0; e < NE; e++)
    {
-      const IntegrationRule &ir =
-         IntRules.Get(pfes_mesh.GetFE(0)->GetGeomType(), quad_order);
       ElementTransformation *transf = pmesh.GetElementTransformation(e);
       for (int j = 0; j < ir.GetNPoints(); j++)
       {
@@ -390,6 +391,7 @@ int main (int argc, char *argv[])
 
    CompositeSurfaceTransformation surfaces(surf_array,
                                            std::move(dof_to_surface),
+                                           pfes_mesh.GetVDim(),
                                            pfes_mesh.GetOrdering());
    surfaces.InverseTransformState(coord_x, coord_t);
 
@@ -429,8 +431,6 @@ int main (int argc, char *argv[])
    nlf->SetEssentialVDofs(ess_vdofs);
    nlf->AddDomainIntegrator(integ);
    if (pa) { nlf->Setup(); }
-   const IntegrationRule &ir =
-      IntRules.Get(pfes_mesh.GetFE(0)->GetGeomType(), quad_order);
    TMOPNewtonSolver solver(pfes_mesh.GetComm(), ir, 0);
    solver.SetOperator(*nlf);
    solver.SetPreconditioner(minres);

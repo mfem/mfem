@@ -72,7 +72,8 @@ public:
 class CompositeSurfaceTransformation : public ParametricStateTransformation
 {
 protected:
-   const Array<AnalyticSurface *> &surfaces;
+   /// Non-owning surface pointers; the pointed-to objects must outlive this.
+   Array<AnalyticSurface *> surfaces;
    Array<int> dof_to_surface;
    /// Used for caching gradients and jacobians - reused during the
    /// action of the Hessian during the linear solve in Newton.
@@ -80,7 +81,7 @@ protected:
    /// Reusable Jacobian scratch space for explicit-state dual pullbacks - used
    /// during line search, where the state changes often.
    mutable Vector map_jac_work;
-   mutable int map_dim = 0;
+   const int vdim;
 
    /// Assemble the nodal Jacobian dx/dt = DPhi(t) for all surface dofs.
    void AssembleMapJacobian(const Vector &t, int dim, Vector &jac) const;
@@ -100,6 +101,7 @@ public:
    /// Construct a mesh-wide transformation from all surfaces and their nodes.
    CompositeSurfaceTransformation(const Array<AnalyticSurface *> &surf,
                                   Array<int> dof_surface,
+                                  int vector_dim,
                                   Ordering::Type ordering);
 
    /// Surface corresponding to dof_id.
