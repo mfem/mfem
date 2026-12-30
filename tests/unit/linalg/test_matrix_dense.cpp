@@ -1170,6 +1170,277 @@ TEST_CASE("Exponential", "[DenseMatrix]")
    REQUIRE(A(1,1) == MFEM_Approx(expA(1,1)));
 }
 
+TEST_CASE("Exponential stable large eigenvalues", "[DenseMatrix]")
+{
+   const real_t tol = MFEM_PRECISION_SWITCH(1e-12, 1e-5);
+   const real_t scale = MFEM_PRECISION_SWITCH(1000.0, 50.0);
+
+   // Large negative trace with eigenvalues 0 and -2*scale: exp(m) underflows
+   // while exp(m) * cosh(g) remains finite.
+   DenseMatrix A({{-scale, scale},
+      {scale, -scale}});
+   A.Exponential();
+   for (int i = 0; i < 2; i++)
+   {
+      for (int j = 0; j < 2; j++)
+      {
+         REQUIRE(A(i,j) == MFEM_Approx(0.5, tol, tol));
+      }
+   }
+
+   // Upper triangular matrix with eigenvalues -5 and -15.
+   DenseMatrix B({{-5.0, 10.0},
+      {0.0, -15.0}});
+   B.Exponential();
+   const real_t e5 = std::exp(-5.0);
+   const real_t e15 = std::exp(-15.0);
+   REQUIRE(B(0,0) == MFEM_Approx(e5, tol, tol));
+   REQUIRE(B(0,1) == MFEM_Approx(e5 - e15, tol, tol));
+   REQUIRE(B(1,0) == MFEM_Approx(0.0, tol, tol));
+   REQUIRE(B(1,1) == MFEM_Approx(e15, tol, tol));
+
+   // Nearly triangular matrix: small eigenvalue entry should not be lost to
+   // cancellation.
+   const real_t big = MFEM_PRECISION_SWITCH(600.0, 50.0);
+   DenseMatrix C({{big, real_t(1.0)},
+      {real_t(0.0), real_t(-1.0)}});
+   C.Exponential();
+   const real_t ebig = std::exp(big);
+   REQUIRE(C(0,0) == MFEM_Approx(ebig, tol, tol));
+   REQUIRE(C(0,1) == MFEM_Approx((ebig - std::exp(-1.0)) / (big + 1.0),
+                                 tol, tol));
+   REQUIRE(C(1,0) == MFEM_Approx(0.0, tol, tol));
+   REQUIRE(C(1,1) == MFEM_Approx(std::exp(-1.0), tol, tol));
+
+   // Overflow side: finite entries must not become NaN.
+   const real_t huge = MFEM_PRECISION_SWITCH(1000.0, 100.0);
+   DenseMatrix D({{huge, real_t(0.0)},
+      {real_t(0.0), real_t(0.0)}});
+   D.Exponential();
+   REQUIRE(std::isinf(D(0,0)));
+   REQUIRE(D(0,0) > 0.0);
+   REQUIRE(D(0,1) == MFEM_Approx(0.0, tol, tol));
+   REQUIRE(D(1,0) == MFEM_Approx(0.0, tol, tol));
+   REQUIRE(D(1,1) == MFEM_Approx(1.0, tol, tol));
+
+   // Repeated eigenvalues with overflowing exp(m) and zero off-diagonals.
+   DenseMatrix F({{huge, real_t(0.0)},
+      {real_t(0.0), huge}});
+   F.Exponential();
+   REQUIRE(std::isinf(F(0,0)));
+   REQUIRE(F(0,1) == MFEM_Approx(0.0, tol, tol));
+   REQUIRE(F(1,0) == MFEM_Approx(0.0, tol, tol));
+   REQUIRE(std::isinf(F(1,1)));
+
+   // Distinct close eigenvalues with overflowing exp(m) and zero off-diagonals.
+   DenseMatrix G({{huge, real_t(0.0)},
+      {real_t(0.0), huge - real_t(1.0)}});
+   G.Exponential();
+   REQUIRE(std::isinf(G(0,0)));
+   REQUIRE(G(0,1) == MFEM_Approx(0.0, tol, tol));
+   REQUIRE(G(1,0) == MFEM_Approx(0.0, tol, tol));
+   REQUIRE(std::isinf(G(1,1)));
+
+   // Preservation test: exp(big) overflows, but cosh(big) and sinh(big)
+   // remain finite.
+   const real_t big_cosh = MFEM_PRECISION_SWITCH(710.0, 89.0);
+   DenseMatrix E({{real_t(0.0), big_cosh},
+      {big_cosh, real_t(0.0)}});
+   E.Exponential();
+   const real_t ch = std::cosh(big_cosh);
+   const real_t sh = std::sinh(big_cosh);
+   REQUIRE(std::isfinite(E(0,0)));
+   REQUIRE(std::isfinite(E(0,1)));
+   REQUIRE(E(0,0) == MFEM_Approx(ch, tol, tol));
+   REQUIRE(E(0,1) == MFEM_Approx(sh, tol, tol));
+   REQUIRE(E(1,0) == MFEM_Approx(sh, tol, tol));
+   REQUIRE(E(1,1) == MFEM_Approx(ch, tol, tol));
+
+#ifdef MFEM_USE_DOUBLE
+   // Global entry scaling loses a small entry whose product with a large one
+   // is moderate.
+   DenseMatrix Q({{1.0, 1e200},
+      {0.0, 0.0}});
+   Q.Exponential();
+   REQUIRE(Q(0,0) == MFEM_Approx(std::exp(1.0), tol, tol));
+   REQUIRE(Q(0,1) == MFEM_Approx((std::exp(1.0) - 1.0) * 1e200, tol, tol));
+   REQUIRE(Q(1,0) == MFEM_Approx(0.0, tol, tol));
+   REQUIRE(Q(1,1) == MFEM_Approx(1.0, tol, tol));
+
+   DenseMatrix R({{0.0, 1e200},
+      {1e-200, 0.0}});
+   R.Exponential();
+   const real_t ch1 = std::cosh(1.0);
+   const real_t sh1 = std::sinh(1.0);
+   REQUIRE(R(0,0) == MFEM_Approx(ch1, tol, tol));
+   REQUIRE(R(0,1) == MFEM_Approx(sh1 * 1e200, tol, tol));
+   REQUIRE(R(1,0) == MFEM_Approx(sh1 * 1e-200, tol, tol));
+   REQUIRE(R(1,1) == MFEM_Approx(ch1, tol, tol));
+
+   // Highly unequal coefficients near nearly repeated eigenvalues:
+   // evaluating (1 - delta/g) / 2 directly loses the smaller term.
+   DenseMatrix S({{40.0, 1.0},
+      {4.5474735e-13, -40.0}});
+   S.Exponential();
+   REQUIRE(S(0,0) == MFEM_Approx(2.3538526683702131e17, 1e-10, 1e-10));
+   REQUIRE(S(0,1) == MFEM_Approx(2942315835462766.1, 1e-10, 1e-10));
+   REQUIRE(S(1,0) == MFEM_Approx(1338.0103290397289, 1e-10, 1e-10));
+   REQUIRE(S(1,1) == MFEM_Approx(16.72512911299661, 1e-10, 1e-10));
+
+   DenseMatrix T({{200.0, 1.0},
+      {1e-60, -200.0}});
+   T.Exponential();
+   REQUIRE(T(0,0) == MFEM_Approx(7.2259737681257493e86, 1e-10, 1e-10));
+   REQUIRE(T(0,1) == MFEM_Approx(1.8064934420314373e84, 1e-10, 1e-10));
+   REQUIRE(T(1,0) == MFEM_Approx(1.8064934420314373e24, 1e-10, 1e-10));
+   REQUIRE(T(1,1) == MFEM_Approx(4.5162336050785933e21, 1e-10, 1e-10));
+
+   // Separate exponential factors at the overflow boundary.
+   DenseMatrix V({{709.9, 0.0},
+      {0.0, 709.7}});
+   V.Exponential();
+   REQUIRE(std::isinf(V(0,0)));
+   REQUIRE(V(0,0) > 0.0);
+   REQUIRE(V(0,1) == MFEM_Approx(0.0, tol, tol));
+   REQUIRE(V(1,0) == MFEM_Approx(0.0, tol, tol));
+   REQUIRE(V(1,1) == MFEM_Approx(std::exp(709.7), 1e-10, 1e-10));
+
+   // Discriminant cancellation for a nearly defective matrix.
+   DenseMatrix H({{1e10, 1e10},
+      {
+         std::nextafter(-1e10, -std::numeric_limits<real_t>::infinity()),
+         -1e10
+      }});
+   H.Exponential();
+   // The nearly defective eigenvalues make the entries sensitive to a few ulps
+   // in the discriminant; compare with a correspondingly wider tolerance.
+   const real_t tol_h = 1e-10;
+   REQUIRE(H(0,0) == MFEM_Approx(-8904086.7373999339, tol_h, tol_h));
+   REQUIRE(H(0,1) == MFEM_Approx(-8904087.7298101364, tol_h, tol_h));
+   REQUIRE(H(1,0) == MFEM_Approx(8904087.7298101381, tol_h, tol_h));
+   REQUIRE(H(1,1) == MFEM_Approx(8904088.722220339, tol_h, tol_h));
+
+   // Large nilpotent matrix: scaling avoids discriminant overflow.
+   DenseMatrix N({{1e155, 1e155},
+      {-1e155, -1e155}});
+   N.Exponential();
+   REQUIRE(std::isfinite(N(0,0)));
+   REQUIRE(N(0,0) == MFEM_Approx(1e155));
+   REQUIRE(N(0,1) == MFEM_Approx(1e155));
+   REQUIRE(N(1,0) == MFEM_Approx(-1e155));
+   REQUIRE(N(1,1) == MFEM_Approx(-1e155));
+
+   // A tiny off-diagonal coefficient must be included before exponentiation.
+   DenseMatrix O({{709.5, 1e-10},
+      {1e10, 709.5}});
+   O.Exponential();
+   REQUIRE(std::isfinite(O(0,1)));
+   REQUIRE(O(0,1) == MFEM_Approx(1.5923815398295777e298));
+
+   // One overflowing term must not dominate a finite sum after cancellation.
+   DenseMatrix P({{709.325, 1.0},
+      {-0.325125, 710.855}});
+   P.Exponential();
+   REQUIRE(std::isfinite(P(0,0)));
+   REQUIRE(P(0,0) == MFEM_Approx(8.1714797988826981e307));
+   REQUIRE(std::isfinite(P(1,0)));
+   REQUIRE(P(1,0) == MFEM_Approx(-8.2963125029482458e307));
+
+   // Nearly repeated eigenvalues must not trigger destructive refinement of the
+   // small eigenvalue or overwrite the direct formula.
+   DenseMatrix AA({{10.0, 1.0},
+      {0.0, 10.000000000000002}});
+   AA.Exponential();
+   REQUIRE(AA(0,0) == MFEM_Approx(22026.465794806717, 1e-12, 1e-12));
+   REQUIRE(AA(0,1) == MFEM_Approx(22026.465794806736, 1e-12, 1e-12));
+   REQUIRE(AA(1,0) == MFEM_Approx(0.0, 1e-12, 1e-12));
+   REQUIRE(AA(1,1) == MFEM_Approx(22026.465794806756, 1e-12, 1e-12));
+
+   DenseMatrix AB({{100.0, 1.0},
+      {0.0, 100.000000000001}});
+   AB.Exponential();
+   REQUIRE(AB(0,0) == MFEM_Approx(2.6881171418161354e43, 1e-12, 1e-12));
+   REQUIRE(AB(0,1) == MFEM_Approx(2.6881171418174725e43, 1e-12, 1e-12));
+   REQUIRE(AB(1,0) == MFEM_Approx(0.0, 1e-12, 1e-12));
+   REQUIRE(AB(1,1) == MFEM_Approx(2.6881171418188095e43, 1e-12, 1e-12));
+
+   // Tiny off-diagonal entries must be preserved in the large-eigenvalue
+   // branch.
+   DenseMatrix AC({{1.0, 1e-165},
+      {1e-165, 1.0}});
+   AC.Exponential();
+   const real_t e1 = std::exp(1.0);
+   REQUIRE(AC(0,0) == MFEM_Approx(e1, 1e-12, 1e-12));
+   REQUIRE(AC(0,1) == MFEM_Approx(e1 * 1e-165, 1e-12, 1e-12));
+   REQUIRE(AC(1,0) == MFEM_Approx(e1 * 1e-165, 1e-12, 1e-12));
+   REQUIRE(AC(1,1) == MFEM_Approx(e1, 1e-12, 1e-12));
+
+   DenseMatrix AD({{0.0, 1e-300},
+      {1e-300, 0.0}});
+   AD.Exponential();
+   REQUIRE(AD(0,0) == MFEM_Approx(1.0, 1e-12, 1e-12));
+   REQUIRE(AD(0,1) == MFEM_Approx(1e-300, 0.0, 1e-12));
+   REQUIRE(AD(1,0) == MFEM_Approx(1e-300, 0.0, 1e-12));
+   REQUIRE(AD(1,1) == MFEM_Approx(1.0, 1e-12, 1e-12));
+
+   // Complex-eigenvalue branch with an overflowing common factor must still
+   // produce the finite off-diagonal entries through the scaled formula.
+   DenseMatrix AE({{710.0, 1e-200},
+      {-1e-200, 710.0}});
+   AE.Exponential();
+   REQUIRE(std::isinf(AE(0,0)));
+   REQUIRE(AE(0,0) > 0.0);
+   REQUIRE(std::isfinite(AE(0,1)));
+   REQUIRE(AE(0,1) == MFEM_Approx(2.2339947661617109905e108, 1e-12, 1e-12));
+   REQUIRE(std::isfinite(AE(1,0)));
+   REQUIRE(AE(1,0) == MFEM_Approx(-2.2339947661617109905e108, 1e-12, 1e-12));
+   REQUIRE(std::isinf(AE(1,1)));
+   REQUIRE(AE(1,1) > 0.0);
+
+   // The fast path must not accept a subnormal common factor.
+   DenseMatrix AF({{-740.0, 700.0},
+      {700.0, -740.0}});
+   AF.Exponential();
+   const real_t subexp = 2.1241771276457945e-18;
+   for (int i = 0; i < 2; i++)
+   {
+      for (int j = 0; j < 2; j++)
+      {
+         REQUIRE(AF(i,j) == MFEM_Approx(subexp, 1e-12, 1e-12));
+      }
+   }
+
+   DenseMatrix AG({{-744.0, 710.0},
+      {710.0, -744.0}});
+   AG.Exponential();
+   const real_t subexp2 = 8.5695421577100648e-16;
+   for (int i = 0; i < 2; i++)
+   {
+      for (int j = 0; j < 2; j++)
+      {
+         REQUIRE(AG(i,j) == MFEM_Approx(subexp2, 1e-12, 1e-12));
+      }
+   }
+
+   // Discriminant split across terms: cancellation in (a - d)^2 / 4 + b * c.
+   DenseMatrix AH({{1e10, 1e10},
+      {-10000000000.000002, -10000000000.000002}});
+   AH.Exponential();
+   REQUIRE(AH(0,0) == MFEM_Approx(9999990464.2628992, 1e-12, 1e-12));
+   REQUIRE(AH(0,1) == MFEM_Approx(9999990463.2628992, 1e-12, 1e-12));
+   REQUIRE(AH(1,0) == MFEM_Approx(-9999990463.2629011, 1e-12, 1e-12));
+   REQUIRE(AH(1,1) == MFEM_Approx(-9999990462.2629011, 1e-12, 1e-12));
+
+   DenseMatrix AI({{1e8, 1e8},
+      {-1e8, -100000000.00000001}});
+   AI.Exponential();
+   REQUIRE(AI(0,0) == MFEM_Approx(126752667.78018362, 1e-12, 1e-12));
+   REQUIRE(AI(0,1) == MFEM_Approx(126752665.93788720, 1e-12, 1e-12));
+   REQUIRE(AI(1,0) == MFEM_Approx(-126752665.93788720, 1e-12, 1e-12));
+   REQUIRE(AI(1,1) == MFEM_Approx(-126752664.09559080, 1e-12, 1e-12));
+#endif
+}
+
 #ifdef MFEM_USE_LAPACK
 
 enum class TestCase { GenEigSPD, GenEigGE, SVD};

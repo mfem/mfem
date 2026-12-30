@@ -28,6 +28,7 @@
 #include <limits>
 #include <algorithm>
 #include <cstdlib>
+#include <cmath>
 #if defined(_MSC_VER) && (_MSC_VER < 1800)
 #include <float.h>
 #define copysign _copysign
@@ -430,6 +431,524 @@ MatrixInverse *DenseMatrix::Inverse() const
    return new DenseMatrixInverse(*this);
 }
 
+namespace
+{
+
+// Scaled value m * 2^e with m in [0.5, 1) (or zero), used by the 2x2
+// Exponential() formula near exponent limits.
+struct ExpScaled
+{
+   real_t m;
+   int e;
+};
+
+ExpScaled ExpMake(real_t x)
+{
+   if (x == 0.0) { return {real_t(0.0), 0}; }
+   int e;
+   const real_t m = std::frexp(x, &e);
+   return {m, e};
+}
+
+ExpScaled ExpNorm(real_t m, int e)
+{
+   if (m == 0.0) { return {real_t(0.0), 0}; }
+   int d;
+   const real_t n = std::frexp(m, &d);
+   return {n, e + d};
+}
+
+ExpScaled ExpNeg(ExpScaled a) { return {-a.m, a.e}; }
+
+ExpScaled ExpAbs(ExpScaled a) { return {std::abs(a.m), a.e}; }
+
+ExpScaled ExpMul(ExpScaled a, ExpScaled b)
+{
+   if (a.m == 0.0 || b.m == 0.0) { return {real_t(0.0), 0}; }
+   return ExpNorm(a.m * b.m, a.e + b.e);
+}
+
+ExpScaled ExpAdd(ExpScaled a, ExpScaled b)
+{
+   if (a.m == 0.0) { return b; }
+   if (b.m == 0.0) { return a; }
+   if (a.e < b.e) { std::swap(a, b); }
+   const int d = a.e - b.e;
+   if (d > 70) { return a; }
+   return ExpNorm(a.m + std::ldexp(b.m, -d), a.e);
+}
+
+ExpScaled ExpSqrt(ExpScaled a)
+{
+   if (a.m <= 0.0) { return {real_t(0.0), 0}; }
+   real_t m = a.m;
+   int e = a.e;
+   if (e % 2 != 0) { m *= 2.0; e -= 1; }
+   return ExpNorm(std::sqrt(m), e / 2);
+}
+
+ExpScaled ExpDiv(ExpScaled a, ExpScaled b)
+{
+   if (a.m == 0.0) { return {real_t(0.0), 0}; }
+   return ExpNorm(a.m / b.m, a.e - b.e);
+}
+
+real_t ExpToReal(ExpScaled a)
+{
+   if (a.m == 0.0) { return 0.0; }
+   if (a.e > 2000)
+   {
+      return std::copysign(std::numeric_limits<real_t>::infinity(), a.m);
+   }
+   if (a.e < -2000) { return 0.0; }
+   return std::ldexp(a.m, a.e);
+}
+
+real_t ExpLogAbs(ExpScaled a)
+{
+   if (a.m == 0.0) { return -std::numeric_limits<real_t>::infinity(); }
+   return std::log(std::abs(a.m)) +
+          a.e * 0.693147180559945309417232121458176568;
+}
+
+// Double-double value (hi + lo) * 2^e for accurate discriminants.
+struct ExpDD
+{
+   real_t hi;
+   real_t lo;
+   int e;
+};
+
+void ExpTwoSum(real_t a, real_t b, real_t &s, real_t &e)
+{
+   s = a + b;
+   const real_t bb = s - a;
+   e = (a - (s - bb)) + (b - bb);
+}
+
+void ExpTwoProd(real_t a, real_t b, real_t &p, real_t &e)
+{
+   p = a * b;
+   e = std::fma(a, b, -p);
+}
+
+ExpDD ExpDDNorm(real_t hi, real_t lo, int e)
+{
+   if (hi == 0.0 && lo == 0.0) { return {real_t(0.0), real_t(0.0), 0}; }
+   real_t s, er;
+   ExpTwoSum(hi, lo, s, er);
+   hi = s;
+   lo = er;
+   if (hi == 0.0) { hi = lo; lo = 0.0; }
+   int d;
+   const real_t m = std::frexp(hi, &d);
+   return {m, std::ldexp(lo, -d), e + d};
+}
+
+ExpDD ExpDDMul(ExpScaled a, ExpScaled b)
+{
+   if (a.m == 0.0 || b.m == 0.0) { return {real_t(0.0), real_t(0.0), 0}; }
+   real_t p, er;
+   ExpTwoProd(a.m, b.m, p, er);
+   return ExpDDNorm(p, er, a.e + b.e);
+}
+
+ExpDD ExpDDAdd(ExpDD a, ExpDD b)
+{
+   if (a.hi == 0.0 && a.lo == 0.0) { return b; }
+   if (b.hi == 0.0 && b.lo == 0.0) { return a; }
+   if (a.e < b.e) { std::swap(a, b); }
+   const int d = a.e - b.e;
+   if (d > 110) { return a; }
+   const real_t bh = std::ldexp(b.hi, -d);
+   const real_t bl = std::ldexp(b.lo, -d);
+   real_t s, er;
+   ExpTwoSum(a.hi, bh, s, er);
+   const real_t low = a.lo + bl + er;
+   real_t s2, e2;
+   ExpTwoSum(s, low, s2, e2);
+   return ExpDDNorm(s2, e2, a.e);
+}
+
+ExpDD ExpDDNeg(ExpDD a) { return {-a.hi, -a.lo, a.e}; }
+ExpDD ExpDDFromReal(real_t x)
+{
+   if (x == 0.0) { return {real_t(0.0), real_t(0.0), 0}; }
+   int e;
+   const real_t m = std::frexp(x, &e);
+   return {m, real_t(0.0), e};
+}
+
+ExpDD ExpDDSubReal(real_t a, real_t d)
+{
+   return ExpDDAdd(ExpDDFromReal(a), ExpDDNeg(ExpDDFromReal(d)));
+}
+
+ExpDD ExpDDSqr(ExpDD a)
+{
+   if (a.hi == 0.0 && a.lo == 0.0)
+   {
+      return {real_t(0.0), real_t(0.0), 0};
+   }
+   real_t p, pe, t, te;
+   ExpTwoProd(a.hi, a.hi, p, pe);
+   ExpDD r = ExpDDNorm(p, pe, 2*a.e);
+   ExpTwoProd(a.hi, a.lo, t, te);
+   t *= 2.0;
+   te *= 2.0;
+   r = ExpDDAdd(r, ExpDDNorm(t, te, 2*a.e));
+   r = ExpDDAdd(r, ExpDDNorm(a.lo * a.lo, real_t(0.0), 2*a.e));
+   return r;
+}
+
+int ExpDDSign(ExpDD a)
+{
+   if (a.hi > 0.0) { return 1; }
+   if (a.hi < 0.0) { return -1; }
+   if (a.lo > 0.0) { return 1; }
+   if (a.lo < 0.0) { return -1; }
+   return 0;
+}
+
+ExpScaled ExpDDToScaled(ExpDD a)
+{
+   if (a.hi == 0.0 && a.lo == 0.0) { return {real_t(0.0), 0}; }
+   if (a.hi == 0.0) { return {a.lo, a.e}; }
+   return ExpNorm(a.hi + a.lo, a.e);
+}
+
+int ExpLessMag(ExpScaled a, ExpScaled b)
+{
+   const real_t aa = std::fabs(a.m), ab = std::fabs(b.m);
+   if (aa == 0.0) { return ab != 0.0; }
+   if (ab == 0.0) { return 0; }
+   return a.e != b.e ? a.e < b.e : aa < ab;
+}
+
+real_t ExpTerm(ExpScaled c, real_t lambda)
+{
+   if (c.m == 0.0) { return 0.0; }
+   const real_t sgn = c.m > 0.0 ? 1.0 : -1.0;
+   const real_t log_max = std::log(std::numeric_limits<real_t>::max());
+   const real_t log_min_normal =
+      std::log(std::numeric_limits<real_t>::min());
+   const real_t log_min =
+      std::log(std::numeric_limits<real_t>::denorm_min());
+   if (std::isfinite(lambda) &&
+       lambda <= log_max && lambda >= log_min_normal)
+   {
+      const real_t cd = ExpToReal(c);
+      if (std::isfinite(cd) &&
+          std::fabs(cd) >= std::numeric_limits<real_t>::min())
+      {
+         const real_t v = cd * std::exp(lambda);
+         if (std::isfinite(v) &&
+             std::fabs(v) >= std::numeric_limits<real_t>::min())
+         {
+            return v;
+         }
+      }
+   }
+   if (std::isnan(lambda))
+   {
+      return std::numeric_limits<real_t>::quiet_NaN();
+   }
+   if (lambda == std::numeric_limits<real_t>::infinity())
+   {
+      return sgn * std::numeric_limits<real_t>::infinity();
+   }
+   if (lambda == -std::numeric_limits<real_t>::infinity()) { return 0.0; }
+   const real_t arg = lambda + ExpLogAbs(c);
+   if (arg > log_max) { return sgn * std::numeric_limits<real_t>::infinity(); }
+   if (arg < log_min) { return 0.0; }
+   return sgn * std::exp(arg);
+}
+
+// Sum two scaled exponential terms; gap is lambda1 - lambda2 near overflow.
+real_t ExpSumTerms(ExpScaled c1, real_t l1, ExpScaled c2, real_t l2,
+                   real_t gap)
+{
+   const real_t inf = std::numeric_limits<real_t>::infinity();
+   const real_t nan = std::numeric_limits<real_t>::quiet_NaN();
+   if (c1.m == 0.0 && c2.m == 0.0) { return 0.0; }
+   if (c1.m != 0.0 && std::isnan(l1)) { return nan; }
+   if (c2.m != 0.0 && std::isnan(l2)) { return nan; }
+   const real_t log_max = std::log(std::numeric_limits<real_t>::max());
+   const real_t log_min_normal =
+      std::log(std::numeric_limits<real_t>::min());
+   auto eval_direct = [log_max, log_min_normal](ExpScaled c, real_t l,
+                                                real_t &v)
+   {
+      if (c.m == 0.0) { v = 0.0; return true; }
+      if (!std::isfinite(l) ||
+          l > log_max || l < log_min_normal) { return false; }
+      const real_t cd = ExpToReal(c);
+      if (!std::isfinite(cd) ||
+          std::fabs(cd) < std::numeric_limits<real_t>::min())
+      {
+         return false;
+      }
+      const real_t e = std::exp(l);
+      if (!std::isfinite(e) ||
+          std::fabs(e) < std::numeric_limits<real_t>::min())
+      {
+         return false;
+      }
+      v = cd * e;
+      return std::isfinite(v) &&
+             std::fabs(v) >= std::numeric_limits<real_t>::min();
+   };
+   real_t v1 = 0.0, v2 = 0.0;
+   // Avoid direct subtraction of nearly cancelling terms when the exponent
+   // gap is small; the log-domain path keeps the difference via gap.
+   if (std::fabs(gap) >= 1.0 &&
+       eval_direct(c1, l1, v1) && eval_direct(c2, l2, v2))
+   {
+      return v1 + v2;
+   }
+   if (c1.m == 0.0) { return ExpTerm(c2, l2); }
+   if (c2.m == 0.0) { return ExpTerm(c1, l1); }
+   if (std::fabs(gap) < 1.0 &&
+       std::isfinite(l1) && std::isfinite(l2))
+   {
+      const bool gpos = gap >= 0.0;
+      const ExpScaled sdom = gpos ? c1 : c2;
+      const ExpScaled ssub = gpos ? c2 : c1;
+      const real_t lam = gpos ? l1 : l2;
+      const real_t em = std::expm1(-std::fabs(gap));
+      const ExpDD ddom = {sdom.m, real_t(0.0), sdom.e};
+      const ExpDD dsub = {ssub.m, real_t(0.0), ssub.e};
+      const ExpDD ssum = ExpDDAdd(ddom, dsub);
+      const ExpDD q = ExpDDAdd(ssum, ExpDDMul(ssub, ExpMake(em)));
+      if (q.hi == 0.0 && q.lo == 0.0) { return 0.0; }
+      const ExpScaled sq = ExpDDToScaled(q);
+      const real_t sign = sq.m > 0.0 ? 1.0 : -1.0;
+      const real_t arg = lam + ExpLogAbs(sq);
+      if (std::isnan(arg)) { return nan; }
+      if (arg > log_max) { return sign * inf; }
+      if (arg < std::log(std::numeric_limits<real_t>::denorm_min()))
+      {
+         return 0.0;
+      }
+      return sign * std::exp(arg);
+   }
+   const real_t a1 = l1 + ExpLogAbs(c1);
+   const real_t a2 = l2 + ExpLogAbs(c2);
+   const real_t s1 = c1.m > 0.0 ? 1.0 : -1.0;
+   const real_t s2 = c2.m > 0.0 ? 1.0 : -1.0;
+   if (std::isnan(a1) || std::isnan(a2)) { return nan; }
+   if (a1 == inf || a2 == inf)
+   {
+      if (a1 == inf && a2 == inf)
+      {
+         return s1 == s2 ? s1 * inf : nan;
+      }
+      return (a1 == inf ? s1 : s2) * inf;
+   }
+   const real_t d = gap + (ExpLogAbs(c1) - ExpLogAbs(c2));
+   real_t lam, logc, sign_dom, sign_sub, delta;
+   if (d >= 0.0)
+   {
+      lam = l1;
+      logc = ExpLogAbs(c1);
+      sign_dom = s1;
+      sign_sub = s2;
+      delta = d;
+   }
+   else
+   {
+      lam = l2;
+      logc = ExpLogAbs(c2);
+      sign_dom = s2;
+      sign_sub = s1;
+      delta = -d;
+   }
+   real_t factor;
+   if (delta > 40.0)
+   {
+      factor = 1.0;
+   }
+   else if (sign_dom == sign_sub)
+   {
+      factor = 1.0 + std::exp(-delta);
+   }
+   else
+   {
+      factor = -std::expm1(-delta);
+   }
+   if (factor == 0.0) { return 0.0; }
+   if (std::fabs(lam) > 1e6)
+   {
+      return lam > 0.0 ? sign_dom * inf : 0.0;
+   }
+   const real_t arg = lam + logc + std::log(std::fabs(factor));
+   const real_t log_min =
+      std::log(std::numeric_limits<real_t>::denorm_min());
+   if (arg > log_max) { return sign_dom * inf; }
+   if (arg < log_min) { return 0.0; }
+   return sign_dom * std::exp(arg);
+}
+
+
+// Accurate 2x2 matrix exponential for large-spread entries.
+void Exp2x2(real_t a, real_t b, real_t c, real_t d,
+            real_t &o00, real_t &o01, real_t &o10, real_t &o11)
+{
+   if (!std::isfinite(a) || !std::isfinite(b) ||
+       !std::isfinite(c) || !std::isfinite(d) ||
+       std::isnan(a) || std::isnan(b) ||
+       std::isnan(c) || std::isnan(d))
+   {
+      o00 = o01 = o10 = o11 = std::numeric_limits<real_t>::quiet_NaN();
+      return;
+   }
+   // Preserve the original formula in the well-conditioned range.
+   {
+      const real_t delta0 = 0.5*(a - d);
+      const real_t dterm = (a - d)*(a - d);
+      const real_t bcterm = 4.0*b*c;
+      const real_t e0 = dterm + bcterm;
+      const real_t f0 = std::exp(0.5*(a + d));
+      const real_t g0 = std::sqrt(std::abs(e0)) / 2.0;
+      const real_t min_normal = std::numeric_limits<real_t>::min();
+      bool safe = std::isfinite(e0) && std::fabs(e0) >= min_normal &&
+                  std::isfinite(f0) && std::fabs(f0) >= min_normal &&
+                  std::isfinite(g0);
+      if (safe &&
+          std::fabs(e0) < 1e-6 * (std::fabs(dterm) + std::fabs(bcterm)))
+      {
+         safe = false;
+      }
+      if (safe && e0 > 0.0 &&
+          std::fabs(g0 - std::fabs(delta0)) <
+          1e-2 * std::max(g0, std::fabs(delta0)))
+      {
+         safe = false;
+      }
+      if (safe)
+      {
+         real_t r00, r01, r10, r11;
+         if (e0 > 0.0)
+         {
+            const real_t sg = std::sinh(g0) / g0;
+            r00 = std::cosh(g0) + delta0 * sg;
+            r01 = b * sg;
+            r10 = c * sg;
+            r11 = std::cosh(g0) - delta0 * sg;
+         }
+         else
+         {
+            const real_t sg = std::sin(g0) / g0;
+            r00 = std::cos(g0) + delta0 * sg;
+            r01 = b * sg;
+            r10 = c * sg;
+            r11 = std::cos(g0) - delta0 * sg;
+         }
+         r00 *= f0;
+         r01 *= f0;
+         r10 *= f0;
+         r11 *= f0;
+         if (std::isfinite(r00) && std::isfinite(r01) &&
+             std::isfinite(r10) && std::isfinite(r11))
+         {
+            o00 = r00; o01 = r01; o10 = r10; o11 = r11;
+            return;
+         }
+      }
+   }
+   const ExpScaled sa = ExpMake(a), sb = ExpMake(b);
+   const ExpScaled sc = ExpMake(c), sd = ExpMake(d);
+   ExpDD delta_dd = ExpDDSubReal(a, d);
+   delta_dd.e -= 1; // delta = (a - d) / 2
+   const ExpScaled sdelta = ExpDDToScaled(delta_dd);
+   const ExpScaled sm = ExpAdd(ExpMake(0.5*a), ExpMake(0.5*d));
+   const ExpScaled sbc = ExpMul(sb, sc);
+   const ExpDD ddD = ExpDDAdd(ExpDDSqr(delta_dd), ExpDDMul(sb, sc));
+   const int dsign = ExpDDSign(ddD);
+   if (dsign == 0)
+   {
+      const real_t m = ExpToReal(sm);
+      const real_t delta = ExpToReal(sdelta);
+      o00 = ExpTerm(ExpMake(1.0 + delta), m);
+      o01 = ExpTerm(sb, m);
+      o10 = ExpTerm(sc, m);
+      o11 = ExpTerm(ExpMake(1.0 - delta), m);
+      return;
+   }
+   const ExpScaled sD = ExpDDToScaled(ddD);
+   const ExpScaled sg = ExpSqrt(ExpAbs(sD));
+   ExpScaled sl1 = ExpAdd(sm, sg);
+   ExpScaled sl2 = ExpAdd(sm, ExpNeg(sg));
+   {
+      const ExpDD dd_det =
+         ExpDDAdd(ExpDDMul(sa, sd), ExpDDNeg(ExpDDMul(sb, sc)));
+      const ExpScaled sdet = ExpDDToScaled(dd_det);
+      // Refine only a genuinely separated small eigenvalue; when the roots
+      // are close, det/lambda can cross the other root and reverse ordering.
+      const bool l1_small = ExpLessMag(sl1, sl2);
+      ExpScaled &small = l1_small ? sl1 : sl2;
+      const ExpScaled &large = l1_small ? sl2 : sl1;
+      if (large.m != 0.0)
+      {
+         const real_t log_small = ExpLogAbs(small);
+         const real_t log_large = ExpLogAbs(large);
+         if (small.m == 0.0 ||
+             log_small < log_large - 1.3862943611198906) // |small| < |large|/4
+         {
+            const ExpScaled refined = ExpDiv(sdet, large);
+            if (small.m == 0.0 || ExpLessMag(refined, large))
+            {
+               small = refined;
+            }
+         }
+      }
+   }
+   if (dsign > 0)
+   {
+      ExpScaled scp, scm;
+      if (sdelta.m >= 0.0)
+      {
+         const ExpScaled den =
+            ExpMul(ExpMul(sg, ExpAdd(sg, sdelta)), ExpMake(2.0));
+         scm = ExpDiv(sbc, den);
+         scp = ExpAdd({real_t(1.0), 0}, ExpNeg(scm));
+      }
+      else
+      {
+         const ExpScaled den =
+            ExpMul(ExpMul(sg, ExpAdd(sg, ExpNeg(sdelta))), ExpMake(2.0));
+         scp = ExpDiv(sbc, den);
+         scm = ExpAdd({real_t(1.0), 0}, ExpNeg(scp));
+      }
+      const ExpScaled hb = ExpDiv(sb, ExpMul(sg, ExpMake(2.0)));
+      const ExpScaled hc = ExpDiv(sc, ExpMul(sg, ExpMake(2.0)));
+      const real_t l1 = ExpToReal(sl1);
+      const real_t l2 = ExpToReal(sl2);
+      const real_t gap = 2.0 * ExpToReal(sg);
+      o00 = ExpSumTerms(scp, l1, scm, l2, gap);
+      o01 = ExpSumTerms(hb, l1, ExpNeg(hb), l2, gap);
+      o10 = ExpSumTerms(hc, l1, ExpNeg(hc), l2, gap);
+      o11 = ExpSumTerms(scm, l1, scp, l2, gap);
+      return;
+   }
+   const real_t m = ExpToReal(sm);
+   const real_t g = ExpToReal(sg);
+   const real_t delta = ExpToReal(sdelta);
+   const real_t sgg = (g == 0.0 || !std::isfinite(g))
+                      ? 1.0 : std::sin(g) / g;
+   auto ev = [m](real_t coeff)
+   {
+      return ExpTerm(ExpMake(coeff), m);
+   };
+   o00 = ev(std::cos(g) + delta * sgg);
+   o01 = ev(b * sgg);
+   o10 = ev(c * sgg);
+   o11 = ev(std::cos(g) - delta * sgg);
+}
+
+} // namespace
+
+
 void DenseMatrix::Exponential()
 {
    MFEM_ASSERT(Height() == Width() && Height() <= 2,
@@ -447,39 +966,12 @@ void DenseMatrix::Exponential()
       }
       case 2:
       {
-         /// Formulas from Corollary 2.4 of doi:10.1109/9.233156
-         /// Note typo in the paper, in the prefactor in the equation under (i).
-         const real_t a = data[0];
-         const real_t b = data[1];
-         const real_t c = data[2];
-         const real_t d = data[3];
-         const real_t e = (a - d)*(a - d) + 4*b*c;
-         const real_t f = std::exp((a + d)/2.0);
-         const real_t g = std::sqrt(std::abs(e)) / 2.0;
-
-         if (e == 0)
-         {
-            data[0] = 1.0 + (a - d)/2.0;
-            data[3] = 1.0 - (a - d)/2.0;
-         }
-         else if (e > 0)
-         {
-            data[0] = std::cosh(g) + (a - d)/2 * std::sinh(g) / g;
-            data[1] = b * std::sinh(g) / g;
-            data[2] = c * std::sinh(g) / g;
-            data[3] = std::cosh(g) - (a - d)/2 * std::sinh(g) / g;
-         }
-         else
-         {
-            data[0] = std::cos(g) + (a - d)/2 * std::sin(g) / g;
-            data[1] = b * std::sin(g) / g;
-            data[2] = c * std::sin(g) / g;
-            data[3] = std::cos(g) - (a - d)/2 * std::sin(g) / g;
-         }
-         for (int i = 0; i < 4; i++)
-         {
-            data[i] *= f;
-         }
+         real_t r00, r01, r10, r11;
+         Exp2x2(data[0], data[1], data[2], data[3], r00, r01, r10, r11);
+         data[0] = r00;
+         data[1] = r01;
+         data[2] = r10;
+         data[3] = r11;
          break;
       }
       case 3:
