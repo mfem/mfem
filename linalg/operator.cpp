@@ -170,7 +170,7 @@ void Operator::RecoverFEMSolution(const Vector &X, const Vector &b, Vector &x)
       x.SetSize(P->Height());
       P->Mult(X, x);
    }
-   else if (x.Size() == X.Size() && x.GetData() == X.GetData())
+   else if (&x == &X)
    {
       // X and x point to the same data
 
@@ -180,8 +180,8 @@ void Operator::RecoverFEMSolution(const Vector &X, const Vector &b, Vector &x)
    }
    else
    {
-      // X and x do not share data, e.g. when X is a copy made after
-      // FormLinearSystem()
+      // X and x are distinct vector objects. Assignment handles both
+      // independent storage and alias vectors without probing a host pointer.
       x = X;
    }
 }
