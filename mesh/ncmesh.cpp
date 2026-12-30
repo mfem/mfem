@@ -238,7 +238,7 @@ NCMesh::NCMesh(const NCMesh &other)
    , Geoms(other.Geoms)
    , Legacy(other.Legacy)
    , nodes(other.nodes)
-   , faces(other.faces)
+   , faces(other.faces, *this)
    , using_scaling(other.using_scaling)
    , elements(other.elements)
    , free_element_ids(other.free_element_ids)
@@ -405,10 +405,11 @@ void NCMesh::UnreferenceElement(int elem, Array<int> &elemFaces)
    for (int i = 0; i < gi.nf; i++)
    {
       const int* fv = gi.faces[i];
-      int face = faces.FindId(node[fv[0]], node[fv[1]],
-                              node[fv[2]], node[fv[3]]);
+      int p[4] = { node[fv[0]], node[fv[1]], node[fv[2]], node[fv[3]] };
+      internal::sort4_ext(p[0], p[1], p[2], p[3]);
+      int face = faces.FindId(p[0], p[1], p[2], p[3], elem);
       MFEM_ASSERT(face >= 0, "face not found.");
-      faces[face].ForgetElement(elem);
+      faces[face].ForgetElement(elem, p[3]);
 
       // NOTE: faces.Delete() called later to avoid destroying and recreating
       // faces during refinement, see NCMesh::DeleteUnusedFaces.
@@ -470,11 +471,55 @@ void NCMesh::Face::RegisterElement(int e)
    else { MFEM_ABORT("can't have 3 elements in Face::elem[]."); }
 }
 
-void NCMesh::Face::ForgetElement(int e)
+void NCMesh::Face::ForgetElement(int e, int p4)
 {
-   if (elem[0] == e) { elem[0] = -1; }
-   else if (elem[1] == e) { elem[1] = -1; }
+   if (elem[0] == e) { elem[0] = FreeSlot(p4); }
+   else if (elem[1] == e) { elem[1] = FreeSlot(p4); }
    else { MFEM_ABORT("element " << e << " not found in Face::elem[]."); }
+}
+
+bool NCMesh::FaceTable::HasFourthNode(const Face &face, int p4,
+                                      int elem) const
+{
+   if (face.elem[1] < 0) { return face.elem[1] == Face::FreeSlot(p4); }
+   if (face.elem[0] < 0) { return face.elem[0] == Face::FreeSlot(p4); }
+   if (face.elem[0] == elem || face.elem[1] == elem) { return true; }
+
+   const std::array<int, 4> node = mesh.FindFaceNodes(face);
+   return std::find(node.begin(), node.end(), p4) != node.end();
+}
+
+int NCMesh::FaceTable::FindSorted(int p1, int p2, int p3, int p4,
+                                  int elem) const
+{
+   int id = table[Hash(p1, p2, p3)];
+   while (id >= 0)
+   {
+      const Face &face = At(id);
+      if (face.p1 == p1 && face.p2 == p2 && face.p3 == p3 &&
+          HasFourthNode(face, p4, elem)) { return id; }
+      id = face.next;
+   }
+   return -1;
+}
+
+int NCMesh::FaceTable::FindId(int p1, int p2, int p3, int p4, int elem) const
+{
+   internal::sort4_ext(p1, p2, p3, p4);
+   return FindSorted(p1, p2, p3, p4, elem);
+}
+
+int NCMesh::FaceTable::GetId(int p1, int p2, int p3, int p4)
+{
+   internal::sort4_ext(p1, p2, p3, p4);
+   int id = FindSorted(p1, p2, p3, p4, -1);
+   if (id < 0)
+   {
+      id = AddItem(p1, p2, p3);
+      Face &face = At(id);
+      face.elem[0] = face.elem[1] = Face::FreeSlot(p4);
+   }
+   return id;
 }
 
 NCMesh::Face* NCMesh::GetFace(Element &elem, int face_no)
@@ -1173,7 +1218,8 @@ void NCMesh::RefineElement(const Refinement & ref)
    for (int i = 0; i < gi.nf; i++)
    {
       const int* fv = gi.faces[i];
-      Face* face = faces.Find(no[fv[0]], no[fv[1]], no[fv[2]], no[fv[3]]);
+      Face* face = faces.Find(no[fv[0]], no[fv[1]], no[fv[2]], no[fv[3]],
+                              elem);
       fa[i] = face->attribute;
    }
 
@@ -2774,6 +2820,16 @@ void NCMesh::GetMeshComponents(Mesh &mesh) const
    // Save off boundary face vertices to make boundary elements later.
    std::map<int, mfem::Array<int>> unique_boundary_faces;
 
+   // Find the elements with boundary faces, to look up only their faces below.
+   Array<bool> has_boundary(elements.Size());
+   has_boundary = false;
+   for (const Face &face : faces)
+   {
+      if (!face.Boundary()) { continue; }
+      if (face.elem[0] >= 0) { has_boundary[face.elem[0]] = true; }
+      if (face.elem[1] >= 0) { has_boundary[face.elem[1]] = true; }
+   }
+
    // create an mfem::Element for each leaf Element
    for (int i = 0; i < NElements; i++)
    {
@@ -2791,13 +2847,15 @@ void NCMesh::GetMeshComponents(Mesh &mesh) const
          elem->GetVertices()[j] = nodes[node[j]].vert_index;
       }
 
+      if (!has_boundary[leaf_elements[i]]) { continue; }
+
       // Loop over faces and collect those marked as boundaries
       for (int k = 0; k < gi.nf; ++k)
       {
          const int nfv = gi.nfv[k];
          const int * const fv = gi.faces[k];
          const auto id = faces.FindId(node[fv[0]], node[fv[1]], node[fv[2]],
-                                      node[fv[3]]);
+                                      node[fv[3]], leaf_elements[i]);
          if (id >= 0 && faces[id].Boundary())
          {
             const auto &face = faces[id];
@@ -2905,6 +2963,9 @@ void NCMesh::OnMeshUpdated(Mesh *mesh)
    {
       const int* fv = mesh->GetFace(i)->GetVertices();
       const int nfv = mesh->GetFace(i)->GetNVertices();
+      // a copy of a legacy mesh can have another order of the elements
+      const int elem =
+         Legacy ? -1 : leaf_elements[mesh->faces_info[i].Elem1No];
 
       Face* face;
       if (Dim == 3)
@@ -2913,14 +2974,14 @@ void NCMesh::OnMeshUpdated(Mesh *mesh)
          {
             face_geom[i] = Geometry::SQUARE;
             face = faces.Find(vertex_nodeId[fv[0]], vertex_nodeId[fv[1]],
-                              vertex_nodeId[fv[2]], vertex_nodeId[fv[3]]);
+                              vertex_nodeId[fv[2]], vertex_nodeId[fv[3]], elem);
          }
          else
          {
             MFEM_ASSERT(nfv == 3, "");
             face_geom[i] = Geometry::TRIANGLE;
             face = faces.Find(vertex_nodeId[fv[0]], vertex_nodeId[fv[1]],
-                              vertex_nodeId[fv[2]]);
+                              vertex_nodeId[fv[2]], -1, elem);
          }
       }
       else
@@ -2928,7 +2989,7 @@ void NCMesh::OnMeshUpdated(Mesh *mesh)
          MFEM_ASSERT(nfv == 2, "");
          face_geom[i] = Geometry::SEGMENT;
          int n0 = vertex_nodeId[fv[0]], n1 = vertex_nodeId[fv[1]];
-         face = faces.Find(n0, n0, n1, n1); // look up degenerate face
+         face = faces.Find(n0, n0, n1, n1, elem); // look up degenerate face
 
 #ifdef MFEM_DEBUG
          // (non-ghost) edge and face numbers must match in 2D
@@ -3695,7 +3756,7 @@ void NCMesh::BuildFaceList()
             node[k] = el.node[gi.faces[j][k]];
          }
 
-         int face = faces.FindId(node[0], node[1], node[2], node[3]);
+         int face = faces.FindId(node[0], node[1], node[2], node[3], elem);
          MFEM_ASSERT(face >= 0, "face not found!");
 
          // tell ParNCMesh about the face
@@ -3836,7 +3897,8 @@ void NCMesh::BuildEdgeList()
             // (2D only, store internal boundary faces)
             if (Dim <= 2)
             {
-               int face = faces.FindId(node[0], node[0], node[1], node[1]);
+               int face =
+                  faces.FindId(node[0], node[0], node[1], node[1], elem);
                MFEM_ASSERT(face >= 0, "face not found!");
                if (faces[face].Boundary()) { boundary_faces.Append(face); }
             }
@@ -3877,7 +3939,8 @@ void NCMesh::BuildEdgeList()
             // (2D only, store boundary faces)
             if (Dim <= 2)
             {
-               int face = faces.FindId(node[0], node[0], node[1], node[1]);
+               int face =
+                  faces.FindId(node[0], node[0], node[1], node[1], elem);
                MFEM_ASSERT(face >= 0, "face not found!");
                if (faces[face].Boundary()) { boundary_faces.Append(face); }
             }
@@ -5833,7 +5896,7 @@ std::array<int, 4> NCMesh::FindFaceNodes(int face) const
 std::array<int, 4> NCMesh::FindFaceNodes(const Face &fa) const
 {
    // Obtain face nodes from one of its elements (note that face->p1, p2, p3
-   // cannot be used directly since they are not in order and p4 is missing).
+   // cannot be used directly since they are not in order).
    int elem = fa.elem[0];
    if (elem < 0) { elem = fa.elem[1]; }
    MFEM_ASSERT(elem >= 0, "Face has no elements?");
@@ -6320,6 +6383,24 @@ void NCMesh::LoadBoundary(std::istream &input)
       {
          MFEM_ABORT("unsupported boundary element geometry: " << geom);
       }
+   }
+}
+
+void NCMesh::CheckLoadedBoundary() const
+{
+   for (const Face &face : faces)
+   {
+      if (!face.Unused()) { continue; }
+
+      std::ostringstream verts;
+      int last = -1; // skip the repeated vertices of points and segments
+      for (int v : {face.p1, face.p2, face.p3, Face::FreeSlot(face.elem[0])})
+      {
+         if (v > last) { verts << ' ' << v; last = v; }
+      }
+      MFEM_ABORT("Boundary element (attribute " << face.attribute
+                 << ", vertices" << verts.str()
+                 << ") is not a face of any element.");
    }
 }
 

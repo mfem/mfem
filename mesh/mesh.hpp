@@ -409,6 +409,8 @@ protected:
    void MarkTriMeshForRefinement();
    void GetEdgeOrdering(const DSTable &v_to_v, Array<int> &order);
    virtual void MarkTetMeshForRefinement(const DSTable &v_to_v);
+   /// Also aborts if a boundary triangle has an edge that is not in @a v_to_v.
+   void MarkBdrTrianglesForRefinement(const DSTable &v_to_v, const int *order);
 
    // Methods used to prepare and apply permutation of the mesh nodes assuming
    // that the mesh elements may be rotated (e.g. to mark triangle or tet edges
@@ -419,7 +421,13 @@ protected:
    void DoNodeReorder(DSTable *old_v_to_v, Table *old_elem_vert);
 
    STable3D *GetFacesTable();
-   STable3D *GetElementToFaceTable(int ret_ftbl = 0);
+   /** Generate #el_to_face and #be_to_face. If @a check_bdr is true, call
+       CheckBdrElementFaces(). */
+   STable3D *GetElementToFaceTable(int ret_ftbl = 0, bool check_bdr = true);
+
+   /// Abort if a boundary element is not a face, i.e. has #be_to_face -1.
+   void CheckBdrElementFaces() const;
+   void AbortBdrElementNotFace(int i) const;
 
    /** Red refinement. Element with index i is refined. The default
        red refinement for now is Uniform. */
@@ -630,6 +638,11 @@ protected:
 
    // Used in the methods FinalizeXXXMesh() and FinalizeTopology()
    void FinalizeCheck();
+
+   /// FinalizeTopology() for the mesh readers: a boundary element that is not a
+   /// face of any element gets #be_to_face -1, also in 3D. Finalize() aborts on
+   /// it, unless a derived class removes it and calls FinalizeTopology() first.
+   void FinalizeLoadedTopology(bool generate_bdr);
 
    void Loader(std::istream &input, int generate_edges = 0,
                std::string parse_tag = "");
@@ -1164,6 +1177,7 @@ public:
    /** This method will:
        - check and optionally fix the orientation of regular elements
        - check and fix the orientation of boundary elements
+       - abort if a boundary element is not a face of any element
        - assume that #vertices are defined, if #Nodes == NULL
        - assume that #Nodes are defined, if #Nodes != NULL.
        @param[in] refine  If true, prepare the Mesh for conforming refinement of

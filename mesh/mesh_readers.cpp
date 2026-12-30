@@ -2760,8 +2760,6 @@ static void FinalizeCubitSecondOrderMesh(Mesh &mesh,
                                          const double *coordy,
                                          const double *coordz)
 {
-   mesh.FinalizeTopology();
-
    // Define quadratic FE space.
    const int Dim = mesh.Dimension();
    FiniteElementCollection *fec = new H1_FECollection(2, Dim);
@@ -3121,6 +3119,7 @@ void Mesh::ReadCubit(const std::string &filename, int &curved, int &read_gf)
    {
       curved = 1;
 
+      FinalizeLoadedTopology(true);
       FinalizeCubitSecondOrderMesh(*this,
                                    block_ids,
                                    blocks,

@@ -737,8 +737,7 @@ int ParNCMesh::get_face_orientation(const Face &face, const Element &e1,
    const Element * const e[2] = { &e1, &e2 };
    for (int i = 0; i < 2; i++)
    {
-      // get local face number (remember that p1, p2, p3 are not in order, and
-      // p4 is not stored)
+      // get local face number (remember that p1, p2, p3 are not in order)
       int lf = find_local_face(e[i]->Geom(),
                                find_node(*e[i], face.p1),
                                find_node(*e[i], face.p2),

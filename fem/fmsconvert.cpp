@@ -14,7 +14,6 @@
 #ifdef MFEM_USE_FMS
 
 #include "fmsconvert.hpp"
-#include <climits>
 
 using std::endl;
 
@@ -245,7 +244,7 @@ FmsFieldToGridFunction(FmsMesh fms_mesh, FmsField f, Mesh *mesh,
    int mfem_ent_cnt[4] = {0,0,0,0}; // mfem entity counters, by dimension
    int mfem_last_vert_cnt = 0;
    mfem::HashTable<mfem::Hashed2> mfem_edge;
-   mfem::HashTable<mfem::Hashed4> mfem_face;
+   mfem::STable3D mfem_face(mesh->GetNV());
    if (dim >= 2 && edge_dofs > 0)
    {
       mfem::Array<int> ev;
@@ -264,9 +263,8 @@ FmsFieldToGridFunction(FmsMesh fms_mesh, FmsField f, Mesh *mesh,
       for (int i = 0; i < mesh->GetNFaces(); i++)
       {
          mesh->GetFaceVertices(i, fv);
-         if (fv.Size() == 3) { fv.Append(INT_MAX); }
-         // HashTable uses the smallest 3 of the 4 indices to hash Hashed4
-         int id = mfem_face.GetId(fv[0], fv[1], fv[2], fv[3]);
+         int id = (fv.Size() == 3) ? mfem_face.Push(fv[0], fv[1], fv[2])
+                  : mfem_face.Push4(fv[0], fv[1], fv[2], fv[3]);
          if (id != i) { return 14; }
       }
    }
@@ -391,7 +389,7 @@ FmsFieldToGridFunction(FmsMesh fms_mesh, FmsField f, Mesh *mesh,
                for (FmsInt part_ent_id = 0; part_ent_id < num_ents; part_ent_id++)
                {
                   const int *tv = &ents_verts[3*part_ent_id];
-                  int mfem_face_id = mfem_face.FindId(tv[0], tv[1], tv[2], INT_MAX);
+                  int mfem_face_id = mfem_face.Index(tv[0], tv[1], tv[2]);
                   if (mfem_face_id < 0)
                   {
                      return 18;
@@ -419,7 +417,8 @@ FmsFieldToGridFunction(FmsMesh fms_mesh, FmsField f, Mesh *mesh,
                for (FmsInt part_ent_id = 0; part_ent_id < num_ents; part_ent_id++)
                {
                   const int *qv = &ents_verts[4*part_ent_id];
-                  int mfem_face_id = mfem_face.FindId(qv[0], qv[1], qv[2], qv[3]);
+                  int mfem_face_id =
+                     mfem_face.Index(qv[0], qv[1], qv[2], qv[3]);
                   if (mfem_face_id < 0) { return 19; }
                   mesh->GetFaceVertices(mfem_face_id, m_ev);
                   int ori = 0;
