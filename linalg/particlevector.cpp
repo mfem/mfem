@@ -244,7 +244,7 @@ void ParticleVector::DeleteParticles(const Array<int> &indices)
 
 void ParticleVector::SetVDim(int vdim_, bool keep_data)
 {
-   if (!keep_data)
+   if (!keep_data || Size() == 0)
    {
       int num_particles = GetNumParticles();
       vdim = vdim_;
