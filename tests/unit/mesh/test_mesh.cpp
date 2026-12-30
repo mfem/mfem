@@ -895,4 +895,35 @@ TEST_CASE("Shared faces that share three vertices", "[Parallel][NCMesh]")
    REQUIRE(fespace.GlobalTrueVSize() == 9*9*9 + 7*7);
 }
 
+TEST_CASE("Interior boundary element between two ranks", "[Parallel][NCMesh]")
+{
+   // The face between the only two elements that are not at the boundary.
+   Mesh mesh = Mesh::MakeCartesian3D(4, 3, 3, Element::HEXAHEDRON);
+   const int num_bdr_elements = mesh.GetNBE();
+   Array<int> elem;
+   for (int i = 0; i < mesh.GetNumFaces(); i++)
+   {
+      Vector x(3);
+      mesh.GetFaceTransformation(i)->Transform(
+         Geometries.GetCenter(Geometry::SQUARE), x);
+      x -= 0.5;
+      if (x.Norml2() > 1e-6) { continue; }
+      mesh.AddBdrElement(mesh.GetFace(i)->Duplicate(&mesh));
+      elem.SetSize(2);
+      mesh.GetFaceElements(i, &elem[0], &elem[1]);
+   }
+   REQUIRE(elem.Size() == 2);
+   mesh.FinalizeTopology();
+   mesh.EnsureNCMesh();
+
+   // The rank that owns the face has the first or the second of its elements.
+   const int first = GENERATE(0, 1);
+   CAPTURE(first);
+   Array<int> partitioning(mesh.GetNE());
+   partitioning = 0;
+   partitioning[elem[first]] = Mpi::WorldSize() - 1;
+   ParMesh pmesh(MPI_COMM_WORLD, mesh, partitioning);
+   REQUIRE(pmesh.ReduceInt(pmesh.GetNBE()) == num_bdr_elements + 1);
+}
+
 #endif // MFEM_USE_MPI

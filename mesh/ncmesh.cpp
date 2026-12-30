@@ -2820,6 +2820,16 @@ void NCMesh::GetMeshComponents(Mesh &mesh) const
    // Save off boundary face vertices to make boundary elements later.
    std::map<int, mfem::Array<int>> unique_boundary_faces;
 
+   // Find the elements with boundary faces, to look up only their faces below.
+   Array<bool> has_boundary(elements.Size());
+   has_boundary = false;
+   for (const Face &face : faces)
+   {
+      if (!face.Boundary()) { continue; }
+      if (face.elem[0] >= 0) { has_boundary[face.elem[0]] = true; }
+      if (face.elem[1] >= 0) { has_boundary[face.elem[1]] = true; }
+   }
+
    // create an mfem::Element for each leaf Element
    for (int i = 0; i < NElements; i++)
    {
@@ -2836,6 +2846,8 @@ void NCMesh::GetMeshComponents(Mesh &mesh) const
       {
          elem->GetVertices()[j] = nodes[node[j]].vert_index;
       }
+
+      if (!has_boundary[leaf_elements[i]]) { continue; }
 
       // Loop over faces and collect those marked as boundaries
       for (int k = 0; k < gi.nf; ++k)
