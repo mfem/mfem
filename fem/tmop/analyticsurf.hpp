@@ -21,7 +21,7 @@ namespace mfem
 class AnalyticSurface
 {
 protected:
-   friend class AnalyticCompositeSurface;
+   friend class CompositeSurfaceTransformation;
 
    /// Per-node normal displacement from the analytic surface.
    /// This displacement is preserved by the physical-to-parametric-to-physical
@@ -69,7 +69,7 @@ public:
 };
 
 /// Mesh-wide parametric transformation composed from analytic surfaces.
-class AnalyticCompositeSurface : public ParametricStateTransformation
+class CompositeSurfaceTransformation : public ParametricStateTransformation
 {
 protected:
    const Array<AnalyticSurface *> &surfaces;
@@ -98,8 +98,9 @@ protected:
 
 public:
    /// Construct a mesh-wide transformation from all surfaces and their nodes.
-   AnalyticCompositeSurface(const Array<AnalyticSurface *> &surf,
-                            Array<int> dof_surface);
+   CompositeSurfaceTransformation(const Array<AnalyticSurface *> &surf,
+                                  Array<int> dof_surface,
+                                  Ordering::Type ordering);
 
    /// Surface corresponding to dof_id.
    const AnalyticSurface *GetSurface(int dof_id) const;
@@ -147,6 +148,7 @@ public:
 };
 
 /// Base class for analytic curves embedded in two dimensions.
+/// The mesh-wide conversion methods assume Ordering::byNODES.
 class Analytic2DCurve : public AnalyticSurface
 {
 public:
@@ -183,6 +185,7 @@ public:
 };
 
 /// Base class for analytic curves embedded in three dimensions.
+/// The mesh-wide conversion methods assume Ordering::byNODES.
 class Analytic3DCurve : public AnalyticSurface
 {
 public:
@@ -221,6 +224,7 @@ public:
 };
 
 /// Base class for analytic surfaces embedded in three dimensions.
+/// The mesh-wide conversion methods assume Ordering::byNODES.
 class Analytic3DSurface : public AnalyticSurface
 {
 public:

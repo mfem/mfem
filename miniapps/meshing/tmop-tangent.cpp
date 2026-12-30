@@ -388,7 +388,9 @@ int main (int argc, char *argv[])
       surf_array.Append(surface.get());
    }
 
-   AnalyticCompositeSurface surfaces(surf_array, std::move(dof_to_surface));
+   CompositeSurfaceTransformation surfaces(surf_array,
+                                           std::move(dof_to_surface),
+                                           pfes_mesh.GetOrdering());
    surfaces.InverseTransformState(coord_x, coord_t);
 
    if (glvis)

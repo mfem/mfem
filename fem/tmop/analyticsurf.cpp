@@ -18,10 +18,13 @@
 namespace mfem
 {
 
-AnalyticCompositeSurface::AnalyticCompositeSurface
-(const Array<AnalyticSurface *> &surf, Array<int> dof_surface)
+CompositeSurfaceTransformation::CompositeSurfaceTransformation
+(const Array<AnalyticSurface *> &surf, Array<int> dof_surface,
+ Ordering::Type ordering)
    : surfaces(surf), dof_to_surface(std::move(dof_surface))
 {
+   MFEM_VERIFY(ordering == Ordering::byNODES,
+               "CompositeSurfaceTransformation requires Ordering::byNODES.");
    for (int i = 0; i < dof_to_surface.Size(); i++)
    {
       MFEM_VERIFY(dof_to_surface[i] >= -1 &&
@@ -30,7 +33,7 @@ AnalyticCompositeSurface::AnalyticCompositeSurface
    }
 }
 
-const AnalyticSurface *AnalyticCompositeSurface::GetSurface(int dof_id) const
+const AnalyticSurface *CompositeSurfaceTransformation::GetSurface(int dof_id) const
 {
    if (surfaces.Size() == 0)       { return nullptr; }
    if (dof_to_surface[dof_id] < 0) { return nullptr; }
@@ -38,8 +41,8 @@ const AnalyticSurface *AnalyticCompositeSurface::GetSurface(int dof_id) const
    return surfaces[dof_to_surface[dof_id]];
 }
 
-void AnalyticCompositeSurface::AssembleMapJacobian(const Vector &t,
-                                                   int dim, Vector &jac) const
+void CompositeSurfaceTransformation::AssembleMapJacobian(const Vector &t,
+                                                         int dim, Vector &jac) const
 {
    const int ndof = dof_to_surface.Size();
    MFEM_VERIFY(t.Size() == dim * ndof, "invalid parametric state size");
@@ -79,8 +82,8 @@ void AnalyticCompositeSurface::AssembleMapJacobian(const Vector &t,
    }
 }
 
-void AnalyticCompositeSurface::AssembleMapHessian(const Vector &t,
-                                                  int dim) const
+void CompositeSurfaceTransformation::AssembleMapHessian(const Vector &t,
+                                                        int dim) const
 {
    const int ndof = dof_to_surface.Size();
    MFEM_VERIFY(t.Size() == dim * ndof, "invalid parametric state size");
@@ -117,8 +120,8 @@ void AnalyticCompositeSurface::AssembleMapHessian(const Vector &t,
    }
 }
 
-void AnalyticCompositeSurface::ConvertPhysCoordToParam(const Vector &coord_x,
-                                                       Vector &coord_t)
+void CompositeSurfaceTransformation::ConvertPhysCoordToParam(
+   const Vector &coord_x, Vector &coord_t)
 {
    coord_t = coord_x;
    coord_x.HostRead();
@@ -130,8 +133,8 @@ void AnalyticCompositeSurface::ConvertPhysCoordToParam(const Vector &coord_x,
    }
 }
 
-void AnalyticCompositeSurface::ConvertParamCoordToPhys(const Vector &coord_t,
-                                                       Vector &coord_x) const
+void CompositeSurfaceTransformation::ConvertParamCoordToPhys(
+   const Vector &coord_t, Vector &coord_x) const
 {
    coord_x = coord_t;
    coord_t.HostRead();
@@ -143,9 +146,9 @@ void AnalyticCompositeSurface::ConvertParamCoordToPhys(const Vector &coord_t,
    }
 }
 
-void AnalyticCompositeSurface::PushForwardTangent(const Vector &t,
-                                                  const Vector &dt,
-                                                  Vector &dx) const
+void CompositeSurfaceTransformation::PushForwardTangent(const Vector &t,
+                                                        const Vector &dt,
+                                                        Vector &dx) const
 {
    MFEM_VERIFY(t.Size() == dt.Size(), "incompatible state and direction");
    MFEM_VERIFY(dof_to_surface.Size() > 0 &&
@@ -159,8 +162,8 @@ void AnalyticCompositeSurface::PushForwardTangent(const Vector &t,
    ApplyMapJacobian(dt, dx, dim);
 }
 
-void AnalyticCompositeSurface::ApplyMapJacobian(const Vector &dt, Vector &dx,
-                                                int dim) const
+void CompositeSurfaceTransformation::ApplyMapJacobian(const Vector &dt,
+                                                      Vector &dx, int dim) const
 {
    const int ndof = dof_to_surface.Size();
    dx.SetSize(dt.Size(), Device::GetMemoryType());
@@ -183,9 +186,9 @@ void AnalyticCompositeSurface::ApplyMapJacobian(const Vector &dt, Vector &dx,
    });
 }
 
-void AnalyticCompositeSurface::PullBackDual(const Vector &t,
-                                            const Vector &rx,
-                                            Vector &rt) const
+void CompositeSurfaceTransformation::PullBackDual(const Vector &t,
+                                                  const Vector &rx,
+                                                  Vector &rt) const
 {
    MFEM_VERIFY(t.Size() == rx.Size(), "incompatible state and dual vector");
    MFEM_VERIFY(dof_to_surface.Size() > 0 &&
@@ -216,7 +219,7 @@ void AnalyticCompositeSurface::PullBackDual(const Vector &t,
    });
 }
 
-void AnalyticCompositeSurface::CacheEvalPoint(const Vector &t) const
+void CompositeSurfaceTransformation::CacheEvalPoint(const Vector &t) const
 {
    MFEM_VERIFY(dof_to_surface.Size() > 0 &&
                t.Size() % dof_to_surface.Size() == 0,
@@ -229,7 +232,7 @@ void AnalyticCompositeSurface::CacheEvalPoint(const Vector &t) const
    ParametricStateTransformation::CacheEvalPoint(t);
 }
 
-void AnalyticCompositeSurface::PushForwardTangentAtEvalPoint(
+void CompositeSurfaceTransformation::PushForwardTangentAtEvalPoint(
    const Vector &dt, Vector &dx) const
 {
    MFEM_VERIFY(eval_point && dt.Size() == map_dim * dof_to_surface.Size(),
@@ -238,7 +241,7 @@ void AnalyticCompositeSurface::PushForwardTangentAtEvalPoint(
    ApplyMapJacobian(dt, dx, map_dim);
 }
 
-void AnalyticCompositeSurface::PullBackHessianAction(
+void CompositeSurfaceTransformation::PullBackHessianAction(
    const Vector &t, const Vector &rx, const Vector &dt,
    const Vector &hx_dx, Vector &rt) const
 {
@@ -257,7 +260,7 @@ void AnalyticCompositeSurface::PullBackHessianAction(
    ApplyMapHessianAction(rx, dt, hx_dx, rt, dim);
 }
 
-void AnalyticCompositeSurface::ApplyMapHessianAction(
+void CompositeSurfaceTransformation::ApplyMapHessianAction(
    const Vector &rx, const Vector &dt, const Vector &hx_dx, Vector &rt,
    int dim) const
 {
@@ -291,7 +294,7 @@ void AnalyticCompositeSurface::ApplyMapHessianAction(
    });
 }
 
-void AnalyticCompositeSurface::PullBackHessianActionAtEvalPoint(
+void CompositeSurfaceTransformation::PullBackHessianActionAtEvalPoint(
    const Vector &rx, const Vector &dt, const Vector &hx_dx, Vector &rt) const
 {
    const int ndof = dof_to_surface.Size();
