@@ -26,6 +26,8 @@ protected:
    /// Per-node normal displacement from the analytic surface.
    /// This displacement is preserved by the physical-to-parametric-to-physical
    /// conversion: x -> (t, dists) -> x.
+   /// It is simply added back during conversion and omitted from parametric
+   /// derivatives, which is an approximation when it would affect the map.
    mutable Vector dists;
 
 public:
