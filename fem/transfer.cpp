@@ -835,8 +835,16 @@ void L2ProjectionGridTransfer::L2ProjectionL2Space::EAL2ProjectionL2Space()
    const int nref = ho2lor.RowSize(0);
    M_ea_lor.SetSize(ndof_lor*ndof_lor*nel_lor, d_mt);
 
+   // The same scalar mass matrix is applied to each vector component, so
+   // assemble it on a scalar space (MassIntegrator::AssembleEA rejects vector
+   // spaces). A serial space suffices and avoids collective construction.
+   std::unique_ptr<FiniteElementSpace> fes_lor_scalar;
+   if (fes_lor.GetVDim() > 1)
+   {
+      fes_lor_scalar.reset(new FiniteElementSpace(mesh_lor, fes_lor.FEColl()));
+   }
    const bool add = false;
-   mi.AssembleEA(fes_lor, M_ea_lor, add);
+   mi.AssembleEA(fes_lor_scalar ? *fes_lor_scalar : fes_lor, M_ea_lor, add);
 
    DenseTensor Minv_ear_lor;
    Minv_ear_lor.SetSize(ndof_lor, ndof_lor, nel_lor, d_mt);
@@ -2131,8 +2139,11 @@ bool L2ProjectionGridTransfer::SupportsEA() const
 
    if (nel_ho > 0)
    {
+      // The element kernels assume one finite element per space, taken from
+      // its collection, so spaces with per-element orders are not supported.
       supported = nel_lor > 0 && UsesTensorBasis(dom_fes) &&
-                  UsesTensorBasis(ran_fes);
+                  UsesTensorBasis(ran_fes) && !dom_fes.IsVariableOrder() &&
+                  !ran_fes.IsVariableOrder();
       const Geometry::Type geom_ho = mesh_ho.GetElementBaseGeometry(0);
       const int ndof_ho = dom_fes.GetFE(0)->GetDof();
       for (int iho = 1; supported && iho < nel_ho; ++iho)
