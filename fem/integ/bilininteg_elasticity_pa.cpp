@@ -100,10 +100,17 @@ const IntegrationRule &ElasticityPARule(const FiniteElementSpace &fes,
 
 } // namespace
 
+void ElasticityIntegrator::SetUpQuadratureSpaceAndCoefficients(
+   const FiniteElementSpace &fes)
+{
+   EnsureSharedPAData(*fes.GetMesh(), ElasticityPARule(fes, IntRule));
+}
+
 void ElasticityIntegrator::EnsureSharedPAData(Mesh &mesh,
                                               const IntegrationRule &rule)
 {
    MFEM_VERIFY(mu != nullptr, "The shear modulus coefficient is not set.");
+   vdim = mesh.Dimension();
    const int nq = rule.GetNPoints();
    const auto geometry = mesh.GetTypicalElementGeometry();
    if (Geometry::IsTensorProduct(geometry))
@@ -171,16 +178,16 @@ const DofToQuad &ElasticityIntegrator::SetUpAssemblyData(
    Mesh &mesh = *fespace->GetMesh();
    VerifyElasticityPASpace(fes, mesh.Dimension());
 
-   vdim = mesh.Dimension();
-   ndofs = fespace->GetTypicalFE()->GetDof();
-   const auto &rule = ElasticityPARule(fes, IntRule);
-   EnsureSharedPAData(mesh, rule);
+   const auto &fe = *fes.GetTypicalFE();
+   ndofs = fe.GetDof();
+   SetUpQuadratureSpaceAndCoefficients(fes);
 
    const auto ordering = GetEVectorOrdering(*fespace);
    const auto mode =
       ordering == ElementDofOrdering::NATIVE ?
       DofToQuad::FULL : DofToQuad::LEXICOGRAPHIC_FULL;
-   return fespace->GetTypicalFE()->GetDofToQuad(rule, mode);
+   const auto &rule = *q_space->GetGeometryIntRule(fe.GetGeomType());
+   return fe.GetDofToQuad(rule, mode);
 }
 
 void ElasticityIntegrator::AssemblePA(const FiniteElementSpace &fes)
@@ -270,7 +277,6 @@ void ElasticityComponentIntegrator::SetUpAssemblyData(
                                        override_rule);
    MFEM_VERIFY(!IntRule || IntRule == &rule,
                "Elasticity component and parent integration rules differ.");
-   parent.vdim = dim;
    parent.EnsureSharedPAData(mesh, rule);
 
    const auto ordering = GetEVectorOrdering(*fespace);

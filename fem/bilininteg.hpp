@@ -3956,6 +3956,8 @@ private:
    /// Layout: reference derivatives, then flux (each vdim*vdim).
    std::unique_ptr<QuadratureFunction> q_vec;
 
+   void SetUpQuadratureSpaceAndCoefficients(const FiniteElementSpace &fes);
+
    /// Reuse the geometry and refresh the weighted materials on every assembly.
    void EnsureSharedPAData(Mesh &mesh, const IntegrationRule &rule);
 
