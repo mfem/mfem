@@ -28,20 +28,28 @@ QuadratureSpaceBase::QuadratureSpaceBase(Mesh &mesh_, Geometry::Type geom,
 bool QuadratureSpaceBase::HasSameSampling(const QuadratureSpaceBase &other) const
 {
    if (this == &other) { return true; }
-   if (&mesh != &other.mesh || size != other.size || ne != other.ne ||
-       typeid(*this) != typeid(other)) { return false; }
-   if (typeid(*this) == typeid(FaceQuadratureSpace))
-   {
-      if (static_cast<const FaceQuadratureSpace&>(*this).GetFaceType() !=
-          static_cast<const FaceQuadratureSpace&>(other).GetFaceType())
-      { return false; }
-   }
-   else if (typeid(*this) != typeid(QuadratureSpace)) { return false; }
+   if (&mesh != &other.mesh || size != other.size || ne != other.ne)
+   { return false; }
+   const auto *faces = dynamic_cast<const FaceQuadratureSpace*>(this);
+   const auto *other_faces = dynamic_cast<const FaceQuadratureSpace*>(&other);
+   if ((faces == nullptr) != (other_faces == nullptr) ||
+       (faces && faces->GetFaceType() != other_faces->GetFaceType()))
+   { return false; }
    if (ne == 0) { return true; }
 
-   if (offsets.Size() != other.offsets.Size()) { return false; }
    const int *layout = offsets.HostRead(), *other_layout = other.offsets.HostRead();
-   if (!std::equal(layout, layout + offsets.Size(), other_layout)) { return false; }
+   if (offsets.Size() == other.offsets.Size())
+   {
+      if (!std::equal(layout, layout + offsets.Size(), other_layout))
+      { return false; }
+   }
+   else
+   {
+      for (int entity = 0; entity <= ne; ++entity)
+      {
+         if (Offset(entity) != other.Offset(entity)) { return false; }
+      }
+   }
 
    for (int geom = 0; geom < Geometry::NumGeom; ++geom)
    {
@@ -56,6 +64,31 @@ bool QuadratureSpaceBase::HasSameSampling(const QuadratureSpaceBase &other) cons
          if ((dim >= 1 && from[point].x != to[point].x) ||
              (dim >= 2 && from[point].y != to[point].y) ||
              (dim >= 3 && from[point].z != to[point].z)) { return false; }
+      }
+   }
+   if (typeid(*this) == typeid(other) &&
+       (typeid(*this) == typeid(QuadratureSpace) ||
+        typeid(*this) == typeid(FaceQuadratureSpace))) { return true; }
+
+   auto &left_space = const_cast<QuadratureSpaceBase&>(*this);
+   auto &right_space = const_cast<QuadratureSpaceBase&>(other);
+   for (int entity = 0; entity < ne; ++entity)
+   {
+      if (GetGeometry(entity) != other.GetGeometry(entity)) { return false; }
+      const auto *first = left_space.GetTransformation(entity);
+      if (!first || first->mesh != &mesh || GetEntityIndex(*first) != entity)
+      { return false; }
+      const int type = first->ElementType, number = first->ElementNo;
+      const auto *second = right_space.GetTransformation(entity);
+      if (!second || second->mesh != &mesh || second->ElementType != type ||
+          second->ElementNo != number || other.GetEntityIndex(*second) != entity)
+      { return false; }
+      const int count = GetIntRule(entity).GetNPoints();
+      for (int point = 0; point < count; ++point)
+      {
+         if (GetPermutedIndex(entity, point) !=
+             other.GetPermutedIndex(entity, point))
+         { return false; }
       }
    }
    return true;

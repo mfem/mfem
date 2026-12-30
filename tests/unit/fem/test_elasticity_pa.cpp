@@ -429,6 +429,58 @@ TEST_CASE("Elasticity component PA", "[PartialAssembly][ElasticityPA][GPU]")
    }
 }
 
+TEST_CASE("Copies of an elasticity component preserve its PA state",
+          "[PartialAssembly][ElasticityPA][GPU]")
+{
+   const auto type = GENERATE(Element::TRIANGLE, Element::TETRAHEDRON);
+   Mesh mesh = type == Element::TRIANGLE ? Mesh::MakeCartesian2D(2, 1, type) :
+               Mesh::MakeCartesian3D(1, 1, 1, type);
+   const int dim = mesh.Dimension();
+   H1_FECollection collection(2, dim);
+   FiniteElementSpace space(&mesh, &collection);
+   ConstantCoefficient material(1.0);
+   ElasticityIntegrator parent(material, q_lambda, q_mu);
+   ElasticityComponentIntegrator original(parent, 0, 1);
+   const auto &rule = IntRules.Get(mesh.GetTypicalElementGeometry(), 4);
+   original.SetIntRule(&rule);
+   ElasticityComponentIntegrator unassembled(original);
+   REQUIRE(unassembled.GetIntRule() == &rule);
+   unassembled.AssemblePA(space);
+   original.AssemblePA(space);
+
+   ElasticityComponentIntegrator assembled(original);
+   Vector input(space.GetNE()*space.GetTypicalFE()->GetDof());
+   Vector expected(input.Size()), actual(input.Size());
+   FillVector(input, 2);
+   for (const auto *copy : {&assembled, &unassembled})
+   {
+      expected = 0.0;
+      actual = 0.0;
+      original.AddMultPA(input, expected);
+      copy->AddMultPA(input, actual);
+      RequireClose(actual, expected);
+      expected = 0.0;
+      actual = 0.0;
+      original.AddMultTransposePA(input, expected);
+      copy->AddMultTransposePA(input, actual);
+      RequireClose(actual, expected);
+   }
+
+   original.SetIntRule(&IntRules.Get(mesh.GetTypicalElementGeometry(), 6));
+   original.AssemblePA(space);
+   ElasticityComponentIntegrator stale(assembled);
+#ifdef MFEM_USE_EXCEPTIONS
+   REQUIRE_THROWS_AS(stale.AddMultPA(input, actual), ErrorException);
+#endif
+   stale.SetIntRule(original.GetIntRule());
+   stale.AssemblePA(space);
+   expected = 0.0;
+   actual = 0.0;
+   original.AddMultPA(input, expected);
+   stale.AddMultPA(input, actual);
+   RequireClose(actual, expected);
+}
+
 TEST_CASE("Elasticity component inherits updated parent quadrature",
           "[PartialAssembly][ElasticityPA][GPU]")
 {

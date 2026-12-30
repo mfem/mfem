@@ -368,7 +368,6 @@ void SparseMatrix::SetEmpty()
    NodesMem = NULL;
 #endif
    isSorted = false;
-   graph_exposed = false;
 
    ClearGPUSparse();
 }
@@ -4400,9 +4399,8 @@ void SparseMatrix::Swap(SparseMatrix &other)
 #endif
 
    mfem::Swap(isSorted, other.isSorted);
-   const bool exposed = graph_exposed.load();
-   graph_exposed = other.graph_exposed.load();
-   other.graph_exposed = exposed;
+   if (graph_exposed.load(std::memory_order_relaxed)) { other.ExposeGraph(); }
+   else if (other.graph_exposed.load(std::memory_order_relaxed)) { ExposeGraph(); }
 }
 
 SparseMatrix::~SparseMatrix()

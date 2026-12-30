@@ -3437,6 +3437,19 @@ ElasticityComponentIntegrator::ElasticityComponentIntegrator(
    static Kernels kernels;
 }
 
+ElasticityComponentIntegrator::ElasticityComponentIntegrator(
+   const ElasticityComponentIntegrator &other)
+   : BilinearFormIntegrator(other), parent(other.parent),
+     i_block(other.i_block), j_block(other.j_block), maps(other.maps),
+     fespace(other.fespace), q_space_sequence(other.q_space_sequence)
+{
+   ceedOp = nullptr;
+   if (other.q_vec && q_space_sequence == parent.q_space_sequence)
+   {
+      q_vec = std::make_unique<QuadratureFunction>(*parent.q_space, 2*parent.vdim);
+   }
+}
+
 void ElasticityIntegrator::AssembleElementMatrix(
    const FiniteElement &el, ElementTransformation &Trans, DenseMatrix &elmat)
 {

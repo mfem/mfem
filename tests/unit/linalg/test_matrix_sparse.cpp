@@ -93,6 +93,35 @@ TEST_CASE("Sparse sorting sees retained and shared CSR writes", "[SparseMatrix][
    }
 }
 
+TEST_CASE("Sparse sorting sees retained CSR access after replacement",
+          "[SparseMatrix][GPU]")
+{
+   SparseMatrix matrix(2);
+   matrix.Add(0, 1, 20.0);
+   matrix.Add(0, 0, 10.0);
+   matrix.Add(1, 1, 30.0);
+   matrix.Finalize();
+   matrix.UseGPUSparse(false);
+   matrix.SortColumnIndices();
+   SparseMatrix other(matrix);
+   other.UseGPUSparse(false);
+   auto &memory = matrix.GetMemoryJ();
+   SECTION("Swap")
+   {
+      int *original = matrix.HostReadWriteJ();
+      matrix.Swap(other);
+      std::swap(original[0], original[1]);
+      REQUIRE_FALSE(other.ColumnsAreSorted());
+   }
+   SECTION("Assignment") { matrix = other; }
+   int *columns = mfem::ReadWrite(memory, memory.Capacity(), false);
+   std::swap(columns[0], columns[1]);
+   REQUIRE_FALSE(matrix.ColumnsAreSorted());
+   matrix.SortColumnIndices();
+   REQUIRE(matrix.HostReadJ()[0] == 0);
+   REQUIRE(matrix.HostReadData()[0] == 20.0);
+}
+
 TEST_CASE("Sparse sorting sees changes to CSR row boundaries", "[SparseMatrix]")
 {
    SparseMatrix matrix(2);

@@ -2009,12 +2009,11 @@ void VectorQuadratureFunctionCoefficient::SetComponent(int index_, int length_)
    MFEM_VERIFY(index_ >= 0, "Index must be >= 0");
    MFEM_VERIFY(index_ < QuadF.GetVDim(),
                "Index must be < QuadratureFunction length");
-   index = index_;
-
    MFEM_VERIFY(length_ > 0, "Length must be > 0");
-   MFEM_VERIFY(length_ <= QuadF.GetVDim() - index,
+   MFEM_VERIFY(length_ <= QuadF.GetVDim() - index_,
                "Length must be <= (QuadratureFunction length - index)");
 
+   index = index_;
    vdim = length_;
 }
 
@@ -2049,14 +2048,44 @@ void VectorQuadratureFunctionCoefficient::Eval(Vector &V,
    return;
 }
 
+static QuadratureFunction SelectComponents(const QuadratureFunction &source,
+                                           int first, int count)
+{
+   const auto *space = source.GetSpace();
+   const int stride = source.GetVDim();
+   MFEM_VERIFY(space && source.Size() == 1LL*space->GetSize()*stride,
+               "Invalid quadrature sample count.");
+   MFEM_VERIFY(first >= 0 && count > 0 && first <= stride - count,
+               "Selected components exceed the source dimension.");
+   QuadratureFunction selected(const_cast<QuadratureSpaceBase*>(space), count);
+   const auto *values = source.Read();
+   auto *result = selected.Write();
+   mfem::forall(space->GetSize(), [=] MFEM_HOST_DEVICE(int point)
+   {
+      for (int component = 0; component < count; ++component)
+      {
+         result[point*count + component] = values[point*stride + first + component];
+      }
+   });
+   return selected;
+}
+
 void VectorQuadratureFunctionCoefficient::Project(CoefficientVector &vec)
 {
-   vec.MakeRef(QuadF);
+   if (index == 0 && vdim == QuadF.GetVDim()) { vec.MakeRef(QuadF); }
+   else
+   {
+      const auto selected = SelectComponents(QuadF, index, vdim);
+      auto &qf = vec.SetupQuadratureFunction(vdim);
+      qf.CopyValues(selected);
+      vec.SyncMemory(qf);
+   }
 }
 
 void VectorQuadratureFunctionCoefficient::Project(QuadratureFunction &qf)
 {
-   qf.CopyValues(QuadF);
+   if (index == 0 && vdim == QuadF.GetVDim()) { qf.CopyValues(QuadF); }
+   else { qf.CopyValues(SelectComponents(QuadF, index, vdim)); }
 }
 
 QuadratureFunctionCoefficient::QuadratureFunctionCoefficient(

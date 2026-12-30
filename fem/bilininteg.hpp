@@ -4089,6 +4089,8 @@ public:
    /// @note The parent ElasticityIntegrator must remain valid throughout the
    /// lifetime of this integrator.
    ElasticityComponentIntegrator(ElasticityIntegrator &parent_, int i_, int j_);
+   ElasticityComponentIntegrator(const ElasticityComponentIntegrator &other);
+   ElasticityComponentIntegrator(ElasticityComponentIntegrator &&) = default;
 
    using BilinearFormIntegrator::AssemblePA;
    void AssemblePA(const FiniteElementSpace &fes) override;

@@ -291,7 +291,7 @@ void ElasticityComponentIntegrator::AssemblePA(const FiniteElementSpace &fes)
    const long previous_sequence = q_space_sequence;
    SetUpAssemblyData(fes);
    VerifyTensorGradientLimits(fes, *maps->IntRule);
-   if (previous_sequence != parent.q_space_sequence)
+   if (!q_vec || previous_sequence != parent.q_space_sequence)
    {
       q_vec = std::make_unique<QuadratureFunction>(*parent.q_space,
                                                    2*parent.vdim);
@@ -302,7 +302,7 @@ void ElasticityComponentIntegrator::AssemblePA(const FiniteElementSpace &fes)
 void ElasticityComponentIntegrator::ApplyPA(int row, int col, const Vector &x,
                                            Vector &y) const
 {
-   MFEM_VERIFY(q_space_sequence == parent.q_space_sequence,
+   MFEM_VERIFY(q_vec && q_space_sequence == parent.q_space_sequence,
                "Reassemble the elasticity component for the parent's "
                "current quadrature space before applying it.");
    ApplyPAKernels::Run(parent.vdim, row, col, maps->ndof, *fespace, *maps,

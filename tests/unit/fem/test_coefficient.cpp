@@ -522,6 +522,94 @@ TEST_CASE("Sample projection preserves quadrature space ownership",
    }
 }
 
+TEST_CASE("Sample projection compares derived quadrature layouts",
+          "[Coefficient][QuadratureFunction][GPU]")
+{
+   struct SampleSpace : QuadratureSpace
+   {
+      using QuadratureSpace::QuadratureSpace;
+      bool reverse_entities = false, reverse_points = false;
+      ElementTransformation *GetTransformation(int entity) override
+      {
+         return QuadratureSpace::GetTransformation(
+                   reverse_entities ? ne-1-entity : entity);
+      }
+      int GetEntityIndex(const ElementTransformation &transformation) const override
+      {
+         const int entity = QuadratureSpace::GetEntityIndex(transformation);
+         return reverse_entities ? ne-1-entity : entity;
+      }
+      int GetPermutedIndex(int entity, int point) const override
+      {
+         return reverse_points ? GetIntRule(entity).GetNPoints()-1-point : point;
+      }
+   };
+   Mesh mesh = Mesh::MakeCartesian2D(2, 1, Element::QUADRILATERAL);
+   QuadratureSpace standard(&mesh, 3);
+   SampleSpace first(&mesh, 3), second(&mesh, 3);
+   REQUIRE(standard.HasSameSampling(first));
+   REQUIRE(first.HasSameSampling(standard));
+   REQUIRE(first.HasSameSampling(second));
+   QuadratureFunction source(first), result(second);
+   source = 3.0;
+   result.CopyValues(source);
+   REQUIRE(result.Min() == 3.0);
+   CoefficientVector reference(second);
+   reference.MakeRef(source);
+   REQUIRE(reference.HostRead() == source.HostRead());
+
+   struct SampleFaces : FaceQuadratureSpace
+   {
+      using FaceQuadratureSpace::FaceQuadratureSpace;
+   };
+   FaceQuadratureSpace faces(mesh, 3, FaceType::Boundary);
+   SampleFaces derived_faces(mesh, 3, FaceType::Boundary);
+   REQUIRE(faces.HasSameSampling(derived_faces));
+   REQUIRE(derived_faces.HasSameSampling(faces));
+
+   SECTION("Different entity order") { second.reverse_entities = true; }
+   SECTION("Different point order") { second.reverse_points = true; }
+   REQUIRE_FALSE(first.HasSameSampling(second));
+   REQUIRE_FALSE(second.HasSameSampling(first));
+   first.reverse_entities = second.reverse_entities;
+   first.reverse_points = second.reverse_points;
+   REQUIRE(first.HasSameSampling(second));
+}
+
+TEST_CASE("Sample projection honors selected vector components",
+          "[Coefficient][QuadratureFunction][GPU]")
+{
+   const int first = GENERATE(0, 1);
+   const int count = GENERATE(1, 2);
+   Mesh mesh = Mesh::MakeCartesian2D(2, 1, Element::QUADRILATERAL);
+   QuadratureSpace space(&mesh, 3);
+   QuadratureFunction source(space, 3), result;
+   auto *values = source.HostWrite();
+   for (int entry = 0; entry < source.Size(); ++entry) { values[entry] = entry; }
+   VectorQuadratureFunctionCoefficient coefficient(source);
+   CoefficientVector vector(space);
+   coefficient.Project(vector);
+   REQUIRE(vector.HostRead() == source.HostRead());
+   coefficient.SetComponent(first, count);
+   coefficient.Project(vector);
+   coefficient.Project(result);
+   REQUIRE(result.GetSpace() == &space);
+   REQUIRE_FALSE(result.OwnsSpace());
+   REQUIRE(result.GetVDim() == count);
+   REQUIRE(vector.GetVDim() == count);
+   coefficient.Project(source);
+   const Vector *outputs[] = {&vector, &result, &source};
+   for (const Vector *output : outputs)
+   {
+      REQUIRE(output->Size() == count*space.GetSize());
+      const auto *samples = output->HostRead();
+      for (int entry = 0; entry < output->Size(); ++entry)
+      {
+         REQUIRE(samples[entry] == 3*(entry/count) + first + entry%count);
+      }
+   }
+}
+
 #ifdef MFEM_USE_EXCEPTIONS
 TEST_CASE("Sample projection requires matching ordered points",
           "[Coefficient][QuadratureFunction][GPU]")
