@@ -11,6 +11,7 @@
 
 #include "mfem.hpp"
 #include "unit_tests.hpp"
+#include <memory>
 
 using namespace mfem;
 
@@ -1010,14 +1011,11 @@ TEST_CASE("ComplexDenseMatrix Partial-Part Mult and MultAtB",
 
 TEST_CASE("ComplexFactors RealToComplex", "[ComplexDenseMatrix]")
 {
+   /// Expose the protected conversion routine for real or imaginary inputs.
    struct TestComplexFactors : public ComplexFactors
    {
       using ComplexFactors::ComplexFactors;
-      std::complex<real_t> *Convert(int m, const real_t *x_r,
-                                    const real_t *x_i) const
-      {
-         return RealToComplex(m, x_r, x_i);
-      }
+      using ComplexFactors::RealToComplex;
    };
 
    real_t mat_r[4] = {1.0, 2.0, 3.0, 4.0};
@@ -1029,7 +1027,7 @@ TEST_CASE("ComplexFactors RealToComplex", "[ComplexDenseMatrix]")
    {
       TestComplexFactors factors(mat_r, nullptr);
       std::unique_ptr<std::complex<real_t>[]> z(
-         factors.Convert(3, nullptr, vec_i));
+         factors.RealToComplex(3, nullptr, vec_i));
       for (int i = 0; i < 3; i++)
       {
          REQUIRE(z[i].real() == MFEM_Approx(0.0));
@@ -1041,7 +1039,7 @@ TEST_CASE("ComplexFactors RealToComplex", "[ComplexDenseMatrix]")
    {
       TestComplexFactors factors(nullptr, mat_i);
       std::unique_ptr<std::complex<real_t>[]> z(
-         factors.Convert(3, vec_r, nullptr));
+         factors.RealToComplex(3, vec_r, nullptr));
       for (int i = 0; i < 3; i++)
       {
          REQUIRE(z[i].real() == MFEM_Approx(vec_r[i]));
