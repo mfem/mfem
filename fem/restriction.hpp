@@ -123,6 +123,12 @@ public:
    L2ElementRestriction(const FiniteElementSpace&);
    void Mult(const Vector &x, Vector &y) const override;
    void MultTranspose(const Vector &x, Vector &y) const override;
+   /// L2 restrictions encode no DOF orientation signs, so call Mult.
+   void AbsMult(const Vector &x, Vector &y) const override
+   { Mult(x, y); }
+   /// L2 restrictions encode no DOF orientation signs, so call MultTranspose.
+   void AbsMultTranspose(const Vector &x, Vector &y) const override
+   { MultTranspose(x, y); }
    void AddMultTranspose(const Vector &x, Vector &y,
                          const real_t a = 1.0) const override;
    /** Fill the I array of SparseMatrix corresponding to the sparsity pattern

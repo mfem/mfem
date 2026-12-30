@@ -50,7 +50,7 @@ namespace internal
 /// @brief Elasticity kernel for AddMultPA.
 ///
 /// Performs y += Ax. Does not use tensor basis, so it should work for any H1
-/// element.
+/// element, except for the positive (Bernstein) basis.
 ///
 /// @param[in] dim 2 or 3
 /// @param[in] nDofs Number of scalar dofs per element.
@@ -70,8 +70,9 @@ void ElasticityAddMultPA(const int dim, const int nDofs,
 /// @brief Elasticity component kernel for AddMultPA.
 ///
 /// Performs y += Ax. Does not use tensor basis, so it should work for any H1
-/// element. i_block and j_block are the dimensional component that is
-/// integrated. They must both be non-negative.
+/// element, except for the positive (Bernstein) basis. i_block and j_block are
+/// the dimensional component that is integrated. They must both be
+/// non-negative.
 ///
 /// Example: In 2D, A = [A_00  A_01],  x = [x_0],  y = [y_0]
 ///                     [A_10  A_11]       [x_1]       [y_1].
@@ -160,7 +161,7 @@ void ElasticityAssembleEAVector(const int dim, const int nDofs,
 /// @param[in] geom Geometric factors corresponding to fespace.
 /// @param[in] maps DofToQuad maps for one element (assume elements all same).
 /// @param[in] ir Integration rule.
-/// @param[out] diag diagonal of A. nDofs x dim x numEls.
+/// @param[in,out] diag The diagonal of A is added to it. nDofs x dim x numEls.
 void ElasticityAssembleDiagonalPA(const int dim, const int nDofs,
                                   const CoefficientVector &lambda,
                                   const CoefficientVector &mu, const GeometricFactors &geom,
@@ -327,7 +328,7 @@ void ElasticityAssembleDiagonalPA_(const int nDofs,
    const auto J = Reshape(geom.J.Read(), numPoints, d, d, numEls);
    const real_t *ipWeights = ir.GetWeights().Read();
    const auto G = Reshape(maps.G.Read(), numPoints, d, nDofs);
-   auto diagDev = Reshape(diag.Write(), nDofs, d, numEls);
+   auto diagDev = Reshape(diag.ReadWrite(), nDofs, d, numEls);
 
    mfem::forall_2D(numEls, d, nDofs, [=] MFEM_HOST_DEVICE (int e)
    {
@@ -370,7 +371,7 @@ void ElasticityAssembleDiagonalPA_(const int nDofs,
                   }
                }
             }
-            diagDev(i, q, e) = sum;
+            diagDev(i, q, e) += sum;
          }
       }
    });
@@ -439,8 +440,10 @@ void ElasticityAssembleEA_(const int i_block,
                   }
                }
             }
-            if (add) { ematDev(IDof, JDof, e) += sum; }
-            else { ematDev(IDof, JDof, e) = sum; }
+            // IDof is the test (row) and JDof the trial (column) dof. The
+            // entry in row IDof, column JDof is stored at (JDof, IDof).
+            if (add) { ematDev(JDof, IDof, e) += sum; }
+            else { ematDev(JDof, IDof, e) = sum; }
          }
       }
    });
@@ -473,10 +476,18 @@ void ElasticityAssembleEAVector_(const int nDofs,
    MFEM_VERIFY(lambda.Size() == numPoints*numEls &&
                mu.Size() == numPoints*numEls,
                "Lame coefficients must be stored at all quadrature points.");
-   MFEM_VERIFY(emat.Size() == vDofs*vDofs*numEls, "Invalid E-matrix size.");
+   // Check the sizes in a wider type, since they may exceed the range of int.
+   MFEM_VERIFY(emat.Size() == (long long)vDofs*vDofs*numEls,
+               "Invalid element matrix size.");
+   const long long qdata_size = (long long)numPoints*nQData*numEls;
+   const long long pgrad_size = (long long)nDofs*d*numPoints*numEls;
+   MFEM_VERIFY(qdata_size <= std::numeric_limits<int>::max() &&
+               pgrad_size <= std::numeric_limits<int>::max(),
+               "The size of the quadrature data exceeds the maximum Vector "
+               "size.");
 
    // 1. Compute the quadrature point data.
-   Vector qdata(numPoints*nQData*numEls);
+   Vector qdata((int)qdata_size);
    {
       const auto lamDev = Reshape(lambda.Read(), numPoints, numEls);
       const auto muDev = Reshape(mu.Read(), numPoints, numEls);
@@ -505,7 +516,7 @@ void ElasticityAssembleEAVector_(const int nDofs,
 
    // 2. Compute the physical gradients of the basis functions at the
    //    quadrature points, grad(phi_i) = invJ^T G_i.
-   Vector pgrad(nDofs*d*numPoints*numEls);
+   Vector pgrad((int)pgrad_size);
    {
       const auto D = Reshape(qdata.Read(), numPoints, nQData, numEls);
       const auto G = Reshape(maps.G.Read(), numPoints, d, nDofs);

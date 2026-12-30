@@ -155,6 +155,11 @@ struct LinearFormExtTest
       {
          lfi_dev = new VectorBoundaryFluxLFIntegrator(fn_coeff, -0.5);
          lfi_std = new VectorBoundaryFluxLFIntegrator(fn_coeff, -0.5);
+         // Use the same boundary integration rule in both assemblies.
+         const IntegrationRule &ir_bdr =
+            IntRules.Get(vfes.GetTypicalBE()->GetGeomType(), q);
+         lfi_dev->SetIntRule(&ir_bdr);
+         lfi_std->SetIntRule(&ir_bdr);
       }
       else { REQUIRE(false); }
 
@@ -468,7 +473,10 @@ TEST_CASE("Fast Vector Boundary Flux LinearForm Empty Rank", "[Parallel][GPU]")
 
    ConstantCoefficient one(1.0);
    ParLinearForm b(&fes);
-   b.AddBoundaryIntegrator(new VectorBoundaryFluxLFIntegrator(one, -0.5));
+   // Set the boundary integration rule explicitly.
+   const IntegrationRule &ir_bdr = IntRules.Get(Geometry::SEGMENT, 2);
+   b.AddBoundaryIntegrator(
+      new VectorBoundaryFluxLFIntegrator(one, -0.5, &ir_bdr));
    b.UseFastAssembly(true);
    b.Assemble();
 
@@ -477,6 +485,79 @@ TEST_CASE("Fast Vector Boundary Flux LinearForm Empty Rank", "[Parallel][GPU]")
    ParGridFunction x(&fes);
    x.ProjectCoefficient(u_coeff);
    REQUIRE(b(x) == MFEM_Approx(-1.0));
+}
+
+TEST_CASE("Fast Boundary LinearForm GridFunction Coefficient Empty Rank",
+          "[Parallel][GPU]")
+{
+   // Some ranks own no boundary faces: either no elements at all
+   // (all_on_root), or only interior elements (the last rank owns the four
+   // interior elements of a 4x4 mesh, ranks in between are empty).
+   const bool all_on_root = GENERATE(true, false);
+   CAPTURE(all_on_root);
+
+   int nranks;
+   MPI_Comm_size(MPI_COMM_WORLD, &nranks);
+   Mesh serial_mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   Array<int> partitioning(serial_mesh.GetNE());
+   for (int e = 0; e < serial_mesh.GetNE(); e++)
+   {
+      Vector c;
+      serial_mesh.GetElementCenter(e, c);
+      const bool interior = c(0) > 0.25 && c(0) < 0.75 &&
+                            c(1) > 0.25 && c(1) < 0.75;
+      partitioning[e] = (interior && !all_on_root) ? nranks - 1 : 0;
+   }
+   ParMesh mesh(MPI_COMM_WORLD, serial_mesh, partitioning.GetData());
+   const int dim = mesh.Dimension();
+
+   // Scalar and vector grid functions used as coefficients
+   H1_FECollection fec(1, dim);
+   ParFiniteElementSpace sfes(&mesh, &fec);
+   ParFiniteElementSpace vfes(&mesh, &fec, dim);
+   FunctionCoefficient f_coeff(f);
+   VectorFunctionCoefficient fvec_coeff(dim, fvec_dim);
+   ParGridFunction f_gf(&sfes), fvec_gf(&vfes);
+   f_gf.ProjectCoefficient(f_coeff);
+   fvec_gf.ProjectCoefficient(fvec_coeff);
+   GridFunctionCoefficient gf_coeff(&f_gf);
+   VectorGridFunctionCoefficient vgf_coeff(&fvec_gf);
+
+   auto check = [](ParFiniteElementSpace &fes,
+                   std::function<LinearFormIntegrator*()> new_lfi)
+   {
+      ParLinearForm b_fast(&fes), b_std(&fes);
+      b_fast.AddBoundaryIntegrator(new_lfi());
+      b_std.AddBoundaryIntegrator(new_lfi());
+      b_fast.UseFastAssembly(true);
+      b_fast.Assemble();
+      b_std.Assemble();
+      std::unique_ptr<HypreParVector> B_fast(b_fast.ParallelAssemble());
+      std::unique_ptr<HypreParVector> B_std(b_std.ParallelAssemble());
+      const real_t B_std_norm = sqrt(InnerProduct(*B_std, *B_std));
+      *B_fast -= *B_std;
+      const real_t diff_norm = sqrt(InnerProduct(*B_fast, *B_fast));
+      REQUIRE(B_std_norm > 0.0);
+      REQUIRE(diff_norm == MFEM_Approx(0.0, 1e-12 * B_std_norm));
+   };
+
+   SECTION("BoundaryLFIntegrator")
+   {
+      check(sfes, [&]() { return new BoundaryLFIntegrator(gf_coeff); });
+   }
+   SECTION("BoundaryNormalLFIntegrator")
+   {
+      check(sfes, [&]() { return new BoundaryNormalLFIntegrator(vgf_coeff); });
+   }
+   SECTION("VectorBoundaryFluxLFIntegrator")
+   {
+      // Use the same boundary integration rule in both assemblies.
+      const IntegrationRule &ir_bdr = IntRules.Get(Geometry::SEGMENT, 2);
+      check(vfes, [&]()
+      {
+         return new VectorBoundaryFluxLFIntegrator(gf_coeff, -0.5, &ir_bdr);
+      });
+   }
 }
 
 TEST_CASE("Fast VectorFE Boundary LinearForm Empty Rank", "[Parallel][GPU]")
