@@ -3704,6 +3704,7 @@ void Mesh::FinalizeTopology(bool generate_bdr)
    {
       GetElementToFaceTable();
       GenerateFaces();
+      UpdatedTopology();
       if (!HasBoundaryElements() && generate_bdr)
       {
          GenerateBoundaryElements();
@@ -3724,6 +3725,7 @@ void Mesh::FinalizeTopology(bool generate_bdr)
       if (Dim == 2)
       {
          GenerateFaces(); // 'Faces' in 2D refers to the edges
+         UpdatedTopology();
          if (!HasBoundaryElements() && generate_bdr)
          {
             GenerateBoundaryElements();
@@ -3738,6 +3740,7 @@ void Mesh::FinalizeTopology(bool generate_bdr)
    if (Dim == 1)
    {
       GenerateFaces();
+      UpdatedTopology();
       if (!HasBoundaryElements() && generate_bdr)
       {
          // be_to_face will be set inside GenerateBoundaryElements
@@ -3812,6 +3815,7 @@ void Mesh::Finalize(bool refine, bool fix_orientation)
          DoNodeReorder(old_v_to_v, old_elem_vert); // updates the mesh topology
          delete old_elem_vert;
          delete old_v_to_v;
+         UpdatedTopology();
       }
       else
       {

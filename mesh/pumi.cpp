@@ -586,7 +586,7 @@ ParPumiMesh::ParPumiMesh(MPI_Comm comm, apf::Mesh2* apf_mesh,
    // This is called by the default Mesh constructor
    // Mesh::InitTables();
 
-   this->FinalizeTopology();
+   this->FinalizeTopology(/* generate_bdr: */ false);
 
    ListOfIntegerSets  groups;
    IntegerSet         group;
