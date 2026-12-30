@@ -379,11 +379,10 @@ LORSolver<HypreAMS>::LORSolver(
    else
    {
       ParLORDiscretization lor(a_ho, ess_tdof_list, ref_type);
-      // Assume ownership of the system matrix so that `lor` can be safely
-      // deleted
-      A.Reset(lor.GetAssembledSystem().Ptr());
-      lor.GetAssembledSystem().SetOperatorOwner(false);
-      solver = new HypreAMS(lor.GetAssembledMatrix(), &lor.GetParFESpace());
+      // The legacy bilinear form owns this matrix, independently of the LOR
+      // operator handle. Keep a copy after the temporary form is destroyed.
+      A.Reset(new HypreParMatrix(lor.GetAssembledMatrix()));
+      solver = new HypreAMS(*A.As<HypreParMatrix>(), &lor.GetParFESpace());
    }
    width = solver->Width();
    height = solver->Height();
