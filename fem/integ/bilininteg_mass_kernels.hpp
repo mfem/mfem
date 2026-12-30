@@ -13,6 +13,7 @@
 #define MFEM_BILININTEG_MASS_KERNELS_HPP
 
 #include "../../config/config.hpp"
+#include "../../config/tconfig.hpp"
 #include "../../general/array.hpp"
 #include "../../general/forall.hpp"
 #include "../../linalg/dtensor.hpp"
@@ -1205,6 +1206,161 @@ inline void EAMassAssemble1D(const int NE,
    });
 }
 
+// Assemble element-matrix block columns by successively applying B in each
+// tensor direction. DIM is compile-time so all buffer extents and loop bounds
+// remain constants in device code.
+template<int DIM, int D1D, int Q1D>
+inline void EAMassAssembleTensorSumFactorized(const int NE,
+                                              const Array<real_t> &basis,
+                                              const Vector &padata,
+                                              Vector &eadata,
+                                              const bool add)
+{
+   static_assert(DIM == 2 || DIM == 3, "only tensor 2D and 3D are supported");
+   static constexpr int ND = DIM == 2 ? D1D * D1D : D1D * D1D * D1D;
+   static constexpr int NQ = DIM == 2 ? Q1D * Q1D : Q1D * Q1D * Q1D;
+   static constexpr int T1Size = DIM == 2 ? D1D * Q1D : D1D * Q1D * Q1D;
+   static constexpr int T2Size = DIM == 2 ? 0 : D1D * D1D * Q1D;
+   static constexpr int TSize = T1Size + T2Size;
+   static constexpr int SharedBytesPerColumn = sizeof(real_t) * (NQ + TSize);
+   static constexpr int SharedBytesBase = sizeof(real_t) * Q1D * D1D;
+   static constexpr int MaxSharedBytes = 48 * 1024;
+   static constexpr int COLB =
+      (SharedBytesBase + 4 * SharedBytesPerColumn <= MaxSharedBytes) ? 4 :
+      (SharedBytesBase + 2 * SharedBytesPerColumn <= MaxSharedBytes) ? 2 : 1;
+
+   MFEM_VERIFY(D1D <= DeviceDofQuadLimits::Get().MAX_D1D, "");
+   MFEM_VERIFY(Q1D <= DeviceDofQuadLimits::Get().MAX_Q1D, "");
+   const auto B = basis.Read();
+   const auto D = padata.Read();
+   auto M = add ? eadata.ReadWrite() : eadata.Write();
+
+   mfem::forall_3D_grid(NE, 32, 1, 1, 0, [=] MFEM_HOST_DEVICE (int e)
+   {
+      MFEM_SHARED real_t s_B[Q1D][D1D];
+      MFEM_SHARED real_t uW[NQ * COLB];
+      MFEM_SHARED real_t transformed[TSize * COLB];
+
+      MFEM_FOREACH_THREAD(qb, x, Q1D * D1D)
+      {
+         s_B[qb % Q1D][qb / Q1D] = B[qb];
+      }
+      MFEM_SYNC_THREAD;
+
+      for (int j0 = 0; j0 < ND; j0 += COLB)
+      {
+         const int count = (j0 + COLB <= ND) ? COLB : ND - j0;
+         int j[COLB][DIM];
+         for (int c = 0; c < count; ++c)
+         {
+            int column = j0 + c;
+            for (int d = 0; d < DIM; ++d)
+            {
+               j[c][d] = column % D1D;
+               column /= D1D;
+            }
+         }
+
+         MFEM_FOREACH_THREAD(q, x, NQ)
+         {
+            int qcoord[DIM];
+            int quadrature = q;
+            for (int d = 0; d < DIM; ++d)
+            {
+               qcoord[d] = quadrature % Q1D;
+               quadrature /= Q1D;
+            }
+            for (int c = 0; c < count; ++c)
+            {
+               real_t value = D[q + NQ * e];
+               for (int d = 0; d < DIM; ++d)
+               {
+                  value *= s_B[qcoord[d]][j[c][d]];
+               }
+               uW[q + NQ * c] = value;
+            }
+         }
+         MFEM_SYNC_THREAD;
+
+         int previous_offset = 0;
+         int current_offset = 0;
+         for (int stage = 1; stage < DIM; ++stage)
+         {
+            const int stage_size = stage == 1 ? T1Size : T2Size;
+            MFEM_FOREACH_THREAD(a, x, stage_size)
+            {
+               int coord[DIM];
+               int index = a;
+               for (int d = 0; d < DIM; ++d)
+               {
+                  const int extent = d < stage ? D1D : Q1D;
+                  coord[d] = index % extent;
+                  index /= extent;
+               }
+               for (int c = 0; c < count; ++c)
+               {
+                  real_t sum = 0.0;
+                  for (int q = 0; q < Q1D; ++q)
+                  {
+                     int source = 0;
+                     int stride = 1;
+                     for (int d = 0; d < DIM; ++d)
+                     {
+                        const int entry = d == stage - 1 ? q : coord[d];
+                        const int extent = d < stage - 1 ? D1D : Q1D;
+                        source += entry * stride;
+                        stride *= extent;
+                     }
+                     const real_t input = stage == 1 ? uW[source + NQ * c] :
+                                          transformed[c * TSize + previous_offset + source];
+                     sum += s_B[q][coord[stage - 1]] * input;
+                  }
+                  transformed[c * TSize + current_offset + a] = sum;
+               }
+            }
+            MFEM_SYNC_THREAD;
+            previous_offset = current_offset;
+            current_offset += stage_size;
+         }
+
+         constexpr int LastStageSize = DIM == 2 ? T1Size : T2Size;
+         const int final_offset = TSize - LastStageSize;
+         for (int c = 0; c < count; ++c)
+         {
+            MFEM_FOREACH_THREAD(row, x, ND)
+            {
+               int icoord[DIM];
+               int index = row;
+               for (int d = 0; d < DIM; ++d)
+               {
+                  icoord[d] = index % D1D;
+                  index /= D1D;
+               }
+               real_t sum = 0.0;
+               for (int q = 0; q < Q1D; ++q)
+               {
+                  int prior;
+                  if constexpr (DIM == 2)
+                  {
+                     prior = icoord[0] + D1D * q;
+                  }
+                  else
+                  {
+                     prior = icoord[0] + D1D * (icoord[1] + D1D * q);
+                  }
+                  sum += s_B[q][icoord[DIM - 1]] *
+                         transformed[c * TSize + final_offset + prior];
+               }
+               const int column = j0 + c;
+               if (add) { M[row + ND * (column + ND * e)] += sum; }
+               else { M[row + ND * (column + ND * e)] = sum; }
+            }
+            MFEM_SYNC_THREAD;
+         }
+      }
+   });
+}
+
 template<int T_D1D = 0, int T_Q1D = 0>
 inline void EAMassAssemble2D(const int NE,
                              const Array<real_t> &basis,
@@ -1214,6 +1370,13 @@ inline void EAMassAssemble2D(const int NE,
                              const int d1d = 0,
                              const int q1d = 0)
 {
+   if constexpr (T_D1D > 0 && T_Q1D > 0)
+   {
+      EAMassAssembleTensorSumFactorized<2, T_D1D, T_Q1D>(
+         NE, basis, padata, eadata, add);
+      return;
+   }
+
    const int D1D = T_D1D ? T_D1D : d1d;
    const int Q1D = T_Q1D ? T_Q1D : q1d;
    MFEM_VERIFY(D1D <= DeviceDofQuadLimits::Get().MAX_D1D, "");
@@ -1278,6 +1441,190 @@ inline void EAMassAssemble2D(const int NE,
    });
 }
 
+// Host loops keep the x-direction pairs contiguous for vectorization. Device
+// threads traverse the same work in a flattened order to fill each block.
+template<bool USE_DEVICE, int NX, int NY, int NZ, typename Body>
+MFEM_HOST_DEVICE MFEM_ALWAYS_INLINE inline
+void EAMassPairForall3D(const int nx, Body body)
+{
+   if constexpr (USE_DEVICE)
+   {
+      MFEM_FOREACH_THREAD(a, x, NX*NY*NZ)
+      {
+         const int sx = a % NX;
+         const int y = (a / NX) % NY;
+         const int z = a / (NX*NY);
+         if (sx < nx) { body(sx, y, z); }
+      }
+   }
+   else
+   {
+      for (int z = 0; z < NZ; ++z)
+      {
+         for (int y = 0; y < NY; ++y)
+         {
+            for (int sx = 0; sx < nx; ++sx) { body(sx, y, z); }
+         }
+      }
+   }
+}
+
+// Each coordinate pair contributes B(q,i)*B(q,j), which is symmetric in i
+// and j even for nonconstant quadrature data. Contract the unique pairs in
+// each direction, then expand their independent symmetries into the dense
+// element matrix. Host and device share the contractions; only pair-table
+// setup, tile width and iteration order differ. Device tiles write disjoint
+// entries, including their symmetric copies, so no atomics are needed.
+template<bool USE_DEVICE, int D1D, int Q1D>
+inline void EAMassAssemble3DSymmetric(const int NE,
+                                      const Array<real_t> &basis,
+                                      const Vector &padata,
+                                      Vector &eadata,
+                                      const bool add)
+{
+   // Number of unordered basis pairs.
+   constexpr int NPAIRS = D1D * (D1D + 1) / 2;
+   // The host processes all x pairs; devices split them into small tiles.
+   constexpr int PAIR_TILE = USE_DEVICE ? 4 : NPAIRS;
+   constexpr int NTILES = (NPAIRS + PAIR_TILE - 1) / PAIR_TILE;
+   const auto B = basis.Read();
+   const auto W = padata.Read();
+   auto M = add ? eadata.ReadWrite() : eadata.Write();
+
+   // Host backends reuse one pair table for all elements. Device blocks build
+   // their tables in shared memory, avoiding an additional allocation/copy.
+   real_t host_pairs[USE_DEVICE ? 1 : NPAIRS][Q1D];
+   int host_lo[USE_DEVICE ? 1 : NPAIRS], host_hi[USE_DEVICE ? 1 : NPAIRS];
+   if constexpr (!USE_DEVICE)
+   {
+      for (int j = 0, s = 0; j < D1D; ++j)
+      {
+         for (int i = 0; i <= j; ++i, ++s)
+         {
+            host_lo[s] = i;
+            host_hi[s] = j;
+            for (int q = 0; q < Q1D; ++q)
+            {
+               host_pairs[s][q] = B[q + Q1D*i] * B[q + Q1D*j];
+            }
+         }
+      }
+   }
+   const auto HP = &host_pairs[0][0];
+   const auto HL = host_lo;
+   const auto HH = host_hi;
+   mfem::forall_3D_grid(NE*NTILES, 128, 1, 1, 0, [=] MFEM_HOST_DEVICE (int tile)
+   {
+      // Define constants in the lambda so MSVC does not treat them as
+      // captured values in array bounds and template arguments.
+      constexpr int NPAIRS = D1D * (D1D + 1) / 2;
+      constexpr int NDOFS = D1D * D1D * D1D;
+      constexpr int PAIR_TILE = USE_DEVICE ? 4 : NPAIRS;
+      constexpr int NTILES = (NPAIRS + PAIR_TILE - 1) / PAIR_TILE;
+      const int e = tile / NTILES;
+      const int start = (tile % NTILES) * PAIR_TILE;
+      const int count = NPAIRS - start < PAIR_TILE ? NPAIRS - start : PAIR_TILE;
+      // Keep unused storage minimal: in particular, the device must not
+      // allocate the host-sized contraction buffers in shared memory.
+      MFEM_SHARED real_t device_pairs[USE_DEVICE ? NPAIRS : 1][Q1D];
+      MFEM_SHARED int device_lo[USE_DEVICE ? NPAIRS : 1];
+      MFEM_SHARED int device_hi[USE_DEVICE ? NPAIRS : 1];
+      MFEM_SHARED real_t device_T1[USE_DEVICE ? Q1D*Q1D*PAIR_TILE : 1];
+      MFEM_SHARED real_t device_T2[USE_DEVICE ? Q1D*NPAIRS*PAIR_TILE : 1];
+      real_t host_T1[USE_DEVICE ? 1 : Q1D*Q1D*PAIR_TILE];
+      real_t host_T2[USE_DEVICE ? 1 : Q1D*NPAIRS*PAIR_TILE];
+      // Flat pointers avoid dependent array-pointer captures in MSVC lambdas.
+      real_t *T1, *T2;
+      const real_t *P;
+      const int *lo, *hi;
+      if constexpr (USE_DEVICE)
+      {
+         MFEM_FOREACH_THREAD(s, x, NPAIRS)
+         {
+            int j = 0;
+            while ((j + 1)*(j + 2)/2 <= s) { ++j; }
+            const int i = s - j*(j + 1)/2;
+            device_lo[s] = i;
+            device_hi[s] = j;
+            for (int q = 0; q < Q1D; ++q)
+            {
+               device_pairs[s][q] = B[q + Q1D*i] * B[q + Q1D*j];
+            }
+         }
+         P = &device_pairs[0][0];
+         lo = device_lo;
+         hi = device_hi;
+         T1 = device_T1;
+         T2 = device_T2;
+      }
+      else
+      {
+         P = HP;
+         lo = HL;
+         hi = HH;
+         T1 = host_T1;
+         T2 = host_T2;
+      }
+      MFEM_SYNC_THREAD;
+      // Contract x: T1 has layout (z, y, sx), with sx contiguous.
+      EAMassPairForall3D<USE_DEVICE, PAIR_TILE, Q1D, Q1D>(
+         count, [&] MFEM_HOST_DEVICE (int sx, int y, int z) MFEM_ALWAYS_INLINE
+      {
+         real_t v = 0.0;
+         for (int x = 0; x < Q1D; ++x)
+         {
+            v += P[(start + sx)*Q1D + x] * W[x + Q1D*(y + Q1D*(z + Q1D*e))];
+         }
+         T1[(z*Q1D + y)*PAIR_TILE + sx] = v;
+      });
+      MFEM_SYNC_THREAD;
+      // Contract y: T2 has layout (z, sy, sx), with sx contiguous.
+      EAMassPairForall3D<USE_DEVICE, PAIR_TILE, NPAIRS, Q1D>(
+         count, [&] MFEM_HOST_DEVICE (int sx, int sy, int z) MFEM_ALWAYS_INLINE
+      {
+         real_t v = 0.0;
+         for (int y = 0; y < Q1D; ++y)
+         {
+            v += P[sy*Q1D + y] * T1[(z*Q1D + y)*PAIR_TILE + sx];
+         }
+         T2[(z*NPAIRS + sy)*PAIR_TILE + sx] = v;
+      });
+      MFEM_SYNC_THREAD;
+      // Contract z, then write all independent coordinate-pair symmetries.
+      EAMassPairForall3D<USE_DEVICE, PAIR_TILE, NPAIRS, NPAIRS>(
+         count, [&] MFEM_HOST_DEVICE (int sx, int sy, int sz) MFEM_ALWAYS_INLINE
+      {
+         real_t v = 0.0;
+         for (int z = 0; z < Q1D; ++z)
+         {
+            v += P[sz*Q1D + z] * T2[(z*NPAIRS + sy)*PAIR_TILE + sx];
+         }
+         const int px = start + sx;
+         // Diagonal pairs have one orientation; off-diagonal pairs have two.
+         for (int az = 0; az < (lo[sz] == hi[sz] ? 1 : 2); ++az)
+         {
+            const int iz = az ? hi[sz] : lo[sz];
+            const int jz = az ? lo[sz] : hi[sz];
+            for (int ay = 0; ay < (lo[sy] == hi[sy] ? 1 : 2); ++ay)
+            {
+               const int iy = ay ? hi[sy] : lo[sy];
+               const int jy = ay ? lo[sy] : hi[sy];
+               for (int ax = 0; ax < (lo[px] == hi[px] ? 1 : 2); ++ax)
+               {
+                  const int ix = ax ? hi[px] : lo[px];
+                  const int jx = ax ? lo[px] : hi[px];
+                  const int row = ix + D1D*(iy + D1D*iz);
+                  const int col = jx + D1D*(jy + D1D*jz);
+                  const int idx = row + NDOFS*(col + NDOFS*e);
+                  if (add) { M[idx] += v; }
+                  else { M[idx] = v; }
+               }
+            }
+         }
+      });
+   });
+}
+
 template<int T_D1D = 0, int T_Q1D = 0>
 inline void EAMassAssemble3D(const int NE,
                              const Array<real_t> &basis,
@@ -1287,6 +1634,21 @@ inline void EAMassAssemble3D(const int NE,
                              const int d1d = 0,
                              const int q1d = 0)
 {
+   if constexpr (T_D1D > 0 && T_Q1D > 0)
+   {
+      if (Device::Allows(Backend::DEVICE_MASK))
+      {
+         EAMassAssemble3DSymmetric<true, T_D1D, T_Q1D>(
+            NE, basis, padata, eadata, add);
+      }
+      else
+      {
+         EAMassAssemble3DSymmetric<false, T_D1D, T_Q1D>(
+            NE, basis, padata, eadata, add);
+      }
+      return;
+   }
+
    const int D1D = T_D1D ? T_D1D : d1d;
    const int Q1D = T_Q1D ? T_Q1D : q1d;
    MFEM_VERIFY(D1D <= DeviceDofQuadLimits::Get().MAX_D1D, "");
