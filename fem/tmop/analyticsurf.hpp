@@ -26,7 +26,7 @@ protected:
    /// Per-node normal displacement from the analytic surface.
    /// This displacement is preserved by the physical-to-parametric-to-physical
    /// conversion: x -> (t, dists) -> x.
-   Vector dists;
+   mutable Vector dists;
 
 public:
    virtual ~AnalyticSurface() = default;

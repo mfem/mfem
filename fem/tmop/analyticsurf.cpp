@@ -329,6 +329,13 @@ void Analytic2DCurve::ConvertParamCoordToPhys(const Vector &coord_t,
                                               int surface_id) const
 {
    const int ndof = coord_x.Size() / 2;
+   if (dists.Size() == 0)
+   {
+      // No previous physical-to-parametric conversion: start on the curve.
+      dists.SetSize(ndof);
+      dists = 0.0;
+   }
+   MFEM_ASSERT(dists.Size() == ndof, "displacement size != node count.");
    dists.HostRead();
    real_t x, y;
    for (int i = 0; i < ndof; i++)
@@ -385,6 +392,13 @@ void Analytic3DCurve::ConvertParamCoordToPhys(const Vector &coord_t,
                                               int surface_id) const
 {
    const int ndof = coord_x.Size() / 3;
+   if (dists.Size() == 0)
+   {
+      // No previous physical-to-parametric conversion: start on the curve.
+      dists.SetSize(2 * ndof);
+      dists = 0.0;
+   }
+   MFEM_ASSERT(dists.Size() == 2 * ndof, "displacement size != node count.");
    dists.HostRead();
    real_t x, y, z;
    for (int i = 0; i < ndof; i++)
@@ -445,6 +459,13 @@ void Analytic3DSurface::ConvertParamCoordToPhys(const Vector &coord_t,
                                                 int surface_id) const
 {
    const int ndof = coord_x.Size() / 3;
+   if (dists.Size() == 0)
+   {
+      // No previous physical-to-parametric conversion: start on the surface.
+      dists.SetSize(ndof);
+      dists = 0.0;
+   }
+   MFEM_ASSERT(dists.Size() == ndof, "displacement size != node count.");
    dists.HostRead();
    real_t x, y, z;
    for (int i = 0; i < ndof; i++)
