@@ -180,6 +180,12 @@ Miscellaneous
   the copy assignment operator and the Vector assignment operator that
   ComplexGridFunction already has.
 
+- Fixed incorrect block offsets in ComplexDenseMatrix::GetSystemMatrix for
+  rectangular matrices and sign errors in Mult and MultAtB when an operand
+  is purely imaginary. Fixed a null pointer dereference in
+  ComplexFactors::RealToComplex and an invalid read and free in
+  ComplexLUFactors::Mult.
+
 - Added DenseMatrixStack for storing stacks of dense matrices with
   layer-specific dimensions, including rectangular local operators.
 

@@ -59,7 +59,7 @@ DenseMatrix * ComplexDenseMatrix::GetSystemMatrix() const
          for (int i = 0; i<h; i++)
          {
             data[i+j*height] = data_r[i+j*h];
-            data[i+h+(j+h)*height] = factor*data_r[i+j*h];
+            data[i+h+(j+w)*height] = factor*data_r[i+j*h];
          }
       }
    }
@@ -71,7 +71,7 @@ DenseMatrix * ComplexDenseMatrix::GetSystemMatrix() const
          for (int i = 0; i<h; i++)
          {
             data[i+h+j*height] = factor*data_i[i+j*h];
-            data[i+(j+h)*height] = -data_i[i+j*h];
+            data[i+(j+w)*height] = -data_i[i+j*h];
          }
       }
    }
@@ -276,6 +276,7 @@ ComplexDenseMatrix * Mult(const ComplexDenseMatrix &A,
       else
       {
          Mult(A.imag(), B.imag(),*C_r);
+         C_r->Neg();
       }
    }
 
@@ -360,6 +361,7 @@ ComplexDenseMatrix * MultAtB(const ComplexDenseMatrix &A,
       else
       {
          MultAtB(A.imag(), B.real(),*C_i);
+         C_i->Neg();
       }
    }
 
@@ -377,14 +379,14 @@ std::complex<real_t> * ComplexFactors::RealToComplex
          x[i] = std::complex<real_t>(x_r[i], x_i[i]);
       }
    }
-   else if (data_r)
+   else if (x_r)
    {
       for (int i = 0; i<m; i++)
       {
          x[i] = std::complex<real_t>(x_r[i], 0.);
       }
    }
-   else if (data_i)
+   else if (x_i)
    {
       for (int i = 0; i<m; i++)
       {
@@ -393,6 +395,7 @@ std::complex<real_t> * ComplexFactors::RealToComplex
    }
    else
    {
+      delete [] x;
       MFEM_ABORT("ComplexFactors::RealToComplex:both real and imag part are null");
       return nullptr;
    }
@@ -499,7 +502,8 @@ std::complex<real_t> ComplexLUFactors::Det(int m) const
 
 void ComplexLUFactors::Mult(int m, int n, real_t *X_r, real_t * X_i) const
 {
-   std::complex<real_t> * x = ComplexFactors::RealToComplex(m*n,X_r,X_i);
+   std::complex<real_t> * X = ComplexFactors::RealToComplex(m*n,X_r,X_i);
+   std::complex<real_t> * x = X;
    for (int k = 0; k < n; k++)
    {
       // X <- U X
@@ -529,8 +533,8 @@ void ComplexLUFactors::Mult(int m, int n, real_t *X_r, real_t * X_i) const
       }
       x += m;
    }
-   ComplexFactors::ComplexToReal(m*n,x,X_r,X_i);
-   delete [] x;
+   ComplexFactors::ComplexToReal(m*n,X,X_r,X_i);
+   delete [] X;
 }
 
 void ComplexLUFactors::LSolve(int m, int n, real_t *X_r, real_t * X_i) const
