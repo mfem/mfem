@@ -1064,8 +1064,11 @@ protected:
    TriFaceTraverseResults TraverseTriFace(int vn0, int vn1, int vn2,
                                           const PointMatrix& pm, int level,
                                           MatrixMap &matrix_map);
+   /** Add an edge-face constraint for each edge on the line from vn0 to vn1,
+       which is in the interior of a master face of geometry 'geom'. */
    void TraverseTetEdge(int vn0, int vn1, const Point &p0, const Point &p1,
-                        MatrixMap &matrix_map);
+                        MatrixMap &matrix_map,
+                        Geometry::Type geom = Geometry::TRIANGLE);
    void TraverseEdge(int vn0, int vn1, real_t t0, real_t t1, int flags,
                      int level, MatrixMap &matrix_map);
 
