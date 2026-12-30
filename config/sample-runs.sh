@@ -119,6 +119,10 @@ groups_serial=(
    "miniapps/toys"
    "automata.cpp life.cpp lissajous.cpp mandel.cpp mondrian.cpp rubik.cpp
     snake.cpp"'
+'"chladni"
+   "Chladni toy miniapp:"
+   "miniapps/toys/chladni"
+   "chladni.cpp"'
 '"convergence"
    "Convergence tests:"
    "tests/convergence"
@@ -374,6 +378,10 @@ groups_all=(
    "miniapps/toys"
    "automata.cpp life.cpp lissajous.cpp mandel.cpp mondrian.cpp rubik.cpp
     snake.cpp"'
+'"chladni"
+   "Chladni toy miniapp:"
+   "miniapps/toys/chladni"
+   "chladni.cpp"'
 '"convergence"
    "Convergence tests:"
    "tests/convergence"

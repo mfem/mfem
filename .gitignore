@@ -431,6 +431,10 @@ miniapps/toys/life.mesh
 miniapps/toys/lissajous.mesh
 miniapps/toys/lissajous.gf
 miniapps/toys/mondrian.mesh
+miniapps/toys/chladni/chladni
+miniapps/toys/chladni/chladni.mesh
+miniapps/toys/chladni/chladni.gf
+miniapps/toys/chladni/output/
 
 miniapps/solvers/block-solvers
 miniapps/solvers/lor_solvers
