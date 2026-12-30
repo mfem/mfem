@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <sstream>
 namespace mfem
 {
@@ -261,6 +262,321 @@ TEST_CASE("NCMesh 3D Derefined Volume", "[NCMesh]")
 
 #ifdef MFEM_USE_MPI
 
+namespace
+{
+// Helper for the trisection (3:1 refinement) tests: use the accepted 2/3 batch
+// unchanged, then trust the midpoint stage that completes each trisection.
+void CompleteThirds(ParMesh &mesh, const Array<Refinement> &first)
+{
+   std::set<int> conflicts;
+   REQUIRE_FALSE(mesh.AnisotropicConflict(first, conflicts));
+   REQUIRE(conflicts.empty());
+   mesh.GeneralRefinement(first, 1, 0);
+   const auto &cf = mesh.ncmesh->GetRefinementTransforms();
+   Array<Refinement> second;
+   for (const Refinement &ref : first)
+   {
+      const int axis = ref.GetType() == Refinement::X ? 0 :
+                       ref.GetType() == Refinement::Y ? 1 : 2;
+      int children = 0, long_child = -1;
+      for (int e = 0; e < mesh.GetNE(); e++)
+      {
+         const auto &emb = cf.embeddings[e];
+         if (emb.parent != ref.index) { continue; }
+         children++;
+         const DenseMatrix pm = cf.point_matrices[emb.geom](emb.matrix);
+         real_t lo = 1, hi = 0;
+         for (int v = 0; v < pm.Width(); v++)
+         {
+            lo = std::min(lo, pm(axis, v));
+            hi = std::max(hi, pm(axis, v));
+         }
+         // The embedding-matrix bug ignores the requested 2/3 scale and uses
+         // midpoint coordinates. The lower half identifies child slot 0,
+         // which is actually the longer child spanning the first two thirds.
+         if (lo == 0 && hi == real_t(0.5)) { long_child = e; }
+      }
+      REQUIRE(children == 2);
+      REQUIRE(long_child >= 0);
+      second.Append(Refinement(long_child, ref.GetType()));
+   }
+   mesh.GeneralRefinement(second, 1, 0, true);
+}
+}
+
+// The following tests cover parallel trisection (3:1 refinement) batches.
+TEST_CASE("Parallel trisection aligned strips and ninths",
+          "[Parallel], [NCMesh]")
+{
+   // Two hexes share a face normal to X, with one hex on each rank. Alternate
+   // Y trisections across that face: the coarse side retraces three aligned
+   // strips, then nine. These matching cuts must be accepted, with the expected
+   // leaf counts and vertex coordinates at multiples of 1/9.
+   if (Mpi::WorldSize() != 2) { return; }
+   Mesh coarse = Mesh::MakeCartesian3D(2, 1, 1, Element::HEXAHEDRON);
+   coarse.EnsureNCMesh();
+   coarse.SetScaledNCMesh();
+   int partition[2] = {0, 1};
+   ParMesh mesh(MPI_COMM_WORLD, coarse, partition);
+   for (int pass = 0; pass < 4; pass++)
+   {
+      Array<Refinement> first;
+      if (Mpi::WorldRank() == (pass % 2 == 0 ? 1 : 0))
+      {
+         for (int e = 0; e < mesh.GetNE(); e++)
+         { first.Append(Refinement(e, Refinement::Y, real_t(2.0/3.0))); }
+      }
+      // The coarse side catches up to three strips, then to nine strips.
+      CompleteThirds(mesh, first);
+      CHECK(mesh.GetGlobalNE() == (pass == 0 ? 4 : pass == 1 ? 6 :
+                                   pass == 2 ? 12 : 18));
+   }
+   std::array<bool, 10> found{};
+   for (int v = 0; v < mesh.GetNV(); v++)
+   {
+      const real_t y = mesh.GetVertex(v)[1];
+      const int j = int(std::lround(9*y));
+      REQUIRE(j >= 0);
+      REQUIRE(j <= 9);
+      CHECK(y == MFEM_Approx(real_t(j)/9));
+      found[j] = true;
+   }
+   for (bool f : found) { CHECK(f); }
+}
+
+TEST_CASE("Parallel trisection reversed directed cuts", "[Parallel], [NCMesh]")
+{
+   // Mark two hexes sharing a face, or two diagonal hexes sharing only an edge.
+   // Rotate one hex so its local cut axis is reversed: equal local third scales
+   // place first cuts at 2/3 and 1/3 along the same shared edge. Reject the batch,
+   // and also reject a cut opposing a committed 2/3 split in the face case.
+   if (Mpi::WorldSize() != 2) { return; }
+   const bool edge_only = GENERATE(false, true);
+   const real_t first_scale = GENERATE(real_t(1.0/3.0), real_t(2.0/3.0));
+   CAPTURE(edge_only, first_scale);
+   Mesh coarse = Mesh::MakeCartesian3D(2, edge_only ? 2 : 1, 1,
+                                       Element::HEXAHEDRON);
+   const int last = coarse.GetNE()-1;
+   int *v = coarse.GetElement(last)->GetVertices();
+   std::array<int, 8> old;
+   std::copy(v, v+8, old.begin());
+   // Proper rotations reverse Y on the face case, Z on the diagonal case.
+   const int face_rotation[8] = {2, 3, 0, 1, 6, 7, 4, 5};
+   const int edge_rotation[8] = {7, 6, 5, 4, 3, 2, 1, 0};
+   for (int j = 0; j < 8; j++)
+   { v[j] = old[edge_only ? edge_rotation[j] : face_rotation[j]]; }
+   for (int e = 0; e < coarse.GetNE(); e++) { coarse.SetAttribute(e, e+1); }
+   coarse.EnsureNCMesh();
+   Array<int> partition(coarse.GetNE());
+   for (int e = 0; e < coarse.GetNE(); e++) { partition[e] = e <= last/2 ? 0 : 1; }
+   ParMesh mesh(MPI_COMM_WORLD, coarse, partition.GetData());
+   Array<Refinement> first;
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      if (mesh.GetAttribute(e) == 1 || mesh.GetAttribute(e) == last+1)
+      {
+         first.Append(Refinement(e, edge_only ? Refinement::Z : Refinement::Y,
+                                 first_scale));
+      }
+   }
+   std::set<int> conflicts;
+   CHECK(mesh.AnisotropicConflict(first, conflicts));
+   CHECK(conflicts.count(0) == 1);
+   CHECK(mesh.GetGlobalNE() == coarse.GetNE());
+
+   // Commit one side first, then catch the opposite directed assignment.
+   if (!edge_only && first_scale == real_t(2.0/3.0))
+   {
+      Array<Refinement> one_side;
+      if (Mpi::WorldRank() == 0) { one_side = first; }
+      CompleteThirds(mesh, one_side);
+      one_side.SetSize(0);
+      if (Mpi::WorldRank() == 1)
+      { one_side.Append(Refinement(0, Refinement::Y, real_t(2.0/3.0))); }
+      conflicts.clear();
+      CHECK(mesh.AnisotropicConflict(one_side, conflicts));
+      if (Mpi::WorldRank() == 1) { CHECK(conflicts.count(0) == 1); }
+   }
+}
+
+TEST_CASE("Parallel anisotropic proposed thirds and rounding",
+          "[Parallel], [NCMesh]")
+{
+   // Opposite local axes require complementary scales: a 1/3 cut on the left
+   // matches a reversed 2/3 cut on the right. Equal local thirds conflict.
+   // Small rounding differences must retain that geometry and leave the input
+   // arrays intact, while the applied cuts use canonical fractions.
+   if (Mpi::WorldSize() != 2) { return; }
+   const int axis = GENERATE(1, 2);
+   const bool rounded = GENERATE(false, true);
+   CAPTURE(axis, rounded);
+   const int rank = Mpi::WorldRank();
+   const char type = axis == 1 ? Refinement::Y : Refinement::Z;
+   const real_t eps = std::numeric_limits<real_t>::epsilon();
+   const real_t perturbation = rounded ? (rank == 0 ? 4*eps : -4*eps) : 0;
+   const real_t third = real_t(1.0/3.0), two_thirds = real_t(2.0/3.0);
+   CHECK(internal::RefinementScaleCode(third + 4*eps) == 1);
+   CHECK(internal::RefinementScaleCode(third - 4*eps) == 1);
+   CHECK(internal::RefinementScaleCode(third + 16*eps) == -1);
+   CHECK(internal::RefinementScaleCode(two_thirds - 16*eps) == -1);
+   CHECK(internal::CanonicalRefinementScale(real_t(0.25)) == real_t(0.25));
+
+   Mesh coarse = Mesh::MakeCartesian3D(2, 1, 1, Element::HEXAHEDRON);
+   int *v = coarse.GetElement(1)->GetVertices();
+   std::array<int, 8> old;
+   std::copy(v, v+8, old.begin());
+   const int rotation[8] = {7, 6, 5, 4, 3, 2, 1, 0};
+   for (int j = 0; j < 8; j++) { v[j] = old[rotation[j]]; }
+   coarse.EnsureNCMesh();
+   coarse.SetScaledNCMesh();
+   int partition[2] = {0, 1};
+   ParMesh mesh(MPI_COMM_WORLD, coarse, partition);
+   Array<Refinement> first;
+   first.Append(Refinement(0, type, third + perturbation));
+   std::set<int> conflicts;
+   CHECK(mesh.AnisotropicConflict(first, conflicts));
+   CHECK(conflicts.count(0) == 1);
+
+   const real_t submitted = (rank == 0 ? third : two_thirds) + perturbation;
+   first[0].s[axis] = submitted;
+   conflicts.clear();
+   REQUIRE_FALSE(mesh.AnisotropicConflict(first, conflicts));
+   CHECK(conflicts.empty());
+   mesh.GeneralRefinement(first, 1, 0);
+   CHECK(first[0].s[axis] == submitted);
+   CHECK(mesh.GetGlobalNE() == 4);
+   bool found_cut = false;
+   for (int i = 0; i < mesh.GetNV(); i++)
+   {
+      const real_t x = mesh.GetVertex(i)[axis];
+      CHECK((x == 0 || x == 1 || x == third || x == real_t(1)-two_thirds));
+      found_cut |= x > 0 && x < 1;
+   }
+   CHECK(found_cut);
+
+   // The 1/3 request makes slot 1 longer; the reversed 2/3 request makes slot 0
+   // longer. Their midpoint cuts both lie at global coordinate 2/3.
+   Array<Refinement> second;
+   second.Append(Refinement(rank == 0 ? 1 : 0, type,
+                            real_t(0.5) + perturbation));
+   mesh.GeneralRefinement(second, 1, 0, true);
+   CHECK(mesh.GetGlobalNE() == 6);
+   for (int e = 0; e < mesh.GetNE(); e++)
+   { CHECK(mesh.GetElementVolume(e) == MFEM_Approx(real_t(1.0/6.0))); }
+}
+
+TEST_CASE("Parallel trisection retained ghost geometry", "[Parallel], [NCMesh]")
+{
+   // Rank 0 owns the left hex; rank 1 owns three X slabs of the right hex.
+   // Trisect the far slab in Y and repeatedly in Z, then also cut the near slab
+   // in Z. Rank 0 retains far-slab ghosts outside its active ghost layer; their
+   // scaled geometry must stay synchronized with the owner's leaf boxes.
+   if (Mpi::WorldSize() != 2) { return; }
+   struct InspectMesh : ParMesh
+   {
+      using ParMesh::ParMesh;
+      const ParNCMesh &NC() const { return *pncmesh; }
+   };
+   struct InspectNC : ParNCMesh
+   {
+      InspectNC(const ParNCMesh &nc) : ParNCMesh(nc) { }
+      std::vector<real_t> Bounds(bool owned) const
+      {
+         std::vector<real_t> result;
+         tmp_vertex = new TmpVertex[nodes.NumIds()];
+         for (int e : leaf_elements)
+         {
+            const auto &el = elements[e];
+            if ((el.rank == MyRank) != owned) { continue; }
+            std::array<real_t, 7> box = {{real_t(el.rank), 2, 2, 2, 0, 0, 0}};
+            for (int v = 0; v < 8; v++)
+            {
+               const real_t *p = CalcVertexPos(el.node[v]);
+               for (int d = 0; d < 3; d++)
+               {
+                  box[1+d] = std::min(box[1+d], p[d]);
+                  box[4+d] = std::max(box[4+d], p[d]);
+               }
+            }
+            result.insert(result.end(), box.begin(), box.end());
+         }
+         delete [] tmp_vertex;
+         return result;
+      }
+      int OutsideGhostLayer()
+      {
+         UpdateLayers();
+         int count = 0;
+         for (int i = 0; i < leaf_elements.Size(); i++)
+         { count += element_type[i] == 0 && elements[leaf_elements[i]].rank != MyRank; }
+         return count;
+      }
+   };
+   Mesh coarse = Mesh::MakeCartesian3D(2, 1, 1, Element::HEXAHEDRON,
+                                       2.0, 1.0, 1.0);
+   coarse.EnsureNCMesh();
+   coarse.SetScaledNCMesh();
+   Array<Refinement> ref;
+   ref.Append(Refinement(1, Refinement::X, real_t(2.0/3.0)));
+   coarse.GeneralRefinement(ref);
+   ref[0] = Refinement(1, Refinement::X);
+   // Locate the first, longer child from the serial embedding.
+   const auto &cf = coarse.ncmesh->GetRefinementTransforms();
+   for (int e = 0; e < coarse.GetNE(); e++)
+   {
+      if (cf.embeddings[e].parent == 1)
+      { ref[0].index = e; break; }
+   }
+   coarse.GeneralRefinement(ref);
+   Array<int> partition(coarse.GetNE());
+   Vector center(3);
+   for (int e = 0; e < coarse.GetNE(); e++)
+   {
+      coarse.GetElementCenter(e, center);
+      partition[e] = center[0] < 1 ? 0 : 1;
+   }
+   InspectMesh mesh(MPI_COMM_WORLD, coarse, partition.GetData());
+   for (int phase = 0; phase < 3; phase++)
+   {
+      Array<Refinement> first;
+      for (int e = 0; e < mesh.GetNE(); e++)
+      {
+         mesh.GetElementCenter(e, center);
+         if (center[0] > real_t(5.0/3.0) ||
+             (phase == 2 && center[0] > 1 && center[0] < real_t(4.0/3.0)))
+         {
+            first.Append(Refinement(e, phase == 0 ? Refinement::Y : Refinement::Z,
+                                    real_t(2.0/3.0)));
+         }
+      }
+      CompleteThirds(mesh, first);
+      InspectNC nc(mesh.NC());
+      if (Mpi::WorldRank() == 0) { CHECK(nc.OutsideGhostLayer() > 0); }
+      auto owned = nc.Bounds(true), ghosts = nc.Bounds(false);
+      int count = int(owned.size());
+      int counts[2], offsets[2] = {0, 0};
+      MPI_Allgather(&count, 1, MPI_INT, counts, 1, MPI_INT, MPI_COMM_WORLD);
+      offsets[1] = counts[0];
+      std::vector<real_t> all(counts[0]+counts[1]);
+      MPI_Allgatherv(owned.data(), count, MFEM_MPI_REAL_T, all.data(), counts,
+                     offsets, MFEM_MPI_REAL_T, MPI_COMM_WORLD);
+      REQUIRE_FALSE(ghosts.empty());
+      for (size_t i = 0; i < ghosts.size(); i += 7)
+      {
+         bool found = false;
+         for (size_t j = 0; j < all.size(); j += 7)
+         {
+            bool equal = true;
+            for (int d = 0; d < 7; d++)
+            { equal &= std::abs(ghosts[i+d]-all[j+d]) < EPS; }
+            found |= equal;
+         }
+         CHECK(found);
+      }
+   }
+   CHECK(mesh.GetGlobalNE() == 32);
+}
+
 TEST_CASE("Parallel anisotropic face batch", "[Parallel], [NCMesh]")
 {
    const int nranks = Mpi::WorldSize();
@@ -441,6 +757,11 @@ TEST_CASE("Parallel anisotropic accepted batch cache", "[Parallel], [NCMesh]")
       CHECK_FALSE(nc.HasAcceptedRefinements(changed));
       changed = refs;
       changed[0].s[0] = real_t(0.25);
+      CHECK_FALSE(nc.HasAcceptedRefinements(changed));
+      changed = refs;
+      changed[0].s[0] = std::nextafter(real_t(0.5), real_t(1));
+      // Fraction classification is tolerant, but submitted-batch identity
+      // is exact, even for a difference of one rounding unit.
       CHECK_FALSE(nc.HasAcceptedRefinements(changed));
       changed = refs;
       changed[0].index = 1;

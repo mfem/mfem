@@ -16,6 +16,7 @@
 #include <string>
 #include <cmath>
 #include <map>
+#include <limits>
 
 #include "ncmesh_tables.hpp"
 
@@ -1131,13 +1132,40 @@ void NCMesh::SetNodeScale(int p0, int p1, real_t scale)
    if (node) { node->SetScale(GetScale(scale, p0 > p1)); }
 }
 
+int internal::RefinementScaleCode(real_t scale)
+{
+   const real_t tolerance = 8 * std::numeric_limits<real_t>::epsilon();
+   const real_t fractions[3] = {real_t(0.5), real_t(1.0/3.0), real_t(2.0/3.0)};
+   for (int code = 0; code < 3; code++)
+   {
+      // This also covers reversed complements and equivalent computations
+      // that differ from the canonical fraction by a few rounding units.
+      if (std::abs(scale - fractions[code]) <= tolerance) { return code; }
+   }
+   return -1;
+}
+
+real_t internal::CanonicalRefinementScale(real_t scale)
+{
+   const int code = RefinementScaleCode(scale);
+   return code < 0 ? scale : code == 0 ? real_t(0.5) : real_t(code/3.0);
+}
+
 void NCMesh::RefineElement(int elem, char ref_type)
 {
    RefineElement(Refinement(elem, ref_type));
 }
 
-void NCMesh::RefineElement(const Refinement & ref)
+void NCMesh::RefineElement(const Refinement &requested)
 {
+   // Use the same canonical fractions as the geometric batch checker. Work on
+   // a copy so the submitted arrays and exact accepted-batch cache stay intact.
+   Refinement ref(requested);
+   for (int d = 0; d < 3; d++)
+   {
+      if (ref.GetType() & (1 << d))
+      { ref.s[d] = internal::CanonicalRefinementScale(ref.s[d]); }
+   }
    const int elem = ref.index;
    char ref_type = ref.GetType();
    const real_t scale_x = ref.s[0];
@@ -1947,6 +1975,16 @@ void NCMesh::RefineElement(const Refinement & ref)
       Element &ch = elements[child[i]];
       ch.rank = el.rank;
       ch.parent = elem;
+   }
+
+   // Retain the directed scales before the original split nodes can be
+   // reparented by subsequent refinements. Unsupported scales use code 3.
+   el.split_scale = 0;
+   for (int d = 0; d < 3; d++)
+   {
+      if (!(ref_type & (1 << d))) { continue; }
+      const int code = internal::RefinementScaleCode(ref.s[d]);
+      el.split_scale |= (code < 0 ? 3 : code) << (2*d);
    }
 
    // finish the refinement

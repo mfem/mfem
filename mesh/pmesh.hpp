@@ -870,9 +870,11 @@ public:
    void PrintSharedEntities(const std::string &fname_prefix) const;
 
    /** @brief Return true if the input array of refinements would produce an
-       anisotropic face conflict on some MPI process. For a face conflict,
+       anisotropic face or directed edge conflict on some MPI process.
        @a conflicts contains local indices of the input @a refinements array
-       corresponding to marked elements neighboring a face with a conflict.
+       corresponding to marked elements involved in a conflicting face or edge
+       split, including hexes meeting only at an edge. Committed edge scales
+       are also checked.
 
        The return value is globally MPI-reduced (true if any MPI process has a
        conflict), whereas @a conflicts contains local indices of conflicting
@@ -886,9 +888,11 @@ public:
        entries, including order and scales. GeneralRefinement can also take
        assume_no_aniso_conflicts=true to trust a caller-guaranteed compatible
        batch without calling this checker. The parallel anisotropic batch mode
-       supports only 3D hexahedral meshes whose existing and proposed refinements
-       all use the midpoint scale 0.5. Other scales are supported only for purely
-       isotropic meshes.
+       supports 3D hexahedral meshes with proposed and historical scales 1/2,
+       1/3, and 2/3 (including reversed complements).
+       Scales within eight real_t machine epsilons of these fractions are
+       recognized; requested scales are canonicalized during application.
+       Other scales are supported only for purely isotropic meshes.
    */
    bool AnisotropicConflict(const Array<Refinement> &refinements,
                             std::set<int> &conflicts) const;

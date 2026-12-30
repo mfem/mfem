@@ -33,24 +33,37 @@ using namespace mfem;
 
 real_t CheckH1Continuity(ParGridFunction &x);
 
-// Find the two children of parent element `elem` after its refinement in one
-// direction.
-void FindChildren(const Mesh &mesh, int elem, Array<int> &children)
+// Find the longer (child-slot 0) child of a single-axis 2/3 split.
+int FindLongChild(const Mesh &mesh, int elem, char type)
 {
    const CoarseFineTransformations &cf = mesh.ncmesh->GetRefinementTransforms();
-   MFEM_ASSERT(mesh.GetNE() == cf.embeddings.Size(), "");
-
-   // Note that row `elem` of the table constructed by cf.MakeCoarseToFineTable
-   // is an alternative to this global loop, but constructing the table is also
-   // a global operation with global storage.
+   MFEM_VERIFY(mesh.GetNE() == cf.embeddings.Size(), "Invalid embeddings");
+   const int axis = type == Refinement::X ? 0 : type == Refinement::Y ? 1 : 2;
+   int count = 0, longer = -1;
    for (int i = 0; i < mesh.GetNE(); i++)
    {
-      const int p = cf.embeddings[i].parent;
-      if (p == elem)
+      const Embedding &emb = cf.embeddings[i];
+      if (emb.parent != elem) { continue; }
+      count++;
+      const DenseMatrix pm = cf.point_matrices[emb.geom](emb.matrix);
+      real_t lo = 1, hi = 0;
+      for (int v = 0; v < pm.Width(); v++)
       {
-         children.Append(i);
+         lo = std::min(lo, pm(axis, v));
+         hi = std::max(hi, pm(axis, v));
+      }
+      // A bug in embedding-matrix construction ignores refinement scales and
+      // uses midpoint coordinates. Here the lower half only identifies child
+      // slot 0, which actually spans the first two thirds for this request.
+      if (lo == 0 && hi == real_t(0.5))
+      {
+         MFEM_VERIFY(longer < 0, "Multiple longer children");
+         longer = i;
       }
    }
+   MFEM_VERIFY(count == 2 && longer >= 0,
+               "Expected two children of a single-axis 2/3 split");
+   return longer;
 }
 
 // Refine 3:1 via 2 refinements with scalings 2/3 and 1/2.
@@ -60,12 +73,7 @@ void Refine31(Mesh &mesh, int elem, char type)
    refs.Append(Refinement(elem, type, 2.0 / 3.0));
    mesh.GeneralRefinement(refs);
 
-   // Find the elements with parent `elem`
-   Array<int> children;
-   FindChildren(mesh, elem, children);
-   MFEM_ASSERT(children.Size() == 2, "");
-
-   const int elem1 = children[0];
+   const int elem1 = FindLongChild(mesh, elem, type);
 
    refs.SetSize(0);
    refs.Append(Refinement(elem1, type)); // Default scaling of 0.5
@@ -89,7 +97,7 @@ void TestAnisoRefRandom(int num_refs, int dim, ParMesh &mesh, int myid,
       {
          std::set<int> conflicts; // Indices in refs of conflicting elements
          Array<Refinement> refs;
-         refs.Append(Refinement(elem, type));
+         refs.Append(Refinement(elem, type, real_t(2.0/3.0)));
          const bool conflict = mesh.AnisotropicConflict(refs, conflicts);
          if (conflict)
          {
@@ -99,9 +107,18 @@ void TestAnisoRefRandom(int num_refs, int dim, ParMesh &mesh, int myid,
             i--;
             continue;
          }
+         // Apply the exact checked array. No extra refinements may intervene.
+         mesh.GeneralRefinement(refs, 1, 0);
+         Array<Refinement> second;
+         second.Append(Refinement(FindLongChild(mesh, elem, type), type));
+         // Starting conforming and completing every trisection guarantees that
+         // this midpoint stage adds no new face or directed-edge conflict.
+         mesh.GeneralRefinement(second, 1, 0, true);
       }
-
-      Refine31(mesh, elem, type);
+      else
+      {
+         Refine31(mesh, elem, type);
+      }
    }
 
    mesh.EnsureNodes();
@@ -150,8 +167,7 @@ int main(int argc, char *argv[])
       args.PrintOptions(cout);
    }
 
-   // 2. Create or read the serial mesh on all ranks, then apply the same
-   //    deterministic 3:1 refinement sequence before partitioning it.
+   // 2. Create or read a conforming initial serial mesh on all ranks.
    Mesh mesh;
    if (makeMesh)
    {
@@ -165,10 +181,13 @@ int main(int argc, char *argv[])
 
    const int dim = mesh.Dimension();
 
+   MFEM_VERIFY(dim != 3 || !mesh.Nonconforming(),
+               "3D pref321 requires a conforming starting mesh; loaded refined "
+               "meshes do not establish completed-trisection history");
    mesh.EnsureNCMesh();
    mesh.SetScaledNCMesh();
 
-   // 3. Partition the refined serial mesh.
+   // 3. Partition the mesh and perform parallel completed trisections.
    ParMesh pmesh(MPI_COMM_WORLD, mesh);
    mesh.Clear();
 

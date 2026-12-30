@@ -417,12 +417,16 @@ protected: // implementation
        and decoded to identify the same set of elements (refinements) in a
        different but compatible NCMesh. The encoding can optionally include
        the refinement types needed to reach the leaves, so the element set can
-       be decoded (recreated) even if the receiver has an incomplete tree. */
+       be decoded (recreated) even if the receiver has an incomplete tree.
+       Anisotropic ghost responses also include compact directed scale codes;
+       other ElementSet messages retain their existing encoding. */
    class ElementSet
    {
    public:
-      ElementSet(NCMesh *ncmesh = NULL, bool include_ref_types = false)
-         : ncmesh(ncmesh), include_ref_types(include_ref_types) {}
+      ElementSet(NCMesh *ncmesh = NULL, bool include_ref_types = false,
+                 bool include_ref_scales = false)
+         : ncmesh(ncmesh), include_ref_types(include_ref_types),
+           include_ref_scales(include_ref_scales) {}
       ElementSet(const ElementSet &other);
 
       void Encode(const Array<int> &elements);
@@ -438,6 +442,8 @@ protected: // implementation
       Array<unsigned char> data; ///< encoded refinement (sub-)trees
       NCMesh* ncmesh;
       bool include_ref_types;
+      bool include_ref_scales; ///< compact directed scales for ghost responses
+      unsigned char GetElementSplitScaleCodes(int elem) const;
 
       void EncodeTree(int elem);
       void DecodeTree(int elem, int &pos, Array<int> &elements) const;
