@@ -1223,6 +1223,7 @@ void DiffusionIntegrator::AssembleElementVector(
    int nd = el.GetDof();
    dim = el.GetDim();
    int spaceDim = Tr.GetSpaceDim();
+   const bool square = (dim == spaceDim);
    real_t w;
 
    if (VQ)
@@ -1263,7 +1264,8 @@ void DiffusionIntegrator::AssembleElementVector(
 
       Tr.SetIntPoint(&ip);
       CalcAdjugate(Tr.Jacobian(), invdfdx); // invdfdx = adj(J)
-      w = ip.weight / Tr.Weight();
+      w = Tr.Weight();
+      w = ip.weight / (square ? w : w*w*w);
 
       if (!MQ && !VQ)
       {

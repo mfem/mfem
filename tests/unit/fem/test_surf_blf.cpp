@@ -85,6 +85,46 @@ TEST_CASE("Embedded Surface Diffusion",
    }
 }
 
+TEST_CASE("Embedded surface diffusion element vector",
+          "[DiffusionIntegrator]")
+{
+   // Use a square with W = 4 since W = 1 would hide a scaling error.
+   Mesh mesh(2, 4, 1, 0, 3);
+   mesh.AddVertex(0.0, 0.0, 0.0);
+   mesh.AddVertex(2.0, 0.0, 0.0);
+   mesh.AddVertex(2.0, 2.0, 0.0);
+   mesh.AddVertex(0.0, 2.0, 0.0);
+   mesh.AddQuad(0, 1, 2, 3);
+   mesh.FinalizeQuadMesh(1, 0, true);
+
+   H1_FECollection fec(1, mesh.Dimension());
+   FiniteElementSpace fes(&mesh, &fec);
+   FunctionCoefficient x([](const Vector &p) { return p(0); });
+   GridFunction u(&fes);
+   u.ProjectCoefficient(x);
+
+   Array<int> dofs;
+   fes.GetElementDofs(0, dofs);
+   Vector ue, y_mat(dofs.Size()), y_vec;
+   u.GetSubVector(dofs, ue);
+
+   const FiniteElement &fe = *fes.GetFE(0);
+   ElementTransformation &Tr = *fes.GetElementTransformation(0);
+   ConstantCoefficient one(1.0);
+   DiffusionIntegrator integ(one);
+   DenseMatrix A;
+   integ.AssembleElementMatrix(fe, Tr, A);
+   A.Mult(ue, y_mat);
+   integ.AssembleElementVector(fe, Tr, ue, y_vec);
+
+   const real_t energy = ue * y_mat;
+   CAPTURE(energy, ue * y_vec);
+   y_vec -= y_mat;
+   const real_t tol = 100 * std::numeric_limits<real_t>::epsilon();
+   REQUIRE(energy == Approx(4.0).epsilon(tol));
+   REQUIRE(y_vec.Normlinf() < tol);
+}
+
 Mesh * GetCylMesh(int type)
 {
    Mesh * mesh = NULL;
