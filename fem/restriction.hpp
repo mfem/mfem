@@ -50,6 +50,8 @@ protected:
    Array<int> offsets;
    Array<int> indices;
    Array<int> gather_map;
+   /// Largest number of E-vector entries mapped to one L-vector dof.
+   int max_row;
 
 public:
    ElementRestriction(const FiniteElementSpace&, ElementDofOrdering);
