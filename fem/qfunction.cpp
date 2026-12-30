@@ -31,6 +31,18 @@ QuadratureFunction &QuadratureFunction::operator=(const Vector &v)
    return *this;
 }
 
+void QuadratureFunction::CopyValues(const QuadratureFunction &source)
+{
+   MFEM_VERIFY(source.qspace, "Source has no quadrature space.");
+   MFEM_VERIFY(source.Size() == 1LL*source.qspace->GetSize()*source.vdim,
+               "Invalid quadrature sample count.");
+   if (this == &source) { return; }
+   MFEM_VERIFY(!qspace || qspace->HasSameSampling(*source.qspace),
+               "Cannot copy samples between incompatible quadrature spaces.");
+   SetSpace(qspace ? qspace : source.qspace, source.vdim);
+   *this = static_cast<const Vector&>(source);
+}
+
 
 QuadratureFunction::QuadratureFunction(Mesh *mesh, std::istream &in)
    : QuadratureFunction()

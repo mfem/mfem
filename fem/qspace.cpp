@@ -12,6 +12,8 @@
 #include "qspace.hpp"
 #include "qfunction.hpp"
 #include "../general/forall.hpp"
+#include <algorithm>
+#include <typeinfo>
 
 namespace mfem
 {
@@ -20,11 +22,43 @@ QuadratureSpaceBase::QuadratureSpaceBase(Mesh &mesh_, Geometry::Type geom,
                                          const IntegrationRule &ir)
    : mesh(mesh_), order(ir.GetOrder())
 {
-   for (int g = 0; g < Geometry::NumGeom; g++)
-   {
-      int_rule[g] = nullptr;
-   }
    int_rule[geom] = &ir;
+}
+
+bool QuadratureSpaceBase::HasSameSampling(const QuadratureSpaceBase &other) const
+{
+   if (this == &other) { return true; }
+   if (&mesh != &other.mesh || size != other.size || ne != other.ne ||
+       typeid(*this) != typeid(other)) { return false; }
+   if (typeid(*this) == typeid(FaceQuadratureSpace))
+   {
+      if (static_cast<const FaceQuadratureSpace&>(*this).GetFaceType() !=
+          static_cast<const FaceQuadratureSpace&>(other).GetFaceType())
+      { return false; }
+   }
+   else if (typeid(*this) != typeid(QuadratureSpace)) { return false; }
+   if (ne == 0) { return true; }
+
+   if (offsets.Size() != other.offsets.Size()) { return false; }
+   const int *layout = offsets.HostRead(), *other_layout = other.offsets.HostRead();
+   if (!std::equal(layout, layout + offsets.Size(), other_layout)) { return false; }
+
+   for (int geom = 0; geom < Geometry::NumGeom; ++geom)
+   {
+      const auto *left = int_rule[geom], *right = other.int_rule[geom];
+      if (left == right) { continue; }
+      if (!left || !right || left->GetNPoints() != right->GetNPoints())
+      { return false; }
+      const int dim = Geometry::Dimension[geom];
+      const auto *from = left->HostRead(), *to = right->HostRead();
+      for (int point = 0; point < left->GetNPoints(); ++point)
+      {
+         if ((dim >= 1 && from[point].x != to[point].x) ||
+             (dim >= 2 && from[point].y != to[point].y) ||
+             (dim >= 3 && from[point].z != to[point].z)) { return false; }
+      }
+   }
+   return true;
 }
 
 void QuadratureSpaceBase::ConstructIntRules(int dim)

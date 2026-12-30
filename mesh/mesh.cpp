@@ -1889,7 +1889,6 @@ void Mesh::Init()
    nbBoundaryFaces = -1;
    meshgen = mesh_geoms = 0;
    sequence = 0;
-   nodes_sequence = 0;
    Nodes = NULL;
    own_nodes = 1;
    NURBSext = NULL;
@@ -4634,7 +4633,6 @@ Mesh::Mesh(const Mesh &mesh, bool copy_nodes)
 
    // Create the new Mesh instance without a record of its refinement history
    sequence = 0;
-   nodes_sequence = 0;
    last_operation = Mesh::NONE;
 
    // Duplicate the elements
@@ -11612,8 +11610,8 @@ void Mesh::Swap(Mesh& other, bool non_geometry)
    mfem::Swap(attribute_sets.attr_sets, other.attribute_sets.attr_sets);
    mfem::Swap(bdr_attribute_sets.attr_sets, other.bdr_attribute_sets.attr_sets);
 
-   mfem::Swap(geom_factors, other.geom_factors);
-   mfem::Swap(face_geom_factors, other.face_geom_factors);
+   DeleteGeometricFactors();
+   other.DeleteGeometricFactors();
 
 #ifdef MFEM_USE_MEMALLOC
    TetMemory.Swap(other.TetMemory);
@@ -11632,7 +11630,6 @@ void Mesh::Swap(Mesh& other, bool non_geometry)
       mfem::Swap(CoarseFineTr, other.CoarseFineTr);
 
       mfem::Swap(sequence, other.sequence);
-      mfem::Swap(nodes_sequence, other.nodes_sequence);
       mfem::Swap(last_operation, other.last_operation);
    }
 

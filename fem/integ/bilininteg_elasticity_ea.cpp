@@ -20,7 +20,7 @@ void ElasticityIntegrator::AssembleEA(const FiniteElementSpace &fes,
 {
    const auto &ea_maps = SetUpAssemblyData(fes);
    if (fes.GetNE() == 0) { return; }
-   internal::ElasticityAssembleEAVector(vdim, ndofs, *q_space_rule, ea_maps,
+   internal::ElasticityAssembleEAVector(vdim, ndofs, *ea_maps.IntRule, ea_maps,
                                         pa_data, emat, add);
 }
 
@@ -31,7 +31,7 @@ void ElasticityComponentIntegrator::AssembleEA(const FiniteElementSpace &fes,
    SetUpAssemblyData(fes);
    if (fes.GetNE() == 0) { return; }
    internal::ElasticityAssembleEA(parent.vdim, i_block, j_block, maps->ndof,
-                                  *parent.q_space_rule, *maps, parent.pa_data,
+                                  *maps->IntRule, *maps, parent.pa_data,
                                   emat, add);
 }
 

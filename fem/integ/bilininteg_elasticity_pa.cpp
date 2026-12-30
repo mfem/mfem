@@ -105,7 +105,8 @@ void ElasticityIntegrator::EnsureSharedPAData(Mesh &mesh,
 {
    MFEM_VERIFY(mu != nullptr, "The shear modulus coefficient is not set.");
    const int nq = rule.GetNPoints();
-   if (Geometry::IsTensorProduct(mesh.GetTypicalElementGeometry()))
+   const auto geometry = mesh.GetTypicalElementGeometry();
+   if (Geometry::IsTensorProduct(geometry))
    {
       const auto &limits = DeviceDofQuadLimits::Get();
       const int max_q1d = vdim == 3 ? limits.MAX_INTERP_1D : limits.MAX_Q1D;
@@ -124,10 +125,10 @@ void ElasticityIntegrator::EnsureSharedPAData(Mesh &mesh,
                "The size of the quadrature data exceeds the maximum Vector size.");
    // Component QuadratureFunctions keep a raw pointer to this space, so a
    // refresh replaces it only when the mesh, rule, or layout changes.
-   if (!q_space || q_space->GetMesh() != &mesh || q_space_rule != &rule ||
-       q_space->GetSize() != size)
+   if (!q_space || q_space->GetMesh() != &mesh ||
+       q_space->GetGeometryIntRule(geometry) != &rule || q_space->GetSize() != size)
    {
-      MFEM_VERIFY(!Geometry::IsTensorProduct(mesh.GetTypicalElementGeometry()) ||
+      MFEM_VERIFY(!Geometry::IsTensorProduct(geometry) ||
                   HasIsotropicTensorPoints(rule, vdim),
                   "Elasticity PA/EA on quadrilaterals and hexahedra requires "
                   "isotropic tensor-product quadrature points in x-fastest order.");
@@ -136,7 +137,6 @@ void ElasticityIntegrator::EnsureSharedPAData(Mesh &mesh,
       lambda_quad.reset();
       mu_quad.reset();
       q_space = std::make_unique<QuadratureSpace>(mesh, rule);
-      q_space_rule = &rule;
       ++q_space_sequence;
       pa_geom_sequence = -1;
    }
@@ -194,7 +194,7 @@ void ElasticityIntegrator::AssemblePA(const FiniteElementSpace &fes)
    if (pa_maps.mode == DofToQuad::LEXICOGRAPHIC_FULL &&
        dynamic_cast<const TensorBasisElement *>(&fe) != nullptr)
    {
-      const auto &tensor = fe.GetDofToQuad(*q_space_rule, DofToQuad::TENSOR);
+      const auto &tensor = fe.GetDofToQuad(*pa_maps.IntRule, DofToQuad::TENSOR);
       const auto &table = ApplyPAKernels::GetDispatchTable();
       const auto it = table.find({vdim, tensor.ndof, tensor.nqpt});
       if (it != table.end())
@@ -205,7 +205,7 @@ void ElasticityIntegrator::AssemblePA(const FiniteElementSpace &fes)
    }
    if (!tensor_apply)
    {
-      VerifyTensorGradientLimits(fes, *q_space_rule);
+      VerifyTensorGradientLimits(fes, *pa_maps.IntRule);
       MFEM_VERIFY(2LL*vdim*vdim*q_space->GetSize() <=
                   std::numeric_limits<int>::max(),
                   "The generic elasticity PA workspace exceeds the maximum Vector size.");
@@ -221,7 +221,7 @@ void ElasticityIntegrator::AssembleDiagonalPA(Vector &diag)
 {
    MFEM_VERIFY(maps,
                "Reassemble the elasticity parent for its current quadrature space.");
-   internal::ElasticityAssembleDiagonalPA(vdim, ndofs, *maps, *q_space_rule,
+   internal::ElasticityAssembleDiagonalPA(vdim, ndofs, *maps, *maps->IntRule,
                                           pa_data, diag);
 }
 
@@ -284,7 +284,7 @@ void ElasticityComponentIntegrator::AssemblePA(const FiniteElementSpace &fes)
 {
    const long previous_sequence = q_space_sequence;
    SetUpAssemblyData(fes);
-   VerifyTensorGradientLimits(fes, *parent.q_space_rule);
+   VerifyTensorGradientLimits(fes, *maps->IntRule);
    if (previous_sequence != parent.q_space_sequence)
    {
       q_vec = std::make_unique<QuadratureFunction>(*parent.q_space,

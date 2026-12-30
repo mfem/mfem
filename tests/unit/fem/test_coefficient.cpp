@@ -12,6 +12,7 @@
 #include "mfem.hpp"
 #include "unit_tests.hpp"
 #include <limits>
+#include <sstream>
 
 using namespace mfem;
 
@@ -472,6 +473,91 @@ TEST_CASE("Grid function projection onto refined element quadrature",
       check(analytic);
    }
 }
+
+TEST_CASE("Sample projection preserves quadrature space ownership",
+          "[Coefficient][QuadratureFunction][GPU]")
+{
+   const int components = GENERATE(1, 3);
+   Mesh mesh = Mesh::MakeCartesian2D(1, 1, Element::QUADRILATERAL);
+   QuadratureSpace sampling(&mesh, 3);
+   QuadratureFunction original(sampling, components);
+   original = 2.0;
+   std::stringstream serialized;
+   original.Save(serialized);
+   QuadratureFunction source(&mesh, serialized);
+   serialized.seekg(0);
+   QuadratureFunction destination(&mesh, serialized), empty;
+   auto *owned_space = destination.GetSpace();
+   REQUIRE(owned_space != source.GetSpace());
+   destination = 0.0;
+   const auto check = [&](CoefficientBase &coefficient)
+   {
+      coefficient.Project(destination);
+      REQUIRE(destination.GetSpace() == owned_space);
+      REQUIRE(destination.OwnsSpace());
+      REQUIRE(source.OwnsSpace());
+      coefficient.Project(empty);
+      REQUIRE(empty.GetSpace() == source.GetSpace());
+      REQUIRE_FALSE(empty.OwnsSpace());
+      source.HostRead();
+      for (const auto *result : {&destination, &empty})
+      {
+         REQUIRE(result->GetVDim() == components);
+         result->HostRead();
+         REQUIRE(result->DistanceTo(source) == MFEM_Approx(0.0));
+      }
+      source = 7.0;
+      REQUIRE(destination.Min() == MFEM_Approx(2.0));
+      REQUIRE(empty.Min() == MFEM_Approx(2.0));
+   };
+   if (components == 1)
+   {
+      QuadratureFunctionCoefficient coefficient(source);
+      check(coefficient);
+   }
+   else
+   {
+      VectorQuadratureFunctionCoefficient coefficient(source);
+      check(coefficient);
+   }
+}
+
+#ifdef MFEM_USE_EXCEPTIONS
+TEST_CASE("Sample projection requires matching ordered points",
+          "[Coefficient][QuadratureFunction][GPU]")
+{
+   Mesh mesh = Mesh::MakeCartesian2D(1, 1, Element::QUADRILATERAL);
+   const auto &rule = IntRules.Get(Geometry::SQUARE, 3);
+   IntegrationRule copy(rule);
+   const bool permute = GENERATE(false, true);
+   if (permute)
+   {
+      auto *points = copy.HostReadWrite();
+      std::swap(points[0].x, points[1].x);
+   }
+   QuadratureSpace original(mesh, rule), other(mesh, copy);
+   QuadratureFunction source(original), destination(other);
+   source = 4.0;
+   QuadratureFunctionCoefficient coefficient(source);
+   CoefficientVector reference(other, CoefficientStorage::CONSTANTS);
+   if (permute)
+   {
+      REQUIRE_THROWS_AS(coefficient.Project(destination), ErrorException);
+      REQUIRE_THROWS_AS(coefficient.Project(reference), ErrorException);
+      REQUIRE(destination.GetSpace() == &other);
+   }
+   else
+   {
+      coefficient.Project(destination);
+      coefficient.Project(reference);
+      REQUIRE(destination.GetSpace() == &other);
+      destination.HostRead();
+      source.HostRead();
+      REQUIRE(destination.DistanceTo(source) == MFEM_Approx(0.0));
+      REQUIRE(reference.Size() == source.Size());
+   }
+}
+#endif
 
 TEST_CASE("Project Sum/Product/Ratio Coefficients", "[Coefficient][GPU]")
 {

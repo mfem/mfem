@@ -156,6 +156,11 @@ public:
        dimension i.e. QuadratureFunction::Size(). */
    QuadratureFunction &operator=(const Vector &v);
 
+   /** Copy the sample values and vector dimension without changing ownership.
+       An initialized destination must have the same sampling layout. An empty
+       destination borrows the source space, which must then outlive it. */
+   void CopyValues(const QuadratureFunction &source);
+
    /// Evaluate a grid function at each quadrature point.
    void ProjectGridFunction(const GridFunction &gf);
 

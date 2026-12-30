@@ -59,6 +59,59 @@ TEST_CASE("Sparse column writes invalidate sorting", "[SparseMatrix][GPU]")
    }
 }
 
+TEST_CASE("Sparse sorting sees retained and shared CSR writes", "[SparseMatrix][GPU]")
+{
+   SparseMatrix matrix(2);
+   matrix.Add(0, 0, 10.0);
+   matrix.Add(0, 1, 20.0);
+   matrix.Add(1, 0, 30.0);
+   matrix.Finalize();
+   matrix.UseGPUSparse(false);
+   matrix.SortColumnIndices();
+   SparseMatrix alias;
+   int *columns = nullptr;
+   SECTION("Retained column pointer") { columns = matrix.GetJ(); }
+   SECTION("Shared graph")
+   {
+      alias.MakeRef(matrix);
+      columns = alias.HostReadWriteJ();
+   }
+   SECTION("Retained row pointer") { columns = matrix.GetRowColumns(0); }
+   SECTION("Mutable column memory") { columns = matrix.GetMemoryJ(); }
+   REQUIRE(matrix.ColumnsAreSorted());
+   for (int pass = 0; pass < 2; ++pass)
+   {
+      std::swap(columns[0], columns[1]);
+      REQUIRE_FALSE(matrix.ColumnsAreSorted());
+      matrix.SortColumnIndices();
+      REQUIRE(matrix.ColumnsAreSorted());
+      REQUIRE(columns[0] == 0);
+      REQUIRE(columns[1] == 1);
+      const real_t *values = matrix.HostReadData();
+      REQUIRE(values[0] == (pass == 0 ? 20.0 : 10.0));
+      REQUIRE(values[1] == (pass == 0 ? 10.0 : 20.0));
+   }
+}
+
+TEST_CASE("Sparse sorting sees changes to CSR row boundaries", "[SparseMatrix]")
+{
+   SparseMatrix matrix(2);
+   matrix.Add(0, 0, 10.0);
+   matrix.Add(0, 1, 20.0);
+   matrix.Add(1, 0, 30.0);
+   matrix.Finalize();
+   matrix.UseGPUSparse(false);
+   matrix.SortColumnIndices();
+   int *rows = matrix.GetI();
+   REQUIRE(matrix.ColumnsAreSorted());
+   rows[1] = rows[2];
+   REQUIRE_FALSE(matrix.ColumnsAreSorted());
+   matrix.SortColumnIndices();
+   REQUIRE(matrix.ColumnsAreSorted());
+   REQUIRE(matrix.HostReadJ()[2] == 1);
+   REQUIRE(matrix.HostReadData()[2] == 20.0);
+}
+
 TEST_CASE("SparseMatrixAbsMult", "[SparseMatrixAbsMult]")
 {
    int dim = 2;

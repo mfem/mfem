@@ -100,7 +100,7 @@ protected:
    long sequence;
 
    /// Counter for geometric factor invalidation
-   long nodes_sequence;
+   long nodes_sequence = 0;
 
    Array<Element *> elements;
    // Vertices are only at the corners of elements, where you would expect them

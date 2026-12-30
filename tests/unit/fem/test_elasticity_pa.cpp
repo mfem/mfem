@@ -755,6 +755,79 @@ TEST_CASE("Elasticity PA refinement with shared components",
    }
 }
 
+TEST_CASE("Elasticity reassembly after mesh replacement",
+          "[PartialAssembly][ElasticityPA][GPU]")
+{
+   Mesh mesh = Mesh::MakeCartesian2D(2, 1, Element::QUADRILATERAL);
+   Mesh replacement = Mesh::MakeCartesian2D(2, 1, Element::QUADRILATERAL,
+                                            true, 4.0, 1.0);
+   mesh.EnsureNodes();
+   replacement.EnsureNodes();
+   REQUIRE(mesh.GetNodesSequence() == replacement.GetNodesSequence());
+   const auto &rule = IntRules.Get(Geometry::SQUARE, 3);
+   const int flags = GeometricFactors::JACOBIANS | GeometricFactors::DETERMINANTS;
+   replacement.GetGeometricFactors(rule, flags);
+   H1_FECollection collection(1, 2);
+   ConstantCoefficient material(1.0);
+   ElasticityIntegrator reused(material, material), fresh(material, material);
+   reused.SetIntRule(&rule);
+   fresh.SetIntRule(&rule);
+   {
+      FiniteElementSpace original(&mesh, &collection, 2);
+      reused.AssemblePA(original);
+   }
+   mesh = std::move(replacement);
+   REQUIRE(mesh.GetGeometricFactors(rule, flags)->mesh == &mesh);
+   REQUIRE(replacement.GetGeometricFactors(rule, flags)->mesh == &replacement);
+   FiniteElementSpace current(&mesh, &collection, 2);
+   const int element_dofs = 2*current.GetTypicalFE()->GetDof();
+   Vector actual(element_dofs*mesh.GetNE()), expected(actual.Size());
+   actual = 0.0;
+   expected = 0.0;
+   reused.AssemblePA(current);
+   fresh.AssemblePA(current);
+   reused.AssembleDiagonalPA(actual);
+   fresh.AssembleDiagonalPA(expected);
+   RequireClose(actual, expected);
+   actual.SetSize(element_dofs*element_dofs*mesh.GetNE());
+   expected.SetSize(actual.Size());
+   reused.AssembleEA(current, actual, false);
+   fresh.AssembleEA(current, expected, false);
+   RequireClose(actual, expected);
+}
+
+#ifdef MFEM_USE_EXCEPTIONS
+TEST_CASE("Elasticity rejects samples at incompatible quadrature points",
+          "[PartialAssembly][ElasticityPA][GPU]")
+{
+   Mesh mesh = Mesh::MakeCartesian2D(1, 1, Element::QUADRILATERAL);
+   H1_FECollection collection(1, 2);
+   FiniteElementSpace space(&mesh, &collection, 2);
+   IntegrationRules lobatto(0, Quadrature1D::GaussLobatto);
+   const auto &source = IntRules.Get(Geometry::SQUARE, 1);
+   const auto &target = lobatto.Get(Geometry::SQUARE, 1);
+   REQUIRE(source.GetOrder() == target.GetOrder());
+   REQUIRE(source.GetNPoints() == 1);
+   REQUIRE(target.GetNPoints() == 4);
+   QuadratureSpace sampling(mesh, source);
+   QuadratureFunction values(sampling);
+   values = 1.5;
+   QuadratureFunctionCoefficient sampled(values);
+   ConstantCoefficient constant(1.5);
+   ElasticityIntegrator varying(sampled, sampled), uniform(constant, constant);
+   varying.SetIntRule(&target);
+   REQUIRE_THROWS_WITH(varying.AssemblePA(space),
+                       Catch::Matchers::Contains("incompatible quadrature space"));
+   varying.SetIntRule(&source);
+   varying.AssemblePA(space);
+   for (const auto *rule : {&source, &target})
+   {
+      uniform.SetIntRule(rule);
+      uniform.AssemblePA(space);
+   }
+}
+#endif
+
 TEST_CASE("Elasticity PA material refresh", "[PartialAssembly][ElasticityPA][GPU]")
 {
    const bool scaled = GENERATE(false, true);

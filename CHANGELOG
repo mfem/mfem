@@ -61,6 +61,12 @@ Discretization improvements
   Reassembling elasticity after a polynomial-order change selects a new default
   quadrature rule unless an explicit rule was supplied. Components use the
   assembled vector parent's rule, or their own space's rule when used alone.
+  Replacing a mesh invalidates cached geometric factors and quadrature weights
+  even when the replacement has the same element count and node sequence.
+
+- Projecting a sampled coefficient preserves the destination quadrature space
+  and its ownership. Sampled coefficients can be copied or referenced only
+  between compatible layouts with the same ordered quadrature points.
 
 - Added framework for mixed systems represented by classes (Par)MixedSystemForm,
   which make construction of such systems easier and offer single-line algebraic

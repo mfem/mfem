@@ -2056,7 +2056,7 @@ void VectorQuadratureFunctionCoefficient::Project(CoefficientVector &vec)
 
 void VectorQuadratureFunctionCoefficient::Project(QuadratureFunction &qf)
 {
-   qf = QuadF;
+   qf.CopyValues(QuadF);
 }
 
 QuadratureFunctionCoefficient::QuadratureFunctionCoefficient(
@@ -2089,11 +2089,7 @@ void QuadratureFunctionCoefficient::Project(CoefficientVector &vec)
 
 void QuadratureFunctionCoefficient::Project(QuadratureFunction &qf)
 {
-   MFEM_VERIFY(!qf.GetSpace() ||
-               qf.GetSpace()->GetMesh() == QuadF.GetSpace()->GetMesh(),
-               "Cannot project a QuadratureFunctionCoefficient onto a "
-               "different mesh.");
-   qf = QuadF;
+   qf.CopyValues(QuadF);
 }
 
 
@@ -2153,12 +2149,12 @@ void CoefficientVector::ProjectTranspose(MatrixCoefficient &coeff)
 
 void CoefficientVector::MakeRef(const QuadratureFunction &qf_)
 {
-   vdim = qf_.GetVDim();
    const QuadratureSpaceBase *qs2 = qf_.GetSpace();
-   MFEM_CONTRACT_VAR(qs2); // qs2 used only for asserts
-   MFEM_VERIFY(qs2 != NULL, "Invalid QuadratureSpace.")
-   MFEM_VERIFY(qs2->GetMesh() == qs.GetMesh(), "Meshes differ.");
-   MFEM_VERIFY(qs2->GetOrder() == qs.GetOrder(), "Orders differ.");
+   MFEM_VERIFY(qs2 && qs.HasSameSampling(*qs2),
+               "Cannot reference samples from an incompatible quadrature space.");
+   MFEM_VERIFY(qf_.Size() == 1LL*qs.GetSize()*qf_.GetVDim(),
+               "Invalid quadrature sample count.");
+   vdim = qf_.GetVDim();
    Vector::MakeRef(const_cast<QuadratureFunction&>(qf_), 0, qf_.Size());
 }
 

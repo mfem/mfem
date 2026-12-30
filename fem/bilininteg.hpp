@@ -3945,7 +3945,6 @@ private:
    const FiniteElementSpace *fespace = nullptr;   ///< Not owned.
 
    std::unique_ptr<QuadratureSpace> q_space;
-   const IntegrationRule *q_space_rule = nullptr;
    long q_space_sequence = 0;
    /// Coefficients projected onto q_space
    std::unique_ptr<CoefficientVector> lambda_quad, mu_quad;
