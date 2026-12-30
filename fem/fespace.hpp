@@ -780,8 +780,8 @@ public:
        the code may also change them. That is, it's good to call
        SetOutputLayout() and DisableTensorProducts() before interpolating.
 
-       @note If the space is not supported by QuadratureInterpolator, nullptr is
-       returned. */
+       @note Returns nullptr if @a qs is on a different mesh or the finite
+       element space is not supported by QuadratureInterpolator. */
    const QuadratureInterpolator *GetQuadratureInterpolator(
       const QuadratureSpace &qs) const;
 

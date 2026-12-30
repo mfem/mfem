@@ -271,15 +271,15 @@ public:
    const int *ReadJ(bool on_dev = true) const
    { return mfem::Read(J, J.Capacity(), on_dev); }
    int *WriteJ(bool on_dev = true)
-   { return mfem::Write(J, J.Capacity(), on_dev); }
+   { isSorted = false; return mfem::Write(J, J.Capacity(), on_dev); }
    int *ReadWriteJ(bool on_dev = true)
-   { return mfem::ReadWrite(J, J.Capacity(), on_dev); }
+   { isSorted = false; return mfem::ReadWrite(J, J.Capacity(), on_dev); }
    const int *HostReadJ() const
    { return mfem::Read(J, J.Capacity(), false); }
    int *HostWriteJ()
-   { return mfem::Write(J, J.Capacity(), false); }
+   { isSorted = false; return mfem::Write(J, J.Capacity(), false); }
    int *HostReadWriteJ()
-   { return mfem::ReadWrite(J, J.Capacity(), false); }
+   { isSorted = false; return mfem::ReadWrite(J, J.Capacity(), false); }
 
    // Memory access methods for the #A array.
    Memory<real_t> &GetMemoryData() { return A; }

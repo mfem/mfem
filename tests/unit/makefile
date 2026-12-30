@@ -31,6 +31,11 @@ CEED_SOURCE_FILES = $(sort $(wildcard $(SRC)ceed/*.cpp))
 MINI_SOURCE_FILES = $(sort $(wildcard $(SRC)miniapps/*.cpp))
 SOURCE_FILES := $(filter-out \
    $(CEED_SOURCE_FILES) $(MINI_SOURCE_FILES), $(SOURCE_FILES))
+ifeq ($(MFEM_USE_MPI)$(MFEM_USE_DOUBLE)$(MFEM_USE_EXCEPTIONS),YESYESYES)
+   SOURCE_FILES += $(SRC)miniapps/test_mtop_lor_material.cpp
+   SOURCE_FILES += $(SRC)miniapps/test_mtop_solver_convergence.cpp
+   MTOP_SOLVER_OBJ = miniapps/linear_elasticity_solver.o
+endif
 HEADER_FILES = $(SRC)catch.hpp $(SRC)unit_tests.hpp
 OBJECT_FILES = $(SOURCE_FILES:$(SRC)%.cpp=%.o)
 LIBTESTS_O = libtests.o
@@ -82,8 +87,13 @@ ceed_tests: $(CEED_OBJ) $(MFEM_LIB_FILE) $(CONFIG_MK) $(DATA_DIR)
 $(DEBUG_DEVICE_TEST): $(DEBUG_DEVICE_OBJ) $(MFEM_LIB_FILE) $(CONFIG_MK)
 	$(CCC) $(DEBUG_DEVICE_OBJ) $(MFEM_LINK_FLAGS) $(MFEM_LIBS) -o $(@)
 
-$(LIBTESTS_O): $(OBJECT_FILES)
-	$(LD) -r $(OBJECT_FILES) -o $(@)
+$(LIBTESTS_O): $(OBJECT_FILES) $(MTOP_SOLVER_OBJ)
+	$(LD) -r $^ -o $(@)
+
+miniapps/linear_elasticity_solver.o: $(MFEM_DIR)/miniapps/mtop/linear_elasticity_solver.cpp \
+                                     $(MFEM_DIR)/miniapps/mtop/linear_elasticity_solver.hpp $(CONFIG_MK)
+	@mkdir -p $(@D)
+	$(CCC) $(MFEM_FLAGS) $(INCLUDES) -c $(abspath $(<)) -o $(@)
 
 # Note: in this rule, we always use the full path to the source file as a
 # workaround for an issue with coveralls.

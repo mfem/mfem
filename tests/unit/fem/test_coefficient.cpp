@@ -11,6 +11,7 @@
 
 #include "mfem.hpp"
 #include "unit_tests.hpp"
+#include <limits>
 
 using namespace mfem;
 
@@ -428,6 +429,47 @@ TEST_CASE("Piecewise Constant Coefficient", "[Coefficient]")
       {
          REQUIRE(val == a);
       }
+   }
+}
+
+TEST_CASE("Grid function projection onto refined element quadrature",
+          "[Coefficient][LOR][GPU]")
+{
+   Mesh mesh = Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL);
+   Mesh refined = Mesh::MakeRefined(mesh, 2, BasisType::GaussLobatto);
+   H1_FECollection collection(2, 2);
+   const bool use_refined = GENERATE(false, true);
+   CAPTURE(use_refined);
+   QuadratureSpace quadrature(use_refined ? &refined : &mesh, 3);
+
+   auto check = [&](auto &analytic)
+   {
+      const int vdim = analytic.GetCoefficientSize();
+      FiniteElementSpace space(&mesh, &collection, vdim);
+      GridFunction field(&space);
+      field.ProjectCoefficient(analytic);
+      QuadratureFunction actual(quadrature, vdim), expected(quadrature, vdim);
+      actual = -1.0;
+      actual.ProjectGridFunction(field);
+      analytic.Project(expected);
+      actual -= expected;
+      REQUIRE(actual.Normlinf() < 32 * std::numeric_limits<real_t>::epsilon());
+   };
+
+   SECTION("Scalar material")
+   {
+      FunctionCoefficient analytic([](const Vector &point)
+      { return 1.0 + point[0] + 2.0 * point[1]; });
+      check(analytic);
+   }
+   SECTION("Vector field")
+   {
+      VectorFunctionCoefficient analytic(2, [](const Vector &pt, Vector &value)
+      {
+         value[0] = 1.0 + pt[0] + 2.0 * pt[1];
+         value[1] = 3.0 - pt[0] * pt[1];
+      });
+      check(analytic);
    }
 }
 

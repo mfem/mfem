@@ -121,6 +121,7 @@ set(UNIT_TESTS_SRCS
   fem/test_doftrans.cpp
   fem/test_domain_int.cpp
   fem/test_eigs.cpp
+  fem/test_elasticity_pa.cpp
   fem/test_estimator.cpp
   fem/test_fa_determinism.cpp
   fem/test_face_elem_trans.cpp
@@ -208,6 +209,11 @@ set(UNIT_TESTS_SRCS
 #-----------------------------------------------------------
 # SERIAL AND PARALLEL TESTS: unit_tests
 #-----------------------------------------------------------
+if (MFEM_USE_MPI AND MFEM_USE_DOUBLE AND MFEM_USE_EXCEPTIONS)
+    list(APPEND UNIT_TESTS_SRCS miniapps/test_mtop_lor_material.cpp
+         miniapps/test_mtop_solver_convergence.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/../../miniapps/mtop/linear_elasticity_solver.cpp)
+endif()
 if (MFEM_USE_CUDA)
     set_property(SOURCE unit_test_main.cpp ${UNIT_TESTS_SRCS}
                 PROPERTY LANGUAGE CUDA)

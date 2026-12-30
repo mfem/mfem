@@ -16,6 +16,49 @@
 namespace mfem
 {
 
+TEST_CASE("Sparse column writes invalidate sorting", "[SparseMatrix][GPU]")
+{
+   const int access = GENERATE(0, 1, 2, 3);
+   CAPTURE(access);
+   SparseMatrix matrix(2);
+   for (int row = 0; row < 2; ++row)
+   {
+      for (int column = 0; column < 2; ++column)
+      {
+         matrix.Add(row, column, 1.0 + row * 2 + column);
+      }
+   }
+   matrix.Finalize();
+   matrix.SortColumnIndices();
+   REQUIRE(matrix.ColumnsAreSorted());
+   if (access < 2)
+   {
+      int *columns = access == 0 ? matrix.WriteJ() : matrix.ReadWriteJ();
+      mfem::forall(4, [=] MFEM_HOST_DEVICE(int index)
+      {
+         columns[index] = 1 - index % 2;
+      });
+   }
+   else
+   {
+      int *columns = access == 2 ? matrix.HostWriteJ() : matrix.HostReadWriteJ();
+      for (int index = 0; index < 4; ++index)
+      {
+         columns[index] = 1 - index % 2;
+      }
+   }
+   REQUIRE_FALSE(matrix.ColumnsAreSorted());
+   matrix.SortColumnIndices();
+   REQUIRE(matrix.ColumnsAreSorted());
+   const int *columns = matrix.HostReadJ();
+   const real_t *values = matrix.HostReadData();
+   for (int index = 0; index < 4; ++index)
+   {
+      REQUIRE(columns[index] == index % 2);
+      REQUIRE(values[index] == 2 + index - 2 * (index % 2));
+   }
+}
+
 TEST_CASE("SparseMatrixAbsMult", "[SparseMatrixAbsMult]")
 {
    int dim = 2;
