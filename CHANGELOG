@@ -78,6 +78,21 @@ Discretization improvements
   faces. This affected, e.g., essential DOFs and boundary projections, and
   could write out of bounds after lowering element orders.
 
+- Fixed the signs of ND and RT DOFs on faces shared between processors on
+  nonconforming meshes in the ParGridFunction methods
+  ProjectBdrCoefficientTangent, ProjectDiscCoefficient, ProjectCoefficient with
+  ProjectType::ELEMENT_L2, ComputeFlux, Save and SaveAsOne, and in the transfer
+  from a ParSubMesh to its parent. Files that Save and SaveAsOne wrote for such
+  spaces before this fix have the wrong sign on these DOFs. Added the method
+  ParFiniteElementSpace::ApplyGroupCommSigns.
+
+- Fixed the group communicator of parallel spaces on nonconforming meshes after
+  repeated parallel refinement, with or without rebalancing: the processors
+  could disagree on the direction of a shared edge, and then on the order of
+  its DOFs. This affected spaces with two or more DOFs per edge, e.g., H1
+  spaces of order 3 and above, in the ParGridFunction methods that sum over the
+  processors, such as ProjectBdrCoefficient and ProjectDiscCoefficient.
+
 - Added class VectorQuadratureSpace that represents a vector (multi-component)
   version of the scalar (single-component) class QuadratureSpaceBase.
 

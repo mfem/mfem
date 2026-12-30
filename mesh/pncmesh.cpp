@@ -1069,8 +1069,10 @@ void ParNCMesh::GetConformingSharedStructures(ParMesh &pmesh)
       int el_loc = entity_elem_local[1][pmesh.sedge_ledge[i]];
       MeshId edge_id(-1, leaf_elements[(el_loc >> 4)], (el_loc & 0xf));
 
+      // Order the vertices by their index, like the local edges. All processors
+      // agree on it, see UpdateVertices(), but not on the order of the nodes.
       int v[2];
-      GetEdgeVertices(edge_id, v, false);
+      GetEdgeVertices(edge_id, v);
       pmesh.shared_edges[i] = new Segment(v, 1);
    }
 

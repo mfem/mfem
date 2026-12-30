@@ -175,7 +175,10 @@ void ParTransferMap::Transfer(const ParGridFunction &src,
       CorrectFaceOrientations(*sub_fes_, src, dst,
                               &sub_to_parent_map_);
 
+      // Communicate with the DOF signs of GroupComm().
+      dst.ParFESpace()->ApplyGroupCommSigns(dst.HostReadWrite());
       CommunicateSharedVdofs(dst);
+      dst.ParFESpace()->ApplyGroupCommSigns(dst.HostReadWrite());
    }
    else if (category_ == TransferCategory::SubMeshToSubMesh)
    {
