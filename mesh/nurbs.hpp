@@ -51,20 +51,16 @@ protected:
    /// Number of elements, defined by distinct knots.
    int NumOfElements;
 
-   // Stores the demko points
+   /// Stores the Demko points, empty if not computed yet.
    mutable Vector demko;
 
-   /// Compute all the Demko points
+   /** @brief Compute all the Demko points and store them in #demko.
+
+       The computation is skipped if the points are already stored. Note that
+       changed knots are not detected. Use ClearDemko() to erase the stored
+       points, this forces the computation the next time the points are
+       needed. */
    void ComputeDemko() const;
-
-#ifdef MFEM_USE_LAPACK
-   // Data for reusing banded matrix factorization in FindInterpolant().
-   mutable DenseMatrix fact_AB; /// Banded matrix factorization
-   mutable Array<int> fact_ipiv; /// Row pivot indices
-#else
-   mutable DenseMatrix A_coll_inv; /// Collocation matrix inverse
-#endif
-
 
 public:
    /// Create an empty KnotVector.
@@ -163,8 +159,15 @@ public:
    void GetGreville(Vector &xi) const;
 
    /** Gives the knot location where the @a i shape function is maximum.
-       Reverts to the Greville point if knot is repeated @a Order +1 times.
+       These points are called Botella points here, after their use as
+       collocation points by Botella. Reverts to the Greville point if the
+       knot is repeated @a Order times, where the maximum is at that knot.
        For background see:
+
+       Olivier Botella.
+       "A velocity-pressure Navier-Stokes solver using a B-spline collocation
+       method." Center for Turbulence Research, Annual Research Briefs (1999):
+       403-412.
 
        Olivier Botella and Karim Shariff.
        "B-spline methods in fluid dynamics."
@@ -192,6 +195,13 @@ public:
 
    void GetDemko(Vector &xi) const;
 
+   /** @brief Erase the stored Demko points.
+
+       This forces the points to be recomputed the next time they are needed.
+       This method needs to be called after knots are changed using
+       operator[]. */
+   void ClearDemko() { demko.SetSize(0); }
+
    // The following functions evaluate shape functions, which are B-spline basis
    // functions.
 
@@ -218,7 +228,6 @@ public:
        space. The function gives the knot span @a ks, the coordinate in the
        knot span @a xi, and the coordinate of the maximum in parameter space
        @a u.
-       The main purpose of this function is its use in FindInterpolant.
        Use GetBotella instead for each shape function separately, perhaps in
        conjunction with GetSpan and GetRefPoint.*/
    MFEM_DEPRECATED void FindMaxima(Array<int> &ks, Vector &xi, Vector &u) const;
@@ -228,21 +237,91 @@ public:
        vectors with spatial coordinates. The control points of the interpolated
        curve are returned in @a x in the same form.
        Use GetInterpolant instead. For the knot location one can use either
-       GetBotella, GetDemko or GetGreville. FindInterpolant uses the Botella
-       points, however, the Demko points might be more appropriate. */
+       GetBotella, GetDemko or GetGreville. FindInterpolant uses the Demko
+       points. The flag @a reuse_inverse is ignored. */
    MFEM_DEPRECATED void FindInterpolant(Array<Vector*> &x, bool reuse_inverse);
 
    /** @brief Global curve interpolation through the points @a x (overwritten)
        at the knot location @a u. The control points of the
        interpolated curve are returned in @a x in the same form.
        For the knot location one can use  for instance GetBotella, GetDemko or
-       GetGreville. The Demko points might be most appropriate.*/
-   void GetInterpolant(Array<Vector*> &x, const Vector &u,
-                       bool reuse_inverse = false) const;
+       GetGreville. The Demko points might be most appropriate.
+       The flag @a reuse_inverse is ignored, use GetInterpolationMatrix or
+       GetInverseInterpolationMatrix to reuse the factorization. */
+   MFEM_DEPRECATED void GetInterpolant(Array<Vector*> &x, const Vector &u,
+                                       bool reuse_inverse) const;
 
-   /// Different interface to same routine
-   void GetInterpolant(const Vector &x, const Vector &u,
-                       Vector &a, bool reuse_inverse = false) const;
+   /// Different interface to same routine, @a reuse_inverse is ignored.
+   MFEM_DEPRECATED void GetInterpolant(const Vector &x, const Vector &u,
+                                       Vector &a, bool reuse_inverse) const;
+
+   /** @anchor mfem_KnotVector_interpolation
+       @name Methods for interpolating NURBS curves.
+
+       These methods are intended to be used only once. The factorization of
+       the underlying matrix is built and deleted in each routine. When
+       multiple calls to these routines are made consider using
+       GetInterpolationMatrix() or GetInverseInterpolationMatrix() instead.
+       For the knot location @a u one can use for instance GetBotella, GetDemko or
+       GetGreville. The Demko points might be most appropriate. If @a u is not
+       given, the Demko points are used.
+
+       The knot locations @a u need to be strictly increasing, with one point
+       per control point, and with each @a u[i] in the support of shape
+       function i. If increasing points are too bunched to
+       satisfy this, the interpolation matrix is singular.
+
+       The routines use the BandMatrix class, factorization is performed using
+       efficient LAPACK routines if available. Inefficient DenseMatrix routines
+       are used as fall-back.*/
+   ///@{
+   /** @brief Global curve interpolation through the points @a x (overwritten)
+       at the knot location @a u. The control points of the interpolated curve
+       are returned in @a x in the same form.*/
+   void GetInterpolant(Array<Vector*> &x, const Vector &u) const;
+
+   /// Global curve interpolation through the points @a x (overwritten).
+   void GetInterpolant(Array<Vector*> &x) const;
+
+   /// Global curve interpolation through the points @a x at the knot
+   /// location @a u, answer is in @a a.
+   void GetInterpolant(const Vector &x, const Vector &u, Vector &a) const;
+
+   /// Global curve interpolation through the points @a x, answer is in @a a.
+   void GetInterpolant(const Vector &x, Vector &a) const;
+   ///@}
+
+
+   /** @anchor mfem_KnotVector_interpolation_matrix
+       @name Methods to get the interpolation matrix of NURBS curves.
+
+       For the knot location one can use  for instance GetBotella, GetDemko or
+       GetGreville. The Demko points might be most appropriate. If @a u is not
+       given, the Demko points are used.
+
+       The knot locations @a u need to be strictly increasing, with one point
+       per control point, and with each @a u[i] in the support of shape
+       function i. If increasing points are too bunched to
+       satisfy this, the interpolation matrix is singular.
+
+       The routines use the BandMatrix class, factorization is performed using
+       efficient LAPACK routines if available. Inefficient DenseMatrix routines
+       are used as fall-back.*/
+   ///@{
+   /// Compute the global interpolation matrix using knots @a u.
+   void GetInterpolationMatrix(const Vector &u, BandMatrix &A_coll) const;
+
+   /// Compute the inverse global interpolation matrix using knots @a u.
+   /// Caller gets ownership.
+   MatrixInverse *GetInverseInterpolationMatrix(const Vector &u) const;
+
+   /// Compute the global interpolation matrix using Demko points.
+   void GetInterpolationMatrix(BandMatrix &A_coll) const;
+
+   /// Compute the global inverse interpolation matrix using Demko points.
+   /// Caller gets ownership.
+   MatrixInverse *GetInverseInterpolationMatrix() const;
+   ///@}
 
    /** Set @a diff, comprised of knots in @a kv not contained in this KnotVector.
        @a kv must be of the same order as this KnotVector. The current
@@ -301,6 +380,8 @@ public:
    ~KnotVector() { }
 
    /// Access function to knot @a i.
+   /** @note Call ClearDemko() after changing a knot, otherwise previously
+       computed Demko points are not updated. */
    real_t &operator[](int i) { return knot(i); }
 
    /// Const access function to knot @a i.
