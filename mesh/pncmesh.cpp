@@ -98,8 +98,9 @@ ParNCMesh::ParNCMesh(MPI_Comm comm, std::istream &input, int version,
                      int &curved, int &is_nc)
    : NCMesh(input, version, curved, is_nc)
 {
-   MFEM_VERIFY(version != 11, "Nonconforming mesh format \"MFEM NC mesh v1.1\""
-               " is supported only in serial.");
+   MFEM_VERIFY(version != 11 && version != 13,
+               "Nonconforming mesh formats \"MFEM NC mesh v1.1 and v1.3\""
+               " are supported only in serial.");
 
    MyComm = comm;
    MPI_Comm_size(MyComm, &NRanks);
@@ -3642,6 +3643,10 @@ void ParNCMesh::GetDebugMesh(Mesh &debug_mesh) const
    }
 
    debug_mesh.InitFromNCMesh(*copy);
+   // Domain attributes now represent ranks. Existing named sets cannot be
+   // applied to this diagnostic mesh; also discard any old boundary sets.
+   debug_mesh.attribute_sets.attr_sets.DeleteAll();
+   debug_mesh.bdr_attribute_sets.attr_sets.DeleteAll();
    debug_mesh.SetAttributes();
    debug_mesh.ncmesh = copy;
 }

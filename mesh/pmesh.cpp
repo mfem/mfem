@@ -68,6 +68,7 @@ ParMesh::ParMesh(const ParMesh &pmesh, bool copy_nodes)
    {
       pncmesh = new ParNCMesh(*pmesh.pncmesh);
       pncmesh->OnMeshUpdated(this);
+
    }
    else
    {

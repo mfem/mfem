@@ -86,6 +86,10 @@ Discretization improvements
 
 Meshing improvements
 --------------------
+- Added named attribute set support to nonconforming mesh files (NC v1.2,
+  or v1.3 with scaled refinement). Older MFEM versions cannot read these
+  formats; parallel NC mesh loading does not support scaled v1.3 files.
+
 - Improved uniform refinement of meshes containing pyramids by supporting
   children with different geometries. Updated finite element space and grid
   transfer operations to handle the resulting pyramid and tetrahedron elements.

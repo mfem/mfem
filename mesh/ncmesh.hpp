@@ -17,12 +17,14 @@
 #include "../general/globals.hpp"
 #include "../general/sort_pairs.hpp"
 #include "../linalg/densemat.hpp"
+#include "attribute_sets.hpp"
 #include "element.hpp"
 #include "vertex.hpp"
 #include "../fem/geom.hpp"
 
 #include <vector>
 #include <map>
+#include <memory>
 #include <iostream>
 #include <unordered_map>
 
@@ -526,11 +528,12 @@ public:
    void SetAttribute(int i, int attr)
    { elements[leaf_elements[i]].attribute = attr; }
 
-   /** I/O: Print the mesh in "MFEM NC mesh v1.0" format. If @a comments is
-       non-empty, it will be printed after the first line of the file, and each
-       line should begin with '#'. */
+   /** I/O: Print in MFEM NC mesh v1.0/v1.1 format, or v1.2/v1.3 when
+       named sets are supplied. The NURBS NC-patch format remains v1.0.
+       If @a comments is non-empty, each line should begin with '#'. */
    void Print(std::ostream &out, const std::string &comments = "",
-              bool nurbs=false) const;
+              bool nurbs = false, const AttributeSets *domain_sets = NULL,
+              const AttributeSets *boundary_sets = NULL) const;
 
    /// I/O: Return true if the mesh was loaded from the legacy v1.1 format.
    bool IsLegacyLoaded() const { return Legacy; }
@@ -573,6 +576,7 @@ public:
 protected: // non-public interface for the Mesh class
 
    friend class Mesh;
+   friend class ParMesh;
 
    /// Fill Mesh::{vertices,elements,boundary} for the current finest level.
    void GetMeshComponents(Mesh &mesh) const;
@@ -593,6 +597,9 @@ protected: // implementation
    int Geoms; ///< bit mask of element geometries present, see InitGeomFlags()
    bool Legacy; ///< true if the mesh was loaded from the legacy v1.1 format
 
+   // Parsed named sets are transferred to Mesh by the file loader once.
+   std::unique_ptr<ArraysByName<int>> temp_attr_sets;
+   std::unique_ptr<ArraysByName<int>> temp_bdr_attr_sets;
 
    /** A Node can hold a vertex, an edge, or both. Elements directly point to
        their corner nodes, but edge nodes also exist and can be accessed using a
