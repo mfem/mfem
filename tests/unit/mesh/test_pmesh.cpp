@@ -223,6 +223,19 @@ TEST_CASE("ParMeshMakeSimplicial", "[Parallel], [ParMesh]")
 
    x -= x_tet;
    REQUIRE(x.Normlinf() == MFEM_Approx(0.0));
+
+   // Quartic H1 has multiple DOFs per edge and per triangular face.
+   // Distributing true DOFs must preserve an affine field across ranks.
+   H1_FECollection fec(4, 3);
+   ParFiniteElementSpace fes(&pmesh_tet, &fec);
+   ParGridFunction u(&fes);
+   FunctionCoefficient coeff([](const Vector &x)
+   { return x[0] + 2*x[1] + 4*x[2]; });
+   u.ProjectCoefficient(coeff);
+   Vector true_dofs;
+   u.GetTrueDofs(true_dofs);
+   u.SetFromTrueDofs(true_dofs);
+   REQUIRE(u.ComputeL2Error(coeff) == MFEM_Approx(0.0));
 }
 
 TEST_CASE("ParMeshPrintLoadEmptyCurvedPartitions", "[Parallel], [ParMesh]")
