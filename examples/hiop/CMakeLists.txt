@@ -52,8 +52,17 @@ if (MFEM_ENABLE_TESTING)
     # message(STATUS "Test ${TEST_NAME} options: ${THIS_TEST_OPTIONS}")
 
     if (NOT (${TEST_NAME} MATCHES ".*p$"))
-      add_test(NAME ${TEST_NAME}_ser
-        COMMAND ${TEST_NAME} ${THIS_TEST_OPTIONS})
+      if (MFEM_USE_MPI)
+        # In MPI builds, HiopNlpOptimizer initializes MPI, so use the launcher
+        add_test(NAME ${TEST_NAME}_ser
+          COMMAND ${MPIEXEC} ${MPIEXEC_NUMPROC_FLAG} 1
+          ${MPIEXEC_PREFLAGS}
+          $<TARGET_FILE:${TEST_NAME}> ${THIS_TEST_OPTIONS}
+          ${MPIEXEC_POSTFLAGS})
+      else()
+        add_test(NAME ${TEST_NAME}_ser
+          COMMAND $<TARGET_FILE:${TEST_NAME}> ${THIS_TEST_OPTIONS})
+      endif()
     else()
       add_test(NAME ${TEST_NAME}_np=4
         COMMAND ${MPIEXEC} ${MPIEXEC_NUMPROC_FLAG} 4

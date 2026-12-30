@@ -578,7 +578,7 @@ void reduce(int N, T &res, B &&body, const R &reducer, bool use_dev,
       red.work = work;
       forall_2D(nblocks, block_size, 1, std::move(red));
       // wait for results
-      MFEM_DEVICE_SYNC;
+      Device::StreamSync();
       for (int i = 0; i < nblocks; ++i)
       {
          reducer.Join(res, work[i]);
