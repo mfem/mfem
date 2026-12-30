@@ -1127,7 +1127,7 @@ void MixedScalarCurlIntegrator::AddMultPA(const Vector &x, Vector &y) const
    if (dim == 2)
    {
       internal::PAHcurlL2Apply2D(dofs1D, dofs1Dtest, quad1D, ne, mapsO->B,
-                                 mapsO->Bt, mapsTest->Bt, mapsC->G, pa_data,
+                                 mapsTest->Bt, mapsC->G, pa_data,
                                  x, y);
    }
    else
