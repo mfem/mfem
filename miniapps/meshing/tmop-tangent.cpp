@@ -411,6 +411,7 @@ int main (int argc, char *argv[])
                             pfes_mesh.GetComm());
    target.SetNodes(coord_x);
    auto integ = new TMOP_Integrator(metric, &target, nullptr);
+   integ->SetIntegrationRules(IntRules, quad_order);
 
    ParFiniteElementSpace pfes_dist(&pmesh, pfes_mesh.FEColl(), 1);
    ParGridFunction dist(&pfes_dist);

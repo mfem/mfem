@@ -75,6 +75,8 @@ protected:
    /// Non-owning surface pointers; the pointed-to objects must outlive this.
    Array<AnalyticSurface *> surfaces;
    Array<int> dof_to_surface;
+   /// Local dofs constrained by an analytic surface.
+   Array<int> surface_dofs;
    /// Used for caching gradients and jacobians - reused during the
    /// action of the Hessian during the linear solve in Newton.
    mutable Vector map_jac, map_hess;

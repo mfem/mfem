@@ -31,6 +31,7 @@ CompositeSurfaceTransformation::CompositeSurfaceTransformation
       MFEM_VERIFY(dof_to_surface[i] >= -1 &&
                   dof_to_surface[i] < surfaces.Size(),
                   "Invalid analytic surface index.");
+      if (dof_to_surface[i] >= 0) { surface_dofs.Append(i); }
    }
 }
 
@@ -46,25 +47,21 @@ void CompositeSurfaceTransformation::AssembleMapJacobian(const Vector &t,
                                                          int dim, Vector &jac) const
 {
    const int ndof = dof_to_surface.Size();
+   const int nsurf_dof = surface_dofs.Size();
    MFEM_VERIFY(t.Size() == dim * ndof, "invalid parametric state size");
-   jac.SetSize(dim * dim * ndof, Device::GetMemoryType());
+   jac.SetSize(dim * dim * nsurf_dof, Device::GetMemoryType());
    jac.UseDevice(true);
-   if (ndof == 0) { return; }
+   if (nsurf_dof == 0) { return; }
    real_t *J = jac.HostWrite();
    std::fill(J, J + jac.Size(), 0.0);
 
    const real_t *T = t.HostRead();
-   for (int i = 0; i < ndof; i++)
+   const int *SDOF = surface_dofs.HostRead();
+   for (int s = 0; s < nsurf_dof; s++)
    {
+      const int i = SDOF[s];
       const AnalyticSurface *surface = GetSurface(i);
-      if (!surface)
-      {
-         for (int d = 0; d < dim; d++)
-         {
-            J[i + ndof * (d + dim * d)] = 1.0;
-         }
-         continue;
-      }
+      MFEM_ASSERT(surface, "invalid analytic surface dof");
 
       real_t param[3] = { 0.0, 0.0, 0.0 };
       for (int d = 0; d < dim; d++) { param[d] = T[i + d * ndof]; }
@@ -78,7 +75,7 @@ void CompositeSurfaceTransformation::AssembleMapJacobian(const Vector &t,
       {
          for (int a = 0; a < nparam; a++)
          {
-            J[i + ndof * (c + dim * a)] = deriv(c, a);
+            J[s + nsurf_dof * (c + dim * a)] = deriv(c, a);
          }
       }
    }
@@ -88,18 +85,21 @@ void CompositeSurfaceTransformation::AssembleMapHessian(const Vector &t,
                                                         int dim) const
 {
    const int ndof = dof_to_surface.Size();
+   const int nsurf_dof = surface_dofs.Size();
    MFEM_VERIFY(t.Size() == dim * ndof, "invalid parametric state size");
-   map_hess.SetSize(dim * dim * dim * ndof, Device::GetMemoryType());
+   map_hess.SetSize(dim * dim * dim * nsurf_dof, Device::GetMemoryType());
    map_hess.UseDevice(true);
-   if (ndof == 0) { return; }
+   if (nsurf_dof == 0) { return; }
    real_t *H = map_hess.HostWrite();
    std::fill(H, H + map_hess.Size(), 0.0);
 
    const real_t *T = t.HostRead();
-   for (int i = 0; i < ndof; i++)
+   const int *SDOF = surface_dofs.HostRead();
+   for (int s = 0; s < nsurf_dof; s++)
    {
+      const int i = SDOF[s];
       const AnalyticSurface *surface = GetSurface(i);
-      if (!surface) { continue; }
+      MFEM_ASSERT(surface, "invalid analytic surface dof");
 
       real_t param[3] = { 0.0, 0.0, 0.0 };
       for (int d = 0; d < dim; d++) { param[d] = T[i + d * ndof]; }
@@ -116,7 +116,7 @@ void CompositeSurfaceTransformation::AssembleMapHessian(const Vector &t,
          {
             for (int b = 0; b < nparam; b++)
             {
-               H[i + ndof * (c + dim * (a + dim * b))] = deriv(c, a, b);
+               H[s + nsurf_dof * (c + dim * (a + dim * b))] = deriv(c, a, b);
             }
          }
       }
@@ -166,20 +166,25 @@ void CompositeSurfaceTransformation::ApplyMapJacobian(const Vector &dt,
                                                       Vector &dx, int dim) const
 {
    const int ndof = dof_to_surface.Size();
+   const int nsurf_dof = surface_dofs.Size();
    dx.SetSize(dt.Size(), Device::GetMemoryType());
    dx.UseDevice(true);
+   dx = dt;
+   if (nsurf_dof == 0) { return; }
    const real_t *J = map_jac.Read();
+   const int *SDOF = surface_dofs.Read();
    const real_t *DT = dt.Read();
    real_t *DX = dx.Write();
 
-   mfem::forall(ndof, [=] MFEM_HOST_DEVICE (int i)
+   mfem::forall(nsurf_dof, [=] MFEM_HOST_DEVICE (int s)
    {
+      const int i = SDOF[s];
       for (int c = 0; c < dim; c++)
       {
          real_t value = 0.0;
          for (int a = 0; a < dim; a++)
          {
-            value += J[i + ndof * (c + dim * a)] * DT[i + a * ndof];
+            value += J[s + nsurf_dof * (c + dim * a)] * DT[i + a * ndof];
          }
          DX[i + c * ndof] = value;
       }
@@ -195,22 +200,27 @@ void CompositeSurfaceTransformation::PullBackDual(const Vector &t,
                "invalid parametric state size");
 
    const int ndof = dof_to_surface.Size();
+   const int nsurf_dof = surface_dofs.Size();
    AssembleMapJacobian(t, vdim, map_jac_work);
 
    rt.SetSize(t.Size(), Device::GetMemoryType());
    rt.UseDevice(true);
+   rt = rx;
+   if (nsurf_dof == 0) { return; }
    const real_t *J = map_jac_work.Read();
+   const int *SDOF = surface_dofs.Read();
    const real_t *RX = rx.Read();
    real_t *RT = rt.Write();
 
-   mfem::forall(ndof, [=] MFEM_HOST_DEVICE (int i)
+   mfem::forall(nsurf_dof, [=] MFEM_HOST_DEVICE (int s)
    {
+      const int i = SDOF[s];
       for (int a = 0; a < vdim; a++)
       {
          real_t value = 0.0;
          for (int c = 0; c < vdim; c++)
          {
-            value += J[i + ndof * (c + vdim * a)] * RX[i + c * ndof];
+            value += J[s + nsurf_dof * (c + vdim * a)] * RX[i + c * ndof];
          }
          RT[i + a * ndof] = value;
       }
@@ -257,27 +267,32 @@ void CompositeSurfaceTransformation::ApplyMapHessianAction(
    int dim) const
 {
    const int ndof = dof_to_surface.Size();
+   const int nsurf_dof = surface_dofs.Size();
    rt.SetSize(rx.Size(), Device::GetMemoryType());
    rt.UseDevice(true);
+   rt = hx_dx;
+   if (nsurf_dof == 0) { return; }
    const real_t *J = map_jac.Read();
    const real_t *H = map_hess.Read();
+   const int *SDOF = surface_dofs.Read();
    const real_t *RX = rx.Read();
    const real_t *DT = dt.Read();
    const real_t *HX_DX = hx_dx.Read();
    real_t *RT = rt.Write();
 
-   mfem::forall(ndof, [=] MFEM_HOST_DEVICE (int i)
+   mfem::forall(nsurf_dof, [=] MFEM_HOST_DEVICE (int s)
    {
+      const int i = SDOF[s];
       for (int a = 0; a < dim; a++)
       {
          real_t value = 0.0;
          for (int c = 0; c < dim; c++)
          {
-            value += J[i + ndof * (c + dim * a)] * HX_DX[i + c * ndof];
+            value += J[s + nsurf_dof * (c + dim * a)] * HX_DX[i + c * ndof];
             for (int b = 0; b < dim; b++)
             {
                value += RX[i + c * ndof] *
-                        H[i + ndof * (c + dim * (a + dim * b))] *
+                        H[s + nsurf_dof * (c + dim * (a + dim * b))] *
                         DT[i + b * ndof];
             }
          }
