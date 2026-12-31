@@ -223,7 +223,7 @@ public:
                          "invalid number of dofs");
       MFEM_ASSERT(NC == vl.NumComponents(), "invalid number of components");
       const int TE = std::min(SS*NE, remain_elems);
-      // const int TE = SS*NE;
+      if (TE <= 0) { return; }
       for (int k = 0; k < NC; k++)
       {
 #if 0
@@ -246,6 +246,17 @@ public:
                const int s = js % SS, j = js / SS;
                Assign<Op>(vdof_data[vdof_layout.ind(i,k,j)][s],
                           glob_vdof_data[vl.ind(ind.map(i,js), k)]);
+            }
+         }
+         // Use the last element for inactive SIMD lanes. The transpose
+         // restriction writes only the valid lanes back to the global vector.
+         for (int js = TE; js < SS*NE; js++)
+         {
+            const int s = js % SS, j = js / SS;
+            for (int i = 0; i < FE::dofs; i++)
+            {
+               Assign<AssignOp::Set>(vdof_data[vdof_layout.ind(i,k,j)][s],
+                                     glob_vdof_data[vl.ind(ind.map(i,TE-1), k)]);
             }
          }
 #endif
@@ -336,6 +347,7 @@ public:
       const int NC = vdof_layout_t::dim_2;
       const int NE = vdof_layout_t::dim_3;
       const int TE = std::min(SS*NE, remain_elems);
+      if (TE <= 0) { return; }
       MFEM_STATIC_ASSERT(FE::dofs == vdof_layout_t::dim_1,
                          "invalid number of dofs");
       MFEM_ASSERT(first_comp + NC <= vl.NumComponents(),
@@ -350,6 +362,18 @@ public:
                Assign<AssignOp::Set>(
                   vdof_data[vdof_layout.ind(i,k,j)][s],
                   glob_vdof_data[vl.ind(ind.map(i,js), first_comp+k)]);
+            }
+         }
+         // Use the last active element for inactive SIMD lanes. The transpose
+         // restriction writes only the valid lanes back to the global vector.
+         for (int js = TE; js < SS*NE; js++)
+         {
+            const int s = js % SS, j = js / SS;
+            for (int i = 0; i < FE::dofs; i++)
+            {
+               Assign<AssignOp::Set>(
+                  vdof_data[vdof_layout.ind(i,k,j)][s],
+                  glob_vdof_data[vl.ind(ind.map(i,TE-1), first_comp+k)]);
             }
          }
       }

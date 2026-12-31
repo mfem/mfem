@@ -15,6 +15,7 @@
 #include "../config/tconfig.hpp"
 #include "tevaluator.hpp"
 #include "../mesh/element.hpp"
+#include <algorithm>
 
 namespace mfem
 {
@@ -96,11 +97,19 @@ protected:
    void SetAttributes(int el, vint_t (&attrib)[NE]) const
    {
       const int vsize = sizeof(vint_t)/sizeof(attrib[0][0]);
+      const int num_elements = fes.GetNE();
+      const int active = std::min(NE*vsize, num_elements - el);
+      // Empty batches do not read attrib; avoid indexing elements.
+      if (active <= 0) { return; }
       for (int i = 0; i < NE; i++)
       {
          for (int j = 0; j < vsize; j++)
          {
-            attrib[i][j] = elements[el+j+i*vsize]->GetAttribute();
+            const int lane = j + i*vsize;
+            // Match the last active element in this batch, as used for the
+            // nodal coordinates in VectorExtract().
+            const int index = el + std::min(lane, active-1);
+            attrib[i][j] = elements[index]->GetAttribute();
          }
       }
    }
