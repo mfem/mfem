@@ -104,6 +104,12 @@ Meshing improvements
   or Mesh::SaveNURBSHDF5 for writing and the usual Mesh constructors or loaders
   for reading.
 
+- Mesh::MakePeriodic and the Gmsh reader now abort when the periodic vertex
+  identification would merge two different edges into one, or identify two
+  vertices of an element. MFEM identifies each edge by its two vertices: in 3D,
+  the two edges from an interior vertex to two periodic copies of a boundary
+  vertex, for example, became one edge shared by both, without an error.
+
 Linear and nonlinear solvers
 ----------------------------
 - Fixed the AmgX resource shared by the AmgXSolver instances, which used the

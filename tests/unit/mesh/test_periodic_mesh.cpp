@@ -100,3 +100,122 @@ TEST_CASE("Periodic mesh", "[Mesh]")
       }
    }
 }
+
+#ifdef MFEM_USE_EXCEPTIONS
+
+namespace
+{
+
+// A Gmsh mesh of a row of n x 1 pairs of triangles over the unit square,
+// periodic in x.
+std::string GmshPeriodicStrip(int n)
+{
+   std::ostringstream os;
+   os << "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n" << 2*(n+1) << '\n';
+   auto node = [n](int i, int j) { return 1 + i + j*(n+1); };
+   for (int j = 0; j < 2; j++)
+   {
+      for (int i = 0; i <= n; i++)
+      {
+         os << node(i, j) << ' ' << i / (real_t) n << ' ' << j << " 0\n";
+      }
+   }
+   // Lines on the bottom (1), right (2), top (3) and left (4) sides, and
+   // triangles (5).
+   os << "$EndNodes\n$Elements\n" << 4*n + 2 << '\n';
+   int e = 1;
+   for (int i = 0; i < n; i++)
+   {
+      os << e++ << " 1 2 1 1 " << node(i, 0) << ' ' << node(i+1, 0) << '\n';
+      os << e++ << " 1 2 3 3 " << node(i+1, 1) << ' ' << node(i, 1) << '\n';
+   }
+   os << e++ << " 1 2 2 2 " << node(n, 0) << ' ' << node(n, 1) << '\n';
+   os << e++ << " 1 2 4 4 " << node(0, 1) << ' ' << node(0, 0) << '\n';
+   for (int i = 0; i < n; i++)
+   {
+      os << e++ << " 2 2 5 5 " << node(i, 0) << ' ' << node(i+1, 0) << ' '
+         << node(i+1, 1) << '\n';
+      os << e++ << " 2 2 5 5 " << node(i, 0) << ' ' << node(i+1, 1) << ' '
+         << node(i, 1) << '\n';
+   }
+   // The right side is periodic with the left side.
+   os << "$EndElements\n$Periodic\n1\n1 2 4\n2\n"
+      << node(n, 0) << ' ' << node(0, 0) << '\n'
+      << node(n, 1) << ' ' << node(0, 1) << "\n$EndPeriodic\n";
+   return os.str();
+}
+
+} // namespace
+
+TEST_CASE("Periodic mesh with merged edges", "[Mesh]")
+{
+   // MFEM identifies each edge by its two vertices. With two elements across a
+   // period, the identification of the periodic boundaries joins the vertices
+   // in the middle to two copies of vertices on the periodic boundaries, by
+   // edges which would become one edge. With one element across, it
+   // identifies vertices of an element.
+   using Catch::Matchers::Contains;
+   auto MakePeriodic = [](const Mesh &mesh, const Vector &translation)
+   {
+      return Mesh::MakePeriodic(
+                mesh, mesh.CreatePeriodicVertexMapping({translation}));
+   };
+   SECTION("2D")
+   {
+      // With one row of elements, only edges on the boundary merge.
+      auto el = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+      const Vector tx({1.0, 0.0});
+      REQUIRE_THROWS_WITH(MakePeriodic(Mesh::MakeCartesian2D(2, 1, el), tx),
+                          Contains("merges different edges"));
+      REQUIRE_THROWS_WITH(MakePeriodic(Mesh::MakeCartesian2D(1, 2, el), tx),
+                          Contains("identifies the vertices"));
+      REQUIRE_NOTHROW(MakePeriodic(Mesh::MakeCartesian2D(3, 1, el), tx));
+   }
+   SECTION("3D")
+   {
+      auto el = GENERATE(Element::TETRAHEDRON, Element::HEXAHEDRON,
+                         Element::WEDGE);
+      const Vector tx({1.0, 0.0, 0.0});
+      REQUIRE_THROWS_WITH(MakePeriodic(Mesh::MakeCartesian3D(2, 3, 3, el), tx),
+                          Contains("merges different edges"));
+      REQUIRE_NOTHROW(MakePeriodic(Mesh::MakeCartesian3D(3, 2, 2, el), tx));
+   }
+   SECTION("Edges between periodic vertices")
+   {
+      // Two tetrahedra, whose vertices 0, 1, 2 are identified with 4, 5, 6:
+      // their faces 0-1-2 and 4-5-6 are joined, as the elements on the two
+      // sides of a periodic boundary. With only 0 and 1 identified with 4 and
+      // 5, the edges 0-1 and 4-5 would merge without such a face, although
+      // all their vertices are on periodic boundaries.
+      Mesh mesh(3, 8, 2);
+      const real_t x[8][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1},
+         {0, 0, 2}, {1, 0, 2}, {0, 1, 2}, {0, 0, 1.5}
+      };
+      for (int v = 0; v < 8; v++) { mesh.AddVertex(x[v]); }
+      mesh.AddTet(0, 1, 2, 3);
+      mesh.AddTet(4, 6, 5, 7);
+      mesh.FinalizeTopology();
+      REQUIRE_NOTHROW(Mesh::MakePeriodic(mesh, {0, 1, 2, 3, 0, 1, 2, 7}));
+      REQUIRE_THROWS_WITH(Mesh::MakePeriodic(mesh, {0, 1, 2, 3, 0, 1, 6, 7}),
+                          Contains("merges different edges"));
+   }
+   SECTION("Gmsh")
+   {
+      std::istringstream merged(GmshPeriodicStrip(2));
+      REQUIRE_THROWS_WITH(Mesh(merged), Contains("merges different edges"));
+      std::istringstream valid(GmshPeriodicStrip(3));
+      REQUIRE_NOTHROW(Mesh(valid));
+      for (const char *file :
+           {"../../data/periodic-square.msh",
+            "../../data/periodic-cube.msh",
+            "../../data/periodic-annulus-sector.msh",
+            "../../data/periodic-torus-sector.msh"
+           })
+      {
+         CAPTURE(file);
+         REQUIRE_NOTHROW(Mesh::LoadFromFile(file));
+      }
+   }
+}
+
+#endif // MFEM_USE_EXCEPTIONS

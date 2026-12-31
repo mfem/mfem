@@ -6242,6 +6242,7 @@ void Mesh::MakeHigherOrderSimplicial_(const Mesh &orig_mesh,
 
 Mesh Mesh::MakePeriodic(const Mesh &orig_mesh, const std::vector<int> &v2v)
 {
+   orig_mesh.CheckPeriodicVertexMapping(v2v);
    Mesh periodic_mesh(orig_mesh, true); // Make a copy of the original mesh
    const FiniteElementSpace *nodal_fes = orig_mesh.GetNodalFESpace();
    int nodal_order = nodal_fes ? nodal_fes->GetMaxElementOrder() : 1;
@@ -6272,6 +6273,150 @@ Mesh Mesh::MakePeriodic(const Mesh &orig_mesh, const std::vector<int> &v2v)
 
    periodic_mesh.RemoveUnusedVertices();
    return periodic_mesh;
+}
+
+void Mesh::CheckPeriodicVertexMapping(const std::vector<int> &v2v) const
+{
+   MFEM_ASSERT(v2v.size() >= (size_t) NumOfVertices,
+               "The periodic vertex mapping has too few entries.");
+   // The vertices on periodic boundaries are identified with other vertices.
+   vector<int> num_identified(NumOfVertices, 0);
+   for (int v = 0; v < NumOfVertices; v++) { num_identified[v2v[v]]++; }
+   auto Periodic = [&](int v) { return num_identified[v2v[v]] > 1; };
+   auto Coordinates = [this](int v)
+   {
+      ostringstream os;
+      os << '(';
+      for (int d = 0; d < spaceDim; d++)
+      {
+         os << (d > 0 ? ", " : "") << vertices[v](d);
+      }
+      os << ')';
+      return os.str();
+   };
+
+   // The identification must keep the vertices of each element distinct.
+   for (int e = 0; e < NumOfElements; e++)
+   {
+      const int nv = elements[e]->GetNVertices();
+      const int *v = elements[e]->GetVertices();
+      for (int i = 0; i < nv; i++)
+      {
+         for (int j = i + 1; j < nv; j++)
+         {
+            MFEM_VERIFY(v2v[v[i]] != v2v[v[j]],
+                        "The periodic vertex mapping identifies the vertices "
+                        << Coordinates(v[i]) << " and " << Coordinates(v[j])
+                        << " of an element.");
+         }
+      }
+   }
+   if (Dim < 2) { return; }
+
+   // The edges with a vertex on a periodic boundary, by the vertices k0 < k1
+   // which they join once identified, with their vertices v0 and v1 before the
+   // identification and an element which contains them.
+   struct PeriodicEdge { int k0, k1, v0, v1, elem; };
+   vector<PeriodicEdge> edges;
+   for (int e = 0; e < NumOfElements; e++)
+   {
+      const Element *el = elements[e];
+      const int *v = el->GetVertices();
+      for (int j = 0; j < el->GetNEdges(); j++)
+      {
+         const int *ev = el->GetEdgeVertices(j);
+         int v0 = v[ev[0]], v1 = v[ev[1]];
+         if (!Periodic(v0) && !Periodic(v1)) { continue; }
+         if (v2v[v0] > v2v[v1]) { std::swap(v0, v1); }
+         edges.push_back({v2v[v0], v2v[v1], v0, v1, e});
+      }
+   }
+   std::sort(edges.begin(), edges.end(),
+             [](const PeriodicEdge &a, const PeriodicEdge &b)
+   {
+      return std::tie(a.k0, a.k1, a.v0, a.v1) <
+             std::tie(b.k0, b.k1, b.v0, b.v1);
+   });
+
+   // Different edges which join the same vertices once identified must be
+   // periodic images of each other. Such edges lie on periodic boundaries, with
+   // both of their vertices. In 2D, an edge between two vertices on periodic
+   // boundaries lies on them, or else becomes a face of more than two elements,
+   // which AddSegmentFaceElement() rejects. In 3D, the images of an edge are
+   // joined through the identified faces which contain them, on the periodic
+   // boundaries.
+   vector<size_t> distinct;
+   vector<int> group;
+   std::map<std::array<int, 4>, int> face_group;
+   for (size_t first = 0, last = 0; first < edges.size(); first = last)
+   {
+      // The edges [first, last) which join the vertices k0 and k1, given by
+      // the first element which contains each.
+      const int k0 = edges[first].k0, k1 = edges[first].k1;
+      distinct.clear();
+      for (last = first; last < edges.size() && edges[last].k0 == k0 &&
+           edges[last].k1 == k1; last++)
+      {
+         if (last == first || edges[last].v0 != edges[last - 1].v0 ||
+             edges[last].v1 != edges[last - 1].v1)
+         {
+            distinct.push_back(last);
+         }
+      }
+      if (distinct.size() == 1) { continue; }
+      // A vertex which is not on a periodic boundary is a vertex of all of
+      // these edges, which are then not periodic images of each other.
+      const PeriodicEdge &a = edges[distinct[0]];
+      bool merged = !Periodic(a.v0) || !Periodic(a.v1);
+      if (!merged && Dim == 3)
+      {
+         group.resize(distinct.size());
+         std::iota(group.begin(), group.end(), 0);
+         auto Find = [&group](int i)
+         {
+            while (group[i] != i) { i = group[i] = group[group[i]]; }
+            return i;
+         };
+         face_group.clear();
+         for (size_t i = first, d = 0; i < last; i++)
+         {
+            if (d + 1 < distinct.size() && i == distinct[d + 1]) { d++; }
+            const Element *el = elements[edges[i].elem];
+            const int *v = el->GetVertices();
+            for (int f = 0; f < el->GetNFaces(); f++)
+            {
+               const int *fv = el->GetFaceVertices(f);
+               const int nfv = el->GetNFaceVertices(f);
+               std::array<int, 4> face = {-1, -1, -1, -1};
+               int on_edge = 0;
+               for (int t = 0; t < nfv; t++)
+               {
+                  face[t] = v2v[v[fv[t]]];
+                  on_edge += (v[fv[t]] == edges[i].v0 ||
+                              v[fv[t]] == edges[i].v1);
+               }
+               if (on_edge < 2) { continue; }
+               std::sort(face.begin(), face.begin() + nfv);
+               const auto it = face_group.emplace(face, (int) d);
+               group[Find((int) d)] = Find(it.first->second);
+            }
+         }
+         for (size_t d = 1; d < distinct.size(); d++)
+         {
+            merged = merged || Find((int) d) != Find(0);
+         }
+      }
+      const PeriodicEdge &b = edges[distinct[1]];
+      MFEM_VERIFY(!merged,
+                  "The periodic vertex mapping merges different edges into "
+                  "one: the edge from " << Coordinates(a.v0) << " to "
+                  << Coordinates(a.v1) << " and the edge from "
+                  << Coordinates(b.v0) << " to " << Coordinates(b.v1)
+                  << " would be one edge. MFEM identifies each edge by its two "
+                  "vertices, so that the periodic boundaries must be separated "
+                  "by at least two interior vertices (see Mesh::MakePeriodic): "
+                  "refine the mesh near the periodic boundaries.");
+   }
 }
 
 std::vector<int> Mesh::CreatePeriodicVertexMapping(

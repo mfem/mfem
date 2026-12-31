@@ -1252,6 +1252,7 @@ public:
             }
          }
          SimplifyPeriodicLinks();
+         mesh.CheckPeriodicVertexMapping(v2v);
          ReplacePeriodicVertices(mesh.elements);
          ReplacePeriodicVertices(mesh.boundary);
       }

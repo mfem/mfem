@@ -738,6 +738,18 @@ protected:
     */
    void MakeHigherOrderSimplicial_(const Mesh &orig_mesh,
                                    const Array<int> &parent_elements);
+
+   /** @brief Verify that identifying the vertices of this mesh with the
+       periodic vertex mapping @a v2v (see MakePeriodic()) keeps its elements
+       and its edges distinct.
+
+       The mapping may not identify two vertices of an element, or two edges
+       which are not periodic images of each other: MFEM identifies each edge
+       by its two vertices, so that the two edges would become one, shared by
+       two different segments. Aborts with the coordinates of such vertices or
+       edges. For internal use, by MakePeriodic() and the Gmsh reader, before
+       the vertices of the mesh are identified. */
+   void CheckPeriodicVertexMapping(const std::vector<int> &v2v) const;
 public:
 
    /// @anchor mfem_Mesh_ctors
@@ -992,7 +1004,9 @@ public:
        vectors using Mesh::CreatePeriodicVertexMapping.
        @note MFEM requires that each edge of the resulting mesh be uniquely
        identifiable by a pair of distinct vertices. As a consequence, periodic
-       boundaries must be separated by at least two interior vertices.
+       boundaries must be separated by at least two interior vertices. The
+       method aborts if @a v2v identifies two vertices of an element, or two
+       edges which are not periodic images of each other.
        @note The resulting mesh uses a discontinuous nodal function, see
        SetCurvature() for further details. */
    static Mesh MakePeriodic(const Mesh &orig_mesh, const std::vector<int> &v2v);
