@@ -789,3 +789,48 @@ TEST_CASE("ComplexDenseMatrix", "[ComplexDenseMatrix]")
       delete BinvA;
    }
 }
+
+TEST_CASE("ComplexLUFactors determinant pivot sign", "[ComplexDenseMatrix]")
+{
+   const int m3 = 3;
+   real_t A3_r[m3*m3] = { 2.0, 0.0, 0.0,
+                          0.0, 3.0, 0.0,
+                          0.0, 0.0, 4.0
+                        };
+   real_t A3_i[m3*m3] = { 0.0, 0.0, 0.0,
+                          0.0, 0.0, 0.0,
+                          0.0, 0.0, 0.0
+                        };
+   int ipiv3[m3] = { 0, 0, 0 };
+   ComplexLUFactors lu3(A3_r, A3_i, ipiv3);
+   REQUIRE(lu3.Factor(m3));
+   REQUIRE(lu3.Det(m3).real() == MFEM_Approx(24.0));
+   REQUIRE(lu3.Det(m3).imag() == MFEM_Approx(0.0));
+
+   const int m2 = 2;
+   real_t A2_r[m2*m2] = { 0.0, 1.0,
+                          1.0, 0.0
+                        };
+   real_t A2_i[m2*m2] = { 0.0, 0.0,
+                          0.0, 0.0
+                        };
+   int ipiv2[m2] = { 0, 0 };
+   ComplexLUFactors lu2(A2_r, A2_i, ipiv2);
+   REQUIRE(lu2.Factor(m2));
+   REQUIRE(lu2.Det(m2).real() == MFEM_Approx(-1.0));
+   REQUIRE(lu2.Det(m2).imag() == MFEM_Approx(0.0));
+
+   real_t Acyc_r[m3*m3] = { 0.0, 1.0, 0.0,
+                            0.0, 0.0, 1.0,
+                            1.0, 0.0, 0.0
+                          };
+   real_t Acyc_i[m3*m3] = { 0.0, 0.0, 0.0,
+                            0.0, 0.0, 0.0,
+                            0.0, 0.0, 0.0
+                          };
+   int ipiv_cyc[m3] = { 0, 0, 0 };
+   ComplexLUFactors lu_cyc(Acyc_r, Acyc_i, ipiv_cyc);
+   REQUIRE(lu_cyc.Factor(m3));
+   REQUIRE(lu_cyc.Det(m3).real() == MFEM_Approx(1.0));
+   REQUIRE(lu_cyc.Det(m3).imag() == MFEM_Approx(0.0));
+}
