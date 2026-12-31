@@ -73,6 +73,11 @@ Discretization improvements
   of order 2 and above on 3D elements with triangular faces, which previously
   ignored the DOF orientation transformations.
 
+- Fixed an out-of-bounds write in ParFiniteElementSpace::Build_Dof_TrueDof_Matrix
+  for parallel Nedelec spaces with multiple vector components (vdim > 1) on
+  meshes with shared triangular faces, and generalized the prolongation matrix
+  construction to all vector components and both vector orderings.
+
 - Fixed the group communicator of parallel variable-order H1 spaces with base
   order 2 and above, which used incorrect DOF indices for shared edges and
   faces. This affected, e.g., essential DOFs and boundary projections, and

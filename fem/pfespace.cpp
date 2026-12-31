@@ -1216,10 +1216,24 @@ void ParFiniteElementSpace::Build_Dof_TrueDof_Matrix() const // matrix P
       int nnz_offd = 0;
       Array<int> ldsize(ldof); ldsize = 0;
       Array<int> ltori(ldof);  ltori = 0; // Local triangle orientations
+      Array<int> partner(ldof); partner = -1; // Paired triangle face DOFs
       {
          int ngrps = pmesh->GetNGroups();
          int nedofs = fec->DofForGeometry(Geometry::SEGMENT);
          Array<int> sdofs;
+         auto mark_dofs = [&](const Array<int> &dofs, int begin, int end)
+         {
+            for (int i = begin; i < end; i++)
+            {
+               for (int vd = 0; vd < vdim; vd++)
+               {
+                  int vdof = DofToVDof(dofs[i], vd);
+                  int ind = (vdof >= 0) ? vdof : (-vdof - 1);
+                  if (ldsize[ind] == 0) { nnz_offd++; }
+                  ldsize[ind] = 1;
+               }
+            }
+         };
          for (int g = 1; g < ngrps; g++)
          {
             if (pmesh->gtopo.IAmMaster(g))
@@ -1229,12 +1243,7 @@ void ParFiniteElementSpace::Build_Dof_TrueDof_Matrix() const // matrix P
             for (int ei=0; ei<pmesh->GroupNEdges(g); ei++)
             {
                this->GetSharedEdgeDofs(g, ei, sdofs);
-               for (int i=0; i<sdofs.Size(); i++)
-               {
-                  int ind = (sdofs[i]>=0) ? sdofs[i] : (-sdofs[i]-1);
-                  if (ldsize[ind] == 0) { nnz_offd++; }
-                  ldsize[ind] = 1;
-               }
+               mark_dofs(sdofs, 0, sdofs.Size());
             }
             for (int fi=0; fi<pmesh->GroupNTriangles(g); fi++)
             {
@@ -1242,28 +1251,28 @@ void ParFiniteElementSpace::Build_Dof_TrueDof_Matrix() const // matrix P
                pmesh->GroupTriangle(g, fi, face, ori);
                pmesh->GetFaceInfos(face, &info1, &info2);
                this->GetSharedTriangleDofs(g, fi, sdofs);
-               for (int i=0; i<3*nedofs; i++)
+               mark_dofs(sdofs, 0, 3*nedofs);
+               for (int i=3*nedofs; i<sdofs.Size(); i+=2)
                {
-                  int ind = (sdofs[i]>=0) ? sdofs[i] : (-sdofs[i]-1);
-                  if (ldsize[ind] == 0) { nnz_offd++; }
-                  ldsize[ind] = 1;
-               }
-               for (int i=3*nedofs; i<sdofs.Size(); i++)
-               {
-                  if (ldsize[sdofs[i]] == 0) { nnz_offd += 2; }
-                  ldsize[sdofs[i]] = 2;
-                  ltori[sdofs[i]]  = info2 % 64;
+                  for (int vd = 0; vd < vdim; vd++)
+                  {
+                     int vdof0 = DofToVDof(sdofs[i], vd);
+                     int vdof1 = DofToVDof(sdofs[i+1], vd);
+                     int ind0 = (vdof0 >= 0) ? vdof0 : (-vdof0 - 1);
+                     int ind1 = (vdof1 >= 0) ? vdof1 : (-vdof1 - 1);
+                     if (ldsize[ind0] == 0) { nnz_offd += 2; }
+                     if (ldsize[ind1] == 0) { nnz_offd += 2; }
+                     ldsize[ind0] = ldsize[ind1] = 2;
+                     ltori[ind0] = ltori[ind1] = info2 % 64;
+                     partner[ind0] = ind1;
+                     partner[ind1] = ind0;
+                  }
                }
             }
             for (int fi=0; fi<pmesh->GroupNQuadrilaterals(g); fi++)
             {
                this->GetSharedQuadrilateralDofs(g, fi, sdofs);
-               for (int i=0; i<sdofs.Size(); i++)
-               {
-                  int ind = (sdofs[i]>=0) ? sdofs[i] : (-sdofs[i]-1);
-                  if (ldsize[ind] == 0) { nnz_offd++; }
-                  ldsize[ind] = 1;
-               }
+               mark_dofs(sdofs, 0, sdofs.Size());
             }
          }
       }
@@ -1298,27 +1307,12 @@ void ParFiniteElementSpace::Build_Dof_TrueDof_Matrix() const // matrix P
          }
          else
          {
-            if (ldsize[i] == 1)
-            {
-               cmap_j_offd[offd_col_counter].one = GetGlobalTDofNumber(i);
-               cmap_j_offd[offd_col_counter].two = offd_counter;
-               offd_counter++;
-               offd_col_counter++;
-            }
-            else
-            {
-               cmap_j_offd[offd_col_counter].one = GetGlobalTDofNumber(i);
-               cmap_j_offd[offd_col_counter].two = offd_counter;
-               offd_counter += 2;
-               offd_col_counter++;
-               i_diag[i+1] = diag_counter;
-               i_offd[i+1] = offd_counter;
-               i++;
-               cmap_j_offd[offd_col_counter].one = GetGlobalTDofNumber(i);
-               cmap_j_offd[offd_col_counter].two = offd_counter;
-               offd_counter += 2;
-               offd_col_counter++;
-            }
+            MFEM_VERIFY(ldsize[i] == 1 || ldsize[i] == 2,
+                        "invalid off-diagonal DOF classification");
+            cmap_j_offd[offd_col_counter].one = GetGlobalTDofNumber(i);
+            cmap_j_offd[offd_col_counter].two = offd_counter;
+            offd_counter += ldsize[i];
+            offd_col_counter++;
          }
          i_diag[i+1] = diag_counter;
          i_offd[i+1] = offd_counter;
@@ -1340,20 +1334,26 @@ void ParFiniteElementSpace::Build_Dof_TrueDof_Matrix() const // matrix P
 
       for (int i = 0; i < ldof; i++)
       {
-         if (i_offd[i+1] == i_offd[i] + 1)
+         if (ldsize[i] == 1)
          {
             d_offd[i_offd[i]] = 1.0;
          }
-         else if (i_offd[i+1] == i_offd[i] + 2)
+         else if (ldsize[i] == 2)
          {
-            const real_t *T =
-               ND_DofTransformation::GetFaceTransform(ltori[i]).GetData();
-            j_offd[i_offd[i] + 1] = j_offd[i_offd[i]] + 1;
-            d_offd[i_offd[i]] = T[0]; d_offd[i_offd[i] + 1] = T[2];
-            i++;
-            j_offd[i_offd[i] + 1] = j_offd[i_offd[i]];
-            j_offd[i_offd[i]] = j_offd[i_offd[i] + 1] - 1;
-            d_offd[i_offd[i]] = T[1]; d_offd[i_offd[i] + 1] = T[3];
+            int j = partner[i];
+            MFEM_VERIFY(j >= 0 && ldsize[j] == 2,
+                        "missing paired triangle face DOF");
+            if (i < j)
+            {
+               const real_t *T =
+                  ND_DofTransformation::GetFaceTransform(ltori[i]).GetData();
+               int o0 = i_offd[i], o1 = i_offd[j];
+               int c0 = j_offd[o0], c1 = j_offd[o1];
+               j_offd[o0] = c0; j_offd[o0 + 1] = c1;
+               j_offd[o1] = c0; j_offd[o1 + 1] = c1;
+               d_offd[o0] = T[0]; d_offd[o0 + 1] = T[2];
+               d_offd[o1] = T[1]; d_offd[o1 + 1] = T[3];
+            }
          }
       }
 
