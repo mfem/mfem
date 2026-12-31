@@ -140,10 +140,6 @@ void PLBound::Setup(const int nb_i, const int ncp_i,
             vals(2) =  bpv(i) +  dp*bdpv(i);
             lbound(j,i) = vals.Min()-tol; // tolerance for good measure
             ubound(j,i) = vals.Max()+tol; // tolerance for good measure
-            if (b_type == 2)
-            {
-               lbound(j,i) = std::max(lbound(j,i),0_r);
-            }
          }
       }
    }
