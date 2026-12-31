@@ -104,6 +104,34 @@ void test_pa_divergence(const char *filename, int vp, int sp)
    pa_mixed_test<VectorDivergenceIntegrator, true>(sfes, vfes, ir);
 }
 
+template<int DIM>
+void test_pa_divergence_mixed_order(const char *filename, int vp, int sp,
+                                    bool reduced)
+{
+   CAPTURE(filename, DIM, vp, sp, reduced);
+
+   Mesh mesh(filename);
+   MFEM_VERIFY(mesh.Dimension() == DIM, "Mesh dimension mismatch");
+
+   H1_FECollection vfec(vp, DIM);
+   FiniteElementSpace vfes(&mesh, &vfec, DIM);
+
+   L2_FECollection sfec(sp, DIM);
+   FiniteElementSpace sfes(&mesh, &sfec);
+
+   const auto &trial_fe = *vfes.GetTypicalFE();
+   const auto &test_fe = *sfes.GetTypicalFE();
+   const auto &Trans = *mesh.GetTypicalElementTransformation();
+   const int order = Trans.OrderGrad(&trial_fe) + test_fe.GetOrder() +
+                     Trans.OrderJ();
+   const IntegrationRule &ir = reduced
+                               ? IntRules.Get(trial_fe.GetGeomType(), 1)
+                               : IntRules.Get(trial_fe.GetGeomType(), order);
+
+   pa_mixed_test<VectorDivergenceIntegrator, false>(vfes, sfes, ir);
+   pa_mixed_test<VectorDivergenceIntegrator, true>(sfes, vfes, ir);
+}
+
 TEST_CASE("VecDivPA", "[PartialAssembly][VecDivPA][GPU]")
 {
    if (static auto done = false; !std::exchange(done, true))
@@ -147,6 +175,33 @@ TEST_CASE("VecDivPA", "[PartialAssembly][VecDivPA][GPU]")
                            "../../data/periodic-cube.mesh"
                          };
       test_pa_divergence<3>(MFEM_GENERATE_RANGES(meshs, extra), vp, sp);
+   }
+}
+
+TEST_CASE("VecDivPA mixed order", "[PartialAssembly][VecDivPA][GPU]")
+{
+   SECTION("2D")
+   {
+      test_pa_divergence_mixed_order<2>("../../data/inline-quad.mesh",
+                                        2, 0, false);
+      test_pa_divergence_mixed_order<2>("../../data/inline-quad.mesh",
+                                        2, 0, true);
+      // Control for the original shared-memory path.
+      test_pa_divergence_mixed_order<2>("../../data/inline-quad.mesh",
+                                        2, 1, false);
+      // Test the guard when the trial order is lower than the test order.
+      test_pa_divergence_mixed_order<2>("../../data/inline-quad.mesh",
+                                        1, 2, false);
+   }
+
+   SECTION("3D")
+   {
+      test_pa_divergence_mixed_order<3>("../../data/inline-hex.mesh",
+                                        3, 0, false);
+      test_pa_divergence_mixed_order<3>("../../data/inline-hex.mesh",
+                                        3, 0, true);
+      test_pa_divergence_mixed_order<3>("../../data/inline-hex.mesh",
+                                        1, 2, false);
    }
 }
 

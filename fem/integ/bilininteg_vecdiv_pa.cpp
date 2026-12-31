@@ -160,9 +160,116 @@ void VectorDivergenceIntegrator::AssemblePA(const FiniteElementSpace &trial_fes,
    PADivergenceSetup(dim, quad1D, ne, ir->GetWeights(), geom->J, coeff, pa_data);
 }
 
+// Host fallback for tensor-product rules with fewer quadrature points than
+// trial or test DOFs. pa_data contains the coefficient, quadrature weights and
+// geometry factors.
+static void PADivergenceApplyHost(const int dim, const int ne,
+                                  const int tr_d1d, const int te_d1d,
+                                  const int q1d, const DofToQuad &trial,
+                                  const DofToQuad &test, const Vector &data,
+                                  const Vector &x, Vector &y,
+                                  const bool transpose)
+{
+   MFEM_ASSERT(dim == 2 || dim == 3,
+               "Host fallback requires dimension 2 or 3!");
+   MFEM_ASSERT(trial.mode == DofToQuad::TENSOR &&
+               test.mode == DofToQuad::TENSOR,
+               "Host fallback requires tensor-product DofToQuad maps!");
+   MFEM_ASSERT(trial.ndof == tr_d1d && trial.nqpt == q1d &&
+               test.ndof == te_d1d && test.nqpt == q1d,
+               "Host fallback DofToQuad sizes must match the PA metadata!");
+
+   int nt = 1, ns = 1, nq = 1;
+   for (int d = 0; d < dim; d++)
+   {
+      nt *= tr_d1d;
+      ns *= te_d1d;
+      nq *= q1d;
+   }
+
+   const real_t *B = trial.B.HostRead();
+   const real_t *G = trial.G.HostRead();
+   const real_t *S = test.B.HostRead();
+   const real_t *Q = data.HostRead();
+   const real_t *X = x.HostRead();
+   real_t *Y = y.HostReadWrite();
+
+   for (int e = 0; e < ne; e++)
+   {
+      for (int q = 0; q < nq; q++)
+      {
+         int qi[3] = {0, 0, 0};
+         int index = q;
+         for (int d = 0; d < dim; d++)
+         {
+            qi[d] = index % q1d;
+            index /= q1d;
+         }
+
+         auto basis = [&](const real_t *values, const int n1d,
+                          int dof, const int deriv) -> real_t
+         {
+            real_t value = 1.0;
+            for (int d = 0; d < dim; d++)
+            {
+               const int i = dof % n1d;
+               dof /= n1d;
+               value *= (d == deriv ? G : values)[qi[d] + q1d * i];
+            }
+            return value;
+         };
+
+         real_t scalar = 0.0;
+         if (transpose)
+         {
+            for (int i = 0; i < ns; i++)
+            {
+               scalar += basis(S, te_d1d, i, -1) * X[i + ns * e];
+            }
+         }
+
+         for (int c = 0; c < dim; c++)
+         {
+            for (int i = 0; i < nt; i++)
+            {
+               real_t mapped_grad = 0.0;
+               for (int d = 0; d < dim; d++)
+               {
+                  mapped_grad += Q[q + nq * (d + dim * (c + dim * e))] *
+                                 basis(B, tr_d1d, i, d);
+               }
+               if (transpose)
+               {
+                  Y[i + nt * (c + dim * e)] += scalar * mapped_grad;
+               }
+               else
+               {
+                  scalar += X[i + nt * (c + dim * e)] * mapped_grad;
+               }
+            }
+         }
+
+         if (!transpose)
+         {
+            for (int i = 0; i < ns; i++)
+            {
+               Y[i + ns * e] += basis(S, te_d1d, i, -1) * scalar;
+            }
+         }
+      }
+   }
+}
+
 // PA Divergence Apply kernel
 void VectorDivergenceIntegrator::AddMultPA(const Vector &x, Vector &y) const
 {
+   if (quad1D < trial_dofs1D || quad1D < test_dofs1D)
+   {
+      PADivergenceApplyHost(dim, ne, trial_dofs1D, test_dofs1D, quad1D,
+                            *trial_maps, *test_maps, pa_data, x, y, false);
+      return;
+   }
+
    using Kernels = VectorDivergenceAddMultPA;
 
    static const auto specializations =
@@ -212,6 +319,13 @@ void VectorDivergenceIntegrator::AddMultPA(const Vector &x, Vector &y) const
 void VectorDivergenceIntegrator::AddMultTransposePA(const Vector &x,
                                                     Vector &y) const
 {
+   if (quad1D < trial_dofs1D || quad1D < test_dofs1D)
+   {
+      PADivergenceApplyHost(dim, ne, trial_dofs1D, test_dofs1D, quad1D,
+                            *trial_maps, *test_maps, pa_data, x, y, true);
+      return;
+   }
+
    using Kernels = VectorDivergenceAddMultTransposePA;
 
    static const auto specializations =

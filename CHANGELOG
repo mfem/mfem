@@ -84,6 +84,10 @@ Discretization improvements
 - Fixed the assembly of vector delta coefficients in LinearForm with high order
   Nedelec spaces.
 
+- Fixed the partial assembly path of VectorDivergenceIntegrator for mixed-order
+  spaces where the selected integration rule has fewer quadrature points than
+  the trial or test DOFs, preserving the rule and additive semantics.
+
 Meshing improvements
 --------------------
 - Improved uniform refinement of meshes containing pyramids by supporting
