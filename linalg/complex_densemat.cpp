@@ -421,6 +421,12 @@ void ComplexFactors::SetComplexData(int m)
 bool ComplexLUFactors::Factor(int m, real_t TOL)
 {
    SetComplexData(m*m);
+   // Initialize the pivots to the identity so that a failed factorization,
+   // which can stop early, does not leave uninitialized entries in ipiv.
+   for (int i = 0; i < m; i++)
+   {
+      ipiv[i] = i + ipiv_base;
+   }
 #ifdef MFEM_USE_LAPACK
    int info = 0;
    MFEM_VERIFY(data, "Matrix data not set");
