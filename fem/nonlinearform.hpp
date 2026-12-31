@@ -314,6 +314,18 @@ protected:
 
    /// Specialized version of GetGradient() for BlockVector
    void ComputeGradientBlocked(const BlockVector &bx, bool finalize = true) const;
+   /// Pass @a mask to all integrators; an empty mask means all blocks.
+   void SetIntegratorGradientBlockMask(const Array2D<int> &mask) const;
+
+   /// Reassemble only the blocks with nonzero @a mask entry.
+   void ComputeGradientBlocked(const BlockVector &bx, const Array2D<int> &mask,
+                               bool finalize = true) const;
+
+   /** @brief Mark in @a active the integrators in @a integs that contribute to
+       at least one block requested in @a mask; return their number. */
+   static int MarkActiveGradientIntegrators(
+      const Array<BlockNonlinearFormIntegrator*> &integs,
+      const Array2D<int> &mask, Array<int> &active);
 
 public:
    /// Construct an empty BlockNonlinearForm. Initialize with SetSpaces().
@@ -411,6 +423,24 @@ public:
    /// Method is only called in serial, the parallel version calls
    /// GetGradientBlocked directly.
    Operator &GetGradient(const Vector &x) const override;
+
+   /** @brief Assemble only the gradient blocks selected by @a mask.
+
+       Block (i,j) is assembled at @a x if @a mask(i,j) is nonzero. The
+       returned operator has the full block offsets and contains only the
+       requested blocks; the others are unset, i.e. they act as zero. The
+       requested blocks get the same boundary treatment as in GetGradient(x).
+
+       No work is done for a block that is not requested, and its matrix is
+       left untouched: a block obtained from an earlier call stays valid, with
+       the values of that call, until the same block is requested again or the
+       spaces change. A caller can therefore assemble a state-independent block
+       once and combine it with later ones, e.g. in its own BlockOperator.
+
+       The returned BlockOperator itself is valid only until the next gradient
+       call. All MPI ranks must use the same mask. GetGradient(x) requests all
+       blocks. */
+   virtual Operator &GetGradient(const Vector &x, const Array2D<int> &mask) const;
 
    /// Destructor.
    virtual ~BlockNonlinearForm();
