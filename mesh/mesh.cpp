@@ -28,6 +28,7 @@
 #include <sstream>
 #include <fstream>
 #include <limits>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <ctime>
@@ -14551,11 +14552,15 @@ void Mesh::GetGeometricParametersFromJacobian(const DenseMatrix &J,
       aspr(3) = std::sqrt(len2/(len1*len3));
 
       // Skewness
+      auto clamp_cos = [](real_t c)
+      {
+         return std::clamp(c, real_t(-1.0), real_t(1.0));
+      };
       Vector crosscol12, crosscol13;
       col1.cross3D(col2, crosscol12);
       col1.cross3D(col3, crosscol13);
-      skew(0) = std::acos(col1unit*col2unit);
-      skew(1) = std::acos(col1unit*col3unit);
+      skew(0) = std::acos(clamp_cos(col1unit*col2unit));
+      skew(1) = std::acos(clamp_cos(col1unit*col3unit));
       skew(2) = std::atan(len1*volume/(crosscol12*crosscol13));
 
       // Orientation
@@ -14595,7 +14600,7 @@ void Mesh::GetGeometricParametersFromJacobian(const DenseMatrix &J,
          ori(0) = (1./delta)*(rot(2,1)-rot(1,2));
          ori(1) = (1./delta)*(rot(0,2)-rot(2,0));
          ori(2) = (1./delta)*(rot(1,0)-rot(0,1));
-         ori(3) = std::acos(0.5*(rot.Trace()-1.0));
+         ori(3) = std::acos(clamp_cos(0.5*(rot.Trace()-1.0)));
       }
    }
 }
