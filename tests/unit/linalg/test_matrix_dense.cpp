@@ -1110,6 +1110,33 @@ TEST_CASE("MatrixInverse", "[DenseMatrix]")
 
 }
 
+TEST_CASE("Weight nonnegative radicand", "[DenseMatrix]")
+{
+   // Nearly collinear columns whose radicand rounds below zero in both
+   // double and single precision, including with FMA contraction.
+   DenseMatrix A(3,2);
+   A(0,0) = real_t(-0.84025131563732658);  A(1,0) = real_t(-0.4214010514818749);
+   A(2,0) = real_t(0.49027521773594041);
+   A(0,1) = real_t(-0.84025124937376816);  A(1,1) = real_t(-0.42140101869054553);
+   A(2,1) = real_t(0.49027518867482373);
+   const real_t w = A.Weight();
+   REQUIRE(std::isfinite(w));
+   REQUIRE(w >= 0.0);
+   REQUIRE(w < 1e-6);
+
+   // NaN input is not converted to zero.
+   DenseMatrix N(3,2);
+   N = 0.0;
+   N(0,0) = std::numeric_limits<real_t>::quiet_NaN();
+   REQUIRE(std::isnan(N.Weight()));
+
+   // Orthogonal unit columns have area one.
+   DenseMatrix B(3,2);
+   B(0,0) = 1.0; B(1,0) = 0.0; B(2,0) = 0.0;
+   B(0,1) = 0.0; B(1,1) = 1.0; B(2,1) = 0.0;
+   REQUIRE(B.Weight() == MFEM_Approx(1.0));
+}
+
 TEST_CASE("Exponential", "[DenseMatrix]")
 {
    // case 1
