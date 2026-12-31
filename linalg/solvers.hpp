@@ -641,7 +641,29 @@ public:
    { IterativeSolver::SetOperator(op); UpdateVectors(); }
 
    /** @brief Iterative solution of the linear system using the Conjugate
-       Gradient method. */
+       Gradient method.
+
+       The `norm` argument to IterativeSolverController::MonitorResidual() and
+       IterativeSolverController::MonitorSolution() has different meanings
+       depending on where it is invoked. The initial check `Monitor(0, nom, r,
+       x)` before the iteration loop receives the unrooted initial inner
+       product `nom = Dot(d, r)`, where `d = B r` is the initial search
+       direction and `B` is the preconditioner (`d = r` if no preconditioner
+       is set). Each iteration call `Monitor(i, betanom, r, x)`, for `i >= 1`,
+       receives the unrooted residual inner product `Dot(r, z)` with `z = B r`
+       (`Dot(r, r)` if no preconditioner is set). Dot() uses the configured
+       standard, MPI, or custom inner product; the operand order matters for a
+       non-symmetric custom inner product. The final call made on exit from
+       the iteration loop receives the square root of the last inner product,
+       which is NaN if that inner product is negative. On early returns before
+       entering the loop (a non-positive initial inner product, initial
+       convergence, controller convergence at iteration 0, or zero initial
+       search-direction curvature), the final call receives the unrooted
+       initial inner product instead. Early returns may invoke the controller
+       twice at iteration 0: the regular check followed by the final call. On
+       early returns, GetFinalNorm() returns sqrt(nom), except when the initial
+       inner product is negative, in which case it returns the unrooted
+       negative value. */
    void Mult(const Vector &b, Vector &x) const override;
 };
 
