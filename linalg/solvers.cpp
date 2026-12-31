@@ -19,6 +19,7 @@
 #include <iomanip>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <set>
 
 namespace mfem
@@ -430,6 +431,36 @@ void OperatorJacobiSmoother::Mult(const Vector &x, Vector &y) const
    // MFEM_VERIFY(Height() > 0, "The diagonal hasn't been computed.");
    MFEM_VERIFY(x.Size() == Width(), "invalid input vector");
    MFEM_VERIFY(y.Size() == Height(), "invalid output vector");
+
+   if (!iterative_mode && &x != &y && x.OwnsData() && y.OwnsData() &&
+       height > 0 && !Device::Allows(Backend::DEVICE_MASK))
+   {
+      const bool x_use_device = x.UseDevice();
+      const real_t *X = x.Read();
+      const real_t *Y_read = y.Read();
+      const uintptr_t x_begin = reinterpret_cast<uintptr_t>(X);
+      const uintptr_t y_begin = reinterpret_cast<uintptr_t>(Y_read);
+      const uintptr_t bytes =
+         static_cast<uintptr_t>(height)*sizeof(real_t);
+      const bool overlap = !(x_begin + bytes <= y_begin ||
+                             y_begin + bytes <= x_begin);
+      if (!overlap)
+      {
+         // Separate owned buffers need no residual copy or output
+         // initialization.
+         const auto DI = dinv.Read();
+         y.UseDevice(true);
+         auto Y = y.Write();
+         mfem::forall(height, [=] MFEM_HOST_DEVICE (int i)
+         {
+            // Match accumulation into +0, including signed zero.
+            Y[i] = real_t{0} + DI[i] * X[i];
+         });
+         if (!x_use_device) { x.UseDevice(false); }
+         return;
+      }
+      if (!x_use_device) { x.UseDevice(false); }
+   }
 
    if (iterative_mode)
    {
