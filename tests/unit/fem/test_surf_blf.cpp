@@ -253,7 +253,7 @@ TEST_CASE("Embedded Surface Gradient",
       delete mesh;
    }
 }
-  
+
 TEST_CASE("Embedded surface diffusion element vector",
           "[DiffusionIntegrator]")
 {
