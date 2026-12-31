@@ -170,13 +170,19 @@ void Operator::RecoverFEMSolution(const Vector &X, const Vector &b, Vector &x)
       x.SetSize(P->Height());
       P->Mult(X, x);
    }
-   else
+   else if (&x == &X)
    {
       // X and x point to the same data
 
       // If the validity flags of X's Memory were changed (e.g. if it was moved
       // to device memory) then we need to tell x about that.
       x.SyncMemory(X);
+   }
+   else
+   {
+      // X and x are distinct vector objects. Assignment handles both
+      // independent storage and alias vectors without probing a host pointer.
+      x = X;
    }
 }
 

@@ -184,3 +184,99 @@ TEST_CASE("BilinearForm print", "[SparseMatrix][BilinearForm]")
    a.Print(ss);
    REQUIRE(ss.str().length() > 0);
 }
+
+
+TEST_CASE("RecoverFEMSolution with non-aliased vector", "[BilinearForm][GPU]")
+{
+   Mesh mesh = Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL);
+   H1_FECollection fec(1, mesh.Dimension());
+   FiniteElementSpace fes(&mesh, &fec);
+
+   Vector X(fes.GetVSize()), b(fes.GetVSize());
+   for (int i = 0; i < X.Size(); i++) { X(i) = 0.25 * (i % 7) - 0.5; }
+   X.UseDevice(true);
+   X.ReadWrite();
+   b = 0.0;
+
+   SECTION("BilinearForm")
+   {
+      const AssemblyLevel al = GENERATE(AssemblyLevel::LEGACYFULL,
+                                        AssemblyLevel::PARTIAL);
+      CAPTURE(al);
+      BilinearForm a(&fes);
+      a.AddDomainIntegrator(new MassIntegrator);
+      a.SetAssemblyLevel(al);
+      a.Assemble();
+      a.Finalize();
+
+      GridFunction x(&fes);
+      x = 0.0;
+      a.RecoverFEMSolution(X, b, x);
+      GridFunction diff(x);
+      diff -= X;
+      REQUIRE(diff.Normlinf() == MFEM_Approx(0.0));
+   }
+
+   SECTION("Operator")
+   {
+      BilinearForm a(&fes);
+      a.AddDomainIntegrator(new MassIntegrator);
+      a.Assemble();
+      a.Finalize();
+
+      Operator &op = a.SpMat();
+      Vector x(fes.GetVSize());
+      x = 0.0;
+      op.RecoverFEMSolution(X, b, x);
+      Vector diff(x);
+      diff -= X;
+      REQUIRE(diff.Normlinf() == MFEM_Approx(0.0));
+   }
+}
+
+TEST_CASE("RecoverFEMSolution with aliased vector", "[BilinearForm][GPU]")
+{
+   Mesh mesh = Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL);
+   H1_FECollection fec(1, mesh.Dimension());
+   FiniteElementSpace fes(&mesh, &fec);
+
+   Vector x(fes.GetVSize()), b(fes.GetVSize()), X;
+   x.UseDevice(true);
+   X.MakeRef(x, 0, x.Size());
+   const bool same_object = GENERATE(false, true);
+   CAPTURE(same_object);
+   Vector &solution = same_object ? x : X;
+   for (int i = 0; i < x.Size(); i++) { solution(i) = 0.25 * (i % 7) - 0.5; }
+   const Vector expected(solution);
+   solution.ReadWrite();
+   b = 0.0;
+
+   SECTION("BilinearForm")
+   {
+      const AssemblyLevel al = GENERATE(AssemblyLevel::LEGACYFULL,
+                                        AssemblyLevel::PARTIAL);
+      CAPTURE(al);
+      BilinearForm a(&fes);
+      a.AddDomainIntegrator(new MassIntegrator);
+      a.SetAssemblyLevel(al);
+      a.Assemble();
+      a.Finalize();
+
+      a.RecoverFEMSolution(solution, b, x);
+   }
+
+   SECTION("Operator")
+   {
+      BilinearForm a(&fes);
+      a.AddDomainIntegrator(new MassIntegrator);
+      a.Assemble();
+      a.Finalize();
+
+      Operator &op = a.SpMat();
+      op.RecoverFEMSolution(solution, b, x);
+   }
+
+   Vector diff(x);
+   diff -= expected;
+   REQUIRE(diff.Normlinf() == MFEM_Approx(0.0));
+}
