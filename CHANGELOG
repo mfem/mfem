@@ -78,6 +78,9 @@ Discretization improvements
   faces. This affected, e.g., essential DOFs and boundary projections, and
   could write out of bounds after lowering element orders.
 
+- Fixed the partial assembly of GradientInterpolator and IdentityInterpolator
+  for Nedelec spaces with non-default closed or open basis points.
+
 - Added class VectorQuadratureSpace that represents a vector (multi-component)
   version of the scalar (single-component) class QuadratureSpaceBase.
 

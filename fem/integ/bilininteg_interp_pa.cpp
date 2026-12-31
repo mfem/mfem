@@ -22,6 +22,60 @@ namespace mfem
 namespace
 {
 
+// Extract the one-dimensional interpolation points used by a tensor-product
+// Nedelec element. The points are stored in the element's node rule, rather
+// than reconstructed from a particular quadrature family, so custom closed
+// and open basis types are handled correctly.
+static void GetNDEvaluationRules(const VectorTensorFiniteElement &test_el,
+                                 IntegrationRule &closed_ir,
+                                 IntegrationRule &open_ir)
+{
+   MFEM_VERIFY(test_el.GetDerivType() == FiniteElement::CURL,
+               "Only H(curl) tensor elements are supported.");
+
+   const int dim = test_el.GetDim();
+   const int order = test_el.GetOrder();
+   const int c_dofs1D = order + 1;
+   const int o_dofs1D = order;
+   const int dofs_per_component = test_el.GetDof() / dim;
+   const Array<int> &dof_map = test_el.GetDofMap();
+   const IntegrationRule &nodes = test_el.GetNodes();
+
+   MFEM_VERIFY(dim == 2 || dim == 3, "Bad dimension.");
+   MFEM_VERIFY(dof_map.Size() >= dofs_per_component &&
+               nodes.GetNPoints() == test_el.GetDof(),
+               "Invalid tensor element data.");
+
+   closed_ir.SetSize(c_dofs1D);
+   open_ir.SetSize(o_dofs1D);
+
+   // The first component is open in x and closed in the remaining
+   // directions. Its lexicographic part of the dof map therefore contains
+   // both one-dimensional point sets.
+   for (int i = 0; i < o_dofs1D; ++i)
+   {
+      const int id = UnsignIndex(dof_map[i]);
+      open_ir.IntPoint(i).x = nodes.IntPoint(id).x;
+   }
+   for (int i = 0; i < c_dofs1D; ++i)
+   {
+      const int id = UnsignIndex(dof_map[i * o_dofs1D]);
+      closed_ir.IntPoint(i).x = nodes.IntPoint(id).y;
+   }
+
+   if (dim == 3)
+   {
+      for (int i = 0; i < c_dofs1D; ++i)
+      {
+         const int id = UnsignIndex(
+                           dof_map[i * c_dofs1D * o_dofs1D]);
+         MFEM_VERIFY(std::abs(nodes.IntPoint(id).z -
+                              closed_ir.IntPoint(i).x) < 1e-12,
+                     "Inconsistent tensor element nodes.");
+      }
+   }
+}
+
 void PAHcurlApplyCurl2D(const int c_dofs1D,
                         const int o_dofs1D,
                         const int NE,
@@ -1263,17 +1317,24 @@ void GradientInterpolator::AssemblePA(const FiniteElementSpace &trial_fes,
 
    const int order = trial_el->GetOrder();
    dofquad_fe = new H1_SegmentElement(order, trial_el->GetBasisType());
-   mfem::QuadratureFunctions1D qf1d;
    mfem::IntegrationRule closed_ir;
-   closed_ir.SetSize(order + 1);
-   qf1d.GaussLobatto(order + 1, &closed_ir);
    mfem::IntegrationRule open_ir;
-   open_ir.SetSize(order);
-   qf1d.GaussLegendre(order, &open_ir);
+   GetNDEvaluationRules(*test_el, closed_ir, open_ir);
 
    maps_O_C = &dofquad_fe->GetDofToQuad(open_ir, DofToQuad::TENSOR);
    o_dofs1D = maps_O_C->nqpt;
-   if (trial_el->GetBasisType() == BasisType::GaussLobatto)
+   const real_t *trial_points =
+      poly1d.ClosedPoints(order, trial_el->GetBasisType());
+   bool same_closed_nodes = true;
+   for (int i = 0; i <= order; ++i)
+   {
+      if (std::abs(trial_points[i] - closed_ir.IntPoint(i).x) > 1e-12)
+      {
+         same_closed_nodes = false;
+         break;
+      }
+   }
+   if (same_closed_nodes)
    {
       B_id = true;
       c_dofs1D = maps_O_C->ndof;
@@ -2033,14 +2094,10 @@ void IdentityInterpolator::AssemblePA(const FiniteElementSpace &trial_fes,
    ne = trial_fes.GetNE();
 
    const int order = trial_el->GetOrder();
-   dofquad_fe.reset(new H1_SegmentElement(order));
-   mfem::QuadratureFunctions1D qf1d;
+   dofquad_fe.reset(new H1_SegmentElement(order, trial_el->GetBasisType()));
    mfem::IntegrationRule closed_ir;
-   closed_ir.SetSize(order + 1);
-   qf1d.GaussLobatto(order + 1, &closed_ir);
    mfem::IntegrationRule open_ir;
-   open_ir.SetSize(order);
-   qf1d.GaussLegendre(order, &open_ir);
+   GetNDEvaluationRules(*test_el, closed_ir, open_ir);
 
    maps_C_C = &dofquad_fe->GetDofToQuad(closed_ir, DofToQuad::TENSOR);
    maps_O_C = &dofquad_fe->GetDofToQuad(open_ir, DofToQuad::TENSOR);
