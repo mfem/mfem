@@ -1054,3 +1054,182 @@ TEST_CASE("DenseTensor slice copy and move assign equivalency",
       }
    }
 }
+
+TEST_CASE("SchurLUFactors", "[DenseMatrix]")
+{
+   const real_t tol = 1e-11;
+   const int n = 9, r = 3;
+   auto m = GENERATE(0, 1, 4, 8, 9);
+   auto zero_diag = GENERATE(false, true);
+   CAPTURE(m, zero_diag);
+
+   // Random matrix made invertible block-wise by a diagonal shift
+   DenseMatrix A(n);
+   srand(12345);
+   for (int j = 0; j < n; j++)
+   {
+      for (int i = 0; i < n; i++)
+      {
+         A(i,j) = rand()/(real_t)RAND_MAX - 0.5 + (i == j ? 4.0 : 0.0);
+      }
+   }
+   if (zero_diag)
+   {
+      // Zeros on the diagonal of both blocks force row swaps. The largest
+      // entry of column 0 lies in the second block, so it must not be chosen
+      // as a pivot while eliminating the first block.
+      if (m != 1) { A(0,0) = 0.0; } // with m == 1, A11 would be singular
+      if (m < n) { A(n-1,0) = 10.0; }
+      if (m > 0 && m < n - 1) { A(m,m) = 0.0; }
+   }
+
+   DenseMatrix B(n, r);
+   for (int j = 0; j < r; j++)
+   {
+      for (int i = 0; i < n; i++) { B(i,j) = sin(1.0 + i + 3.0*j); }
+   }
+
+   DenseMatrix LU(A);
+   Array<int> ipiv(n);
+   SchurLUFactors lu(LU.Data(), ipiv.GetData(), m, n);
+   REQUIRE(lu.Factor());
+   REQUIRE(lu.SchurSize() == n - m);
+
+   // Blocks of A and B (rows/columns [r0,r1) x [c0,c1))
+   auto block = [](const DenseMatrix &M, int r0, int r1, int c0, int c1)
+   {
+      DenseMatrix Mb(r1 - r0, c1 - c0);
+      for (int j = c0; j < c1; j++)
+      {
+         for (int i = r0; i < r1; i++) { Mb(i-r0, j-c0) = M(i,j); }
+      }
+      return Mb;
+   };
+   const DenseMatrix A11 = block(A, 0, m, 0, m), A12 = block(A, 0, m, m, n);
+   const DenseMatrix A21 = block(A, m, n, 0, m), A22 = block(A, m, n, m, n);
+   const DenseMatrix B1 = block(B, 0, m, 0, r), B2 = block(B, m, n, 0, r);
+
+   // Reference Schur complement S = A22 - A21 A11^{-1} A12, and
+   // Y2 = B2 - A21 A11^{-1} B1
+   DenseMatrix S(A22), Y2(B2);
+   if (m > 0 && m < n) // BLAS rejects the zero-size products otherwise
+   {
+      DenseMatrixInverse A11_inv(A11);
+      DenseMatrix A11_inv_A12(m, n - m), A11_inv_B1(m, r);
+      A11_inv.Mult(A12, A11_inv_A12);
+      A11_inv.Mult(B1, A11_inv_B1);
+      AddMult_a(-1.0, A21, A11_inv_A12, S);
+      AddMult_a(-1.0, A21, A11_inv_B1, Y2);
+   }
+
+   SECTION("Solve")
+   {
+      DenseMatrix X(B);
+      lu.Solve(r, X.Data());
+      DenseMatrix AX(n, r);
+      Mult(A, X, AX);
+      AX -= B;
+      REQUIRE(AX.MaxMaxNorm() < tol);
+   }
+
+   SECTION("EliminateFirstBlock")
+   {
+      DenseMatrix X(B);
+      lu.EliminateFirstBlock(r, X.Data());
+      DenseMatrix X2 = block(X, m, n, 0, r);
+      X2 -= Y2;
+      REQUIRE((n == m || X2.MaxMaxNorm() < tol));
+   }
+
+   SECTION("SolveSchur")
+   {
+      if (m < n)
+      {
+         DenseMatrix X2(B2), SX2(n - m, r);
+         lu.SolveSchur(r, X2.Data());
+         Mult(S, X2, SX2);
+         SX2 -= B2;
+         REQUIRE(SX2.MaxMaxNorm() < tol);
+      }
+   }
+
+   SECTION("MultSchur")
+   {
+      if (m < n)
+      {
+         // S X2 against the reference S, and S (S^{-1} X2) = X2
+         DenseMatrix X2(B2), SB2(n - m, r);
+         lu.MultSchur(r, X2.Data());
+         Mult(S, B2, SB2);
+         SB2 -= X2;
+         REQUIRE(SB2.MaxMaxNorm() < tol*std::max(real_t(1), S.MaxMaxNorm()));
+         X2 = B2;
+         lu.SolveSchur(r, X2.Data());
+         lu.MultSchur(r, X2.Data());
+         X2 -= B2;
+         REQUIRE(X2.MaxMaxNorm() < tol);
+      }
+   }
+
+   SECTION("Eliminate + SolveSchur + BackSubstitute = Solve")
+   {
+      DenseMatrix X(B), Xref(B);
+      lu.EliminateFirstBlock(r, X.Data());
+      for (int j = 0; j < r; j++) { lu.SolveSchur(1, X.Data() + j*n + m); }
+      lu.BackSubstituteFirstBlock(r, X.Data());
+      lu.Solve(r, Xref.Data());
+      X -= Xref;
+      REQUIRE(X.MaxMaxNorm() < tol);
+   }
+}
+
+TEST_CASE("SchurLUFactors singular block", "[DenseMatrix]")
+{
+   // A is invertible, but its leading 1x1 block is zero: the block
+   // factorization must report failure.
+   real_t AData[4] = { 0.0, 1.0, 1.0, 0.0 };
+   int ipiv[2];
+   SchurLUFactors lu(AData, ipiv, 1, 2);
+   REQUIRE_FALSE(lu.Factor());
+}
+
+TEST_CASE("DenseMatrixBatch", "[DenseMatrix]")
+{
+   Array<int> heights({2, 0, 3, 1}), widths({3, 4, 3, 1});
+   DenseMatrixBatch batch;
+   batch.SetSizes(heights, widths);
+   REQUIRE(batch.Size() == 4);
+   REQUIRE(batch.TotalSize() == 2*3 + 0 + 3*3 + 1);
+
+   int offset = 0;
+   for (int k = 0; k < batch.Size(); k++)
+   {
+      REQUIRE(batch[k].Height() == heights[k]);
+      REQUIRE(batch[k].Width() == widths[k]);
+      // Matrices are contiguous and in order
+      if (heights[k]*widths[k] > 0)
+      {
+         REQUIRE(batch[k].Data() == batch[0].Data() + offset);
+      }
+      offset += heights[k]*widths[k];
+      batch[k] = (real_t)(k + 1);
+   }
+   // Writing one matrix does not touch the others
+   for (int k = 0; k < batch.Size(); k++)
+   {
+      for (int j = 0; j < widths[k]; j++)
+      {
+         for (int i = 0; i < heights[k]; i++)
+         {
+            REQUIRE(batch[k](i,j) == (real_t)(k + 1));
+         }
+      }
+   }
+
+   Array<int> sizes({2, 5});
+   batch.SetSizes(sizes);
+   REQUIRE(batch.Size() == 2);
+   REQUIRE(batch[1].Height() == 5);
+   REQUIRE(batch[1].Width() == 5);
+   REQUIRE(batch.TotalSize() == 4 + 25);
+}

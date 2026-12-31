@@ -53,9 +53,8 @@ void Hybridization::EnableDeviceExecution()
 
 void Hybridization::ConstructC()
 {
-   const int NE = fes.GetNE();
-   int num_hat_dofs = hat_offsets[NE];
-   Array<int> vdofs, c_vdofs;
+   const int num_hat_dofs = hat_offsets.Last();
+   Array<int> vdofs, vdofs2, c_vdofs;
 
 #if defined(MFEM_USE_DOUBLE)
    constexpr real_t mtol = 1e-12;
@@ -115,19 +114,15 @@ void Hybridization::ConstructC()
          FTr = mesh->GetInteriorFaceTransformations(i);
          if (!FTr) { continue; }
 
-         int o1 = hat_offsets[FTr->Elem1No];
-         int s1 = hat_offsets[FTr->Elem1No+1] - o1;
-         int o2 = hat_offsets[FTr->Elem2No];
-         int s2 = hat_offsets[FTr->Elem2No+1] - o2;
-         vdofs.SetSize(s1 + s2);
-         for (int j = 0; j < s1; j++)
+         // No constraints between elements of the same block
+         if (!ElementBlocks() &&
+             el_to_block[FTr->Elem1No] == el_to_block[FTr->Elem2No])
          {
-            vdofs[j] = o1 + j;
+            continue;
          }
-         for (int j = 0; j < s2; j++)
-         {
-            vdofs[s1+j] = o2 + j;
-         }
+         GetElementHatDofs(FTr->Elem1No, vdofs);
+         GetElementHatDofs(FTr->Elem2No, vdofs2);
+         vdofs.Append(vdofs2);
          c_fes.GetFaceVDofs(i, c_vdofs);
          c_bfi->AssembleFaceMatrix(*c_fes.GetFaceElement(i),
                                    *fes.GetFE(FTr->Elem1No),
@@ -172,14 +167,7 @@ void Hybridization::ConstructC()
             FTr = mesh->GetBdrFaceTransformations(i);
             if (!FTr) { continue; }
 
-            int o1 = hat_offsets[FTr->Elem1No];
-            int s1 = hat_offsets[FTr->Elem1No+1] - o1;
-
-            vdofs.SetSize(s1);
-            for (int j = 0; j < s1; j++)
-            {
-               vdofs[j] = o1 + j;
-            }
+            GetElementHatDofs(FTr->Elem1No, vdofs);
             int iface = mesh->GetBdrElementFaceIndex(i);
             c_fes.GetFaceVDofs(iface, c_vdofs);
             face_el = c_fes.GetFaceElement(iface);
@@ -230,13 +218,7 @@ void Hybridization::ConstructC()
                   c_vdofs[j] += c_vsize;
                }
             }
-            int o1 = hat_offsets[FTr->Elem1No];
-            int s1 = hat_offsets[FTr->Elem1No+1] - o1;
-            vdofs.SetSize(s1);
-            for (int j = 0; j < s1; j++)
-            {
-               vdofs[j] = o1 + j;
-            }
+            GetElementHatDofs(FTr->Elem1No, vdofs);
             fe = fes.GetFE(FTr->Elem1No);
             c_bfi->AssembleFaceMatrix(*face_fe, *fe, *fe, *FTr, elmat);
             // zero-out small elements in elmat
@@ -289,24 +271,19 @@ void Hybridization::Init(const Array<int> &ess_tdof_list)
 {
    if (Ct) { return; }
 
+   ess_tdof_list.Copy(ess_tdofs);
+
    if (ext)
    {
       ext->Init(ess_tdof_list);
       return;
    }
 
-   // count the number of dofs in the discontinuous version of fes:
+   // Define the broken ("hat") space and the element-to-hat map
+   InitHatSpace();
+   const int num_hat_dofs = hat_offsets.Last();
    const int NE = fes.GetNE();
-   Array<int> vdofs;
-   int num_hat_dofs = 0;
-   hat_offsets.SetSize(NE+1);
-   hat_offsets[0] = 0;
-   for (int i = 0; i < NE; i++)
-   {
-      fes.GetElementVDofs(i, vdofs);
-      num_hat_dofs += vdofs.Size();
-      hat_offsets[i+1] = num_hat_dofs;
-   }
+   Array<int> vdofs, hat_dofs;
 
    // Assemble the constraint matrix C
    ConstructC();
@@ -382,9 +359,11 @@ void Hybridization::Init(const Array<int> &ess_tdof_list)
    {
       fes.GetElementVDofs(i, vdofs);
       FiniteElementSpace::AdjustVDofs(vdofs);
+      GetElementHatDofs(i, hat_dofs);
+      FiniteElementSpace::AdjustVDofs(hat_dofs);
       for (int j = 0; j < vdofs.Size(); j++)
       {
-         hat_dofs_marker[hat_offsets[i]+j] = ! free_vdofs_marker[vdofs[j]];
+         hat_dofs_marker[hat_dofs[j]] = ! free_vdofs_marker[vdofs[j]];
       }
    }
 #ifndef MFEM_DEBUG
@@ -405,46 +384,7 @@ void Hybridization::Init(const Array<int> &ess_tdof_list)
       }
    }
 
-   // Define Af_offsets and Af_f_offsets
-   Af_offsets.SetSize(NE+1);
-   Af_offsets[0] = 0;
-   Af_f_offsets.SetSize(NE+1);
-   Af_f_offsets[0] = 0;
-   // #define MFEM_DEBUG_HERE // uncomment to enable printing of hat dofs stats
-#ifdef MFEM_DEBUG_HERE
-   int b_size = 0;
-#endif
-   for (int i = 0; i < NE; i++)
-   {
-      int f_size = 0; // count the "free" hat_dofs in element i
-      for (int j = hat_offsets[i]; j < hat_offsets[i+1]; j++)
-      {
-         if (hat_dofs_marker[j] != 1) { f_size++; }
-#ifdef MFEM_DEBUG_HERE
-         if (hat_dofs_marker[j] == -1) { b_size++; }
-#endif
-      }
-      Af_offsets[i+1] = Af_offsets[i] + f_size*f_size;
-      Af_f_offsets[i+1] = Af_f_offsets[i] + f_size;
-   }
-
-#ifdef MFEM_DEBUG_HERE
-#ifndef MFEM_USE_MPI
-   int myid = 0;
-#else
-   int myid = pmesh ? pmesh->GetMyRank() : 0;
-#endif
-   int i_size = Af_f_offsets[NE] - b_size;
-   int e_size = num_hat_dofs - (i_size + b_size);
-   mfem::out << "\nHybridization::Init:"
-             << " [" << myid << "] hat dofs - \"internal\": " << i_size
-             << ", \"boundary\": " << b_size
-             << ", \"essential\": " << e_size << '\n' << std::endl;
-#undef MFEM_DEBUG_HERE
-#endif
-
-   Af_data.SetSize(Af_offsets[NE]);
-   Af_ipiv.SetSize(Af_f_offsets[NE]);
+   InitBlockData();
 
 #ifdef MFEM_DEBUG
    // check that Ref = 0
@@ -456,9 +396,11 @@ void Hybridization::Init(const Array<int> &ess_tdof_list)
    {
       fes.GetElementVDofs(i, vdofs);
       FiniteElementSpace::AdjustVDofs(vdofs);
+      GetElementHatDofs(i, hat_dofs);
+      FiniteElementSpace::AdjustVDofs(hat_dofs);
       for (int j = 0; j < vdofs.Size(); j++)
       {
-         if (hat_dofs_marker[hat_offsets[i]+j] == 1) // "essential" hat dof
+         if (hat_dofs_marker[hat_dofs[j]] == 1) // "essential" hat dof
          {
             vdof_marker[vdofs[j]] = 1;
          }
@@ -482,40 +424,204 @@ void Hybridization::Init(const Array<int> &ess_tdof_list)
 #endif
 }
 
-void Hybridization::GetIBDofs(
-   int el, Array<int> &i_dofs, Array<int> &b_dofs) const
+void Hybridization::SetBlocks(const Array<int> &elem_to_block)
 {
-   // returns local indices in i_dofs and b_dofs
-   int h_start, h_end;
+   MFEM_VERIFY(!ext, "SetBlocks() is not supported with device execution");
+   MFEM_VERIFY(elem_to_block.Size() == fes.GetNE(),
+               "SetBlocks(): one block index per element is required");
+   elem_to_block.Copy(el_to_block);
 
-   h_start = hat_offsets[el];
-   h_end = hat_offsets[el+1];
-   i_dofs.Reserve(h_end-h_start);
-   i_dofs.SetSize(0);
-   b_dofs.Reserve(h_end-h_start);
-   b_dofs.SetSize(0);
-   for (int i = h_start; i < h_end; i++)
+   if (Ct)
    {
-      int mark = hat_dofs_marker[i];
-      if (mark == 0) { i_dofs.Append(i-h_start); }
-      else if (mark == -1) { b_dofs.Append(i-h_start); }
+      // Initialize again with the new blocks
+      Ct.reset();
+      H.reset();
+#ifdef MFEM_USE_MPI
+      pC.reset();
+      P_pc.reset();
+      pH.Clear();
+#endif
+      blocks.clear();
+      Af.Clear();
+      Array<int> ess;
+      ess_tdofs.Copy(ess);
+      Init(ess);
    }
 }
 
-void Hybridization::GetBDofs(int el, int &num_idofs, Array<int> &b_dofs) const
+void Hybridization::InitHatSpace()
 {
-   // returns global indices in b_dofs
-   const int h_start = hat_offsets[el];
-   const int h_end = hat_offsets[el+1];
-   b_dofs.Reserve(h_end-h_start);
-   b_dofs.SetSize(0);
-   num_idofs = 0;
-   for (int i = h_start; i < h_end; i++)
+   const int NE = fes.GetNE();
+   Array<int> vdofs;
+
+   // Element-to-hat map storage
+   el_hat_offsets.SetSize(NE+1);
+   el_hat_offsets[0] = 0;
+   for (int el = 0; el < NE; el++)
    {
-      int mark = hat_dofs_marker[i];
-      if (mark == 0) { num_idofs++; }
-      else if (mark == -1) { b_dofs.Append(i); }
+      fes.GetElementVDofs(el, vdofs);
+      el_hat_offsets[el+1] = el_hat_offsets[el] + vdofs.Size();
    }
+   el_hat.SetSize(el_hat_offsets[NE]);
+
+   if (ElementBlocks())
+   {
+      // One block per element; the hat basis is the element basis.
+      hat_offsets = el_hat_offsets;
+      for (int k = 0; k < el_hat.Size(); k++) { el_hat[k] = k; }
+      hat_vdofs.DeleteAll();
+      return;
+   }
+
+   // General blocks: the hat dofs of a block are the distinct vdofs of its
+   // elements, in the order of first appearance, with the global orientation.
+   int num_blocks = 0;
+   for (int el = 0; el < NE; el++)
+   {
+      MFEM_VERIFY(el_to_block[el] >= 0, "invalid block index");
+      num_blocks = std::max(num_blocks, el_to_block[el] + 1);
+   }
+   Table block_to_el;
+   Transpose(el_to_block, block_to_el, num_blocks);
+
+   // Within a block, continuity is imposed by sharing vdofs. That does not
+   // hold across a nonconforming face, where the hanging dofs depend on the
+   // coarse side through the conforming prolongation, so such faces must lie
+   // between blocks, where C imposes the continuity.
+   Mesh &mesh = *fes.GetMesh();
+   if (mesh.Nonconforming())
+   {
+      for (int f = 0; f < mesh.GetNumFaces(); f++)
+      {
+         const Mesh::FaceInformation info = mesh.GetFaceInformation(f);
+         if (!info.IsInterior() || info.IsConforming() || !info.IsLocal())
+         {
+            continue;
+         }
+         const int e1 = info.element[0].index, e2 = info.element[1].index;
+         MFEM_VERIFY(e1 < 0 || e2 < 0 || e1 >= NE || e2 >= NE ||
+                     el_to_block[e1] != el_to_block[e2],
+                     "SetBlocks(): elements " << e1 << " and " << e2
+                     << " share a nonconforming face but are in the same "
+                     "block " << el_to_block[e1] << "; nonconforming faces "
+                     "must lie between blocks");
+      }
+   }
+
+   Array<int> vdof_to_hat(fes.GetVSize()), vdof_stamp(fes.GetVSize());
+   vdof_stamp = -1;
+   hat_offsets.SetSize(num_blocks+1);
+   hat_offsets[0] = 0;
+   hat_vdofs.SetSize(0);
+   for (int b = 0; b < num_blocks; b++)
+   {
+      MFEM_VERIFY(block_to_el.RowSize(b) > 0, "empty block " << b);
+      int n = 0;
+      const int *els = block_to_el.GetRow(b);
+      for (int k = 0; k < block_to_el.RowSize(b); k++)
+      {
+         const int el = els[k];
+         fes.GetElementVDofs(el, vdofs);
+         for (int j = 0; j < vdofs.Size(); j++)
+         {
+            const int v = vdofs[j];
+            const int av = (v >= 0) ? v : -1-v;
+            if (vdof_stamp[av] != b)
+            {
+               vdof_stamp[av] = b;
+               vdof_to_hat[av] = hat_offsets[b] + n++;
+               hat_vdofs.Append(av);
+            }
+            const int h = vdof_to_hat[av];
+            el_hat[el_hat_offsets[el] + j] = (v >= 0) ? h : -1-h;
+         }
+      }
+      hat_offsets[b+1] = hat_offsets[b] + n;
+   }
+}
+
+void Hybridization::GetElementHatDofs(int el, Array<int> &hat_dofs) const
+{
+   const int start = el_hat_offsets[el];
+   const int n = el_hat_offsets[el+1] - start;
+   hat_dofs.SetSize(n);
+   for (int j = 0; j < n; j++) { hat_dofs[j] = el_hat[start + j]; }
+}
+
+void Hybridization::GetBlockVDofs(int b, Array<int> &vdofs) const
+{
+   MFEM_VERIFY(!ElementBlocks(), "GetBlockVDofs(): general blocks only");
+   const int start = hat_offsets[b];
+   vdofs.SetSize(hat_offsets[b+1] - start);
+   for (int i = 0; i < vdofs.Size(); i++) { vdofs[i] = hat_vdofs[start + i]; }
+}
+
+void Hybridization::InitBlockData()
+{
+   const int num_blocks = GetNumBlocks();
+   blocks.clear();
+   blocks.resize(num_blocks);
+
+   // Order the free dofs of each block as [internal; boundary].
+   Array<int> f_sizes(num_blocks);
+   for (int b = 0; b < num_blocks; b++)
+   {
+      BlockData &bd = blocks[b];
+      const int h_start = hat_offsets[b];
+      const int h_size = hat_offsets[b+1] - h_start;
+      bd.f_dofs.Reserve(h_size);
+      for (int j = 0; j < h_size; j++)
+      {
+         if (hat_dofs_marker[h_start + j] == 0) { bd.f_dofs.Append(j); }
+      }
+      bd.num_internal = bd.f_dofs.Size();
+      for (int j = 0; j < h_size; j++)
+      {
+         if (hat_dofs_marker[h_start + j] == -1) { bd.f_dofs.Append(j); }
+      }
+      f_sizes[b] = bd.f_dofs.Size();
+   }
+
+   // With one block per element, the free blocks are stored as dense matrices
+   if (ElementBlocks()) { Af.SetSizes(f_sizes); }
+   else { Af.Clear(); }
+}
+
+void Hybridization::AddElementMatrix(int el, const DenseMatrix &A, bool add)
+{
+   if (ElementBlocks())
+   {
+      DenseMatrix &A_f = Af[el];
+      const Array<int> &f = blocks[el].f_dofs;
+      for (int j = 0; j < f.Size(); j++)
+      {
+         for (int i = 0; i < f.Size(); i++)
+         {
+            if (add) { A_f(i,j) += A(f[i],f[j]); }
+            else     { A_f(i,j)  = A(f[i],f[j]); }
+         }
+      }
+      return;
+   }
+
+   // General blocks: add to the block matrix, in block-local numbering
+   const int b = el_to_block[el];
+   BlockData &bd = blocks[b];
+   MFEM_VERIFY(!bd.A_op, "block " << b << " has an operator set with "
+               "SetBlockOperator()");
+   const int h_start = hat_offsets[b];
+   if (!bd.A_sum)
+   {
+      bd.A_sum.reset(new SparseMatrix(hat_offsets[b+1] - h_start));
+   }
+   Array<int> loc;
+   GetElementHatDofs(el, loc);
+   for (int j = 0; j < loc.Size(); j++)
+   {
+      loc[j] = (loc[j] >= 0) ? loc[j] - h_start : -1-((-1-loc[j]) - h_start);
+   }
+   const int skip_zeros = 0;
+   bd.A_sum->AddSubMatrix(loc, loc, A, skip_zeros);
 }
 
 void Hybridization::AssembleMatrix(int el, const DenseMatrix &A)
@@ -525,43 +631,63 @@ void Hybridization::AssembleMatrix(int el, const DenseMatrix &A)
       ext->AssembleMatrix(el, A);
       return;
    }
+   AddElementMatrix(el, A, false);
+}
 
-   Array<int> i_dofs, b_dofs;
+void Hybridization::AssembleBlockMatrix(int b, const Array<int> &vdofs,
+                                        const SparseMatrix &A)
+{
+   MFEM_VERIFY(!ElementBlocks(), "AssembleBlockMatrix(): general blocks only");
+   BlockData &bd = blocks[b];
+   MFEM_VERIFY(!bd.A_op, "block " << b << " has an operator set with "
+               "SetBlockOperator()");
+   MFEM_VERIFY(vdofs.Size() == A.Height() && vdofs.Size() == A.Width(),
+               "AssembleBlockMatrix(): invalid sizes");
+   const int h_start = hat_offsets[b];
+   const int h_size = hat_offsets[b+1] - h_start;
+   if (!bd.A_sum) { bd.A_sum.reset(new SparseMatrix(h_size)); }
 
-   GetIBDofs(el, i_dofs, b_dofs);
-
-   DenseMatrix A_ii(&Af_data[Af_offsets[el]], i_dofs.Size(), i_dofs.Size());
-   DenseMatrix A_ib(A_ii.Data() + i_dofs.Size()*i_dofs.Size(),
-                    i_dofs.Size(), b_dofs.Size());
-   DenseMatrix A_bi(A_ib.Data() + i_dofs.Size()*b_dofs.Size(),
-                    b_dofs.Size(), i_dofs.Size());
-   DenseMatrix A_bb(A_bi.Data() + b_dofs.Size()*i_dofs.Size(),
-                    b_dofs.Size(), b_dofs.Size());
-
-   for (int j = 0; j < i_dofs.Size(); j++)
+   // Map the given numbering to the block-local one, with signs
+   Array<int> vdof_to_loc(fes.GetVSize());
+   vdof_to_loc = -1;
+   for (int i = 0; i < h_size; i++) { vdof_to_loc[hat_vdofs[h_start + i]] = i; }
+   Array<int> loc(vdofs.Size());
+   for (int k = 0; k < vdofs.Size(); k++)
    {
-      int j_dof = i_dofs[j];
-      for (int i = 0; i < i_dofs.Size(); i++)
+      const int v = vdofs[k];
+      const int av = (v >= 0) ? v : -1-v;
+      const int l = vdof_to_loc[av];
+      MFEM_VERIFY(l >= 0, "vdof " << av << " is not in block " << b);
+      loc[k] = (v >= 0) ? l : -1-l;
+   }
+   Array<int> cols;
+   Vector row;
+   for (int k = 0; k < A.Height(); k++)
+   {
+      A.GetRow(k, cols, row);
+      const int i = loc[k];
+      const int ai = (i >= 0) ? i : -1-i;
+      for (int c = 0; c < cols.Size(); c++)
       {
-         A_ii(i,j) = A(i_dofs[i],j_dof);
-      }
-      for (int i = 0; i < b_dofs.Size(); i++)
-      {
-         A_bi(i,j) = A(b_dofs[i],j_dof);
+         const int j = loc[cols[c]];
+         const int aj = (j >= 0) ? j : -1-j;
+         const real_t sign = ((i >= 0) == (j >= 0)) ? 1.0 : -1.0;
+         bd.A_sum->Add(ai, aj, sign*row(c));
       }
    }
-   for (int j = 0; j < b_dofs.Size(); j++)
-   {
-      int j_dof = b_dofs[j];
-      for (int i = 0; i < i_dofs.Size(); i++)
-      {
-         A_ib(i,j) = A(i_dofs[i],j_dof);
-      }
-      for (int i = 0; i < b_dofs.Size(); i++)
-      {
-         A_bb(i,j) = A(b_dofs[i],j_dof);
-      }
-   }
+}
+
+void Hybridization::SetBlockOperator(int b, const Array<int> &vdofs,
+                                     const Operator *A, bool own)
+{
+   MFEM_VERIFY(!ElementBlocks(), "SetBlockOperator(): general blocks only");
+   MFEM_VERIFY(vdofs.Size() == A->Height() && vdofs.Size() == A->Width(),
+               "SetBlockOperator(): invalid sizes");
+   BlockData &bd = blocks[b];
+   bd.A_sum.reset();
+   bd.A_op = A;
+   vdofs.Copy(bd.A_op_vdofs);
+   bd.A_op_owned.reset(own ? const_cast<Operator*>(A) : nullptr);
 }
 
 void Hybridization::AssembleElementMatrices(const class DenseTensor &el_mats)
@@ -594,14 +720,14 @@ void Hybridization::AssembleBdrMatrix(int bdr_el, const DenseMatrix &A)
 
    int el;
    DenseMatrix B(A);
-   Array<int> i_dofs, b_dofs, e2f;
+   Array<int> e2f;
 
    {
       int info, vdim = fes.GetVDim();
       Array<int> lvdofs;
       Mesh *mesh = fes.GetMesh();
       mesh->GetBdrElementAdjacentElement(bdr_el, el, info);
-      e2f.SetSize(hat_offsets[el+1]-hat_offsets[el], -1);
+      e2f.SetSize(el_hat_offsets[el+1]-el_hat_offsets[el], -1);
       lvdofs.Reserve(A.Height());
       fes.FEColl()->SubDofOrder(mesh->GetElementBaseGeometry(el),
                                 mesh->Dimension()-1, info, lvdofs);
@@ -626,50 +752,85 @@ void Hybridization::AssembleBdrMatrix(int bdr_el, const DenseMatrix &A)
       }
    }
 
-   GetIBDofs(el, i_dofs, b_dofs);
-
-   DenseMatrix A_ii(&Af_data[Af_offsets[el]], i_dofs.Size(), i_dofs.Size());
-   DenseMatrix A_ib(A_ii.Data() + i_dofs.Size()*i_dofs.Size(),
-                    i_dofs.Size(), b_dofs.Size());
-   DenseMatrix A_bi(A_ib.Data() + i_dofs.Size()*b_dofs.Size(),
-                    b_dofs.Size(), i_dofs.Size());
-   DenseMatrix A_bb(A_bi.Data() + b_dofs.Size()*i_dofs.Size(),
-                    b_dofs.Size(), b_dofs.Size());
-
-   for (int j = 0; j < i_dofs.Size(); j++)
+   // Expand B to an element matrix and add it
+   DenseMatrix A_el(e2f.Size());
+   A_el = 0.0;
+   for (int j = 0; j < e2f.Size(); j++)
    {
-      int j_f = e2f[i_dofs[j]];
-      if (j_f == -1) { continue; }
-      for (int i = 0; i < i_dofs.Size(); i++)
+      if (e2f[j] == -1) { continue; }
+      for (int i = 0; i < e2f.Size(); i++)
       {
-         int i_f = e2f[i_dofs[i]];
-         if (i_f == -1) { continue; }
-         A_ii(i,j) += B(i_f,j_f);
-      }
-      for (int i = 0; i < b_dofs.Size(); i++)
-      {
-         int i_f = e2f[b_dofs[i]];
-         if (i_f == -1) { continue; }
-         A_bi(i,j) += B(i_f,j_f);
+         if (e2f[i] == -1) { continue; }
+         A_el(i,j) = B(e2f[i],e2f[j]);
       }
    }
-   for (int j = 0; j < b_dofs.Size(); j++)
+   AddElementMatrix(el, A_el, true);
+}
+
+void Hybridization::SetupBlockSolver(int b)
+{
+   BlockData &bd = blocks[b];
+   const int f_size = bd.f_dofs.Size();
+   const int b_size = f_size - bd.num_internal;
+   const int h_start = hat_offsets[b];
+
+   // The block operator and the selection Pf of the free dofs from its
+   // numbering
+   const Operator *A_src = nullptr;
+   if (bd.A_op)
    {
-      int j_f = e2f[b_dofs[j]];
-      if (j_f == -1) { continue; }
-      for (int i = 0; i < i_dofs.Size(); i++)
+      A_src = bd.A_op;
+      const Array<int> &src_vdofs = bd.A_op_vdofs;
+      // vdof_to_src[v] = +/-(k+1) if vdof v is entry k of the operator's
+      // numbering (with sign), 0 if it is not in it.
+      Array<int> vdof_to_src(fes.GetVSize());
+      vdof_to_src = 0;
+      for (int k = 0; k < src_vdofs.Size(); k++)
       {
-         int i_f = e2f[i_dofs[i]];
-         if (i_f == -1) { continue; }
-         A_ib(i,j) += B(i_f,j_f);
+         const int v = src_vdofs[k];
+         vdof_to_src[(v >= 0) ? v : -1-v] = (v >= 0) ? k+1 : -(k+1);
       }
-      for (int i = 0; i < b_dofs.Size(); i++)
+      bd.Pf.reset(new SparseMatrix(src_vdofs.Size(), f_size));
+      for (int i = 0; i < f_size; i++)
       {
-         int i_f = e2f[b_dofs[i]];
-         if (i_f == -1) { continue; }
-         A_bb(i,j) += B(i_f,j_f);
+         const int k = vdof_to_src[hat_vdofs[h_start + bd.f_dofs[i]]];
+         MFEM_VERIFY(k != 0, "the operator of block " << b
+                     << " misses a free dof");
+         if (k > 0) { bd.Pf->Set(k-1, i, 1.0); }
+         else       { bd.Pf->Set(-k-1, i, -1.0); }
       }
    }
+   else
+   {
+      MFEM_VERIFY(bd.A_sum, "no matrix assembled for block " << b);
+      bd.A_sum->Finalize();
+      A_src = bd.A_sum.get();
+      bd.Pf.reset(new SparseMatrix(hat_offsets[b+1] - h_start, f_size));
+      for (int i = 0; i < f_size; i++) { bd.Pf->Set(bd.f_dofs[i], i, 1.0); }
+   }
+   bd.Pf->Finalize();
+
+   // The free block operator A_f = Pf^T A Pf: a SparseMatrix if possible
+   const SparseMatrix *A_sp = dynamic_cast<const SparseMatrix*>(A_src);
+   if (A_sp && A_sp->Finalized())
+   {
+      bd.A_f.reset(RAP(*bd.Pf, *A_sp, *bd.Pf));
+   }
+   else if (A_sp)
+   {
+      SparseMatrix A_copy(*A_sp);
+      A_copy.Finalize();
+      bd.A_f.reset(RAP(*bd.Pf, A_copy, *bd.Pf));
+   }
+   else
+   {
+      bd.A_f.reset(new RAPOperator(*bd.Pf, *A_src, *bd.Pf));
+   }
+
+   bd.solver.reset(block_solver_factory ? block_solver_factory(b)
+                   : new DenseSchurBlockSolver);
+   MFEM_VERIFY(bd.solver, "the block solver factory returned NULL");
+   bd.solver->SetOperator(*bd.A_f, b_size);
 }
 
 void Hybridization::ComputeH()
@@ -683,7 +844,7 @@ void Hybridization::ComputeH()
    const int skip_zeros = 1;
    Array<int> c_dof_marker(Ct->Width());
    Array<int> b_dofs, c_dofs;
-   const int NE = fes.GetNE();
+   const int num_blocks = GetNumBlocks();
    DenseMatrix Cb_t, Sb_inv_Cb_t, Hb;
 #ifndef MFEM_USE_MPI
    H.reset(new SparseMatrix(Ct->Width()));
@@ -696,23 +857,21 @@ void Hybridization::ComputeH()
    SparseMatrix *V = pC ? new SparseMatrix(Ct->Height(), Ct->Width()) : NULL;
 #endif
 
+   SetupBlockSolvers();
+
    c_dof_marker = -1;
    int c_mark_start = 0;
-   for (int el = 0; el < NE; el++)
+   for (int b = 0; b < num_blocks; b++)
    {
-      int i_dofs_size;
-      GetBDofs(el, i_dofs_size, b_dofs);
+      BlockData &bd = blocks[b];
+      const int b_size = bd.f_dofs.Size() - bd.num_internal;
 
-      LUFactors LU_ii(&Af_data[Af_offsets[el]], Af_ipiv + Af_f_offsets[el]);
-      real_t *A_ib_data = LU_ii.data + i_dofs_size*i_dofs_size;
-      real_t *A_bi_data = A_ib_data + i_dofs_size*b_dofs.Size();
-      LUFactors LU_bb(A_bi_data + i_dofs_size*b_dofs.Size(),
-                      LU_ii.ipiv + i_dofs_size);
-
-      LU_ii.Factor(i_dofs_size);
-      LU_ii.BlockFactor(i_dofs_size, b_dofs.Size(),
-                        A_ib_data, A_bi_data, LU_bb.data);
-      LU_bb.Factor(b_dofs.Size());
+      // Global hat indices of the "boundary" dofs (the tail of f_dofs)
+      b_dofs.SetSize(b_size);
+      for (int i = 0; i < b_size; i++)
+      {
+         b_dofs[i] = hat_offsets[b] + bd.f_dofs[bd.num_internal + i];
+      }
 
       // Extract Cb_t from Ct, define c_dofs
       c_dofs.SetSize(0);
@@ -746,14 +905,19 @@ void Hybridization::ComputeH()
          }
       }
 
-      // Compute Hb = Cb Sb^{-1} Cb^t
+      // A block without constraint dofs does not contribute to H
+      const int nc = c_dofs.Size();
+      if (nc == 0) { continue; }
+
+      // Sb_inv_Cb_t = Sb^{-1} Cb^t
       Sb_inv_Cb_t = Cb_t;
-      LU_bb.Solve(Cb_t.Height(), Cb_t.Width(), Sb_inv_Cb_t.Data());
+      bd.solver->SolveSchur(Sb_inv_Cb_t);
 #ifdef MFEM_USE_MPI
       if (!pC)
 #endif
       {
-         Hb.SetSize(Cb_t.Width());
+         // Hb = Cb Sb^{-1} Cb^t
+         Hb.SetSize(nc);
          MultAtB(Cb_t, Sb_inv_Cb_t, Hb);
 
          // Assemble Hb into H
@@ -833,17 +997,58 @@ void Hybridization::ComputeH()
 #endif
 }
 
-void Hybridization::Finalize()
+namespace
 {
-#ifndef MFEM_USE_MPI
-   if (!H) { ComputeH(); }
-#else
-   if (!H && !pH.Ptr()) { ComputeH(); }
-#endif
+/// The matrix-free hybridized operator H = C Af^{-1} C^t.
+class HybridizedOperator : public Operator
+{
+   const Hybridization &h;
+public:
+   HybridizedOperator(const Hybridization &h_, int size)
+      : Operator(size), h(h_) { }
+   void Mult(const Vector &x, Vector &y) const override { h.MultH(x, y); }
+};
+
+/// The (lumped or Dirichlet) preconditioner for H.
+class HybridizationPreconditioner : public Solver
+{
+   const Hybridization &h;
+public:
+   HybridizationPreconditioner(const Hybridization &h_, int size)
+      : Solver(size), h(h_) { }
+   void SetOperator(const Operator &) override { }
+   void Mult(const Vector &x, Vector &y) const override
+   { h.MultPreconditioner(x, y); }
+};
 }
 
-void Hybridization::MultAfInv(const Vector &b, const Vector &lambda, Vector &bf,
-                              int mode) const
+void Hybridization::Finalize()
+{
+   if (matrix_free_h)
+   {
+      if (!H_op)
+      {
+         SetupBlockSolvers();
+         FindUncoupledMultipliers();
+         H_op.reset(new HybridizedOperator(*this, ReducedSize()));
+      }
+   }
+   else
+   {
+#ifndef MFEM_USE_MPI
+      if (!H) { ComputeH(); }
+#else
+      if (!H && !pH.Ptr()) { ComputeH(); }
+#endif
+   }
+   if (prec_type != PreconditionerType::NONE && !prec)
+   {
+      SetupPreconditioner();
+   }
+}
+
+void Hybridization::MultAfInv(const Vector &b, const Vector *lambda, Vector &bf,
+                              bool boundary_only) const
 {
    // b1 = Rf^t b (assuming that Ref = 0)
    Vector b1;
@@ -858,70 +1063,60 @@ void Hybridization::MultAfInv(const Vector &b, const Vector &lambda, Vector &bf,
       R->MultTranspose(b, b1);
    }
 
-   const int NE = fes.GetMesh()->GetNE();
-   Array<int> vdofs, i_dofs, b_dofs;
-   Vector el_vals, bf_i, i_vals, b_vals;
-   bf.SetSize(hat_offsets[NE]);
-   if (mode == 1)
+   // r = R^t b1 in the hat space: the value of a shared vdof goes to the first
+   // element that visits it, the other copies get 0. Any left inverse R of P
+   // gives the same final solution.
+   const int NE = fes.GetNE();
+   const int num_hat_dofs = hat_offsets.Last();
+   Array<int> vdofs, hat_dofs;
+   Vector r(num_hat_dofs);
+   r = 0.0;
+   Array<bool> vdof_marker(b1.Size());
+   vdof_marker = false;
+   for (int el = 0; el < NE; el++)
    {
-#ifdef MFEM_USE_MPI
-      ParFiniteElementSpace *c_pfes =
-         dynamic_cast<ParFiniteElementSpace*>(&c_fes);
-      if (!c_pfes)
+      fes.GetElementVDofs(el, vdofs);
+      GetElementHatDofs(el, hat_dofs);
+      for (int j = 0; j < vdofs.Size(); j++)
       {
-         Ct->Mult(lambda, bf);
+         const int v = vdofs[j], h = hat_dofs[j];
+         const int av = (v >= 0) ? v : -1-v;
+         if (vdof_marker[av]) { continue; }
+         vdof_marker[av] = true;
+         const real_t sign = ((v >= 0) == (h >= 0)) ? 1.0 : -1.0;
+         r((h >= 0) ? h : -1-h) = sign*b1(av);
+      }
+   }
+
+   bf.SetSize(num_hat_dofs);
+   if (lambda)
+   {
+      // r -= Ct lambda
+      MultCt(*lambda, bf);
+      r -= bf;
+   }
+
+   // Apply Af^{-1}, block by block; essential entries of bf are set to 0.
+   bf = 0.0;
+   Vector x;
+   DenseMatrix X;
+   for (int blk = 0; blk < GetNumBlocks(); blk++)
+   {
+      const BlockData &bd = blocks[blk];
+      const int h_start = hat_offsets[blk];
+      const int f_size = bd.f_dofs.Size();
+      x.SetSize(f_size);
+      for (int i = 0; i < f_size; i++) { x(i) = r(h_start + bd.f_dofs[i]); }
+      if (boundary_only)
+      {
+         bd.solver->SolveBoundaryPart(x);
       }
       else
       {
-         Vector L(c_pfes->GetVSize());
-         (P_pc ? P_pc.get() : c_pfes->GetProlongationMatrix())->Mult(lambda, L);
-         pC ? pC->MultTranspose(L, bf) : Ct->Mult(L, bf);
+         X.UseExternalData(x.GetData(), f_size, 1);
+         bd.solver->Solve(X);
       }
-#else
-      Ct->Mult(lambda, bf);
-#endif
-   }
-   // Apply Af^{-1}
-   Array<bool> vdof_marker(b1.Size());
-   vdof_marker = false;
-   for (int i = 0; i < NE; i++)
-   {
-      fes.GetElementVDofs(i, vdofs);
-      b1.GetSubVector(vdofs, el_vals);
-      for (int j = 0; j < vdofs.Size(); j++)
-      {
-         int vdof = vdofs[j];
-         if (vdof < 0) { vdof = -1 - vdof; }
-         if (vdof_marker[vdof]) { el_vals(j) = 0.0; }
-         else { vdof_marker[vdof] = true; }
-      }
-      bf_i.MakeRef(bf, hat_offsets[i], vdofs.Size());
-      if (mode == 1)
-      {
-         el_vals -= bf_i;
-      }
-      GetIBDofs(i, i_dofs, b_dofs);
-      el_vals.GetSubVector(i_dofs, i_vals);
-      el_vals.GetSubVector(b_dofs, b_vals);
-
-      real_t *Af_data_ptr = const_cast<real_t*>(&Af_data[Af_offsets[i]]);
-      int *Af_ipiv_ptr = const_cast<int*>(&Af_ipiv[Af_f_offsets[i]]);
-      LUFactors LU_ii(Af_data_ptr, Af_ipiv_ptr);
-      real_t *U_ib = LU_ii.data + i_dofs.Size()*i_dofs.Size();
-      real_t *L_bi = U_ib + i_dofs.Size()*b_dofs.Size();
-      LUFactors LU_bb(L_bi + b_dofs.Size()*i_dofs.Size(),
-                      LU_ii.ipiv + i_dofs.Size());
-      LU_ii.BlockForwSolve(i_dofs.Size(), b_dofs.Size(), 1, L_bi,
-                           i_vals.GetData(), b_vals.GetData());
-      LU_bb.Solve(b_dofs.Size(), 1, b_vals.GetData());
-      bf_i = 0.0;
-      if (mode == 1)
-      {
-         LU_ii.BlockBackSolve(i_dofs.Size(), b_dofs.Size(), 1, U_ib,
-                              b_vals.GetData(), i_vals.GetData());
-         bf_i.SetSubVector(i_dofs, i_vals);
-      }
-      bf_i.SetSubVector(b_dofs, b_vals);
+      for (int i = 0; i < f_size; i++) { bf(h_start + bd.f_dofs[i]) = x(i); }
    }
 }
 
@@ -935,34 +1130,10 @@ void Hybridization::ReduceRHS(const Vector &b, Vector &b_r) const
 
    // bf = Af^{-1} Rf^t b
    Vector bf;
-   MultAfInv(b, b, bf, 0);
+   MultAfInv(b, nullptr, bf, true);
 
    // b_r = Cf bf
-#ifdef MFEM_USE_MPI
-   ParFiniteElementSpace *c_pfes = dynamic_cast<ParFiniteElementSpace*>(&c_fes);
-   if (!c_pfes)
-   {
-      b_r.SetSize(Ct->Width());
-      Ct->MultTranspose(bf, b_r);
-   }
-   else
-   {
-      Vector bl(pC ? pC->Height() : Ct->Width());
-      if (pC)
-      {
-         pC->Mult(bf, bl);
-      }
-      else
-      {
-         Ct->MultTranspose(bf, bl);
-      }
-      b_r.SetSize(pH.Ptr()->Height());
-      (P_pc ? P_pc.get() : c_pfes->GetProlongationMatrix())->MultTranspose(bl, b_r);
-   }
-#else
-   b_r.SetSize(Ct->Width());
-   Ct->MultTranspose(bf, b_r);
-#endif
+   MultC(bf, b_r);
 }
 
 void Hybridization::ComputeSolution(const Vector &b, const Vector &sol_r,
@@ -976,7 +1147,7 @@ void Hybridization::ComputeSolution(const Vector &b, const Vector &sol_r,
 
    // bf = Af^{-1} ( Rf^t b - Cf^t sol_r )
    Vector bf;
-   MultAfInv(b, sol_r, bf, 1);
+   MultAfInv(b, &sol_r, bf, false);
 
    // sol = Rf bf
    GridFunction s;
@@ -992,16 +1163,18 @@ void Hybridization::ComputeSolution(const Vector &b, const Vector &sol_r,
       R->MultTranspose(sol, s);
    }
    const int NE = fes.GetMesh()->GetNE();
-   Array<int> vdofs;
-   for (int i = 0; i < NE; i++)
+   Array<int> vdofs, hat_dofs;
+   for (int el = 0; el < NE; el++)
    {
-      fes.GetElementVDofs(i, vdofs);
-      for (int j = hat_offsets[i]; j < hat_offsets[i+1]; j++)
+      fes.GetElementVDofs(el, vdofs);
+      GetElementHatDofs(el, hat_dofs);
+      for (int j = 0; j < vdofs.Size(); j++)
       {
-         if (hat_dofs_marker[j] == 1) { continue; } // skip essential b.c.
-         int vdof = vdofs[j-hat_offsets[i]];
-         if (vdof >= 0) { s(vdof) = bf(j); }
-         else { s(-1-vdof) = -bf(j); }
+         const int v = vdofs[j], h = hat_dofs[j];
+         const int ah = (h >= 0) ? h : -1-h;
+         if (hat_dofs_marker[ah] == 1) { continue; } // skip essential b.c.
+         const real_t sign = ((v >= 0) == (h >= 0)) ? 1.0 : -1.0;
+         s((v >= 0) ? v : -1-v) = sign*bf(ah);
       }
    }
    if (R)
@@ -1013,10 +1186,526 @@ void Hybridization::ComputeSolution(const Vector &b, const Vector &sol_r,
 void Hybridization::Reset()
 {
    H.reset();
+   H_op.reset();
+   prec.reset();
+   prec_K_comps.clear();
+   prec_K_inv.clear();
+   prec_uncoupled.DeleteAll();
 #ifdef MFEM_USE_MPI
    pH.Clear();
 #endif
+   for (BlockData &bd : blocks)
+   {
+      bd.solver.reset();
+      bd.A_sum.reset();
+      bd.A_op = nullptr;
+      bd.A_op_vdofs.DeleteAll();
+      bd.A_op_owned.reset();
+      bd.Pf.reset();
+      bd.A_f.reset();
+      bd.A_bb.reset();
+      bd.Pb.reset();
+   }
    if (ext) { ext->Reset(); }
+}
+
+
+void Hybridization::SetMatrixFreeH(bool mf)
+{
+   MFEM_VERIFY(!(mf && ext), "SetMatrixFreeH() is not supported with device "
+               "execution");
+   MFEM_VERIFY(!HIsFinalized(), "SetMatrixFreeH() must be called before "
+               "Finalize() or after Reset()");
+   matrix_free_h = mf;
+}
+
+bool Hybridization::HIsFinalized() const
+{
+#ifdef MFEM_USE_MPI
+   if (pH.Ptr()) { return true; }
+#endif
+   return H || H_op;
+}
+
+void Hybridization::SetPreconditionerType(PreconditionerType type)
+{
+   MFEM_VERIFY(!(type != PreconditionerType::NONE && ext),
+               "SetPreconditionerType() is not supported with device "
+               "execution");
+   MFEM_VERIFY(!HIsFinalized(), "SetPreconditionerType() must be called "
+               "before Finalize() or after Reset()");
+   prec_type = type;
+}
+
+void Hybridization::SetupBoundaryBlock(int b)
+{
+   BlockData &bd = blocks[b];
+   const int f_size = bd.f_dofs.Size();
+   const int m = bd.num_internal, b_size = f_size - m;
+   if (ElementBlocks())
+   {
+      const DenseMatrix &A = Af[b];
+      DenseMatrix *A_bb = new DenseMatrix(b_size);
+      for (int j = 0; j < b_size; j++)
+      {
+         for (int i = 0; i < b_size; i++) { (*A_bb)(i, j) = A(m+i, m+j); }
+      }
+      bd.A_bb.reset(A_bb);
+      return;
+   }
+   // General blocks: A_bb = Pb^T A_f Pb, explicit if A_f is a SparseMatrix
+   bd.Pb.reset(new SparseMatrix(f_size, b_size));
+   for (int i = 0; i < b_size; i++) { bd.Pb->Set(m+i, i, 1.0); }
+   bd.Pb->Finalize();
+   const SparseMatrix *A_sp = dynamic_cast<const SparseMatrix*>(bd.A_f.get());
+   if (A_sp && A_sp->Finalized())
+   {
+      bd.A_bb.reset(RAP(*bd.Pb, *A_sp, *bd.Pb));
+      bd.Pb.reset();
+   }
+   else
+   {
+      bd.A_bb.reset(new RAPOperator(*bd.Pb, *bd.A_f, *bd.Pb));
+   }
+}
+
+void Hybridization::SetupPreconditioner()
+{
+   if (prec_type == PreconditionerType::DIRICHLET)
+   {
+      for (int b = 0; b < GetNumBlocks(); b++)
+      {
+         MFEM_VERIFY(blocks[b].solver->SupportsMultSchur(),
+                     "the Dirichlet preconditioner needs block solvers that "
+                     "support MultSchur(); block " << b << " does not");
+      }
+   }
+
+   // Mask of the free boundary hat dofs: H only sees C on these dofs, so
+   // K = C Mask C^t.
+   Vector mask(hat_offsets.Last());
+   for (int h = 0; h < mask.Size(); h++)
+   {
+      mask(h) = (hat_dofs_marker[h] == -1) ? 1.0 : 0.0;
+   }
+   std::unique_ptr<SparseMatrix> K_ser;
+   auto masked_CCt = [&]()
+   {
+      SparseMatrix Ct_m(*Ct);
+      Ct_m.ScaleRows(mask);
+      std::unique_ptr<SparseMatrix> C_m(Transpose(Ct_m));
+      return Mult(*C_m, Ct_m);
+   };
+   // The local part of K in the reduced space
+   const SparseMatrix *K_loc = nullptr;
+#ifdef MFEM_USE_MPI
+   std::unique_ptr<HypreParMatrix> K_par;
+   SparseMatrix K_diag;
+   ParFiniteElementSpace *c_pfes = dynamic_cast<ParFiniteElementSpace*>(&c_fes);
+   if (c_pfes)
+   {
+      std::unique_ptr<HypreParMatrix> K_L;
+      if (pC)
+      {
+         std::unique_ptr<HypreParMatrix> Ct_m(pC->Transpose());
+         Ct_m->ScaleRows(mask);
+         K_L.reset(ParMult(pC.get(), Ct_m.get()));
+      }
+      else
+      {
+         K_ser.reset(masked_CCt());
+         K_L.reset(new HypreParMatrix(c_pfes->GetComm(), c_pfes->GlobalVSize(),
+                                      c_pfes->GetDofOffsets(), K_ser.get()));
+      }
+      HypreParMatrix *P = P_pc ? P_pc.get() : c_pfes->Dof_TrueDof_Matrix();
+      K_par.reset(RAP(K_L.get(), P));
+      K_par->GetDiag(K_diag);
+      K_loc = &K_diag;
+   }
+   else
+#endif
+   {
+      K_ser.reset(masked_CCt());
+      K_loc = K_ser.get();
+   }
+
+   // Connected components of the graph of K_loc (nonzero entries only), and
+   // the inverses of the corresponding diagonal blocks
+   const int n = K_loc->Height();
+   MFEM_VERIFY(n == ReducedSize(), "internal error");
+   const int *I = K_loc->GetI(), *J = K_loc->GetJ();
+   const real_t *V = K_loc->GetData();
+   Vector diag;
+   K_loc->GetDiag(diag);
+   prec_K_comps.clear();
+   prec_K_inv.clear();
+   prec_uncoupled.SetSize(0);
+   Array<int> comp_of(n), local(n);
+   comp_of = -1;
+   Array<int> queue;
+   for (int i0 = 0; i0 < n; i0++)
+   {
+      if (comp_of[i0] >= 0) { continue; }
+      if (diag(i0) == 0.0)
+      {
+         prec_uncoupled.Append(i0);
+         comp_of[i0] = -2;
+         continue;
+      }
+      const int c = (int) prec_K_comps.size();
+      prec_K_comps.emplace_back();
+      Array<int> &comp = prec_K_comps.back();
+      queue.SetSize(0);
+      queue.Append(i0);
+      comp_of[i0] = c;
+      for (int q = 0; q < queue.Size(); q++)
+      {
+         const int i = queue[q];
+         comp.Append(i);
+         for (int k = I[i]; k < I[i+1]; k++)
+         {
+            if (V[k] != 0.0 && comp_of[J[k]] == -1)
+            {
+               comp_of[J[k]] = c;
+               queue.Append(J[k]);
+            }
+         }
+      }
+      const int cs = comp.Size();
+      for (int a = 0; a < cs; a++) { local[comp[a]] = a; }
+      prec_K_inv.emplace_back(cs);
+      DenseMatrix &Kc = prec_K_inv.back();
+      Kc = 0.0;
+      for (int a = 0; a < cs; a++)
+      {
+         const int i = comp[a];
+         for (int k = I[i]; k < I[i+1]; k++)
+         {
+            if (comp_of[J[k]] == c) { Kc(a, local[J[k]]) = V[k]; }
+         }
+      }
+      Kc.Invert();
+   }
+   prec.reset(new HybridizationPreconditioner(*this, n));
+}
+
+void Hybridization::PrecSolveK(const Vector &x, Vector &y) const
+{
+   y.SetSize(x.Size());
+   y = 0.0;
+   Vector xc, yc;
+   for (size_t c = 0; c < prec_K_comps.size(); c++)
+   {
+      x.GetSubVector(prec_K_comps[c], xc);
+      yc.SetSize(xc.Size());
+      prec_K_inv[c].Mult(xc, yc);
+      y.SetSubVector(prec_K_comps[c], yc);
+   }
+}
+
+void Hybridization::MultPreconditioner(const Vector &x, Vector &y) const
+{
+   MFEM_VERIFY(prec, "the preconditioner is not set up");
+   const bool lumped = (prec_type == PreconditionerType::LUMPED);
+   // g = K^{-1} x, u = Ct g
+   Vector g, u;
+   PrecSolveK(x, g);
+   MultCt(g, u);
+   // z = S~ u on the boundary dofs of each block: S~_b = A_bb (lumped) or
+   // S_b (Dirichlet)
+   Vector z(u.Size()), ub, zb;
+   DenseMatrix vb;
+   z = 0.0;
+   for (int blk = 0; blk < GetNumBlocks(); blk++)
+   {
+      const BlockData &bd = blocks[blk];
+      const int h_start = hat_offsets[blk];
+      const int b_size = bd.f_dofs.Size() - bd.num_internal;
+      if (b_size == 0) { continue; }
+      const int *b_dofs = bd.f_dofs.GetData() + bd.num_internal;
+      if (lumped)
+      {
+         ub.SetSize(b_size);
+         zb.SetSize(b_size);
+         for (int i = 0; i < b_size; i++) { ub(i) = u(h_start + b_dofs[i]); }
+         bd.A_bb->Mult(ub, zb);
+         for (int i = 0; i < b_size; i++) { z(h_start + b_dofs[i]) = zb(i); }
+      }
+      else
+      {
+         vb.SetSize(b_size, 1);
+         for (int i = 0; i < b_size; i++) { vb(i, 0) = u(h_start + b_dofs[i]); }
+         bd.solver->MultSchur(vb);
+         for (int i = 0; i < b_size; i++) { z(h_start + b_dofs[i]) = vb(i, 0); }
+      }
+   }
+   // y = K^{-1} C z, and the identity on the uncoupled multipliers
+   Vector w;
+   MultC(z, w);
+   PrecSolveK(w, y);
+   for (int i : prec_uncoupled) { y(i) = x(i); }
+}
+
+void Hybridization::SetupBlockSolvers()
+{
+   for (int b = 0; b < GetNumBlocks(); b++)
+   {
+      BlockData &bd = blocks[b];
+      const int b_size = bd.f_dofs.Size() - bd.num_internal;
+      if (ElementBlocks())
+      {
+         // Factor the free block of the element matrix in place; this also
+         // gives the factors of the Schur complement on the boundary dofs.
+         if (prec_type == PreconditionerType::LUMPED) { SetupBoundaryBlock(b); }
+         DenseSchurBlockSolver *solver = new DenseSchurBlockSolver;
+         solver->FactorInPlace(Af[b], b_size);
+         bd.solver.reset(solver);
+      }
+      else
+      {
+         SetupBlockSolver(b);
+         if (prec_type == PreconditionerType::LUMPED) { SetupBoundaryBlock(b); }
+      }
+   }
+}
+
+int Hybridization::ReducedSize() const
+{
+#ifdef MFEM_USE_MPI
+   ParFiniteElementSpace *c_pfes = dynamic_cast<ParFiniteElementSpace*>(&c_fes);
+   if (c_pfes)
+   {
+      return (P_pc ? P_pc.get() : c_pfes->GetProlongationMatrix())->Width();
+   }
+#endif
+   return Ct->Width();
+}
+
+void Hybridization::MultCt(const Vector &lambda, Vector &u) const
+{
+   u.SetSize(hat_offsets.Last());
+#ifdef MFEM_USE_MPI
+   ParFiniteElementSpace *c_pfes = dynamic_cast<ParFiniteElementSpace*>(&c_fes);
+   if (c_pfes)
+   {
+      Vector L(c_pfes->GetVSize());
+      (P_pc ? P_pc.get() : c_pfes->GetProlongationMatrix())->Mult(lambda, L);
+      pC ? pC->MultTranspose(L, u) : Ct->Mult(L, u);
+      return;
+   }
+#endif
+   Ct->Mult(lambda, u);
+}
+
+void Hybridization::MultC(const Vector &u, Vector &lambda, bool abs) const
+{
+#ifdef MFEM_USE_MPI
+   ParFiniteElementSpace *c_pfes = dynamic_cast<ParFiniteElementSpace*>(&c_fes);
+   if (c_pfes)
+   {
+      Vector bl(pC ? pC->Height() : Ct->Width());
+      if (pC) { abs ? pC->AbsMult(u, bl) : pC->Mult(u, bl); }
+      else { abs ? Ct->AbsMultTranspose(u, bl) : Ct->MultTranspose(u, bl); }
+      lambda.SetSize(ReducedSize());
+      const Operator *P = P_pc ? P_pc.get() : c_pfes->GetProlongationMatrix();
+      abs ? P->AbsMultTranspose(bl, lambda) : P->MultTranspose(bl, lambda);
+      return;
+   }
+#endif
+   lambda.SetSize(Ct->Width());
+   abs ? Ct->AbsMultTranspose(u, lambda) : Ct->MultTranspose(u, lambda);
+}
+
+void Hybridization::FindUncoupledMultipliers()
+{
+   // A multiplier dof is coupled if |C| maps the indicator of the boundary
+   // hat dofs to a nonzero value on it (no cancellation with |C|).
+   Vector indicator(hat_offsets.Last()), coupling;
+   for (int h = 0; h < indicator.Size(); h++)
+   {
+      indicator(h) = (hat_dofs_marker[h] == -1) ? 1.0 : 0.0;
+   }
+   MultC(indicator, coupling, true);
+   uncoupled_lambda.SetSize(0);
+   for (int i = 0; i < coupling.Size(); i++)
+   {
+      if (coupling(i) == 0.0) { uncoupled_lambda.Append(i); }
+   }
+}
+
+const Operator &Hybridization::GetOperator() const
+{
+   if (matrix_free_h)
+   {
+      MFEM_VERIFY(H_op, "call Finalize() first");
+      return *H_op;
+   }
+#ifdef MFEM_USE_MPI
+   if (pH.Ptr()) { return *pH.Ptr(); }
+#endif
+   MFEM_VERIFY(H, "call Finalize() first");
+   return *H;
+}
+
+void Hybridization::MultH(const Vector &x, Vector &y) const
+{
+   // u = Ct x
+   Vector u;
+   MultCt(x, u);
+
+   // bf = Sb^{-1} ub, block by block. Ct x is zero on the internal dofs and
+   // C only acts on the boundary dofs, so only the boundary-to-boundary map
+   // of each block (the inverse of its Schur complement) is needed.
+   Vector bf(u.Size());
+   bf = 0.0;
+   DenseMatrix vb;
+   for (int blk = 0; blk < GetNumBlocks(); blk++)
+   {
+      const BlockData &bd = blocks[blk];
+      const int h_start = hat_offsets[blk];
+      const int b_size = bd.f_dofs.Size() - bd.num_internal;
+      if (b_size == 0) { continue; }
+      const int *b_dofs = bd.f_dofs.GetData() + bd.num_internal;
+      vb.SetSize(b_size, 1);
+      for (int i = 0; i < b_size; i++) { vb(i, 0) = u(h_start + b_dofs[i]); }
+      bd.solver->SolveSchur(vb);
+      for (int i = 0; i < b_size; i++) { bf(h_start + b_dofs[i]) = vb(i, 0); }
+   }
+
+   // y = C bf, with the identity on the uncoupled multipliers
+   MultC(bf, y);
+   for (int i : uncoupled_lambda) { y(i) += x(i); }
+}
+
+void HybridizationBlockSolver::MultSchur(DenseMatrix &) const
+{
+   MFEM_ABORT("MultSchur() is not implemented by this block solver");
+}
+
+void HybridizationBlockSolver::SolveSchur(DenseMatrix &Xb) const
+{
+   MFEM_ASSERT(Xb.Height() == num_boundary, "invalid size");
+   const int m = size - num_boundary, r = Xb.Width();
+   DenseMatrix X(size, r);
+   X = 0.0;
+   for (int j = 0; j < r; j++)
+   {
+      for (int i = 0; i < num_boundary; i++) { X(m+i, j) = Xb(i, j); }
+   }
+   Solve(X);
+   for (int j = 0; j < r; j++)
+   {
+      for (int i = 0; i < num_boundary; i++) { Xb(i, j) = X(m+i, j); }
+   }
+}
+
+void HybridizationBlockSolver::SolveBoundaryPart(Vector &x) const
+{
+   MFEM_ASSERT(x.Size() == size, "invalid size");
+   DenseMatrix X(x.GetData(), size, 1);
+   Solve(X);
+   for (int i = 0; i < size - num_boundary; i++) { x(i) = 0.0; }
+}
+
+void DenseSchurBlockSolver::Factor()
+{
+   ipiv.SetSize(size);
+   lu = SchurLUFactors(LU.Data(), ipiv.GetData(), size - num_boundary, size);
+   MFEM_VERIFY(lu.Factor(), "DenseSchurBlockSolver: singular block matrix");
+}
+
+void DenseSchurBlockSolver::SetOperator(const Operator &A, int num_boundary_)
+{
+   MFEM_VERIFY(A.Height() == A.Width(), "a square operator is required");
+   size = A.Height();
+   num_boundary = num_boundary_;
+   MFEM_VERIFY(0 <= num_boundary && num_boundary <= size, "invalid sizes");
+
+   // Build an owned dense copy; swapping in a new matrix also releases a
+   // previous view from FactorInPlace().
+   DenseMatrix A_dense(size);
+   if (const DenseMatrix *dm = dynamic_cast<const DenseMatrix*>(&A))
+   {
+      A_dense = *dm;
+   }
+   else if (const SparseMatrix *sp = dynamic_cast<const SparseMatrix*>(&A))
+   {
+      sp->ToDenseMatrix(A_dense);
+   }
+   else
+   {
+      Vector e(size), col(size);
+      e = 0.0;
+      for (int j = 0; j < size; j++)
+      {
+         e(j) = 1.0;
+         A.Mult(e, col);
+         A_dense.SetCol(j, col);
+         e(j) = 0.0;
+      }
+   }
+   LU.Swap(A_dense);
+   Factor();
+}
+
+void DenseSchurBlockSolver::FactorInPlace(DenseMatrix &A, int num_boundary_)
+{
+   MFEM_VERIFY(A.Height() == A.Width(), "a square matrix is required");
+   size = A.Height();
+   num_boundary = num_boundary_;
+   MFEM_VERIFY(0 <= num_boundary && num_boundary <= size, "invalid sizes");
+   DenseMatrix view(A.Data(), size, size);
+   LU.Swap(view);
+   Factor();
+}
+
+void DenseSchurBlockSolver::Solve(DenseMatrix &X) const
+{
+   MFEM_ASSERT(X.Height() == size, "invalid size");
+   lu.Solve(X.Width(), X.Data());
+}
+
+void DenseSchurBlockSolver::SolveSchur(DenseMatrix &Xb) const
+{
+   MFEM_ASSERT(Xb.Height() == num_boundary, "invalid size");
+   lu.SolveSchur(Xb.Width(), Xb.Data());
+}
+
+void DenseSchurBlockSolver::MultSchur(DenseMatrix &Xb) const
+{
+   MFEM_ASSERT(Xb.Height() == num_boundary, "invalid size");
+   lu.MultSchur(Xb.Width(), Xb.Data());
+}
+
+void DenseSchurBlockSolver::SolveBoundaryPart(Vector &x) const
+{
+   MFEM_ASSERT(x.Size() == size, "invalid size");
+   real_t *d = x.GetData();
+   const int m = size - num_boundary;
+   lu.EliminateFirstBlock(1, d);
+   lu.SolveSchur(1, d + m);
+   for (int i = 0; i < m; i++) { d[i] = 0.0; }
+}
+
+void SolverBlockSolver::SetOperator(const Operator &A, int num_boundary_)
+{
+   MFEM_VERIFY(A.Height() == A.Width(), "a square operator is required");
+   size = A.Height();
+   num_boundary = num_boundary_;
+   solver->SetOperator(A);
+}
+
+void SolverBlockSolver::Solve(DenseMatrix &X) const
+{
+   MFEM_ASSERT(X.Height() == size, "invalid size");
+   Vector b(size), y(size);
+   for (int j = 0; j < X.Width(); j++)
+   {
+      X.GetColumn(j, b);
+      y = 0.0;
+      solver->Mult(b, y);
+      X.SetCol(j, y);
+   }
 }
 
 }

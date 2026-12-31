@@ -15,6 +15,7 @@
 #include "../config/config.hpp"
 #include "../general/globals.hpp"
 #include "matrix.hpp"
+#include <vector>
 
 namespace mfem
 {
@@ -787,6 +788,122 @@ public:
           Y1 <- X1 = U^{-1} (Y1 - U12 X2). */
    void BlockBackSolve(int m, int n, int r, const real_t *U12,
                        const real_t *X2, real_t *Y1) const;
+};
+
+
+/** @brief LU factorization of a square matrix with a 2x2 block structure,
+    where pivoting is restricted to the diagonal blocks.
+
+    The (n x n) matrix A, stored column-major in external data, is split as
+    @verbatim
+       A = | A11 A12 |
+           | A21 A22 |
+    @endverbatim
+    where A11 is (m x m). Factor() overwrites A with the factors of
+    @verbatim
+       | P1 0 | | A11 A12 | = | L11  0 | | U11 U12 |
+       | 0  I | | A21 A22 |   | L21  I | |  0   S  |,    P2 S = L22 U22,
+    @endverbatim
+    where S = A22 - A21 A11^{-1} A12 is the Schur complement of A11, and P1, P2
+    are permutations within the first and second block, respectively.
+
+    Because pivoting never moves rows between the blocks, the factors give
+    direct access to S. This is useful when a solve is only needed with the
+    Schur complement, e.g. for static condensation or hybridization, where the
+    first block holds the element-interior dofs.
+
+    The total cost of Factor() equals that of an LU factorization of A.
+
+    With MFEM_USE_LAPACK, the diagonal blocks are factored with LAPACK getrf
+    and the off-diagonal blocks and solves use BLAS trsm/gemm; the row swaps
+    are always applied directly. */
+class SchurLUFactors
+{
+public:
+   real_t *data = nullptr; ///< (n x n) column-major data, overwritten.
+   int *ipiv = nullptr;    ///< n pivot indices (0-based).
+   int m = 0;              ///< Size of the first block.
+   int n = 0;              ///< Total size.
+
+   SchurLUFactors() = default;
+
+   /// Use external @a data_ and @a ipiv_ for an (n_ x n_) matrix whose first
+   /// block has size m_.
+   SchurLUFactors(real_t *data_, int *ipiv_, int m_, int n_)
+      : data(data_), ipiv(ipiv_), m(m_), n(n_) { }
+
+   /// Size of the Schur complement S.
+   int SchurSize() const { return n - m; }
+
+   /** @brief Compute the factorization in place.
+
+       Returns false if a pivot with absolute value <= @a TOL is found. */
+   bool Factor(real_t TOL = 0.0);
+
+   /** @brief Forward elimination of the first block, for an (n x r) matrix X:
+       @verbatim
+          X1 <- Y1 = L11^{-1} P1 X1
+          X2 <- Y2 = X2 - L21 Y1 = X2 - A21 A11^{-1} X1
+       @endverbatim
+       Y2 is the right-hand side of the Schur complement system S X2 = Y2. */
+   void EliminateFirstBlock(int r, real_t *X) const;
+
+   /// Compute X2 <- S^{-1} X2 for an ((n-m) x r) matrix X2.
+   void SolveSchur(int r, real_t *X2) const;
+
+   /// Compute X2 <- S X2 for an ((n-m) x r) matrix X2, using the factors
+   /// P2 S = L22 U22.
+   void MultSchur(int r, real_t *X2) const;
+
+   /** @brief Back substitution for the first block, for an (n x r) matrix X
+       holding Y1 (from EliminateFirstBlock()) and the solution X2:
+       @verbatim
+          X1 <- U11^{-1} (Y1 - U12 X2)
+       @endverbatim */
+   void BackSubstituteFirstBlock(int r, real_t *X) const;
+
+   /// Compute X <- A^{-1} X for an (n x r) matrix X.
+   void Solve(int r, real_t *X) const;
+
+private:
+   /// SolveSchur() for X2 with leading dimension @a ldx.
+   void SolveSchur(int r, real_t *X2, int ldx) const;
+};
+
+
+/** @brief A collection of dense matrices of different sizes, stored
+    contiguously in a single allocation.
+
+    The matrices are non-owning DenseMatrix views into the shared storage, so
+    the object cannot be copied. */
+class DenseMatrixBatch
+{
+private:
+   Array<real_t> mdata;
+   std::vector<DenseMatrix> mats;
+
+public:
+   DenseMatrixBatch() = default;
+   DenseMatrixBatch(const DenseMatrixBatch &) = delete;
+   DenseMatrixBatch &operator=(const DenseMatrixBatch &) = delete;
+
+   /// Allocate square matrices; matrix k has size sizes[k] x sizes[k].
+   void SetSizes(const Array<int> &sizes) { SetSizes(sizes, sizes); }
+
+   /// Allocate matrices; matrix k has size heights[k] x widths[k].
+   void SetSizes(const Array<int> &heights, const Array<int> &widths);
+
+   /// Number of matrices.
+   int Size() const { return static_cast<int>(mats.size()); }
+
+   /// Total number of stored entries.
+   int TotalSize() const { return mdata.Size(); }
+
+   DenseMatrix &operator[](int k) { return mats[k]; }
+   const DenseMatrix &operator[](int k) const { return mats[k]; }
+
+   /// Release all matrices and the storage.
+   void Clear() { mats.clear(); mdata.DeleteAll(); }
 };
 
 

@@ -942,7 +942,15 @@ void BilinearForm::FormSystemMatrix(const Array<int> &ess_tdof_list,
       {
          const int remove_zeros = 0;
          Finalize(remove_zeros);
-         A.Reset(&hybridization->GetMatrix(), false);
+         if (hybridization->MatrixFreeH())
+         {
+            A.Reset(const_cast<Operator*>(&hybridization->GetOperator()),
+                    false);
+         }
+         else
+         {
+            A.Reset(&hybridization->GetMatrix(), false);
+         }
       }
       else
       {
@@ -976,7 +984,15 @@ void BilinearForm::FormSystemMatrix(const Array<int> &ess_tdof_list,
       }
       if (hybridization)
       {
-         A.Reset(&hybridization->GetMatrix(), false);
+         if (hybridization->MatrixFreeH())
+         {
+            A.Reset(const_cast<Operator*>(&hybridization->GetOperator()),
+                    false);
+         }
+         else
+         {
+            A.Reset(&hybridization->GetMatrix(), false);
+         }
       }
       else
       {

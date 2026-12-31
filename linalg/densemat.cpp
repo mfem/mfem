@@ -3708,6 +3708,305 @@ void LUFactors::BlockBackSolve(int m, int n, int r, const real_t *U12,
 }
 
 
+bool SchurLUFactors::Factor(real_t TOL)
+{
+   real_t *A = data;
+#ifdef MFEM_USE_LAPACK
+   // Local copies: the LAPACK/BLAS interface takes non-const pointers.
+   int m_ = m, n_ = n, s = n - m, info = 0;
+   if (m > 0)
+   {
+      // P1 A11 = L11 U11
+      MFEM_LAPACK_PREFIX(getrf_)(&m_, &m_, A, &n_, ipiv, &info);
+      if (info != 0) { return false; }
+      for (int k = 0; k < m; k++) { ipiv[k] -= 1; } // to 0-based
+      if (s > 0)
+      {
+         real_t one = 1.0, minus_one = -1.0;
+         char side_l = 'L', side_r = 'R', lower = 'L', upper = 'U';
+         char no_trans = 'N', unit = 'U', non_unit = 'N';
+         real_t *A12 = A + m*n, *A21 = A + m, *A22 = A + m + m*n;
+         // A12 <- P1 A12
+         for (int k = 0; k < m; k++)
+         {
+            if (ipiv[k] == k) { continue; }
+            for (int j = m; j < n; j++) { std::swap(A[k+j*n], A[ipiv[k]+j*n]); }
+         }
+         // A12 <- U12 = L11^{-1} P1 A12
+         MFEM_LAPACK_PREFIX(trsm_)(&side_l, &lower, &no_trans, &unit, &m_, &s,
+                                   &one, A, &n_, A12, &n_);
+         // A21 <- L21 = A21 U11^{-1}
+         MFEM_LAPACK_PREFIX(trsm_)(&side_r, &upper, &no_trans, &non_unit, &s,
+                                   &m_, &one, A, &n_, A21, &n_);
+         // A22 <- S = A22 - L21 U12
+         MFEM_LAPACK_PREFIX(gemm_)(&no_trans, &no_trans, &s, &s, &m_,
+                                   &minus_one, A21, &n_, A12, &n_, &one, A22,
+                                   &n_);
+      }
+   }
+   if (s > 0)
+   {
+      // P2 S = L22 U22; getrf swaps rows only within the columns of S, so L21
+      // keeps the original row order.
+      MFEM_LAPACK_PREFIX(getrf_)(&s, &s, A + m + m*n, &n_, ipiv + m, &info);
+      if (info != 0) { return false; }
+      for (int k = m; k < n; k++) { ipiv[k] += m - 1; } // to 0-based, global
+   }
+   for (int k = 0; k < n; k++)
+   {
+      if (std::abs(A[k+k*n]) <= TOL) { return false; }
+   }
+   return true;
+#else
+   for (int k = 0; k < n; k++)
+   {
+      // Pivot search restricted to the block that contains row k
+      const int i_end = (k < m) ? m : n;
+      int p = k;
+      real_t a_max = std::abs(A[k+k*n]);
+      for (int i = k+1; i < i_end; i++)
+      {
+         const real_t a = std::abs(A[i+k*n]);
+         if (a > a_max) { a_max = a; p = i; }
+      }
+      ipiv[k] = p;
+      if (a_max <= TOL) { return false; }
+
+      // Swap rows k and p. In the second block, swap only within columns
+      // m..n-1, so that L21 keeps the original row order.
+      if (p != k)
+      {
+         for (int j = (k < m) ? 0 : m; j < n; j++)
+         {
+            std::swap(A[k+j*n], A[p+j*n]);
+         }
+      }
+
+      // Compute column k of L, for all rows below k (this includes L21 when
+      // k < m), and update the trailing submatrix.
+      const real_t a_kk_inv = 1.0/A[k+k*n];
+      for (int i = k+1; i < n; i++)
+      {
+         A[i+k*n] *= a_kk_inv;
+      }
+      for (int j = k+1; j < n; j++)
+      {
+         const real_t a_kj = A[k+j*n];
+         if (a_kj == 0.0) { continue; }
+         for (int i = k+1; i < n; i++)
+         {
+            A[i+j*n] -= A[i+k*n]*a_kj;
+         }
+      }
+   }
+   return true;
+#endif
+}
+
+void SchurLUFactors::EliminateFirstBlock(int r, real_t *X) const
+{
+   if (m == 0 || r == 0) { return; }
+   // X1 <- P1 X1
+   for (int c = 0; c < r; c++)
+   {
+      real_t *x = X + c*n;
+      for (int k = 0; k < m; k++)
+      {
+         if (ipiv[k] != k) { std::swap(x[k], x[ipiv[k]]); }
+      }
+   }
+#ifdef MFEM_USE_LAPACK
+   real_t one = 1.0, minus_one = -1.0;
+   char side_l = 'L', lower = 'L', no_trans = 'N', unit = 'U';
+   int m_ = m, n_ = n, r_ = r, s = n - m;
+   // X1 <- L11^{-1} X1
+   MFEM_LAPACK_PREFIX(trsm_)(&side_l, &lower, &no_trans, &unit, &m_, &r_, &one,
+                             data, &n_, X, &n_);
+   // X2 <- X2 - L21 X1
+   if (s > 0)
+   {
+      MFEM_LAPACK_PREFIX(gemm_)(&no_trans, &no_trans, &s, &r_, &m_, &minus_one,
+                                data + m, &n_, X, &n_, &one, X + m, &n_);
+   }
+#else
+   const real_t *A = data;
+   // X1 <- L11^{-1} X1 and X2 <- X2 - L21 X1, column by column
+   for (int c = 0; c < r; c++)
+   {
+      real_t *x = X + c*n;
+      for (int k = 0; k < m; k++)
+      {
+         const real_t x_k = x[k];
+         if (x_k == 0.0) { continue; }
+         for (int i = k+1; i < n; i++)
+         {
+            x[i] -= A[i+k*n]*x_k;
+         }
+      }
+   }
+#endif
+}
+
+void SchurLUFactors::SolveSchur(int r, real_t *X2) const
+{
+   SolveSchur(r, X2, n - m);
+}
+
+void SchurLUFactors::MultSchur(int r, real_t *X2) const
+{
+   const int s = n - m;
+   if (s == 0 || r == 0) { return; }
+   const real_t *A = data;
+   for (int c = 0; c < r; c++)
+   {
+      // Row i of the full matrix (i = m..n-1) is row i-m of y.
+      real_t *y = X2 + c*s;
+      // y <- U22 y; row i only uses entries j >= i, not yet overwritten
+      for (int i = m; i < n; i++)
+      {
+         real_t sum = 0.0;
+         for (int j = i; j < n; j++) { sum += A[i+j*n]*y[j-m]; }
+         y[i-m] = sum;
+      }
+      // y <- L22 y (unit diagonal); row i only uses entries j < i, not yet
+      // overwritten when going backwards
+      for (int i = n-1; i > m; i--)
+      {
+         real_t sum = y[i-m];
+         for (int j = m; j < i; j++) { sum += A[i+j*n]*y[j-m]; }
+         y[i-m] = sum;
+      }
+      // y <- P2^T y: undo the swaps in reverse order
+      for (int k = n-1; k >= m; k--)
+      {
+         if (ipiv[k] != k) { std::swap(y[k-m], y[ipiv[k]-m]); }
+      }
+   }
+}
+
+void SchurLUFactors::SolveSchur(int r, real_t *X2, int ldx) const
+{
+   const int s = n - m;
+   if (s == 0 || r == 0) { return; }
+   // Row i of the full matrix (i = m..n-1) is row i-m of X2.
+   // X2 <- P2 X2
+   for (int c = 0; c < r; c++)
+   {
+      real_t *y = X2 + c*ldx;
+      for (int k = m; k < n; k++)
+      {
+         if (ipiv[k] != k) { std::swap(y[k-m], y[ipiv[k]-m]); }
+      }
+   }
+#ifdef MFEM_USE_LAPACK
+   real_t one = 1.0;
+   char side_l = 'L', lower = 'L', upper = 'U', no_trans = 'N';
+   char unit = 'U', non_unit = 'N';
+   int n_ = n, r_ = r, s_ = s, ldx_ = ldx;
+   real_t *S = data + m + m*n;
+   // X2 <- L22^{-1} X2, then X2 <- U22^{-1} X2
+   MFEM_LAPACK_PREFIX(trsm_)(&side_l, &lower, &no_trans, &unit, &s_, &r_, &one,
+                             S, &n_, X2, &ldx_);
+   MFEM_LAPACK_PREFIX(trsm_)(&side_l, &upper, &no_trans, &non_unit, &s_, &r_,
+                             &one, S, &n_, X2, &ldx_);
+#else
+   const real_t *A = data;
+   for (int c = 0; c < r; c++)
+   {
+      real_t *y = X2 + c*ldx;
+      // y <- L22^{-1} y
+      for (int k = m; k < n; k++)
+      {
+         const real_t y_k = y[k-m];
+         for (int i = k+1; i < n; i++)
+         {
+            y[i-m] -= A[i+k*n]*y_k;
+         }
+      }
+      // y <- U22^{-1} y
+      for (int k = n-1; k >= m; k--)
+      {
+         const real_t y_k = (y[k-m] /= A[k+k*n]);
+         for (int i = m; i < k; i++)
+         {
+            y[i-m] -= A[i+k*n]*y_k;
+         }
+      }
+   }
+#endif
+}
+
+void SchurLUFactors::BackSubstituteFirstBlock(int r, real_t *X) const
+{
+   if (m == 0 || r == 0) { return; }
+#ifdef MFEM_USE_LAPACK
+   real_t one = 1.0, minus_one = -1.0;
+   char side_l = 'L', upper = 'U', no_trans = 'N', non_unit = 'N';
+   int m_ = m, n_ = n, r_ = r, s = n - m;
+   // X1 <- X1 - U12 X2
+   if (s > 0)
+   {
+      MFEM_LAPACK_PREFIX(gemm_)(&no_trans, &no_trans, &m_, &r_, &s, &minus_one,
+                                data + m*n, &n_, X + m, &n_, &one, X, &n_);
+   }
+   // X1 <- U11^{-1} X1
+   MFEM_LAPACK_PREFIX(trsm_)(&side_l, &upper, &no_trans, &non_unit, &m_, &r_,
+                             &one, data, &n_, X, &n_);
+#else
+   const real_t *A = data;
+   for (int c = 0; c < r; c++)
+   {
+      real_t *x = X + c*n;
+      // x1 <- x1 - U12 x2
+      for (int j = m; j < n; j++)
+      {
+         const real_t x_j = x[j];
+         for (int i = 0; i < m; i++)
+         {
+            x[i] -= A[i+j*n]*x_j;
+         }
+      }
+      // x1 <- U11^{-1} x1
+      for (int k = m-1; k >= 0; k--)
+      {
+         const real_t x_k = (x[k] /= A[k+k*n]);
+         for (int i = 0; i < k; i++)
+         {
+            x[i] -= A[i+k*n]*x_k;
+         }
+      }
+   }
+#endif
+}
+
+void SchurLUFactors::Solve(int r, real_t *X) const
+{
+   EliminateFirstBlock(r, X);
+   SolveSchur(r, X + m, n);
+   BackSubstituteFirstBlock(r, X);
+}
+
+
+void DenseMatrixBatch::SetSizes(const Array<int> &heights,
+                                const Array<int> &widths)
+{
+   MFEM_VERIFY(heights.Size() == widths.Size(), "incompatible sizes");
+   const int nmats = heights.Size();
+   int total = 0;
+   for (int k = 0; k < nmats; k++) { total += heights[k]*widths[k]; }
+
+   mats.clear();
+   mats.resize(nmats);
+   mdata.SetSize(total);
+   real_t *d = mdata.GetData();
+   for (int k = 0; k < nmats; k++)
+   {
+      mats[k].UseExternalData(d, heights[k], widths[k]);
+      d += heights[k]*widths[k];
+   }
+}
+
+
 bool CholeskyFactors::Factor(int m, real_t TOL)
 {
 #ifdef MFEM_USE_LAPACK
