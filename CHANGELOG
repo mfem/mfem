@@ -84,6 +84,9 @@ Discretization improvements
 - Fixed the assembly of vector delta coefficients in LinearForm with high order
   Nedelec spaces.
 
+- Fixed a floating-point divide-by-zero in Lagrange1DFiniteElement::CalcDShape
+  at interpolation nodes, which could raise FE_DIVBYZERO or SIGFPE.
+
 Meshing improvements
 --------------------
 - Improved uniform refinement of meshes containing pyramids by supporting

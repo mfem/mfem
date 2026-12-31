@@ -2917,9 +2917,10 @@ void Lagrange1DFiniteElement::CalcDShape(const IntegrationPoint &ip,
    w = wk * ( rxxk(k) = x - (real_t)(k) / m );
 
    for (i = 0; i <= m; i++)
-   {
-      rxxk(i) = 1.0 / rxxk(i);
-   }
+      if (i != k)
+      {
+         rxxk(i) = 1.0 / rxxk(i);
+      }
    srx = 0.0;
    for (i = 0; i <= m; i++)
       if (i != k)
