@@ -525,7 +525,14 @@ public:
    /** Diagonal is given by @a diag which must be in CSR format (finalized). The
        new HypreParMatrix does not take ownership of any of the input arrays.
        See @ref hypre_partitioning_descr "here" for a description of the
-       partitioning arrays @a row_starts and @a col_starts. */
+       partitioning arrays @a row_starts and @a col_starts.
+
+       @warning If @a row_starts and @a col_starts describe the same
+       partitioning on all ranks and the memory class of @a *diag allows a
+       shallow copy to hypre, the ordering of the columns in each row in
+       @a *diag may be changed in place by this constructor to ensure that the
+       first entry in each row is the diagonal one. This is expected by most
+       hypre functions. */
    HypreParMatrix(MPI_Comm comm, HYPRE_BigInt global_num_rows,
                   HYPRE_BigInt global_num_cols, HYPRE_BigInt *row_starts,
                   HYPRE_BigInt *col_starts,
@@ -538,7 +545,14 @@ public:
        HypreParMatrix.
 
        See @ref hypre_partitioning_descr "here" for a description of the
-       partitioning arrays @a row_starts and @a col_starts. */
+       partitioning arrays @a row_starts and @a col_starts.
+
+       @warning When @a own_diag_offd is false, if @a row_starts and
+       @a col_starts describe the same partitioning on all ranks and the memory
+       class of @a *diag allows a shallow copy to hypre, the ordering of the
+       columns in each row in @a *diag may be changed in place by this
+       constructor to ensure that the first entry in each row is the diagonal
+       one. This is expected by most hypre functions. */
    HypreParMatrix(MPI_Comm comm, HYPRE_BigInt global_num_rows,
                   HYPRE_BigInt global_num_cols, HYPRE_BigInt *row_starts,
                   HYPRE_BigInt *col_starts, SparseMatrix *diag,
@@ -574,7 +588,14 @@ public:
    /// Creates boolean block-diagonal rectangular parallel matrix.
    /** The new HypreParMatrix does not take ownership of any of the input
        arrays. See @ref hypre_partitioning_descr "here" for a description of the
-       partitioning arrays @a row_starts and @a col_starts. */
+       partitioning arrays @a row_starts and @a col_starts.
+
+       @warning If @a row_starts and @a col_starts describe the same
+       partitioning on all ranks, the memory class of @a *diag allows a shallow
+       copy to hypre, and hypre is built without big integers, the ordering of
+       the columns in each row in @a *diag may be changed in place by this
+       constructor to ensure that the first entry in each row is the diagonal
+       one. This is expected by most hypre functions. */
    HypreParMatrix(MPI_Comm comm, HYPRE_BigInt global_num_rows,
                   HYPRE_BigInt global_num_cols, HYPRE_BigInt *row_starts,
                   HYPRE_BigInt *col_starts,
