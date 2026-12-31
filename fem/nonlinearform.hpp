@@ -18,6 +18,9 @@
 #include "bilinearform.hpp"
 #include "gridfunc.hpp"
 
+#include <cstddef>
+#include <vector>
+
 namespace mfem
 {
 
@@ -72,8 +75,67 @@ protected:
    /// The result of dynamic-casting P to SparseMatrix pointer.
    const SparseMatrix *cP; // not owned
 
+   /** @brief Cached CSR positions for one dense element or face submatrix. */
+   struct GradientScatterMap
+   {
+      /// Number of rows and columns in the dense submatrix; zero means no map.
+      int ndofs = 0;
+      /// Offset of this map's positions in the corresponding flat array.
+      std::size_t offset = 0;
+   };
+
+   /// Whether the gradient scatter cache is enabled.
+   bool gradient_scatter_enabled = false;
+
+   /// Cached scatter maps for domain elements.
+   mutable std::vector<GradientScatterMap> domain_scatter_maps;
+   /// Cached scatter maps for boundary elements.
+   mutable std::vector<GradientScatterMap> bdr_scatter_maps;
+   /// Cached scatter maps for interior faces.
+   mutable std::vector<GradientScatterMap> face_scatter_maps;
+   /// Cached scatter maps for boundary faces.
+   mutable std::vector<GradientScatterMap> bdr_face_scatter_maps;
+
+   /** @brief Signed CSR positions for the domain, boundary, interior-face, and
+       boundary-face scatter maps.
+
+       A nonnegative value is an index into the #Grad data array. A negative
+       value -(pos+1) subtracts the corresponding entry at index @a pos. */
+   mutable std::vector<int> domain_scatter_positions;
+   mutable std::vector<int> bdr_scatter_positions;
+   mutable std::vector<int> face_scatter_positions;
+   mutable std::vector<int> bdr_face_scatter_positions;
+
+   /// True when the scatter maps match the current #Grad layout.
+   mutable bool gradient_scatter_ready = false;
+   /// Cached #Grad CSR row and column arrays used to validate the layout.
+   mutable std::vector<int> grad_scatter_I;
+   mutable std::vector<int> grad_scatter_J;
+   mutable int grad_scatter_height = 0;
+   mutable int grad_scatter_width = 0;
+   mutable int grad_scatter_nnz = 0;
+
    bool Serial() const { return (!P || cP); }
    const Vector &Prolongate(const Vector &x) const;
+
+   /// Clear all cached gradient scatter maps.
+   void ClearGradientScatterCache() const;
+
+   /// Build or validate the cached gradient scatter maps.
+   /** @return True if the cache can be used for the current #Grad layout. */
+   bool PrepareGradientScatterCache() const;
+
+   /// Build the scatter map for one set of vertex dofs.
+   bool BuildGradientScatterMap(const Array<int> &vdofs,
+                                GradientScatterMap &map,
+                                std::vector<int> &positions) const;
+
+   /// Add a dense submatrix using a cached scatter map.
+   void AddGradientSubMatrix(const GradientScatterMap &map,
+                             const std::vector<int> &positions,
+                             const Array<int> &vdofs,
+                             const DenseMatrix &elmat,
+                             real_t *data, int skip_zeros) const;
 
 public:
    /// Construct a NonlinearForm on the given FiniteElementSpace, @a f.
@@ -112,38 +174,91 @@ public:
        This method must be called before "assembly" with Setup(). */
    void SetAssemblyLevel(AssemblyLevel assembly_level);
 
+   /** @brief Enable caching of the element-to-CSR positions used by
+       GetGradient().
+
+       When enabled, the first call to GetGradient() that assembles a finalized
+       gradient records the CSR position of every entry of each element, face,
+       and boundary submatrix. Subsequent calls reuse those positions instead
+       of searching for the entries with SparseMatrix::AddSubMatrix(). The
+       cache is only used with AssemblyLevel::LEGACY and is invalidated by
+       Update(), SetAssemblyLevel(), changes to the integrators (including
+       access through GetDNFI() or GetBNFI()), and when the gradient sparsity
+       pattern changes.
+
+       The cache stores one signed integer per entry of every domain, boundary,
+       interior-face, and boundary-face submatrix, plus copies of the CSR row
+       and column arrays used to validate the layout and small per-submatrix
+       map metadata. Its memory use is roughly
+       (sum_e ndofs_e^2 + sum_b ndofs_b^2 + sum_f (ndofs_f1 + ndofs_f2)^2 +
+       sum_bf ndofs_bf^2 + nnz + Height()) * sizeof(int).
+       It is disabled by default.
+
+       @note The cached maps are updated lazily by GetGradient(), so concurrent
+       calls to GetGradient() on the same NonlinearForm are not thread-safe.
+
+       @param enable If true, enable the cache; if false, disable it and release
+       any cached maps. */
+   void EnableGradientAssemblyCache(bool enable = true)
+   {
+      gradient_scatter_enabled = enable;
+      ClearGradientScatterCache();
+   }
+
+   /// Return whether the gradient assembly cache is enabled.
+   bool GradientAssemblyCacheIsEnabled() const
+   {
+      return gradient_scatter_enabled;
+   }
+
    FiniteElementSpace *FESpace() { return fes; }
    const FiniteElementSpace *FESpace() const { return fes; }
 
    /// Adds new Domain Integrator.
    void AddDomainIntegrator(NonlinearFormIntegrator *nlfi)
-   { dnfi.Append(nlfi); dnfi_marker.Append(NULL); }
+   { dnfi.Append(nlfi); dnfi_marker.Append(NULL); ClearGradientScatterCache(); }
 
    /// Adds new Domain Integrator, restricted to specific attributes.
    void AddDomainIntegrator(NonlinearFormIntegrator *nlfi,
                             Array<int> &elem_marker)
-   { dnfi.Append(nlfi); dnfi_marker.Append(&elem_marker); }
+   {
+      dnfi.Append(nlfi);
+      dnfi_marker.Append(&elem_marker);
+      ClearGradientScatterCache();
+   }
 
    /// Access all integrators added with AddDomainIntegrator().
-   Array<NonlinearFormIntegrator*> *GetDNFI() { return &dnfi; }
+   Array<NonlinearFormIntegrator*> *GetDNFI()
+   {
+      ClearGradientScatterCache();
+      return &dnfi;
+   }
    const Array<NonlinearFormIntegrator*> *GetDNFI() const { return &dnfi; }
 
    /// Adds new Boundary Integrator.
    void AddBoundaryIntegrator(NonlinearFormIntegrator *nlfi)
-   { bnfi.Append(nlfi); bnfi_marker.Append(NULL); }
+   { bnfi.Append(nlfi); bnfi_marker.Append(NULL); ClearGradientScatterCache(); }
 
    /// Adds new Boundary Integrator, restricted to specific attributes.
    void AddBoundaryIntegrator(NonlinearFormIntegrator *nlfi,
                               Array<int> &elem_marker)
-   { bnfi.Append(nlfi); bnfi_marker.Append(&elem_marker); }
+   {
+      bnfi.Append(nlfi);
+      bnfi_marker.Append(&elem_marker);
+      ClearGradientScatterCache();
+   }
 
    /// Access all integrators added with AddBoundaryIntegrator().
-   Array<NonlinearFormIntegrator*> *GetBNFI() { return &bnfi; }
+   Array<NonlinearFormIntegrator*> *GetBNFI()
+   {
+      ClearGradientScatterCache();
+      return &bnfi;
+   }
    const Array<NonlinearFormIntegrator*> *GetBNFI() const { return &bnfi; }
 
    /// Adds new Interior Face Integrator.
    void AddInteriorFaceIntegrator(NonlinearFormIntegrator *nlfi)
-   { fnfi.Append(nlfi); }
+   { fnfi.Append(nlfi); ClearGradientScatterCache(); }
 
    /** @brief Access all interior face integrators added with
        AddInteriorFaceIntegrator(). */
@@ -152,13 +267,17 @@ public:
 
    /// Adds new Boundary Face Integrator.
    void AddBdrFaceIntegrator(NonlinearFormIntegrator *nlfi)
-   { bfnfi.Append(nlfi); bfnfi_marker.Append(NULL); }
+   { bfnfi.Append(nlfi); bfnfi_marker.Append(NULL); ClearGradientScatterCache(); }
 
    /** @brief Adds new Boundary Face Integrator, restricted to specific boundary
        attributes. */
    void AddBdrFaceIntegrator(NonlinearFormIntegrator *nfi,
                              Array<int> &bdr_marker)
-   { bfnfi.Append(nfi); bfnfi_marker.Append(&bdr_marker); }
+   {
+      bfnfi.Append(nfi);
+      bfnfi_marker.Append(&bdr_marker);
+      ClearGradientScatterCache();
+   }
 
    /** @brief Access all boundary face integrators added with
        AddBdrFaceIntegrator(). */
