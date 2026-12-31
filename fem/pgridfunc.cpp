@@ -839,7 +839,11 @@ void ParGridFunction::ProjectBdrCoefficient(
    Coefficient *coeff[], VectorCoefficient *vcoeff, const Array<int> &attr)
 {
    Array<int> values_counter;
-   AccumulateAndCountBdrValues(coeff, vcoeff, attr, values_counter);
+   internal::RunLocalWithCollectiveError(pfes->GetComm(), "Boundary projection",
+                                         [&]
+   {
+      AccumulateAndCountBdrValues(coeff, vcoeff, attr, values_counter);
+   });
 
    Vector values(Size());
    for (int i = 0; i < values.Size(); i++)

@@ -11,6 +11,8 @@
 
 #include "mfem.hpp"
 #include "unit_tests.hpp"
+#include <limits>
+#include <sstream>
 
 using namespace mfem;
 
@@ -430,6 +432,220 @@ TEST_CASE("Piecewise Constant Coefficient", "[Coefficient]")
       }
    }
 }
+
+TEST_CASE("Grid function projection onto refined element quadrature",
+          "[Coefficient][LOR][GPU]")
+{
+   Mesh mesh = Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL);
+   Mesh refined = Mesh::MakeRefined(mesh, 2, BasisType::GaussLobatto);
+   H1_FECollection collection(2, 2);
+   const bool use_refined = GENERATE(false, true);
+   CAPTURE(use_refined);
+   QuadratureSpace quadrature(use_refined ? &refined : &mesh, 3);
+
+   auto check = [&](auto &analytic)
+   {
+      const int vdim = analytic.GetCoefficientSize();
+      FiniteElementSpace space(&mesh, &collection, vdim);
+      GridFunction field(&space);
+      field.ProjectCoefficient(analytic);
+      QuadratureFunction actual(quadrature, vdim), expected(quadrature, vdim);
+      actual = -1.0;
+      actual.ProjectGridFunction(field);
+      analytic.Project(expected);
+      actual -= expected;
+      REQUIRE(actual.Normlinf() < 32 * std::numeric_limits<real_t>::epsilon());
+   };
+
+   SECTION("Scalar material")
+   {
+      FunctionCoefficient analytic([](const Vector &point)
+      { return 1.0 + point[0] + 2.0 * point[1]; });
+      check(analytic);
+   }
+   SECTION("Vector field")
+   {
+      VectorFunctionCoefficient analytic(2, [](const Vector &pt, Vector &value)
+      {
+         value[0] = 1.0 + pt[0] + 2.0 * pt[1];
+         value[1] = 3.0 - pt[0] * pt[1];
+      });
+      check(analytic);
+   }
+}
+
+TEST_CASE("Sample projection preserves quadrature space ownership",
+          "[Coefficient][QuadratureFunction][GPU]")
+{
+   const int components = GENERATE(1, 3);
+   Mesh mesh = Mesh::MakeCartesian2D(1, 1, Element::QUADRILATERAL);
+   QuadratureSpace sampling(&mesh, 3);
+   QuadratureFunction original(sampling, components);
+   original = 2.0;
+   std::stringstream serialized;
+   original.Save(serialized);
+   QuadratureFunction source(&mesh, serialized);
+   serialized.seekg(0);
+   QuadratureFunction destination(&mesh, serialized), empty;
+   auto *owned_space = destination.GetSpace();
+   REQUIRE(owned_space != source.GetSpace());
+   destination = 0.0;
+   const auto check = [&](CoefficientBase &coefficient)
+   {
+      coefficient.Project(destination);
+      REQUIRE(destination.GetSpace() == owned_space);
+      REQUIRE(destination.OwnsSpace());
+      REQUIRE(source.OwnsSpace());
+      coefficient.Project(empty);
+      REQUIRE(empty.GetSpace() == source.GetSpace());
+      REQUIRE_FALSE(empty.OwnsSpace());
+      source.HostRead();
+      for (const auto *result : {&destination, &empty})
+      {
+         REQUIRE(result->GetVDim() == components);
+         result->HostRead();
+         REQUIRE(result->DistanceTo(source) == MFEM_Approx(0.0));
+      }
+      source = 7.0;
+      REQUIRE(destination.Min() == MFEM_Approx(2.0));
+      REQUIRE(empty.Min() == MFEM_Approx(2.0));
+   };
+   if (components == 1)
+   {
+      QuadratureFunctionCoefficient coefficient(source);
+      check(coefficient);
+   }
+   else
+   {
+      VectorQuadratureFunctionCoefficient coefficient(source);
+      check(coefficient);
+   }
+}
+
+TEST_CASE("Sample projection compares derived quadrature layouts",
+          "[Coefficient][QuadratureFunction][GPU]")
+{
+   struct SampleSpace : QuadratureSpace
+   {
+      using QuadratureSpace::QuadratureSpace;
+      bool reverse_entities = false, reverse_points = false;
+      ElementTransformation *GetTransformation(int entity) override
+      {
+         return QuadratureSpace::GetTransformation(
+                   reverse_entities ? ne-1-entity : entity);
+      }
+      int GetEntityIndex(const ElementTransformation &transformation) const override
+      {
+         const int entity = QuadratureSpace::GetEntityIndex(transformation);
+         return reverse_entities ? ne-1-entity : entity;
+      }
+      int GetPermutedIndex(int entity, int point) const override
+      {
+         return reverse_points ? GetIntRule(entity).GetNPoints()-1-point : point;
+      }
+   };
+   Mesh mesh = Mesh::MakeCartesian2D(2, 1, Element::QUADRILATERAL);
+   QuadratureSpace standard(&mesh, 3);
+   SampleSpace first(&mesh, 3), second(&mesh, 3);
+   REQUIRE(standard.HasSameSampling(first));
+   REQUIRE(first.HasSameSampling(standard));
+   REQUIRE(first.HasSameSampling(second));
+   QuadratureFunction source(first), result(second);
+   source = 3.0;
+   result.CopyValues(source);
+   REQUIRE(result.Min() == 3.0);
+   CoefficientVector reference(second);
+   reference.MakeRef(source);
+   REQUIRE(reference.HostRead() == source.HostRead());
+
+   struct SampleFaces : FaceQuadratureSpace
+   {
+      using FaceQuadratureSpace::FaceQuadratureSpace;
+   };
+   FaceQuadratureSpace faces(mesh, 3, FaceType::Boundary);
+   SampleFaces derived_faces(mesh, 3, FaceType::Boundary);
+   REQUIRE(faces.HasSameSampling(derived_faces));
+   REQUIRE(derived_faces.HasSameSampling(faces));
+
+   SECTION("Different entity order") { second.reverse_entities = true; }
+   SECTION("Different point order") { second.reverse_points = true; }
+   REQUIRE_FALSE(first.HasSameSampling(second));
+   REQUIRE_FALSE(second.HasSameSampling(first));
+   first.reverse_entities = second.reverse_entities;
+   first.reverse_points = second.reverse_points;
+   REQUIRE(first.HasSameSampling(second));
+}
+
+TEST_CASE("Sample projection honors selected vector components",
+          "[Coefficient][QuadratureFunction][GPU]")
+{
+   const int first = GENERATE(0, 1);
+   const int count = GENERATE(1, 2);
+   Mesh mesh = Mesh::MakeCartesian2D(2, 1, Element::QUADRILATERAL);
+   QuadratureSpace space(&mesh, 3);
+   QuadratureFunction source(space, 3), result;
+   auto *values = source.HostWrite();
+   for (int entry = 0; entry < source.Size(); ++entry) { values[entry] = entry; }
+   VectorQuadratureFunctionCoefficient coefficient(source);
+   CoefficientVector vector(space);
+   coefficient.Project(vector);
+   REQUIRE(vector.HostRead() == source.HostRead());
+   coefficient.SetComponent(first, count);
+   coefficient.Project(vector);
+   coefficient.Project(result);
+   REQUIRE(result.GetSpace() == &space);
+   REQUIRE_FALSE(result.OwnsSpace());
+   REQUIRE(result.GetVDim() == count);
+   REQUIRE(vector.GetVDim() == count);
+   coefficient.Project(source);
+   const Vector *outputs[] = {&vector, &result, &source};
+   for (const Vector *output : outputs)
+   {
+      REQUIRE(output->Size() == count*space.GetSize());
+      const auto *samples = output->HostRead();
+      for (int entry = 0; entry < output->Size(); ++entry)
+      {
+         REQUIRE(samples[entry] == 3*(entry/count) + first + entry%count);
+      }
+   }
+}
+
+#ifdef MFEM_USE_EXCEPTIONS
+TEST_CASE("Sample projection requires matching ordered points",
+          "[Coefficient][QuadratureFunction][GPU]")
+{
+   Mesh mesh = Mesh::MakeCartesian2D(1, 1, Element::QUADRILATERAL);
+   const auto &rule = IntRules.Get(Geometry::SQUARE, 3);
+   IntegrationRule copy(rule);
+   const bool permute = GENERATE(false, true);
+   if (permute)
+   {
+      auto *points = copy.HostReadWrite();
+      std::swap(points[0].x, points[1].x);
+   }
+   QuadratureSpace original(mesh, rule), other(mesh, copy);
+   QuadratureFunction source(original), destination(other);
+   source = 4.0;
+   QuadratureFunctionCoefficient coefficient(source);
+   CoefficientVector reference(other, CoefficientStorage::CONSTANTS);
+   if (permute)
+   {
+      REQUIRE_THROWS_AS(coefficient.Project(destination), ErrorException);
+      REQUIRE_THROWS_AS(coefficient.Project(reference), ErrorException);
+      REQUIRE(destination.GetSpace() == &other);
+   }
+   else
+   {
+      coefficient.Project(destination);
+      coefficient.Project(reference);
+      REQUIRE(destination.GetSpace() == &other);
+      destination.HostRead();
+      source.HostRead();
+      REQUIRE(destination.DistanceTo(source) == MFEM_Approx(0.0));
+      REQUIRE(reference.Size() == source.Size());
+   }
+}
+#endif
 
 TEST_CASE("Project Sum/Product/Ratio Coefficients", "[Coefficient][GPU]")
 {

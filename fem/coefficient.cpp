@@ -2009,12 +2009,11 @@ void VectorQuadratureFunctionCoefficient::SetComponent(int index_, int length_)
    MFEM_VERIFY(index_ >= 0, "Index must be >= 0");
    MFEM_VERIFY(index_ < QuadF.GetVDim(),
                "Index must be < QuadratureFunction length");
-   index = index_;
-
    MFEM_VERIFY(length_ > 0, "Length must be > 0");
-   MFEM_VERIFY(length_ <= QuadF.GetVDim() - index,
+   MFEM_VERIFY(length_ <= QuadF.GetVDim() - index_,
                "Length must be <= (QuadratureFunction length - index)");
 
+   index = index_;
    vdim = length_;
 }
 
@@ -2049,14 +2048,44 @@ void VectorQuadratureFunctionCoefficient::Eval(Vector &V,
    return;
 }
 
+static QuadratureFunction SelectComponents(const QuadratureFunction &source,
+                                           int first, int count)
+{
+   const auto *space = source.GetSpace();
+   const int stride = source.GetVDim();
+   MFEM_VERIFY(space && source.Size() == 1LL*space->GetSize()*stride,
+               "Invalid quadrature sample count.");
+   MFEM_VERIFY(first >= 0 && count > 0 && first <= stride - count,
+               "Selected components exceed the source dimension.");
+   QuadratureFunction selected(const_cast<QuadratureSpaceBase*>(space), count);
+   const auto *values = source.Read();
+   auto *result = selected.Write();
+   mfem::forall(space->GetSize(), [=] MFEM_HOST_DEVICE(int point)
+   {
+      for (int component = 0; component < count; ++component)
+      {
+         result[point*count + component] = values[point*stride + first + component];
+      }
+   });
+   return selected;
+}
+
 void VectorQuadratureFunctionCoefficient::Project(CoefficientVector &vec)
 {
-   vec.MakeRef(QuadF);
+   if (index == 0 && vdim == QuadF.GetVDim()) { vec.MakeRef(QuadF); }
+   else
+   {
+      const auto selected = SelectComponents(QuadF, index, vdim);
+      auto &qf = vec.SetupQuadratureFunction(vdim);
+      qf.CopyValues(selected);
+      vec.SyncMemory(qf);
+   }
 }
 
 void VectorQuadratureFunctionCoefficient::Project(QuadratureFunction &qf)
 {
-   qf = QuadF;
+   if (index == 0 && vdim == QuadF.GetVDim()) { qf.CopyValues(QuadF); }
+   else { qf.CopyValues(SelectComponents(QuadF, index, vdim)); }
 }
 
 QuadratureFunctionCoefficient::QuadratureFunctionCoefficient(
@@ -2068,6 +2097,9 @@ QuadratureFunctionCoefficient::QuadratureFunctionCoefficient(
 real_t QuadratureFunctionCoefficient::Eval(ElementTransformation &T,
                                            const IntegrationPoint &ip)
 {
+   MFEM_VERIFY(T.mesh == QuadF.GetSpace()->GetMesh(),
+               "Cannot evaluate a QuadratureFunctionCoefficient on a "
+               "different mesh.");
    QuadF.HostRead();
    Vector temp(1);
    const int el_idx = QuadF.GetSpace()->GetEntityIndex(T);
@@ -2086,7 +2118,7 @@ void QuadratureFunctionCoefficient::Project(CoefficientVector &vec)
 
 void QuadratureFunctionCoefficient::Project(QuadratureFunction &qf)
 {
-   qf = QuadF;
+   qf.CopyValues(QuadF);
 }
 
 
@@ -2146,12 +2178,12 @@ void CoefficientVector::ProjectTranspose(MatrixCoefficient &coeff)
 
 void CoefficientVector::MakeRef(const QuadratureFunction &qf_)
 {
-   vdim = qf_.GetVDim();
    const QuadratureSpaceBase *qs2 = qf_.GetSpace();
-   MFEM_CONTRACT_VAR(qs2); // qs2 used only for asserts
-   MFEM_VERIFY(qs2 != NULL, "Invalid QuadratureSpace.")
-   MFEM_VERIFY(qs2->GetMesh() == qs.GetMesh(), "Meshes differ.");
-   MFEM_VERIFY(qs2->GetOrder() == qs.GetOrder(), "Orders differ.");
+   MFEM_VERIFY(qs2 && qs.HasSameSampling(*qs2),
+               "Cannot reference samples from an incompatible quadrature space.");
+   MFEM_VERIFY(qf_.Size() == 1LL*qs.GetSize()*qf_.GetVDim(),
+               "Invalid quadrature sample count.");
+   vdim = qf_.GetVDim();
    Vector::MakeRef(const_cast<QuadratureFunction&>(qf_), 0, qf_.Size());
 }
 

@@ -3910,14 +3910,25 @@ public:
     $$
     where $\varepsilon(v) = \frac{1}{2} (\mathrm{grad}(v) + \mathrm{grad}(v)^{\mathrm{T}})$.
     This is a 'Vector' integrator, i.e. defined for FE spaces
-    using multiple copies of a scalar FE space. */
+    using multiple copies of a scalar FE space.
+
+    On CUDA and HIP, partial and element assembly on tensor-product elements
+    require quadrature rules within the geometry interpolator's limits:
+    DeviceDofQuadLimits::MAX_Q1D points per direction on quadrilaterals,
+    DeviceDofQuadLimits::MAX_INTERP_1D on hexahedra, and at most 1024 points
+    per element. Tensor gradient interpolation also limits the number of basis
+    functions per direction to DeviceDofQuadLimits::MAX_D1D on quadrilaterals
+    and DeviceDofQuadLimits::MAX_INTERP_1D on hexahedra. The native partial
+    assembly kernels do not support CEED backends. If an integrator is shared
+    between partial and element assembly, reassemble the partial form after
+    assembling the element form before applying the partial form again. */
 class ElasticityIntegrator : public BilinearFormIntegrator
 {
    friend class ElasticityComponentIntegrator;
 
 protected:
-   real_t q_lambda, q_mu;
-   Coefficient *lambda, *mu;
+   real_t q_lambda = 0.0, q_mu = 0.0;
+   Coefficient *lambda = nullptr, *mu = nullptr;
 
 private:
 #ifndef MFEM_THREAD_SAFE
@@ -3928,31 +3939,64 @@ private:
 
    // PA extension
 
-   const DofToQuad *maps;         ///< Not owned
-   const GeometricFactors *geom;  ///< Not owned
-   int vdim, ndofs;
-   const FiniteElementSpace *fespace;   ///< Not owned.
+   const DofToQuad *maps = nullptr;         ///< Not owned
+   const DofToQuad *tensor_maps = nullptr;  ///< Not owned
+   int vdim = 0, ndofs = 0;
+   const FiniteElementSpace *fespace = nullptr;   ///< Not owned.
 
    std::unique_ptr<QuadratureSpace> q_space;
+   long q_space_sequence = 0;
    /// Coefficients projected onto q_space
    std::unique_ptr<CoefficientVector> lambda_quad, mu_quad;
-   /// Workspace vector
+   /// Compact PA data: inv(J), lambda*det(J)*w, mu*det(J)*w.
+   Vector pa_data;
+   /// Node sequence of the inverse Jacobians in @a pa_data.
+   long pa_geom_sequence = -1;
+   /// Workspace used only by the generic (non-tensor) apply path.
+   /// Layout: reference derivatives, then flux (each vdim*vdim).
    std::unique_ptr<QuadratureFunction> q_vec;
 
-   /// Set up the quadrature space and project lambda and mu coefficients
    void SetUpQuadratureSpaceAndCoefficients(const FiniteElementSpace &fes);
 
-   /// @brief Set up the data shared by the PA and EA kernels: quadrature
-   /// space, projected coefficients, DofToQuad maps and geometric factors.
-   void SetUpAssemblyData(const FiniteElementSpace &fes);
+   /// Reuse the geometry and refresh the weighted materials on every assembly.
+   void EnsureSharedPAData(Mesh &mesh, const IntegrationRule &rule);
+
+   const DofToQuad &SetUpAssemblyData(const FiniteElementSpace &fes);
+   static void InitKernels();
 
 public:
+   /// Tensor PA apply arguments: ne, maps, pa_data, x, y
+   using ApplyKernelType = void(*)(const int, const DofToQuad&,
+                                   const Vector&, const Vector&, Vector&);
+private:
+   /// Cached specialized tensor apply; null on the generic path.
+   ApplyKernelType tensor_apply = nullptr;
+public:
+   /// Dispatch parameters: dim, d1d, q1d
+   MFEM_REGISTER_KERNELS(ApplyPAKernels, ApplyKernelType, (int, int, int));
+   struct Kernels { Kernels(); };
+   /** @brief Register a tensor PA apply kernel for dimension 2 or 3.
+       Include fem/integ/bilininteg_elasticity_kernels.hpp to register a custom
+       kernel. Requires 0 < D1D <= Q1D, with Q1D at most DofQuadLimits::MAX_Q1D
+       in 2D or 7 in 3D. */
+   template <int DIM, int D1D, int Q1D>
+   static void AddSpecialization()
+   {
+      ApplyPAKernels::Specialization<DIM, D1D, Q1D>::Add();
+   }
+
    ElasticityIntegrator(Coefficient &l, Coefficient &m)
-   { lambda = &l; mu = &m; }
+   {
+      lambda = &l; mu = &m;
+      InitKernels();
+   }
    /** With this constructor $\lambda = q_l m$ and $\mu = q_m m$
        if $dim q_l + 2 q_m = 0$ then $tr(\sigma) = 0$. */
    ElasticityIntegrator(Coefficient &m, real_t q_l, real_t q_m)
-   { lambda = NULL; mu = &m; q_lambda = q_l; q_mu = q_m; }
+   {
+      lambda = nullptr; mu = &m; q_lambda = q_l; q_mu = q_m;
+      InitKernels();
+   }
 
    void AssembleElementMatrix(const FiniteElement &el,
                               ElementTransformation &Tr,
@@ -4007,23 +4051,46 @@ public:
 /// @brief Integrator that computes the PA action of one of the blocks in an
 /// ElasticityIntegrator, considering the elasticity operator as a dim x dim
 /// block operator.
+/// Reassemble this integrator before applying it in partial assembly if it has
+/// been used for element assembly or its parent has replaced its quadrature space.
 class ElasticityComponentIntegrator : public BilinearFormIntegrator
 {
    ElasticityIntegrator &parent;
    const int i_block;
    const int j_block;
 
-   const DofToQuad *maps;         ///< Not owned
-   const GeometricFactors *geom;  ///< Not owned
-   const FiniteElementSpace *fespace;   ///< Not owned.
+   const DofToQuad *maps = nullptr;         ///< Not owned
+   const FiniteElementSpace *fespace = nullptr;   ///< Not owned.
+   /// Generic apply scratch; derivatives then flux, each sized for a
+   /// scalar trial gradient.
+   std::unique_ptr<QuadratureFunction> q_vec;
+   long q_space_sequence = -1;
+
+   void SetUpAssemblyData(const FiniteElementSpace &fes);
+   void ApplyPA(int row, int col, const Vector &x, Vector &y) const;
 
 public:
+   /// Component PA apply arguments: ndofs, fespace, maps, pa_data, x, q_vec, y
+   using ApplyKernelType = void(*)(const int, const FiniteElementSpace&,
+                                   const DofToQuad&, const Vector&,
+                                   const Vector&, QuadratureFunction&, Vector&);
+   /// Dispatch parameters: dim, i_block, j_block
+   MFEM_REGISTER_KERNELS(ApplyPAKernels, ApplyKernelType, (int, int, int));
+   struct Kernels { Kernels(); };
+   template <int DIM, int I, int J>
+   static void AddSpecialization()
+   {
+      ApplyPAKernels::Specialization<DIM, I, J>::Add();
+   }
+
    /// @brief Given an ElasticityIntegrator, create an integrator that
    /// represents the $(i,j)$th component block.
    ///
    /// @note The parent ElasticityIntegrator must remain valid throughout the
    /// lifetime of this integrator.
    ElasticityComponentIntegrator(ElasticityIntegrator &parent_, int i_, int j_);
+   ElasticityComponentIntegrator(const ElasticityComponentIntegrator &other);
+   ElasticityComponentIntegrator(ElasticityComponentIntegrator &&) = default;
 
    using BilinearFormIntegrator::AssemblePA;
    void AssemblePA(const FiniteElementSpace &fes) override;

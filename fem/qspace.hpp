@@ -63,7 +63,7 @@ protected:
    mutable Array<int> full_offset_cache;
 
    /// The quadrature rules used for each geometry type.
-   const IntegrationRule *int_rule[Geometry::NumGeom];
+   const IntegrationRule *int_rule[Geometry::NumGeom] = {};
 
    /// Protected constructor. Used by derived classes.
    QuadratureSpaceBase(Mesh &mesh_, int order_ = 0)
@@ -118,6 +118,13 @@ public:
 
    /// Returns the mesh.
    inline Mesh *GetMesh() const { return &mesh; }
+
+   /// Return whether samples are stored on the same entities and ordered points.
+   bool HasSameSampling(const QuadratureSpaceBase &other) const;
+
+   /// Return the rule for @a geom, or nullptr if no rule is defined for it.
+   const IntegrationRule *GetGeometryIntRule(Geometry::Type geom) const
+   { return int_rule[geom]; }
 
    /// Get the (element or face) transformation of entity @a idx.
    virtual ElementTransformation *GetTransformation(int idx) = 0;

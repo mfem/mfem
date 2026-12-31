@@ -13,6 +13,7 @@
 
 #include "linalg.hpp"
 #include "../general/forall.hpp"
+#include "../general/reducers.hpp"
 #include "../general/table.hpp"
 #include "../general/sort_pairs.hpp"
 #include "../general/backends.hpp"
@@ -154,6 +155,7 @@ SparseMatrix::SparseMatrix(int *i, int *j, real_t *data, int m, int n)
      isSorted(false)
 {
    I.Wrap(i, height+1, true);
+   graph_exposed = true;
    J.Wrap(j, I[height], true);
    A.Wrap(data, I[height], true);
 
@@ -174,6 +176,7 @@ SparseMatrix::SparseMatrix(int *i, int *j, real_t *data, int m, int n,
      isSorted(issorted)
 {
    I.Wrap(i, height+1, ownij);
+   graph_exposed = true;
    J.Wrap(j, I[height], ownij);
 
 #ifdef MFEM_USE_MEMALLOC
@@ -239,6 +242,8 @@ SparseMatrix::SparseMatrix(const SparseMatrix &mat, bool copy_graph,
       {
          I = mat.I;
          J = mat.J;
+         graph_exposed = true;
+         mat.ExposeGraph();
          I.ClearOwnerFlags();
          J.ClearOwnerFlags();
       }
@@ -284,7 +289,7 @@ SparseMatrix::SparseMatrix(const SparseMatrix &mat, bool copy_graph,
    ColPtrJ = NULL;
    ColPtrNode = NULL;
    At = NULL;
-   isSorted = mat.isSorted;
+   isSorted = copy_graph ? mat.ColumnsAreSorted() : mat.isSorted;
 
    InitGPUSparse();
 }
@@ -344,6 +349,8 @@ void SparseMatrix::MakeRef(const SparseMatrix &master)
    J = master.J; J.ClearOwnerFlags();
    A = master.A; A.ClearOwnerFlags();
    isSorted = master.isSorted;
+   graph_exposed = true;
+   master.ExposeGraph();
 }
 
 void SparseMatrix::SetEmpty()
@@ -416,6 +423,7 @@ int *SparseMatrix::GetRowColumns(const int row)
 {
    MFEM_VERIFY(Finalized(), "Matrix must be finalized.");
 
+   ExposeGraph();
    return J + I[row];
 }
 
@@ -478,11 +486,42 @@ void SparseMatrix::SetWidth(int newWidth)
 }
 
 
+bool SparseMatrix::ColumnsAreSorted() const
+{
+   if (!graph_exposed.load(std::memory_order_relaxed) || !Finalized())
+   { return isSorted; }
+   if ((!I.HostIsValid() || !J.HostIsValid()) &&
+       Device::Allows(Backend::CUDA | Backend::HIP |
+                      Backend::RAJA_CUDA | Backend::RAJA_HIP))
+   {
+      const int *rows = ReadI(), *cols = ReadJ();
+      int unsorted = 0;
+      Array<int> workspace;
+      reduce(height, unsorted, [=] MFEM_HOST_DEVICE(int row, int &result)
+      {
+         for (int entry = rows[row]; entry < rows[row+1]; ++entry)
+         {
+            if (entry > rows[row] && cols[entry-1] > cols[entry])
+            { result = 1; break; }
+         }
+      }, BOrReducer<int>{}, true, workspace);
+      return !unsorted;
+   }
+   const int *rows = HostReadI();
+   const int *cols = HostReadJ();
+   for (int row = 0; row < height; ++row)
+   {
+      if (rows[row] != rows[row+1] &&
+          !std::is_sorted(cols + rows[row], cols + rows[row+1])) { return false; }
+   }
+   return true;
+}
+
 void SparseMatrix::SortColumnIndices()
 {
    MFEM_VERIFY(Finalized(), "Matrix is not Finalized!");
 
-   if (isSorted)
+   if (ColumnsAreSorted())
    {
       return;
    }
@@ -495,7 +534,7 @@ void SparseMatrix::SortColumnIndices()
       const int n = Width();
       const int nnzA = J.Capacity();
       const int *d_ia = ReadI();
-      int *d_ja = ReadWriteJ();
+      int *d_ja = mfem::ReadWrite(J, J.Capacity(), true);
 
       // Get size of temporary buffer needed to sort the column indices,
       // allocate the temporary buffer.
@@ -559,7 +598,7 @@ void SparseMatrix::SortColumnIndices()
 #endif // MFEM_USE_CUDA_OR_HIP
    {
       const int * Ip=HostReadI();
-      HostReadWriteJ();
+      mfem::ReadWrite(J, J.Capacity(), false);
       HostReadWriteData();
 
       Array<Pair<int,real_t> > row;
@@ -597,6 +636,7 @@ void SparseMatrix::MoveDiagonalFirst()
          if (J[j] == row) { break; }
       }
       const real_t diag = A[j];
+      if (j != start) { isSorted = false; }
       for ( ; j > start; j--)
       {
          J[j] = J[j-1];
@@ -3023,6 +3063,7 @@ int SparseMatrix::GetRow(const int row, Array<int> &cols, Vector &srow) const
    else
    {
       j = I[gi];
+      ExposeGraph();
       cols.MakeRef(const_cast<int*>((const int*)J) + j, I[gi+1]-j);
       srow.NewDataAndSize(
          const_cast<real_t*>((const real_t*)A) + j, cols.Size());
@@ -3064,6 +3105,7 @@ void SparseMatrix::SetRow(const int row, const Array<int> &cols,
       MFEM_ASSERT(cols.Size() == RowSize(gi), "");
       MFEM_ASSERT(cols.Size() == srow.Size(), "");
 
+      isSorted = false;
       for (int i = I[gi], j = 0; j < cols.Size(); j++, i++)
       {
          if ((gj=cols[j]) < 0) { gj = -1-gj, t = -s; }
@@ -4357,6 +4399,8 @@ void SparseMatrix::Swap(SparseMatrix &other)
 #endif
 
    mfem::Swap(isSorted, other.isSorted);
+   if (graph_exposed.load(std::memory_order_relaxed)) { other.ExposeGraph(); }
+   else if (other.graph_exposed.load(std::memory_order_relaxed)) { ExposeGraph(); }
 }
 
 SparseMatrix::~SparseMatrix()

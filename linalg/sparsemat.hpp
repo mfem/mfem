@@ -21,6 +21,7 @@
 #include "../general/table.hpp"
 #include "../general/globals.hpp"
 #include "densemat.hpp"
+#include <atomic>
 
 #if defined(MFEM_USE_HIP)
 #if (HIP_VERSION_MAJOR * 100 + HIP_VERSION_MINOR) < 502
@@ -99,6 +100,13 @@ protected:
    void SetEmpty();  // Init all entries with empty values
 
    bool useGPUSparse = true; // Use cuSPARSE or hipSPARSE if available
+
+   mutable std::atomic<bool> graph_exposed{false};
+   void ExposeGraph() const
+   {
+      if (!graph_exposed.load(std::memory_order_relaxed))
+      { graph_exposed.store(true, std::memory_order_relaxed); }
+   }
 
    // Initialize cuSPARSE/hipSPARSE
    void InitGPUSparse();
@@ -215,7 +223,9 @@ public:
    /** @brief Clear the contents of the SparseMatrix and make it a reference to
        @a master */
    /** After this call, the matrix will point to the same data as @a master but
-       it will not own its data. The @a master must be finalized. */
+       it will not own its data. The @a master must be finalized. When using
+       different memory spaces, synchronize the memory validity flags as for
+       any other pair of shared Memory objects (see Memory::Sync). */
    void MakeRef(const SparseMatrix &master);
 
    /// For backward compatibility, define Size() to be synonym of Height().
@@ -235,12 +245,12 @@ public:
    bool Empty() const { return A.Empty() && (Rows == NULL); }
 
    /// Return the array #I.
-   inline int *GetI() { return I; }
+   inline int *GetI() { ExposeGraph(); return I; }
    /// Return the array #I, const version.
    inline const int *GetI() const { return I; }
 
    /// Return the array #J.
-   inline int *GetJ() { return J; }
+   inline int *GetJ() { ExposeGraph(); return J; }
    /// Return the array #J, const version.
    inline const int *GetJ() const { return J; }
 
@@ -250,36 +260,36 @@ public:
    inline const real_t *GetData() const { return A; }
 
    // Memory access methods for the #I array.
-   Memory<int> &GetMemoryI() { return I; }
+   Memory<int> &GetMemoryI() { ExposeGraph(); return I; }
    const Memory<int> &GetMemoryI() const { return I; }
    const int *ReadI(bool on_dev = true) const
    { return mfem::Read(I, Height()+1, on_dev); }
    int *WriteI(bool on_dev = true)
-   { return mfem::Write(I, Height()+1, on_dev); }
+   { ExposeGraph(); return mfem::Write(I, Height()+1, on_dev); }
    int *ReadWriteI(bool on_dev = true)
-   { return mfem::ReadWrite(I, Height()+1, on_dev); }
+   { ExposeGraph(); return mfem::ReadWrite(I, Height()+1, on_dev); }
    const int *HostReadI() const
    { return mfem::Read(I, Height()+1, false); }
    int *HostWriteI()
-   { return mfem::Write(I, Height()+1, false); }
+   { return WriteI(false); }
    int *HostReadWriteI()
-   { return mfem::ReadWrite(I, Height()+1, false); }
+   { return ReadWriteI(false); }
 
    // Memory access methods for the #J array.
-   Memory<int> &GetMemoryJ() { return J; }
+   Memory<int> &GetMemoryJ() { ExposeGraph(); return J; }
    const Memory<int> &GetMemoryJ() const { return J; }
    const int *ReadJ(bool on_dev = true) const
    { return mfem::Read(J, J.Capacity(), on_dev); }
    int *WriteJ(bool on_dev = true)
-   { return mfem::Write(J, J.Capacity(), on_dev); }
+   { ExposeGraph(); return mfem::Write(J, J.Capacity(), on_dev); }
    int *ReadWriteJ(bool on_dev = true)
-   { return mfem::ReadWrite(J, J.Capacity(), on_dev); }
+   { ExposeGraph(); return mfem::ReadWrite(J, J.Capacity(), on_dev); }
    const int *HostReadJ() const
    { return mfem::Read(J, J.Capacity(), false); }
    int *HostWriteJ()
-   { return mfem::Write(J, J.Capacity(), false); }
+   { return WriteJ(false); }
    int *HostReadWriteJ()
-   { return mfem::ReadWrite(J, J.Capacity(), false); }
+   { return ReadWriteJ(false); }
 
    // Memory access methods for the #A array.
    Memory<real_t> &GetMemoryData() { return A; }
@@ -570,7 +580,7 @@ public:
    /// Returns whether or not CSR format has been finalized.
    bool Finalized() const { return !A.Empty(); }
    /// Returns whether or not the columns are sorted.
-   bool ColumnsAreSorted() const { return isSorted; }
+   bool ColumnsAreSorted() const;
 
    /** @brief Remove entries smaller in absolute value than a given tolerance
        @a tol. If @a fix_empty_rows is true, a zero value is inserted in the

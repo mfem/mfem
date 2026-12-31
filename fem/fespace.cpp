@@ -762,12 +762,12 @@ void FiniteElementSpace::MarkerToList(const Array<int> &marker,
    {
       if (marker[i]) { num_marked++; }
    }
-   list.SetSize(0);
-   list.HostWrite();
-   list.Reserve(num_marked);
+   list.SetSize(num_marked);
+   int *list_data = list.HostWrite();
+   int list_index = 0;
    for (int i = 0; i < marker.Size(); i++)
    {
-      if (marker[i]) { list.Append(i); }
+      if (marker[i]) { list_data[list_index++] = i; }
    }
 }
 
@@ -1607,7 +1607,8 @@ const QuadratureInterpolator *FiniteElementSpace::GetQuadratureInterpolator(
 const QuadratureInterpolator *FiniteElementSpace::GetQuadratureInterpolator(
    const QuadratureSpace &qs) const
 {
-   if (!QuadratureInterpolator::SupportsFESpace(*this))
+   if (qs.GetMesh() != GetMesh() ||
+       !QuadratureInterpolator::SupportsFESpace(*this))
    {
       return nullptr;
    }
