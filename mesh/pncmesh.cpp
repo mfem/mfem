@@ -3027,7 +3027,8 @@ int ParNCMesh::ElementSet::GetInt(int pos) const
           ((int) data[pos+3] << 24);
 }
 
-void ParNCMesh::ElementSet::FlagElements(const Array<int> &elements, char flag)
+void ParNCMesh::ElementSet::FlagElements(const Array<int> &elements, char flag,
+                                         Array<int> *roots)
 {
    for (int i = 0; i < elements.Size(); i++)
    {
@@ -3037,6 +3038,7 @@ void ParNCMesh::ElementSet::FlagElements(const Array<int> &elements, char flag)
          Element &el = ncmesh->elements[elem];
          if (el.flag == flag) { break; }
          el.flag = flag;
+         if (roots && el.parent < 0) { roots->Append(elem); }
          elem = el.parent;
       }
    }
@@ -3081,18 +3083,17 @@ void ParNCMesh::ElementSet::EncodeTree(int elem)
 
 void ParNCMesh::ElementSet::Encode(const Array<int> &elements)
 {
-   FlagElements(elements, 1);
+   Array<int> roots;
+   FlagElements(elements, 1, &roots);
+   roots.Sort(); // encode the trees in the order of the root elements
 
    // Each refinement tree that contains at least one element from the set
    // is encoded as HEADER + TREE, where HEADER is the root element number and
    // TREE is the output of EncodeTree().
-   for (int i = 0; i < ncmesh->root_state.Size(); i++)
+   for (int root : roots)
    {
-      if (ncmesh->elements[i].flag)
-      {
-         WriteInt(i);
-         EncodeTree(i);
-      }
+      WriteInt(root);
+      EncodeTree(root);
    }
    WriteInt(-1); // mark end of data
 
