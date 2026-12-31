@@ -54,6 +54,22 @@ real_t SinXSinY(const mfem::Vector& x)
    return std::sin(M_PI*x(0)) * std::sin(M_PI*x(1));
 }
 
+void R2DVectorField(const mfem::Vector& x, mfem::Vector& v)
+{
+   v.SetSize(3);
+   v(0) = x(1);
+   v(1) = -x(0);
+   v(2) = 0.0;
+}
+
+void R2DConstantZ(const mfem::Vector&, mfem::Vector& v)
+{
+   v.SetSize(3);
+   v(0) = 0.0;
+   v(1) = 0.0;
+   v(2) = 2.0;
+}
+
 }
 
 TEST_CASE("Least-squares ZZ estimator on 2D NCMesh", "[NCMesh]")
@@ -403,6 +419,89 @@ TEST_CASE("LSZZ estimator refreshes after p-refinement", "[NCMesh]")
    {
       REQUIRE(cached_errors(i) == MFEM_Approx(fresh_errors(i)));
    }
+}
+
+TEST_CASE("ZZ estimator with ND_R2D solution and RT_R2D flux",
+          "[Estimator][ND_R2D_FECollection][RT_R2D_FECollection]")
+{
+   auto geom = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+   CAPTURE(geom);
+   Mesh mesh = Mesh::MakeCartesian2D(2, 2, geom);
+
+   ND_R2D_FECollection nd_fec(1, 2);
+   FiniteElementSpace nd_fes(&mesh, &nd_fec);
+   GridFunction u(&nd_fes);
+   VectorFunctionCoefficient u_coef(3, testhelper::R2DVectorField);
+   u.ProjectCoefficient(u_coef);
+
+   RT_R2D_FECollection rt_fec(0, 2);
+   FiniteElementSpace rt_fes(&mesh, &rt_fec);
+   CurlCurlIntegrator integ;
+   ZienkiewiczZhuEstimator estimator(integ, u, rt_fes);
+
+   const Vector &local_errors = estimator.GetLocalErrors();
+   REQUIRE(local_errors.Size() == mesh.GetNE());
+   for (int i = 0; i < local_errors.Size(); i++)
+   {
+      REQUIRE(std::isfinite(local_errors(i)));
+      REQUIRE(local_errors(i) >= 0.0);
+   }
+   REQUIRE(std::isfinite(estimator.GetTotalError()));
+   REQUIRE(estimator.GetTotalError() >= 0.0);
+
+   // Verify that ComputeFluxEnergy accounts for all three components of an
+   // RT_R2D flux on a planar mesh.
+   GridFunction flux(&rt_fes);
+   VectorFunctionCoefficient flux_coef(3, testhelper::R2DConstantZ);
+   flux.ProjectCoefficient(flux_coef);
+   Array<int> vdofs;
+   rt_fes.GetElementVDofs(0, vdofs);
+   Vector fl;
+   flux.GetSubVector(vdofs, fl);
+   ElementTransformation *T = rt_fes.GetElementTransformation(0);
+   const IntegrationRule &ir = IntRules.Get(geom, 2);
+   real_t area = 0.0;
+   for (int i = 0; i < ir.GetNPoints(); i++)
+   {
+      const IntegrationPoint &ip = ir.IntPoint(i);
+      T->SetIntPoint(&ip);
+      area += ip.weight * T->Weight();
+   }
+   const real_t energy = integ.ComputeFluxEnergy(*rt_fes.GetFE(0), *T, fl);
+   REQUIRE(energy == MFEM_Approx(4.0 * area));
+}
+
+TEST_CASE("CurlCurlIntegrator flux energy preserves PA state",
+          "[Estimator][ND_R2D_FECollection][RT_R2D_FECollection]")
+{
+   Mesh mesh = Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL);
+   ND_FECollection nd_fec(1, 2);
+   FiniteElementSpace nd_fes(&mesh, &nd_fec);
+   RT_R2D_FECollection rt_fec(0, 2);
+   FiniteElementSpace rt_fes(&mesh, &rt_fec);
+
+   GridFunction flux(&rt_fes);
+   VectorFunctionCoefficient flux_coef(3, testhelper::R2DConstantZ);
+   flux.ProjectCoefficient(flux_coef);
+   Array<int> vdofs;
+   rt_fes.GetElementVDofs(0, vdofs);
+   Vector fl;
+   flux.GetSubVector(vdofs, fl);
+
+   CurlCurlIntegrator *integ = new CurlCurlIntegrator;
+   BilinearForm a(&nd_fes);
+   a.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+   a.AddDomainIntegrator(integ);
+   a.Assemble();
+   Vector x(nd_fes.GetTrueVSize()), y_before(nd_fes.GetTrueVSize());
+   Vector y_after(nd_fes.GetTrueVSize());
+   x.Randomize(1);
+   a.Mult(x, y_before);
+   integ->ComputeFluxEnergy(*rt_fes.GetFE(0),
+                            *rt_fes.GetElementTransformation(0), fl);
+   a.Mult(x, y_after);
+   y_after -= y_before;
+   REQUIRE(y_after.Normlinf() == 0.0);
 }
 
 #ifdef MFEM_USE_MPI

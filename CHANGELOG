@@ -84,6 +84,11 @@ Discretization improvements
 - Fixed the assembly of vector delta coefficients in LinearForm with high order
   Nedelec spaces.
 
+- Fixed CurlCurlIntegrator::ComputeFluxEnergy for vector finite elements whose
+  range dimension differs from the reference dimension, such as RT_R2D on
+  planar meshes, and restored the Zienkiewicz-Zhu error estimator for these
+  spaces.
+
 Meshing improvements
 --------------------
 - Improved uniform refinement of meshes containing pyramids by supporting

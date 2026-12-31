@@ -2468,14 +2468,14 @@ real_t CurlCurlIntegrator::ComputeFluxEnergy(const FiniteElement &fluxelem,
                                              Vector &flux, Vector *d_energy)
 {
    int nd = fluxelem.GetDof();
-   dim = fluxelem.GetDim();
+   const int vdim = fluxelem.GetRangeDim();
 
 #ifdef MFEM_THREAD_SAFE
    DenseMatrix vshape;
 #endif
-   vshape.SetSize(nd, dim);
-   pointflux.SetSize(dim);
-   if (d_energy) { vec.SetSize(dim); }
+   vshape.SetSize(nd, vdim);
+   pointflux.SetSize(vdim);
+   if (d_energy) { vec.SetSize(vdim); }
 
    int order = 2 * fluxelem.GetOrder(); // <--
    const IntegrationRule &ir = IntRules.Get(fluxelem.GetGeomType(), order);
@@ -2512,13 +2512,13 @@ real_t CurlCurlIntegrator::ComputeFluxEnergy(const FiniteElement &fluxelem,
 #if ANISO_EXPERIMENTAL
       if (d_energy)
       {
-         pfluxes[i].SetSize(dim);
+         pfluxes[i].SetSize(vdim);
          Trans.Jacobian().MultTranspose(pointflux, pfluxes[i]);
 
          /*
-           DenseMatrix Jadj(dim, dim);
+           DenseMatrix Jadj(vdim, vdim);
            CalcAdjugate(Trans.Jacobian(), Jadj);
-           pfluxes[i].SetSize(dim);
+           pfluxes[i].SetSize(vdim);
            Jadj.Mult(pointflux, pfluxes[i]);
          */
 
