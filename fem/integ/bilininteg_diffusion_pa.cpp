@@ -201,6 +201,8 @@ void DiffusionIntegrator::AddAbsMultPA(const Vector &x, Vector &y) const
    {
       MFEM_ABORT("Ceed AbsMult not implemented yet");
    }
+   MFEM_VERIFY(maps && maps->mode != DofToQuad::RAGGED_TENSOR,
+               "AddAbsMultPA not implemented for ragged tensor bases");
    Vector abs_pa_data(pa_data);
    abs_pa_data.Abs();
    auto abs_maps = maps->Abs();
