@@ -770,7 +770,8 @@ void ComplexDPGWeakForm::RecoverFEMSolution(const Vector &X,
    }
    else if (!P)
    {
-      x.SyncMemory(X);
+      // X may be a separate solution vector or a view of x.
+      if (&x != &X) { x = X; }
    }
    else
    {

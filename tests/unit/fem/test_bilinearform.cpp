@@ -186,7 +186,7 @@ TEST_CASE("BilinearForm print", "[SparseMatrix][BilinearForm]")
 }
 
 
-TEST_CASE("RecoverFEMSolution with non-aliased vector", "[BilinearForm]")
+TEST_CASE("RecoverFEMSolution with non-aliased vector", "[BilinearForm][GPU]")
 {
    Mesh mesh = Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL);
    H1_FECollection fec(1, mesh.Dimension());
@@ -194,6 +194,8 @@ TEST_CASE("RecoverFEMSolution with non-aliased vector", "[BilinearForm]")
 
    Vector X(fes.GetVSize()), b(fes.GetVSize());
    for (int i = 0; i < X.Size(); i++) { X(i) = 0.25 * (i % 7) - 0.5; }
+   X.UseDevice(true);
+   X.ReadWrite();
    b = 0.0;
 
    SECTION("BilinearForm")
@@ -232,14 +234,21 @@ TEST_CASE("RecoverFEMSolution with non-aliased vector", "[BilinearForm]")
    }
 }
 
-TEST_CASE("RecoverFEMSolution with aliased vector", "[BilinearForm]")
+TEST_CASE("RecoverFEMSolution with aliased vector", "[BilinearForm][GPU]")
 {
    Mesh mesh = Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL);
    H1_FECollection fec(1, mesh.Dimension());
    FiniteElementSpace fes(&mesh, &fec);
 
-   Vector X(fes.GetVSize()), b(fes.GetVSize());
-   for (int i = 0; i < X.Size(); i++) { X(i) = 0.25 * (i % 7) - 0.5; }
+   Vector x(fes.GetVSize()), b(fes.GetVSize()), X;
+   x.UseDevice(true);
+   X.MakeRef(x, 0, x.Size());
+   const bool same_object = GENERATE(false, true);
+   CAPTURE(same_object);
+   Vector &solution = same_object ? x : X;
+   for (int i = 0; i < x.Size(); i++) { solution(i) = 0.25 * (i % 7) - 0.5; }
+   const Vector expected(solution);
+   solution.ReadWrite();
    b = 0.0;
 
    SECTION("BilinearForm")
@@ -253,12 +262,7 @@ TEST_CASE("RecoverFEMSolution with aliased vector", "[BilinearForm]")
       a.Assemble();
       a.Finalize();
 
-      Vector x;
-      x.MakeRef(X, 0, X.Size());
-      a.RecoverFEMSolution(x, b, x);
-      Vector diff(x);
-      diff -= X;
-      REQUIRE(diff.Normlinf() == MFEM_Approx(0.0));
+      a.RecoverFEMSolution(solution, b, x);
    }
 
    SECTION("Operator")
@@ -269,11 +273,10 @@ TEST_CASE("RecoverFEMSolution with aliased vector", "[BilinearForm]")
       a.Finalize();
 
       Operator &op = a.SpMat();
-      Vector x;
-      x.MakeRef(X, 0, X.Size());
-      op.RecoverFEMSolution(x, b, x);
-      Vector diff(x);
-      diff -= X;
-      REQUIRE(diff.Normlinf() == MFEM_Approx(0.0));
+      op.RecoverFEMSolution(solution, b, x);
    }
+
+   Vector diff(x);
+   diff -= expected;
+   REQUIRE(diff.Normlinf() == MFEM_Approx(0.0));
 }

@@ -119,9 +119,9 @@ Linear and nonlinear solvers
   SuperLUSolver::SetMaxSupernodeSize to set the maximum sizes of the relaxed
   supernodes and of the supernodes in SuperLU_DIST 8.0 or newer.
 
-- Fixed Operator::RecoverFEMSolution and BilinearForm::RecoverFEMSolution to
-  copy X into x when no transformations were applied and the two vectors do not
-  share data, instead of silently leaving x unchanged.
+- Fixed RecoverFEMSolution in Operator, BilinearForm, DPGWeakForm, and
+  ComplexDPGWeakForm to copy X into x when no transformations were applied
+  and the two vectors do not share data.
 
 - Fixed the PETSc wrappers on GPUs when the device memory type is an Umpire
   one (the default when MFEM is built with Umpire): the vectors given to PETSc
