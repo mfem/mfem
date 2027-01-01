@@ -71,9 +71,7 @@ private:
       const IntegrationPoint &point)
    {
       algoim::uvector<real_t, Dimension> result;
-      result(0) = point.x;
-      result(1) = point.y;
-      if constexpr (Dimension == 3) { result(2) = point.z; }
+      point.Get(result.data(), Dimension);
       return result;
    }
 };

@@ -274,8 +274,8 @@ void MomentFittingIntRules::ComputeFaceWeights(ElementTransformation& Tr)
             {
                FaceIP[ip].index = ip;
                IntegrationPoint &intp = FaceIP[ip];
-               intp.x = FaceRule.IntPoint(ip).x;
-               intp.y = FaceRule.IntPoint(ip).y;
+               intp.Set2(FaceRule.IntPoint(ip).x,
+                          FaceRule.IntPoint(ip).y);
                intp.weight = 0.;
             }
 
@@ -383,9 +383,9 @@ void MomentFittingIntRules::ComputeSurfaceWeights1D(ElementTransformation& Tr)
 {
    IntegrationPoint& intp = ir.IntPoint(0);
    IntegrationPoint ip0;
-   ip0.x = 0.;
+   ip0.Set1(0.);
    IntegrationPoint ip1;
-   ip1.x = 1.;
+   ip1.Set1(1.);
    const real_t value0 = Eval(Tr, ip0);
    const real_t value1 = Eval(Tr, ip1);
    Tr.SetIntPoint(&ip0);
@@ -399,7 +399,7 @@ void MomentFittingIntRules::ComputeSurfaceWeights1D(ElementTransformation& Tr)
    // Surface membership at an endpoint is independent of orientation.
    if (root0 || root1)
    {
-      intp.x = root0 ? 0. : 1.;
+      intp.Set1(root0 ? 0. : 1.);
       intp.weight = 1. / Tr.Weight();
    }
    else if (value0 * value1 < 0.)
@@ -423,7 +423,7 @@ void MomentFittingIntRules::ComputeSurfaceWeights1D(ElementTransformation& Tr)
    }
    else
    {
-      intp.x = .5;
+      intp.Set1(.5);
       intp.weight = 0.;
    }
 }
@@ -434,9 +434,9 @@ void MomentFittingIntRules::ComputeVolumeWeights1D(ElementTransformation& Tr)
    IntegrationRule ir2 = irs.Get(Geometry::SEGMENT, ir.GetOrder());
 
    IntegrationPoint ip0;
-   ip0.x = 0.;
+   ip0.Set1(0.);
    IntegrationPoint ip1;
-   ip1.x = 1.;
+   ip1.Set1(1.);
    const real_t value0 = Eval(Tr, ip0);
    const real_t value1 = Eval(Tr, ip1);
    Tr.SetIntPoint(&ip0);
@@ -465,7 +465,7 @@ void MomentFittingIntRules::ComputeVolumeWeights1D(ElementTransformation& Tr)
          for (int ip = 0; ip < ir.GetNPoints(); ip++)
          {
             IntegrationPoint &intp = ir.IntPoint(ip);
-            intp.x = ir2.IntPoint(ip).x * length;
+            intp.Set1(ir2.IntPoint(ip).x * length);
             intp.weight = ir2.IntPoint(ip).weight * length;
          }
       }
@@ -474,7 +474,7 @@ void MomentFittingIntRules::ComputeVolumeWeights1D(ElementTransformation& Tr)
          for (int ip = 0; ip < ir.GetNPoints(); ip++)
          {
             IntegrationPoint &intp = ir.IntPoint(ip);
-            intp.x = root_point.x + ir2.IntPoint(ip).x * length;
+            intp.Set1(root_point.x + ir2.IntPoint(ip).x * length);
             intp.weight = ir2.IntPoint(ip).weight * length;
          }
       }
@@ -484,7 +484,7 @@ void MomentFittingIntRules::ComputeVolumeWeights1D(ElementTransformation& Tr)
       for (int ip = 0; ip < ir.GetNPoints(); ip++)
       {
          IntegrationPoint &intp = ir.IntPoint(ip);
-         intp.x = ir2.IntPoint(ip).x;
+         intp.Set1(ir2.IntPoint(ip).x);
          intp.weight = 0.;
       }
    }
@@ -1522,10 +1522,8 @@ void MomentFittingIntRules::GetSurfaceIntegrationRule(ElementTransformation& Tr,
    {
       result.IntPoint(ip).index = ip;
       IntegrationPoint &intp = result.IntPoint(ip);
-      intp.x = ir.IntPoint(ip).x;
-      intp.y = ir.IntPoint(ip).y;
-      intp.z = ir.IntPoint(ip).z;
-      intp.weight = ir.IntPoint(ip).weight;
+      intp.Set3w(ir.IntPoint(ip).x, ir.IntPoint(ip).y,
+                 ir.IntPoint(ip).z, ir.IntPoint(ip).weight);
    }
 }
 
@@ -1595,10 +1593,8 @@ void MomentFittingIntRules::GetVolumeIntegrationRule(ElementTransformation& Tr,
    {
       result.IntPoint(ip).index = ip;
       IntegrationPoint &intp = result.IntPoint(ip);
-      intp.x = ir.IntPoint(ip).x;
-      intp.y = ir.IntPoint(ip).y;
-      intp.z = ir.IntPoint(ip).z;
-      intp.weight = ir.IntPoint(ip).weight;
+      intp.Set3w(ir.IntPoint(ip).x, ir.IntPoint(ip).y,
+                 ir.IntPoint(ip).z, ir.IntPoint(ip).weight);
    }
 }
 

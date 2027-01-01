@@ -447,12 +447,7 @@ CutQuadratureReport CutQuadratureGenerator::Generate(
                      "Prescribed nodes alias the output rule.");
    }
    output.Clear();
-   auto report = ValidateRequest(geometry, domain, order, fixed_points);
-   if (!report.Succeeded())
-   {
-      return report;
-   }
-   report = CheckSupportImpl(geometry, domain, order, fixed_points);
+   auto report = CheckSupport(geometry, domain, order, fixed_points);
    if (!report.Succeeded())
    {
       return report;

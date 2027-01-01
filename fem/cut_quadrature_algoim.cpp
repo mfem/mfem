@@ -272,12 +272,7 @@ struct GeneralFunction
       {
          IntegrationPoint reference;
          reference.Init(0);
-         reference.x = point(0);
-         reference.y = point(1);
-         if constexpr (Dimension == 3)
-         {
-            reference.z = point(2);
-         }
+         reference.Set(point.data(), Dimension);
          return Checked(level_set.Eval(reference) * sign);
       }
       else
@@ -308,12 +303,7 @@ struct GeneralFunction
       {
          IntegrationPoint reference;
          reference.Init(0);
-         reference.x = point(0);
-         reference.y = point(1);
-         if constexpr (Dimension == 3)
-         {
-            reference.z = point(2);
-         }
+         reference.Set(point.data(), Dimension);
          Vector gradient;
          level_set.EvalGradient(reference, gradient);
          MFEM_VERIFY(gradient.Size() == Dimension,
@@ -444,12 +434,7 @@ CutQuadratureReport ComputeGeneral(const ReferenceLevelSet &level_set,
       const auto &node = quadrature.nodes[index];
       auto &point = rule.IntPoint(index);
       point.Init(index);
-      point.x = node.x(0);
-      point.y = node.x(1);
-      if constexpr (Dimension == 3)
-      {
-         point.z = node.x(2);
-      }
+      point.Set(node.x.data(), Dimension);
       point.weight = node.w;
    }
    region = rule.GetNPoints() ? Region::Cut : Region::Empty;
@@ -675,12 +660,7 @@ CutQuadratureReport ComputePolynomialRule(
    {
       IntegrationPoint point;
       point.Init(0);
-      point.x = coordinates(0);
-      point.y = coordinates(1);
-      if constexpr (Dimension == 3)
-      {
-         point.z = coordinates(2);
-      }
+      point.Set(coordinates.data(), Dimension);
       point.weight = weight;
       nodes.push_back(point);
    };
