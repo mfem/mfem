@@ -73,6 +73,10 @@ Discretization improvements
   of order 2 and above on 3D elements with triangular faces, which previously
   ignored the DOF orientation transformations.
 
+- Fixed the ELEMENT_L2 projection of vector coefficients onto Nedelec and
+  Raviart-Thomas spaces on surface meshes, which ignored a component of the
+  coefficient or wrote out of bounds.
+
 - Fixed the group communicator of parallel variable-order H1 spaces with base
   order 2 and above, which used incorrect DOF indices for shared edges and
   faces. This affected, e.g., essential DOFs and boundary projections, and

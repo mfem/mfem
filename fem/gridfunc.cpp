@@ -2929,8 +2929,8 @@ void GridFunction::ProjectCoefficientElementL2_(VectorCoefficient &vcoeff,
          ElementTransformation &tr = *fes -> GetElementTransformation (e);
          const FiniteElement &el = *fes->GetFE(e);
          int dof = el.GetDof();
-         int dim = el.GetRangeDim();
-         shape.SetSize(dof,dim);
+         int vdim = std::max(tr.GetSpaceDim(), el.GetRangeDim());
+         shape.SetSize(dof,vdim);
          shapel2.SetSize(dof);
          elvect.SetSize(dof);
          elwght.SetSize(dof);
