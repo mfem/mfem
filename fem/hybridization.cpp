@@ -1507,7 +1507,11 @@ void Hybridization::MultC(const Vector &u, Vector &lambda, bool abs) const
       if (pC) { abs ? pC->AbsMult(u, bl) : pC->Mult(u, bl); }
       else { abs ? Ct->AbsMultTranspose(u, bl) : Ct->MultTranspose(u, bl); }
       lambda.SetSize(ReducedSize());
-      const Operator *P = P_pc ? P_pc.get() : c_pfes->GetProlongationMatrix();
+      // With one processor, GetProlongationMatrix() may be an
+      // IdentityOperator, which has no AbsMultTranspose()
+      const Operator *P = P_pc ? P_pc.get() :
+                          abs ? c_pfes->Dof_TrueDof_Matrix() :
+                          c_pfes->GetProlongationMatrix();
       abs ? P->AbsMultTranspose(bl, lambda) : P->MultTranspose(bl, lambda);
       return;
    }

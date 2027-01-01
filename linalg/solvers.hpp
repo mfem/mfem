@@ -656,6 +656,139 @@ void PCG(const Operator &A, Solver &B, const Vector &b, Vector &x,
          real_t RTOLERANCE = 1e-12, real_t ATOLERANCE = 1e-24);
 
 
+/** @brief Deflated preconditioned conjugate gradient method with subspace
+    recycling, for sequences of systems with the same (or a slowly changing)
+    SPD operator.
+
+    The iteration is restricted to the A-orthogonal complement of a deflation
+    space W of at most k vectors (Saad, Yeung, Erhel, Guyomarc'h, "A deflated
+    version of the conjugate gradient algorithm", SISC 21, 2000):
+    @verbatim
+       x0 = x + W E^{-1} W^t r,   E = W^t A W,
+       p  = z - W E^{-1} (A W)^t z   (each new search direction).
+    @endverbatim
+    If W spans (approximately) eigenvectors of B A (B: the preconditioner)
+    with outlying eigenvalues, these no longer slow down convergence. Which
+    end of the spectrum matters depends on the preconditioner: without one,
+    typically the smallest eigenvalues; with a FETI-type Dirichlet
+    preconditioner (lambda_min >= 1), the largest; see SetDeflationTarget().
+
+    With recycling (the default), a harvest space U (starting from W) is
+    updated during each solve: the search directions are stored with A p
+    and B A p (both available without extra operator or preconditioner
+    applications), and every m iterations U is replaced by k harmonic Ritz
+    vectors of B A on span{U, window of m directions} (a running
+    Rayleigh-Ritz, as in recycled CG methods), selected according to the
+    DeflationTarget. At the
+    end of the solve W is replaced by U; the solve itself uses the old W
+    throughout. The deflation space thus improves over a sequence of
+    solves, approximating a coarse space for B A.
+
+    Each iteration costs one application of A and of B, as in CG, plus
+    O(k n) work and one global reduction of k values for the projection,
+    and, amortized, O((k+m)^2 n / m) work for the harvest. Memory:
+    3 (2k + m) vectors.
+
+    The relative tolerance refers to the residual of the initial guess before
+    the deflation correction, as in CGSolver; so the deflation correction
+    counts towards convergence.
+
+    The deflation space can also be set directly with SetDeflationSpace(),
+    e.g. with a coarse space; use SetRecycleSize(0) to keep it fixed.
+
+    @note If the operator or preconditioner is changed, A W and B A W are
+    recomputed (k applications of each) at the next Mult(). */
+class DeflatedCGSolver : public IterativeSolver
+{
+public:
+   /// Which harmonic Ritz vectors are kept when recycling.
+   enum class DeflationTarget
+   {
+      SMALLEST, ///< The smallest Ritz values (e.g. no preconditioner).
+      LARGEST   ///< The largest Ritz values (e.g. FETI-type Dirichlet).
+   };
+
+protected:
+   int max_k = 10;  ///< Maximum size of the deflation space.
+   DeflationTarget target = DeflationTarget::SMALLEST;
+   int recycle_m = 20; ///< Number of search directions stored per solve.
+
+   /// Deflation space and its images; columns are vectors.
+   mutable DenseMatrix W, AW, BAW;
+   /// E^{-1}, E = W^t A W.
+   mutable DenseMatrix E_inv;
+   /// True if AW, BAW and E_inv must be recomputed from W.
+   mutable bool deflation_dirty = false;
+
+   /// Stored search directions of the current window, with A p and B A p.
+   mutable DenseMatrix P, AP, BAP;
+   /// Harvest space of the current solve, with its images.
+   mutable DenseMatrix U, AU, BAU;
+
+   mutable Vector r, z, p, q, z_old, tmp_k, mu;
+
+   /// Sum @a n values over the processors (if parallel).
+   void GlobalSum(real_t *data, int n) const;
+
+   /// y = V^t x with global inner products.
+   void MultVt(const DenseMatrix &V, const Vector &x, Vector &y) const;
+
+   /// C = U^t V with global inner products.
+   void MultUtV(const DenseMatrix &U, const DenseMatrix &V,
+                DenseMatrix &C) const;
+
+   /// Recompute AW, BAW and E_inv from W.
+   void UpdateDeflation() const;
+
+   /// Compute E_inv from W and AW.
+   void ComputeEinv() const;
+
+   /// Update the harvest space U from U and the stored search directions.
+   void Harvest(int num_stored) const;
+
+public:
+   DeflatedCGSolver() { }
+
+#ifdef MFEM_USE_MPI
+   DeflatedCGSolver(MPI_Comm comm_) : IterativeSolver(comm_) { }
+#endif
+
+   void SetOperator(const Operator &op) override;
+   void SetPreconditioner(Solver &pr) override;
+
+   /** @brief Set the maximum size of the deflation space (default 10).
+
+       For a coarse-space effect, k should be of the order of the number of
+       outlying eigenvalues, e.g. the number of subdomains for FETI-type
+       preconditioners. */
+   void SetDeflationSize(int k);
+
+   /** @brief Set which Ritz vectors are kept when recycling (default
+       SMALLEST): the end of the spectrum of B A with the outliers that limit
+       convergence. */
+   void SetDeflationTarget(DeflationTarget t) { target = t; }
+
+   /** @brief Set the number of search directions stored per solve for
+       recycling (default 20); 0 disables recycling, keeping W fixed. */
+   void SetRecycleSize(int m);
+
+   /** @brief Set the deflation space: the columns of @a W_, which must be
+       linearly independent. Recycling then starts from this space. */
+   void SetDeflationSpace(const DenseMatrix &W_);
+
+   /// Remove the deflation space.
+   void ClearDeflationSpace();
+
+   /// The current deflation space (columns).
+   const DenseMatrix &GetDeflationSpace() const { return W; }
+
+   /// The current size of the deflation space.
+   int GetDeflationSpaceSize() const { return W.Width(); }
+
+   void Mult(const Vector &b, Vector &x) const override;
+};
+
+
 /// GMRES method
 class GMRESSolver : public IterativeSolver
 {

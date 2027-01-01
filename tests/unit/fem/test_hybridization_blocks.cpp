@@ -465,4 +465,107 @@ TEST_CASE("Hybridization Dirichlet preconditioner, exact case",
    REQUIRE(PHx.Normlinf() < 1e-10*x.Normlinf());
 }
 
+#ifdef MFEM_USE_MPI
+
+TEST_CASE("Hybridization matrix-free H in parallel",
+          "[Parallel][Hybridization]")
+{
+   // Conforming ParMesh (with one processor, the prolongation of the
+   // multiplier space is then an IdentityOperator)
+   auto blocks = GENERATE(Blocks::Elements, Blocks::Groups);
+   CAPTURE(int(blocks));
+   const int dim = 2, order = 2;
+   Mesh smesh = Mesh::MakeCartesian2D(8, 8, Element::QUADRILATERAL);
+   ParMesh mesh(MPI_COMM_WORLD, smesh);
+   smesh.Clear();
+   RT_FECollection fec(order-1, dim);
+   ParFiniteElementSpace fes(&mesh, &fec);
+   Array<int> ess_tdof_list, ess_bdr(mesh.bdr_attributes.Max());
+   ess_bdr = 0;
+   ess_bdr[0] = 1;
+   fes.GetEssentialTrueDofs(ess_bdr, ess_tdof_list);
+   DG_Interface_FECollection hfec(order-1, dim);
+   ParFiniteElementSpace hfes(&mesh, &hfec);
+   ConstantCoefficient one(1.0);
+
+   // 2 x 2 groups, intersected with the processor's elements
+   Array<int> el_to_block(mesh.GetNE());
+   Array<int> renum(4);
+   renum = -1;
+   int num_blocks = 0;
+   Vector c(dim);
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      mesh.GetElementCenter(e, c);
+      const int g = 2*(c(1) > 0.5) + (c(0) > 0.5);
+      if (renum[g] < 0) { renum[g] = num_blocks++; }
+      el_to_block[e] = renum[g];
+   }
+
+   // k = 0: assembled H, k = 1: matrix-free H
+   std::unique_ptr<ParBilinearForm> a[2];
+   OperatorHandle H[2];
+   for (int k = 0; k < 2; k++)
+   {
+      a[k].reset(new ParBilinearForm(&fes));
+      a[k]->AddDomainIntegrator(new DivDivIntegrator(one));
+      a[k]->AddDomainIntegrator(new VectorFEMassIntegrator(one));
+      a[k]->EnableHybridization(&hfes, new NormalTraceJumpIntegrator(),
+                                ess_tdof_list);
+      Hybridization &hb = *a[k]->GetHybridization();
+      if (blocks == Blocks::Groups) { hb.SetBlocks(el_to_block); }
+      if (k == 1) { hb.SetMatrixFreeH(); }
+      hb.SetPreconditionerType(PrecType::DIRICHLET);
+      a[k]->Assemble();
+      a[k]->Finalize();
+      hb.GetParallelMatrix(H[k]);
+   }
+   REQUIRE(H[0].As<HypreParMatrix>() != nullptr);
+   const int n = H[0]->Height();
+   REQUIRE(H[1]->Height() == n);
+
+   Vector x(n), y(n), y_mf(n);
+   x.Randomize(1 + Mpi::WorldRank());
+   H[0]->Mult(x, y);
+   H[1]->Mult(x, y_mf);
+   y_mf -= y;
+   const real_t y_norm =
+      GlobalLpNorm(infinity(), y.Normlinf(), MPI_COMM_WORLD);
+   REQUIRE(GlobalLpNorm(infinity(), y_mf.Normlinf(), MPI_COMM_WORLD) <
+           1e-12*y_norm);
+
+   // Deflated CG on the matrix-free H with the Dirichlet preconditioner:
+   // the same solutions as CG, over a sequence of solves
+   Solver &P = a[1]->GetHybridization()->GetPreconditioner();
+   CGSolver cg(MPI_COMM_WORLD);
+   DeflatedCGSolver dcg(MPI_COMM_WORLD);
+   for (IterativeSolver *s : { (IterativeSolver*)&cg, (IterativeSolver*)&dcg })
+   {
+      s->SetOperator(*H[1]);
+      s->SetPreconditioner(P);
+      s->SetRelTol(1e-12);
+      s->SetMaxIter(2000);
+   }
+   dcg.SetDeflationSize(8);
+   dcg.SetRecycleSize(16);
+   dcg.SetDeflationTarget(DeflatedCGSolver::DeflationTarget::LARGEST);
+   Vector b(n), x_cg(n), x_dcg(n);
+   for (int s = 0; s < 3; s++)
+   {
+      b.Randomize(10 + s + 100*Mpi::WorldRank());
+      x_cg = 0.0;
+      x_dcg = 0.0;
+      cg.Mult(b, x_cg);
+      dcg.Mult(b, x_dcg);
+      REQUIRE(dcg.GetConverged());
+      x_dcg -= x_cg;
+      const real_t x_norm =
+         GlobalLpNorm(infinity(), x_cg.Normlinf(), MPI_COMM_WORLD);
+      REQUIRE(GlobalLpNorm(infinity(), x_dcg.Normlinf(), MPI_COMM_WORLD) <
+              1e-8*x_norm);
+   }
+}
+
+#endif // MFEM_USE_MPI
+
 } // namespace hybridization_blocks

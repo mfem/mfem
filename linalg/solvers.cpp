@@ -1081,6 +1081,520 @@ void PCG(const Operator &A, Solver &B, const Vector &b, Vector &x,
 }
 
 
+namespace
+{
+
+/// Symmetric eigendecomposition A = V diag(ev) V^t by cyclic Jacobi
+/// rotations, for small matrices; A is overwritten.
+void SymmetricEigen(DenseMatrix &A, Vector &ev, DenseMatrix &V)
+{
+   const int n = A.Height();
+   V.SetSize(n);
+   V = 0.0;
+   for (int i = 0; i < n; i++) { V(i, i) = 1.0; }
+   for (int sweep = 0; sweep < 100; sweep++)
+   {
+      real_t off = 0.0, total = 0.0;
+      for (int j = 0; j < n; j++)
+      {
+         for (int i = 0; i < n; i++)
+         {
+            const real_t a2 = A(i, j)*A(i, j);
+            total += a2;
+            if (i != j) { off += a2; }
+         }
+      }
+      if (off <= 1e-30*total) { break; }
+      for (int p = 0; p < n; p++)
+      {
+         for (int q = p+1; q < n; q++)
+         {
+            const real_t apq = A(p, q);
+            if (apq == 0.0) { continue; }
+            // Rotation that zeros A(p,q): A <- J^t A J
+            const real_t theta = (A(q, q) - A(p, p))/(2.0*apq);
+            const real_t t = (theta >= 0.0 ? 1.0 : -1.0)/
+                             (std::abs(theta) + std::sqrt(theta*theta + 1.0));
+            const real_t c = 1.0/std::sqrt(t*t + 1.0), s = t*c;
+            for (int k = 0; k < n; k++)
+            {
+               const real_t akp = A(k, p), akq = A(k, q);
+               A(k, p) = c*akp - s*akq;
+               A(k, q) = s*akp + c*akq;
+            }
+            for (int k = 0; k < n; k++)
+            {
+               const real_t apk = A(p, k), aqk = A(q, k);
+               A(p, k) = c*apk - s*aqk;
+               A(q, k) = s*apk + c*aqk;
+            }
+            for (int k = 0; k < n; k++)
+            {
+               const real_t vkp = V(k, p), vkq = V(k, q);
+               V(k, p) = c*vkp - s*vkq;
+               V(k, q) = s*vkp + c*vkq;
+            }
+         }
+      }
+   }
+   ev.SetSize(n);
+   for (int i = 0; i < n; i++) { ev(i) = A(i, i); }
+}
+
+/// y += a V c, for the columns of V and coefficients c.
+void AddMultColumns(const DenseMatrix &V, const Vector &c, real_t a,
+                    Vector &y)
+{
+   const int n = V.Height();
+   for (int j = 0; j < V.Width(); j++)
+   {
+      const real_t cj = a*c(j);
+      const real_t *v = V.GetData() + (size_t)j*n;
+      for (int i = 0; i < n; i++) { y(i) += cj*v[i]; }
+   }
+}
+
+/// C = A B for an (n x s) matrix A and a small (s x k) matrix B; also for
+/// n = 0, where BLAS would reject the leading dimension.
+void MultTall(const DenseMatrix &A, const DenseMatrix &B, DenseMatrix &C)
+{
+   const int n = A.Height(), s = A.Width(), k = B.Width();
+   C.SetSize(n, k);
+   C = 0.0;
+   for (int j = 0; j < k; j++)
+   {
+      real_t *c = C.GetData() + (size_t)j*n;
+      for (int l = 0; l < s; l++)
+      {
+         const real_t blj = B(l, j);
+         const real_t *a = A.GetData() + (size_t)l*n;
+         for (int i = 0; i < n; i++) { c[i] += blj*a[i]; }
+      }
+   }
+}
+
+} // anonymous namespace
+
+void DeflatedCGSolver::SetOperator(const Operator &op)
+{
+   const bool size_changed = (op.Height() != height);
+   IterativeSolver::SetOperator(op);
+   if (size_changed) { ClearDeflationSpace(); }
+   deflation_dirty = (W.Width() > 0);
+}
+
+void DeflatedCGSolver::SetPreconditioner(Solver &pr)
+{
+   IterativeSolver::SetPreconditioner(pr);
+   deflation_dirty = (W.Width() > 0);
+}
+
+void DeflatedCGSolver::SetDeflationSize(int k)
+{
+   MFEM_VERIFY(k >= 0, "invalid deflation size");
+   max_k = k;
+   if (W.Width() > k)
+   {
+      // Keep the first k vectors (the smallest Ritz values, if recycled)
+      DenseMatrix W_k(W.Height(), k);
+      for (int j = 0; j < k; j++)
+      {
+         for (int i = 0; i < W.Height(); i++) { W_k(i, j) = W(i, j); }
+      }
+      W.Swap(W_k);
+      deflation_dirty = (k > 0);
+   }
+}
+
+void DeflatedCGSolver::SetRecycleSize(int m)
+{
+   MFEM_VERIFY(m >= 0, "invalid recycle size");
+   recycle_m = m;
+}
+
+void DeflatedCGSolver::SetDeflationSpace(const DenseMatrix &W_)
+{
+   W = W_;
+   deflation_dirty = (W.Width() > 0);
+}
+
+void DeflatedCGSolver::ClearDeflationSpace()
+{
+   W.SetSize(0, 0);
+   AW.SetSize(0, 0);
+   BAW.SetSize(0, 0);
+   E_inv.SetSize(0, 0);
+   deflation_dirty = false;
+}
+
+void DeflatedCGSolver::GlobalSum(real_t *data, int n) const
+{
+#ifdef MFEM_USE_MPI
+   const MPI_Comm c = GetComm(); // MPI_COMM_NULL for local inner products
+   if (c != MPI_COMM_NULL && n > 0)
+   {
+      MPI_Allreduce(MPI_IN_PLACE, data, n, MPITypeMap<real_t>::mpi_type,
+                    MPI_SUM, c);
+   }
+#else
+   MFEM_CONTRACT_VAR(data);
+   MFEM_CONTRACT_VAR(n);
+#endif
+}
+
+void DeflatedCGSolver::MultVt(const DenseMatrix &V, const Vector &x,
+                              Vector &y) const
+{
+   const int n = V.Height(), k = V.Width();
+   y.SetSize(k);
+   if (dot_oper)
+   {
+      for (int j = 0; j < k; j++)
+      {
+         Vector v(const_cast<real_t*>(V.GetData()) + (size_t)j*n, n);
+         y(j) = Dot(v, x);
+      }
+      return;
+   }
+   for (int j = 0; j < k; j++)
+   {
+      const real_t *v = V.GetData() + (size_t)j*n;
+      real_t sum = 0.0;
+      for (int i = 0; i < n; i++) { sum += v[i]*x(i); }
+      y(j) = sum;
+   }
+   GlobalSum(y.GetData(), k);
+}
+
+void DeflatedCGSolver::MultUtV(const DenseMatrix &U, const DenseMatrix &V,
+                               DenseMatrix &C) const
+{
+   const int n = U.Height();
+   C.SetSize(U.Width(), V.Width());
+   Vector c;
+   for (int j = 0; j < V.Width(); j++)
+   {
+      Vector v(const_cast<real_t*>(V.GetData()) + (size_t)j*n, n);
+      MultVt(U, v, c);
+      C.SetCol(j, c);
+   }
+}
+
+void DeflatedCGSolver::ComputeEinv() const
+{
+   const int k = W.Width();
+   MultUtV(W, AW, E_inv);
+   E_inv.Symmetrize();
+   if (k > 0) { E_inv.Invert(); }
+}
+
+void DeflatedCGSolver::UpdateDeflation() const
+{
+   MFEM_VERIFY(oper, "the operator is not set");
+   MFEM_VERIFY(W.Height() == height, "invalid deflation space size");
+   const int n = height, k = W.Width();
+   AW.SetSize(n, k);
+   BAW.SetSize(n, k);
+   for (int j = 0; j < k; j++)
+   {
+      Vector w(W.GetData() + (size_t)j*n, n);
+      Vector aw(AW.GetData() + (size_t)j*n, n);
+      Vector baw(BAW.GetData() + (size_t)j*n, n);
+      oper->Mult(w, aw);
+      if (prec) { prec->Mult(aw, baw); }
+      else { baw = aw; }
+   }
+   ComputeEinv();
+   deflation_dirty = false;
+}
+
+void DeflatedCGSolver::Harvest(int num_stored) const
+{
+   const int n = height, k = U.Width(), s = k + num_stored;
+   if (s == 0 || max_k == 0) { return; }
+
+   // Z = [U, P], with A Z and B A Z
+   DenseMatrix Z(n, s), AZ(n, s), BAZ(n, s);
+   auto copy_columns = [n](const DenseMatrix &from, int num, DenseMatrix &to,
+                           int offset)
+   {
+      for (int j = 0; j < num; j++)
+      {
+         std::copy(from.GetData() + (size_t)j*n,
+                   from.GetData() + (size_t)(j+1)*n,
+                   to.GetData() + (size_t)(offset + j)*n);
+      }
+   };
+   copy_columns(U, k, Z, 0);
+   copy_columns(AU, k, AZ, 0);
+   copy_columns(BAU, k, BAZ, 0);
+   copy_columns(P, num_stored, Z, k);
+   copy_columns(AP, num_stored, AZ, k);
+   copy_columns(BAP, num_stored, BAZ, k);
+
+   // Harmonic Ritz pairs of B A on span(Z): the pencil
+   //    G y = theta F y,   G = (A Z)^t B (A Z),  F = Z^t A Z,
+   // since B A v = theta v <=> A B A v = theta A v.
+   DenseMatrix F, G;
+   MultUtV(Z, AZ, F);
+   MultUtV(AZ, BAZ, G);
+   F.Symmetrize();
+   G.Symmetrize();
+
+   // F = Q diag(f) Q^t; T = Q_+ diag(f_+)^{-1/2} on the numerically
+   // nonsingular part, so that T^t F T = I.
+   DenseMatrix Q;
+   Vector f;
+   SymmetricEigen(F, f, Q);
+   const real_t f_max = f.Max();
+   Array<int> keep;
+   for (int i = 0; i < s; i++)
+   {
+      if (f(i) > 1e-12*f_max) { keep.Append(i); }
+   }
+   const int nk = keep.Size();
+   if (nk == 0) { return; }
+   DenseMatrix T(s, nk);
+   for (int j = 0; j < nk; j++)
+   {
+      const real_t scale = 1.0/std::sqrt(f(keep[j]));
+      for (int i = 0; i < s; i++) { T(i, j) = Q(i, keep[j])*scale; }
+   }
+   DenseMatrix GT(s, nk), G_r(nk);
+   mfem::Mult(G, T, GT);
+   MultAtB(T, GT, G_r);
+   G_r.Symmetrize();
+
+   DenseMatrix V_r;
+   Vector theta;
+   SymmetricEigen(G_r, theta, V_r);
+
+   // Select the new_k smallest or largest Ritz values
+   Array<int> order(nk);
+   for (int i = 0; i < nk; i++) { order[i] = i; }
+   std::sort(order.begin(), order.end(),
+             [&theta](int a, int b) { return theta(a) < theta(b); });
+   const int new_k = std::min(max_k, nk);
+   Array<int> selected(new_k);
+   for (int j = 0; j < new_k; j++)
+   {
+      selected[j] = (target == DeflationTarget::SMALLEST) ? order[j]
+                    : order[nk-1-j];
+   }
+   DenseMatrix U_sel(nk, new_k), Y(s, new_k);
+   for (int j = 0; j < new_k; j++)
+   {
+      for (int i = 0; i < nk; i++) { U_sel(i, j) = V_r(i, selected[j]); }
+   }
+   mfem::Mult(T, U_sel, Y);
+
+   // New harvest space and its images, without applying A or B
+   MultTall(Z, Y, U);
+   MultTall(AZ, Y, AU);
+   MultTall(BAZ, Y, BAU);
+}
+
+void DeflatedCGSolver::Mult(const Vector &b, Vector &x) const
+{
+   MFEM_VERIFY(oper, "the operator is not set");
+   if (deflation_dirty) { UpdateDeflation(); }
+   const int n = height, k = W.Width();
+   r.SetSize(n);
+   z.SetSize(n);
+   p.SetSize(n);
+   q.SetSize(n);
+
+   if (iterative_mode)
+   {
+      oper->Mult(x, r);
+      subtract(b, r, r); // r = b - A x
+   }
+   else
+   {
+      r = b;
+      x = 0.0;
+   }
+   if (prec) { prec->Mult(r, z); }
+   else { z = r; }
+
+   // Reference for the relative tolerance: the initial guess, before the
+   // deflation correction (as in CGSolver)
+   const real_t nom_ref = Dot(z, r);
+   MFEM_VERIFY(IsFinite(nom_ref), "nom = " << nom_ref);
+   initial_norm = std::sqrt(std::abs(nom_ref));
+
+   // Deflation correction of the initial guess: x += W E^{-1} W^t r; the
+   // residual and preconditioned residual are updated with A W and B A W.
+   if (k > 0)
+   {
+      MultVt(W, r, tmp_k);
+      mu.SetSize(k);
+      E_inv.Mult(tmp_k, mu);
+      AddMultColumns(W, mu, 1.0, x);
+      AddMultColumns(AW, mu, -1.0, r);
+      AddMultColumns(BAW, mu, -1.0, z);
+   }
+   real_t nom = Dot(z, r);
+   if (print_options.iterations || print_options.first_and_last)
+   {
+      mfem::out << "   Iteration : " << setw(3) << 0 << "  (B r, r) = "
+                << nom << (print_options.first_and_last ? " ...\n" : "\n");
+   }
+   if (nom < 0.0)
+   {
+      if (print_options.warnings)
+      {
+         mfem::out << "DeflatedCG: The preconditioner is not positive "
+                   "definite. (Br, r) = " << nom << '\n';
+      }
+      converged = false;
+      final_iter = 0;
+      final_norm = nom;
+      Monitor(0, nom, r, x, true);
+      return;
+   }
+   const real_t r0 = std::max(nom_ref*rel_tol*rel_tol, abs_tol*abs_tol);
+   if (Monitor(0, nom, r, x) || nom <= r0)
+   {
+      converged = true;
+      final_iter = 0;
+      final_norm = std::sqrt(nom);
+      Monitor(0, nom, r, x, true);
+      return;
+   }
+
+   // p = z - W E^{-1} (A W)^t z
+   auto project = [&](Vector &v)
+   {
+      if (k == 0) { return; }
+      MultVt(AW, z, tmp_k);
+      E_inv.Mult(tmp_k, mu);
+      AddMultColumns(W, mu, -1.0, v);
+   };
+   p = z;
+   project(p);
+
+   const int m = (max_k > 0) ? recycle_m : 0;
+   P.SetSize(n, m);
+   AP.SetSize(n, m);
+   BAP.SetSize(n, m);
+   int num_stored = 0;
+   if (m > 0)
+   {
+      U = W;
+      AU = AW;
+      BAU = BAW;
+   }
+
+   converged = false;
+   final_iter = max_iter;
+   real_t betanom = nom;
+   for (int i = 1; true; )
+   {
+      oper->Mult(p, q); // q = A p
+      const real_t den = Dot(p, q);
+      MFEM_VERIFY(IsFinite(den), "den = " << den);
+      if (den <= 0.0)
+      {
+         if (Dot(p, p) > 0.0 && print_options.warnings)
+         {
+            mfem::out << "DeflatedCG: The operator is not positive definite. "
+                      "(Ap, p) = " << den << '\n';
+         }
+         if (den == 0.0)
+         {
+            final_iter = i - 1;
+            break;
+         }
+      }
+      const real_t alpha = nom/den;
+      x.Add(alpha, p);
+      r.Add(-alpha, q);
+
+      const bool store = (num_stored < m);
+      if (store)
+      {
+         z_old = z;
+         std::copy(p.GetData(), p.GetData() + n,
+                   P.GetData() + (size_t)num_stored*n);
+         std::copy(q.GetData(), q.GetData() + n,
+                   AP.GetData() + (size_t)num_stored*n);
+      }
+      if (prec) { prec->Mult(r, z); }
+      else { z = r; }
+      betanom = Dot(z, r);
+      if (store)
+      {
+         // B A p = (z_old - z)/alpha, since r_new = r_old - alpha A p
+         real_t *bap = BAP.GetData() + (size_t)num_stored*n;
+         for (int j = 0; j < n; j++) { bap[j] = (z_old(j) - z(j))/alpha; }
+         if (++num_stored == m)
+         {
+            Harvest(num_stored);
+            num_stored = 0;
+         }
+      }
+      MFEM_VERIFY(IsFinite(betanom), "betanom = " << betanom);
+      if (betanom < 0.0)
+      {
+         if (print_options.warnings)
+         {
+            mfem::out << "DeflatedCG: The preconditioner is not positive "
+                      "definite. (Br, r) = " << betanom << '\n';
+         }
+         converged = false;
+         final_iter = i;
+         break;
+      }
+      if (print_options.iterations)
+      {
+         mfem::out << "   Iteration : " << setw(3) << i << "  (B r, r) = "
+                   << betanom << std::endl;
+      }
+      if (Monitor(i, betanom, r, x) || betanom <= r0)
+      {
+         converged = true;
+         final_iter = i;
+         break;
+      }
+      if (++i > max_iter) { break; }
+
+      // p = z + beta p - W E^{-1} (A W)^t z
+      const real_t beta = betanom/nom;
+      p *= beta;
+      p += z;
+      project(p);
+      nom = betanom;
+   }
+   if (print_options.first_and_last && !print_options.iterations)
+   {
+      mfem::out << "   Iteration : " << setw(3) << final_iter << "  (B r, r) = "
+                << betanom << '\n';
+   }
+   if (print_options.summary || (print_options.warnings && !converged))
+   {
+      mfem::out << "DeflatedCG: Number of iterations: " << final_iter
+                << ", deflation space size: " << k << '\n';
+   }
+   if (print_options.warnings && !converged)
+   {
+      mfem::out << "DeflatedCG: No convergence!" << '\n';
+   }
+   final_norm = std::sqrt(betanom);
+   Monitor(final_iter, final_norm, r, x, true);
+
+   // Replace the deflation space by the harvest space
+   if (m > 0 && (final_iter > 0))
+   {
+      if (num_stored > 0) { Harvest(num_stored); }
+      W.Swap(U);
+      AW.Swap(AU);
+      BAW.Swap(BAU);
+      ComputeEinv();
+   }
+}
+
+
 inline void GeneratePlaneRotation(real_t &dx, real_t &dy,
                                   real_t &cs, real_t &sn)
 {
