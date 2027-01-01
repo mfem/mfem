@@ -94,10 +94,7 @@ bool MomentFittingIntRules::EvalGradient(
    {
       return false;
    }
-   for (int component = 0; component < reference_gradient.Size(); ++component)
-   {
-      if (!std::isfinite(reference_gradient(component))) { return false; }
-   }
+   if (reference_gradient.CheckFinite() != 0) { return false; }
    transformation.SetIntPoint(&point);
    transformation.Jacobian().MultTranspose(reference_gradient, gradient);
    gradient *= level_set_sign;
@@ -105,10 +102,7 @@ bool MomentFittingIntRules::EvalGradient(
    {
       return false;
    }
-   for (int component = 0; component < gradient.Size(); ++component)
-   {
-      if (!std::isfinite(gradient(component))) { return false; }
-   }
+   if (gradient.CheckFinite() != 0) { return false; }
    return true;
 }
 
@@ -120,10 +114,7 @@ bool MomentFittingIntRules::EvalUnitNormal(
    const real_t norm = normal.Norml2();
    if (!std::isfinite(norm) || norm <= 0.) { return false; }
    normal *= -1. / norm;
-   for (int component = 0; component < normal.Size(); ++component)
-   {
-      if (!std::isfinite(normal(component))) { return false; }
-   }
+   if (normal.CheckFinite() != 0) { return false; }
    return true;
 }
 

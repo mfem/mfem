@@ -107,11 +107,8 @@ void BernsteinCoefficients(const PolynomialLevelSet &level_set,
    DenseMatrixInverse inverse(interpolation);
    coefficients.SetSize(target.GetDof());
    inverse.Mult(samples, coefficients);
-   for (int index = 0; index < coefficients.Size(); ++index)
-   {
-      MFEM_VERIFY(std::isfinite(coefficients(index)),
-                  "ALGOIM Bernstein conversion failed.");
-   }
+   MFEM_VERIFY(coefficients.CheckFinite() == 0,
+               "ALGOIM Bernstein conversion failed.");
 }
 
 void AlgoimPolynomial::Set(const PolynomialLevelSet &level_set)
