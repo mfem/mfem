@@ -275,7 +275,7 @@ void MomentFittingIntRules::ComputeFaceWeights(ElementTransformation& Tr)
                FaceIP[ip].index = ip;
                IntegrationPoint &intp = FaceIP[ip];
                intp.Set2(FaceRule.IntPoint(ip).x,
-                          FaceRule.IntPoint(ip).y);
+                         FaceRule.IntPoint(ip).y);
                intp.weight = 0.;
             }
 
