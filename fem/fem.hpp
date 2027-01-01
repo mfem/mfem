@@ -13,7 +13,8 @@
 #define MFEM_FEM_HPP
 
 #include "intrules.hpp"
-#include "intrules_cut.hpp"
+#include "cut_quadrature.hpp"
+#include "cut_quadrature_moment.hpp"
 #include "geom.hpp"
 #include "fe.hpp"
 #include "fe_coll.hpp"
