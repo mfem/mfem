@@ -178,6 +178,9 @@ protected:
    mutable GridFunction x_0;
    mutable bool periodic = false;
 
+   // Is there a parametrization (e.g. x(t), y(t) for 2D) in the TMOP problem.
+   mutable bool parametric = false;
+
    // Line search step is rejected if min(detJ) <= min_detJ_limit.
    real_t min_detJ_limit = 0.0;
 
@@ -212,7 +215,7 @@ protected:
 
    MemoryType temp_mt = MemoryType::DEFAULT;
 
-   // Storage for the local displacement used by ProcessNewState(). Keeping
+   // Storage for the local state used by ProcessNewState(). Keeping
    // this vector avoids reallocating it on every Newton iteration.
    mutable Vector dx_loc;
 
