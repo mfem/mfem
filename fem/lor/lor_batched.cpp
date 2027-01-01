@@ -12,7 +12,6 @@
 #include "lor_batched.hpp"
 #include "../../fem/quadinterpolator.hpp"
 #include "../../general/forall.hpp"
-#include <climits>
 #include "../pbilinearform.hpp"
 #include "../../fem/fe/face_map_utils.hpp"
 
@@ -112,28 +111,33 @@ void BatchedLORAssembly::FormLORVertexCoordinates(FiniteElementSpace &fes_ho,
    quad_interp->Values(nodal_evec, X_vert);
 }
 
-// The following two functions (GetMinElt and GetAndIncrementNnzIndex) are
-// copied from restriction.cpp. Should they be factored out?
-
-// Return the minimal value found in both my_elts and nbr_elts
-static MFEM_HOST_DEVICE int GetMinElt(const int *my_elts, const int n_my_elts,
-                                      const int *nbr_elts, const int n_nbr_elts)
+// Returns true iff iel_ho is the smallest element index shared between
+// row DOF i (elements in i_elts_reg / dof_glob2loc[i_offset..]) and column
+// DOF j (elements in dof_glob2loc[j_offset..]).
+template <int MAX_REG>
+static MFEM_HOST_DEVICE bool IsMinSharedElt(
+   const int iel_ho, const int ndof_per_el, const int *dof_glob2loc,
+   const int i_offset, const int i_ne, const int *i_elts_reg,
+   const int j_offset, const int j_ne)
 {
-   int min_el = INT_MAX;
-   for (int i = 0; i < n_my_elts; i++)
+   for (int e_i = 0; e_i < i_ne; ++e_i)
    {
-      const int e_i = my_elts[i];
-      if (e_i >= min_el) { continue; }
-      for (int j = 0; j < n_nbr_elts; j++)
+      int elt_i;
+      if (e_i < MAX_REG) { elt_i = i_elts_reg[e_i]; }
+      else
       {
-         if (e_i==nbr_elts[j])
-         {
-            min_el = e_i; // we already know e_i < min_el
-            break;
-         }
+         const int si_E = dof_glob2loc[i_offset + e_i];
+         elt_i = ((si_E >= 0) ? si_E : -1 - si_E) / ndof_per_el;
+      }
+      if (elt_i >= iel_ho) { continue; }
+      for (int e_j = 0; e_j < j_ne; ++e_j)
+      {
+         const int sj_E = dof_glob2loc[j_offset + e_j];
+         const int elt_j = ((sj_E >= 0) ? sj_E : -1 - sj_E) / ndof_per_el;
+         if (elt_i == elt_j) { return false; }
       }
    }
-   return min_el;
+   return true;
 }
 
 // Returns the index where a non-zero entry should be added and increment the
@@ -167,9 +171,6 @@ int BatchedLORAssembly::FillI(SparseMatrix &A) const
    const auto K = dof_glob2loc_offsets_.Read();
    const auto map = Reshape(sparse_mapping.Read(), nnz_per_row, ndof_per_el);
 
-   Array<int> ij_elts(dof_glob2loc_.Size() * 2);
-   auto d_ij_elts = Reshape(ij_elts.Write(), dof_glob2loc_.Size(), 2);
-
    auto I = A.WriteI();
 
    mfem::forall(nvdof + 1, [=] MFEM_HOST_DEVICE (int ii) { I[ii] = 0; });
@@ -178,48 +179,49 @@ int BatchedLORAssembly::FillI(SparseMatrix &A) const
       const int ii_el = i%ndof_per_el;
       const int iel_ho = i/ndof_per_el;
       const int sii = el_dof_lex(ii_el, iel_ho);
-      const int ii = (sii >= 0) ? sii : -1 -sii;
-      // Get number and list of elements containing this DOF
+      const int ii = (sii >= 0) ? sii : -1 - sii;
       const int i_offset = K[ii];
       const int i_next_offset = K[ii+1];
       const int i_ne = i_next_offset - i_offset;
-      int *i_elts = &d_ij_elts(i_offset, 0);
-      for (int e_i = 0; e_i < i_ne; ++e_i)
+
+      constexpr int MAX_REG = 16;
+      int i_elts_reg[MAX_REG];
+      const int n_reg = (i_ne <= MAX_REG) ? i_ne : MAX_REG;
+      for (int e_i = 0; e_i < n_reg; ++e_i)
       {
-         const int si_E = dof_glob2loc[i_offset+e_i]; // signed
+         const int si_E = dof_glob2loc[i_offset + e_i];
          const int i_E = (si_E >= 0) ? si_E : -1 - si_E;
-         i_elts[e_i] = i_E/ndof_per_el;
+         i_elts_reg[e_i] = i_E / ndof_per_el;
       }
+
+      int row_nnz = 0;
       for (int j = 0; j < nnz_per_row; ++j)
       {
-         int jj_el = map(j, ii_el);
+         const int jj_el = map(j, ii_el);
          if (jj_el < 0) { continue; }
-         // LDOF index of column
-         const int sjj = el_dof_lex(jj_el, iel_ho); // signed
+         const int sjj = el_dof_lex(jj_el, iel_ho);
          const int jj = (sjj >= 0) ? sjj : -1 - sjj;
          const int j_offset = K[jj];
          const int j_next_offset = K[jj+1];
          const int j_ne = j_next_offset - j_offset;
-         if (i_ne == 1 || j_ne == 1) // no assembly required
+         if (i_ne == 1 || j_ne == 1)
          {
-            AtomicAdd(I[ii], 1);
+            ++row_nnz;
          }
-         else // assembly required
+         else
          {
-            int *j_elts = &d_ij_elts(j_offset, 1);
-            for (int e_j = 0; e_j < j_ne; ++e_j)
+            if (IsMinSharedElt<MAX_REG>(iel_ho, ndof_per_el, dof_glob2loc,
+                                        i_offset, i_ne, i_elts_reg,
+                                        j_offset, j_ne))
             {
-               const int sj_E = dof_glob2loc[j_offset+e_j]; // signed
-               const int j_E = (sj_E >= 0) ? sj_E : -1 - sj_E;
-               const int elt = j_E/ndof_per_el;
-               j_elts[e_j] = elt;
-            }
-            const int min_e = GetMinElt(i_elts, i_ne, j_elts, j_ne);
-            if (iel_ho == min_e) // add the nnz only once
-            {
-               AtomicAdd(I[ii], 1);
+               ++row_nnz;
             }
          }
+      }
+      if (row_nnz > 0)
+      {
+         if (i_ne == 1) { I[ii] = row_nnz; }
+         else { AtomicAdd(I[ii], row_nnz); }
       }
    });
    // TODO: on device, this is a scan operation
@@ -273,9 +275,6 @@ void BatchedLORAssembly::FillJAndData(SparseMatrix &A) const
       mfem::forall(nvdof + 1, [=] MFEM_HOST_DEVICE (int i) { I[i] = I2[i]; });
    }
 
-   Array<int> ij_B_el(dof_glob2loc_.Size() * 4);
-   auto d_ij_B_el = Reshape(ij_B_el.Write(), dof_glob2loc_.Size(), 4);
-
    mfem::forall(ndof_per_el*nel_ho, [=] MFEM_HOST_DEVICE (int i)
    {
       const int ii_el = i%ndof_per_el;
@@ -288,26 +287,28 @@ void BatchedLORAssembly::FillJAndData(SparseMatrix &A) const
       const int i_next_offset = K[ii+1];
       const int i_ne = i_next_offset - i_offset;
 
-      int *i_elts = &d_ij_B_el(i_offset, 0);
-      int *i_B = &d_ij_B_el(i_offset, 1);
-
-      for (int e_i = 0; e_i < i_ne; ++e_i)
+      constexpr int MAX_REG = 16;
+      int i_elts_reg[MAX_REG];
+      int i_B_reg[MAX_REG];
+      const int n_reg = (i_ne <= MAX_REG) ? i_ne : MAX_REG;
+      for (int e_i = 0; e_i < n_reg; ++e_i)
       {
-         const int si_E = dof_glob2loc[i_offset+e_i]; // signed
+         const int si_E = dof_glob2loc[i_offset + e_i]; // signed
          const bool plus = si_E >= 0;
          const int i_E = plus ? si_E : -1 - si_E;
-         i_elts[e_i] = i_E/ndof_per_el;
+         i_elts_reg[e_i] = i_E / ndof_per_el;
          const int i_Bi = i_E % ndof_per_el;
-         i_B[e_i] = plus ? i_Bi : -1 - i_Bi; // encode with sign
+         i_B_reg[e_i] = plus ? i_Bi : -1 - i_Bi; // encode with sign
       }
+
       for (int j=0; j<nnz_per_row; ++j)
       {
-         int jj_el = map(j, ii_el);
+         const int jj_el = map(j, ii_el);
          if (jj_el < 0) { continue; }
          // LDOF index of column
          const int sjj = el_dof_lex(jj_el, iel_ho); // signed
          const int jj = (sjj >= 0) ? sjj : -1 - sjj;
-         const int sgn = ((sjj >=0 && sii >= 0) || (sjj < 0 && sii <0)) ? 1 : -1;
+         const int sgn = ((sjj >= 0 && sii >= 0) || (sjj < 0 && sii < 0)) ? 1 : -1;
          const int j_offset = K[jj];
          const int j_next_offset = K[jj+1];
          const int j_ne = j_next_offset - j_offset;
@@ -319,46 +320,59 @@ void BatchedLORAssembly::FillJAndData(SparseMatrix &A) const
          }
          else // assembly required
          {
-            int *j_elts = &d_ij_B_el(j_offset, 2);
-            int *j_B = &d_ij_B_el(j_offset, 3);
-            for (int e_j = 0; e_j < j_ne; ++e_j)
-            {
-               const int sj_E = dof_glob2loc[j_offset+e_j]; // signed
-               const bool plus = sj_E >= 0;
-               const int j_E = plus ? sj_E : -1 - sj_E;
-               j_elts[e_j] = j_E/ndof_per_el;
-               const int j_Bj = j_E % ndof_per_el;
-               j_B[e_j] = plus ? j_Bj : -1 - j_Bj; // encode with sign
-            }
-            const int min_e = GetMinElt(i_elts, i_ne, j_elts, j_ne);
-            if (iel_ho == min_e) // add the nnz only once
+            if (IsMinSharedElt<MAX_REG>(iel_ho, ndof_per_el, dof_glob2loc,
+                                        i_offset, i_ne, i_elts_reg,
+                                        j_offset, j_ne)) // add the nnz only once
             {
                real_t val = 0.0;
-               for (int k = 0; k < i_ne; k++)
+               for (int k = 0; k < i_ne; ++k)
                {
-                  const int iel_ho_2 = i_elts[k];
-                  const int sii_el_2 = i_B[k]; // signed
-                  const int ii_el_2 = (sii_el_2 >= 0) ? sii_el_2 : -1 -sii_el_2;
-                  for (int l = 0; l < j_ne; l++)
+                  int iel_ho_2, sii_el_2;
+                  if (k < MAX_REG)
                   {
-                     const int jel_ho_2 = j_elts[l];
+                     iel_ho_2 = i_elts_reg[k];
+                     sii_el_2 = i_B_reg[k];
+                  }
+                  else
+                  {
+                     const int si_E = dof_glob2loc[i_offset + k];
+                     const bool plus = si_E >= 0;
+                     const int i_E = plus ? si_E : -1 - si_E;
+                     iel_ho_2 = i_E / ndof_per_el;
+                     const int i_Bi = i_E % ndof_per_el;
+                     sii_el_2 = plus ? i_Bi : -1 - i_Bi;
+                  }
+                  const int ii_el_2 = (sii_el_2 >= 0) ? sii_el_2 : -1 - sii_el_2;
+                  for (int l = 0; l < j_ne; ++l)
+                  {
+                     const int sj_E = dof_glob2loc[j_offset + l];
+                     const bool plus_j = sj_E >= 0;
+                     const int j_E = plus_j ? sj_E : -1 - sj_E;
+                     const int jel_ho_2 = j_E / ndof_per_el;
                      if (iel_ho_2 == jel_ho_2)
                      {
-                        const int sjj_el_2 = j_B[l]; // signed
-                        const int jj_el_2 = (sjj_el_2 >= 0) ? sjj_el_2 : -1 -sjj_el_2;
-                        const int sgn_2 = ((sjj_el_2 >=0 && sii_el_2 >= 0)
-                                           || (sjj_el_2 < 0 && sii_el_2 <0)) ? 1 : -1;
+                        const int j_Bj = j_E % ndof_per_el;
+                        const int sjj_el_2 = plus_j ? j_Bj : -1 - j_Bj;
+                        const int jj_el_2 = j_Bj;
+                        const int sgn_2 = ((sjj_el_2 >= 0 && sii_el_2 >= 0)
+                                           || (sjj_el_2 < 0 && sii_el_2 < 0)) ? 1 : -1;
                         int j2 = -1;
-                        // find nonzero in matrix of other element
-                        for (int m = 0; m < nnz_per_row; ++m)
+                        if (iel_ho_2 == iel_ho && ii_el_2 == ii_el && jj_el_2 == jj_el)
                         {
-                           if (map(m, ii_el_2) == jj_el_2)
+                           j2 = j;
+                        }
+                        else
+                        {
+                           for (int m = 0; m < nnz_per_row; ++m)
                            {
-                              j2 = m;
-                              break;
+                              if (map(m, ii_el_2) == jj_el_2)
+                              {
+                                 j2 = m;
+                                 break;
+                              }
                            }
                         }
-                        MFEM_ASSERT_KERNEL(j >= 0, "Can't find nonzero");
+                        MFEM_ASSERT_KERNEL(j2 >= 0, "Can't find nonzero");
                         val += sgn_2*V(j2, ii_el_2, iel_ho_2);
                      }
                   }
