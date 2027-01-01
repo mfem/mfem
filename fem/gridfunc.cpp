@@ -2578,6 +2578,86 @@ void GridFunction::ProjectCoefficientElementL2(Coefficient &coeff)
    (*this) /= Va;
 }
 
+/** @brief Add the averaging weights of the ELEMENT_L2 projections, i.e. the
+    integrals of |shape|, to @a elwght if the projection rule is not suited.
+
+    The default rules for triangles, prisms, and tetrahedra have negative weights
+    at high orders. If @a ir is such a rule, the integrals are computed with the
+    tabulated rule of order 25 or 19, applied to the parts of the triangle or
+    tetrahedron between its centroid and its sides, times the segment rule on
+    prisms. This rule has positive weights and, like the default rules, it is
+    symmetric in the vertices. The projection has to keep @a ir, since the
+    coefficient may be tied to its points.
+
+    In all other cases this does nothing and returns false. That includes rules
+    set by the user in #IntRules for this order, also for the triangle or the
+    segment of a prism, even if they have negative weights. */
+static bool AddPositiveWeights(const FiniteElement &el,
+                               const IntegrationRule &ir,
+                               ElementTransformation &tr, Vector &elwght)
+{
+   const Geometry::Type geom = el.GetGeomType();
+   const int order = 2 * el.GetOrder() + 1;
+   const bool prism = geom == Geometry::PRISM;
+   if (!prism && geom != Geometry::TRIANGLE && geom != Geometry::TETRAHEDRON)
+   {
+      return false;
+   }
+   if (IntRules.IsUserSet(geom, order) ||
+       (prism && (IntRules.IsUserSet(Geometry::TRIANGLE, order) ||
+                  IntRules.IsUserSet(Geometry::SEGMENT, order))))
+   {
+      return false;
+   }
+   auto positive = [](const IntegrationPoint &ip) { return ip.weight >= 0.0; };
+   if (std::all_of(ir.begin(), ir.end(), positive)) { return false; }
+
+   // Not taken from IntRules, since the user can set rules there
+   static IntegrationRules default_rules;
+   const bool tet = geom == Geometry::TETRAHEDRON;
+   const IntegrationRule &ir_s = tet ? default_rules.Get(geom, 19) :
+                                 default_rules.Get(Geometry::TRIANGLE, 25);
+   const IntegrationRule *ir_z =
+      prism ? &IntRules.Get(Geometry::SEGMENT, order) : nullptr;
+   const int n = ir_s.GetNPoints(), num_parts = tet ? 4 : 3;
+   Vector shape(el.GetDof());
+   DenseMatrix vshape(el.GetDof(),
+                      std::max(tr.GetSpaceDim(), el.GetRangeDim()));
+   for (int i = 0; i < num_parts * n * (prism ? ir_z->GetNPoints() : 1); i++)
+   {
+      // Barycentric coordinates; in part k, the centroid replaces vertex k
+      const IntegrationPoint &ip_s = ir_s.IntPoint(i % n);
+      real_t x[4] = {ip_s.x, ip_s.y, 1_r - ip_s.x - ip_s.y - ip_s.z, ip_s.z};
+      const int k = (i / n) % num_parts;
+      const real_t xk = x[k] / num_parts;
+      x[k] = 0.0;
+      for (int j = 0; j < num_parts; j++) { x[j] += xk; }
+
+      IntegrationPoint ip;
+      ip.Init(i);
+      ip.Set(x[0], x[1], x[3], ip_s.weight / num_parts);
+      if (prism)
+      {
+         const IntegrationPoint &ip_z = ir_z->IntPoint(i / (num_parts * n));
+         ip.z = ip_z.x;
+         ip.weight *= ip_z.weight;
+      }
+      tr.SetIntPoint(&ip);
+      if (el.GetRangeType() == FiniteElement::VECTOR)
+      {
+         el.CalcPhysVShape(tr, vshape);
+         vshape.GetRowl2(shape);
+      }
+      else
+      {
+         el.CalcPhysShape(tr, shape);
+         shape.Abs();
+      }
+      elwght.Add(ip.weight * tr.Weight(), shape);
+   }
+   return true;
+}
+
 void GridFunction::ProjectCoefficientElementL2_(Coefficient &coeff,
                                                 Vector &x, Vector &Va)
 {
@@ -2608,6 +2688,7 @@ void GridFunction::ProjectCoefficientElementL2_(Coefficient &coeff,
 
          const IntegrationRule &ir = IntRules.Get(el.GetGeomType(),
                                                   2 * el.GetOrder() + 1);
+         const bool have_wght = AddPositiveWeights(el, ir, tr, elwght);
 
          // Element vector & weight
          for (int i = 0; i < ir.GetNPoints(); i++)
@@ -2625,8 +2706,11 @@ void GridFunction::ProjectCoefficientElementL2_(Coefficient &coeff,
 
             // Weight with |shape|, since the integral of a basis function that
             // changes sign can vanish, e.g. for cubic H1 edge dofs on tets
-            shape.Abs();
-            elwght.Add(wght, shape);
+            if (!have_wght)
+            {
+               shape.Abs();
+               elwght.Add(wght, shape);
+            }
          }
 
          // Solve
@@ -2941,6 +3025,7 @@ void GridFunction::ProjectCoefficientElementL2_(VectorCoefficient &vcoeff,
 
          const IntegrationRule &ir = IntRules.Get(el.GetGeomType(),
                                                   2 * el.GetOrder() + 1);
+         const bool have_wght = AddPositiveWeights(el, ir, tr, elwght);
 
          // Element vector & weight
          for (int i = 0; i < ir.GetNPoints(); i++)
@@ -2957,8 +3042,11 @@ void GridFunction::ProjectCoefficientElementL2_(VectorCoefficient &vcoeff,
             shape.AddMult (val, elvect);
             AddMult_a_AAt(wght, shape, elmat);
 
-            shape.GetRowl2(shapel2);
-            elwght.Add(wght, shapel2);
+            if (!have_wght)
+            {
+               shape.GetRowl2(shapel2);
+               elwght.Add(wght, shapel2);
+            }
          }
 
          // Solve
