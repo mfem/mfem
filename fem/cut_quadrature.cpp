@@ -39,9 +39,7 @@ bool ValidPoint(Geometry::Type geometry, const IntegrationPoint &point)
 bool SupportedElement(const FiniteElement &element)
 {
    const auto geometry = element.GetGeomType();
-   if (geometry != Geometry::SEGMENT &&
-       geometry != Geometry::SQUARE &&
-       geometry != Geometry::CUBE)
+   if (!Geometry::IsTensorProduct(geometry))
    {
       return false;
    }

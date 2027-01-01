@@ -1722,8 +1722,7 @@ CutQuadratureReport MomentCutQuadratureGenerator::CheckSupportImpl(
       return MomentFailure(CutQuadratureReport::Status::Unsupported,
                            "Requires positive order.");
    }
-   if (geometry != Geometry::SEGMENT && geometry != Geometry::SQUARE &&
-       geometry != Geometry::CUBE)
+   if (!Geometry::IsTensorProduct(geometry))
    {
       return MomentFailure(CutQuadratureReport::Status::Unsupported,
                            "Supports only segments / quads / hexes.");
