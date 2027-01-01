@@ -985,6 +985,181 @@ inline void PADiffusionApply3D(const int NE,
    });
 }
 
+// Shared memory PA Diffusion Apply 3D kernel with NBZ element batching for low
+// orders (Q1D <= 3) where a single element has fewer than 32 threads (1 warp).
+template<int T_D1D, int T_Q1D, int NBZ>
+inline void SmemPADiffusionApply3DBatched(const int NE,
+                                          const bool symmetric,
+                                          const Array<real_t> &b_,
+                                          const Array<real_t> &g_,
+                                          const Array<real_t> &,
+                                          const Array<real_t> &,
+                                          const Vector &d_,
+                                          const Vector &x_,
+                                          Vector &y_,
+                                          const int d1d = 0,
+                                          const int q1d = 0)
+{
+   static_assert(T_D1D > 0 && T_Q1D > 0 && T_D1D <= T_Q1D && NBZ > 1,
+                 "SmemPADiffusionApply3DBatched requires 0 < T_D1D <= T_Q1D and NBZ > 1");
+   MFEM_CONTRACT_VAR(d1d);
+   MFEM_CONTRACT_VAR(q1d);
+
+   static constexpr int Q3 = T_Q1D * T_Q1D * T_Q1D;
+   const auto b = Reshape(b_.Read(), T_Q1D, T_D1D);
+   const auto g = Reshape(g_.Read(), T_Q1D, T_D1D);
+   const auto d = Reshape(d_.Read(), T_Q1D, T_Q1D, T_Q1D, symmetric ? 6 : 9, NE);
+   const auto x = Reshape(x_.Read(), T_D1D, T_D1D, T_D1D, NE);
+   auto y = Reshape(y_.ReadWrite(), T_D1D, T_D1D, T_D1D, NE);
+
+   mfem::forall_2D_batch<Q3 * NBZ>(NE, Q3, 1, NBZ, [=] MFEM_HOST_DEVICE (int e)
+   {
+      constexpr int MD1 = T_D1D;
+      constexpr int MQ1 = T_Q1D;
+#if (defined(MFEM_USE_CUDA) && defined(__CUDA_ARCH__)) || \
+    (defined(MFEM_USE_HIP) && defined(__HIP_DEVICE_COMPILE__))
+      constexpr int nbz = NBZ;
+      const int tidz = MFEM_THREAD_ID(z);
+#else
+      constexpr int nbz = 1;
+      constexpr int tidz = 0;
+#endif
+      MFEM_SHARED real_t sB[MQ1][MD1];
+      MFEM_SHARED real_t sG[MQ1][MD1];
+      MFEM_SHARED real_t sm0[nbz][3][MQ1][MQ1][MQ1];
+      MFEM_SHARED real_t sm1[nbz][3][MQ1][MQ1][MQ1];
+
+      if (tidz == 0)
+      {
+         MFEM_FOREACH_THREAD_DIRECT(t, x, MQ1 * MD1)
+         {
+            const int q = t % MQ1;
+            const int j = t / MQ1;
+            sB[q][j] = b(q, j);
+            sG[q][j] = g(q, j);
+         }
+      }
+      MFEM_FOREACH_THREAD_DIRECT_3D(dx, dy, dz, x, MD1, MD1, MD1)
+      {
+         sm0[tidz][2][dz][dy][dx] = x(dx, dy, dz, e);
+      }
+      MFEM_SYNC_THREAD;
+
+      // dx -> qx
+      MFEM_FOREACH_THREAD_DIRECT_3D(qx, dy, dz, x, MQ1, MD1, MD1)
+      {
+         real_t u = 0.0, v = 0.0;
+         MFEM_UNROLL(MD1)
+         for (int dx = 0; dx < MD1; ++dx)
+         {
+            const real_t coords = sm0[tidz][2][dz][dy][dx];
+            u += coords * sB[qx][dx];
+            v += coords * sG[qx][dx];
+         }
+         sm0[tidz][0][dz][dy][qx] = u;
+         sm0[tidz][1][dz][dy][qx] = v;
+      }
+      MFEM_SYNC_THREAD;
+
+      // dy -> qy
+      MFEM_FOREACH_THREAD_DIRECT_3D(qx, qy, dz, x, MQ1, MQ1, MD1)
+      {
+         real_t u = 0.0, v = 0.0, w = 0.0;
+         MFEM_UNROLL(MD1)
+         for (int dy = 0; dy < MD1; ++dy)
+         {
+            const real_t s0 = sm0[tidz][0][dz][dy][qx];
+            const real_t by = sB[qy][dy];
+            u += sm0[tidz][1][dz][dy][qx] * by;
+            v += s0 * sG[qy][dy];
+            w += s0 * by;
+         }
+         sm1[tidz][0][dz][qy][qx] = u;
+         sm1[tidz][1][dz][qy][qx] = v;
+         sm1[tidz][2][dz][qy][qx] = w;
+      }
+      MFEM_SYNC_THREAD;
+
+      // dz -> qz + pointwise 3x3
+      MFEM_FOREACH_THREAD_DIRECT_3D(qx, qy, qz, x, MQ1, MQ1, MQ1)
+      {
+         real_t gX = 0.0, gY = 0.0, gZ = 0.0;
+         MFEM_UNROLL(MD1)
+         for (int dz = 0; dz < MD1; ++dz)
+         {
+            const real_t bz = sB[qz][dz];
+            gX += sm1[tidz][0][dz][qy][qx] * bz;
+            gY += sm1[tidz][1][dz][qy][qx] * bz;
+            gZ += sm1[tidz][2][dz][qy][qx] * sG[qz][dz];
+         }
+         const real_t O11 = d(qx, qy, qz, 0, e);
+         const real_t O12 = d(qx, qy, qz, 1, e);
+         const real_t O13 = d(qx, qy, qz, 2, e);
+         const real_t O21 = symmetric ? O12 : d(qx, qy, qz, 3, e);
+         const real_t O22 = symmetric ? d(qx, qy, qz, 3, e) : d(qx, qy, qz, 4, e);
+         const real_t O23 = symmetric ? d(qx, qy, qz, 4, e) : d(qx, qy, qz, 5, e);
+         const real_t O31 = symmetric ? O13 : d(qx, qy, qz, 6, e);
+         const real_t O32 = symmetric ? O23 : d(qx, qy, qz, 7, e);
+         const real_t O33 = symmetric ? d(qx, qy, qz, 5, e) : d(qx, qy, qz, 8, e);
+         sm0[tidz][0][qz][qy][qx] = (O11*gX) + (O12*gY) + (O13*gZ);
+         sm0[tidz][1][qz][qy][qx] = (O21*gX) + (O22*gY) + (O23*gZ);
+         sm0[tidz][2][qz][qy][qx] = (O31*gX) + (O32*gY) + (O33*gZ);
+      }
+      MFEM_SYNC_THREAD;
+
+      // qx -> dx (reusing sB/sG without reloading Bt/Gt)
+      MFEM_FOREACH_THREAD_DIRECT_3D(dx, qy, qz, x, MD1, MQ1, MQ1)
+      {
+         real_t u = 0.0, v = 0.0, w = 0.0;
+         MFEM_UNROLL(MQ1)
+         for (int qx = 0; qx < MQ1; ++qx)
+         {
+            const real_t bx = sB[qx][dx];
+            u += sm0[tidz][0][qz][qy][qx] * sG[qx][dx];
+            v += sm0[tidz][1][qz][qy][qx] * bx;
+            w += sm0[tidz][2][qz][qy][qx] * bx;
+         }
+         sm1[tidz][0][qz][qy][dx] = u;
+         sm1[tidz][1][qz][qy][dx] = v;
+         sm1[tidz][2][qz][qy][dx] = w;
+      }
+      MFEM_SYNC_THREAD;
+
+      // qy -> dy
+      MFEM_FOREACH_THREAD_DIRECT_3D(dx, dy, qz, x, MD1, MD1, MQ1)
+      {
+         real_t u = 0.0, v = 0.0, w = 0.0;
+         MFEM_UNROLL(MQ1)
+         for (int qy = 0; qy < MQ1; ++qy)
+         {
+            const real_t by = sB[qy][dy];
+            u += sm1[tidz][0][qz][qy][dx] * by;
+            v += sm1[tidz][1][qz][qy][dx] * sG[qy][dy];
+            w += sm1[tidz][2][qz][qy][dx] * by;
+         }
+         sm0[tidz][0][qz][dy][dx] = u;
+         sm0[tidz][1][qz][dy][dx] = v;
+         sm0[tidz][2][qz][dy][dx] = w;
+      }
+      MFEM_SYNC_THREAD;
+
+      // qz -> dz + store y
+      MFEM_FOREACH_THREAD_DIRECT_3D(dx, dy, dz, x, MD1, MD1, MD1)
+      {
+         real_t u = 0.0, v = 0.0, w = 0.0;
+         MFEM_UNROLL(MQ1)
+         for (int qz = 0; qz < MQ1; ++qz)
+         {
+            const real_t bz = sB[qz][dz];
+            u += sm0[tidz][0][qz][dy][dx] * bz;
+            v += sm0[tidz][1][qz][dy][dx] * bz;
+            w += sm0[tidz][2][qz][dy][dx] * sG[qz][dz];
+         }
+         y(dx, dy, dz, e) += (u + v + w);
+      }
+   });
+}
+
 // Shared memory PA Diffusion Apply 3D kernel
 template<int T_D1D = 0, int T_Q1D = 0>
 inline void SmemPADiffusionApply3D(const int NE,
@@ -1179,7 +1354,7 @@ inline void SmemPADiffusionApply3D(const int NE,
             MFEM_FOREACH_THREAD_DIRECT(dx,x,D1D)
             {
                real_t u = 0.0, v = 0.0, w = 0.0;
-               MFEM_UNROLL(Q1D)
+               MFEM_UNROLL(MQ1)
                for (int qy = 0; qy < Q1D; ++qy)
                {
                   u += QQD0[qz][qy][dx] * Bt[dy][qy];
@@ -1227,7 +1402,19 @@ template<int DIM, int D1D, int Q1D>
 ApplyKernelType DiffusionIntegrator::ApplyPAKernels::Kernel()
 {
    if constexpr (DIM == 2) { return internal::SmemPADiffusionApply2D<D1D, Q1D>; }
-   else if constexpr (DIM == 3) { return internal::SmemPADiffusionApply3D<D1D, Q1D>; }
+   else if constexpr (DIM == 3)
+   {
+      constexpr int NBZ = (Q1D > 0 && Q1D <= 2) ? 16 :
+                          (Q1D == 3) ? 8 : 1;
+      if constexpr (D1D > 0 && D1D <= Q1D && NBZ > 1)
+      {
+         return internal::SmemPADiffusionApply3DBatched<D1D, Q1D, NBZ>;
+      }
+      else
+      {
+         return internal::SmemPADiffusionApply3D<D1D, Q1D>;
+      }
+   }
    else { MFEM_ABORT(""); }
    return nullptr;
 }
