@@ -17,6 +17,39 @@ using namespace mfem;
 namespace project_element_l2
 {
 
+TEST_CASE("ELEMENT_L2 ProjectCoefficient Vector FE Surface Mesh",
+          "[GridFunction]")
+{
+   const int order = GENERATE(1, 2, 3);
+   const bool nd = GENERATE(true, false);
+   const auto type = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+   CAPTURE(order, nd, type);
+
+   // The plane z = x + y/2
+   Mesh mesh = Mesh::MakeCartesian2D(2, 2, type);
+   mesh.SetCurvature(1, false, 3);
+   mesh.Transform([](const Vector &x, Vector &y)
+   {
+      y = x;
+      y(2) = x(0) + 0.5*x(1);
+   });
+
+   std::unique_ptr<FiniteElementCollection> fec;
+   if (nd) { fec.reset(new ND_FECollection(order, mesh.Dimension())); }
+   else { fec.reset(new RT_FECollection(order - 1, mesh.Dimension())); }
+   FiniteElementSpace fes(&mesh, fec.get());
+
+   // The projection keeps the tangential part, which is in both spaces
+   Vector tangent({1.0, 2.0, 2.0}), normal({-1.0, -0.5, 1.0}), sum(3);
+   add(tangent, normal, sum);
+   VectorConstantCoefficient coeff(sum), expected(tangent);
+
+   GridFunction gf(&fes);
+   gf.ProjectCoefficient(coeff, ProjectType::ELEMENT_L2);
+
+   REQUIRE(gf.ComputeL2Error(expected) == MFEM_Approx(0.0));
+}
+
 TEST_CASE("ELEMENT_L2 ProjectCoefficient H1 Tetrahedra",
           "[GridFunction]")
 {
