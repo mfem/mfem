@@ -74,13 +74,14 @@ bool IsIntegratedGLL(const FiniteElement &element)
 }
 
 bool FactorQR(const DenseMatrix &matrix, DenseMatrix &basis,
-              DenseMatrix &triangular, real_t &measure)
+              DenseMatrix &factor, real_t &measure)
 {
    if (matrix.Width() > matrix.Height()) { return false; }
 
    basis = matrix;
-   triangular.SetSize(matrix.Width());
-   triangular = 0.;
+   // Store R^T as the lower Cholesky factor of matrix^T matrix.
+   factor.SetSize(matrix.Width());
+   factor = 0.;
    measure = 1;
    Vector column_norms(basis.Width());
    for (int column = 0; column < basis.Width(); ++column)
@@ -107,7 +108,7 @@ bool FactorQR(const DenseMatrix &matrix, DenseMatrix &basis,
             {
                product += basis(row, previous) * basis(row, column);
             }
-            triangular(previous, column) += product;
+            factor(column, previous) += product;
             for (int row = 0; row < basis.Height(); ++row)
             {
                basis(row, column) -= product * basis(row, previous);
@@ -125,7 +126,7 @@ bool FactorQR(const DenseMatrix &matrix, DenseMatrix &basis,
       {
          return false;
       }
-      triangular(column, column) = norm;
+      factor(column, column) = norm;
       measure *= norm;
       for (int row = 0; row < basis.Height(); ++row)
       {
@@ -137,28 +138,9 @@ bool FactorQR(const DenseMatrix &matrix, DenseMatrix &basis,
 
 bool FullRank(const DenseMatrix &matrix)
 {
-   DenseMatrix basis, triangular;
+   DenseMatrix basis, factor;
    real_t measure;
-   return FactorQR(matrix, basis, triangular, measure);
-}
-
-void SolveUpperTranspose(const DenseMatrix &triangular,
-                         const DenseMatrix &right_hand_side,
-                         DenseMatrix &solution)
-{
-   solution.SetSize(right_hand_side.Height(), right_hand_side.Width());
-   for (int column = 0; column < solution.Width(); ++column)
-   {
-      for (int row = 0; row < solution.Height(); ++row)
-      {
-         real_t value = right_hand_side(row, column);
-         for (int previous = 0; previous < row; ++previous)
-         {
-            value -= triangular(previous, row) * solution(previous, column);
-         }
-         solution(row, column) = value / triangular(row, row);
-      }
-   }
+   return FactorQR(matrix, basis, factor, measure);
 }
 
 }
@@ -629,9 +611,10 @@ CutQuadratureReport MapCutQuadrature(
       }
       transformation.SetIntPoint(&point);
       const DenseMatrix &jacobian = transformation.Jacobian();
-      DenseMatrix mapping_basis, mapping_upper;
+      DenseMatrix mapping_basis, mapping_factor;
       real_t mapping_measure;
-      if (!FactorQR(jacobian, mapping_basis, mapping_upper, mapping_measure))
+      if (!FactorQR(jacobian, mapping_basis, mapping_factor,
+                    mapping_measure))
       {
          return fail(CutQuadratureReport::Status::DegenerateGeometry,
                      "Singular element mapping.");
@@ -648,18 +631,19 @@ CutQuadratureReport MapCutQuadrature(
       {
          DenseMatrix normals;
          reference.conormals(index, normals);
-         DenseMatrix normal_basis, normal_upper;
+         DenseMatrix normal_basis, normal_factor;
          real_t normal_measure;
-         if (!FactorQR(normals, normal_basis, normal_upper, normal_measure))
+         if (!FactorQR(normals, normal_basis, normal_factor, normal_measure))
          {
             return fail(CutQuadratureReport::Status::DegenerateGeometry,
                         "Dependent reference conormals.");
          }
-         DenseMatrix dual;
-         SolveUpperTranspose(mapping_upper, normal_basis, dual);
-         DenseMatrix dual_basis, dual_upper;
+         CholeskyFactors mapping_cholesky(mapping_factor.Data());
+         DenseMatrix dual(normal_basis);
+         mapping_cholesky.LSolve(dimension, dual.Width(), dual.Data());
+         DenseMatrix dual_basis, dual_factor;
          real_t dual_measure;
-         if (!FactorQR(dual, dual_basis, dual_upper, dual_measure))
+         if (!FactorQR(dual, dual_basis, dual_factor, dual_measure))
          {
             return fail(CutQuadratureReport::Status::DegenerateGeometry,
                         "Dependent physical conormals.");
@@ -668,9 +652,10 @@ CutQuadratureReport MapCutQuadrature(
                    1 : physical_volume * dual_measure;
          if (map_conormals)
          {
-            DenseMatrix original_dual;
+            DenseMatrix original_dual(normals);
             DenseMatrix physical(space_dimension, codimension);
-            SolveUpperTranspose(mapping_upper, normals, original_dual);
+            mapping_cholesky.LSolve(dimension, original_dual.Width(),
+                                    original_dual.Data());
             Mult(mapping_basis, original_dual, physical);
             for (int column = 0; column < codimension; ++column)
             {
