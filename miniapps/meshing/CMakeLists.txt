@@ -155,6 +155,11 @@ if (MFEM_USE_MPI)
     MAIN pref321.cpp
     LIBRARIES mfem)
 
+  add_mfem_miniapp(p-aniso-refinement
+    MAIN p-aniso-refinement.cpp
+    EXTRA_HEADERS p-aniso-refinement.hpp
+    LIBRARIES mfem)
+
   # Add parallel tests.
   if (MFEM_ENABLE_TESTING)
     set(PARALLEL_TESTS
@@ -165,6 +170,7 @@ if (MFEM_USE_MPI)
       pminimal-surface
       phpref
       pref321
+      p-aniso-refinement
     )
     # Meshing miniapps that return MFEM_SKIP_RETURN_VALUE in some cases:
     set(SKIP_TESTS)

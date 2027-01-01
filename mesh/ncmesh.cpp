@@ -362,6 +362,41 @@ int NCMesh::GetMidFaceNode(int en1, int en2, int en3, int en4)
    // mid-face node can be created either from (en1, en3) or from (en2, en4)
    int midf = FindMidEdgeNode(en1, en3);
    if (midf >= 0) { return midf; }
+   midf = FindMidEdgeNode(en2, en4);
+   if (midf >= 0) { return midf; }
+
+   // A new face center may lie on a subsegment of an existing coarse edge.
+   // Preserve that edge's refinement tree rather than creating the center
+   // through the transverse pair. Otherwise face traversal can miss slaves
+   // whose corners use this center. Grow the subsegment through its endpoint
+   // ancestry until an actual edge is found or the endpoints cease to share
+   // an edge split. This also handles several intervening refinement levels.
+   // See "Mixed anisotropic refinements preserve nested master faces" in
+   // tests/unit/mesh/test_aniso_face_hierarchy.cpp for a case where choosing
+   // the transverse parent pair makes coarse-face traversal miss slave faces.
+   auto on_existing_edge = [&](int a, int b)
+   {
+      while (a != b)
+      {
+         const Node &na = nodes[a], &nb = nodes[b];
+         // Check whether a or b is a parent of a or b, which implies that (a, b)
+         // is a subset of a coarser edge obtained by taking the other parent as
+         // an endpoint.
+         if (na.p1 == b || na.p2 == b)
+         {
+            if (na.HasEdge()) { return true; }
+            a = na.p1 == b ? na.p2 : na.p1;
+         }
+         else if (nb.p1 == a || nb.p2 == a)
+         {
+            if (nb.HasEdge()) { return true; }
+            b = nb.p1 == a ? nb.p2 : nb.p1;
+         }
+         else { return false; }
+      }
+      return false;
+   };
+   if (on_existing_edge(en1, en3)) { return nodes.GetId(en1, en3); }
    return nodes.GetId(en2, en4);
 }
 

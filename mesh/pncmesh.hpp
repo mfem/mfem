@@ -98,6 +98,12 @@ public:
    bool AnisotropicConflict(const Array<Refinement> &refinements,
                             std::set<int> &conflicts);
 
+   /** Collectively augment midpoint hex refinements until the complete batch
+       has no anisotropic conflicts. May mark additional owned leaf elements
+       for refinement. Returns false, leaving the input unchanged, for unsupported
+       histories/scales or an unresolved conflict. Does not change the mesh. */
+   bool PromoteAnisotropicRefinements(Array<Refinement> &refinements);
+
    /// Parallel version of NCMesh::LimitNCLevel.
    void LimitNCLevel(int max_nc_level) override;
 
@@ -403,6 +409,12 @@ protected: // implementation
    // Returns whether the batch requires the supported anisotropic mode,
    // verifying its geometry and scales without comparing prospective faces.
    bool CheckAnisotropicBatchRequirements(const Array<Refinement> &refinements);
+
+   // Shared conflict analysis; optional additions name current local/ghost
+   // tree elements and contain missing direction bits for face repairs.
+   bool EvaluateAnisotropicBatch(const Array<Refinement> &refinements,
+                                 std::set<int> &conflicts,
+                                 std::map<int, unsigned char> *additions);
 
    // Exact local comparison, including input order and all scale components.
    // Refine reduces this decision collectively before reusing an acceptance.
