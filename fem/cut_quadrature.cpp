@@ -79,47 +79,34 @@ bool FactorQR(const DenseMatrix &matrix, DenseMatrix &basis,
    if (matrix.Width() > matrix.Height()) { return false; }
 
    basis = matrix;
+   if (basis.CheckFinite() != 0) { return false; }
+
    // Store R^T as the lower Cholesky factor of matrix^T matrix.
    factor.SetSize(matrix.Width());
    factor = 0.;
    measure = 1;
    Vector column_norms(basis.Width());
+   Vector current;
    for (int column = 0; column < basis.Width(); ++column)
    {
-      real_t norm = 0;
-      for (int row = 0; row < basis.Height(); ++row)
-      {
-         if (!std::isfinite(basis(row, column)))
-         {
-            return false;
-         }
-         norm = std::hypot(norm, basis(row, column));
-      }
-      column_norms(column) = norm;
+      basis.GetColumnReference(column, current);
+      column_norms(column) = current.Norml2();
    }
    for (int column = 0; column < basis.Width(); ++column)
    {
+      basis.GetColumnReference(column, current);
       for (int pass = 0; pass < 2; ++pass)
       {
          for (int previous = 0; previous < column; ++previous)
          {
-            real_t product = 0;
-            for (int row = 0; row < basis.Height(); ++row)
-            {
-               product += basis(row, previous) * basis(row, column);
-            }
+            Vector previous_column;
+            basis.GetColumnReference(previous, previous_column);
+            const real_t product = previous_column * current;
             factor(column, previous) += product;
-            for (int row = 0; row < basis.Height(); ++row)
-            {
-               basis(row, column) -= product * basis(row, previous);
-            }
+            current.Add(-product, previous_column);
          }
       }
-      real_t norm = 0;
-      for (int row = 0; row < basis.Height(); ++row)
-      {
-         norm = std::hypot(norm, basis(row, column));
-      }
+      const real_t norm = current.Norml2();
       const real_t tolerance =
          100 * std::numeric_limits<real_t>::epsilon() * column_norms(column);
       if (norm <= tolerance || !std::isfinite(norm))
@@ -128,10 +115,7 @@ bool FactorQR(const DenseMatrix &matrix, DenseMatrix &basis,
       }
       factor(column, column) = norm;
       measure *= norm;
-      for (int row = 0; row < basis.Height(); ++row)
-      {
-         basis(row, column) /= norm;
-      }
+      current /= norm;
    }
    return true;
 }
@@ -659,15 +643,16 @@ CutQuadratureReport MapCutQuadrature(
             Mult(mapping_basis, original_dual, physical);
             for (int column = 0; column < codimension; ++column)
             {
-               Vector normal(space_dimension);
-               physical.GetColumn(column, normal);
-               if (normal.CheckFinite() != 0 || normal.Norml2() == 0)
+               Vector normal;
+               physical.GetColumnReference(column, normal);
+               const real_t norm = normal.Norml2();
+               if (normal.CheckFinite() != 0 ||
+                   !std::isfinite(norm) || norm == 0)
                {
                   return fail(CutQuadratureReport::Status::DegenerateGeometry,
                               "Invalid physical conormal.");
                }
-               normal /= normal.Norml2();
-               physical.SetCol(column, normal);
+               normal /= norm;
             }
             output.physical_conormals(index) = physical;
          }
