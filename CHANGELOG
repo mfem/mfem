@@ -84,6 +84,10 @@ Discretization improvements
 - Fixed the assembly of vector delta coefficients in LinearForm with high order
   Nedelec spaces.
 
+- Fixed the default integration rule of order 20 on tetrahedra, which was
+  replaced by the rule of order 21, with negative weights, if that rule was
+  requested first.
+
 Meshing improvements
 --------------------
 - Improved uniform refinement of meshes containing pyramids by supporting

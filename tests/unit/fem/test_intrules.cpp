@@ -439,6 +439,14 @@ TEST_CASE("Simplex rule positivity", "[IntegrationRules]")
          }
       }
    }
+
+   SECTION("tet rule of order 20 has positive weights after order 21 is used")
+   {
+      rules.Get(Geometry::TETRAHEDRON, 21);
+      const IntegrationRule &ir = rules.Get(Geometry::TETRAHEDRON, 20);
+      REQUIRE(ir.GetOrder() == 20);
+      REQUIRE(ir.GetWeights().Min() > 0.0);
+   }
 }
 
 

@@ -2456,7 +2456,8 @@ IntegrationRule *IntegrationRules::TetrahedronIntegrationRule(int Order)
          AllocIntRule(TetrahedronIntRules, i);
          ir = new IntegrationRule;
          ir->GrundmannMollerSimplexRule(i/2, 3);
-         if (!TetrahedronIntRules[i-1]) { TetrahedronIntRules[i-1] = ir; }
+         // Order 20 has its own rule above
+         if (i > 21 && !TetrahedronIntRules[i-1]) { TetrahedronIntRules[i-1] = ir; }
          TetrahedronIntRules[i] = ir;
          return ir;
    }
