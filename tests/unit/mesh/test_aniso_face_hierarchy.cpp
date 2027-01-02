@@ -23,6 +23,16 @@ using anisotropic_test::CheckQuadraticH1Reproduction;
 
 namespace
 {
+
+/** Check that the slave areas sum to one for each locally owned master face.
+    These hexahedral tests produce rectangular slave faces in the master's
+    unit-square reference coordinates. OrientedPointMatrix maps each slave's
+    corners into that square, so its bounding-box area gives its contribution
+    to the master face. An incomplete slave list leaves missing area and fails
+    the check. Only the rank owning the master element checks its coverage.
+
+    This checks total area; it does not independently rule out overlapping
+    slaves whose excess area compensates for a gap. */
 void CheckOwnedMasterFaceCoverage(ParMesh &mesh)
 {
    const NCMesh::NCList &list = mesh.ncmesh->GetFaceList();
@@ -164,6 +174,7 @@ TEST_CASE("Deep anisotropic face coverage preserves coordinate range",
    CHECK(mesh.GetGlobalNE() == 2 + 3*rounds);
    CheckQuadraticH1Reproduction(mesh);
 }
+
 TEST_CASE("Parallel anisotropic batches preserve nested ghost interfaces",
           "[Parallel][NCMesh][AnisotropicFaceHierarchy]")
 {

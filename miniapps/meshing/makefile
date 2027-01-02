@@ -24,7 +24,7 @@ SEQ_MINIAPPS = mobius-strip klein-bottle toroid trimmer twist mesh-explorer\
 	shaper extruder mesh-optimizer minimal-surface polar-nc reflector\
 	ref321 mesh-quality hpref
 PAR_MINIAPPS = pmesh-optimizer pminimal-surface pmesh-fitting fit-node-position\
-	phpref pref321 mesh-bounding-boxes
+	phpref pref321 mesh-bounding-boxes p-aniso-refinement
 ifeq ($(MFEM_USE_MPI),NO)
    MINIAPPS = $(SEQ_MINIAPPS)
 else
@@ -49,6 +49,8 @@ COMMON_LIB += $(if $(MFEM_SHARED:YES=),,\
 	$(MFEM_CXX) $(MFEM_FLAGS) $< -o $@ $(COMMON_LIB) $(MFEM_LIBS)
 
 all: $(MINIAPPS)
+
+p-aniso-refinement: $(SRC)p-aniso-refinement.hpp
 
 # Rule for building lib-common
 lib-common:
@@ -101,6 +103,8 @@ phpref-test-par: phpref
 	@$(call mfem-test,$<, $(RUN_MPI), Parallel hp-refinement)
 pref321-test-par: pref321
 	@$(call mfem-test,$<, $(RUN_MPI), Parallel 3:1 refinement)
+p-aniso-refinement-test-par: p-aniso-refinement
+	@$(call mfem-test,$<, $(RUN_MPI), Parallel anisotropic refinement)
 mesh-bounding-boxes-test-par: mesh-bounding-boxes
 	@$(call mfem-test,$<, $(RUN_MPI), Parallel bounding boxes)
 ref321-test-seq: ref321

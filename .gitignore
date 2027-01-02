@@ -286,6 +286,7 @@ miniapps/meshing/pminimal-surface
 miniapps/meshing/polar-nc
 miniapps/meshing/mesh-quality
 miniapps/meshing/hpref
+miniapps/meshing/p-aniso-refinement
 miniapps/meshing/phpref
 miniapps/meshing/pref321
 miniapps/meshing/mobius-strip.mesh

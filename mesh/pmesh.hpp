@@ -897,6 +897,26 @@ public:
    bool AnisotropicConflict(const Array<Refinement> &refinements,
                             std::set<int> &conflicts) const;
 
+   /** @brief Collectively promote a proposed batch of midpoint hex refinements.
+
+       Iteratively checks the proposed batch for conflicts and adds the fewest
+       missing tangential direction bits for each crossing face pair in a
+       synchronous round, until the batch is conflict-free or promotion stalls.
+       Additions from simultaneous repairs are combined with OR; this is not a
+       global minimum over all possible batches. Unmarked neighboring current
+       leaves may be appended, including on ranks with initially empty input.
+
+       Requires an existing 3D hexahedral NCMesh with midpoint-only history and
+       proposals. Returns true with an accepted batch ready for
+       GeneralRefinement (use nc_limit=0). Returns false with the input unchanged
+       if the scope is unsupported or promotion stalls. The mesh and partition
+       remain unchanged. All ranks must call this method, even with empty input.
+       Original entries retain their order and requested directions/scales.
+       Duplicate entries for a leaf element are combined. Equal-cost face repairs
+       use the checker's interface order; a global partition-independent minimum
+       is not promised. */
+   bool PromoteAnisotropicRefinements(Array<Refinement> &refinements) const;
+
    virtual ~ParMesh();
 };
 

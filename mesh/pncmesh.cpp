@@ -161,6 +161,25 @@ struct FaceRectangle
    /// including ghost leaves. This is neither an owner-local refinement input
    /// index nor a global element number. It identifies the proposal to report.
    int element;
+
+   /// Midpoint of the source leaf's full face extent along each common-square
+   /// axis, computed before applying its proposal. PromotedFaces uses these
+   /// coordinates for additional half splits; they remain unchanged in copied
+   /// subrectangles and need not be the midpoints of those smaller rectangles.
+   FaceCoordinate midpoint[2];
+
+   /// Map each common-square axis to a single hex-local Refinement::X, Y, or Z
+   /// bit on the source element. These are bit masks, not axis indices; the
+   /// face-normal direction is absent. The mapping accounts for orientation
+   /// and lets PromotedFaces interpret an element's additional direction bits.
+   /// Both entries remain zero when promotion metadata is not requested.
+   unsigned char direction[2] = {0, 0};
+
+   /// Mask of face-tangential direction bits absent from the source element's
+   /// current proposal (both tangential bits if it has no proposal). AddFaceRepair
+   /// searches subsets of this mask, so it can add only previously unset bits.
+   /// The mask remains zero when promotion metadata is not requested.
+   unsigned char missing = 0;
 };
 
 /** Return whether two rectangles in the same face coordinate system are
@@ -178,6 +197,63 @@ bool CompatibleFaces(const FaceRectangle &a, const FaceRectangle &b)
            b.hi[0] >= a.hi[0] && b.hi[1] >= a.hi[1]);
 }
 
+/** Compute the prospective subdivision of a face rectangle for additional
+    hex-local refinement direction bits in mask. Tangential cuts use the
+    stored midpoints of the current leaf, and split only parts whose interiors
+    contain the cut. Normal direction bits are ignored. The input rectangle
+    and mesh are unchanged; without an interior cut, return the original
+    rectangle as the sole part. */
+std::vector<FaceRectangle> PromotedFaces(const FaceRectangle &face, int mask)
+{
+   std::vector<FaceRectangle> parts(1, face);
+   for (int d = 0; d < 2; d++)
+   {
+      if (!(mask & face.direction[d])) { continue; }
+      const int count = int(parts.size());
+      for (int p = 0; p < count; p++)
+      {
+         const auto cut = face.midpoint[d];
+         if (!(parts[p].lo[d] < cut && cut < parts[p].hi[d])) { continue; }
+         auto upper = parts[p];
+         parts[p].hi[d] = cut;
+         upper.lo[d] = cut;
+         parts.push_back(upper);
+      }
+   }
+   return parts;
+}
+
+// Search only missing face-tangential bits, at most four in all. Every
+// candidate is checked geometrically, including nonmatching current extents.
+// Midpoint dyadic interfaces admit a repair by splitting both current leaves.
+void AddFaceRepair(const FaceRectangle &a, const FaceRectangle &b,
+                   std::map<int, unsigned char> &additions)
+{
+   unsigned char best_a = 0, best_b = 0;
+   int best_cost = 5;
+   for (unsigned char ma = 0; ma <= Refinement::XYZ; ma++)
+   {
+      if (ma & ~a.missing) { continue; }
+      for (unsigned char mb = 0; mb <= Refinement::XYZ; mb++)
+      {
+         if (mb & ~b.missing) { continue; }
+         const unsigned char mask = ma | (mb << 3);
+         int cost = 0;
+         for (unsigned char bits = mask; bits; bits >>= 1) { cost += bits & 1; }
+         if (cost >= best_cost) { continue; }
+         const auto aa = PromotedFaces(a, ma), bb = PromotedFaces(b, mb);
+         bool compatible = true;
+         for (const auto &pa : aa)
+         {
+            for (const auto &pb : bb)
+            { compatible &= CompatibleFaces(pa, pb); }
+         }
+         if (compatible) { best_a = ma; best_b = mb; best_cost = cost; }
+      }
+   }
+   if (best_a) { additions[a.element] |= best_a; }
+   if (best_b) { additions[b.element] |= best_b; }
+}
 } // namespace
 
 ParNCMesh::ParNCMesh(MPI_Comm comm, const NCMesh &ncmesh,
@@ -1814,6 +1890,155 @@ bool ParNCMesh::HasAcceptedRefinements(
 bool ParNCMesh::AnisotropicConflict(const Array<Refinement> &refinements,
                                     std::set<int> &conflicts)
 {
+   return EvaluateAnisotropicBatch(refinements, conflicts, nullptr);
+}
+
+bool ParNCMesh::PromoteAnisotropicRefinements(Array<Refinement> &refinements)
+{
+   // Restrict promotion to 3D hexes with midpoint history and proposals. Each
+   // direction bit can request only one cut per current leaf axis; other
+   // histories may require different cut positions or several cuts on an axis.
+   // Check both owned and retained ghost leaves, existing node scales, and the
+   // scales of the requested directions (scale code zero denotes a midpoint).
+   bool supported = Dim == 3;
+   for (int elem : leaf_elements)
+   { supported &= elements[elem].geom == Geometry::CUBE; }
+   for (const Node &node : nodes)
+   { supported &= node.GetScale() == real_t(0.5); }
+   for (const Refinement &ref : refinements)
+   {
+      MFEM_VERIFY(ref.index >= 0 && ref.index < NElements,
+                  "Invalid refinement index");
+      for (int d = 0; d < 3; d++)
+      {
+         if (ref.GetType() & (1 << d))
+         { supported &= RefinementScaleCode(ref.s[d]) == 0; }
+      }
+   }
+   // Reject unsupported input collectively before any proposal exchange, so
+   // every rank follows the same communication path, including empty ranks.
+   bool global_supported;
+   MPI_Allreduce(&supported, &global_supported, 1, MFEM_MPI_CXX_BOOL,
+                 MPI_LAND, MyComm);
+   if (!global_supported) { return false; }
+
+   // Plan on a private copy. Only a globally accepted batch is copied back to
+   // the caller; unsupported or stalled promotion leaves its input unchanged.
+   // Entries use owner-local mesh indices, and position maps them to work slots.
+   Array<Refinement> work;
+   std::map<int, int> position;
+   // Merge repeated requests with OR, preserving the first occurrence's order.
+   // A new target is appended, marking an additional leaf for refinement.
+   // Return true only when an entry or direction bit is actually added.
+   auto merge = [&](const Refinement &ref) -> bool
+   {
+      const auto it = position.find(ref.index);
+      if (it == position.end())
+      {
+         position.emplace(ref.index, work.Size());
+         work.Append(ref);
+         return true;
+      }
+      Refinement &old = work[it->second];
+      const int added = ref.GetType() & ~old.GetType();
+      if (!added) { return false; }
+      // SetType resets all scales. Restore scales for existing directions and
+      // take scales for newly added directions from the incoming request.
+      const Refinement saved = old;
+      old.SetType(old.GetType() | added);
+      for (int d = 0; d < 3; d++)
+      {
+         if (saved.GetType() & (1 << d)) { old.s[d] = saved.s[d]; }
+         else if (added & (1 << d)) { old.s[d] = ref.s[d]; }
+      }
+      return true;
+   };
+   // Normalize the caller's duplicate entries before the first conflict check.
+   for (const Refinement &ref : refinements) { merge(ref); }
+
+   // The mesh and partition stay fixed while planning, so the processor
+   // neighbor set can be reused throughout the promotion rounds.
+   Array<int> neighbors;
+   NeighborProcessors(neighbors);
+   while (true)
+   {
+      std::set<int> conflicts;
+      std::map<int, unsigned char> additions;
+      // Exchange this round's proposals and compare prospective face pieces.
+      // Each crossing pair proposes the fewest missing tangential bits needed
+      // for that pair. Repairs are OR'ed per tree element; simultaneous repairs
+      // need not minimize the total number of added bits for the entire batch.
+      // All comparisons use work before this round's additions are applied.
+      if (!EvaluateAnisotropicBatch(work, conflicts, &additions))
+      {
+         // The checker reduces conflicts across all ranks and caches an
+         // accepted batch for Refine. Commit the plan only when none remain.
+         refinements = work;
+         return true;
+      }
+
+      // Only owners modify their proposals. Route repairs for ghost targets
+      // using element-tree messages, which translate tree IDs between ranks.
+      // Send one message to every neighbor, even if empty, so ranks with no
+      // requests or local repairs still receive requests to mark additional
+      // elements for refinement.
+      NeighborRefinementMessage::Map send;
+      for (int rank : neighbors) { send[rank].SetNCMesh(this); }
+      bool changed = false;
+      for (const auto &entry : additions)
+      {
+         const int elem = entry.first, owner = elements[elem].rank;
+         MFEM_VERIFY(owner >= 0, "Face repair target has no owner");
+         // Owned targets use mesh indices rather than local tree IDs. New
+         // repair directions use the default midpoint scale.
+         if (owner == MyRank)
+         { changed |= merge(Refinement(elements[elem].index, entry.second)); }
+         else
+         {
+            MFEM_VERIFY(send.count(owner), "Face repair owner is not a neighbor");
+            send[owner].AddRefinement(elem, Refinement(elem, entry.second), 0);
+         }
+      }
+      NeighborRefinementMessage::IsendAll(send, MyComm);
+      // Receive every neighbor's repairs and combine them with the local ones.
+      // Multiple interfaces or ranks may request bits for the same owned leaf;
+      // merge makes repeated requests harmless and records only real progress.
+      for (int n = 0; n < neighbors.Size(); n++)
+      {
+         int source, size;
+         NeighborRefinementMessage::Probe(source, size, MyComm);
+         NeighborRefinementMessage msg;
+         msg.SetNCMesh(this);
+         msg.Recv(source, size, MyComm);
+         for (int i = 0; i < msg.Size(); i++)
+         {
+            const int elem = msg.elements[i];
+            MFEM_VERIFY(elements[elem].rank == MyRank,
+                        "Face repair received by a nonowner");
+            changed |= merge(Refinement(elements[elem].index,
+                                        msg.values[i].ref_type));
+         }
+      }
+      NeighborRefinementMessage::WaitAllSent(send);
+      // Progress anywhere requires another collective conflict check. Marking
+      // an additional leaf or adding a direction may create crossings on other
+      // interfaces, so promotion can propagate across several owners over
+      // successive rounds.
+      bool global_changed;
+      MPI_Allreduce(&changed, &global_changed, 1, MFEM_MPI_CXX_BOOL,
+                    MPI_LOR, MyComm);
+      // Bits are only added, and at most three can be set on each current owned
+      // leaf, including additional leaves marked for refinement. Thus successful
+      // rounds make bounded progress. If conflicts remain but no owner changed
+      // its plan, promotion has stalled: discard work and return false on all ranks.
+      if (!global_changed) { return false; }
+   }
+}
+
+bool ParNCMesh::EvaluateAnisotropicBatch(
+   const Array<Refinement> &refinements, std::set<int> &conflicts,
+   std::map<int, unsigned char> *additions)
+{
    accepted_refinements.reset();
    if (!CheckAnisotropicBatchRequirements(refinements))
    {
@@ -1906,8 +2131,23 @@ bool ParNCMesh::AnisotropicConflict(const Array<Refinement> &refinements,
       MFEM_VERIFY(initial.lo[0] < initial.hi[0] &&
                   initial.lo[1] < initial.hi[1],
                   "Degenerate prospective face");
-      std::vector<FaceRectangle> parts(1, initial);
       const auto it = proposals.find(elem);
+      if (additions)
+      {
+         const int *no = elements[elem].node;
+         const int *fv = Geometry::Constants<Geometry::CUBE>::FaceVert[local];
+         for (int k = 0; k < 2; k++)
+         {
+            const int axis = point[k][0] != point[k+1][0] ? 0 : 1;
+            const int dir = GetHexEdgeSplit(no, no[fv[k]], no[fv[k+1]]);
+            initial.direction[axis] = 1 << dir;
+            initial.midpoint[axis] = (initial.lo[axis] + initial.hi[axis]) *
+                                     FaceCoordinate(1, 2);
+            if (it == proposals.end() || !(it->second.ref.GetType() & (1 << dir)))
+            { initial.missing |= 1 << dir; }
+         }
+      }
+      std::vector<FaceRectangle> parts(1, initial);
       if (it != proposals.end())
       {
          // Match the face's two local edge directions to the axes of the
@@ -2015,6 +2255,7 @@ bool ParNCMesh::AnisotropicConflict(const Array<Refinement> &refinements,
          for (const auto &b : side2)
          {
             if (CompatibleFaces(a, b)) { continue; }
+            if (additions) { AddFaceRepair(a, b, *additions); }
             local_conflict = true;
             const auto ia = proposals.find(a.element);
             const auto ib = proposals.find(b.element);
@@ -2209,12 +2450,13 @@ bool ParNCMesh::AnisotropicConflict(const Array<Refinement> &refinements,
       compare_faces(side1, side2);
    }
 
-   // Reports carry owner-local input indices. Allgather is used only for
-   // conflicts; normal accepted batches exchange no extra data.
+   // Reports carry owner-local input indices. The public checker gathers them
+   // only for conflicts. Promotion routes tree-element repairs to owners below
+   // and does not need the global report list.
    bool global_conflict = false;
    MPI_Allreduce(&local_conflict, &global_conflict, 1, MFEM_MPI_CXX_BOOL,
                  MPI_LOR, MyComm);
-   if (global_conflict)
+   if (global_conflict && !additions)
    {
       std::vector<int> mine;
       for (const auto &report : reports)
@@ -2531,7 +2773,7 @@ void ParNCMesh::Refine(const Array<Refinement> &refinements,
       }
       aniso_batch_state = AnisotropicBatchState::Applying;
       deferred_aniso_faces.clear();
-      SynchronizeAnisotropicGhosts();
+      if (!midpoint_batch) { SynchronizeAnisotropicGhosts(); }
    }
 
    for (int i = 0; i < refinements.Size() && Iso; i++)

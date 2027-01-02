@@ -3996,6 +3996,13 @@ bool ParMesh::AnisotropicConflict(const Array<Refinement> &refinements,
    return pncmesh->AnisotropicConflict(refinements, conflicts);
 }
 
+bool ParMesh::PromoteAnisotropicRefinements(
+   Array<Refinement> &refinements) const
+{
+   MFEM_VERIFY(pncmesh, "Promotion requires a nonconforming ParMesh");
+   return pncmesh->PromoteAnisotropicRefinements(refinements);
+}
+
 void ParMesh::NonconformingRefinement(const Array<Refinement> &refinements,
                                       int nc_limit, bool assume_no_aniso_conflicts)
 {
