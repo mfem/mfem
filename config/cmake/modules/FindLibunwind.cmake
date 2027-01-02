@@ -25,8 +25,9 @@ mfem_find_library(Libunwind LIBUNWIND "unwind" "The libunwind library."
 int main()
 {
   unw_context_t uc;
+  unw_cursor_t cursor;
   unw_getcontext(&uc);
-  return 0;
+  return unw_init_local(&cursor, &uc);
 }
 ")
 unset(Libunwind_SKIP_FPHSA)

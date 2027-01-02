@@ -9,23 +9,19 @@
 // terms of the BSD-3 license. We welcome feedback and contributions, see file
 // CONTRIBUTING.md for details.
 
-#define CATCH_CONFIG_RUNNER
-#include "mfem.hpp"
-#include "run_unit_tests.hpp"
+#ifndef MFEM_MIXED_SYSTEM_HPP
+#define MFEM_MIXED_SYSTEM_HPP
 
-int main(int argc, char *argv[])
-{
-#ifdef MFEM_USE_SINGLE
-   std::cout << "\nThe serial GPU unit tests are not supported in single"
-             " precision.\n\n";
-   return MFEM_SKIP_RETURN_VALUE;
-#endif
-#ifdef MFEM_USE_RAJA
-   mfem::Device device("raja-gpu");
-#else
-   mfem::Device device("gpu");
-#endif
+#include "../../config/config.hpp"
 
-   // Include only tests labeled with GPU. Exclude parallel tests.
-   return RunCatchSession(argc, argv, {"[GPU]", "~[Parallel]"});
-}
+#include "mixed_system_form.hpp"
+#include "mixed_system_hybridization.hpp"
+#include "mixed_system_reduction.hpp"
+#include "bilininteg_hdg.hpp"
+#include "estimators_hdg.hpp"
+
+#ifdef MFEM_USE_MPI
+#include "pmixed_system_form.hpp"
+#endif // MFEM_USE_MPI
+
+#endif // MFEM_MIXED_SYSTEM_HPP
