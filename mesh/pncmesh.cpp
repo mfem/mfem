@@ -138,11 +138,46 @@ FaceCoordinate ExactScale(real_t s)
 
 using FacePoints = std::array<std::array<FaceCoordinate, 2>, 4>;
 
+/** A current or prospective leaf-face subrectangle used to compare the two
+    sides of a hexahedral interface without modifying the mesh.
+
+    Both sides are mapped into the same unit-square reference coordinates:
+    the master's square for a nonconforming interface, or the square of the
+    selected first face for a conforming interface. These two coordinate axes
+    are tangential reference axes, not physical-space or hex-local axes. Face
+    orientation and existing slave offsets are included in the mapping.
+
+    Applying proposed refinements changes the rectangle bounds and can produce
+    several rectangles for one current leaf face. Each part retains the source
+    element so conflicts can be reported against its proposal. */
 struct FaceRectangle
 {
+   /// Lower (lo) and upper (hi) bounds along each common-square axis, stored as
+   /// exact rational coordinates. The rectangle is [lo[0], hi[0]] x
+   /// [lo[1], hi[1]], with positive extent along both axes.
    FaceCoordinate lo[2], hi[2];
+
+   /// Index of the source current leaf in this ParNCMesh's elements array,
+   /// including ghost leaves. This is neither an owner-local refinement input
+   /// index nor a global element number. It identifies the proposal to report.
    int element;
 };
+
+/** Return whether two rectangles in the same face coordinate system are
+    compatible: their interiors do not overlap, or one contains the other.
+    Boundary-only contact is compatible; overlapping rectangles with neither
+    containing the other form an anisotropic face crossing. */
+bool CompatibleFaces(const FaceRectangle &a, const FaceRectangle &b)
+{
+   if (std::max(a.lo[0], b.lo[0]) >= std::min(a.hi[0], b.hi[0]) ||
+       std::max(a.lo[1], b.lo[1]) >= std::min(a.hi[1], b.hi[1]))
+   { return true; }
+   return (a.lo[0] <= b.lo[0] && a.lo[1] <= b.lo[1] &&
+           a.hi[0] >= b.hi[0] && a.hi[1] >= b.hi[1]) ||
+          (b.lo[0] <= a.lo[0] && b.lo[1] <= a.lo[1] &&
+           b.hi[0] >= a.hi[0] && b.hi[1] >= a.hi[1]);
+}
+
 } // namespace
 
 ParNCMesh::ParNCMesh(MPI_Comm comm, const NCMesh &ncmesh,
@@ -1979,20 +2014,7 @@ bool ParNCMesh::AnisotropicConflict(const Array<Refinement> &refinements,
       {
          for (const auto &b : side2)
          {
-            if (std::max(a.lo[0], b.lo[0]) >= std::min(a.hi[0], b.hi[0]) ||
-                std::max(a.lo[1], b.lo[1]) >= std::min(a.hi[1], b.hi[1]))
-            {
-               continue;
-            }
-            const bool a_contains_b = a.lo[0] <= b.lo[0] &&
-                                      a.lo[1] <= b.lo[1] &&
-                                      a.hi[0] >= b.hi[0] &&
-                                      a.hi[1] >= b.hi[1];
-            const bool b_contains_a = b.lo[0] <= a.lo[0] &&
-                                      b.lo[1] <= a.lo[1] &&
-                                      b.hi[0] >= a.hi[0] &&
-                                      b.hi[1] >= a.hi[1];
-            if (a_contains_b || b_contains_a) { continue; }
+            if (CompatibleFaces(a, b)) { continue; }
             local_conflict = true;
             const auto ia = proposals.find(a.element);
             const auto ib = proposals.find(b.element);
@@ -2129,6 +2151,28 @@ bool ParNCMesh::AnisotropicConflict(const Array<Refinement> &refinements,
          // Both paths supply corners in the same master reference square.
          add_faces(side2, slave.element, slave.local, point);
       }
+      // Signed rectangle corners cancel inside a complete, nonoverlapping
+      // tiling. Subtract the master square and require all counts to vanish.
+      // This checks coverage without multiplying coordinate denominators,
+      // which can overflow even when each face coordinate is representable.
+      std::map<std::pair<FaceCoordinate, FaceCoordinate>, int> corners;
+      for (const auto &part : side2)
+      {
+         corners[ {part.lo[0], part.lo[1]}]++;
+         corners[ {part.hi[0], part.lo[1]}]--;
+         corners[ {part.lo[0], part.hi[1]}]--;
+         corners[ {part.hi[0], part.hi[1]}]++;
+      }
+      corners[ {FaceCoordinate(0), FaceCoordinate(0)}]--;
+      corners[ {FaceCoordinate(1), FaceCoordinate(0)}]++;
+      corners[ {FaceCoordinate(0), FaceCoordinate(1)}]++;
+      corners[ {FaceCoordinate(1), FaceCoordinate(1)}]--;
+      bool complete = true;
+      for (const auto &corner : corners) { complete &= corner.second == 0; }
+      MFEM_VERIFY(complete,
+                  "Incomplete nonconforming master-face coverage on rank "
+                  << MyRank << ", element " << master.element
+                  << ", local face " << int(master.local));
       compare_faces(side1, side2);
    }
 
@@ -2431,6 +2475,45 @@ void ParNCMesh::Refine(const Array<Refinement> &refinements,
       return;
    }
 
+   bool midpoint_batch = false;
+   if (aniso_batch)
+   {
+      bool local_midpoint = true;
+      for (const Node &node : nodes)
+      { local_midpoint &= node.GetScale() == real_t(0.5); }
+      for (const Refinement &ref : refinements)
+      {
+         for (int d = 0; d < 3; d++)
+         {
+            if (ref.GetType() & (1 << d))
+            { local_midpoint &= RefinementScaleCode(ref.s[d]) == 0; }
+         }
+      }
+      MPI_Allreduce(&local_midpoint, &midpoint_batch, 1, MFEM_MPI_CXX_BOOL,
+                    MPI_LAND, MyComm);
+   }
+
+   // Include each ancestor's split type so a forwarded path can be checked
+   // against an incomplete ghost tree. Siblings still sort by child slot.
+   auto refinement_path = [&](int elem)
+   {
+      std::vector<int> path;
+      while (elements[elem].parent >= 0)
+      {
+         const int parent = elements[elem].parent;
+         const Element &ancestor = elements[parent];
+         int child = 0;
+         while (child < MaxElemChildren && ancestor.child[child] != elem)
+         { child++; }
+         MFEM_VERIFY(child < MaxElemChildren, "Invalid refinement path");
+         path.push_back(MaxElemChildren * ancestor.ref_type + child);
+         elem = parent;
+      }
+      path.push_back(elem);
+      std::reverse(path.begin(), path.end());
+      return path;
+   };
+
    std::vector<std::vector<int>> aniso_interfaces;
    if (aniso_batch)
    {
@@ -2512,11 +2595,9 @@ void ParNCMesh::Refine(const Array<Refinement> &refinements,
       }
       NeighborRefinementMessage::WaitAllSent(send_ref);
 
-      // A rank holding a ghost master can also hold slave leaves beyond its
-      // immediate halo. The master's owner has collected every proposal on
-      // that interface; forward those proposals to all slave owners before
-      // anybody begins applying the batch. Otherwise a ghost master could
-      // cross a still-unsplit, more distant ghost slave on this rank.
+      // An application rank can retain participants of a master/slave
+      // interface beyond its immediate ghost layer. The master's owner
+      // forwards the proposals before any rank starts applying the batch.
       MPI_Barrier(MyComm);
       std::map<int, Refinement> pending;
       for (int i = 0; i < refinements.Size(); i++)
@@ -2529,56 +2610,95 @@ void ParNCMesh::Refine(const Array<Refinement> &refinements,
       {
          pending.emplace(ref.index, ref);
       }
-      NeighborRefinementMessage::Map forward_ref;
-      for (int i = 0; i < neighbors.Size(); i++)
-      {
-         forward_ref[neighbors[i]].SetNCMesh(this);
-      }
-      std::set<std::pair<int, int>> forwarded;
+      std::map<int, std::set<int>> forward;
+      for (int rank : neighbors) { forward.try_emplace(rank); }
       for (const auto &participants : aniso_interfaces)
       {
          std::set<int> recipients;
-         for (int slave : participants)
+         for (int elem : participants)
          {
-            if (elements[slave].rank >= 0 && elements[slave].rank != MyRank)
+            const int owner = elements[elem].rank;
+            if (owner >= 0 && owner != MyRank)
             {
-               recipients.insert(elements[slave].rank);
+               recipients.insert(owner);
+            }
+            else if (midpoint_batch && owner == MyRank && pending.count(elem))
+            {
+               // A receiver of this split may keep other participants in the
+               // face outside its own immediate ghost layer.
+               ElementNeighborProcessors(elem, ranks);
+               for (int rank : ranks) { recipients.insert(rank); }
             }
          }
          for (int recipient : recipients)
          {
-            MFEM_VERIFY(forward_ref.count(recipient),
+            MFEM_VERIFY(forward.count(recipient),
                         "Missing processor neighbor for a slave face");
             for (int elem : participants)
             {
-               const auto it = pending.find(elem);
-               if (it != pending.end() && elements[elem].rank != recipient &&
-                   forwarded.insert({recipient, elem}).second)
+               if (pending.count(elem) && elements[elem].rank != recipient)
                {
-                  forward_ref[recipient].AddRefinement(elem, it->second);
+                  forward[recipient].insert(elem);
                }
             }
          }
       }
-      NeighborRefinementMessage::IsendAll(forward_ref, MyComm);
-      std::set<int> known;
-      for (const auto &entry : pending) { known.insert(entry.first); }
+
+      // The expanded recipients may have only part of the face's refinement
+      // tree. Read proposals without reconstructing or mutating those trees.
+      struct ForwardMessage : VarMessage<VarMessageTag::NEIGHBOR_REFINEMENT_VM>
+      {
+         void Encode(int) override {}
+         void Decode(int) override {}
+      };
+      std::map<int, ForwardMessage> forward_ref;
+      for (const auto &entry : forward)
+      {
+         std::ostringstream out;
+         write<int>(out, static_cast<int>(entry.second.size()));
+         for (int elem : entry.second)
+         {
+            const auto path = refinement_path(elem);
+            write<int>(out, static_cast<int>(path.size()));
+            for (int step : path) { write<int>(out, step); }
+            write<int>(out, elements[elem].rank);
+            const Refinement &ref = pending.at(elem);
+            write<char>(out, ref.GetType());
+            for (real_t scale : ref.s) { write<real_t>(out, scale); }
+         }
+         forward_ref[entry.first].data = out.str();
+      }
+      ForwardMessage::IsendAll(forward_ref, MyComm);
       for (int j = 0; j < neighbors.Size(); j++)
       {
          int rank, size;
-         NeighborRefinementMessage::Probe(rank, size, MyComm);
-         NeighborRefinementMessage msg;
-         msg.SetNCMesh(this);
+         ForwardMessage::Probe(rank, size, MyComm);
+         ForwardMessage msg;
          msg.Recv(rank, size, MyComm);
-         for (int i = 0; i < msg.Size(); i++)
+         std::istringstream in(msg.data);
+         const int count = read<int>(in);
+         for (int i = 0; i < count; i++)
          {
-            if (!known.insert(msg.elements[i]).second) { continue; }
-            Refinement ref(msg.elements[i], msg.values[i].ref_type);
-            ref.SetScaleForType(msg.values[i].scale);
-            ghost_refs.push_back(ref);
+            const int depth = read<int>(in);
+            int elem = read<int>(in);
+            for (int d = 1; d < depth; d++)
+            {
+               const int step = read<int>(in);
+               if (elem < 0) { continue; }
+               const Element &ancestor = elements[elem];
+               elem = ancestor.ref_type &&
+                      ancestor.ref_type == step / MaxElemChildren ?
+                      ancestor.child[step % MaxElemChildren] : -1;
+            }
+            const int owner = read<int>(in);
+            Refinement ref(elem, read<char>(in));
+            for (real_t &scale : ref.s) { scale = read<real_t>(in); }
+            if (elem >= 0 && !elements[elem].ref_type &&
+                elements[elem].rank == owner && pending.emplace(elem, ref).second)
+            { ghost_refs.push_back(ref); }
          }
       }
-      NeighborRefinementMessage::WaitAllSent(forward_ref);
+      ForwardMessage::WaitAllSent(forward_ref);
    }
 
    if (aniso_batch)
@@ -2591,7 +2711,7 @@ void ParNCMesh::Refine(const Array<Refinement> &refinements,
       struct OrderedRefinement
       {
          Refinement ref;
-         // Root ID followed by child slots from root to leaf. Lexicographic
+         // Root ID followed by the encoded child slots. Lexicographic
          // ordering gives shared proposals the same relative refinement order on
          // all ranks, independently of local element IDs and message arrival.
          std::vector<int> path;
@@ -2599,23 +2719,7 @@ void ParNCMesh::Refine(const Array<Refinement> &refinements,
       std::vector<OrderedRefinement> ordered;
       auto add_ordered = [&](const Refinement &ref)
       {
-         OrderedRefinement item{ref, {}};
-         int elem = ref.index;
-         while (elements[elem].parent >= 0)
-         {
-            const int parent = elements[elem].parent;
-            int child = 0;
-            while (child < MaxElemChildren && elements[parent].child[child] != elem)
-            {
-               child++;
-            }
-            MFEM_VERIFY(child < MaxElemChildren, "Invalid refinement path");
-            item.path.push_back(child);
-            elem = parent;
-         }
-         item.path.push_back(elem);
-         std::reverse(item.path.begin(), item.path.end());
-         ordered.push_back(std::move(item));
+         ordered.push_back({ref, refinement_path(ref.index)});
       };
       for (int i = 0; i < refinements.Size(); i++)
       {
@@ -2627,7 +2731,8 @@ void ParNCMesh::Refine(const Array<Refinement> &refinements,
       std::sort(ordered.begin(), ordered.end(),
                 [](const OrderedRefinement &a, const OrderedRefinement &b)
       {
-         return a.path < b.path;
+         return std::lexicographical_compare(a.path.begin(), a.path.end(),
+                                             b.path.begin(), b.path.end());
       });
       for (const OrderedRefinement &item : ordered)
       {
