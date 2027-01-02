@@ -57,6 +57,7 @@ void Mesh::ReadMFEMMesh(std::istream &input, int version, int &curved)
 
    MFEM_VERIFY(ident == "elements", "invalid mesh file");
    input >> NumOfElements;
+   MFEM_VERIFY(NumOfElements >= 0, "invalid mesh file");
    elements.SetSize(NumOfElements);
    for (int j = 0; j < NumOfElements; j++)
    {
@@ -80,6 +81,7 @@ void Mesh::ReadMFEMMesh(std::istream &input, int version, int &curved)
 
    MFEM_VERIFY(ident == "boundary", "invalid mesh file");
    input >> NumOfBdrElements;
+   MFEM_VERIFY(NumOfBdrElements >= 0, "invalid mesh file");
    boundary.SetSize(NumOfBdrElements);
    for (int j = 0; j < NumOfBdrElements; j++)
    {
@@ -103,6 +105,7 @@ void Mesh::ReadMFEMMesh(std::istream &input, int version, int &curved)
 
    MFEM_VERIFY(ident == "vertices", "invalid mesh file");
    input >> NumOfVertices;
+   MFEM_VERIFY(NumOfVertices >= 0, "invalid mesh file");
    vertices.SetSize(NumOfVertices);
 
    input >> ws >> ident;
