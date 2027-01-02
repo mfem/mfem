@@ -23,53 +23,162 @@
 #include <map>
 #include <climits> // INT_MIN, INT_MAX
 #include <array>
+#include <cstdint>
+#include <limits>
 
 namespace mfem
 {
 
 using namespace bin_io;
+using internal::RefinementScaleCode;
 
 static int GetHexEdgeSplit(const int* nodes, int v1, int v2);
+int FindHexFace(const int* no, int vn1, int vn2, int vn3, int vn4);
 
-static bool SameSplitScale(real_t a, real_t b)
+struct ProposedHexRefinement
 {
-#ifdef MFEM_USE_DOUBLE
-   constexpr real_t rel_tol = 1.0e-8;
-#else
-   constexpr real_t rel_tol = 1.0e-5;
-#endif
-   return std::abs(a - b) <= rel_tol *
-          std::max(real_t(1.0), std::max(std::abs(a), std::abs(b)));
+   Refinement ref;
+   int owner;
+   int original_index;
+};
+
+namespace
+{
+// Whether an edge starting at this local hex vertex opposes its axis.
+bool HexEdgeReversed(int vertex, int direction)
+{
+   return direction == 0 ? vertex % 4 == 1 || vertex % 4 == 2 :
+          direction == 1 ? vertex % 4 >= 2 : vertex >= 4;
 }
 
-static real_t DirectedHexEdgeScale(const int* nodes, const Refinement &ref,
-                                   int v0, int v1)
+// A single scalar reference coordinate represented as the rational number n/d.
+// Arithmetic reduces this fraction; subdivisions into halves and thirds yield
+// denominators d of the form 2^a * 3^b for nonnegative integers a and b.
+// Check intermediate arithmetic before overflow, and bound stored coordinates.
+struct FaceCoordinate
 {
-   const int dir = GetHexEdgeSplit(nodes, v0, v1);
-   static const int split_edges[3][4][2] =
+   std::int64_t n; ///< Numerator.
+   std::int64_t d; ///< Denominator; must be positive.
+   FaceCoordinate(std::int64_t n = 0, std::int64_t d = 1) : n(n), d(d) { }
+   /// Compute the greatest common divisor using the Euclidean algorithm.
+   static std::int64_t GCD(std::int64_t a, std::int64_t b)
    {
-      {{0, 1}, {3, 2}, {4, 5}, {7, 6}},
-      {{1, 2}, {0, 3}, {5, 6}, {4, 7}},
-      {{0, 4}, {1, 5}, {2, 6}, {3, 7}}
-   };
-
-   for (int i = 0; i < 4; i++)
+      a = std::abs(a);
+      while (b) { const std::int64_t r = a % b; a = b; b = r; }
+      return a;
+   }
+   static std::int64_t Product(std::int64_t a, std::int64_t b)
    {
-      const int a = nodes[split_edges[dir][i][0]];
-      const int b = nodes[split_edges[dir][i][1]];
-      if (a == v0 && b == v1)
+      MFEM_VERIFY(!b || std::abs(a) <=
+                  std::numeric_limits<std::int64_t>::max() / std::abs(b),
+                  "Anisotropic face arithmetic overflow");
+      return a*b;
+   }
+   static FaceCoordinate Make(std::int64_t n, std::int64_t d)
+   {
+      MFEM_VERIFY(d > 0, "Invalid face coordinate denominator");
+      const std::int64_t g = GCD(n, d);
+      n /= g; d /= g;
+      const std::int64_t limit = std::int64_t(1) << 60;
+      MFEM_VERIFY(n > -limit && n < limit && d < limit,
+                  "Anisotropic face subdivision exceeds exact arithmetic limit");
+      return FaceCoordinate(n, d);
+   }
+   FaceCoordinate operator+(FaceCoordinate b) const
+   {
+      const std::int64_t g = GCD(d, b.d);
+      const std::int64_t a1 = Product(n, b.d/g), b1 = Product(b.n, d/g);
+      MFEM_VERIFY((b1 >= 0 && a1 <= std::numeric_limits<std::int64_t>::max()-b1) ||
+                  (b1 < 0 && a1 >= -std::numeric_limits<std::int64_t>::max()-b1),
+                  "Anisotropic face arithmetic overflow");
+      return Make(a1+b1, Product(d, b.d/g));
+   }
+   FaceCoordinate operator-(FaceCoordinate b) const
+   { return *this + FaceCoordinate(-b.n, b.d); }
+   FaceCoordinate operator*(FaceCoordinate b) const
+   {
+      const std::int64_t g1 = GCD(n, b.d), g2 = GCD(b.n, d);
+      return Make(Product(n/g1, b.n/g2), Product(d/g2, b.d/g1));
+   }
+   bool operator<(FaceCoordinate b) const
+   {
+      if (d == b.d) { return n < b.n; }
+      if ((n < 0) != (b.n < 0)) { return n < 0; }
+      // Compare continued fractions without multiplying the denominators.
+      // For two negative inputs, comparing magnitudes reverses the ordering.
+      bool reverse = n < 0;
+      std::int64_t a0 = std::abs(n), a1 = d, b0 = std::abs(b.n), b1 = b.d;
+      while (true)
       {
-         return ref.s[dir];
-      }
-      if (a == v1 && b == v0)
-      {
-         return 1.0 - ref.s[dir];
+         // First compare integer division for inequality.
+         if (a0/a1 != b0/b1) { return reverse ? a0/a1 > b0/b1 : a0/a1 < b0/b1; }
+         // Equal integer parts leave the fractional parts ar/a1 and br/b1.
+         const std::int64_t ar = a0%a1, br = b0%b1;
+         // A zero remainder is smaller than a positive fractional part;
+         // two zero remainders mean equality. Account for prior reversals.
+         if (!ar || !br) { return ar == br ? false : (reverse ? br == 0 : ar == 0); }
+         // Compare reciprocals of the nonzero fractional parts. This reverses
+         // their order and decreases the denominators, ensuring termination.
+         a0 = a1; a1 = ar; b0 = b1; b1 = br;
+         reverse = !reverse;
       }
    }
+   bool operator<=(FaceCoordinate b) const { return !(b < *this); }
+   bool operator>=(FaceCoordinate b) const { return !(*this < b); }
+   bool operator==(FaceCoordinate b) const { return n == b.n && d == b.d; }
+   bool operator!=(FaceCoordinate b) const { return !(*this == b); }
+};
 
-   MFEM_ABORT("Shared face edge does not match the refinement direction.");
-   return 0.0;
+FaceCoordinate ExactScale(real_t s)
+{
+   const int code = RefinementScaleCode(s);
+   MFEM_VERIFY(code >= 0, "Unsupported anisotropic refinement scale");
+   return code == 0 ? FaceCoordinate(1, 2) : FaceCoordinate(code, 3);
 }
+
+using FacePoints = std::array<std::array<FaceCoordinate, 2>, 4>;
+
+/** A current or prospective leaf-face subrectangle used to compare the two
+    sides of a hexahedral interface without modifying the mesh.
+
+    Both sides are mapped into the same unit-square reference coordinates:
+    the master's square for a nonconforming interface, or the square of the
+    selected first face for a conforming interface. These two coordinate axes
+    are tangential reference axes, not physical-space or hex-local axes. Face
+    orientation and existing slave offsets are included in the mapping.
+
+    Applying proposed refinements changes the rectangle bounds and can produce
+    several rectangles for one current leaf face. Each part retains the source
+    element so conflicts can be reported against its proposal. */
+struct FaceRectangle
+{
+   /// Lower (lo) and upper (hi) bounds along each common-square axis, stored as
+   /// exact rational coordinates. The rectangle is [lo[0], hi[0]] x
+   /// [lo[1], hi[1]], with positive extent along both axes.
+   FaceCoordinate lo[2], hi[2];
+
+   /// Index of the source current leaf in this ParNCMesh's elements array,
+   /// including ghost leaves. This is neither an owner-local refinement input
+   /// index nor a global element number. It identifies the proposal to report.
+   int element;
+};
+
+/** Return whether two rectangles in the same face coordinate system are
+    compatible: their interiors do not overlap, or one contains the other.
+    Boundary-only contact is compatible; overlapping rectangles with neither
+    containing the other form an anisotropic face crossing. */
+bool CompatibleFaces(const FaceRectangle &a, const FaceRectangle &b)
+{
+   if (std::max(a.lo[0], b.lo[0]) >= std::min(a.hi[0], b.hi[0]) ||
+       std::max(a.lo[1], b.lo[1]) >= std::min(a.hi[1], b.hi[1]))
+   { return true; }
+   return (a.lo[0] <= b.lo[0] && a.lo[1] <= b.lo[1] &&
+           a.hi[0] >= b.hi[0] && a.hi[1] >= b.hi[1]) ||
+          (b.lo[0] <= a.lo[0] && b.lo[1] <= a.lo[1] &&
+           b.hi[0] >= a.hi[0] && b.hi[1] >= a.hi[1]);
+}
+
+} // namespace
 
 ParNCMesh::ParNCMesh(MPI_Comm comm, const NCMesh &ncmesh,
                      const int *partitioning)
@@ -140,6 +249,8 @@ ParNCMesh::~ParNCMesh()
 
 void ParNCMesh::Update()
 {
+   // Invalidate acceptance, but preserve Applying during ghost synchronization.
+   accepted_refinements.reset();
    NCMesh::Update();
 
    groups.clear();
@@ -1618,30 +1729,101 @@ void ParNCMesh::Prune()
    Update();
 }
 
+bool ParNCMesh::CheckAnisotropicBatchRequirements(
+   const Array<Refinement> &refinements)
+{
+   if (Dim < 3) { return false; }
+
+   // An isotropic hierarchy and an all-XYZ batch cannot introduce an
+   // anisotropic conflict. Keep the ordinary scale-aware refinement path for
+   // this case, including scales other than the midpoint 0.5.
+   bool local_isotropic = Iso;
+   for (const Refinement &ref : refinements)
+   {
+      local_isotropic &= ref.GetType() == Refinement::XYZ;
+   }
+   bool global_isotropic = false;
+   MPI_Allreduce(&local_isotropic, &global_isotropic, 1,
+                 MFEM_MPI_CXX_BOOL, MPI_LAND, MyComm);
+   if (global_isotropic)
+   {
+      return false;
+   }
+
+   // Both stages of a trisection, and reversed stored thirds, are supported.
+   // Other histories retain the ordinary isotropic path above.
+   bool local_supported = true;
+   for (const Node &node : nodes)
+   {
+      local_supported &= RefinementScaleCode(node.GetScale()) >= 0;
+   }
+   for (const Refinement &ref : refinements)
+   {
+      for (int d = 0; d < 3; d++)
+      {
+         if (ref.GetType() & (1 << d))
+         {
+            const int code = RefinementScaleCode(ref.s[d]);
+            local_supported &= code >= 0;
+         }
+      }
+   }
+   bool local_hexahedra = true;
+   for (int elem : leaf_elements)
+   {
+      local_hexahedra &= elements[elem].geom == Geometry::CUBE;
+   }
+   std::set<int> marked;
+   for (const Refinement &ref : refinements)
+   {
+      MFEM_VERIFY(ref.index >= 0 && ref.index < NElements,
+                  "Invalid refinement index");
+      MFEM_VERIFY(marked.insert(ref.index).second,
+                  "More than one proposed refinement for an element");
+   }
+   const bool local_valid[2] = {local_supported, local_hexahedra};
+   bool global_valid[2];
+   MPI_Allreduce(local_valid, global_valid, 2, MFEM_MPI_CXX_BOOL,
+                 MPI_LAND, MyComm);
+   MFEM_VERIFY(global_valid[0],
+               "Anisotropic batch refinement requires scales 1/2, 1/3, or 2/3");
+   MFEM_VERIFY(global_valid[1],
+               "Anisotropic batch refinement requires hexahedra");
+
+   return true;
+}
+
+bool ParNCMesh::HasAcceptedRefinements(
+   const Array<Refinement> &refinements) const
+{
+   if (!accepted_refinements ||
+       accepted_refinements->Size() != refinements.Size()) { return false; }
+   for (int i = 0; i < refinements.Size(); i++)
+   {
+      const Refinement &a = (*accepted_refinements)[i];
+      const Refinement &b = refinements[i];
+      if (a.index != b.index || a.GetType() != b.GetType()) { return false; }
+      for (int d = 0; d < 3; d++)
+      {
+         if (a.s[d] != b.s[d]) { return false; }
+      }
+   }
+   return true;
+}
+
 bool ParNCMesh::AnisotropicConflict(const Array<Refinement> &refinements,
                                     std::set<int> &conflicts)
 {
-   if (Dim < 3 || NRanks == 1) { return false; }
-
-   for (int i = 0; i < refinements.Size() && Iso; i++)
+   accepted_refinements.reset();
+   if (!CheckAnisotropicBatchRequirements(refinements))
    {
-      const Refinement &ref = refinements[i];
-      if (ref.GetType() != Refinement::XYZ)
-      {
-         Iso = false;
-      }
+      aniso_batch_state = AnisotropicBatchState::Disabled;
+      return false;
    }
 
-   // Reduce the Iso flag over all MPI ranks.
-   bool globalIso = false;
-   MPI_Allreduce(&Iso, &globalIso, 1, MFEM_MPI_CXX_BOOL, MPI_LAND, MyComm);
-
-   if (globalIso) { return false; }
-
-   // In the 3D parallel anisotropic case, check for conflicts on faces.
+   // Keep proposals until every interface has been evaluated. The master's
+   // owner needs the proposals of all of its slaves, including remote slaves.
    NeighborRefinementMessage::Map send_ref;
-
-   // Create refinement messages to all neighbors (NOTE: some may be empty).
    Array<int> neighbors;
    NeighborProcessors(neighbors);
    for (int i = 0; i < neighbors.Size(); i++)
@@ -1649,182 +1831,418 @@ bool ParNCMesh::AnisotropicConflict(const Array<Refinement> &refinements,
       send_ref[neighbors[i]].SetNCMesh(this);
    }
 
-   // Populate messages: all refinements that occur next to the processor
-   // boundary need to be sent to the adjoining neighbors so they can keep
-   // their ghost layer up to date.
+   std::map<int, ProposedHexRefinement> proposals;
    Array<int> ranks;
    ranks.Reserve(64);
    for (int i = 0; i < refinements.Size(); i++)
    {
       const Refinement &ref = refinements[i];
-      MFEM_ASSERT(ref.index < NElements, "");
+      MFEM_VERIFY(ref.index >= 0 && ref.index < NElements,
+                  "Invalid refinement index");
       const int elem = leaf_elements[ref.index];
+      MFEM_VERIFY(elements[elem].geom == Geometry::CUBE,
+                  "AnisotropicConflict requires hexahedra");
+      MFEM_VERIFY(proposals.emplace(elem, ProposedHexRefinement
+      {
+         Refinement(elem, ref.GetType()), MyRank, i}).second,
+      "More than one proposed refinement for an element");
+
+      proposals[elem].ref.SetScaleForType(ref.s);
       ElementNeighborProcessors(elem, ranks);
       for (int j = 0; j < ranks.Size(); j++)
       {
-         send_ref[ranks[j]].AddRefinement(elem, ref);
+         send_ref[ranks[j]].AddRefinement(elem, ref, i);
       }
    }
-
-   // Send the messages (overlap with local refinements)
    NeighborRefinementMessage::IsendAll(send_ref, MyComm);
-
-   // Note that ghost refinements are not looked up using elemToRef. Local
-   // refinements are recorded first in elemToRef, and ghosts only need to be
-   // compared to local refinements. There is no need for ghost-to-ghost
-   // comparisons.
-   std::map<int, int> elemToRef; // Only for local refinements, not ghosts.
-   for (int i = 0; i < refinements.Size(); i++)
-   {
-      elemToRef[leaf_elements[refinements[i].index]] = i;
-   }
-
-   // Check local refinements
-   for (int i = 0; i < refinements.Size(); i++)
-   {
-      const Refinement &ref = refinements[i];
-      CheckRefinement(leaf_elements[ref.index], ref, refinements, elemToRef,
-                      conflicts);
-   }
-
-   // Receive (ghost layer) refinements from all neighbors
    for (int j = 0; j < neighbors.Size(); j++)
    {
       int rank, size;
       NeighborRefinementMessage::Probe(rank, size, MyComm);
-
       NeighborRefinementMessage msg;
       msg.SetNCMesh(this);
       msg.Recv(rank, size, MyComm);
-
-      // check the ghost refinements
       for (int i = 0; i < msg.Size(); i++)
       {
-         Refinement ghost_ref(msg.elements[i], msg.values[i].ref_type);
-         ghost_ref.SetScaleForType(msg.values[i].scale);
-         CheckRefinement(msg.elements[i], ghost_ref, refinements, elemToRef,
-                         conflicts);
+         const int elem = msg.elements[i];
+         Refinement ref(elem, msg.values[i].ref_type);
+         ref.SetScaleForType(msg.values[i].scale);
+         MFEM_VERIFY(proposals.emplace(elem, ProposedHexRefinement
+         {
+            ref, rank, msg.values[i].original_index}).second,
+         "Duplicate ghost refinement");
       }
    }
-
-   // Make sure we can delete the send buffers
    NeighborRefinementMessage::WaitAllSent(send_ref);
 
-   CheckRefinementMaster(refinements, elemToRef, conflicts);
+   // Preserve the dyadic point-matrix shortcut for exactly midpoint history.
+   // Nearby stored scales use the exact split-tree traversal instead: their
+   // real_t point matrices need not lie exactly on the dyadic grid.
+   bool midpoint = true;
+   for (const Node &node : nodes) { midpoint &= node.GetScale() == real_t(0.5); }
+   constexpr int grid_bits = std::numeric_limits<real_t>::digits > 24 ? 40 : 20;
+   const std::int64_t unit = std::int64_t(1) << grid_bits;
+   const FacePoints identity = {{{{0, 0}}, {{1, 0}}, {{1, 1}}, {{0, 1}}}};
 
-   const bool conflict = conflicts.size() > 0;
-   bool globalConflict = false;
-   MPI_Allreduce(&conflict, &globalConflict, 1, MFEM_MPI_CXX_BOOL, MPI_LOR,
-                 MyComm);
-   return globalConflict;
-}
-
-int GetHexFaceDir(int face)
-{
-   // Hexahedron face vertices
-   // From Geometry::Constants<Geometry::CUBE>::FaceVert[6][4] in fem/geom.cpp
-   // {3, 2, 1, 0}, {0, 1, 5, 4}, {1, 2, 6, 5},
-   // {2, 3, 7, 6}, {3, 0, 4, 7}, {4, 5, 6, 7}
-   constexpr std::array<int, 6> hexFaceDir = {2, 1, 0, 1, 0, 2};
-   return hexFaceDir[face];
-}
-
-char GetHexFaceRefType(const bool (&refDir)[3], int face)
-{
-   const int faceDir = GetHexFaceDir(face);
-   std::array<int, 2> faceRefDir;
-   int cnt = 0;
-   for (int d=0; d<3; ++d)
+   // Append the prospective rectangles on one current leaf face. point gives its
+   // four local face corners in the common comparison square, including any
+   // rotation/reflection and, for a slave, its location within the master.
+   // The face's proposal cuts it at the directed scale in each tangential axis;
+   // a split normal to the face does not subdivide this boundary face.
+   auto add_faces = [&](std::vector<FaceRectangle> &out, int elem,
+                        int local, const FacePoints &point)
    {
-      if (d != faceDir)
+      MFEM_VERIFY(elements[elem].geom == Geometry::CUBE,
+                  "AnisotropicConflict requires hexahedra");
+      FaceRectangle initial{{1, 1}, {0, 0}, elem};
+      for (int v = 0; v < 4; v++)
       {
-         faceRefDir[cnt] = refDir[d] ? 1 : 0;
-         cnt++;
+         for (int d = 0; d < 2; d++)
+         {
+            initial.lo[d] = std::min(initial.lo[d], point[v][d]);
+            initial.hi[d] = std::max(initial.hi[d], point[v][d]);
+         }
+      }
+      MFEM_VERIFY(initial.lo[0] < initial.hi[0] &&
+                  initial.lo[1] < initial.hi[1],
+                  "Degenerate prospective face");
+      std::vector<FaceRectangle> parts(1, initial);
+      const auto it = proposals.find(elem);
+      if (it != proposals.end())
+      {
+         // Match the face's two local edge directions to the axes of the
+         // common square, accounting for the face orientation.
+         const int *no = elements[elem].node;
+         const int *fv = Geometry::Constants<Geometry::CUBE>::FaceVert[local];
+         const int edge_dir[2] =
+         {
+            GetHexEdgeSplit(no, no[fv[0]], no[fv[1]]),
+            GetHexEdgeSplit(no, no[fv[1]], no[fv[2]])
+         };
+         const int coord[2] =
+         {
+            point[0][0] != point[1][0] ? 0 : 1,
+            point[1][0] != point[2][0] ? 0 : 1
+         };
+         MFEM_VERIFY(coord[0] != coord[1], "Invalid face orientation");
+
+         // Apply each proposed tangential split to every rectangle present at
+         // the start of this direction. Newly appended halves wait until the
+         // next direction, so a two-direction split produces four parts.
+         for (int k = 0; k < 2; k++)
+         {
+            if (!(it->second.ref.GetType() & (1 << edge_dir[k]))) { continue; }
+            const int axis = coord[k];
+            const int count = int(parts.size());
+            for (int p = 0; p < count; p++)
+            {
+               const int v0 = k, v1 = k + 1;
+               const int direction = edge_dir[k];
+               // The hex-local positive axis can oppose the face edge, and
+               // that edge can oppose the increasing common square axis.
+               const bool local_reverse = HexEdgeReversed(fv[v0], direction);
+               FaceCoordinate scale = ExactScale(it->second.ref.s[direction]);
+               if (local_reverse != (point[v1][axis] < point[v0][axis]))
+               { scale = FaceCoordinate(1) - scale; }
+               const FaceCoordinate mid = parts[p].lo[axis] +
+                                          scale * (parts[p].hi[axis] - parts[p].lo[axis]);
+               // Keep the lower half in place and append the upper half.
+               FaceRectangle upper = parts[p];
+               parts[p].hi[axis] = mid;
+               upper.lo[axis] = mid;
+               parts.push_back(upper);
+            }
+         }
+      }
+      // out accumulates the resulting subfaces from every face on this side.
+      out.insert(out.end(), parts.begin(), parts.end());
+   };
+
+   std::set<std::pair<int, int>> reports; // Pairs of (owner, original_index)
+   bool local_conflict = false;
+   // Compare directed cuts even when the participating hexes meet only
+   // along an edge. Unsplit edge nodes have a default, uncommitted scale.
+   using EdgeCut = std::pair<FaceCoordinate, const ProposedHexRefinement*>;
+   std::map<std::pair<int, int>, std::vector<EdgeCut>> cuts;
+   for (const auto &entry : proposals)
+   {
+      const auto &proposal = entry.second;
+      const int *no = elements[entry.first].node;
+      for (int e = 0; e < 12; e++)
+      {
+         const int *ev = Geometry::Constants<Geometry::CUBE>::Edges[e];
+         const int dir = GetHexEdgeSplit(no, no[ev[0]], no[ev[1]]);
+         if (!(proposal.ref.GetType() & (1 << dir))) { continue; }
+         // Use the element-local positive direction, then canonical node order.
+         int v0 = ev[0], v1 = ev[1];
+         if (HexEdgeReversed(v0, dir)) { std::swap(v0, v1); }
+         const int n0 = no[v0], n1 = no[v1];
+         const auto key = std::minmax(n0, n1);
+         const FaceCoordinate scale = n0 < n1 ? ExactScale(proposal.ref.s[dir]) :
+                                      FaceCoordinate(1) - ExactScale(proposal.ref.s[dir]);
+         bool mismatch = false;
+         const Node *node = nodes.Find(n0, n1);
+         if (node && node->IsScaleSet())
+         { mismatch |= scale != ExactScale(node->GetScale()); }
+         auto &previous = cuts[key];
+         for (const auto &cut : previous)
+         {
+            if (cut.first != scale)
+            {
+               mismatch = true;
+               reports.insert({cut.second->owner, cut.second->original_index});
+            }
+         }
+         if (mismatch)
+         {
+            local_conflict = true;
+            reports.insert({proposal.owner, proposal.original_index});
+         }
+         previous.push_back({scale, &proposal});
       }
    }
 
-   const char ref_type = (char)(faceRefDir[0] + (2 * faceRefDir[1]));
-   return ref_type;
-}
-
-// Assuming a vertical split of the master face with ordered vertices
-// (vn1, vn2, vn3, vn4), check whether there is a horizontal split among the
-// slave faces of this face. This recursive function is similar to
-// NCMesh::CheckAnisoFace.
-bool ParNCMesh::CheckRefAnisoFaceSplits(int vn1, int vn2, int vn3, int vn4,
-                                        int level)
-{
-   const int mid23 = FindMidEdgeNode(vn2, vn3);
-   const int mid41 = FindMidEdgeNode(vn4, vn1);
-
-   if (mid23 >= 0 && mid41 >= 0) // If horizontally split
+   // Compare the final face partitions on opposite sides of one interface.
+   // Boundary-only contact has no crossing area. A positive-area overlap is
+   // compatible when one rectangle contains the other (including equality),
+   // which permits ordinary master/slave faces. Otherwise their cuts cross;
+   // report any proposed elements involved by owner rank and input index.
+   auto compare_faces = [&](const std::vector<FaceRectangle> &side1,
+                            const std::vector<FaceRectangle> &side2)
    {
-      const int midf = nodes.FindId(mid23, mid41);
-      if (midf >= 0)
+      for (const auto &a : side1)
       {
-         if (CheckRefAnisoFaceSplits(vn1, vn2, mid23, mid41, level + 1))
+         for (const auto &b : side2)
          {
-            return true;
-         }
-         if (CheckRefAnisoFaceSplits(mid41, mid23, vn3, vn4, level + 1))
-         {
-            return true;
+            if (CompatibleFaces(a, b)) { continue; }
+            local_conflict = true;
+            const auto ia = proposals.find(a.element);
+            const auto ib = proposals.find(b.element);
+            if (ia != proposals.end())
+            {
+               reports.insert({ia->second.owner, ia->second.original_index});
+            }
+            if (ib != proposals.end())
+            {
+               reports.insert({ib->second.owner, ib->second.original_index});
+            }
          }
       }
+   };
+
+   const NCList &face_list = GetFaceList();
+   for (const Master &master : face_list.masters)
+   {
+      if (elements[master.element].rank != MyRank) { continue; }
+      bool affected = proposals.count(master.element) != 0;
+      for (int s = master.slaves_begin; s < master.slaves_end; s++)
+      {
+         affected |= proposals.count(face_list.slaves[s].element) != 0;
+      }
+      if (!affected) { continue; }
+      std::vector<FaceRectangle> side1, side2;
+      add_faces(side1, master.element, master.local, identity);
+      std::map<int, FacePoints> exact_slaves;
+      if (!midpoint)
+      {
+         // Thirds cannot be recovered exactly by rounding real_t slave point
+         // matrices onto the dyadic grid. Follow the face split tree as in
+         // TraverseQuadFace, carrying rational corners in the master's square.
+         // Cache each slave's corners by face index for the comparison below.
+         const int *no = elements[master.element].node;
+         const int *fv = Geometry::Constants<Geometry::CUBE>::FaceVert[master.local];
+         auto traverse = [&](auto &&self, std::array<int, 4> v,
+                             const FacePoints &pm, int depth) -> void
+         {
+            MFEM_VERIFY(depth < 128, "Anisotropic face tree is too deep");
+            Face *face = faces.Find(v[0], v[1], v[2], v[3]);
+            if (depth && face)
+            {
+               // Below the master, an existing face terminates this branch at
+               // a slave. Reorder its corners into the slave element's local
+               // face order, preserving the mapping into the master's square.
+               const int elem = face->GetSingleElement();
+               const int local = FindHexFace(elements[elem].node,
+                                             v[0], v[1], v[2], v[3]);
+               const int *sv = Geometry::Constants<Geometry::CUBE>::FaceVert[local];
+               FacePoints oriented;
+               for (int i = 0; i < 4; i++)
+               {
+                  int j = 0;
+                  while (j < 4 && elements[elem].node[sv[i]] != v[j]) { j++; }
+                  MFEM_VERIFY(j < 4, "Invalid slave face orientation");
+                  oriented[i] = pm[j];
+               }
+               exact_slaves.emplace(face->index, oriented);
+               return;
+            }
+            // No slave face yet: obtain the historical split direction and
+            // directed scale, and interpolate its new corners exactly.
+            int mid[5];
+            real_t s;
+            const int split = QuadFaceSplitType(v[0], v[1], v[2], v[3], s, mid);
+            MFEM_VERIFY(split == 1 || split == 2, "Missing face split tree");
+            const FaceCoordinate scale = ExactScale(s);
+            auto interpolate = [&](int a, int b)
+            {
+               std::array<FaceCoordinate, 2> p;
+               for (int d = 0; d < 2; d++)
+               { p[d] = pm[a][d] + scale * (pm[b][d] - pm[a][d]); }
+               return p;
+            };
+            if (split == 1)
+            {
+               // Split between edges 0->1 and 3->2, using the same direction
+               // on both edges. Pass the two child faces and their corners on.
+               const auto p0 = interpolate(0, 1), p2 = interpolate(3, 2);
+               self(self, {{v[0], mid[0], mid[2], v[3]}},
+               {{pm[0], p0, p2, pm[3]}}, depth+1);
+               self(self, {{mid[0], v[1], v[2], mid[2]}},
+               {{p0, pm[1], pm[2], p2}}, depth+1);
+            }
+            else
+            {
+               // The other split direction uses edges 1->2 and 0->3.
+               const auto p1 = interpolate(1, 2), p3 = interpolate(0, 3);
+               self(self, {{v[0], v[1], mid[1], mid[3]}},
+               {{pm[0], pm[1], p1, p3}}, depth+1);
+               self(self, {{mid[3], mid[1], v[2], v[3]}},
+               {{p3, p1, pm[2], pm[3]}}, depth+1);
+            }
+         };
+         // The master's ordered corners start at the identity reference square.
+         traverse(traverse, {{no[fv[0]], no[fv[1]], no[fv[2]], no[fv[3]]}},
+         identity, 0);
+      }
+      for (int s = master.slaves_begin; s < master.slaves_end; s++)
+      {
+         const Slave &slave = face_list.slaves[s];
+         FacePoints point;
+         if (midpoint)
+         {
+            // With midpoint-only history, the oriented slave point matrix
+            // already gives dyadic corners in the master's square. Convert
+            // them to exact fractions n/unit using the existing grid shortcut.
+            DenseMatrix pm;
+            face_list.OrientedPointMatrix(slave, pm);
+            for (int v = 0; v < 4; v++)
+            {
+               for (int d = 0; d < 2; d++)
+               {
+                  const double c = double(pm(d, v));
+                  MFEM_VERIFY(std::isfinite(c) && c >= 0 && c <= 1,
+                              "Invalid face reference coordinate");
+                  const std::int64_t n = std::llround(std::ldexp(c, grid_bits));
+                  // Require an exact round trip so a corner finer than the
+                  // grid is rejected instead of silently moved by rounding.
+                  MFEM_VERIFY(std::ldexp(double(n), -grid_bits) == c,
+                              "Face coordinate is finer than the midpoint grid");
+                  point[v][d] = FaceCoordinate::Make(n, unit);
+               }
+            }
+         }
+         else
+         {
+            // Use the exact, locally ordered corners from the split traversal.
+            const auto it = exact_slaves.find(slave.index);
+            MFEM_VERIFY(it != exact_slaves.end(), "Missing exact slave coordinates");
+            point = it->second;
+         }
+         // Both paths supply corners in the same master reference square.
+         add_faces(side2, slave.element, slave.local, point);
+      }
+      // Signed rectangle corners cancel inside a complete, nonoverlapping
+      // tiling. Subtract the master square and require all counts to vanish.
+      // This checks coverage without multiplying coordinate denominators,
+      // which can overflow even when each face coordinate is representable.
+      std::map<std::pair<FaceCoordinate, FaceCoordinate>, int> corners;
+      for (const auto &part : side2)
+      {
+         corners[ {part.lo[0], part.lo[1]}]++;
+         corners[ {part.hi[0], part.lo[1]}]--;
+         corners[ {part.lo[0], part.hi[1]}]--;
+         corners[ {part.hi[0], part.hi[1]}]++;
+      }
+      corners[ {FaceCoordinate(0), FaceCoordinate(0)}]--;
+      corners[ {FaceCoordinate(1), FaceCoordinate(0)}]++;
+      corners[ {FaceCoordinate(0), FaceCoordinate(1)}]++;
+      corners[ {FaceCoordinate(1), FaceCoordinate(1)}]--;
+      bool complete = true;
+      for (const auto &corner : corners) { complete &= corner.second == 0; }
+      MFEM_VERIFY(complete,
+                  "Incomplete nonconforming master-face coverage on rank "
+                  << MyRank << ", element " << master.element
+                  << ", local face " << int(master.local));
+      compare_faces(side1, side2);
    }
 
-   if (level > 0) { return true; }
-
-   return false;
-}
-
-void ParNCMesh::CheckRefinementMaster(const Array<Refinement> &refinements,
-                                      const std::map<int, int> &elemToRef,
-                                      std::set<int> &conflicts)
-{
-   MFEM_VERIFY(Dim == 3, "");
-   const NCList &faceList = GetFaceList();
-
-   for (const auto &mf : faceList.masters)
+   for (const MeshId &f : face_list.conforming)
    {
-      // Check for conflicts only if the master element is marked for refinement
-      if (elemToRef.count(mf.element) == 0) { continue; }
-
-      const int refIndex = elemToRef.at(mf.element);
-      const Refinement& ref = refinements[refIndex];
-
-      bool refDir[3];
-      for (int i=0; i<3; ++i)
-         refDir[i] = ref.s[i] > real_t{0};
-
-      const char faceRefType = GetHexFaceRefType(refDir, mf.local);
-      if (faceRefType == 0) { continue; } // No refinement on this face
-
-      std::array<int, 4> fv;
-      for (int i=0; i<4; ++i)
+      const int *no = elements[f.element].node;
+      const int *fv = Geometry::Constants<Geometry::CUBE>::FaceVert[f.local];
+      Face *face = faces.Find(no[fv[0]], no[fv[1]], no[fv[2]], no[fv[3]]);
+      MFEM_VERIFY(face, "Missing conforming face");
+      const int other = face->elem[0] == f.element ? face->elem[1] : face->elem[0];
+      if (other < 0 ||
+          std::min(elements[f.element].rank, elements[other].rank) != MyRank ||
+          (!proposals.count(f.element) && !proposals.count(other)))
       {
-         fv[i] = elements[mf.element].node[
-                    Geometry::Constants<Geometry::CUBE>::FaceVert[mf.local][i]];
+         continue;
       }
-
-      if (faceRefType != 2) // X or XY split w.r.t. the face.
+      const int local = FindHexFace(elements[other].node,
+                                    no[fv[0]], no[fv[1]], no[fv[2]], no[fv[3]]);
+      // A conforming neighbor covers the whole square. Permute identity's
+      // corner columns to account for its local face vertex orientation.
+      FacePoints other_pm;
+      const int *on = elements[other].node;
+      const int *ofv = Geometry::Constants<Geometry::CUBE>::FaceVert[local];
+      for (int v = 0; v < 4; v++)
       {
-         // Check X face split
-         if (CheckRefAnisoFaceSplits(fv[0], fv[1], fv[2], fv[3]))
-         {
-            conflicts.insert(refIndex);
-         }
+         int j = 0;
+         for (; j < 4 && on[ofv[v]] != no[fv[j]]; j++) { }
+         MFEM_VERIFY(j < 4, "Inconsistent conforming face orientation");
+         other_pm[v] = identity[j];
       }
+      std::vector<FaceRectangle> side1, side2;
+      add_faces(side1, f.element, f.local, identity);
+      add_faces(side2, other, local, other_pm);
+      compare_faces(side1, side2);
+   }
 
-      if (faceRefType != 1) // Y or XY split w.r.t. the face.
+   // Reports carry owner-local input indices. Allgather is used only for
+   // conflicts; normal accepted batches exchange no extra data.
+   bool global_conflict = false;
+   MPI_Allreduce(&local_conflict, &global_conflict, 1, MFEM_MPI_CXX_BOOL,
+                 MPI_LOR, MyComm);
+   if (global_conflict)
+   {
+      std::vector<int> mine;
+      for (const auto &report : reports)
       {
-         // Check Y face split
-         if (CheckRefAnisoFaceSplits(fv[1], fv[2], fv[3], fv[0]))
-         {
-            conflicts.insert(refIndex);
-         }
+         mine.push_back(report.first);
+         mine.push_back(report.second);
+      }
+      const int count = int(mine.size());
+      std::vector<int> counts(NRanks), offsets(NRanks);
+      MPI_Allgather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, MyComm);
+      int total = 0;
+      for (int r = 0; r < NRanks; r++)
+      {
+         offsets[r] = total;
+         total += counts[r];
+      }
+      std::vector<int> all(total);
+      MPI_Allgatherv(mine.data(), count, MPI_INT, all.data(), counts.data(),
+                     offsets.data(), MPI_INT, MyComm);
+      for (int i = 0; i < total; i += 2)
+      {
+         if (all[i] == MyRank) { conflicts.insert(all[i+1]); }
       }
    }
+   aniso_batch_state = global_conflict ? AnisotropicBatchState::Disabled
+                       : AnisotropicBatchState::Enabled;
+   if (!global_conflict) { accepted_refinements.emplace(refinements); }
+   return global_conflict;
 }
 
 int FindHexFace(const int* no, int vn1, int vn2, int vn3, int vn4)
@@ -1889,266 +2307,231 @@ static int GetHexEdgeSplit(const int* nodes, int v1, int v2)
    return edgeDir[edge];
 }
 
-void ParNCMesh::CheckRefAnisoFace(const Refinement &ref, int elem,
-                                  int vn1, int vn2, int vn3, int vn4,
-                                  const Array<Refinement> &refinements,
-                                  const std::map<int, int> &elemToRef,
-                                  std::set<int> &conflicts)
+void ParNCMesh::SynchronizeAnisotropicGhosts()
 {
-   Face* face = faces.Find(vn1, vn2, vn3, vn4);
-   if (!face) { return; }
-
-   // Find the neighbor of this face.
-   const int nghbIndex = face->elem[0] == elem ? face->elem[1] : face->elem[0];
-   if (nghbIndex < 0) { return; }
-
-   Element &nghb = elements[nghbIndex];
-   MFEM_ASSERT(nghb.ref_type == 0, "");
-
-   if (elemToRef.count(nghbIndex) > 0)
+   // Exchange tree descriptions collectively, including owners which are no
+   // longer neighbors of the active ghost layer. No mesh is changed until both
+   // request and response exchanges have completed. Responses include directed
+   // split scales so retained branches preserve the owner's geometry.
+   auto exchange = [&](const std::vector<std::string> &send)
    {
-      const int refIndex = elemToRef.at(nghbIndex);
-      const Refinement& nghb_ref = refinements[refIndex];
-
-      bool refDir[3];
-      for (int i=0; i<3; ++i)
-         refDir[i] = nghb_ref.s[i] > real_t{0};
-
-      const int localFace = FindHexFace(nghb.node, vn1, vn2, vn3, vn4);
-      const int faceDir = GetHexFaceDir(localFace);
-      const char face_ref_type = GetHexFaceRefType(refDir, localFace);
-      const bool faceAniso = face_ref_type == 1 ||
-                             face_ref_type == 2; // X or Y w.r.t. the face.
-
-      if (faceAniso)
+      std::vector<int> scount(NRanks), rcount(NRanks), soff(NRanks), roff(NRanks);
+      int ssize = 0, rsize = 0;
+      for (int r = 0; r < NRanks; r++)
       {
-         // Determine whether the face is anisotropically split in the vertical
-         // direction, with respect to the vertex ordering (vn1, vn2, vn3, vn4).
-         int hexSplitOnFace = -1;
+         scount[r] = int(send[r].size());
+         soff[r] = ssize;
+         ssize += scount[r];
+      }
+      MPI_Alltoall(scount.data(), 1, MPI_INT, rcount.data(), 1, MPI_INT, MyComm);
+      for (int r = 0; r < NRanks; r++)
+      {
+         roff[r] = rsize;
+         rsize += rcount[r];
+      }
+      std::vector<char> sbuf(ssize), rbuf(rsize);
+      for (int r = 0; r < NRanks; r++)
+      {
+         std::copy(send[r].begin(), send[r].end(), sbuf.begin() + soff[r]);
+      }
+      MPI_Alltoallv(sbuf.data(), scount.data(), soff.data(), MPI_CHAR,
+                    rbuf.data(), rcount.data(), roff.data(), MPI_CHAR, MyComm);
+      std::vector<std::string> recv(NRanks);
+      for (int r = 0; r < NRanks; r++)
+      {
+         if (rcount[r]) { recv[r].assign(rbuf.data() + roff[r], rcount[r]); }
+      }
+      return recv;
+   };
 
-         const int firstFaceDir = face_ref_type == 1 ? 0 : 1;
-
-         int cnt = 0;
-         for (int i=0; i<3; ++i)
-         {
-            if (i == faceDir) { continue; }
-
-            if (firstFaceDir == cnt)
-            {
-               MFEM_ASSERT(hexSplitOnFace == -1, "");
-               hexSplitOnFace = i;
-            }
-
-            cnt++;
-         }
-         MFEM_ASSERT(cnt == 2 && hexSplitOnFace >= 0, "");
-
-         const int edgeSplit = GetHexEdgeSplit(nghb.node, vn1, vn2);
-         if (edgeSplit != hexSplitOnFace)
-         {
-            conflicts.insert(refIndex);
-         }
+   std::vector<Array<int>> requested(NRanks);
+   for (int elem : leaf_elements)
+   {
+      const int owner = elements[elem].rank;
+      if (owner >= 0 && owner != MyRank) { requested[owner].Append(elem); }
+   }
+   std::vector<std::string> send(NRanks);
+   for (int r = 0; r < NRanks; r++)
+   {
+      if (!requested[r].Size()) { continue; }
+      ElementSet request(this);
+      request.Encode(requested[r]);
+      std::ostringstream os;
+      request.Dump(os);
+      send[r] = os.str();
+   }
+   const auto requests = exchange(send);
+   send.assign(NRanks, std::string());
+   for (int r = 0; r < NRanks; r++)
+   {
+      if (requests[r].empty()) { continue; }
+      std::istringstream is(requests[r]);
+      ElementSet request(this);
+      request.Load(is);
+      Array<int> ancestors;
+      request.Decode(ancestors);
+      std::set<int> leaves;
+      auto collect = [&](auto &&self, int elem) -> void
+      {
+         const Element &el = elements[elem];
+         if (!el.ref_type) { leaves.insert(elem); }
          else
          {
-            const real_t elem_scale =
-               DirectedHexEdgeScale(elements[elem].node, ref, vn1, vn2);
-            const real_t nghb_scale =
-               DirectedHexEdgeScale(nghb.node, nghb_ref, vn1, vn2);
-            if (!SameSplitScale(elem_scale, nghb_scale))
+            for (int c = 0; c < MaxElemChildren; c++)
             {
-               conflicts.insert(refIndex);
+               if (el.child[c] >= 0) { self(self, el.child[c]); }
             }
          }
-      }
+      };
+      for (int elem : ancestors) { collect(collect, elem); }
+      Array<int> current;
+      for (int elem : leaves) { current.Append(elem); }
+      ElementSet response(this, true, true);
+      response.Encode(current);
+      std::ostringstream os;
+      response.Dump(os);
+      // Decode locally to use the same tree order for the accompanying ranks.
+      current.SetSize(0);
+      response.Decode(current);
+      for (int elem : current) { bin_io::write<int>(os, elements[elem].rank); }
+      send[r] = os.str();
    }
-   // The else case is that the neighbor is not refined, so there is no need to
-   // check for conflicts.
+   const auto responses = exchange(send);
+   for (int r = 0; r < NRanks; r++)
+   {
+      if (responses[r].empty()) { continue; }
+      std::istringstream is(responses[r]);
+      ElementSet response(this, true, true);
+      response.Load(is);
+      Array<int> current;
+      // Decode calls RefineElement for missing branches, creating ghost
+      // children and updating refinement types, nodes, edges, faces, and their
+      // references. current then identifies the resulting leaves; assign their
+      // owner ranks explicitly, since new children initially inherit a rank.
+      response.Decode(current);
+      for (int elem : current) { elements[elem].rank = bin_io::read<int>(is); }
+   }
+   // Rebuild leaf/vertex indices and counts, and invalidate cached face/edge
+   // lists, processor groups, and ghost layers for subsequent reconstruction.
+   Update();
 }
 
-void ParNCMesh::CheckRefIsoFace(const Refinement &ref, int elem,
-                                int vn1, int vn2, int vn3, int vn4,
-                                int en1, int en2, int en3, int en4,
-                                const Array<Refinement> &refinements,
-                                const std::map<int, int> &elemToRef,
-                                std::set<int> &conflicts)
+void ParNCMesh::Refine(const Array<Refinement> &refinements,
+                       bool assume_no_aniso_conflicts)
 {
-   CheckRefAnisoFace(ref, elem, vn1, vn2, en2, en4, refinements, elemToRef,
-                     conflicts);
-   CheckRefAnisoFace(ref, elem, en4, en2, vn3, vn4, refinements, elemToRef,
-                     conflicts);
-   CheckRefAnisoFace(ref, elem, vn4, vn1, en1, en3, refinements, elemToRef,
-                     conflicts);
-   CheckRefAnisoFace(ref, elem, en3, en1, vn2, vn3, refinements, elemToRef,
-                     conflicts);
-}
-
-void ParNCMesh::CheckRefinement(int elem, const Refinement &ref,
-                                const Array<Refinement> &refinements,
-                                const std::map<int, int> &elemToRef,
-                                std::set<int> &conflicts)
-{
-   const char ref_type = ref.GetType();
-   const Element &el = elements[elem];
-   MFEM_ASSERT(el.geom == Geometry::CUBE && el.ref_type == 0,
-               "Element must be an unrefined hexahedron");
-
-   const int* no = el.node;
-
-   // Check the faces of this element being refined (depends on ref_type).
-   // This follows the logic of NCMesh::RefineElement().
-   if (ref_type == Refinement::X) // split along X axis
+   if (NRanks == 1 && (Dim < 3 ||
+                       (aniso_batch_state == AnisotropicBatchState::Disabled &&
+                        !assume_no_aniso_conflicts)))
    {
-      CheckRefAnisoFace(ref, elem, no[0], no[1], no[5], no[4], refinements,
-                        elemToRef, conflicts);
-      CheckRefAnisoFace(ref, elem, no[2], no[3], no[7], no[6], refinements,
-                        elemToRef, conflicts);
-      CheckRefAnisoFace(ref, elem, no[4], no[5], no[6], no[7], refinements,
-                        elemToRef, conflicts);
-      CheckRefAnisoFace(ref, elem, no[3], no[2], no[1], no[0], refinements,
-                        elemToRef, conflicts);
-   }
-   else if (ref_type == Refinement::Y) // split along Y axis
-   {
-      CheckRefAnisoFace(ref, elem, no[1], no[2], no[6], no[5], refinements,
-                        elemToRef, conflicts);
-      CheckRefAnisoFace(ref, elem, no[3], no[0], no[4], no[7], refinements,
-                        elemToRef, conflicts);
-      CheckRefAnisoFace(ref, elem, no[5], no[6], no[7], no[4], refinements,
-                        elemToRef, conflicts);
-      CheckRefAnisoFace(ref, elem, no[0], no[3], no[2], no[1], refinements,
-                        elemToRef, conflicts);
-   }
-   else if (ref_type == Refinement::Z) // split along Z axis
-   {
-      CheckRefAnisoFace(ref, elem, no[4], no[0], no[1], no[5], refinements,
-                        elemToRef, conflicts);
-      CheckRefAnisoFace(ref, elem, no[5], no[1], no[2], no[6], refinements,
-                        elemToRef, conflicts);
-      CheckRefAnisoFace(ref, elem, no[6], no[2], no[3], no[7], refinements,
-                        elemToRef, conflicts);
-      CheckRefAnisoFace(ref, elem, no[7], no[3], no[0], no[4], refinements,
-                        elemToRef, conflicts);
-   }
-   else if (ref_type == Refinement::XY) // XY split
-   {
-      CheckRefAnisoFace(ref, elem, no[0], no[1], no[5], no[4], refinements,
-                        elemToRef, conflicts);
-      CheckRefAnisoFace(ref, elem, no[1], no[2], no[6], no[5], refinements,
-                        elemToRef, conflicts);
-      CheckRefAnisoFace(ref, elem, no[2], no[3], no[7], no[6], refinements,
-                        elemToRef, conflicts);
-      CheckRefAnisoFace(ref, elem, no[3], no[0], no[4], no[7], refinements,
-                        elemToRef, conflicts);
-
-      const int mid01 = GetMidEdgeNode(no[0], no[1]);
-      const int mid12 = GetMidEdgeNode(no[1], no[2]);
-      const int mid23 = GetMidEdgeNode(no[2], no[3]);
-      const int mid30 = GetMidEdgeNode(no[3], no[0]);
-
-      const int mid45 = GetMidEdgeNode(no[4], no[5]);
-      const int mid56 = GetMidEdgeNode(no[5], no[6]);
-      const int mid67 = GetMidEdgeNode(no[6], no[7]);
-      const int mid74 = GetMidEdgeNode(no[7], no[4]);
-
-      CheckRefIsoFace(ref, elem, no[3], no[2], no[1], no[0], mid23, mid12, mid01,
-                      mid30, refinements, elemToRef, conflicts);
-      CheckRefIsoFace(ref, elem, no[4], no[5], no[6], no[7], mid45, mid56, mid67,
-                      mid74, refinements, elemToRef, conflicts);
-   }
-   else if (ref_type == Refinement::XZ) // XZ split
-   {
-      CheckRefAnisoFace(ref, elem, no[3], no[2], no[1], no[0], refinements,
-                        elemToRef, conflicts);
-      CheckRefAnisoFace(ref, elem, no[2], no[6], no[5], no[1], refinements,
-                        elemToRef, conflicts);
-      CheckRefAnisoFace(ref, elem, no[6], no[7], no[4], no[5], refinements,
-                        elemToRef, conflicts);
-      CheckRefAnisoFace(ref, elem, no[7], no[3], no[0], no[4], refinements,
-                        elemToRef, conflicts);
-
-      const int mid01 = GetMidEdgeNode(no[0], no[1]);
-      const int mid23 = GetMidEdgeNode(no[2], no[3]);
-      const int mid45 = GetMidEdgeNode(no[4], no[5]);
-      const int mid67 = GetMidEdgeNode(no[6], no[7]);
-
-      const int mid04 = GetMidEdgeNode(no[0], no[4]);
-      const int mid15 = GetMidEdgeNode(no[1], no[5]);
-      const int mid26 = GetMidEdgeNode(no[2], no[6]);
-      const int mid37 = GetMidEdgeNode(no[3], no[7]);
-
-      CheckRefIsoFace(ref, elem, no[0], no[1], no[5], no[4], mid01, mid15, mid45,
-                      mid04, refinements, elemToRef, conflicts);
-      CheckRefIsoFace(ref, elem, no[2], no[3], no[7], no[6], mid23, mid37, mid67,
-                      mid26, refinements, elemToRef, conflicts);
-   }
-   else if (ref_type == Refinement::YZ) // YZ split
-   {
-      const int mid12 = GetMidEdgeNode(no[1], no[2]);
-      const int mid30 = GetMidEdgeNode(no[3], no[0]);
-      const int mid56 = GetMidEdgeNode(no[5], no[6]);
-      const int mid74 = GetMidEdgeNode(no[7], no[4]);
-
-      const int mid04 = GetMidEdgeNode(no[0], no[4]);
-      const int mid15 = GetMidEdgeNode(no[1], no[5]);
-      const int mid26 = GetMidEdgeNode(no[2], no[6]);
-      const int mid37 = GetMidEdgeNode(no[3], no[7]);
-
-      CheckRefAnisoFace(ref, elem, no[4], no[0], no[1], no[5], refinements,
-                        elemToRef, conflicts);
-      CheckRefAnisoFace(ref, elem, no[0], no[3], no[2], no[1], refinements,
-                        elemToRef, conflicts);
-      CheckRefAnisoFace(ref, elem, no[3], no[7], no[6], no[2], refinements,
-                        elemToRef, conflicts);
-      CheckRefAnisoFace(ref, elem, no[7], no[4], no[5], no[6], refinements,
-                        elemToRef, conflicts);
-
-      CheckRefIsoFace(ref, elem, no[1], no[2], no[6], no[5], mid12, mid26, mid56,
-                      mid15, refinements, elemToRef, conflicts);
-      CheckRefIsoFace(ref, elem, no[3], no[0], no[4], no[7], mid30, mid04, mid74,
-                      mid37, refinements, elemToRef, conflicts);
-   }
-   else if (ref_type == Refinement::XYZ) // XYZ split
-   {
-      const int mid01 = GetMidEdgeNode(no[0], no[1]);
-      const int mid12 = GetMidEdgeNode(no[1], no[2]);
-      const int mid23 = GetMidEdgeNode(no[2], no[3]);
-      const int mid30 = GetMidEdgeNode(no[3], no[0]);
-
-      const int mid45 = GetMidEdgeNode(no[4], no[5]);
-      const int mid56 = GetMidEdgeNode(no[5], no[6]);
-      const int mid67 = GetMidEdgeNode(no[6], no[7]);
-      const int mid74 = GetMidEdgeNode(no[7], no[4]);
-
-      const int mid04 = GetMidEdgeNode(no[0], no[4]);
-      const int mid15 = GetMidEdgeNode(no[1], no[5]);
-      const int mid26 = GetMidEdgeNode(no[2], no[6]);
-      const int mid37 = GetMidEdgeNode(no[3], no[7]);
-
-      CheckRefIsoFace(ref, elem, no[3], no[2], no[1], no[0], mid23, mid12, mid01,
-                      mid30, refinements, elemToRef, conflicts);
-      CheckRefIsoFace(ref, elem, no[0], no[1], no[5], no[4], mid01, mid15, mid45,
-                      mid04, refinements, elemToRef, conflicts);
-      CheckRefIsoFace(ref, elem, no[1], no[2], no[6], no[5], mid12, mid26, mid56,
-                      mid15, refinements, elemToRef, conflicts);
-      CheckRefIsoFace(ref, elem, no[2], no[3], no[7], no[6], mid23, mid37, mid67,
-                      mid26, refinements, elemToRef, conflicts);
-      CheckRefIsoFace(ref, elem, no[3], no[0], no[4], no[7], mid30, mid04, mid74,
-                      mid37, refinements, elemToRef, conflicts);
-      CheckRefIsoFace(ref, elem, no[4], no[5], no[6], no[7], mid45, mid56, mid67,
-                      mid74, refinements, elemToRef, conflicts);
-   }
-   else
-   {
-      MFEM_ABORT("Invalid refinement type.");
-   }
-}
-
-void ParNCMesh::Refine(const Array<Refinement> &refinements)
-{
-   if (NRanks == 1)
-   {
-      NCMesh::Refine(refinements);
+      NCMesh::Refine(refinements, assume_no_aniso_conflicts);
       return;
+   }
+
+   bool aniso_batch = false;
+   if (Dim == 3)
+   {
+      // One reduction checks the policy, whether any rank has enabled batch
+      // handling, and whether any rank lacks an exact accepted-batch match.
+      // A local cache miss must send every rank through the full checker.
+      enum { Trusted = 1, Checked = 2, Enabled = 4, CacheMiss = 8 };
+      int local_status = assume_no_aniso_conflicts ? Trusted : Checked;
+      if (aniso_batch_state != AnisotropicBatchState::Disabled)
+      {
+         local_status |= Enabled;
+      }
+      if (!assume_no_aniso_conflicts && !HasAcceptedRefinements(refinements))
+      {
+         local_status |= CacheMiss;
+      }
+      int global_status;
+      MPI_Allreduce(&local_status, &global_status, 1, MPI_INT, MPI_BOR, MyComm);
+      MFEM_VERIFY((global_status & (Trusted | Checked)) != (Trusted | Checked),
+                  "All ranks must use the same assume_no_aniso_conflicts flag");
+      if (assume_no_aniso_conflicts)
+      {
+         // Trust face compatibility, while retaining geometry/scale checks and
+         // explicitly enabling the mode even without a prior checker call.
+         aniso_batch_state = CheckAnisotropicBatchRequirements(refinements) ?
+                             AnisotropicBatchState::Enabled :
+                             AnisotropicBatchState::Disabled;
+      }
+      else if (global_status & Enabled)
+      {
+         if (global_status & CacheMiss)
+         {
+            std::set<int> conflicts;
+            MFEM_VERIFY(!AnisotropicConflict(refinements, conflicts),
+                        "Parallel anisotropic refinement batch has conflicts");
+         }
+      }
+      // The full checker can select the ordinary isotropic path on a miss.
+      aniso_batch = aniso_batch_state != AnisotropicBatchState::Disabled;
+   }
+   // Acceptance is single-use and must not survive any application mutation.
+   accepted_refinements.reset();
+   if (NRanks == 1 && !aniso_batch)
+   {
+      NCMesh::Refine(refinements, assume_no_aniso_conflicts);
+      return;
+   }
+
+   bool midpoint_batch = false;
+   if (aniso_batch)
+   {
+      bool local_midpoint = true;
+      for (const Node &node : nodes)
+      { local_midpoint &= node.GetScale() == real_t(0.5); }
+      for (const Refinement &ref : refinements)
+      {
+         for (int d = 0; d < 3; d++)
+         {
+            if (ref.GetType() & (1 << d))
+            { local_midpoint &= RefinementScaleCode(ref.s[d]) == 0; }
+         }
+      }
+      MPI_Allreduce(&local_midpoint, &midpoint_batch, 1, MFEM_MPI_CXX_BOOL,
+                    MPI_LAND, MyComm);
+   }
+
+   // Include each ancestor's split type so a forwarded path can be checked
+   // against an incomplete ghost tree. Siblings still sort by child slot.
+   auto refinement_path = [&](int elem)
+   {
+      std::vector<int> path;
+      while (elements[elem].parent >= 0)
+      {
+         const int parent = elements[elem].parent;
+         const Element &ancestor = elements[parent];
+         int child = 0;
+         while (child < MaxElemChildren && ancestor.child[child] != elem)
+         { child++; }
+         MFEM_VERIFY(child < MaxElemChildren, "Invalid refinement path");
+         path.push_back(MaxElemChildren * ancestor.ref_type + child);
+         elem = parent;
+      }
+      path.push_back(elem);
+      std::reverse(path.begin(), path.end());
+      return path;
+   };
+
+   std::vector<std::vector<int>> aniso_interfaces;
+   if (aniso_batch)
+   {
+      // Capture interfaces while faces still have their Mesh indices. Ghost
+      // synchronization creates faces which are numbered only after Refine.
+      const NCList &face_list = GetFaceList();
+      for (const Master &master : face_list.masters)
+      {
+         if (elements[master.element].rank != MyRank) { continue; }
+         aniso_interfaces.emplace_back(1, master.element);
+         for (int s = master.slaves_begin; s < master.slaves_end; s++)
+         {
+            aniso_interfaces.back().push_back(face_list.slaves[s].element);
+         }
+      }
+      aniso_batch_state = AnisotropicBatchState::Applying;
+      deferred_aniso_faces.clear();
+      SynchronizeAnisotropicGhosts();
    }
 
    for (int i = 0; i < refinements.Size() && Iso; i++)
@@ -2190,37 +2573,239 @@ void ParNCMesh::Refine(const Array<Refinement> &refinements)
    // send the messages (overlap with local refinements)
    NeighborRefinementMessage::IsendAll(send_ref, MyComm);
 
-   // do local refinements
-   for (int i = 0; i < refinements.Size(); i++)
+   // Decode ghost proposals against the old hierarchy. In anisotropic batch
+   // mode they must all be known before any element is changed.
+   std::vector<Refinement> ghost_refs;
+   if (aniso_batch)
    {
-      Refinement ref_i = refinements[i];
-      ref_i.index = leaf_elements[refinements[i].index];
-      NCMesh::RefineElement(ref_i);
+      ghost_refs.reserve(refinements.Size());
+      for (int j = 0; j < neighbors.Size(); j++)
+      {
+         int rank, size;
+         NeighborRefinementMessage::Probe(rank, size, MyComm);
+         NeighborRefinementMessage msg;
+         msg.SetNCMesh(this);
+         msg.Recv(rank, size, MyComm);
+         for (int i = 0; i < msg.Size(); i++)
+         {
+            Refinement ref(msg.elements[i], msg.values[i].ref_type);
+            ref.SetScaleForType(msg.values[i].scale);
+            ghost_refs.push_back(ref);
+         }
+      }
+      NeighborRefinementMessage::WaitAllSent(send_ref);
+
+      // An application rank can retain participants of a master/slave
+      // interface beyond its immediate ghost layer. The master's owner
+      // forwards the proposals before any rank starts applying the batch.
+      MPI_Barrier(MyComm);
+      std::map<int, Refinement> pending;
+      for (int i = 0; i < refinements.Size(); i++)
+      {
+         Refinement ref = refinements[i];
+         ref.index = leaf_elements[ref.index];
+         pending.emplace(ref.index, ref);
+      }
+      for (const Refinement &ref : ghost_refs)
+      {
+         pending.emplace(ref.index, ref);
+      }
+      std::map<int, std::set<int>> forward;
+      for (int rank : neighbors) { forward.try_emplace(rank); }
+      for (const auto &participants : aniso_interfaces)
+      {
+         std::set<int> recipients;
+         for (int elem : participants)
+         {
+            const int owner = elements[elem].rank;
+            if (owner >= 0 && owner != MyRank)
+            {
+               recipients.insert(owner);
+            }
+            else if (midpoint_batch && owner == MyRank && pending.count(elem))
+            {
+               // A receiver of this split may keep other participants in the
+               // face outside its own immediate ghost layer.
+               ElementNeighborProcessors(elem, ranks);
+               for (int rank : ranks) { recipients.insert(rank); }
+            }
+         }
+         for (int recipient : recipients)
+         {
+            MFEM_VERIFY(forward.count(recipient),
+                        "Missing processor neighbor for a slave face");
+            for (int elem : participants)
+            {
+               if (pending.count(elem) && elements[elem].rank != recipient)
+               {
+                  forward[recipient].insert(elem);
+               }
+            }
+         }
+      }
+
+      // The expanded recipients may have only part of the face's refinement
+      // tree. Read proposals without reconstructing or mutating those trees.
+      struct ForwardMessage : VarMessage<VarMessageTag::NEIGHBOR_REFINEMENT_VM>
+      {
+         void Encode(int) override {}
+         void Decode(int) override {}
+      };
+      std::map<int, ForwardMessage> forward_ref;
+      for (const auto &entry : forward)
+      {
+         std::ostringstream oss;
+         write<int>(oss, static_cast<int>(entry.second.size()));
+         for (int elem : entry.second)
+         {
+            const auto path = refinement_path(elem);
+            write<int>(oss, static_cast<int>(path.size()));
+            for (int step : path) { write<int>(oss, step); }
+            write<int>(oss, elements[elem].rank);
+            const Refinement &ref = pending.at(elem);
+            write<char>(oss, ref.GetType());
+            for (real_t scale : ref.s) { write<real_t>(oss, scale); }
+         }
+         forward_ref[entry.first].data = oss.str();
+      }
+      ForwardMessage::IsendAll(forward_ref, MyComm);
+      for (int j = 0; j < neighbors.Size(); j++)
+      {
+         int rank, size;
+         ForwardMessage::Probe(rank, size, MyComm);
+         ForwardMessage msg;
+         msg.Recv(rank, size, MyComm);
+         std::istringstream in(msg.data);
+         const int count = read<int>(in);
+         for (int i = 0; i < count; i++)
+         {
+            const int depth = read<int>(in);
+            int elem = read<int>(in);
+            for (int d = 1; d < depth; d++)
+            {
+               const int step = read<int>(in);
+               if (elem < 0) { continue; }
+               const Element &ancestor = elements[elem];
+               elem = ancestor.ref_type &&
+                      ancestor.ref_type == step / MaxElemChildren ?
+                      ancestor.child[step % MaxElemChildren] : -1;
+            }
+            const int owner = read<int>(in);
+            Refinement ref(elem, read<char>(in));
+            for (real_t &scale : ref.s) { scale = read<real_t>(in); }
+            if (elem >= 0 && !elements[elem].ref_type &&
+                elements[elem].rank == owner && pending.emplace(elem, ref).second)
+            { ghost_refs.push_back(ref); }
+         }
+      }
+      ForwardMessage::WaitAllSent(forward_ref);
    }
 
-   // receive (ghost layer) refinements from all neighbors
-   for (int j = 0; j < neighbors.Size(); j++)
+   if (aniso_batch)
    {
-      int rank, size;
-      NeighborRefinementMessage::Probe(rank, size, MyComm);
-
-      NeighborRefinementMessage msg;
-      msg.SetNCMesh(this);
-      msg.Recv(rank, size, MyComm);
-
-      // do the ghost refinements
-      for (int i = 0; i < msg.Size(); i++)
+      // Every copy of a shared element must see the same sequence of splits.
+      // Applying local proposals before ghost proposals gives different node
+      // parentage on different ranks even when the prospective faces agree.
+      // All ranks have the same root hierarchy, so the root and child path is
+      // a partition-independent key for each proposal.
+      struct OrderedRefinement
       {
-         Refinement ghost_ref(msg.elements[i], msg.values[i].ref_type);
-         ghost_ref.SetScaleForType(msg.values[i].scale);
-         NCMesh::RefineElement(ghost_ref);
+         Refinement ref;
+         // Root ID followed by the encoded child slots. Lexicographic
+         // ordering gives shared proposals the same relative refinement order on
+         // all ranks, independently of local element IDs and message arrival.
+         std::vector<int> path;
+      };
+      std::vector<OrderedRefinement> ordered;
+      auto add_ordered = [&](const Refinement &ref)
+      {
+         ordered.push_back({ref, refinement_path(ref.index)});
+      };
+      for (int i = 0; i < refinements.Size(); i++)
+      {
+         Refinement ref = refinements[i];
+         ref.index = leaf_elements[ref.index];
+         add_ordered(ref);
+      }
+      for (const Refinement &ref : ghost_refs) { add_ordered(ref); }
+      std::sort(ordered.begin(), ordered.end(),
+                [](const OrderedRefinement &a, const OrderedRefinement &b)
+      {
+         return std::lexicographical_compare(a.path.begin(), a.path.end(),
+                                             b.path.begin(), b.path.end());
+      });
+      for (const OrderedRefinement &item : ordered)
+      {
+         NCMesh::RefineElement(item.ref);
+      }
+      // Also catch up remote leaves refined in this batch which lie outside
+      // the active halo. Keep shadow aliases until their old edges are released.
+      SynchronizeAnisotropicGhosts();
+      // Stop deferring forced refinements before final validation and cleanup.
+      aniso_batch_state = AnisotropicBatchState::Enabled;
+      for (const auto &face : deferred_aniso_faces)
+      {
+         const bool unresolved = faces.Find(face[0], face[1],
+                                            face[2], face[3]);
+         MFEM_VERIFY(!unresolved,
+                     "A proposed refinement did not resolve a face crossing");
+      }
+      deferred_aniso_faces.clear();
+      shadow.DeleteAll();
+      aniso_batch_state = AnisotropicBatchState::Disabled;
+   }
+   else
+   {
+      for (int i = 0; i < refinements.Size(); i++)
+      {
+         Refinement ref = refinements[i];
+         ref.index = leaf_elements[ref.index];
+         NCMesh::RefineElement(ref);
+      }
+
+      // Receive ghost refinements after local refinement in the ordinary mode.
+      for (int j = 0; j < neighbors.Size(); j++)
+      {
+         int rank, size;
+         NeighborRefinementMessage::Probe(rank, size, MyComm);
+
+         NeighborRefinementMessage msg;
+         msg.SetNCMesh(this);
+         msg.Recv(rank, size, MyComm);
+
+         for (int i = 0; i < msg.Size(); i++)
+         {
+            Refinement ghost_ref(msg.elements[i], msg.values[i].ref_type);
+            ghost_ref.SetScaleForType(msg.values[i].scale);
+            NCMesh::RefineElement(ghost_ref);
+         }
       }
    }
 
    Update();
 
+   if (aniso_batch)
+   {
+      // This verifies refinement bookkeeping.
+      for (int elem : leaf_elements)
+      {
+         const Element &el = elements[elem];
+         const GeomInfo &gi = GI[el.Geom()];
+         for (int j = 0; j < gi.ne; j++)
+         {
+            const int *ev = gi.edges[j];
+            const int edge = nodes.FindId(el.node[ev[0]], el.node[ev[1]]);
+            MFEM_VERIFY(edge >= 0 && nodes[edge].HasEdge(),
+                        "Invalid anisotropic batch edge on rank " << MyRank
+                        << ", element " << elem << " (owner " << el.rank
+                        << "), endpoints (" << el.node[ev[0]] << ", "
+                        << el.node[ev[1]] << ")");
+         }
+      }
+   }
+
    // make sure we can delete the send buffers
-   NeighborRefinementMessage::WaitAllSent(send_ref);
+   if (!aniso_batch) { NeighborRefinementMessage::WaitAllSent(send_ref); }
 }
 
 
@@ -3004,7 +3589,8 @@ void ParNCMesh::RecvRebalanceDofs(Array<int> &elements, Array<long> &dofs)
 //// ElementSet ////////////////////////////////////////////////////////////////
 
 ParNCMesh::ElementSet::ElementSet(const ElementSet &other)
-   : ncmesh(other.ncmesh), include_ref_types(other.include_ref_types)
+   : ncmesh(other.ncmesh), include_ref_types(other.include_ref_types),
+     include_ref_scales(other.include_ref_scales)
 {
    other.data.Copy(data);
 }
@@ -3042,6 +3628,86 @@ void ParNCMesh::ElementSet::FlagElements(const Array<int> &elements, char flag)
    }
 }
 
+/** Return the historical split scales of a refined hex, identified by its
+    NCMesh tree ID. The result packs two bits per element-local axis: 0 denotes
+    1/2, 1 denotes 1/3, and 2 denotes 2/3. Only axes in ref_type are meaningful;
+    code 3 is unsupported. Ghost tree messages use these codes to reconstruct
+    missing branches and verify the scales of existing branches.
+
+    RefineElement normally records the codes in Element::split_scale. Imported
+    hierarchies have no such stored metadata (0xff), so recover the scales from
+    surviving split nodes on the original hex edges. Check that all available
+    edges in each split direction agree, and cache the edge-derived result in
+    the element. This recovers metadata without refining or moving the mesh.
+    The method is const on ElementSet, but can update its pointed-to NCMesh.
+
+    Midpoint-only node history permits an immediate all-zero result. Otherwise,
+    require at least one committed split node for each requested axis; missing,
+    inconsistent, or unsupported historical scales cause verification failure. */
+unsigned char ParNCMesh::ElementSet::GetElementSplitScaleCodes(
+   int elem) const
+{
+   const Element &el = ncmesh->elements[elem];
+   MFEM_VERIFY(el.geom == Geometry::CUBE, "Expected hexahedral ghost tree");
+   if (el.split_scale != 0xff)
+   {
+      // Recorded codes survive later edge-node reparenting. Validate only the
+      // axes actually split by this element, then use the stored metadata.
+      for (int d = 0; d < 3; d++)
+      {
+         MFEM_VERIFY(!(el.ref_type & (1 << d)) ||
+                     ((el.split_scale >> (2*d)) & 3) != 3,
+                     "Unsupported historical ghost split scale");
+      }
+      return el.split_scale;
+   }
+   // With exactly midpoint node scales, every historical split has code zero;
+   // no original edge-node lookup is needed, and this shortcut does not cache.
+   // Nearby scales instead pass through the tolerance-based recovery below.
+   bool midpoint = true;
+   for (const Node &node : ncmesh->nodes)
+   { midpoint &= node.GetScale() == real_t(0.5); }
+   if (midpoint) { return 0; }
+   // A refined element stores children instead of corners. Retrieve its
+   // original corner nodes through descendants before examining its edges.
+   int no[8];
+   for (int v = 0; v < 8; v++) { no[v] = ncmesh->RetrieveNode(el, v); }
+   unsigned char code = 0;
+   for (int d = 0; d < 3; d++)
+   {
+      if (!(el.ref_type & (1 << d))) { continue; }
+      int recovered = -1;
+      // Any surviving parallel edge can supply this axis's historical scale.
+      // Inspect all of them to detect inconsistent assignments.
+      for (int e = 0; e < 12; e++)
+      {
+         const int *ev = Geometry::Constants<Geometry::CUBE>::Edges[e];
+         if (GetHexEdgeSplit(no, no[ev[0]], no[ev[1]]) != d) { continue; }
+         int v0 = ev[0], v1 = ev[1];
+         // Order the endpoints along the element-local positive axis.
+         if (HexEdgeReversed(v0, d)) { std::swap(v0, v1); }
+         const int mid = ncmesh->FindMidEdgeNode(no[v0], no[v1]);
+         // An unsplit edge's default 0.5 is not a historical assignment.
+         if (mid < 0 || !ncmesh->nodes[mid].IsScaleSet()) { continue; }
+         // Node scales use canonical endpoint order; reverse when necessary
+         // to recover the element-local scale. The node need not be a midpoint.
+         const real_t scale = ncmesh->GetScale(ncmesh->nodes[mid].GetScale(),
+                                               no[v0] > no[v1]);
+         const int c = RefinementScaleCode(scale);
+         MFEM_VERIFY(c >= 0, "Unsupported ghost split scale");
+         MFEM_VERIFY(recovered < 0 || recovered == c,
+                     "Inconsistent historical edge scales");
+         recovered = c;
+      }
+      MFEM_VERIFY(recovered >= 0, "Missing historical split scale");
+      code |= recovered << (2*d);
+   }
+   // Preserve the recovered codes before subsequent refinements can reparent
+   // the remaining split nodes and make edge-based recovery impossible.
+   ncmesh->elements[elem].split_scale = code;
+   return code;
+}
+
 void ParNCMesh::ElementSet::EncodeTree(int elem)
 {
    Element &el = ncmesh->elements[elem];
@@ -3067,6 +3733,7 @@ void ParNCMesh::ElementSet::EncodeTree(int elem)
       if (include_ref_types)
       {
          data.Append(el.ref_type);
+         if (include_ref_scales) { data.Append(GetElementSplitScaleCodes(elem)); }
       }
 
       for (int i = 0; i < 8; i++)
@@ -3135,11 +3802,26 @@ void ParNCMesh::ElementSet::DecodeTree(int elem, int &pos,
       if (include_ref_types)
       {
          int ref_type = data[pos++];
+         const unsigned char code = include_ref_scales ? data[pos++] : 0;
          if (!el.ref_type)
          {
-            ncmesh->RefineElement(elem, ref_type);
+            Refinement ref(elem, ref_type);
+            for (int d = 0; d < 3; d++)
+            {
+               const int c = (code >> (2*d)) & 3;
+               MFEM_VERIFY(c < 3, "Invalid ghost split scale code");
+               if (ref_type & (1 << d))
+               { ref.s[d] = c == 0 ? real_t(0.5) : real_t(c/3.0); }
+            }
+            ncmesh->RefineElement(ref);
          }
-         else { MFEM_ASSERT(ref_type == el.ref_type, "") }
+         else
+         {
+            MFEM_VERIFY(ref_type == el.ref_type, "Inconsistent ghost split type");
+            MFEM_VERIFY(!include_ref_scales ||
+                        code == GetElementSplitScaleCodes(elem),
+                        "Inconsistent ghost split scale");
+         }
       }
       else
       {

@@ -36,7 +36,8 @@ namespace mfem
     refinement spacing or scale in each direction is a number in (0,1), with the
     default 0.5 meaning bisection. This linear scale parameter defines the
     position of the refinement between the beginning (0) and end (1) of the
-    reference element in each direction. */
+    reference element in each direction. Scales within eight real_t machine
+    epsilons of 1/2, 1/3, or 2/3 are canonicalized during refinement. */
 struct Refinement
 {
    int index; ///< Mesh element number
@@ -63,6 +64,16 @@ struct Refinement
 private :
    void SetScale(const ScaledType &ref);
 };
+
+namespace internal
+{
+/// Classify a scale within eight real_t machine epsilons of 1/2, 1/3, or 2/3.
+/// Return the corresponding code 0, 1, or 2, or -1 for an unsupported scale.
+int RefinementScaleCode(real_t scale);
+
+/// Snap a recognized scale to its canonical fraction; leave other scales alone.
+real_t CanonicalRefinementScale(real_t scale);
+}
 
 /// Defines the position of a fine element within a coarse element.
 struct Embedding
@@ -232,8 +243,11 @@ public:
    /** Perform the given batch of refinements. Please note that in the presence
        of anisotropic splits additional refinements may be necessary to keep the
        mesh consistent. However, the function always performs at least the
-       requested refinements. */
-   virtual void Refine(const Array<Refinement> &refinements);
+       requested refinements. assume_no_aniso_conflicts is used by ParNCMesh
+       to trust a caller-guaranteed conflict-free batch; serial NCMesh retains
+       its ordinary forced-refinement behavior. */
+   virtual void Refine(const Array<Refinement> &refinements,
+                       bool assume_no_aniso_conflicts = false);
 
    /** Check the mesh and potentially refine some elements so that the maximum
        difference of refinement levels between adjacent elements is not greater
@@ -619,6 +633,7 @@ protected: // implementation
       bool UnrefEdge()   { --edge_refc; return vert_refc || edge_refc; }
 
       real_t GetScale() const { return scale; }
+      bool IsScaleSet() const { return scaleSet; }
       void SetScale(real_t s, bool overwrite = false);
 
    private:
@@ -664,6 +679,9 @@ protected: // implementation
       char ref_type; ///< bit mask of X,Y,Z refinements (bits 0,1,2 respectively)
       char tet_type; ///< tetrahedron split type, currently always 0
       char flag;     ///< generic flag/marker, can be used by algorithms
+      // Two bits per local axis: midpoint, third, two thirds, or unknown.
+      // Retain history even after split nodes have been reparented.
+      unsigned char split_scale = 0xff;
       int index;     ///< element number in the Mesh, -1 if refined
       int rank;      ///< processor number (ParNCMesh), -1 if undefined/unknown
       int attribute;
@@ -1411,6 +1429,29 @@ protected:
 
    /// This is used for a NURBS mesh with this NCMesh as its patch topology.
    VertexToKnotSpan vertex_to_knotspan;
+
+   // State of parallel anisotropic batch handling for 3D hexahedra with
+   // refinement scales 1/2, 1/3, and 2/3:
+   // - Disabled selects ordinary refinement handling. This is the initial
+   //   state, restored after a conflicting batch or completed application.
+   // - Enabled selects the batch path after an eligible AnisotropicConflict
+   //   check succeeds or a supported trusted batch is supplied. Refine uses
+   //   cached acceptance or rechecks as needed, unless the caller trusts the
+   //   batch, and captures interface descriptions before Applying. Enabled is
+   //   also used after application while checking deferred face obligations and
+   //   clearing temporary data, before returning to Disabled. Setting Enabled
+   //   itself does not modify the mesh or defer forced refinements.
+   // - Applying covers refinement and ghost synchronization. ForceRefinement
+   //   records deferred obligations instead of scheduling additional splits
+   //   only in this state. Application then returns to Enabled for cleanup.
+   enum class AnisotropicBatchState
+   {
+      Disabled, ///< Use ordinary refinement handling.
+      Enabled,  ///< Batch handling enabled; no forced-refinement deferral.
+      Applying  ///< Applying a batch; defer forced-refinement obligations.
+   };
+   AnisotropicBatchState aniso_batch_state = AnisotropicBatchState::Disabled;
+   std::vector<std::array<int, 4>> deferred_aniso_faces;
 
 #ifdef MFEM_DEBUG
 public:

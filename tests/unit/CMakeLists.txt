@@ -80,6 +80,7 @@ set(UNIT_TESTS_SRCS
   linalg/test_tensor.cpp
   linalg/test_vector.cpp
   mesh/mesh_test_utils.cpp
+  mesh/test_aniso_face_hierarchy.cpp
   mesh/test_exodus_reader.cpp
   mesh/test_mfem_mesh_reader.cpp
   mesh/test_bb_grid_map.cpp

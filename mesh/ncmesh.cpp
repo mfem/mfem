@@ -16,6 +16,7 @@
 #include <string>
 #include <cmath>
 #include <map>
+#include <limits>
 
 #include "ncmesh_tables.hpp"
 
@@ -361,6 +362,41 @@ int NCMesh::GetMidFaceNode(int en1, int en2, int en3, int en4)
    // mid-face node can be created either from (en1, en3) or from (en2, en4)
    int midf = FindMidEdgeNode(en1, en3);
    if (midf >= 0) { return midf; }
+   midf = FindMidEdgeNode(en2, en4);
+   if (midf >= 0) { return midf; }
+
+   // A new face center may lie on a subsegment of an existing coarse edge.
+   // Preserve that edge's refinement tree rather than creating the center
+   // through the transverse pair. Otherwise face traversal can miss slaves
+   // whose corners use this center. Grow the subsegment through its endpoint
+   // ancestry until an actual edge is found or the endpoints cease to share
+   // an edge split. This also handles several intervening refinement levels.
+   // See "Mixed anisotropic refinements preserve nested master faces" in
+   // tests/unit/mesh/test_aniso_face_hierarchy.cpp for a case where choosing
+   // the transverse parent pair makes coarse-face traversal miss slave faces.
+   auto on_existing_edge = [&](int a, int b)
+   {
+      while (a != b)
+      {
+         const Node &na = nodes[a], &nb = nodes[b];
+         // Check whether a or b is a parent of a or b, which implies that (a, b)
+         // is a subset of a coarser edge obtained by taking the other parent as
+         // an endpoint.
+         if (na.p1 == b || na.p2 == b)
+         {
+            if (na.HasEdge()) { return true; }
+            a = na.p1 == b ? na.p2 : na.p1;
+         }
+         else if (nb.p1 == a || nb.p2 == a)
+         {
+            if (nb.HasEdge()) { return true; }
+            b = nb.p1 == a ? nb.p2 : nb.p1;
+         }
+         else { return false; }
+      }
+      return false;
+   };
+   if (on_existing_edge(en1, en3)) { return nodes.GetId(en1, en3); }
    return nodes.GetId(en2, en4);
 }
 
@@ -827,6 +863,17 @@ void NCMesh::ForceRefinement(int vn1, int vn2, int vn3, int vn4)
    Face* face = faces.Find(vn1, vn2, vn3, vn4);
    if (!face) { return; }
 
+   if (aniso_batch_state == AnisotropicBatchState::Applying)
+   {
+      // A ghost may have neighbors outside this rank's halo. Its owning rank
+      // checks the complete interface after collecting all proposals.
+      if (elements[face->GetSingleElement()].rank == MyRank)
+      {
+         deferred_aniso_faces.push_back({{vn1, vn2, vn3, vn4}});
+      }
+      return;
+   }
+
    MFEM_VERIFY(!IsParallel(), "ForceRefinement is supported only in serial");
 
    const int elem = face->GetSingleElement();
@@ -1120,13 +1167,40 @@ void NCMesh::SetNodeScale(int p0, int p1, real_t scale)
    if (node) { node->SetScale(GetScale(scale, p0 > p1)); }
 }
 
+int internal::RefinementScaleCode(real_t scale)
+{
+   const real_t tolerance = 8 * std::numeric_limits<real_t>::epsilon();
+   const real_t fractions[3] = {real_t(0.5), real_t(1.0/3.0), real_t(2.0/3.0)};
+   for (int code = 0; code < 3; code++)
+   {
+      // This also covers reversed complements and equivalent computations
+      // that differ from the canonical fraction by a few rounding units.
+      if (std::abs(scale - fractions[code]) <= tolerance) { return code; }
+   }
+   return -1;
+}
+
+real_t internal::CanonicalRefinementScale(real_t scale)
+{
+   const int code = RefinementScaleCode(scale);
+   return code < 0 ? scale : code == 0 ? real_t(0.5) : real_t(code/3.0);
+}
+
 void NCMesh::RefineElement(int elem, char ref_type)
 {
    RefineElement(Refinement(elem, ref_type));
 }
 
-void NCMesh::RefineElement(const Refinement & ref)
+void NCMesh::RefineElement(const Refinement &requested)
 {
+   // Use the same canonical fractions as the geometric batch checker. Work on
+   // a copy so the submitted arrays and exact accepted-batch cache stay intact.
+   Refinement ref(requested);
+   for (int d = 0; d < 3; d++)
+   {
+      if (ref.GetType() & (1 << d))
+      { ref.s[d] = internal::CanonicalRefinementScale(ref.s[d]); }
+   }
    const int elem = ref.index;
    char ref_type = ref.GetType();
    const real_t scale_x = ref.s[0];
@@ -1938,14 +2012,27 @@ void NCMesh::RefineElement(const Refinement & ref)
       ch.parent = elem;
    }
 
+   // Retain the directed scales before the original split nodes can be
+   // reparented by subsequent refinements. Unsupported scales use code 3.
+   el.split_scale = 0;
+   for (int d = 0; d < 3; d++)
+   {
+      if (!(ref_type & (1 << d))) { continue; }
+      const int code = internal::RefinementScaleCode(ref.s[d]);
+      el.split_scale |= (code < 0 ? 3 : code) << (2*d);
+   }
+
    // finish the refinement
    el.ref_type = ref_type;
    std::memcpy(el.child, child, sizeof(el.child));
 }
 
 
-void NCMesh::Refine(const Array<Refinement>& refinements)
+void NCMesh::Refine(const Array<Refinement>& refinements,
+                    bool assume_no_aniso_conflicts)
 {
+   // The trust policy applies to the parallel anisotropic batch path only.
+   MFEM_CONTRACT_VAR(assume_no_aniso_conflicts);
    // push all refinements on the stack in reverse order
    ref_stack.Reserve(refinements.Size());
    for (int i = refinements.Size()-1; i >= 0; i--)
