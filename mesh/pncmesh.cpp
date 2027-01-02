@@ -2654,19 +2654,19 @@ void ParNCMesh::Refine(const Array<Refinement> &refinements,
       std::map<int, ForwardMessage> forward_ref;
       for (const auto &entry : forward)
       {
-         std::ostringstream out;
-         write<int>(out, static_cast<int>(entry.second.size()));
+         std::ostringstream oss;
+         write<int>(oss, static_cast<int>(entry.second.size()));
          for (int elem : entry.second)
          {
             const auto path = refinement_path(elem);
-            write<int>(out, static_cast<int>(path.size()));
-            for (int step : path) { write<int>(out, step); }
-            write<int>(out, elements[elem].rank);
+            write<int>(oss, static_cast<int>(path.size()));
+            for (int step : path) { write<int>(oss, step); }
+            write<int>(oss, elements[elem].rank);
             const Refinement &ref = pending.at(elem);
-            write<char>(out, ref.GetType());
-            for (real_t scale : ref.s) { write<real_t>(out, scale); }
+            write<char>(oss, ref.GetType());
+            for (real_t scale : ref.s) { write<real_t>(oss, scale); }
          }
-         forward_ref[entry.first].data = out.str();
+         forward_ref[entry.first].data = oss.str();
       }
       ForwardMessage::IsendAll(forward_ref, MyComm);
       for (int j = 0; j < neighbors.Size(); j++)
