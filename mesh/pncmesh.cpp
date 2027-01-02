@@ -149,9 +149,7 @@ using FacePoints = std::array<std::array<FaceCoordinate, 2>, 4>;
 
     Applying proposed refinements changes the rectangle bounds and can produce
     several rectangles for one current leaf face. Each part retains the source
-    element and its promotion metadata. The metadata is populated only when
-    collecting refinement additions; ordinary conflict checks use just the
-    bounds and element. */
+    element so conflicts can be reported against its proposal. */
 struct FaceRectangle
 {
    /// Lower (lo) and upper (hi) bounds along each common-square axis, stored as
@@ -161,8 +159,7 @@ struct FaceRectangle
 
    /// Index of the source current leaf in this ParNCMesh's elements array,
    /// including ghost leaves. This is neither an owner-local refinement input
-   /// index nor a global element number. It identifies the proposal to report
-   /// or the element to which additional refinement bits should be assigned.
+   /// index nor a global element number. It identifies the proposal to report.
    int element;
 
    /// Midpoint of the source leaf's full face extent along each common-square
@@ -2899,19 +2896,19 @@ void ParNCMesh::Refine(const Array<Refinement> &refinements,
       std::map<int, ForwardMessage> forward_ref;
       for (const auto &entry : forward)
       {
-         std::ostringstream out;
-         write<int>(out, static_cast<int>(entry.second.size()));
+         std::ostringstream oss;
+         write<int>(oss, static_cast<int>(entry.second.size()));
          for (int elem : entry.second)
          {
             const auto path = refinement_path(elem);
-            write<int>(out, static_cast<int>(path.size()));
-            for (int step : path) { write<int>(out, step); }
-            write<int>(out, elements[elem].rank);
+            write<int>(oss, static_cast<int>(path.size()));
+            for (int step : path) { write<int>(oss, step); }
+            write<int>(oss, elements[elem].rank);
             const Refinement &ref = pending.at(elem);
-            write<char>(out, ref.GetType());
-            for (real_t scale : ref.s) { write<real_t>(out, scale); }
+            write<char>(oss, ref.GetType());
+            for (real_t scale : ref.s) { write<real_t>(oss, scale); }
          }
-         forward_ref[entry.first].data = out.str();
+         forward_ref[entry.first].data = oss.str();
       }
       ForwardMessage::IsendAll(forward_ref, MyComm);
       for (int j = 0; j < neighbors.Size(); j++)

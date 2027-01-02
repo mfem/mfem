@@ -125,8 +125,8 @@ real_t Mesh::GetElementSize(int i, const Vector &dir)
 real_t Mesh::GetElementVolume(int i)
 {
    ElementTransformation *et = GetElementTransformation(i);
-   const IntegrationRule &ir = IntRules.Get(GetElementBaseGeometry(i),
-                                            et->OrderJ());
+   const int order = std::max(et->OrderJ(), et->OrderW());
+   const IntegrationRule &ir = IntRules.Get(GetElementBaseGeometry(i), order);
    real_t volume = 0.0;
    for (int j = 0; j < ir.GetNPoints(); j++)
    {
@@ -9287,7 +9287,10 @@ int *Mesh::GeneratePartitioning(int nparts, int part_method)
 
    int i, *partitioning;
 
-   ElementToElementTable();
+   if (nparts != 1)
+   {
+      ElementToElementTable();
+   }
 
    partitioning = new int[NumOfElements];
 
@@ -16087,8 +16090,8 @@ Mesh PartitionMPI(int dim, int mpi_cnt, int elem_per_mpi, bool print,
 
    if (print && dim == 2)
    {
-      int elem_par_x = mpi_x * el0_x * pow(2, par_ref),
-          elem_par_y = mpi_y * el0_y * pow(2, par_ref);
+      int elem_par_x = mpi_x * el0_x * (1 << par_ref),
+          elem_par_y = mpi_y * el0_y * (1 << par_ref);
 
       mfem::out << "--- Mesh generation: \n";
       mfem::out << "Par mesh:    " << elem_par_x << " x " << elem_par_y
@@ -16109,9 +16112,9 @@ Mesh PartitionMPI(int dim, int mpi_cnt, int elem_per_mpi, bool print,
 
    if (print && dim == 3)
    {
-      int elem_par_x = mpi_x * el0_x * pow(2, par_ref),
-          elem_par_y = mpi_y * el0_y * pow(2, par_ref),
-          elem_par_z = mpi_z * el0_z * pow(2, par_ref);
+      int elem_par_x = mpi_x * el0_x * (1 << par_ref),
+          elem_par_y = mpi_y * el0_y * (1 << par_ref),
+          elem_par_z = mpi_z * el0_z * (1 << par_ref);
 
       mfem::out << "--- Mesh generation: \n";
       mfem::out << "Par mesh:    "

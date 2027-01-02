@@ -27,12 +27,12 @@
 //               ex1 -m ../../data/mobius-strip.mesh -o -1 -sc
 //
 // Device sample runs:
-//               ex1 -pa -d cuda
-//               ex1 -pa -d raja-cuda
-//               ex1 -pa -d occa-cuda
-//               ex1 -pa -d raja-omp
-//               ex1 -pa -d occa-omp
-//               ex1 -m ../../data/beam-hex.mesh -pa -d cuda
+//               ex1 -pa -d cuda -s 1
+//               ex1 -pa -d raja-cuda -s 1
+//               ex1 -pa -d occa-cuda -s 1
+//               ex1 -pa -d raja-omp -s 1
+//               ex1 -pa -d occa-omp -s 1
+//               ex1 -m ../../data/beam-hex.mesh -pa -d cuda -s 1
 //
 // Description:  This example code demonstrates the use of MFEM to define a
 //               simple finite element discretization of the Poisson problem

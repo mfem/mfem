@@ -23,6 +23,7 @@ using anisotropic_test::CheckQuadraticH1Reproduction;
 
 namespace
 {
+
 /** Check that the slave areas sum to one for each locally owned master face.
     These hexahedral tests produce rectangular slave faces in the master's
     unit-square reference coordinates. OrientedPointMatrix maps each slave's
@@ -173,5 +174,62 @@ TEST_CASE("Deep anisotropic face coverage preserves coordinate range",
    CHECK(mesh.GetGlobalNE() == 2 + 3*rounds);
    CheckQuadraticH1Reproduction(mesh);
 }
+
+TEST_CASE("Parallel anisotropic batches preserve nested ghost interfaces",
+          "[Parallel][NCMesh][AnisotropicFaceHierarchy]")
+{
+   if (Mpi::WorldSize() != 4) { return; }
+   const real_t scale = GENERATE(real_t(0.5), real_t(1)/3);
+
+   Mesh coarse = Mesh::MakeCartesian3D(4, 4, 4, Element::HEXAHEDRON);
+   coarse.EnsureNCMesh();
+   auto cell_id = [](const Mesh &mesh, int e)
+   {
+      return int(4*ElementCenter(mesh, e, 0)) +
+             4*int(4*ElementCenter(mesh, e, 1)) +
+             16*int(4*ElementCenter(mesh, e, 2));
+   };
+   // Split Cartesian cell 53 in Y. Its two leaves meet unsplit cell 54 on
+   // their X faces, giving a nested interface with a different owner.
+   // MakeCartesian3D uses space-filling-curve ordering by default, so identify
+   // the cell geometrically rather than treating its Cartesian ID as an index.
+   Array<Refinement> initial;
+   for (int e = 0; e < coarse.GetNE(); e++)
+   {
+      if (cell_id(coarse, e) == 53)
+      { initial.Append(Refinement(e, Refinement::Y)); }
+   }
+   REQUIRE(initial.Size() == 1);
+   coarse.GeneralRefinement(initial);
+   Array<int> partition(coarse.GetNE());
+   for (int e = 0; e < coarse.GetNE(); e++)
+   {
+      const int cell = cell_id(coarse, e);
+      partition[e] = cell == 54 ? 0 : cell/16;
+   }
+   ParMesh mesh(MPI_COMM_WORLD, coarse, partition.GetData());
+
+   // Explicitly split both sides in Z at the same scale. The finer Y strips
+   // remain contained in the opposite Z strips, so every batch is compatible.
+   // Ranks 1 and 2 have empty requests but participate in all exchanges.
+   // Exercise midpoint and directed-third batches without the promotion API.
+   for (int round = 0; round < 7; round++)
+   {
+      Array<Refinement> refs;
+      for (int e = 0; e < mesh.GetNE(); e++)
+      {
+         const int cell = cell_id(mesh, e);
+         if (cell == 53 || cell == 54)
+         { refs.Append(Refinement(e, Refinement::Z, scale)); }
+      }
+      std::set<int> conflicts;
+      REQUIRE_FALSE(mesh.AnisotropicConflict(refs, conflicts));
+      mesh.GeneralRefinement(refs, 1, 0);
+      CHECK(mesh.GetGlobalNE() == 62 + 3*(1 << (round + 1)));
+      CheckOwnedMasterFaceCoverage(mesh);
+   }
+   CheckQuadraticH1Reproduction(mesh);
+}
+
 }
 #endif
